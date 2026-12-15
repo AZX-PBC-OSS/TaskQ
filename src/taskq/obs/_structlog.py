@@ -536,6 +536,11 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "queue-partition-denied",
         "queue-partition-budget-changed",
         "queue-partition-budget-retired",
+        # The leader's partition sampler lost a pass or is permanently muted:
+        # the gauges are absent, so the warning or error is the operator's
+        # direct explanation for the missing occupancy series.
+        "queue-partitions-sampling-failed",
+        "queue-partitions-sampler-disabled",
         # The two queue-partition footguns: a fairness key the queue's mode makes
         # inert, and unkeyed claims on a round-robin queue. Emitted at WARNING,
         # so they survive every level by the level rule alone; classification is

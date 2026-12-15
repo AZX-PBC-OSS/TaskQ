@@ -31,7 +31,7 @@ from taskq.backend._sql_fragments import (
     WORKFLOW_NODE_ROW_SQL,
 )
 from taskq.backend._sweeps import SweepBatchSizer
-from taskq.backend._txn_gucs import is_transaction_timeout
+from taskq.backend._txn_gucs import bounded_batch_gucs, is_transaction_timeout
 from taskq.backend.clock import SystemClock
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.connections import role_reaches_pooler
@@ -43,8 +43,10 @@ from taskq.constants import (
 )
 from taskq.insights import StrandedActorJobs, fetch_stranded_jobs
 from taskq.obs import (
+    QueuePartitionSample,
     StrandedReason,
     clear_disabled_schedules_count,
+    clear_queue_partition_cache,
     get_logger,
     otel_enabled,
     record_lock_contention,
@@ -69,6 +71,7 @@ from taskq.obs import (
     update_queue_depth_by_status_cache,
     update_queue_depth_cache,
     update_queue_live_workers_cache,
+    update_queue_partition_cache,
     update_queue_paused_age_cache,
     update_queue_paused_cache,
     update_queue_utilization_cache,
@@ -100,6 +103,7 @@ from taskq.worker._leader_shared import (
     _QUERY_QUEUE_DEPTH_BY_STATUS_SQL_TEMPLATE,
     _QUERY_QUEUE_DEPTH_SQL_TEMPLATE,
     _QUERY_QUEUE_DUE_DEPTH_SQL_TEMPLATE,
+    _QUERY_QUEUE_PARTITION_LOAD_SQL_TEMPLATE,
     _QUERY_QUEUE_PAUSED_SQL_TEMPLATE,
     _QUERY_RESERVATION_SLOTS_SQL_TEMPLATE,
     _QUERY_SCHEDULED_HORIZON_SQL_TEMPLATE,
@@ -128,6 +132,7 @@ __all__ = [
     "_prune_loop",
     "_queue_caps_loop",
     "_queue_depth_loop",
+    "_queue_partition_gauges_loop",
     "_ratelimit_buckets_loop",
     "_reservation_slots_loop",
     "_stranded_jobs_loop",
@@ -3453,6 +3458,136 @@ async def _reservation_slots_loop(ctx: SweepContext, shutdown: asyncio.Event) ->
                     ctx, "reservation_slots", "reservation-slots-sampling-failed", exc
                 )
         await _sleep_interruptible(shutdown, ctx.deps.settings.reservation_slots_interval)
+
+
+async def _queue_partition_load_sample(
+    ctx: SweepContext, sql: str, *, shutdown: asyncio.Event | None = None
+) -> dict[str, QueuePartitionSample] | None:
+    """Read the namespace in bounded batches, or return ``None`` if interrupted.
+
+    Each batch is ``event_writer_batch_size`` partitions in its own short
+    transaction under ``statement_timeout``. Liveness advances per batch, and
+    shutdown or demotion stops the next batch. A queue may span batches; only
+    a completed pass is returned for publication.
+    """
+    settings = ctx.deps.settings
+    batch_size = settings.event_writer_batch_size
+    statement_timeout_ms = int(settings.event_writer_statement_timeout_ms)
+    samples: dict[str, QueuePartitionSample] = {}
+    # The keyset cursor: the last (queue, bucket) pair in database order.
+    cursor_queue = ""
+    cursor_bucket = ""
+    while True:
+        if shutdown is not None and (shutdown.is_set() or not ctx.deps.leading()):
+            return None
+        ctx.deps.liveness.tick(
+            "leader.queue_partitions", period=settings.reservation_slots_interval
+        )
+        async with (
+            ctx.deps.dispatcher_pool.acquire(timeout=settings.dispatcher_command_timeout) as conn,
+            bounded_batch_gucs(conn, statement_timeout_ms=statement_timeout_ms, statement_count=1),
+        ):
+            rows = await conn.fetch(sql, cursor_queue, cursor_bucket, batch_size)
+        if not rows:
+            return samples
+        for row in rows:
+            queue = str(row["queue"])
+            held_slots = int(row["held_slots"])
+            occupied_in_cap = int(row["occupied_in_cap"])
+            cap = row["max_concurrent_per_key"]
+            previous = samples.get(queue)
+            saturated = 1 if cap is not None and occupied_in_cap >= int(cap) else 0
+            samples[queue] = QueuePartitionSample(
+                active_partitions=(previous.active_partitions if previous else 0) + 1,
+                saturated_partitions=(previous.saturated_partitions if previous else 0) + saturated,
+                held_slots=(previous.held_slots if previous else 0) + held_slots,
+            )
+        cursor_queue = str(rows[-1]["queue"])
+        cursor_bucket = str(rows[-1]["bucket_name"])
+        if len(rows) < batch_size:
+            return samples
+
+
+async def _queue_partition_gauges_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
+    """Publish the queue-only gauges for the tenant-partition namespace.
+
+    A round-robin queue's tenant partitions are the busy tenants an operator
+    cannot otherwise see: ``taskq.reservation.slots_used`` deliberately
+    excludes the namespace (its buckets are per fairness key, so they would
+    mint one series per tenant), and the admission denial and reconciliation
+    counters say a budget is being spent without saying where. This sampler
+    publishes three queue-labelled aggregates - how many partitions hold
+    slots, how many hold their whole ``max_concurrent_per_key`` budget, and
+    how many slots they hold between them.
+
+    The gauges go ABSENT rather than stale or zero on any incomplete read:
+    a batch failure clears the cache and counts on
+    ``taskq.maintenance_leader.sweep_timeouts`` under ``queue_partitions``,
+    and demotion clears it with the other leader-sampled series, so a
+    demoted process never keeps claiming partition load it no longer reads.
+
+    Runs on the reservation-slots tick: the two describe the same slot table
+    and one operator knob is enough to tune their cadence.
+    """
+    settings = ctx.deps.settings
+    schema = settings.schema_name
+    if not _IDENT_RE.match(schema):
+        # Why error, not warning: same permanently-muted-sampler rationale
+        # as _queue_depth_loop above.
+        log.error(
+            "queue-partitions-sampler-disabled",
+            kind="queue_partitions_sampler_disabled",
+            schema=schema,
+            reason="schema name failed identifier validation",
+        )
+        return
+    sql = _QUERY_QUEUE_PARTITION_LOAD_SQL_TEMPLATE.format(schema=schema)
+    try:
+        while not shutdown.is_set():
+            ctx.deps.liveness.tick(
+                "leader.queue_partitions", period=settings.reservation_slots_interval
+            )
+            if ctx.deps.leading():
+                started = time.monotonic()
+                published_partitions: int | None = None
+                try:
+                    term = ctx.deps.leader_term
+                    elected_at = term.elected_at if term is not None else None
+                    demotion_count = ctx.deps.is_leader.demotion_count
+                    samples = await _queue_partition_load_sample(ctx, sql, shutdown=shutdown)
+                    current_term = ctx.deps.leader_term
+                    if (
+                        samples is not None
+                        and ctx.deps.is_leader.demotion_count == demotion_count
+                        and ctx.deps.leading()
+                        and (current_term.elected_at if current_term is not None else None)
+                        == elected_at
+                    ):
+                        update_queue_partition_cache(samples)
+                        published_partitions = sum(
+                            sample.active_partitions for sample in samples.values()
+                        )
+                    else:
+                        # An interrupted pass or one from an old leadership term
+                        # must not publish. Demotion has already cleared the cache.
+                        clear_queue_partition_cache()
+                except Exception as exc:
+                    # No partial aggregate is ever published: the queues a
+                    # stopped pass never reached would read as absent beside
+                    # the ones it did, which is a claim about the population
+                    # this process cannot back. Cleared, not zeroed - the
+                    # gauges go absent, exactly as they do on demotion.
+                    clear_queue_partition_cache()
+                    _sampler_read_failed(
+                        ctx, "queue_partitions", "queue-partitions-sampling-failed", exc
+                    )
+                finally:
+                    _metric_duration("queue_partitions", started)
+                    if published_partitions is not None:
+                        _metric_rows("queue_partitions", published_partitions)
+            await _sleep_interruptible(shutdown, settings.reservation_slots_interval)
+    finally:
+        ctx.deps.liveness.forget("leader.queue_partitions")
 
 
 async def _queue_caps_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:

@@ -443,14 +443,17 @@ class LeaderFlag(asyncio.Event):
     re-armed role never inherits one.
 
     State and edge move in one synchronous step, so a woken loop always
-    observes the role already moved.
+    observes the role already moved. ``demotion_count`` is the transition
+    ledger for work that must not publish after a demote-then-reelect gap.
     """
 
     def __init__(self) -> None:
         super().__init__()
         self.demoted: asyncio.Event = asyncio.Event()
+        self.demotion_count: int = 0
 
     def clear(self) -> None:
+        self.demotion_count += 1
         super().clear()
         self.demoted.set()
 

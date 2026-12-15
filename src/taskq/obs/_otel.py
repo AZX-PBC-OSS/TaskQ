@@ -1960,8 +1960,8 @@ def _observe_capped_per_queue(cache: Mapping[str, float]) -> Iterable[Observatio
     cap. Nothing shared is mutated: `_queue_label_values` stays owned by
     the job-side instruments. Shared by every queue-keyed gauge the
     sampler tick feeds - queue-depth, live-workers, utilization,
-    queue-paused and queue-paused-age - so all five carry one label
-    vocabulary and one bound.
+    queue-paused, queue-paused-age and the three partition gauges - so
+    all of them carry one label vocabulary and one bound.
     """
     ranked = sorted(cache.items(), key=lambda item: (-item[1], item[0]))
     admitted = ranked[:_MAX_QUEUE_LABEL_VALUES]
@@ -2333,7 +2333,12 @@ def _observe_reservation_slots(options: CallbackOptions) -> Iterable[Observation
 _reservation_slots_gauge = _module_observable_gauge(
     "taskq.reservation.slots_used",
     attr="_reservation_slots_gauge",
-    description="In-use reservation slots per bucket, sampled by the leader.",
+    description=(
+        "In-use reservation slots per bucket, sampled by the leader. The "
+        "tenant-partition namespace is excluded (one bucket per tenant would "
+        "mint unbounded series); partition occupancy is reported queue-only "
+        "by taskq.queue.partition_held_slots."
+    ),
     unit="1",
     callbacks=[_observe_reservation_slots],
 )
@@ -2687,6 +2692,111 @@ def record_partition_reconciliation(queue: str, outcome: str) -> None:
             "'retired')."
         ),
     ).add(1, {"queue": _bounded_queue(queue), "outcome": outcome})
+
+
+@dataclass(frozen=True, slots=True)
+class QueuePartitionSample:
+    """One queue's tenant-partition load, as the leader's sampler read it.
+
+    ``active_partitions`` counts the partitions holding at least one live
+    leased slot; ``saturated_partitions`` the ones whose live rows below the
+    queue's current ``max_concurrent_per_key`` reach that budget (never any
+    while the queue carries no budget); ``held_slots`` every live leased slot,
+    including winding-down surplus. One sample per queue, because a
+    partition's identity comes from a caller-controlled fairness key and must
+    never reach a metric label.
+    """
+
+    active_partitions: int
+    saturated_partitions: int
+    held_slots: int
+
+
+_queue_partition_cache: dict[str, QueuePartitionSample] = {}
+
+
+def update_queue_partition_cache(data: Mapping[str, QueuePartitionSample]) -> None:
+    """Replace the per-queue partition-load sample with a completed pass.
+
+    The sampler publishes only after it has walked every queue's partition
+    buckets, so a value here is always whole per queue; a pass that failed
+    part-way calls :func:`clear_queue_partition_cache` instead.
+    """
+    global _queue_partition_cache
+    _queue_partition_cache = dict(data)
+
+
+def clear_queue_partition_cache() -> None:
+    """Drop the partition-load sample entirely - the failure and demotion clear.
+
+    Emptiness, not zero: a process that failed to finish its pass, or that no
+    longer leads, would otherwise keep exporting a frozen partition count as
+    if it had just read one.
+    """
+    global _queue_partition_cache
+    _queue_partition_cache = {}
+
+
+def _observe_queue_partition_metric(
+    select: Callable[[QueuePartitionSample], int],
+) -> Iterable[Observation]:
+    """Project one field of the per-queue sample through the queue-label cap."""
+    return _observe_capped_per_queue(
+        {queue: select(sample) for queue, sample in _queue_partition_cache.items()}
+    )
+
+
+def _observe_queue_partition_active_count(options: CallbackOptions) -> Iterable[Observation]:
+    return _observe_queue_partition_metric(lambda sample: sample.active_partitions)
+
+
+def _observe_queue_partition_saturated_count(options: CallbackOptions) -> Iterable[Observation]:
+    return _observe_queue_partition_metric(lambda sample: sample.saturated_partitions)
+
+
+def _observe_queue_partition_held_slots(options: CallbackOptions) -> Iterable[Observation]:
+    return _observe_queue_partition_metric(lambda sample: sample.held_slots)
+
+
+_queue_partition_active_gauge = _module_observable_gauge(
+    "taskq.queue.partition_active_count",
+    attr="_queue_partition_active_gauge",
+    description=(
+        "Tenant partitions of a round-robin queue that hold at least one live "
+        "leased slot, per queue, sampled by the leader (the 100 highest keep "
+        "their own series; the rest collapse onto one '_other_' series). A "
+        "partition is one fairness key; its identity is never a label."
+    ),
+    unit="1",
+    callbacks=[_observe_queue_partition_active_count],
+)
+
+_queue_partition_saturated_gauge = _module_observable_gauge(
+    "taskq.queue.partition_saturated_count",
+    attr="_queue_partition_saturated_gauge",
+    description=(
+        "Tenant partitions of a round-robin queue that hold their whole "
+        "max_concurrent_per_key budget, per queue, sampled by the leader "
+        "(same cap: the 100 highest keep their own series). The partitions "
+        "whose next claim the claim-time damper refuses; a queue carrying no "
+        "budget reports none."
+    ),
+    unit="1",
+    callbacks=[_observe_queue_partition_saturated_count],
+)
+
+_queue_partition_held_slots_gauge = _module_observable_gauge(
+    "taskq.queue.partition_held_slots",
+    attr="_queue_partition_held_slots_gauge",
+    description=(
+        "Leased reservation slots held across a round-robin queue's tenant "
+        "partitions, per queue, sampled by the leader (same cap). Read beside "
+        "the queue's max_concurrent cap to see how much of it the partitions "
+        "are actually spending."
+    ),
+    unit="1",
+    callbacks=[_observe_queue_partition_held_slots],
+)
 
 
 _INTERRUPTED_RELEASE_HISTORY_LIMIT: Final[int] = 4096

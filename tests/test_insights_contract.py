@@ -55,7 +55,7 @@ from taskq.testing._shared_containers import (
 
 #: The contract version this file documents. Bump with
 #: ``INSIGHTS_CONTRACT_VERSION`` in the same commit as the breaking change.
-_CONTRACT_VERSION = 1
+_CONTRACT_VERSION = 2
 
 _PG_IMAGE = os.environ.get("TASKQ_TEST_PG_IMAGE") or "postgres:18-alpine"
 
@@ -241,6 +241,7 @@ _ROW_CONTRACTS: dict[str, list[tuple[str, str]]] = {
         ("bucket_name", "text"),
         ("partition_digest", "text"),
         ("held_slots", "int4"),
+        ("occupied_in_cap", "int4"),
         ("max_concurrent_per_key", "int4"),
     ],
 }

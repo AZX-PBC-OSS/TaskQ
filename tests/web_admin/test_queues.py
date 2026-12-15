@@ -1808,6 +1808,20 @@ async def test_queue_detail_renders_the_active_partitions_and_their_budget(
     under = await _seed_partition(
         clean_pg_conn, schema, queue="partitioned-q", fairness_key="globex", held=1
     )
+    # Shrink to one. Acme's only in-cap row is expired and its surviving row is
+    # draining surplus, so its two held rows must not read as saturation.
+    await clean_pg_conn.execute(
+        f'UPDATE "{schema}".reservation_slots '
+        "SET lease_expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE bucket_name = $1 AND slot_index = 0",
+        f"taskq:global:partition:partitioned-q:{saturated}",
+    )
+    await clean_pg_conn.execute(
+        f'UPDATE "{schema}".reservation_slots SET draining = true '
+        "WHERE bucket_name = $1 AND slot_index = 1",
+        f"taskq:global:partition:partitioned-q:{saturated}",
+    )
+    await _seed_per_key_cap(clean_pg_conn, schema, "partitioned-q", 1)
     app = _mutable_admin_app(module_pg_pool, schema, monkeypatch)
 
     async with httpx.AsyncClient(

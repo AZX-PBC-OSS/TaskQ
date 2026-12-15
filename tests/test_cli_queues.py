@@ -428,12 +428,14 @@ def _partition_row(
     *,
     digest: str = "a" * 64,
     held: int = 2,
+    occupied: int | None = None,
     cap_per_key: int | None = 4,
 ) -> dict[str, Any]:
     return {
         "bucket_name": f"taskq:global:partition:{queue}:{digest}",
         "partition_digest": digest,
         "held_slots": held,
+        "occupied_in_cap": held if occupied is None else occupied,
         "max_concurrent_per_key": cap_per_key,
     }
 
@@ -454,6 +456,7 @@ def test_partitions_renders_the_active_partitions_and_the_next_cursor(
     assert result.exit_code == 0, result.output
     output = plain_cli_output(result.output)
     assert rows[0]["partition_digest"][:12] in output, "the first row of the page must render"
+    assert "in_cap" in output, "the listing must separate total holds from in-cap occupancy"
     assert "next page: taskq queues partitions tenants" in output
     assert rows[1]["bucket_name"] in output, "the next cursor is the second row's own cursor"
     assert rows[2]["partition_digest"][:12] not in output, (
@@ -503,7 +506,7 @@ def test_partitions_renders_the_budget_and_dashes_when_none(
         monkeypatch,
         _FakeConn(
             rows=[
-                _partition_row(digest="b" * 64, held=3, cap_per_key=3),
+                _partition_row(digest="b" * 64, held=3, occupied=1, cap_per_key=1),
                 _partition_row(digest="c" * 64, held=1, cap_per_key=None),
             ]
         ),
@@ -513,9 +516,12 @@ def test_partitions_renders_the_budget_and_dashes_when_none(
 
     assert result.exit_code == 0, result.output
     rendered = [line for line in result.output.splitlines() if line.strip()]
-    assert [line.split()[-1] for line in rendered[1:]] == ["3", "-"], (
-        "a cleared budget must render '-' (no budget), never a zero that reads as "
-        f"a blocked partition: got {rendered}"
+    assert [line.split()[-3:] for line in rendered[1:]] == [
+        ["3", "1", "1"],
+        ["1", "1", "-"],
+    ], (
+        "total holds, in-cap occupancy, and the budget must render separately; "
+        f"a cleared budget must render '-': got {rendered}"
     )
     assert "next page" not in plain_cli_output(result.output)
 

@@ -299,6 +299,51 @@ four strand shapes — a row owns exactly one, by the statement's precedence:
 `total` is the actor's total across the four (they partition it), so a gauge
 series keyed on `(actor, reason)` sums back to it.
 
+## 7. Tenant partitions: `fetch_queue_partitions`
+
+```python no-exec fragment, names bound by an earlier fence
+page = await fetch_queue_partitions(conn, schema="taskq", queue="multi", limit=50)
+for partition in page.partitions:
+    print(
+        partition.partition_digest,
+        partition.held_slots,
+        partition.occupied_in_cap,
+        partition.max_concurrent_per_key,
+    )
+next_cursor = page.next_after
+```
+
+One page of ONE `round_robin` queue's tenant partitions that hold live leases
+right now: the answer to "which tenants are spending this queue's per-partition
+budget", for an operator looking at a frozen tenant or a "budget exhausted"
+page. Each row is a `QueuePartitionOccupancy` with `partition_digest` (the full
+SHA-256 hex of the partition's fairness key; operator surfaces print a prefix),
+`held_slots`, `occupied_in_cap`, and `max_concurrent_per_key` (the queue's
+budget as stored NOW, `NULL` when it carries none). `held_slots` counts every
+live lease, including surplus left by a shrink; `occupied_in_cap` counts only
+live rows below the current budget, the occupancy the claim-time damper
+charges. A row therefore shows both total work winding down and the count that
+suppresses new claims. A cleared budget after the bucket materialised reads as
+`None` while the bucket's live holders finish.
+
+`queue` is required: the read is an equality seek on the queue segment of the
+bucket name, the leading column of `reservation_slots_partition_held_idx`, so a
+page costs the partitions that hold work, never the namespace. A fleet-wide
+listing would have no such access path and no operator surface asks for one.
+
+`limit` defaults to `50` and must be within `1..200` (`QUEUE_PARTITIONS_LIMIT_CEILING`);
+a value outside that range raises `ValueError` rather than being clamped, so a
+caller that believes it read 500 partitions never renders 200 as if that were
+all of them. Pass a page's `next_after` back as `after` to walk; a cursor that
+is not one of the queue's partition cursors raises `ValueError`. Complete
+partitions are paginated, never slot rows: a partition never straddles a page
+boundary and its count is always whole. The walk is over a live population, so a
+partition that starts holding between two page reads can land behind the cursor;
+the next walk from the first page sees it.
+
+`taskq queues partitions` is this reader's terminal surface and the Admin UI's
+queue detail page is its HTTP one; both are bounded the same way.
+
 ## Consuming the metrics: the scaling-operator contract
 
 The `fetch_*` functions above are the **in-database** path. The second
@@ -311,10 +356,11 @@ their bounds and their decision semantics. **Diagnostics now; automation
 later** — TaskQ ships the measurements, a human makes the scaling call
 (see the decision table's framing note).
 
-Sampling cadence: the leader-sampled gauges refresh every
-`TASKQ_QUEUE_DEPTH_INTERVAL` (default 15 s) and go STALE on demotion (a
-demoted process exports nothing rather than a frozen reading); the
-per-worker gauges are sampled unconditionally by every worker.
+Sampling cadence: the leader-sampled gauges refresh on their configured
+intervals (`TASKQ_QUEUE_DEPTH_INTERVAL`, and `TASKQ_RESERVATION_SLOTS_INTERVAL`
+for reservation and tenant-partition occupancy; both default to 15 s) and go
+STALE on demotion (a demoted process exports nothing rather than a frozen
+reading); the per-worker gauges are sampled unconditionally by every worker.
 
 ### The series an operator scrapes
 
@@ -469,7 +515,7 @@ not a configuration choice.
 
 ### The SQL contract is versioned
 
-`taskq.insights.INSIGHTS_CONTRACT_VERSION` (currently **1**) versions the
+`taskq.insights.INSIGHTS_CONTRACT_VERSION` (currently **2**) versions the
 in-database surface the `fetch_*` functions expose: the function set,
 each function's keyword-only parameter names and defaults, and every
 statement's return-row column names and Postgres types. An

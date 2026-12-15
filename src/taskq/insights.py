@@ -139,7 +139,7 @@ __all__ = [
 #: function, a new column appended at the end of a row) do not bump the
 #: major version on their own, but a column removed, renamed, retyped or
 #: reordered before an operator's read does.
-INSIGHTS_CONTRACT_VERSION: int = 1
+INSIGHTS_CONTRACT_VERSION: int = 2
 
 
 #: The window selector's closed set — the named ranges every windowed
@@ -1086,11 +1086,11 @@ _PARTITION_BUCKET_PREDICATE = (
 # row that tells the caller another page exists is therefore one BUCKET
 # over, which is why the fetcher asks for ``limit + 1``.
 #
-# ``held_slots`` counts the live worker-held leases only - the units the
-# claim-time damper charges against the budget. A slot whose lease already
-# expired is awaiting reclaim and is free as far as admission is concerned;
-# counting it here would show a saturated partition the dispatcher is still
-# admitting into.
+# ``held_slots`` counts every live worker-held lease. ``occupied_in_cap``
+# counts only the rows below the queue's current budget, the units the
+# claim-time damper charges. An expired lease is free capacity, and a live row
+# above a shrunken budget is draining surplus: held work, but not occupancy
+# that suppresses another claim.
 #
 # The bucket name carries the queue and a SHA-256 digest of the fairness
 # key, never the key itself, so neither this row nor anything rendered from
@@ -1098,7 +1098,14 @@ _PARTITION_BUCKET_PREDICATE = (
 _PARTITION_OCCUPANCY_SQL = """\
 WITH partitions AS (
     SELECT rs.bucket_name,
-           count(*)::int AS held_slots
+           count(*)::int AS held_slots,
+           count(*) FILTER (
+               WHERE rs.slot_index < (
+                   SELECT q.max_concurrent_per_key
+                   FROM "{schema}".queues q
+                   WHERE q.name = split_part(rs.bucket_name, ':', 4)
+               )
+           )::int AS occupied_in_cap
     FROM "{schema}".reservation_slots rs
     WHERE rs.keyed
       AND rs.job_id IS NOT NULL
@@ -1114,6 +1121,7 @@ WITH partitions AS (
 SELECT p.bucket_name,
        split_part(p.bucket_name, ':', 5) AS partition_digest,
        p.held_slots,
+       p.occupied_in_cap,
        q.max_concurrent_per_key
 FROM partitions p
 LEFT JOIN "{schema}".queues q ON q.name = split_part(p.bucket_name, ':', 4)
@@ -1142,16 +1150,18 @@ class QueuePartitionOccupancy:
     operator can correlate a page row with the denial or reconciliation event
     behind it. The raw key never appears in the partition bucket or this row.
 
-    ``held_slots`` is the live worker-held slot count. ``max_concurrent_per_key``
-    is the queue's stored budget for one partition, ``NULL`` when the queue
-    carries none: then this partition is bounded only by the queue's own
-    ``max_concurrent``. A budget cleared or lowered after the bucket
-    materialised reads as the value stored NOW, while the bucket's holders
-    finish against the old one.
+    ``held_slots`` is the live worker-held slot count. ``occupied_in_cap`` is
+    the live count below the queue's current budget, the occupancy the
+    claim-time damper charges. ``max_concurrent_per_key`` is the queue's stored
+    budget for one partition, ``NULL`` when the queue carries none: then this
+    partition is bounded only by the queue's own ``max_concurrent``. A budget
+    cleared or lowered after the bucket materialised reads as the value stored
+    NOW, while the bucket's holders finish against the old one.
     """
 
     partition_digest: str
     held_slots: int
+    occupied_in_cap: int
     max_concurrent_per_key: int | None
 
 
@@ -1184,7 +1194,9 @@ async def fetch_queue_partitions(
 
     * ``partition_digest`` - the partition's fairness-key digest (see
       :class:`QueuePartitionOccupancy`); the key is absent from the bucket and row.
-    * ``held_slots`` - the slots it currently holds.
+    * ``held_slots`` - every live slot it currently holds, including surplus.
+    * ``occupied_in_cap`` - the live slots below the current budget, the
+      occupancy the claim-time damper charges.
     * ``max_concurrent_per_key`` - the queue's stored budget, so a row
       reads as "3 of 4" without a second lookup, and ``NULL`` says the
       budget was cleared after the bucket materialised.
@@ -1238,6 +1250,7 @@ async def fetch_queue_partitions(
             QueuePartitionOccupancy(
                 partition_digest=str(r["partition_digest"]),
                 held_slots=int(r["held_slots"]),
+                occupied_in_cap=int(r["occupied_in_cap"]),
                 max_concurrent_per_key=(
                     None
                     if r["max_concurrent_per_key"] is None

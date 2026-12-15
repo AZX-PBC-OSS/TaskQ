@@ -3652,9 +3652,10 @@ def queues_partitions(
 
     One row per fairness-key partition with live worker-held leases: the
     digest its log lines carry (so a denial or a reconciliation event can be
-    traced to it), the slots it holds, and the queue's stored per-partition
-    budget. `-` in the budget column means the queue carries none, so the
-    partition is bounded only by the queue's own cap.
+    traced to it), every live slot it holds, the live slots below the current
+    budget (`in_cap`, the occupancy the claim damper charges), and the queue's
+    stored per-partition budget. `-` in the budget column means the queue
+    carries none, so the partition is bounded only by the queue's own cap.
 
     The population is the partitions holding work this instant, never every
     partition the queue has ever seen: an idle partition's bucket is reclaimed
@@ -3719,7 +3720,7 @@ def _print_queue_partitions(
         len("partition"),
         max(len(p.partition_digest[:QUEUE_PARTITION_DIGEST_LOG_CHARS]) for p in page.partitions),
     )
-    header = f"{'partition':{digest_width}}  held  max_per_key"
+    header = f"{'partition':{digest_width}}  held  in_cap  max_per_key"
     typer.echo(header)
     for partition in page.partitions:
         budget = (
@@ -3728,7 +3729,10 @@ def _print_queue_partitions(
             else str(partition.max_concurrent_per_key)
         )
         digest = partition.partition_digest[:QUEUE_PARTITION_DIGEST_LOG_CHARS]
-        typer.echo(f"{digest:{digest_width}}  {partition.held_slots:>4}  {budget}")
+        typer.echo(
+            f"{digest:{digest_width}}  {partition.held_slots:>4}  "
+            f"{partition.occupied_in_cap:>6}  {budget}"
+        )
     if page.next_after is not None:
         next_command = append_shell_option(
             f"taskq queues partitions {queue} --limit {limit} --after {page.next_after}",

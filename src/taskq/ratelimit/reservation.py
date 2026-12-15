@@ -344,12 +344,18 @@ WITH authority AS MATERIALIZED (
 authorized AS MATERIALIZED (
     -- $5 selects which stored budget the bucket is measured against: a queue
     -- cap against max_concurrent, a queue-partition bucket against
-    -- max_concurrent_per_key. A zero-slot drain is always authorized: a
-    -- retired bucket must be able to drain even after its cap was cleared,
-    -- its queue mode flipped to strict_fifo, or its queues row was deleted,
-    -- or the rows would outlive every write that could retire them.
-    SELECT $4::text IS NULL OR $2::int = 0 OR (
-        EXISTS (SELECT 1 FROM authority)
+    -- max_concurrent_per_key. A zero-slot drain is authorized after its cap
+    -- was cleared, its queue mode flipped to strict_fifo, or its queues row
+    -- was deleted. $6 narrows an admission-driven retirement drain to that
+    -- still-absent budget, so it cannot drain a replacement cap's new rows.
+    SELECT $4::text IS NULL OR (
+        $2::int = 0 AND (
+            NOT $6::bool
+            OR (SELECT a.max_concurrent_per_key FROM authority a) IS NULL
+        )
+    ) OR (
+        $2::int > 0
+        AND EXISTS (SELECT 1 FROM authority)
         AND (
             CASE WHEN $5::bool
                  THEN (SELECT a.max_concurrent_per_key FROM authority a)
@@ -616,6 +622,7 @@ class SlotSyncTarget:
     name: str
     slots: int
     keyed: bool = False
+    require_absent_partition_budget: bool = False
 
     @classmethod
     def of(cls, reservation: "ConcurrencyReservation") -> "SlotSyncTarget":
@@ -623,15 +630,25 @@ class SlotSyncTarget:
         return cls(name=reservation.name, slots=reservation.slots, keyed=reservation.keyed)
 
     @classmethod
-    def drained(cls, name: str) -> "SlotSyncTarget":
+    def drained(
+        cls, name: str, *, require_absent_partition_budget: bool = False
+    ) -> "SlotSyncTarget":
         """The target for a bucket whose cap was cleared: it keeps no slot.
 
         The explicit clear-to-unlimited path: no ``ConcurrencyReservation``
         can express it (``slots >= 1`` is a construction invariant), and the
         reconcile it feeds marks every row draining and deletes the free
         ones.
+
+        ``require_absent_partition_budget`` is the admission retirement fence:
+        drain only while the queue still has no partition budget. A replacement
+        budget makes the statement a stale no-op instead of draining its rows.
         """
-        return cls(name=name, slots=0)
+        return cls(
+            name=name,
+            slots=0,
+            require_absent_partition_budget=require_absent_partition_budget,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -1420,8 +1437,10 @@ async def sync_slots_with_conn(
 
     A *target* with ``slots=0`` drains its bucket (a cleared cap): every
     existing row is excess, so held rows are marked ``draining`` and free ones
-    leave. A drain is always authorized, whatever the stored budget became.
-    Empty *targets* mean no database work at all.
+    leave. A drain is authorized after the budget vanished, whatever its prior
+    value. ``require_absent_partition_budget`` additionally refuses the drain
+    when a replacement partition budget has appeared. Empty *targets* mean no
+    database work at all.
 
     "Free" / "held" use the same definition as the acquire CTE: a slot row
     with an EXPIRED lease is acquirable, hence deletable; rows with a live
@@ -1459,6 +1478,7 @@ async def sync_slots_with_conn(
             target.keyed,
             None if authority is None else authority[0],
             False if authority is None else authority[1],
+            target.require_absent_partition_budget,
         )
 
         inserted = sorted(int(i) for i in row["inserted"])

@@ -74,8 +74,9 @@ class _RecordingConn:
     async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
         self.statements.append(query)
         self.calls.append((query, args))
-        # The slot reconcile: one row, nothing inserted, deleted or held-back.
-        return [{"inserted": [], "deleted": [], "skipped_held": []}]
+        # The slot reconcile: one row, nothing inserted, deleted or held-back,
+        # and the queue-cap authority fence's verdict.
+        return [{"inserted": [], "deleted": [], "skipped_held": [], "authorized": True}]
 
 
 # ── ops tier ─────────────────────────────────────────────────────────────

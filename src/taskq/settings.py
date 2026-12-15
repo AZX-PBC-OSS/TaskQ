@@ -2366,7 +2366,8 @@ class WorkerSettings(TaskQSettings):
         default=15.0,
         ge=1.0,
         description="TASKQ_RESERVATION_SLOTS_INTERVAL (seconds). Period "
-        "between reservation-slot metrics sampling iterations.",
+        "between reservation-slot and tenant-partition metrics sampling "
+        "iterations.",
         validator=_finite_float,
     )
     queue_cap_refresh_interval: float = Field(

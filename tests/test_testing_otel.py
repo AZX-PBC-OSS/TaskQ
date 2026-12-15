@@ -88,7 +88,7 @@ def test_registry_covers_every_module_level_instrument() -> None:
         "counter": 34,
         "histogram": 6,
         "up_down_counter": 1,
-        "observable_gauge": 50,
+        "observable_gauge": 53,
     }
     assert sum(spec.attr is None for spec in _REGISTRY.values()) == 18
 

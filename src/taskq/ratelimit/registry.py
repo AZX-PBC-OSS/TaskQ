@@ -2036,9 +2036,9 @@ class RateLimitRegistry:
         - **Refused reconcile**: the budget is re-read from the database, the
           bucket is re-registered at the value it now holds, and the reconcile
           is retried once. A re-read that finds no budget retires the bucket:
-          a zero-slot drain (authorized whatever the stored budget became) so
-          the rows cannot outlive the budget, then the entry is dropped and the
-          job proceeds uncapped on that queue.
+          a zero-slot drain, fenced so a replacement budget cannot lose its
+          rows, then the entry is dropped and the job proceeds uncapped on
+          that queue.
         - **Refused twice**: a genuinely churning cap. The denial is priced as
           ordinary backoff rather than admitting past the budget the store
           refused, so the job re-pends and the next claim re-resolves against
@@ -2206,19 +2206,29 @@ class RateLimitRegistry:
                 record_partition_reconciliation(queue, "rejected")
                 if current is None:
                     # The budget is gone (cleared, strict-FIFO, or the queues row
-                    # deleted). Retire the bucket: a zero-slot drain is
-                    # authorized whatever the stored budget became, so its rows
-                    # cannot outlive the budget that owned them.
-                    await sync_slots_with_conn(conn, [SlotSyncTarget.drained(name)], schema=schema)
-                    record_partition_reconciliation(queue, "retired")
-                    logger.info(
-                        "queue-partition-budget-retired",
-                        queue=queue,
-                        partition_digest=queue_partition_digest(name),
-                        prior_slots=slots,
+                    # deleted). Drain only if it is still absent at the atomic
+                    # write: a replacement budget may have appeared since the
+                    # read, and its rows are not this retirement's to remove.
+                    drained = await sync_slots_with_conn(
+                        conn,
+                        [SlotSyncTarget.drained(name, require_absent_partition_budget=True)],
+                        schema=schema,
                     )
-                    self._retire_partition_reservation(name)
-                    return _PartitionReconcile.RETIRED
+                    if name not in drained.stale_buckets:
+                        record_partition_reconciliation(queue, "retired")
+                        logger.info(
+                            "queue-partition-budget-retired",
+                            queue=queue,
+                            partition_digest=queue_partition_digest(name),
+                            prior_slots=slots,
+                        )
+                        self._retire_partition_reservation(name)
+                        return _PartitionReconcile.RETIRED
+                    current = await read_queue_partition_cap(conn, queue, schema=schema)
+                    if current is None:
+                        # The budget changed again around the refused drain.
+                        # Retry rather than retiring without draining the rows.
+                        continue
                 logger.info(
                     "queue-partition-budget-changed",
                     queue=queue,

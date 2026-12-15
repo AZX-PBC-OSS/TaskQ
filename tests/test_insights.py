@@ -928,9 +928,10 @@ async def test_cron_ledger_includes_archived_fires(matrix: tuple[asyncpg.Connect
 #
 # One question, one queue: which fairness-key partitions are holding its
 # per-partition budget right now, and how much of it. The population is the
-# buckets that hold LIVE leases (the units the claim-time damper charges),
-# and the page boundary is a partition boundary - a page of N partitions
-# carries N complete counts, never a bucket sliced mid-way.
+# buckets that hold LIVE leases. Total holds include draining surplus;
+# occupied_in_cap is the count the claim-time damper charges. The page boundary
+# is a partition boundary - a page of N partitions carries N complete counts,
+# never a bucket sliced mid-way.
 
 
 async def _seed_partition_bucket(
@@ -1093,6 +1094,37 @@ async def test_queue_partitions_reports_cleared_and_never_set_budgets(
     assert [p.max_concurrent_per_key for p in retired.partitions] == [None]
     assert [p.held_slots for p in retired.partitions] == [2]
     assert [p.max_concurrent_per_key for p in unbudgeted.partitions] == [None]
+
+
+async def test_queue_partitions_distinguishes_held_surplus_from_in_cap_occupancy(
+    plain_env: tuple[asyncpg.Connection, str],
+) -> None:
+    """A live row above a shrunken cap still holds work, but it is not the
+    occupancy that suppresses another claim."""
+    conn, schema = plain_env
+    await _seed_partition_policy(conn, schema, queue="shrinking", cap=3)
+    bucket = await _seed_partition_bucket(
+        conn, schema, queue="shrinking", fairness_key="acme", held=3
+    )
+    await conn.execute(
+        f'UPDATE "{schema}".reservation_slots '
+        "SET lease_expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE bucket_name = $1 AND slot_index = 0",
+        bucket,
+    )
+    await conn.execute(
+        f'UPDATE "{schema}".reservation_slots SET draining = true '
+        "WHERE bucket_name = $1 AND slot_index >= 1",
+        bucket,
+    )
+    await _seed_partition_policy(conn, schema, queue="shrinking", cap=1)
+
+    page = await fetch_queue_partitions(conn, schema=schema, queue="shrinking")
+
+    assert len(page.partitions) == 1
+    partition = page.partitions[0]
+    assert partition.held_slots == 2, "the live surplus still counts as held work"
+    assert partition.occupied_in_cap == 0, "the expired in-cap row and live surplus are not load"
 
 
 class _NoStatementConn:

@@ -128,6 +128,8 @@ _QUEUE_PARTITION_ANOMALY_EVENTS = (
     "queue-partition-denied",
     "queue-partition-budget-changed",
     "queue-partition-budget-retired",
+    "queue-partitions-sampling-failed",
+    "queue-partitions-sampler-disabled",
 )
 
 

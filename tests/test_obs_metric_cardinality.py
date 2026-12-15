@@ -179,3 +179,61 @@ def test_partition_counters_label_only_the_queue_and_a_fixed_reason(
     assert [dict(p.attributes or {}) for p in reconciliations] == [  # type: ignore[attr-defined]
         {"queue": "invoices", "outcome": "shrunk"}
     ]
+
+
+# ── the queue-partition gauges ──────────────────────────────────────
+
+
+def test_partition_gauges_label_queues_only_and_keep_the_true_total_past_the_cap() -> None:
+    """The partition gauges are queue-keyed and queue-labelled, exactly like
+    the depth gauge: a partition's identity is a caller-controlled fairness
+    key, so it is never a dimension, and past the label cap the overflow is
+    one summed ``_other_`` observation so the reported total stays exact.
+
+    The failure this pins is one label away: a ``partition`` or ``bucket``
+    dimension would mint a time series per tenant on every worker restart, and
+    a per-queue ``_other_`` observation would report one queue's value as if
+    it were the fleet's.
+    """
+    cache = {
+        f"tenants_q_{index:03d}": obs_mod.QueuePartitionSample(
+            active_partitions=index, saturated_partitions=index, held_slots=2 * index
+        )
+        for index in range(otel_mod._MAX_QUEUE_LABEL_VALUES + 20)  # pyright: ignore[reportPrivateUsage]  # Why: the module's own label cap is the bound under assertion.
+    }
+    obs_mod.update_queue_partition_cache(cache)
+    try:
+        observed = {
+            "active": list(
+                otel_mod._observe_queue_partition_active_count(CallbackOptions())  # pyright: ignore[reportPrivateUsage]  # Why: the gauge callback is the exported projection under test.
+            ),
+            "saturated": list(
+                otel_mod._observe_queue_partition_saturated_count(CallbackOptions())  # pyright: ignore[reportPrivateUsage]
+            ),
+            "held": list(
+                otel_mod._observe_queue_partition_held_slots(CallbackOptions())  # pyright: ignore[reportPrivateUsage]
+            ),
+        }
+    finally:
+        obs_mod.update_queue_partition_cache({})
+
+    for name, observations in observed.items():
+        labels = [dict(observation.attributes or {}) for observation in observations]
+        assert all(set(label) == {"queue"} for label in labels), (
+            f"{name} gained a dimension beyond the queue: {labels[:3]}"
+        )
+        assert len(observations) == otel_mod._MAX_QUEUE_LABEL_VALUES + 1, (  # pyright: ignore[reportPrivateUsage]
+            f"{name} minted {len(observations)} series for {len(cache)} queues"
+        )
+        overflow = [
+            observation.value
+            for observation in observations
+            if dict(observation.attributes or {})["queue"] == otel_mod._QUEUE_LABEL_OVERFLOW  # pyright: ignore[reportPrivateUsage]
+        ]
+        assert overflow == [sum(range(20)) * (2 if name == "held" else 1)], (
+            f"{name}'s overflow series must carry the summed value of every collapsed "
+            f"queue; got {overflow!r}"
+        )
+    assert sum(o.value for o in observed["held"]) == sum(
+        sample.held_slots for sample in cache.values()
+    ), "the reported partition slot total must equal the fleet's, cap or not"

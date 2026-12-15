@@ -130,7 +130,7 @@
                     <code class="font-mono text-xs" title="{{ p.partition_digest }}">{{ p.partition_digest[:partition_digest_chars] }}</code>
                 </td>
                 <td class="px-4 py-2.5 text-xs text-slate-600 dark:text-slate-300">
-                    {{ p.held_slots }}{% if p.max_concurrent_per_key and p.held_slots >= p.max_concurrent_per_key %}
+                    {{ p.held_slots }}{% if p.max_concurrent_per_key and p.occupied_in_cap >= p.max_concurrent_per_key %}
                     <span class="ml-1 text-xs font-medium">(at cap)</span>{% endif %}
                 </td>
                 <td class="px-4 py-2.5 text-xs text-slate-600 dark:text-slate-400">

@@ -890,6 +890,73 @@ queue's growing backlog is never a capacity finding.
 
 ---
 
+## 17. A tenant's jobs are stuck or a queue's partitions look wrong
+
+### Symptom
+
+One tenant's (one `fairness_key`'s) jobs sit in `pending` while other tenants on
+the same queue drain fine, or `taskq.queue.partition_denials` climbs, or the
+`taskq.queue.partition_held_slots`/`partition_saturated_count` gauges show a
+queue fully spent by its tenants.
+
+### Cause
+
+The queue carries a per-partition concurrency budget (`queues.max_concurrent_per_key`)
+and that tenant is at it, or the tenant's jobs are being refused by a worker's
+tracked-partition guardrail. The two are different incidents and the counter's
+`reason` label separates them:
+
+- `reason="concurrency"`: the partition's budget is fully held by live jobs.
+  This is capacity, not a fault. The tenant's next rows are damped out of the
+  claim until a holder releases or its lease expires.
+- `reason="key_capacity"`: this worker is at `TASKQ_MAX_PARTITION_RESERVATIONS`
+  and had no idle partition to evict, so it refused a NEW partition. Only an
+  operator unblocks it (raise the guardrail or reduce active fairness-key
+  cardinality).
+
+### Diagnosis
+
+```bash
+taskq queues get <queue>
+taskq queues partitions <queue> --limit 50
+```
+
+The first shows the stored budget (`max_concurrent_per_key`) and the queue mode.
+The second lists the partitions holding slots now: a partition row at
+`in_cap == max_per_key` is the saturated tenant, and its digest matches the one
+on its `queue-partition-denied` log lines. `held` can exceed `in_cap` after a
+shrink because live surplus still finishes; only `in_cap` suppresses new
+claims. For the fleet view:
+
+- `taskq.queue.partition_active_count{queue}`: how many tenants hold slots.
+- `taskq.queue.partition_saturated_count{queue}`: how many are at their budget.
+- `taskq.queue.partition_held_slots{queue}`: how many slots they hold between
+  them.
+- `taskq.maintenance_leader.sweep_timeouts{sweep_name="queue_partitions"}`: the
+  leader's sampler failed, so those three gauges are absent until a later pass
+  completes (never a stale or partial count).
+
+Two warnings explain most misconfigurations: `queue-fairness-key-ignored-on-strict-fifo`
+means the queue is not `round_robin`, so fairness keys and any budget are inert,
+and `queue-round-robin-unkeyed-claims` means the producer sends no
+`fairness_key`, so every such row shares the single `__null__` partition and one
+budget binds them all.
+
+### Fix
+
+- Raise the budget: `taskq queues set-max-concurrent-per-key <queue> --max-concurrent-per-key N`
+  (or the Admin UI's capacity section). Existing holders finish; the partition
+  admits up to the new budget from the next admission on.
+- Remove it: the same command with `--clear`.
+- The budget only binds on `round_robin`: `taskq queues set-mode <queue> round_robin`
+  first, and clear the budget before switching back to `strict_fifo` (the write
+  refuses the switch while a budget is stored).
+
+See [rate-limiting.md: Per-partition concurrency budget](rate-limiting.md#per-partition-concurrency-budget)
+for the lifecycle and the identity rules.
+
+---
+
 ## See also
 
 - [ops.md](ops.md): operations & adoption guide: sizing, timeout policy, fan-out patterns, and the footgun index (the preventive counterpart of this page)

@@ -57,6 +57,21 @@ _LEADER_ONLY_GAUGES: tuple[tuple[str, str, str], ...] = (
     ("taskq.queue.paused", "_queue_paused_gauge", "1"),
     ("taskq.queue.paused_age_seconds", "_queue_paused_age_gauge", "s"),
     ("taskq.reservation.slots_used", "_reservation_slots_gauge", "1"),
+    (
+        "taskq.queue.partition_active_count",
+        "_queue_partition_active_gauge",
+        "1",
+    ),
+    (
+        "taskq.queue.partition_saturated_count",
+        "_queue_partition_saturated_gauge",
+        "1",
+    ),
+    (
+        "taskq.queue.partition_held_slots",
+        "_queue_partition_held_slots_gauge",
+        "1",
+    ),
     ("taskq.reservation.run_holds", "_run_reservations_gauge", "1"),
     (
         "taskq.reservation.oldest_reclaimable_run_hold_seconds",
@@ -93,6 +108,9 @@ _CALLBACKS: dict[str, str] = {
     "taskq.queue.paused": "_observe_queue_paused",
     "taskq.queue.paused_age_seconds": "_observe_queue_paused_age",
     "taskq.reservation.slots_used": "_observe_reservation_slots",
+    "taskq.queue.partition_active_count": "_observe_queue_partition_active_count",
+    "taskq.queue.partition_saturated_count": "_observe_queue_partition_saturated_count",
+    "taskq.queue.partition_held_slots": "_observe_queue_partition_held_slots",
     "taskq.reservation.run_holds": "_observe_run_reservations",
     "taskq.reservation.oldest_reclaimable_run_hold_seconds": (
         "_observe_oldest_reclaimable_run_hold"
@@ -181,6 +199,7 @@ def _reset_leader_caches() -> Iterator[None]:  # pyright: ignore[reportUnusedFun
     obs_mod.update_queue_paused_cache({})
     obs_mod.update_queue_paused_age_cache({})
     obs_mod.update_reservation_slots_cache({})
+    obs_mod.update_queue_partition_cache({})
     obs_mod.update_run_reservations_cache(live=0, reclaimable=0, oldest_reclaimable_age_seconds=0.0)
     obs_mod.update_stranded_jobs_cache({})
     obs_mod.update_dead_letter_cache(None, None)
@@ -203,6 +222,13 @@ async def test_leader_only_gauges_are_absent_after_demotion(
     obs_mod.update_queue_paused_cache({"default": 1})
     obs_mod.update_queue_paused_age_cache({"default": 45.0})
     obs_mod.update_reservation_slots_cache({"bucket_a": 3})
+    obs_mod.update_queue_partition_cache(
+        {
+            "bookings": obs_mod.QueuePartitionSample(
+                active_partitions=2, saturated_partitions=1, held_slots=5
+            )
+        }
+    )
     obs_mod.update_run_reservations_cache(
         live=2, reclaimable=1, oldest_reclaimable_age_seconds=45.0
     )
@@ -221,6 +247,9 @@ async def test_leader_only_gauges_are_absent_after_demotion(
     assert [p.value for p in _points(reader, "taskq.queue.paused")] == [1]
     assert [p.value for p in _points(reader, "taskq.queue.paused_age_seconds")] == [45.0]
     assert [p.value for p in _points(reader, "taskq.reservation.slots_used")] == [3]
+    assert [p.value for p in _points(reader, "taskq.queue.partition_active_count")] == [2]
+    assert [p.value for p in _points(reader, "taskq.queue.partition_saturated_count")] == [1]
+    assert [p.value for p in _points(reader, "taskq.queue.partition_held_slots")] == [5]
     assert sorted(p.value for p in _points(reader, "taskq.reservation.run_holds")) == [1, 2]
     assert [
         p.value for p in _points(reader, "taskq.reservation.oldest_reclaimable_run_hold_seconds")
@@ -475,6 +504,117 @@ async def test_maintenance_leader_cron_loop_fences_disabled_gauges_on_elected_at
     assert [
         p.value for p in _points(reader, "taskq.cron.failure_disabled_schedules")
     ] == expected_failure_disabled
+
+
+@pytest.mark.parametrize(
+    ("mid_pass_transition", "expected_values"),
+    [
+        ("renew", [2, 1, 5]),
+        ("demote", None),
+        ("demote_and_reelect", None),
+        ("demote_and_reelect_without_term", None),
+    ],
+    ids=[
+        "lease_renewal_publishes",
+        "demotion_suppresses",
+        "reelection_new_term_suppresses",
+        "reelection_without_term_suppresses",
+    ],
+)
+async def test_partition_sampler_fences_publication_on_leadership_term(
+    monkeypatch: pytest.MonkeyPatch,
+    mid_pass_transition: str,
+    expected_values: list[int] | None,
+) -> None:
+    """A partition sample completed after demotion must stay unpublished.
+
+    A routine renewal keeps the same election timestamp and may publish. A
+    demotion, including one followed by a new term before the read completes,
+    must leave all three gauges absent after ``_demote`` cleared them.
+    """
+    from datetime import UTC, datetime, timedelta
+
+    from taskq.settings import WorkerSettings
+    from taskq.worker import _leader_sweeps
+    from taskq.worker._leader_sweeps import SweepContext, _queue_partition_gauges_loop
+    from taskq.worker.deps import LeaderTerm
+
+    reader = _isolated_leader_gauges(monkeypatch)
+    initial_elected_at = datetime(2026, 6, 1, 11, 55, tzinfo=UTC)
+    loop_now = asyncio.get_running_loop().time()
+    settings = WorkerSettings.load_from_dict(
+        {"pg_dsn": "postgresql://taskq:taskq@localhost:5432/taskq"},
+        validate=False,
+    )
+    is_leader = LeaderFlag()
+    is_leader.set()
+    deps = stub_deps(
+        SimpleNamespace(
+            liveness=LoopLiveness(),
+            is_leader=is_leader,
+            leader_conn=None,
+            owns_leader_conn=False,
+            settings=settings,
+        ),
+        term=(
+            None
+            if mid_pass_transition == "demote_and_reelect_without_term"
+            else LeaderTerm(elected_at=initial_elected_at, trusted_until=loop_now + 60.0)
+        ),
+    )
+    backend = cast(Backend, SimpleNamespace())
+    leader = MaintenanceLeader(deps, new_uuid(), backend, clock=SystemClock())
+    ctx = SweepContext(
+        deps=deps,
+        backend=backend,
+        clock=SystemClock(),
+        worker_id=new_uuid(),
+    )
+    shutdown = asyncio.Event()
+
+    async def complete_pass_after_transition(
+        _ctx: SweepContext, _sql: str, *, shutdown: asyncio.Event | None = None
+    ) -> dict[str, obs_mod.QueuePartitionSample]:
+        if mid_pass_transition == "renew":
+            deps.leader_term = LeaderTerm(
+                elected_at=initial_elected_at,
+                trusted_until=asyncio.get_running_loop().time() + 120.0,
+            )
+        else:
+            leader._demote()  # pyright: ignore[reportPrivateUsage]  # Why: exercising the real synchronous demotion path mid-pass.
+            if mid_pass_transition == "demote_and_reelect":
+                deps.lead(
+                    LeaderTerm(
+                        elected_at=initial_elected_at + timedelta(seconds=10),
+                        trusted_until=asyncio.get_running_loop().time() + 120.0,
+                    )
+                )
+            elif mid_pass_transition == "demote_and_reelect_without_term":
+                # An embedder may drive the flag directly without a LeaderTerm.
+                is_leader.set()
+        assert shutdown is not None
+        shutdown.set()
+        return {
+            "bookings": obs_mod.QueuePartitionSample(
+                active_partitions=2, saturated_partitions=1, held_slots=5
+            )
+        }
+
+    monkeypatch.setattr(
+        _leader_sweeps, "_queue_partition_load_sample", complete_pass_after_transition
+    )
+
+    await asyncio.wait_for(_queue_partition_gauges_loop(ctx, shutdown), timeout=5.0)
+
+    names = (
+        "taskq.queue.partition_active_count",
+        "taskq.queue.partition_saturated_count",
+        "taskq.queue.partition_held_slots",
+    )
+    actual = [[point.value for point in _points(reader, name)] for name in names]
+    assert actual == (
+        [[], [], []] if expected_values is None else [[value] for value in expected_values]
+    )
 
 
 @pytest.mark.asyncio

@@ -889,6 +889,7 @@ async def test_a_stale_retirement_cannot_unregister_a_replacement_budget(
         )
         replacement_task: asyncio.Task[list[Any]] | None = None
         replacement_handles: list[Any] = []
+        stale_handles: list[Any] = []
         try:
             await asyncio.wait_for(retirement_draining.wait(), timeout=5)
 
@@ -910,13 +911,16 @@ async def test_a_stale_retirement_cannot_unregister_a_replacement_budget(
 
             allow_retirement_drain.set()
             with suppress(ReservationUnavailable):
-                await asyncio.wait_for(stale_task, timeout=5)
-            replacement_handles = await asyncio.wait_for(replacement_task, timeout=5)
+                stale_handles = await asyncio.wait_for(stale_task, timeout=5)
+            with suppress(ReservationUnavailable):
+                replacement_handles = await asyncio.wait_for(replacement_task, timeout=5)
 
-            assert len(replacement_handles) == 1, (
-                "the replacement budget was reconciled, so its admission must acquire "
-                "a slot rather than finding its registration removed and skipping it"
+            assert len(stale_handles) + len(replacement_handles) == 1, (
+                "the replacement budget was reconciled, so exactly one competing "
+                "admission must acquire its slot rather than finding the registration "
+                "removed or its rows drained"
             )
+            assert registry.has_reservation(queue_partition_bucket_name(queue, "t"))
         finally:
             allow_retirement_drain.set()
             for task in (stale_task, replacement_task):
@@ -926,7 +930,119 @@ async def test_a_stale_retirement_cannot_unregister_a_replacement_budget(
                 *(task for task in (stale_task, replacement_task) if task is not None),
                 return_exceptions=True,
             )
-            await _release(replacement_handles)
+            await _release([*stale_handles, *replacement_handles])
+
+
+async def test_a_stale_retirement_cannot_drain_a_replacement_workers_budget(
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stale worker must not drain rows a peer created for a replacement cap.
+
+    The clear and re-cap are separate operator writes. The replacement worker
+    materializes and holds one of its two new slots before the stale worker's
+    retirement drain runs; the other slot must remain available.
+    """
+    schema = module_pg_schema.schema_name
+    queue = _unique_queue("part_recap_fleet")
+    await _create_queue(clean_pg_conn, schema, queue, budget=3)
+    settings = _settings(module_pg_schema.pg_dsn, schema)
+
+    async with _pool(module_pg_schema.pg_dsn) as pool:
+        stale_registry = RateLimitRegistry()
+        _publish(stale_registry, queue, 3)
+        initial_job, wid = await _job_row(clean_pg_conn, schema, queue)
+        initial = await _acquire(
+            stale_registry,
+            pool=pool,
+            settings=settings,
+            queue=queue,
+            fairness_key="t",
+            job_id=initial_job,
+            worker_id=wid,
+        )
+        await _release(initial)
+
+        retirement_draining = asyncio.Event()
+        allow_retirement_drain = asyncio.Event()
+        registry_module = importlib.import_module("taskq.ratelimit.registry")
+        real_sync = registry_module.sync_slots_with_conn
+
+        async def staged_sync(conn: Any, targets: list[Any], *, schema: str) -> Any:
+            target = next(iter(targets))
+            if target.slots == 0:
+                retirement_draining.set()
+                await allow_retirement_drain.wait()
+            return await real_sync(conn, [target], schema=schema)
+
+        monkeypatch.setattr(registry_module, "sync_slots_with_conn", staged_sync)
+        await _set_budget(clean_pg_conn, schema, queue, None)
+        _publish(stale_registry, queue, 2)
+        stale_job, wid = await _job_row(clean_pg_conn, schema, queue)
+        stale_task = asyncio.create_task(
+            _acquire(
+                stale_registry,
+                pool=pool,
+                settings=settings,
+                queue=queue,
+                fairness_key="t",
+                job_id=stale_job,
+                worker_id=wid,
+            )
+        )
+        replacement_handles: list[Any] = []
+        stale_handles: list[Any] = []
+        try:
+            await asyncio.wait_for(retirement_draining.wait(), timeout=5)
+
+            await _set_budget(clean_pg_conn, schema, queue, 2)
+            replacement_registry = RateLimitRegistry()
+            _publish(replacement_registry, queue, 2)
+            replacement_job, wid = await _job_row(clean_pg_conn, schema, queue)
+            replacement_handles = await _acquire(
+                replacement_registry,
+                pool=pool,
+                settings=settings,
+                queue=queue,
+                fairness_key="t",
+                job_id=replacement_job,
+                worker_id=wid,
+            )
+            assert len(replacement_handles) == 1
+
+            allow_retirement_drain.set()
+            stale_handles = await asyncio.wait_for(stale_task, timeout=5)
+            bucket = queue_partition_bucket_name(queue, "t")
+            rows = await _bucket_rows(clean_pg_conn, schema, bucket)
+            assert len(rows) == 2
+            assert not any(row["draining"] for row in rows), (
+                "the stale retirement must leave the replacement budget's rows "
+                "acquirable rather than deleting or draining them"
+            )
+            await _release(stale_handles)
+            stale_handles = []
+
+            second_job, wid = await _job_row(clean_pg_conn, schema, queue)
+            replacement_handles += await _acquire(
+                replacement_registry,
+                pool=pool,
+                settings=settings,
+                queue=queue,
+                fairness_key="t",
+                job_id=second_job,
+                worker_id=wid,
+            )
+            assert len(replacement_handles) == 2, (
+                "the replacement budget's second slot must survive the stale "
+                "worker's retirement drain"
+            )
+        finally:
+            allow_retirement_drain.set()
+            if not stale_task.done():
+                stale_task.cancel()
+            await asyncio.gather(stale_task, return_exceptions=True)
+            await _release([*stale_handles, *replacement_handles])
 
 
 # ── reclamation and heal ──────────────────────────────────────────────
