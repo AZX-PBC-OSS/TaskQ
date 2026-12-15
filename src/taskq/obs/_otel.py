@@ -2110,10 +2110,10 @@ def update_queue_utilization_cache(data: dict[str, float]) -> None:
     scaling operator reads it straight off the scrape instead of
     recomputing it client-side (the computation needs ``actor_config``,
     a table the scraper does not have). A queue whose effective capacity
-    is zero reports no utilization series — the insights row's NULL, the
-    starvation shape the depth + live_workers pair (and
-    ``taskq.jobs.stranded``) already expose; a frozen zero there would
-    read as "idle", the opposite of the truth.
+    is zero reports no utilization series — the insights row's NULL.
+    That can mean starvation or uncapped actors, so the depth,
+    live-worker, stranded, and actor-config facts must distinguish them;
+    a frozen zero would read as "idle", the opposite of the truth.
     """
     global _queue_utilization_cache
     _queue_utilization_cache = dict(data)
@@ -2132,8 +2132,8 @@ _queue_utilization_gauge = _module_observable_gauge(
         "taskq.queue.depth and taskq.queue.live_workers (same cap: the "
         f"largest _MAX_QUEUE_LABEL_VALUES queues keep their own series; the "
         f"rest collapse onto one '{_QUEUE_LABEL_OVERFLOW}' series). > 1 is "
-        "a starved queue; depth > 0 with NO series here is the "
-        "zero-effective-capacity starvation shape."
+        "a starved queue; depth > 0 with NO series here means zero effective "
+        "capacity, which can be starvation or an uncapped fleet, never a measured zero."
     ),
     unit="1",
     callbacks=[_observe_queue_utilization],

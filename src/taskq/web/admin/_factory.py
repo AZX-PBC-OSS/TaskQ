@@ -57,6 +57,7 @@ from taskq.web.admin._error_handling import (
     install_admin_error_handlers,
     uninstall_admin_error_handlers,
 )
+from taskq.web.admin._fleet_memo import FleetSnapshotMemo
 from taskq.web.admin._pool_backend import (
     AdminMutationBackend,
     AdminReadBackend,
@@ -66,6 +67,7 @@ from taskq.web.admin._state import (
     _ADMIN_STATE_ATTRS,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical key inventory this module's setup/teardown pair writes and deletes.
     admin_pool_ready,
     dedicated_stream_pool,
+    is_namespaced_admin_state,
     resolve_live_admin_acquire_timeout,
     resolve_live_backend,
     resolve_live_pg_pool,
@@ -389,18 +391,20 @@ _CACHES_NOT_PUBLISHED: str = (
 def _app_caches_dependency(
     clock_offset: _DbClockOffset,
     health_cache: _RedisHealthCache,
+    fleet_snapshot_memo: FleetSnapshotMemo,
     workflows_enabled: bool,
 ) -> Callable[..., Awaitable[None]]:
     """Build the router-level dependency that scopes one app's UI caches.
 
     It publishes the active bundle's cache instances on the request, so every
     route - the DLQ bulk POSTs included - resolves the exact objects the Jinja
-    ``time_ago`` filter and the mode badge read. Repeated ``setup_admin_state``
-    calls may rebuild those objects under an already-included router, so the
-    published pair takes precedence; legacy manual wiring has no published pair
-    and uses the constructing bundle's objects. Read methods then keep the clock
-    offset fresh for the (synchronous) filter; the Redis verdict is resolved on
-    demand where it is rendered.
+    ``time_ago`` filter, the mode badge, and the fleet snapshot read. Repeated
+    ``setup_admin_state`` calls may rebuild those objects under an
+    already-included router, so the published set takes precedence; legacy
+    manual wiring has no published set and uses the constructing bundle's
+    objects. Read methods then keep the clock offset fresh for the
+    (synchronous) filter; the Redis verdict is resolved on demand where it is
+    rendered, and the fleet memo is reused where a snapshot is taken.
 
     Mutation responses are redirects, JSON, or the timestamp-free error page,
     so they need no clock offset - except the two DLQ bulk POST routes, which
@@ -437,8 +441,21 @@ def _app_caches_dependency(
         request_health = (
             published_health if isinstance(published_health, _RedisHealthCache) else health_cache
         )
+        published_memo: Any = getattr(request.app.state, "taskq_fleet_snapshot_memo", None)
+        if isinstance(published_memo, FleetSnapshotMemo):
+            request_memo = published_memo
+        elif is_namespaced_admin_state(request.app.state):
+            # Once TaskQ state is installed, its lifecycle-owned memo is
+            # authoritative. A missing one must fail the fleet route closed
+            # rather than resurrecting the captured bundle fallback.
+            request_memo = None
+        else:
+            # Legacy manual wiring publishes no TaskQ namespaced state at all;
+            # its bundle remains the owner of the memo shared by its requests.
+            request_memo = fleet_snapshot_memo
         request.state.taskq_db_clock_offset = request_offset
         request.state.taskq_redis_health_cache = request_health
+        request.state.taskq_fleet_snapshot_memo = request_memo
         if pool is None or request.method not in {"GET", "HEAD"}:
             return
         await refresh_db_clock_offset(request_offset, pool)
@@ -471,6 +488,20 @@ def get_realtime_health_cache(request: Request) -> _RedisHealthCache:
     if not isinstance(cache, _RedisHealthCache):
         raise RuntimeError(_CACHES_NOT_PUBLISHED)
     return cache
+
+
+def get_fleet_snapshot_memo(request: Request) -> FleetSnapshotMemo:
+    """Dependency: this app's fleet snapshot memo, published by the router.
+
+    Fail-closed on purpose: a route that reached this without the router-level
+    cache dependency would build a memo no other request shares (so every view
+    would run its own six-read snapshot) and that no lifespan owns. The
+    published instance is the one ``teardown_admin_state`` invalidates.
+    """
+    memo = getattr(request.state, "taskq_fleet_snapshot_memo", None)
+    if not isinstance(memo, FleetSnapshotMemo):
+        raise RuntimeError(_CACHES_NOT_PUBLISHED)
+    return memo
 
 
 def get_backend(request: Request) -> AdminMutationBackend | None:
@@ -1105,11 +1136,16 @@ class AdminBundle:
     # bundle rebuild, whose already-mounted router must remain resolvable.
     index_route_name: str
     # The bundle's per-app UI caches. The Jinja `time_ago` filter renders
-    # against `db_clock_offset`, and the mode badge's 5 s Redis verdict lives
-    # in `redis_health_cache`; both are scoped to this bundle so two admin
-    # apps in one process never share a measurement or a failure.
+    # against `db_clock_offset`, the mode badge's 5 s Redis verdict lives in
+    # `redis_health_cache`, and the fleet snapshot's 5 s single-flight document
+    # cache is `fleet_snapshot_memo`; all three are scoped to this bundle so two
+    # admin apps in one process never share a measurement, a failure, or a
+    # snapshot. `setup_admin_state` publishes them and `teardown_admin_state`
+    # invalidates them, so nothing measured in one lifespan survives into the
+    # next.
     db_clock_offset: _DbClockOffset
     redis_health_cache: _RedisHealthCache
+    fleet_snapshot_memo: FleetSnapshotMemo
     # The resolved workflow surface switch (an explicit enable_workflows wins
     # over settings.admin_ui_workflows_enabled). Every workflow consumer reads
     # it: the router's route modules at registration, and the pages as the
@@ -1715,6 +1751,14 @@ def setup_admin_state(
     app.state.taskq_base_path = bundle.base_path
     app.state.taskq_db_clock_offset = bundle.db_clock_offset
     app.state.taskq_redis_health_cache = bundle.redis_health_cache
+    retired_fleet_memo: Any = getattr(app.state, "taskq_fleet_snapshot_memo", None)
+    if isinstance(retired_fleet_memo, FleetSnapshotMemo) and (
+        retired_fleet_memo is not bundle.fleet_snapshot_memo
+    ):
+        # The mounted router retains its original dependency closure. Retire the
+        # replaced memo explicitly so its entries do not pin the old pool there.
+        retired_fleet_memo.invalidate()
+    app.state.taskq_fleet_snapshot_memo = bundle.fleet_snapshot_memo
     app.state.taskq_rate_limit_registry = (
         bundle.rate_limit_registry if bundle.rate_limit_registry is not None else _rl_singleton
     )
@@ -1742,11 +1786,12 @@ def teardown_admin_state(app: HostApplication) -> None:
 
     The shutdown-boundary counterpart of :func:`setup_admin_state`: every
     present attribute in the admin's canonical ``app.state`` inventory is
-    deleted, the per-app clock and Redis caches are invalidated first (so a
-    request or a bundle still holding one cannot serve a measurement from the
-    lifespan that just ended), and the admin's exception handlers are
-    uninstalled, restoring the host's own dispatch table. Un-namespaced
-    ``app.state`` attributes are never touched.
+    deleted, the per-app caches (the clock offset, the Redis health verdict, the
+    fleet snapshot memo) are invalidated first (so a request or a bundle still
+    holding one cannot serve a measurement, or a snapshot, from the lifespan
+    that just ended), and the admin's exception handlers are uninstalled,
+    returning the host's own dispatch table. Un-namespaced ``app.state``
+    attributes are never touched.
 
     It never closes a pool, client, backend, or Redis handle: those belong to
     the host, which closes them itself (``taskq ui serve`` closes its pool and
@@ -1764,6 +1809,9 @@ def teardown_admin_state(app: HostApplication) -> None:
     health_cache: Any = getattr(app.state, "taskq_redis_health_cache", None)
     if isinstance(health_cache, _RedisHealthCache):
         health_cache.invalidate()
+    fleet_memo: Any = getattr(app.state, "taskq_fleet_snapshot_memo", None)
+    if isinstance(fleet_memo, FleetSnapshotMemo):
+        fleet_memo.invalidate()
     # Before deleting the record it needs: uninstall reads the installation
     # from app.state to know which slots it may restore.
     uninstall_admin_error_handlers(app)
@@ -2245,6 +2293,9 @@ def create_router(
     )
     clock_offset = _DbClockOffset()
     health_cache = _RedisHealthCache()
+    # One memo per bundle, like the two caches above: a snapshot is a per-app
+    # measurement, and its entries hold the pool they were read through.
+    fleet_snapshot_memo = FleetSnapshotMemo(clock=time.monotonic)
     env.globals["base_path"] = base_path  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; str is valid.
     env.globals["workflows_enabled"] = workflows_enabled  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; bool is valid.
     poll_interval_ms = int(resolved_settings.admin_ui_polling_interval_seconds * 1000)
@@ -2299,7 +2350,11 @@ def create_router(
         # dependency-free routes below, the spliced entries never run for
         # ``/static/*`` or the bare-prefix redirect.
         *host_dependencies,
-        Depends(_app_caches_dependency(clock_offset, health_cache, workflows_enabled)),
+        Depends(
+            _app_caches_dependency(
+                clock_offset, health_cache, fleet_snapshot_memo, workflows_enabled
+            )
+        ),
     ]
 
     # Built without dependencies on purpose: FastAPI snapshots the router's
@@ -2431,6 +2486,7 @@ def create_router(
         index_route_name=index_route_name,
         db_clock_offset=clock_offset,
         redis_health_cache=health_cache,
+        fleet_snapshot_memo=fleet_snapshot_memo,
         backend=backend,
         rate_limit_registry=rate_limit_registry,
         actor_fire_policies=actor_fire_policies,

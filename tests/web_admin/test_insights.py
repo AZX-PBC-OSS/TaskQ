@@ -1,4 +1,4 @@
-# Why: schema is a fixture-derived test identifier, not user input; every value is $-bound.
+# ruff: noqa: S608  # Why: schema is a fixture-derived test identifier, not user input; every value is $-bound.
 """The ``/insights`` admin page against real containers, both storage modes.
 
 The page renders the already-merged :mod:`taskq.insights` surfaces — the
@@ -592,3 +592,233 @@ def test_insights_route_is_behind_the_auth_dependency(
     client = make_app(auth_dependency=deny_auth)
     response = client.get("/insights")  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
     assert response.status_code == 401  # pyright: ignore[reportUnknownVariableType]
+
+
+# ── The queue page ceiling: uncapped insights against the bounded snapshot ──
+#
+# One deliberate shape proves the pair of claims at once. The fleet's queue page
+# (the status census the /api/fleet snapshot carries) is bounded at the insights
+# layer's 200-queue ceiling and ranks paused queues first; the /insights imbalance
+# table reads the uncapped per-queue facts with no ceiling at all. A fleet larger
+# than the ceiling, whose paused, stalled, and uncapped-actor queues sort past it,
+# therefore has to render every one of those verdicts on /insights while the
+# snapshot's page drops all but the paused one (which its ranking lifts to the
+# front).
+
+_BULK_QUEUES = 202
+_PAGE_CEILING = 200
+
+_PAUSED = 'data-verdict="paused"'
+_PROMOTION_STALLED = 'data-verdict="promotion-stalled"'
+
+
+async def _seed_queue_page_ceiling_fleet(conn: asyncpg.Connection, schema: str) -> None:
+    """A healthy fleet past the ceiling, plus the three queues that sort after it.
+
+    * ``page_q_000`` .. ``page_q_201``: one live worker subscribed to every one
+      of them, one capped actor each, one due job each, so every bulk queue is
+      balanced (utilization 0.25) and earns no badge.
+    * ``zz_paused_q``: paused, with due work and no live subscriber: unservable
+      if the pause did not suppress the capacity fault.
+    * ``zz_stalled_q``: a live worker and a cap, with a scheduled row whose due
+      time passed 400 s ago: a promotion stall.
+    * ``zz_uncapped_q``: a live worker and due work served by an actor with no
+      cap, so its utilization is undefined: an uncapped queue, never unservable.
+    """
+    await conn.execute(
+        f"""INSERT INTO {schema}.actor_config (actor, max_concurrent, max_pending, queue)
+            SELECT 'page_a_' || lpad(g::text, 3, '0'), 4, NULL,
+                   'page_q_' || lpad((g - 1)::text, 3, '0')
+            FROM generate_series(1, $1) g""",
+        _BULK_QUEUES,
+    )
+    await conn.execute(
+        f"""INSERT INTO {schema}.jobs (
+                id, actor, queue, payload, max_attempts, retry_kind, status, scheduled_at
+            )
+            SELECT gen_random_uuid(), 'page_a_' || lpad(g::text, 3, '0'),
+                   'page_q_' || lpad((g - 1)::text, 3, '0'),
+                   '{{"v": 1}}'::jsonb, 3, 'transient', 'pending'::{schema}.job_status,
+                   statement_timestamp() - interval '600 seconds'
+            FROM generate_series(1, $1) g""",
+        _BULK_QUEUES,
+    )
+    subscribed = [f"page_q_{index:03d}" for index in range(_BULK_QUEUES)]
+    subscribed += ["zz_stalled_q", "zz_uncapped_q"]
+
+    await _seed_config(conn, schema, actor="zz_paused_a", queue="zz_paused_q", max_concurrent=4)
+    for _ in range(2):
+        await _seed_active_job(
+            conn,
+            schema,
+            queue="zz_paused_q",
+            actor="zz_paused_a",
+            status="pending",
+            scheduled_age_s=600.0,
+        )
+    await conn.execute(
+        f"""INSERT INTO {schema}.queues (name, paused_at)
+            VALUES ('zz_paused_q', statement_timestamp() - interval '30 minutes')"""
+    )
+
+    await _seed_config(conn, schema, actor="zz_stalled_a", queue="zz_stalled_q", max_concurrent=4)
+    await _seed_active_job(
+        conn,
+        schema,
+        queue="zz_stalled_q",
+        actor="zz_stalled_a",
+        status="scheduled",
+        scheduled_age_s=400.0,
+    )
+
+    await _seed_config(
+        conn, schema, actor="zz_uncapped_a", queue="zz_uncapped_q", max_concurrent=None
+    )
+    for _ in range(3):
+        await _seed_active_job(
+            conn,
+            schema,
+            queue="zz_uncapped_q",
+            actor="zz_uncapped_a",
+            status="pending",
+            scheduled_age_s=600.0,
+        )
+
+    await conn.execute(
+        f"""INSERT INTO {schema}.workers (id, hostname, pid, queues, started_at, last_seen_at)
+            VALUES (gen_random_uuid(), 'ceiling-host', 4242, $1,
+                    statement_timestamp() - interval '1 hour',
+                    statement_timestamp() - interval '5 seconds')""",
+        subscribed,
+    )
+
+
+@pytest.fixture(scope="module")
+async def ceiling_lab(plain_dsn: str) -> AsyncIterator[_Mounted]:
+    """One migrated plain-PostgreSQL schema holding the ceiling fleet.
+
+    Plain PostgreSQL only: the ceiling is a property of the bounded read and its
+    ranking, not of the storage engine, and the hypertable matrix above already
+    proves both engines answer the same aggregates.
+    """
+    mp = pytest.MonkeyPatch()
+    mp.setenv("TASKQ_ENVIRONMENT", "dev")
+    mp.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
+    schema = f"insdash_ceiling_{new_uuid().hex[:10]}"
+    pool: asyncpg.Pool | None = None
+    try:
+        setup_conn = await asyncpg.connect(plain_dsn)
+        try:
+            await _migrate(setup_conn, schema)
+            await _seed_queue_page_ceiling_fleet(setup_conn, schema)
+        finally:
+            await setup_conn.close()
+        pool = await asyncpg.create_pool(plain_dsn, min_size=1, max_size=1)
+        yield _mount(pool, schema)
+    finally:
+        if pool is not None:
+            await pool.close()
+        cleanup_conn = await asyncpg.connect(plain_dsn)
+        try:
+            await cleanup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup_conn.close()
+        mp.undo()
+
+
+async def test_insights_renders_the_verdicts_of_queues_past_the_page_ceiling(
+    ceiling_lab: _Mounted,
+) -> None:
+    """``/insights`` is uncapped: queues past the fleet page's 200-row ceiling
+    still render, each with the verdict its own facts earn."""
+    html = await _html(ceiling_lab)
+
+    # The paused queue beyond the ceiling: its pause suppresses the capacity
+    # fault its zero live workers would otherwise earn.
+    paused_rows = [row for row in _rows_containing(html, "zz_paused_q") if _PAUSED in row]
+    assert paused_rows, "a paused queue past the page ceiling must render its pause"
+    for row in paused_rows:
+        assert _UNSERVABLE not in row, "a paused queue's depth is expected, never unservable"
+        assert _OVER_CAPACITY not in row
+
+    # The stalled queue beyond the ceiling: due scheduled work the promotion
+    # sweep has not picked up.
+    stalled_rows = [
+        row for row in _rows_containing(html, "zz_stalled_q") if _PROMOTION_STALLED in row
+    ]
+    assert stalled_rows, "a promotion stall past the page ceiling must render its verdict"
+
+    # The uncapped-actor queue: unbounded, which is not the same as unservable.
+    uncapped_rows = _rows_containing(html, "zz_uncapped_q")
+    assert uncapped_rows, "an uncapped queue with due work must still render"
+    for row in uncapped_rows:
+        assert "data-verdict" not in row, (
+            "a queue served by an uncapped actor is unbounded, never unservable"
+        )
+
+    # And the far end of the fleet renders too: the table is uncapped, not a page.
+    assert _rows_containing(html, "page_q_201"), (
+        "the last bulk queue must render: the imbalance table is uncapped"
+    )
+
+
+async def test_the_fleet_endpoint_carries_the_bounded_queue_page(
+    ceiling_lab: _Mounted,
+) -> None:
+    """``/api/fleet`` answers the bounded page: exactly the ceiling's worth of
+    queues, the truncation flag, and only the paused queue of the three that
+    sort past it."""
+    response = await _get(ceiling_lab, "/admin/api/fleet")
+    assert response.status_code == 200, response.text[:400]
+    body = response.json()
+
+    assert body["window"] == "24h"
+    assert body["queues_truncated"] is True
+    assert len(body["queues"]) == _PAGE_CEILING
+    names = [queue["queue"] for queue in body["queues"]]
+    assert names[0] == "zz_paused_q", "the census ranks paused queues ahead of the page cut"
+    assert "zz_stalled_q" not in names
+    assert "zz_uncapped_q" not in names
+
+    paused = body["queues"][0]
+    assert paused["verdicts"] == ["paused"]
+    assert paused["paused_age_s"] >= 1800.0
+    assert paused["live_workers"] == 0
+    assert paused["actor_capacity"] == 4
+    assert paused["effective_capacity"] == 0
+    assert paused["utilization"] is None, "no capacity serves it, so the ratio is undefined"
+    assert paused["clean_latency"] == {
+        "count": 0,
+        "p50_s": None,
+        "p95_s": None,
+        "max_s": None,
+    }
+    assert body["claim_latency"]["worst_clean_p95_s"] is None
+    assert body["claim_latency"]["clean_count"] == 0
+    assert body["dead_letters"]["open_count"] == 0
+    assert body["dead_letters"]["depth_capped"] is False
+    assert body["dead_letters"]["oldest_open_at"] is None
+
+
+async def test_the_snapshot_statement_timeout_is_transaction_local(
+    ceiling_lab: _Mounted,
+) -> None:
+    """The per-statement bound applies inside each read's own transaction and is
+    gone afterwards: the checkout the fleet used must not carry a 2 s timeout
+    into whatever borrows it next.
+
+    The fixture's pool holds exactly one connection, so the value read before and
+    after the request comes from the same physical session that served it.
+    """
+    pool = ceiling_lab.app.state.taskq_pg_pool
+    assert pool.get_max_size() == 1
+    async with pool.acquire() as conn:
+        before = await conn.fetchval("SHOW statement_timeout")
+
+    response = await _get(ceiling_lab, "/admin/api/fleet")
+    assert response.status_code == 200
+
+    async with pool.acquire() as conn:
+        after = await conn.fetchval("SHOW statement_timeout")
+        assert after == before, "SET LOCAL must not leak past the transaction"
+        assert after != "2s", "the snapshot's 2000ms bound must not become the session default"

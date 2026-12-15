@@ -69,6 +69,7 @@ _ADMIN_STATE_ATTRS: tuple[str, ...] = (
     "taskq_client",
     "taskq_db_clock_offset",
     "taskq_exception_handlers",
+    "taskq_fleet_snapshot_memo",
     "taskq_listen_budget",
     "taskq_pg_pool",
     "taskq_pool_backend",

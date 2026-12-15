@@ -5,6 +5,7 @@ import contextlib
 import os
 import subprocess
 import sys
+import time
 from collections.abc import Callable
 from datetime import timedelta
 from pathlib import Path
@@ -35,6 +36,7 @@ from taskq.web.admin import (
     setup_admin_state,
     validate_csrf,
 )
+from taskq.web.admin._fleet_memo import FleetSnapshotMemo
 from tests._sse_asgi import open_sse_stream, settled_sse_shutdown_watcher
 
 from . import (
@@ -960,6 +962,7 @@ def _clock_offset_probe_app(stub_pool: _StubPool, offset: Any) -> Any:
     caches = _factory_mod._app_caches_dependency(  # pyright: ignore[reportPrivateUsage]  # Why: the dependency factory is the seam the router installs.
         offset,
         _factory_mod._RedisHealthCache(),  # pyright: ignore[reportPrivateUsage]  # Why: as above.
+        FleetSnapshotMemo(clock=time.monotonic),
         True,
     )
     router = APIRouter(dependencies=[Depends(caches)])

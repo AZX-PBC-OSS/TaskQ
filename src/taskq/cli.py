@@ -85,6 +85,11 @@ from taskq._text import (
     append_shell_option,
     bounded_line,
 )
+from taskq._verdicts import (  # pyright: ignore[reportPrivateUsage]  # Why: the CLI and both admin fleet views deliberately share one driver-free verdict contract.
+    OVER_CAPACITY,
+    UNSERVABLE,
+    queue_verdicts,
+)
 from taskq.actor import ActorRef
 from taskq.actor_config import CAPACITY_FIELDS
 from taskq.actor_config_ops import (
@@ -4203,12 +4208,23 @@ async def _insights_balance(conn: Any, *, schema: str, queue: str | None) -> Non
     table: list[list[str]] = []
     for r in rows:
         utilization = r["utilization"]
+        verdicts = queue_verdicts(
+            paused_at=r["paused_at"],
+            due_pending_count=int(r["depth"]),
+            due_scheduled_count=int(r["due_scheduled_count"]),
+            oldest_due_scheduled_age_s=r["oldest_due_scheduled_age_s"],
+            live_workers=int(r["live_workers"]),
+            routed_actor_count=int(r["routed_actor_count"]),
+            uncapped_actor_count=int(r["uncapped_actor_count"]),
+            actor_capacity=r["actor_capacity"],
+            utilization=utilization,
+        )
         if utilization is None:
             util_text = "-"
-            flag = _INSIGHTS_NO_CAPACITY_MARKER
+            flag = _INSIGHTS_NO_CAPACITY_MARKER if UNSERVABLE in verdicts else ""
         else:
             util_text = f"{utilization:.2f}"
-            flag = _INSIGHTS_OVER_THRESHOLD_MARKER if utilization > 1 else ""
+            flag = _INSIGHTS_OVER_THRESHOLD_MARKER if OVER_CAPACITY in verdicts else ""
         age = (
             "-"
             if r["oldest_due_age_s"] is None

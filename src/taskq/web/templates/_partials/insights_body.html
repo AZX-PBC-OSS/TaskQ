@@ -9,6 +9,7 @@
    refresh (both firing at once was the double-fetch), so the attributes
    must not render there. The poll hx-gets the same URL the operator is
    on, so the window and per-actor selections survive every tick. #}
+{% from "_partials/verdict_badges.html" import queue_verdict_badges %}
 <div id="insights-body" class="space-y-4"
      {% if realtime_mode | default("polling") == "realtime" %}hx-get="{{ base_path }}/insights?window={{ window }}{% if per_actor %}&amp;per_actor=true{% endif %}"
      hx-trigger="every {{ poll_interval_ms }}ms"
@@ -124,9 +125,11 @@
   <section>
     <h3 class="text-sm font-semibold text-slate-800 dark:text-slate-200 mb-2">Fleet imbalance</h3>
     <p class="text-xs text-slate-500 dark:text-slate-400 mb-2">
-      Due depth against the capacity that can serve it, per queue. Utilization past the high-water mark
-      (over 100% — more due work than one full wave of capacity) and due work with NO live capacity both
-      render a verdict badge; a healthy queue renders none.
+      Due depth against the capacity that can serve it, per queue. A queue's verdicts use the same
+      reading as the fleet snapshot: a paused queue shows only its pause (backlog growth there is
+      expected), an uncapped-actor queue is unbounded rather than unservable, and due work with NO
+      live capacity, utilization past the high-water mark, or scheduled work stuck past its promotion
+      deadline each render their own badge. A healthy queue renders none.
     </p>
     {% if imbalance %}
     <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
@@ -155,18 +158,8 @@
               <td class="px-4 py-2.5 font-mono text-xs">{% if r.utilization is not none %}{{ r.utilization }}{% else %}<span class="text-slate-400">&mdash;</span>{% endif %}</td>
               <td class="px-4 py-2.5 font-mono text-xs">{% if r.oldest_due %}{{ r.oldest_due }}{% else %}<span class="text-slate-400">&mdash;</span>{% endif %}</td>
               <td class="px-4 py-2.5">
-                {% if r.verdict %}
-                {% if r.verdict[0] == 'over-capacity' %}
-                <span data-verdict="over-capacity" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300"
-                      title="utilization past the high-water mark: more due work than one full wave of capacity">
-                    <span class="w-1.5 h-1.5 rounded-full bg-red-500"></span> {{ r.verdict[1] }}
-                </span>
-                {% else %}
-                <span data-verdict="unservable" class="inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-xs font-medium bg-red-100 text-red-700 dark:bg-red-900/40 dark:text-red-300"
-                      title="due work with no live capacity: no worker subscribes the queue or no actor capacity is configured">
-                    <span class="w-1.5 h-1.5 rounded-full bg-red-500"></span> {{ r.verdict[1] }}
-                </span>
-                {% endif %}
+                {% if r.verdicts %}
+                {{ queue_verdict_badges(r.verdicts, r.utilization, r.paused_at) }}
                 {% else %}
                 <span class="text-xs text-slate-400">&mdash;</span>
                 {% endif %}

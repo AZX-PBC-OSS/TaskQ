@@ -196,10 +196,11 @@ widgets   depth=0   live_workers=2  effective_capacity=0   utilization=None
 - `utilization > 1` — **starved**: more due work than one wave of
   capacity can claim. The `emails` row at exactly 1.0 is the balanced
   edge; above it, add workers or raise `max_concurrent`.
-- `utilization IS NULL` with `depth > 0` — **the starvation shape**: due
-  work and nothing can serve it (`reports`: 50 due, zero live workers).
-  This is the "queue has pending jobs but no alive worker" banner's
-  arithmetic.
+- `utilization IS NULL` with `depth > 0` — **zero effective capacity**, not
+  automatically starvation. The `reports` row (50 due, zero live workers) is
+  the "queue has pending jobs but no alive worker" banner's arithmetic; a
+  queue served only by uncapped actors has the same NULL ratio while work
+  runs, so read the routed/uncapped actor counts before assigning a verdict.
 - `oldest_due_age_s` is the fairness alarm: large depth + small age is a
   burst; small depth + large age is a strand. (`emails`' 5402 s oldest
   age in the seeded run is exactly that strand read correctly: six of

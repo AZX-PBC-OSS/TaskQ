@@ -80,7 +80,7 @@ from taskq.web.admin._state import (  # pyright: ignore[reportPrivateUsage]  # W
 )
 from taskq.web.progress import create_router as create_progress_router
 
-from . import CheckoutRecordingPool, ClosableStubPool, RedisProbe, StubBackend, _StubPool
+from . import CheckoutRecordingPool, ClosableStubPool, RedisProbe, StubBackend, _StubPool, bounded
 from ._fixtures import (
     ADMIN_MOUNT_TOPOLOGIES,
     ADMIN_MOUNT_TOPOLOGY_IDS,
@@ -654,6 +654,41 @@ async def test_teardown_removes_every_state_binding_and_invalidates_the_caches(
     assert pool.closed is False, "teardown must never close a host-owned pool"
     assert redis_client.aclose_calls == 0, "teardown must never close a host-owned client"
     lease.release()
+
+
+async def test_teardown_invalidates_the_fleet_snapshot_memo(
+    stub_pool: _StubPool,
+) -> None:
+    """The fleet snapshot memo is one of the per-app caches teardown retires.
+
+    A document read in the lifespan that has ended is never served in the next
+    one, and the memo on ``app.state`` is the bundle's own instance.
+    """
+    app = FastAPI()
+    bundle = deferred_bundle()
+    setup_admin_state(app, bundle, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    memo = app.state.taskq_fleet_snapshot_memo
+    assert memo is bundle.fleet_snapshot_memo
+    loads = 0
+
+    async def load(_pool: Any) -> dict[str, Any]:
+        nonlocal loads
+        loads += 1
+        return {"read": loads}
+
+    pool = bounded(stub_pool)
+    await memo.snapshot(pool, schema="taskq", window="24h", worker_liveness_seconds=30, load=load)
+    await memo.snapshot(pool, schema="taskq", window="24h", worker_liveness_seconds=30, load=load)
+    assert loads == 1, "a fresh document is served from the memo"
+
+    teardown_admin_state(app)
+
+    assert not hasattr(app.state, "taskq_fleet_snapshot_memo")
+    document, _age = await memo.snapshot(
+        pool, schema="taskq", window="24h", worker_liveness_seconds=30, load=load
+    )
+    assert loads == 2, "the retired memo serves nothing it cached before teardown"
+    assert document == {"read": 2}
 
 
 def test_teardown_is_idempotent_and_safe_without_a_completed_setup(

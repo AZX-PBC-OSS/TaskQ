@@ -2583,11 +2583,10 @@ def _queue_utilization(
     """Compute the per-queue utilization ratio the utilization gauge
     exports: due depth ÷ effective capacity, the definition
     :func:`taskq.insights.fetch_queue_imbalance`'s ``utilization`` column
-    reports. A queue whose effective capacity is zero (no live worker or
-    no routed actor capacity) is OMITTED — the insights row's NULL: the
-    starvation shape is visible as depth > 0 beside a missing series (and
-    on ``taskq.jobs.stranded``), never as a frozen 0.0, which would read
-    as "idle".
+    reports. A queue whose effective capacity is zero is OMITTED — the
+    insights row's NULL. A missing series can mean starvation or uncapped
+    actors, so the actor counts must distinguish them; a frozen 0.0 would
+    read as "idle".
     """
     utilization: dict[str, float] = {}
     for queue, d in depth.items():

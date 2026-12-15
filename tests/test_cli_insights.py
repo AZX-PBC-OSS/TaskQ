@@ -155,6 +155,11 @@ def _balance_row(
         "actor_capacity": 5,
         "effective_capacity": effective_capacity,
         "utilization": utilization,
+        "routed_actor_count": 1,
+        "uncapped_actor_count": 0,
+        "paused_at": None,
+        "due_scheduled_count": 0,
+        "oldest_due_scheduled_age_s": None,
     }
 
 
@@ -344,6 +349,40 @@ def test_balance_starved_row_renders_the_no_capacity_marker(
     plain = plain_cli_output(result.output)
     assert "!!" in plain
     assert "capacity" in plain
+
+
+def test_balance_uncapped_actor_row_renders_no_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A live uncapped actor has undefined utilization, not no service.
+
+    The imbalance read's actor counts distinguish that shape from a queue
+    whose routed actors are all capped at zero; the CLI must read them rather
+    than treating every NULL ratio as starvation.
+    """
+    row = _balance_row("uncapped", depth=3, live_workers=1, effective_capacity=0, utilization=None)
+    row.update(actor_capacity=None, routed_actor_count=1, uncapped_actor_count=1)
+    _patch_conn(monkeypatch, _FakeConn(balance_rows=[row]))
+
+    result = runner.invoke(app, ["insights", "balance"])
+
+    assert result.exit_code == 0
+    assert "!! no capacity" not in plain_cli_output(result.output)
+
+
+def test_balance_paused_row_renders_no_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An intentional pause suppresses the capacity alarm its backlog would
+    otherwise earn, matching the admin fleet views' verdict semantics."""
+    row = _balance_row("paused", depth=3, live_workers=0, effective_capacity=0, utilization=None)
+    row["paused_at"] = datetime.now(UTC)
+    _patch_conn(monkeypatch, _FakeConn(balance_rows=[row]))
+
+    result = runner.invoke(app, ["insights", "balance"])
+
+    assert result.exit_code == 0
+    assert "!! no capacity" not in plain_cli_output(result.output)
 
 
 def test_balance_healthy_row_renders_no_marker(monkeypatch: pytest.MonkeyPatch) -> None:

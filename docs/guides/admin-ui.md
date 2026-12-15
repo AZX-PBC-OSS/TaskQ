@@ -674,7 +674,7 @@ bound, archive and truncate the table deliberately on your own schedule.
 
 ## Routes
 
-All `GET` routes are read-only HTML pages. Admin-action `POST` routes (queue pause/resume, cancel, retry, snooze, bulk cancel, schedule management, rate-limit reset, dead-letter redrive/discard) are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader, Dead Letters); the job detail page is linked from any job ID in the lists. Hosts adding their own form routes to the embedded admin register them on `bundle.router` and protect them with the public `validate_csrf`. See [Adding your own CSRF-protected form routes](#adding-your-own-csrf-protected-form-routes).
+All `GET` routes are read-only: the pages render HTML and the `/api/*` routes answer JSON. Admin-action `POST` routes (queue pause/resume, cancel, retry, snooze, bulk cancel, schedule management, rate-limit reset, dead-letter redrive/discard) are CSRF-protected write operations. Every page is reachable from the top navigation bar (Queues, Jobs, History, Insights, Workers, Actors, Batches, Workflows, Schedules, Rate Limits, Reservations, Leader, Dead Letters); the job detail page is linked from any job ID in the lists. Hosts adding their own form routes to the embedded admin register them on `bundle.router` and protect them with the public `validate_csrf`. See [Adding your own CSRF-protected form routes](#adding-your-own-csrf-protected-form-routes).
 
 Every route checks its database connection out with a bound (including workflow-action routes): a checkout that does not arrive within `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default 5 s; the pool is exhausted or Postgres is not answering) is answered with `503` and `Retry-After: 2`, and logged as `pool-acquire-timeout` with the pool's occupancy. The query itself is bounded by the pool's `command_timeout` (`taskq ui serve` sets one).
 
@@ -773,13 +773,47 @@ Returns `400` for an unknown `window` value, an invalid `per_actor` value, or an
 **Sections:**
 
 - **Wait distribution** — per queue (or per actor × queue with the toggle): count / p50 / p95 / max of `started_at - scheduled_at`, terminal rows only, live UNION archive. The **clean** and **deferred** segments render as separate rows, and the page says why: a deferred row (snoozed or rate-limit-deferred) measures only the FINAL leg — its deferral moved `scheduled_at` forward, so the deferred time is excluded by construction. The two segments have different SLOs; read them separately.
-- **Fleet imbalance** — per queue: due depth, armed (future-scheduled) depth, live workers, effective capacity (summed actor `max_concurrent` × live workers), utilization, oldest-due age. **Utilization past the high-water mark (> 100%) renders an "Over capacity" badge, and due work with no live capacity renders an "Unservable" badge** — a visual verdict, not just numbers; a healthy queue renders none.
+- **Fleet imbalance**: per queue: due depth, armed (future-scheduled) depth, live workers, effective capacity (summed actor `max_concurrent` × live workers), utilization, oldest-due age, and the queue's triage verdicts. The verdicts are the same reading `GET /admin/api/fleet` reports, from one shared helper (`taskq.web.admin._verdicts.queue_verdicts`), so the two views cannot disagree about a queue:
+  - **Paused**: the queue has a stored pause instant. Pause is intentional operator state, so it suppresses every capacity and fault badge: depth climbing on a paused queue is expected.
+  - **Promotion stalled**: a `scheduled` row whose due time passed more than five minutes ago is still unpromoted (a single-snapshot signal; confirm it on the next one). Future-armed rows are never counted.
+  - **Unservable**: there is due work and nothing can take it: no live worker subscribed, no actor routed to the queue, or every routed actor capped at `0`. A queue served only by uncapped actors is **not** unservable: it is unbounded, so its utilization is undefined and it earns no badge.
+  - **Over capacity**: utilization past the high-water mark (strictly over `1.0`; exactly `1.0` is balanced).
+
+  An unpaused queue can carry several fault badges at once, in that triage order; a healthy queue renders none.
 - **Actor backlog** — per (actor, queue) against the actor's ROUTED queue: backlog, running, max concurrent, saturation, unservable backlog (what is still waiting after the next full claim wave). On `wf`, `running` includes each live workflow run's root row, which holds no dispatch slot: `saturation` can read at or above 1 and `unservable_backlog` can be positive while dispatch still admits the actor's steps.
 - **Drain estimates** — per queue: due depth ÷ realised window throughput, rendered as a human duration (`13m`, `2h 5m`). **A queue whose window carried no traffic says "no traffic in the window — estimate undefined" and renders no eta** — never eta=0, which would read as "already drained". The armed wave (future work the estimate excludes) is beside it.
 - **Overprovisioning** — per queue: live workers, due depth, window completions, and the idle-fleet verdict. A flagged queue (live workers, zero due depth, fewer than one completion per worker in the whole window) renders an **"Idle fleet · {window}"** badge with the window named on it — a single-window flag is a hypothesis; sustain it across windows before shrinking the fleet.
 - **Cron fan-out ledger** — per schedule: fires and cleared for the window, the same pair for the prior equal window, outstanding (windowless) backlog, and the **"Runaway" badge, which renders only when fires outran clearance in BOTH the current and the prior window** — one window is a burst; two consecutive is the trend.
 
 Read `docs/guides/insights.md` for each metric's confounds (wait-per-attempt semantics, the archive retention floor, DST `allof` fan-out, budget-deferred fires) — the page renders the numbers; that guide says how to read them.
+
+### `GET /admin/api/fleet`
+
+The fleet snapshot as one JSON document: the failure windows and trend, the claim-latency card, the open dead-letter depth, and the bounded per-queue page with its triage verdicts. It is the machine-readable sibling of the insights page and reads the same `taskq.insights` statements, so neither surface can drift from the SQL layer or from the other. Bodies are serialized by `taskq._json`, and absent metrics are explicit `null`s (a percentile with no samples, an age with no row), never omitted keys and never synthetic zeros.
+
+**Query parameters:**
+
+| Parameter | Required | Description |
+|---|---|---|
+| `window` | No (default `24h`) | The trailing window the failure, trend and wait reads bound. The same closed set the insights page offers: `1h`, `6h`, `24h`, `7d`. |
+
+Returns `400` (a JSON envelope, never an HTML page) for an unknown `window` or any query parameter the endpoint does not declare. Authentication is the router's own: the endpoint inherits the same fail-closed auth dependency as every admin page.
+
+**The read is bounded and it is all-or-nothing.** One connection checkout runs six reads, each in its own `READ ONLY` transaction preceded by a transaction-local `SET LOCAL statement_timeout = '2000ms'`: exact aggregates over windows and limits, not row batches, so an overrun aborts instead of holding a long transaction open. Any read failing or timing out fails the whole request and nothing is cached. The queue page is capped at 200 rows (the insights layer's own ceiling), ranked paused first, then queues holding work, then idle queues by name, and `queues_truncated` says whether the cap cut anything. The document is memoized per app for five seconds with single-flight sharing, so concurrent viewers cost one snapshot: `cache_age_s` reports how stale the answer is and `cache_ttl_s` the bound.
+
+**Document:**
+
+| Field | Description |
+|---|---|
+| `window` | The window the failure and trend reads used. |
+| `as_of` | The database-clock instant the failure summary was read at (`statement_timestamp()`), which dates the whole snapshot. |
+| `cache_age_s`, `cache_ttl_s` | Seconds since this document was read, and the staleness bound it is served within. |
+| `failures.current` / `failures.prior` | `failed` and `crashed` counts for `[as_of - window, as_of]` and the equal window before it, live rows UNION the archive. |
+| `failures.trend` | One entry per bucket over `2 × window`, newest last, each with `bucket_start`, `failed` and `crashed`. Empty buckets are present with zero counts: a missing bucket would read as a gap in the data. |
+| `claim_latency` | The worst queue's clean p95 (`worst_clean_p95_queue`, `worst_clean_p95_s`) plus the exact `clean_count` and `deferred_count` samples across the returned queue rows. A p95 is not an average, so no cross-queue average is invented; `null` when the page carried no clean samples. |
+| `dead_letters` | `open_count` (the sampled floor when truncated), `depth_capped`, `oldest_open_at` and `oldest_open_age_s` (`null` when nothing is open). |
+| `queues` | One entry per queue on the page: stored configuration (`mode`, `paused_at`, `paused_age_s`, `max_concurrent`, `max_concurrent_per_key`), queue-cap occupancy (`held_slots`, `draining_slots`), the status census (`pending_count`, `due_pending_count`, `oldest_pending_age_s`, `scheduled_count`, `due_scheduled_count`, `oldest_due_scheduled_age_s`, `running_count`), the actor-derived capacity facts (`live_workers`, `actor_capacity`, `effective_capacity`, `utilization`, `routed_actor_count`, `uncapped_actor_count`), the wait segments (`clean_latency`, `deferred_latency`, each with `count`, `p50_s`, `p95_s`, `max_s`), and the triage `verdicts` (see the insights page's **Fleet imbalance** above for their meaning). A missing stored cap or an undefined utilization is `null`. |
+| `queues_truncated` | Whether the 200-queue page cut the fleet. |
 
 ### `GET /admin/history`
 

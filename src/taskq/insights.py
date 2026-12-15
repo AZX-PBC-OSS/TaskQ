@@ -469,9 +469,10 @@ async def fetch_wait_distribution(
 #   primary key.  Only the pause instant is read here; status counts and
 #   the rest of the configuration live in :func:`fetch_queue_status_counts`.
 #
-# utilization is depth ÷ effective capacity (NULL when no capacity
-# serves the queue — that is the starvation shape, reported as capacity
-# zero rather than a division by zero).  oldest_due_age_s is
+# utilization is depth ÷ effective capacity (NULL when effective capacity
+# is zero rather than a division by zero). That alone does not distinguish
+# starvation from an uncapped fleet; the routed/uncapped actor counts do.
+# oldest_due_age_s is
 # statement_timestamp() - min(scheduled_at) over due rows: the age of
 # the oldest dispatchable work, in seconds.  The five TRAILING columns
 # (routed_actor_count onwards) are additive: the eleven columns before
@@ -580,9 +581,10 @@ async def fetch_queue_imbalance(
       routed to the queue (``actor_config.queue``) x live workers: the
       queue's in-flight ceiling under the current fleet.
     * ``utilization`` — depth ÷ effective capacity.  ``> 1`` is a
-      starved queue (more due work than one wave of capacity); NULL
-      means NOTHING can serve the queue — capacity zero or no live
-      worker, the operator-visible starvation shape.
+      starved queue (more due work than one wave of capacity); NULL means
+      effective capacity is zero, whether because nothing can serve the
+      queue or because its routed actors are uncapped.  The actor counts
+      below distinguish those states.
     * ``oldest_due_age_s`` — seconds since the oldest due row became
       dispatchable: the fairness alarm (a large depth with a tiny
       oldest age is a burst; a small depth with a large age is a
