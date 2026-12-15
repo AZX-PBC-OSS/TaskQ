@@ -44,8 +44,10 @@
 -- converts, so the blocking fallback opts a converted archive into a
 -- lock-bounded transactional build instead of failing the upgrade.
 --
--- Revert DDL:
+-- Revert DDL (vanilla PostgreSQL):
 --   DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_archive_status_finished_at_idx;
+-- Revert DDL (converted TimescaleDB hypertable, where concurrent drop is rejected):
+--   DROP INDEX IF EXISTS "{schema}".jobs_archive_status_finished_at_idx;
 -- taskq:no-transaction
 -- taskq:hypertable-fallback=blocking
 

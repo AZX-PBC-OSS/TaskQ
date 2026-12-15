@@ -373,16 +373,76 @@ def test_balance_uncapped_actor_row_renders_no_marker(
 def test_balance_paused_row_renders_no_marker(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An intentional pause suppresses the capacity alarm its backlog would
-    otherwise earn, matching the admin fleet views' verdict semantics."""
-    row = _balance_row("paused", depth=3, live_workers=0, effective_capacity=0, utilization=None)
-    row["paused_at"] = datetime.now(UTC)
+    """An intentional pause suppresses every fault marker its backlog or
+    due scheduled rows would otherwise earn, matching the admin fleet views."""
+    unpaused = _balance_row(
+        "active_faults", depth=3, live_workers=0, effective_capacity=0, utilization=None
+    )
+    unpaused["due_scheduled_count"] = 2
+    unpaused["oldest_due_scheduled_age_s"] = 600.0
+    paused = dict(unpaused, queue="paused", paused_at=datetime.now(UTC))
+    _patch_conn(monkeypatch, _FakeConn(balance_rows=[unpaused, paused]))
+
+    result = runner.invoke(app, ["insights", "balance"])
+
+    assert result.exit_code == 0
+    lines = result.output.splitlines()
+    unpaused_line = next(line for line in lines if line.startswith("active_faults"))
+    paused_line = next(line for line in lines if line.startswith("paused"))
+    assert unpaused_line.rstrip().endswith("!! promotion stalled, !! no capacity")
+    assert "!!" not in paused_line
+
+
+def test_balance_promotion_stalled_row_renders_marker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A queue with healthy capacity but overdue unpromoted scheduled rows
+    must surface the promotion-stalled marker."""
+    row = _balance_row("delayed", depth=1, live_workers=1, effective_capacity=5, utilization=0.2)
+    row["due_scheduled_count"] = 2
+    row["oldest_due_scheduled_age_s"] = 600.0
     _patch_conn(monkeypatch, _FakeConn(balance_rows=[row]))
 
     result = runner.invoke(app, ["insights", "balance"])
 
     assert result.exit_code == 0
-    assert "!! no capacity" not in plain_cli_output(result.output)
+    line = next(line for line in result.output.splitlines() if line.startswith("delayed"))
+    assert line.rstrip().endswith("!! promotion stalled")
+    assert "!! no capacity" not in line
+    assert "!! over threshold" not in line
+
+
+@pytest.mark.parametrize(
+    ("row_overrides", "expected_flag"),
+    [
+        (
+            {"depth": 3, "live_workers": 0, "effective_capacity": 0, "utilization": None},
+            "!! promotion stalled, !! no capacity",
+        ),
+        (
+            {"depth": 25, "live_workers": 2, "effective_capacity": 10, "utilization": 2.5},
+            "!! promotion stalled, !! over threshold",
+        ),
+    ],
+    ids=["promotion-stalled-and-no-capacity", "promotion-stalled-and-over-threshold"],
+)
+def test_balance_compound_promotion_stalled_and_capacity_fault_renders_both_in_order(
+    monkeypatch: pytest.MonkeyPatch,
+    row_overrides: dict[str, Any],
+    expected_flag: str,
+) -> None:
+    """When promotion is stalled alongside a capacity fault, both markers render
+    in deterministic triage order joined by ', '."""
+    row = _balance_row("compound", **row_overrides)
+    row["due_scheduled_count"] = 2
+    row["oldest_due_scheduled_age_s"] = 600.0
+    _patch_conn(monkeypatch, _FakeConn(balance_rows=[row]))
+
+    result = runner.invoke(app, ["insights", "balance"])
+
+    assert result.exit_code == 0
+    line = next(line for line in result.output.splitlines() if line.startswith("compound"))
+    assert line.rstrip().endswith(expected_flag)
 
 
 def test_balance_healthy_row_renders_no_marker(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1111,6 +1171,7 @@ def test_help_contract_covers_every_rendered_column_and_marker(
     for marker in (
         "!! no capacity",
         "!! over threshold",
+        "!! promotion stalled",
         "!! runaway trending",
         "no traffic in window",
     ):

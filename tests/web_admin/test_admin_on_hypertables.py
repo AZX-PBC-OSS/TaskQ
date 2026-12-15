@@ -138,12 +138,13 @@ from taskq.testing._shared_containers import (
 )
 from taskq.testing.fixtures import TEST_REDIS_CONNECT_TIMEOUT_SECS
 from taskq.timescale import TimescaleDBUnavailableError, enable_hypertables
-from taskq.web.admin import create_router, setup_admin_state, teardown_admin_state
+from taskq.web.admin import teardown_admin_state
 from taskq.web.admin.auth import IdentityClaims
 from taskq.web.admin.ops import (  # pyright: ignore[reportPrivateUsage]  # Why: the run-now differential must wait out the real cooldown constant, not a drifting copy.
     _SCHEDULE_RUN_COOLDOWN_SECONDS,  # pyright: ignore[reportPrivateUsage]
 )
 from tests._sse_asgi import settle_sse_library_watcher
+from tests.web_admin._fixtures import admin_app
 
 pytestmark = pytest.mark.integration
 
@@ -529,15 +530,6 @@ def redis_broker() -> Iterator[Any]:
         yield container
 
 
-def _mount_admin_app(pool: asyncpg.Pool, schema: str, **router_kwargs: Any) -> FastAPI:
-    """The real admin app mounted at ``/admin`` exactly as a host mounts it."""
-    bundle = create_router(pool, schema=schema, base_path="/admin", **router_kwargs)
-    app = FastAPI()
-    setup_admin_state(app, bundle)
-    app.include_router(bundle.router, prefix="/admin")
-    return app
-
-
 async def _convert_schema_to_hypertables(conn: asyncpg.Connection, dsn: str, schema: str) -> None:
     """Convert *schema*'s three job tables and park its retention policies.
 
@@ -640,9 +632,10 @@ async def lab(ts_dsn: str, redis_broker: Any) -> AsyncIterator[_Lab]:
             """The same real router with the real PG backend + a fixed
             authenticated principal — the mutation surface's mount
             (tests/test_admin_audit_trail.py's idiom)."""
-            return _mount_admin_app(
+            return admin_app(
                 pool,
                 schema,
+                base_path="/admin",
                 backend=_make_backend(pool, schema),
                 auth_dependency=_fixed_auth(),
             )
@@ -658,11 +651,11 @@ async def lab(ts_dsn: str, redis_broker: Any) -> AsyncIterator[_Lab]:
             f"{redis_broker.get_exposed_port(6379)}/0",
             socket_connect_timeout=TEST_REDIS_CONNECT_TIMEOUT_SECS,
         )
-        vanilla_app = _mount_admin_app(van_pool, van_schema)
+        vanilla_app = admin_app(van_pool, van_schema, base_path="/admin")
         apps.append(vanilla_app)
-        hypertable_app = _mount_admin_app(ht_pool, ht_schema)
+        hypertable_app = admin_app(ht_pool, ht_schema, base_path="/admin")
         apps.append(hypertable_app)
-        ht_redis_app = _mount_admin_app(ht_pool, ht_schema, redis_client=redis_client)
+        ht_redis_app = admin_app(ht_pool, ht_schema, base_path="/admin", redis_client=redis_client)
         apps.append(ht_redis_app)
         vanilla_actions = _mount_actions(van_pool, van_schema)
         apps.append(vanilla_actions)
@@ -746,7 +739,9 @@ _VOLATILE_PROSE_PATTERN = (
     r"|\b\d+ms\b|\b\d+\.\ds\b|\b\d+m \d+s\b|\b\d+h \d+m\b|\b\d+d \d+h\b"
 )
 _VOLATILE_RE = re.compile(
-    r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?|" + _VOLATILE_PROSE_PATTERN
+    r"\d{4}-\d{2}-\d{2}[ T]\d{2}:\d{2}:\d{2}(?:\.\d+)?"
+    r"|\d{4}-\d{2}-\d{2} \d{2}:\d{2} UTC"
+    r"|" + _VOLATILE_PROSE_PATTERN
 )
 
 
@@ -782,6 +777,7 @@ class TestTheVolatileStripStripsWholePhrases:
             "3m 42s",
             "226h 42m",
             "1d 1h",
+            "2026-12-15 07:30 UTC",
         ],
     )
     def test_humanize_phrases_strip_whole(self, phrase: str) -> None:
@@ -2644,8 +2640,8 @@ async def test_disabled_admin_actions_refuse_identically(
     same on a hypertable-mounted router as on a vanilla one?"""
     monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "false")
 
-    van_app = _mount_admin_app(lab.vanilla.pool, lab.vanilla.schema, redis_client=None)
-    ht_app = _mount_admin_app(lab.ht.pool, lab.ht.schema, redis_client=None)
+    van_app = admin_app(lab.vanilla.pool, lab.vanilla.schema, base_path="/admin", redis_client=None)
+    ht_app = admin_app(lab.ht.pool, lab.ht.schema, base_path="/admin", redis_client=None)
 
     ids = await _plant_live_jobs(lab, _planted_job_specs()["cancellable"])
     jid = ids[0]
@@ -3691,9 +3687,9 @@ async def fleet_lab(ts_dsn: str) -> AsyncIterator[_FleetEngines]:
         pools.append(van_pool)
         ht_pool = await asyncpg.create_pool(ts_dsn, min_size=1, max_size=2)
         pools.append(ht_pool)
-        vanilla_app = _mount_admin_app(van_pool, van_schema, settings=fleet_settings)
+        vanilla_app = admin_app(van_pool, van_schema, base_path="/admin", settings=fleet_settings)
         apps.append(vanilla_app)
-        hypertable_app = _mount_admin_app(ht_pool, ht_schema, settings=fleet_settings)
+        hypertable_app = admin_app(ht_pool, ht_schema, base_path="/admin", settings=fleet_settings)
         apps.append(hypertable_app)
         yield _FleetEngines(vanilla=vanilla_app, hypertable=hypertable_app)
     finally:

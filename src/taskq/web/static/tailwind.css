@@ -104,11 +104,11 @@
    baseline: a bucket with no failures still reads as a present, flat bar
    instead of an empty gap. The tallest step matches the chart's h-24 well. */
 .fleet-trend-bar { height: 2px; }
-.fleet-trend-bar[data-level="1"] { height: 0.5rem; }
-.fleet-trend-bar[data-level="2"] { height: 0.875rem; }
-.fleet-trend-bar[data-level="3"] { height: 1.25rem; }
-.fleet-trend-bar[data-level="4"] { height: 1.75rem; }
-.fleet-trend-bar[data-level="5"] { height: 2.5rem; }
-.fleet-trend-bar[data-level="6"] { height: 3.5rem; }
-.fleet-trend-bar[data-level="7"] { height: 4.75rem; }
+.fleet-trend-bar[data-level="1"] { height: 0.75rem; }
+.fleet-trend-bar[data-level="2"] { height: 1.5rem; }
+.fleet-trend-bar[data-level="3"] { height: 2.25rem; }
+.fleet-trend-bar[data-level="4"] { height: 3rem; }
+.fleet-trend-bar[data-level="5"] { height: 3.75rem; }
+.fleet-trend-bar[data-level="6"] { height: 4.5rem; }
+.fleet-trend-bar[data-level="7"] { height: 5.25rem; }
 .fleet-trend-bar[data-level="8"] { height: 6rem; }

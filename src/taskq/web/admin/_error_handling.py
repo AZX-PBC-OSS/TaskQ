@@ -178,13 +178,15 @@ def apply_dynamic_cache_control(response: Response) -> None:
 
 # The Postgres-unreachable family: everything asyncpg raises when the database
 # cannot be served (connection lost mid-flight, connect refused, the server not
-# accepting connections, the connection cap), plus the socket-level shapes a
-# dead host surfaces through. SQL-level errors (PostgresError proper) are not
-# here: a bad query is a bug (500), not an outage (503).
+# accepting connections, the connection cap, or a statement cancelled by
+# statement_timeout), plus the socket-level shapes a dead host surfaces through.
+# SQL-level errors (PostgresError proper) are not here: a bad query is a bug
+# (500), not an outage (503).
 PG_UNAVAILABLE_FAMILY: tuple[type[BaseException], ...] = (
     asyncpg.exceptions.PostgresConnectionError,
     asyncpg.exceptions.CannotConnectNowError,
     asyncpg.exceptions.TooManyConnectionsError,
+    asyncpg.exceptions.QueryCanceledError,
     asyncpg.exceptions.InterfaceError,
     ConnectionError,
     OSError,

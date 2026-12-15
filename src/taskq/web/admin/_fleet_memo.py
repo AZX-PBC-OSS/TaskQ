@@ -39,6 +39,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
 
+from taskq.obs import get_logger
 from taskq.web._pool import BoundedPool
 
 __all__ = [
@@ -47,6 +48,8 @@ __all__ = [
     "FleetSnapshot",
     "FleetSnapshotMemo",
 ]
+
+logger = get_logger(__name__)
 
 #: How long one fleet document is served before the next caller re-reads it.
 #: The response reports this as ``cache_ttl_s`` beside the snapshot's age, so the
@@ -103,17 +106,28 @@ class _FleetFlight:
     task: asyncio.Task[FleetSnapshot]
     pool: object
     waiters: int = 0
+    observed: bool = False
 
 
-def _discard_outcome(task: asyncio.Task[Any]) -> None:
-    """Consume a flight's outcome so an abandoned read cannot log at GC.
+def _log_abandoned_failure(task: asyncio.Task[Any]) -> None:
+    """Retrieve an abandoned flight's outcome, logging any real failure once.
 
-    A waiter cancelled before the shielded task finished leaves the task's
-    exception unretrieved, which asyncio reports at collection time as noise
-    that says nothing about the read that failed.
+    When every waiter cancels before receiving the flight's result or error,
+    nobody awaits the task afterwards. Retrieving ``task.exception()`` avoids
+    asyncio's GC-time "Task exception was never retrieved" warning while
+    keeping real read failures visible in structured logs.
     """
-    if not task.cancelled():
-        task.exception()
+    try:
+        exc = task.exception()
+    except asyncio.CancelledError:
+        return
+    if exc is not None:
+        logger.warning(
+            "fleet-snapshot-abandoned-read-failed",
+            error_type=type(exc).__name__,
+            error=repr(exc),
+            exc_info=exc,
+        )
 
 
 class FleetSnapshotMemo:
@@ -139,6 +153,11 @@ class FleetSnapshotMemo:
         self._generation = 0
         self._entries: OrderedDict[_FleetFacts, FleetSnapshot] = OrderedDict()
         self._inflight: dict[_FleetFlightKey, _FleetFlight] = {}
+
+    @property
+    def ttl_seconds(self) -> float:
+        """Configured freshness bound for cached snapshots, in seconds."""
+        return self._ttl_seconds
 
     def invalidate(self) -> None:
         """Drop every cached document and orphan any in-flight read.
@@ -188,18 +207,25 @@ class FleetSnapshotMemo:
         flight.waiters += 1
         try:
             snapshot = await asyncio.shield(flight.task)
+            flight.observed = True
+        except Exception:
+            flight.observed = True
+            raise
         finally:
             flight.waiters -= 1
-            if flight.waiters == 0 and not flight.task.done():
-                # Nobody is waiting for this answer any more: stop the read and
-                # stop advertising it. The cancellation is only REQUESTED here, so
-                # a caller arriving before it lands must not join a task that is
-                # already doomed to fail with a cancellation it did not cause. The
-                # read's own finally tolerates a replaced entry.
+            if flight.waiters == 0 and not flight.observed:
+                # Nobody is waiting for this answer any more: stop advertising
+                # it before requesting cancellation so a caller arriving before
+                # cancellation lands cannot join a doomed task. Retrieve any
+                # abandoned failure once instead of letting asyncio warn at GC.
                 current = self._inflight.get(key)
                 if current is flight:
                     del self._inflight[key]
-                flight.task.cancel()
+                if not flight.task.done():
+                    flight.task.add_done_callback(_log_abandoned_failure)
+                    flight.task.cancel()
+                else:
+                    _log_abandoned_failure(flight.task)
         return snapshot.document, self._age(snapshot)
 
     def _start(
@@ -213,7 +239,6 @@ class FleetSnapshotMemo:
         task: asyncio.Task[FleetSnapshot] = asyncio.ensure_future(
             self._load(key, pool, raw_pool, load)
         )
-        task.add_done_callback(_discard_outcome)
         flight = _FleetFlight(task=task, pool=raw_pool)
         self._inflight[key] = flight
         return flight

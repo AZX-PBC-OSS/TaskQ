@@ -347,13 +347,13 @@ def _imbalance_findings(
       queue-latency baseline.  A queue with no clean wait history has no
       honest baseline and the arm stays silent.
 
-    ``utilization IS NULL`` (due work, nothing can serve it) has two
-    shapes, reported by different lines: no LIVE worker on the queue is
-    the unserved-queue starvation shape the stranded-jobs families above
-    report; a live worker behind a stored ``max_concurrent = 0`` is the
-    deliberately-stopped drain mode, which the stored-capacity section's
-    own line names (``max_concurrent=0, DRAIN MODE``) — neither is
-    reported twice.
+    ``utilization IS NULL`` has three shapes, none reported twice here:
+    no LIVE worker on the queue is the unserved-queue starvation shape the
+    stranded-jobs families above report; a live worker behind a stored
+    ``max_concurrent = 0`` is the deliberately-stopped drain mode, which
+    the stored-capacity section's own line names (``max_concurrent=0,
+    DRAIN MODE``); and live uncapped actors (``max_concurrent IS NULL``)
+    have undefined capacity rather than starvation.
 
     A queue in *paused_queues* never reaches either arm. Pausing is a
     deliberate stop: cron and producers keep filling the queue while

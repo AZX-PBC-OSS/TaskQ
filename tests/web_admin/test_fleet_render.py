@@ -30,6 +30,7 @@ import pytest
 pytest.importorskip("fastapi", reason="requires taskq[fastapi]")
 pytest.importorskip("jinja2", reason="requires taskq[fastapi]")
 
+import structlog.types
 from fastapi import FastAPI, HTTPException  # Why: importorskip guards the optional extra first.
 from fastapi.testclient import TestClient
 
@@ -37,6 +38,7 @@ from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin import fleet as fleet_mod
 from taskq.web.admin._factory import get_fleet_snapshot_memo
 from taskq.web.admin._fleet_memo import FLEET_SNAPSHOT_TTL_S, FleetSnapshotMemo
 from taskq.web.admin._verdicts import (
@@ -56,6 +58,8 @@ from . import (
     StubRecord,
     bounded,
 )
+
+pytestmark = [pytest.mark.fastapi]
 
 _SCHEMA = "fleet"
 _AS_OF = datetime(2026, 12, 15, 7, 30, 24, tzinfo=UTC)
@@ -754,17 +758,106 @@ def test_each_read_runs_in_its_own_read_only_transaction() -> None:
 
 
 def test_a_failing_read_fails_the_whole_request_and_is_not_cached() -> None:
-    """A read that times out fails loudly through the boundary, and the next
-    request reads again rather than serving a partial snapshot for the TTL."""
+    """A statement-timeout cancellation maps to the admin 503 outage envelope,
+    and the next request reads again rather than caching a partial snapshot."""
     mounted = _Mounted(_fleet_pool(failing_fragment=_TREND_FRAGMENT))
 
     first = mounted.fleet()
-    assert first.status_code == 500, first.text[:200]
+    assert first.status_code == 503, first.text[:200]
+    assert first.headers["retry-after"] == "2"
+    assert first.json() == {"detail": "postgres_unavailable"}
+
     second = mounted.fleet()
-    assert second.status_code == 500, second.text[:200]
+    assert second.status_code == 503, second.text[:200]
+    assert second.headers["retry-after"] == "2"
+    assert second.json() == {"detail": "postgres_unavailable"}
     assert len(mounted.pool.connections) == 2, (
         "a failed snapshot must not be cached: the second request reads again"
     )
+
+
+def test_a_failing_read_renders_the_branded_503_page_and_is_not_cached() -> None:
+    """On the HTML console, a statement-timeout cancellation renders the
+    branded 503 outage page with Retry-After and caches nothing."""
+    mounted = _Mounted(_fleet_pool(failing_fragment=_TREND_FRAGMENT))
+
+    first = mounted.client.get("/", headers={"accept": "text/html"})
+    assert first.status_code == 503, first.text[:200]
+    assert first.headers["retry-after"] == "5"
+    assert first.headers["content-type"].startswith("text/html")
+    assert "The queue database is unreachable" in first.text
+
+    second = mounted.client.get("/", headers={"accept": "text/html"})
+    assert second.status_code == 503, second.text[:200]
+    assert len(mounted.pool.connections) == 2, (
+        "a failed HTML snapshot must not be cached: the second request reads again"
+    )
+
+
+def test_an_aggregate_snapshot_deadline_returns_503_without_caching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Six sequential reads that overrun the aggregate snapshot deadline return
+    503 with Retry-After, cache nothing, and allow the next request to succeed."""
+
+    class _SlowOnceConnection(StubConnection):
+        def __init__(self, *, scripts: dict[str, object], delay_s: float) -> None:
+            super().__init__(scripts=scripts)
+            self._delay_s = delay_s
+
+        async def fetch(self, query: str, *args: object) -> list[StubRecord]:
+            if self._delay_s > 0 and _TREND_FRAGMENT in query:
+                await asyncio.sleep(self._delay_s)
+            return await super().fetch(query, *args)
+
+    class _SlowOncePool(StubPool):
+        def __init__(self, *, scripts: dict[str, object], delay_s: float) -> None:
+            super().__init__(scripts=scripts)
+            self._delay_s = delay_s
+            self._checkouts = 0
+
+        def acquire(self, *, timeout: float | None = None) -> StubAcquireContext:
+            self._checkouts += 1
+            delay = self._delay_s if self._checkouts == 1 else 0.0
+            scripts = self.scripts
+            connections = self.connections
+
+            class _Acquire(StubAcquireContext):
+                async def __aenter__(self) -> StubConnection:
+                    conn = _SlowOnceConnection(scripts=scripts, delay_s=delay)
+                    connections.append(conn)
+                    return conn
+
+            return _Acquire(scripts=scripts, connections=connections)
+
+    monkeypatch.setattr(fleet_mod, "_SNAPSHOT_TIMEOUT_S", 0.03)
+    base_pool = _fleet_pool()
+    mounted = _Mounted(_SlowOncePool(scripts=base_pool.scripts, delay_s=0.2))
+
+    timed_out = mounted.fleet()
+    assert timed_out.status_code == 503, timed_out.text[:200]
+    assert timed_out.headers["retry-after"] == "2"
+    assert timed_out.json() == {"detail": "postgres_unavailable"}
+
+    recovered = mounted.fleet()
+    assert recovered.status_code == 200, recovered.text[:400]
+    assert recovered.json()["window"] == "24h"
+    assert len(mounted.pool.connections) == 2, (
+        "a timed-out snapshot must not be cached: the next request reads fresh"
+    )
+
+
+def test_the_snapshot_reports_the_memos_configured_ttl() -> None:
+    """``cache_ttl_s`` reflects the active memo's configured TTL, not a
+    hardcoded module constant."""
+    mounted = _Mounted(_fleet_pool())
+    mounted.app.state.taskq_fleet_snapshot_memo = FleetSnapshotMemo(
+        ttl_seconds=12.0, clock=_ManualClock()
+    )
+
+    body = mounted.document()
+    assert body["cache_ttl_s"] == 12.0
+    assert "cached up to 12s" in mounted.page().text
 
 
 # ── The queue page cap ──────────────────────────────────────────────────
@@ -854,7 +947,6 @@ def test_an_undeclared_query_parameter_is_refused_as_json() -> None:
     assert "unknown filter parameter" in response.json()["detail"]
 
 
-@pytest.mark.fastapi
 def test_the_endpoint_is_behind_the_auth_dependency(stub_pool: StubPool) -> None:
     """The snapshot rides the router-level auth dependency: a denying
     dependency denies this route too, before any database checkout."""
@@ -1216,6 +1308,102 @@ async def test_a_failed_read_is_never_cached(failure: str) -> None:
     assert document == {"read": 2}
 
 
+async def test_an_abandoned_failing_flight_logs_once(
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """When every waiter cancels and the abandoned read fails, the failure is
+    retrieved and logged once instead of being silently dropped."""
+    memo = _memo(_ManualClock())
+    pool, _ = _two_pools()
+    started = asyncio.Event()
+    cleanup_failed = asyncio.Event()
+
+    async def failing_on_cancel(_pool: BoundedPool) -> dict[str, Any]:
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        except asyncio.CancelledError:
+            cleanup_failed.set()
+            raise RuntimeError("abandoned cleanup error") from None
+        raise AssertionError("unreachable")
+
+    waiter = asyncio.create_task(_snapshot(memo, pool, failing_on_cancel))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+    await asyncio.wait_for(cleanup_failed.wait(), timeout=1.0)
+    await asyncio.sleep(0)
+
+    abandoned = [
+        event
+        for event in structlog_capture
+        if event.get("event") == "fleet-snapshot-abandoned-read-failed"
+    ]
+    assert len(abandoned) == 1
+    assert abandoned[0]["error_type"] == "RuntimeError"
+    assert "abandoned cleanup error" in str(abandoned[0]["error"])
+
+
+async def test_an_already_failed_flight_abandoned_before_delivery_logs_once(
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """If the flight finishes with an exception on the same turn its sole
+    waiter is cancelled before resuming, the failure is still logged once."""
+    memo = _memo(_ManualClock())
+    pool, _ = _two_pools()
+    started = asyncio.Event()
+    fail_now = asyncio.Event()
+
+    async def fail_when_released(_pool: BoundedPool) -> dict[str, Any]:
+        started.set()
+        await fail_now.wait()
+        raise RuntimeError("already failed before waiter resumed")
+
+    waiter = asyncio.create_task(_snapshot(memo, pool, fail_when_released))
+    await asyncio.wait_for(started.wait(), timeout=1.0)
+    fail_now.set()
+    # One turn lets the inner flight finish and fail while the waiter's own
+    # resumption is still queued; cancelling the waiter now makes it observe
+    # CancelledError instead of the RuntimeError.
+    await asyncio.sleep(0)
+    waiter.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await waiter
+
+    abandoned = [
+        event
+        for event in structlog_capture
+        if event.get("event") == "fleet-snapshot-abandoned-read-failed"
+    ]
+    assert len(abandoned) == 1
+    assert abandoned[0]["error_type"] == "RuntimeError"
+    assert "already failed before waiter resumed" in str(abandoned[0]["error"])
+
+
+async def test_a_waiter_delivered_failure_is_not_logged_as_abandoned(
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """When a waiter receives the flight's exception directly, the memo does
+    not emit an abandoned-read warning."""
+    memo = _memo(_ManualClock())
+    pool, _ = _two_pools()
+
+    async def load(_pool: BoundedPool) -> dict[str, Any]:
+        raise RuntimeError("delivered to waiter")
+
+    with pytest.raises(RuntimeError, match="delivered to waiter"):
+        await _snapshot(memo, pool, load)
+    await asyncio.sleep(0)
+
+    abandoned = [
+        event
+        for event in structlog_capture
+        if event.get("event") == "fleet-snapshot-abandoned-read-failed"
+    ]
+    assert abandoned == []
+
+
 async def test_a_rotated_pool_drops_the_cached_document_at_once() -> None:
     """A document read through one pool is never served to a viewer on another,
     and the first lookup through the new pool clears the stale set."""
@@ -1424,8 +1612,11 @@ def test_the_root_serves_the_console_with_the_snapshots_own_numbers() -> None:
     assert response.status_code == 200, response.text[:400]
     assert response.headers["content-type"].startswith("text/html")
     html = response.text
-    assert '<h2 class="text-xl font-semibold tracking-tight mb-2">Fleet overview</h2>' in html
-    assert '<time datetime="2026-12-15T07:30:24+00:00">' in html
+    assert re.search(r"<h2\b[^>]*>\s*Fleet overview\s*</h2>", html) is not None
+    assert (
+        'Snapshot read <time datetime="2026-12-15T07:30:24+00:00" '
+        'title="2026-12-15T07:30:24+00:00">'
+    ) in html
     assert "cached up to 5s" in html
     assert "Prior 24h: 5 failed, 0 crashed" in html
     assert 'worst clean p95 on <span class="font-mono">email_q</span>' in html
@@ -1451,6 +1642,8 @@ def test_the_console_announces_and_enforces_its_queue_page_cap() -> None:
     assert "queue_199" in html
     assert "queue_200" not in html
     assert "This page carries the first 200 queues by triage rank" in html
+    assert 'href="/insights?window=24h"' in html
+    assert "<code>/api/fleet</code>" in html
     assert "a bounded page: the rest of the fleet is cut at 200 rows" in html
 
 
@@ -1510,12 +1703,24 @@ def test_the_trend_is_quantized_css_bars_plus_an_accessible_table() -> None:
     table = html.split("<details", 1)[1].split("</details>", 1)[0]
     counts = re.findall(r"<td[^>]*>(\d+)</td>", table)
     assert counts == ["0", "0", "1", "0", "2", "1"]
-    for start in (
+    bucket_times = re.findall(
+        r'<time datetime="([^"]+)" title="[^"]+">([^<]+)</time>',
+        table,
+    )
+    expected_starts = (
         _AS_OF - timedelta(hours=22),
         _AS_OF - timedelta(hours=20),
         _AS_OF - timedelta(hours=18),
-    ):
-        assert f'<time datetime="{start.isoformat()}">' in table
+    )
+    assert bucket_times == [
+        (start.isoformat(), start.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC"))
+        for start in expected_starts
+    ]
+    visible_labels = [label for _, label in bucket_times]
+    assert len(set(visible_labels)) == len(expected_starts), (
+        "each trend bucket must render a distinct visible timestamp label"
+    )
+    assert 'title="2026-12-14 13:30 UTC: 2 failed, 1 crashed"' in html
 
 
 def test_the_console_scroll_regions_are_keyboard_focusable() -> None:
@@ -1570,7 +1775,7 @@ def test_an_htmx_poll_carries_the_new_snapshot_timestamp() -> None:
     fleet numbers for the rest of the polling session."""
     mounted = _Mounted(_fleet_pool())
     initial = mounted.page()
-    assert f'<time datetime="{_AS_OF.isoformat()}">' in initial.text
+    assert f'<time datetime="{_AS_OF.isoformat()}" title="{_AS_OF.isoformat()}">' in initial.text
     refreshed_at = _AS_OF + timedelta(seconds=5)
     mounted.pool.scripts[_SUMMARY_FRAGMENT] = _summary_row(as_of=refreshed_at)
     mounted.bundle.fleet_snapshot_memo.invalidate()
@@ -1578,8 +1783,10 @@ def test_an_htmx_poll_carries_the_new_snapshot_timestamp() -> None:
     tick = mounted.client.get("/", headers={"HX-Request": "true"})
 
     assert tick.status_code == 200, tick.text[:400]
-    assert "Snapshot read at" in tick.text
-    assert f'<time datetime="{refreshed_at.isoformat()}">' in tick.text
+    assert (
+        f'Snapshot read <time datetime="{refreshed_at.isoformat()}" '
+        f'title="{refreshed_at.isoformat()}">'
+    ) in tick.text
     assert len(mounted.pool.connections) == 2
 
 

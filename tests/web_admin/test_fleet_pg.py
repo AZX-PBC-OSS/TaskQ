@@ -73,7 +73,7 @@ from tests.test_insights import (
     _seed_terminal_job,  # pyright: ignore[reportPrivateUsage]
     _seed_worker,  # pyright: ignore[reportPrivateUsage]
 )
-from tests.web_admin._fixtures import admin_app, set_admin_test_env
+from tests.web_admin._fixtures import QUEUE_DRAINING_BADGE_RE, admin_app, set_admin_test_env
 from tests.web_admin.test_insights import (
     _seed_queue_page_ceiling_fleet,  # pyright: ignore[reportPrivateUsage]  # Why: the ceiling fleet is one shape, seeded once for both suites.
 )
@@ -751,6 +751,19 @@ async def test_the_queue_cap_and_per_key_limit_render_with_exact_slot_occupancy(
     assert "8 effective" in row
     assert ">3 / 1<" in row
 
+    queues_html = await _html(lab.app, "/admin/queues")
+    queue_rows = [chunk for chunk in queues_html.split("<tr") if f">{_QUEUE_CAP}</a>" in chunk]
+    assert len(queue_rows) == 1, f"/admin/queues must render exactly one row for {_QUEUE_CAP}"
+    held_match = re.search(r">(\d+) held</span>", queue_rows[0])
+    draining_match = QUEUE_DRAINING_BADGE_RE.search(queue_rows[0])
+    assert held_match is not None and draining_match is not None, queue_rows[0]
+    assert int(held_match.group(1)) == cap["held_slots"], (
+        "/admin/queues and /admin/api/fleet must report identical held slot counts"
+    )
+    assert int(draining_match.group(1)) == cap["draining_slots"], (
+        "/admin/queues and /admin/api/fleet must report identical draining slot counts"
+    )
+
 
 async def test_due_work_beyond_one_wave_is_reported_as_over_capacity(lab: _FleetLab) -> None:
     """Three due rows behind one worker's single slot is utilization 3."""
@@ -846,9 +859,10 @@ async def test_a_stalled_read_times_out_without_caching_or_leaking_the_bound(
     A second session holds ``jobs`` under an ACCESS EXCLUSIVE lock, so the
     snapshot's first read cannot complete while the request is in flight: the
     only way the request can answer is its own statement timeout cancelling the
-    read. The failure surfaces as a server error rather than a document, nothing
-    is cached (the next request re-reads and answers the untouched fleet), and
-    the pooled connection keeps no session-wide bound.
+    read. The failure maps to the admin 503 outage surface on both ``/api/fleet``
+    and ``/`` rather than serving a document, nothing is cached (the next
+    request re-reads and answers the untouched fleet), and the pooled connection
+    keeps no session-wide bound.
     """
     async with lab.stall_pool.acquire() as conn:
         session_bound = await conn.fetchval("SHOW statement_timeout")
@@ -866,12 +880,11 @@ async def test_a_stalled_read_times_out_without_caching_or_leaking_the_bound(
         )
         elapsed = time.monotonic() - started
 
-        assert response.status_code == 500, (
-            f"a failed read must not answer a document: {response.status_code}"
+        assert response.status_code == 503, (
+            f"a stalled read must answer 503 rather than a document: {response.status_code}"
         )
-        assert response.headers["content-type"].startswith("text/plain"), (
-            "the aborted snapshot must be the boundary's plain 500, not a snapshot or HTML"
-        )
+        assert response.headers["retry-after"] == "2"
+        assert response.json() == {"detail": "postgres_unavailable"}
         assert (
             await locker.fetchval(
                 "SELECT count(*) FROM pg_locks WHERE relation = $1::regclass "
@@ -885,6 +898,14 @@ async def test_a_stalled_read_times_out_without_caching_or_leaking_the_bound(
             f"statement timeout can have ended the read (elapsed {elapsed:.1f}s)"
         )
         assert elapsed < 60.0
+
+        page = await _navigate(lab.stall_app, f"/admin/?window={_WINDOW}")
+        assert page.status_code == 503, (
+            f"the HTML console must render its branded 503 page on timeout: {page.status_code}"
+        )
+        assert page.headers["retry-after"] == "5"
+        assert "text/html" in page.headers["content-type"]
+        assert "The queue database is unreachable" in page.text
     finally:
         await locker.execute("ROLLBACK")
         await locker.close()

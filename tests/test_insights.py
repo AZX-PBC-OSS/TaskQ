@@ -1348,7 +1348,7 @@ async def test_queue_status_counts_reports_the_live_census_and_stored_config(
     matrix: tuple[asyncpg.Connection, str],
 ) -> None:
     """Census, configuration and cap occupancy for one queue, each read off the
-    population it describes: pending rows (due subset and oldest age off
+    population it describes: pending rows (due subset and oldest due age off
     scheduled_at), armed rows (the already-due subset the sweep has not
     promoted), running rows, the stored config, and the queue-cap bucket.
 
@@ -1425,6 +1425,34 @@ async def test_queue_status_counts_reports_the_live_census_and_stored_config(
         "held_slots",
         "draining_slots",
     }
+
+
+async def test_queue_status_counts_reports_null_oldest_age_for_future_only_pending(
+    matrix: tuple[asyncpg.Connection, str],
+) -> None:
+    """A queue holding only future-dated pending rows (for example after lease
+    reclaim backoff) has no due work yet, so oldest_pending_age_s must be NULL
+    rather than a negative age.
+    """
+    conn, schema = matrix
+    q = "future_pending_only_q"
+    await conn.execute(
+        f"""INSERT INTO {schema}.jobs (
+                id, actor, queue, payload, max_attempts, retry_kind, status, scheduled_at
+            ) VALUES (
+                $1, 'future_pending_a', $2, '{{"v": 1}}'::jsonb, 3, 'transient',
+                'pending'::{schema}.job_status, now() + interval '60 seconds'
+            )""",
+        new_job_id(),
+        q,
+    )
+
+    rows = await fetch_queue_status_counts(conn, schema=schema)
+    mine = {r["queue"]: r for r in rows}[q]
+
+    assert mine["pending_count"] == 1
+    assert mine["due_pending_count"] == 0
+    assert mine["oldest_pending_age_s"] is None
 
 
 async def test_queue_status_counts_ranks_paused_then_active_before_idle(

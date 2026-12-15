@@ -40,6 +40,7 @@ __all__ = [
     "emit_park_marker_core",
     "emit_park_predicate",
     "emit_park_predicate_qualified",
+    "queue_cap_slot_counts_sql",
     "workflow_cancel_excluded_row",
     "workflow_retry_excluded_row",
 ]
@@ -432,6 +433,25 @@ def workflow_retry_excluded_row(
         return False
     # A cancel-excluded row always carries a non-null step_key.
     return step_key != WF_LOOP_ESCALATION_STEP_KEY
+
+
+def queue_cap_slot_counts_sql(
+    alias: str = "",
+    *,
+    held_as: str = "held_slots",
+    draining_as: str = "draining_slots",
+) -> str:
+    """Return the SELECT-list pair counting held and draining queue-cap slots.
+
+    Counts slots currently held by a job (``job_id IS NOT NULL``) and the held
+    subset marked ``draining`` by a shrunken or cleared cap. A free marked row
+    (``job_id IS NULL AND draining``) is not capacity in use and never counts.
+    """
+    prefix = f"{alias}." if alias else ""
+    return (
+        f"count(*) FILTER (WHERE {prefix}job_id IS NOT NULL) AS {held_as}, "
+        f"count(*) FILTER (WHERE {prefix}job_id IS NOT NULL AND {prefix}draining) AS {draining_as}"
+    )
 
 
 def double_braces(text: str) -> str:

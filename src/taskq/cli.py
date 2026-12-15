@@ -87,6 +87,7 @@ from taskq._text import (
 )
 from taskq._verdicts import (  # pyright: ignore[reportPrivateUsage]  # Why: the CLI and both admin fleet views deliberately share one driver-free verdict contract.
     OVER_CAPACITY,
+    PROMOTION_STALLED,
     UNSERVABLE,
     queue_verdicts,
 )
@@ -3914,6 +3915,12 @@ _INSIGHTS_SURFACES: Final = ("wait", "balance", "drain", "cron", "all")
 
 _INSIGHTS_NO_CAPACITY_MARKER: Final[str] = "!! no capacity"
 _INSIGHTS_OVER_THRESHOLD_MARKER: Final[str] = "!! over threshold"
+_INSIGHTS_PROMOTION_STALLED_MARKER: Final[str] = "!! promotion stalled"
+_INSIGHTS_BALANCE_MARKERS: Final[dict[str, str]] = {
+    PROMOTION_STALLED: _INSIGHTS_PROMOTION_STALLED_MARKER,
+    UNSERVABLE: _INSIGHTS_NO_CAPACITY_MARKER,
+    OVER_CAPACITY: _INSIGHTS_OVER_THRESHOLD_MARKER,
+}
 _INSIGHTS_RUNAWAY_MARKER: Final[str] = "!! runaway trending"
 _INSIGHTS_NO_TRAFFIC_ETA: Final[str] = "no traffic in window"
 
@@ -3980,18 +3987,24 @@ def insights(
       `--actor` switches to the per-(actor, queue) grouping and keeps
       one actor's rows.
 
-    * `balance` — is the fleet imbalanced, per queue. Columns: `depth`
-      (pending rows due now — the work a worker could claim this
+    * `balance`: is the fleet imbalanced, per queue. Columns: `depth`
+      (pending rows due now, the work a worker could claim this
       instant), `live` (workers subscribed to the queue and heartbeating
       in the last 30s), `effective_capacity` (the routed actors'
       summed `max_concurrent` x live workers: the queue's in-flight
       ceiling under the current fleet), `utilization` (depth ÷
-      effective capacity), `oldest_due` (age of the oldest due job:
-      a large depth with a tiny age is a burst, a small depth with a
-      large age is a strand), `flag`. Rows with utilization > 1 are
-      MARKED `!! over threshold` (more due work than one wave of
-      capacity can absorb); `!! no capacity` marks the starvation shape
-      (no live worker or no actor capacity serves the queue).
+      effective capacity; `-` when undefined), `oldest_due` (age of the
+      oldest due job: a large depth with a tiny age is a burst, a small
+      depth with a large age is a strand), `flag`. Active fault markers
+      render in triage order (comma-separated when more than one fires):
+      `!! promotion stalled` when due `scheduled` rows have waited more
+      than 300s without promotion; `!! no capacity` when due pending
+      work has no live worker, no routed actor, or every routed actor
+      capped at 0; `!! over threshold` when utilization > 1 (more due
+      work than one wave of capacity can absorb). A queue with a live
+      worker routed only by uncapped actors has undefined utilization
+      (`-`), not starvation, so it earns no capacity flag; a paused
+      queue suppresses all flags because pausing is intentional.
 
     * `drain` — seconds-to-drain, per queue: due depth ÷ completions
       per second over the window. This is a THROUGHPUT extrapolation,
@@ -4219,12 +4232,10 @@ async def _insights_balance(conn: Any, *, schema: str, queue: str | None) -> Non
             actor_capacity=r["actor_capacity"],
             utilization=utilization,
         )
-        if utilization is None:
-            util_text = "-"
-            flag = _INSIGHTS_NO_CAPACITY_MARKER if UNSERVABLE in verdicts else ""
-        else:
-            util_text = f"{utilization:.2f}"
-            flag = _INSIGHTS_OVER_THRESHOLD_MARKER if OVER_CAPACITY in verdicts else ""
+        util_text = "-" if utilization is None else f"{utilization:.2f}"
+        flag = ", ".join(
+            _INSIGHTS_BALANCE_MARKERS[v] for v in verdicts if v in _INSIGHTS_BALANCE_MARKERS
+        )
         age = (
             "-"
             if r["oldest_due_age_s"] is None

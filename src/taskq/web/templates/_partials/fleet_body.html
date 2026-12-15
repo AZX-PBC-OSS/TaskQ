@@ -17,7 +17,7 @@
      hx-swap="outerHTML"
      hx-target="#fleet-body"{% endif %}>
   <p class="text-xs text-slate-500 dark:text-slate-400">
-    Snapshot read at <time datetime="{{ as_of | iso_attr }}">{{ as_of | time_ago }}</time>, cached up to {{ cache_ttl_s | int }}s.
+    Snapshot read <time datetime="{{ as_of | iso_attr }}" title="{{ as_of | iso_attr }}">{{ as_of | time_ago }}</time>, cached up to {{ cache_ttl_s | int }}s.
     Every window is the trailing <strong>{{ window }}</strong> against the prior <strong>{{ window }}</strong>, measured on the database clock.
     {% if live == "off" %}
     <strong class="text-amber-700 dark:text-amber-300" role="status">Live updates are paused</strong>: this page will not refresh until you resume them.
@@ -91,7 +91,7 @@
         {% for bucket in trend %}
         <div class="flex-1 flex flex-col justify-end h-full">
           <div class="fleet-trend-bar w-full rounded-t bg-red-500 dark:bg-red-400" data-level="{{ bucket.level }}"
-               title="{{ bucket.bucket_start | time_ago }}: {{ bucket.failed }} failed, {{ bucket.crashed }} crashed"></div>
+               title="{{ bucket.bucket_label }}: {{ bucket.failed }} failed, {{ bucket.crashed }} crashed"></div>
         </div>
         {% endfor %}
       </div>
@@ -127,7 +127,7 @@
       <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
       {% for bucket in trend %}
         <tr class="even:bg-slate-50/50 dark:even:bg-slate-800/50">
-          <td class="px-4 py-2.5 font-mono text-xs"><time datetime="{{ bucket.bucket_start | iso_attr }}">{{ bucket.bucket_start | time_ago }}</time></td>
+          <td class="px-4 py-2.5 font-mono text-xs"><time datetime="{{ bucket.bucket_start | iso_attr }}" title="{{ bucket.bucket_start | time_ago }}">{{ bucket.bucket_label }}</time></td>
           <td class="px-4 py-2.5 font-mono text-xs">{{ bucket.failed }}</td>
           <td class="px-4 py-2.5 font-mono text-xs">{{ bucket.crashed }}</td>
         </tr>
@@ -214,8 +214,7 @@
     </div>
     <p id="fleet-queue-truncation" hx-swap-oob="innerHTML" class="text-xs text-slate-500 dark:text-slate-400 mt-2">
       {% if queues_truncated %}
-      This page carries the first 200 queues by triage rank; read <code>taskq.insights.fetch_queue_status_counts</code>
-      directly, or <code>/api/fleet</code>, for the bounded page contract.
+      This page carries the first 200 queues by triage rank; open <a href="{{ base_path }}/insights?window={{ window }}" class="underline">Insights</a> for the uncapped actionable view, or read <code>/api/fleet</code> for the bounded JSON contract.
       {% endif %}
     </p>
   </section>

@@ -40,8 +40,9 @@ work with no JavaScript at all.
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Awaitable, Callable, Mapping
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote
@@ -80,7 +81,7 @@ from taskq.web.admin._factory import (
     get_settings,
     get_templates,
 )
-from taskq.web.admin._fleet_memo import FLEET_SNAPSHOT_TTL_S, FleetSnapshotMemo
+from taskq.web.admin._fleet_memo import FleetSnapshotMemo
 from taskq.web.admin._verdicts import queue_verdicts
 
 if TYPE_CHECKING:
@@ -96,6 +97,11 @@ _QUEUE_PAGE_LIMIT: int = QUEUE_STATUS_COUNTS_LIMIT_CEILING
 #: not a backlog that needs draining in batches.
 _STATEMENT_TIMEOUT: str = "2000ms"
 _STATEMENT_TIMEOUT_SQL: str = "SELECT set_config('statement_timeout', $1, true)"
+
+#: Aggregate deadline across all six sequential reads on one checked-out
+#: connection, keeping six near-limit statements or a wedged socket from
+#: pinning a pooled connection past one tight wall-clock budget.
+_SNAPSHOT_TIMEOUT_S: float = 6.0
 
 #: JSON bodies render through ``taskq._json`` (meteorjson), never stdlib json or
 #: orjson: one serializer for every TaskQ module, byte-identical contract.
@@ -231,6 +237,7 @@ async def _read_fleet_snapshot(
     window: str,
     window_delta: timedelta,
     worker_liveness_seconds: int,
+    cache_ttl_s: float,
 ) -> dict[str, Any]:
     """Run the six bounded reads and shape them into the snapshot document.
 
@@ -240,25 +247,28 @@ async def _read_fleet_snapshot(
     so no seventh clock probe is needed to date it.
     """
     async with pool.acquire() as conn:
-        summary = await _read(conn, fetch_failure_summary, schema=schema, window=window_delta)
-        trend = await _read(
-            conn,
-            fetch_failure_trend,
-            schema=schema,
-            window=window_delta,
-            bucket=INSIGHTS_TREND_BUCKETS[window],
-        )
-        census_rows = await _read(
-            conn, fetch_queue_status_counts, schema=schema, limit=_QUEUE_PAGE_LIMIT
-        )
-        imbalance_rows = await _read(
-            conn,
-            fetch_queue_imbalance,
-            schema=schema,
-            worker_liveness_seconds=worker_liveness_seconds,
-        )
-        wait_rows = await _read(conn, fetch_wait_distribution, schema=schema, window=window_delta)
-        dead_letters = await _read(conn, fetch_open_dead_letter_summary, schema=schema)
+        async with asyncio.timeout(_SNAPSHOT_TIMEOUT_S):
+            summary = await _read(conn, fetch_failure_summary, schema=schema, window=window_delta)
+            trend = await _read(
+                conn,
+                fetch_failure_trend,
+                schema=schema,
+                window=window_delta,
+                bucket=INSIGHTS_TREND_BUCKETS[window],
+            )
+            census_rows = await _read(
+                conn, fetch_queue_status_counts, schema=schema, limit=_QUEUE_PAGE_LIMIT
+            )
+            imbalance_rows = await _read(
+                conn,
+                fetch_queue_imbalance,
+                schema=schema,
+                worker_liveness_seconds=worker_liveness_seconds,
+            )
+            wait_rows = await _read(
+                conn, fetch_wait_distribution, schema=schema, window=window_delta
+            )
+            dead_letters = await _read(conn, fetch_open_dead_letter_summary, schema=schema)
 
     # Truncation is the caller's evidence, so the census is sliced here: the
     # read overfetches one row and leaves the decision with this page.
@@ -283,7 +293,7 @@ async def _read_fleet_snapshot(
     return {
         "window": window,
         "as_of": summary["as_of"],
-        "cache_ttl_s": FLEET_SNAPSHOT_TTL_S,
+        "cache_ttl_s": cache_ttl_s,
         "failures": {
             "current": {
                 "failed": int(summary["current_failed"]),
@@ -358,6 +368,7 @@ async def _snapshot(
             window=window,
             window_delta=window_delta,
             worker_liveness_seconds=settings.admin_worker_liveness_seconds,
+            cache_ttl_s=memo.ttl_seconds,
         ),
     )
 
@@ -419,6 +430,13 @@ def _queue_view(queue: Mapping[str, Any]) -> dict[str, Any]:
     }
 
 
+def _bucket_label(value: Any) -> str:
+    """Format a bucket start as a distinct visible UTC timestamp."""
+    if isinstance(value, datetime):
+        return value.astimezone(UTC).strftime("%Y-%m-%d %H:%M UTC")
+    return str(value)
+
+
 def _console_context(
     document: Mapping[str, Any],
     *,
@@ -453,6 +471,7 @@ def _console_context(
         "trend": [
             {
                 "bucket_start": bucket["bucket_start"],
+                "bucket_label": _bucket_label(bucket["bucket_start"]),
                 "failed": int(bucket["failed"]),
                 "crashed": int(bucket["crashed"]),
                 "level": _trend_level(int(bucket["failed"]) + int(bucket["crashed"]), peak),

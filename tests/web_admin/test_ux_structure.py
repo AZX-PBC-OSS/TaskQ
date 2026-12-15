@@ -142,7 +142,7 @@ def test_the_fleet_console_is_a_titled_landmark(
     client = _make_prefixed_app(stub_pool)
     html = client.get(f"{_PREFIX}/").text
     assert html.count("<main") == 1
-    assert '<h2 class="text-xl font-semibold tracking-tight mb-2">Fleet overview</h2>' in html
+    assert re.search(r"<h2\b[^>]*>\s*Fleet overview\s*</h2>", html) is not None
 
 
 # ── History page styling ────────────────────────────────────────────────

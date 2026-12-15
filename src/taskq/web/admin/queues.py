@@ -18,6 +18,7 @@ from taskq.backend._dispatch import (
     set_queue_paused,  # pyright: ignore[reportPrivateUsage]  # Why: the operator-grade queue-pause seam (validation + cache invalidation live with the row write); importing the worker's wrapper instead would violate the admin package's import boundary.
 )
 from taskq.backend._protocol import _validate_queue_name  # pyright: ignore[reportPrivateUsage]  # Why: the HTTP boundary applies the canonical queue-name rule before checking out a connection.
+from taskq.backend._sql_fragments import queue_cap_slot_counts_sql
 from taskq.constants import MAX_QUEUE_MAX_CONCURRENT, QUEUE_PARTITION_DIGEST_LOG_CHARS
 from taskq.insights import fetch_queue_partitions
 from taskq.ratelimit.registry import queue_concurrency_reservation_name
@@ -110,8 +111,7 @@ _QUEUE_STATE_SQL = (
 # before the next reconcile deleted it) is not capacity and never counts here.
 _QUEUE_CAP_SLOTS_SQL = (
     "SELECT bucket_name, "
-    "count(*) FILTER (WHERE job_id IS NOT NULL) AS held_count, "
-    "count(*) FILTER (WHERE job_id IS NOT NULL AND draining) AS draining_count "
+    f"{queue_cap_slot_counts_sql(held_as='held_count', draining_as='draining_count')} "
     'FROM "{schema}".reservation_slots '
     "WHERE bucket_name = ANY($1::text[]) "
     "AND (job_id IS NOT NULL OR draining) "

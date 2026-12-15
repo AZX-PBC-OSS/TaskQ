@@ -420,9 +420,11 @@ work**, then the rest by name. Each row merges three inputs, so a single
 read answers "what is in this queue and what is it configured to do":
 
 - `pending_count`: every pending row (the per-actor backlog gauge's own
-  population). `due_pending_count` is the claimable subset, and
-  `oldest_pending_age_s` is the oldest row's age measured from
-  `scheduled_at`, the waiting-since clock, over **all** pending rows.
+  population). `due_pending_count` is the claimable subset
+  (`scheduled_at <= statement_timestamp()`), and `oldest_pending_age_s` is
+  the oldest **due** pending row's age measured from `scheduled_at` (NULL
+  when no pending row is due yet, so a queue holding only future-dated
+  pending rows never reports a negative age).
 - `scheduled_count`: every armed row. `due_scheduled_count` and
   `oldest_due_scheduled_age_s` are the subset whose `scheduled_at` has
   already passed: the transient state between a snooze elapsing and the
