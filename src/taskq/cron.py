@@ -539,41 +539,97 @@ def _submit_factory_call(
 
 
 _FACTORY_TIMEOUT_S: Final = 5.0
-"""The per-factory deadline ``resolve_payload`` enforces on both phases of
-a factory: the call itself (run off the event loop) and, for a factory that
-returns a coroutine, the await of that coroutine back on the loop."""
+"""The per-factory budget ``resolve_payload`` enforces on a factory as a
+whole: the call itself (run off the event loop) and, for a factory that
+returns a coroutine, the await of that coroutine back on the loop share
+this one budget rather than getting one each."""
+
+
+def _loop_clock() -> float:
+    """The clock a payload factory's budget is measured on.
+
+    A factory runs under whichever deadline its caller armed on the running
+    loop's clock (the cron tick's whole-tick scope, a request handler's own
+    bound), so reading this one function keeps a factory's remaining budget in
+    the same domain as the deadline that will cancel that caller, which
+    ``time.monotonic`` is not on a non-default loop.
+    """
+    return asyncio.get_running_loop().time()
+
+
+def _close_unawaited(result: object) -> None:
+    """Close *result* if it is a coroutine nobody will ever await.
+
+    A sync factory may return a coroutine (the published contract), and the
+    caller can leave before it arrives. An unawaited coroutine holds its frame
+    and makes Python report ``coroutine ... was never awaited`` against a
+    factory that only did what its contract allows, so it is closed the moment
+    it is known to be orphaned.  Closing an unstarted coroutine throws
+    ``GeneratorExit`` into it and touches no event loop, so this is safe from
+    the worker thread that completes an abandoned call.
+    """
+    if inspect.iscoroutine(result):
+        result.close()
+
+
+def _close_abandoned_awaitable(future: Future[object]) -> None:
+    """Done-callback for a payload-factory call whose waiter already left.
+
+    The call keeps running on its worker thread after the deadline cut its
+    waiter, and it may still return a coroutine nothing will attend to; this
+    closes that coroutine as it arrives instead of retaining its frame until
+    the garbage collector reaches the abandoned future.
+    """
+    if future.cancelled() or future.exception() is not None:
+        return
+    _close_unawaited(future.result())
 
 
 async def _await_factory_bounded(
     payload_factory: str,
     work: Awaitable[object],
-    timeout_s: float | None = None,
+    *,
+    deadline_at: float,
+    budget_s: float,
 ) -> object:
-    """Await one phase of a payload factory under the factory deadline.
+    """Await one phase of a payload factory under the factory's deadline.
 
-    *timeout_s* overrides :data:`_FACTORY_TIMEOUT_S` for this call, the
-    cron tick passes its ``cron_payload_factory_timeout`` setting already
-    clamped to what is left of its whole-tick budget, so a per-factory
-    budget can never silently exceed it (the leader's whole-tick
-    ``asyncio.timeout`` would then cancel mid-factory, losing the named
-    per-schedule failure this path exists to record).
+    *deadline_at* is the factory's single absolute deadline on
+    :func:`_loop_clock`'s clock and *budget_s* the budget behind it, shared
+    by both phases of the factory: a call that spends part of its budget
+    leaves only the remainder for the awaitable it returns, so the pair can
+    never consume twice what the caller granted.  The cron tick passes its
+    ``cron_payload_factory_timeout`` setting already clamped to what is left
+    of its whole-tick budget, so a per-factory budget can never silently
+    exceed it (the leader's whole-tick ``asyncio.timeout`` would then cancel
+    mid-factory, losing the named per-schedule failure this path exists to
+    record).
 
-    A timeout raises ``TimeoutError`` naming the factory's dotted path: the
-    schedule's error text is the only place an operator sees WHICH factory
-    hung.  A factory that fails with its own ``TimeoutError`` reason keeps
-    that reason, "pool exhausted" is the diagnosis, "hung for 5s" would be
-    a lie.  The type stays ``TimeoutError`` so every classification and
-    catch site downstream is unchanged.
+    A timeout raises ``TimeoutError`` naming the factory's dotted path and
+    its budget: the schedule's error text is the only place an operator sees
+    WHICH factory hung.  A factory that fails with its own ``TimeoutError``
+    reason keeps that reason, "pool exhausted" is the diagnosis, "hung for
+    5s" would be a lie.  The type stays ``TimeoutError`` so every
+    classification and catch site downstream is unchanged.
     """
-    effective_timeout = _FACTORY_TIMEOUT_S if timeout_s is None else timeout_s
+    remaining = deadline_at - _loop_clock()
+    if remaining <= 0:
+        # The earlier phase spent the budget. Nothing may be awaited now, so
+        # close the coroutine the factory just returned before raising, or
+        # Python reports it as never awaited.
+        _close_unawaited(work)
+        raise TimeoutError(
+            f"cron payload factory {payload_factory!r} timed out after {budget_s:g}s: "
+            "its whole budget was spent before this phase could run"
+        )
     try:
-        return await asyncio.wait_for(work, timeout=effective_timeout)
+        return await asyncio.wait_for(work, timeout=remaining)
     except TimeoutError as exc:
         reason = str(exc)
         if reason:
             raise TimeoutError(f"cron payload factory {payload_factory!r}: {reason}") from exc
         raise TimeoutError(
-            f"cron payload factory {payload_factory!r} timed out after {effective_timeout:g}s"
+            f"cron payload factory {payload_factory!r} timed out after {budget_s:g}s"
         ) from exc
 
 
@@ -596,12 +652,12 @@ async def resolve_payload(
     deadline instead of freezing every timer on the loop (this bound and the
     caller's whole-tick deadline alike) while the tick holds the cron
     advisory lock.  A factory that RETURNS an awaitable keeps loop
-    affinity: the awaitable is awaited back on the loop under the same
-    ``wait_for``.  ``BaseModel`` results are converted via
-    ``.model_dump(mode="json")``, the same JSON-safe projection
-    :meth:`~taskq.client.JobsClient.enqueue` stores, so a ``Decimal``, an
-    enum, or a custom serialiser round-trips through the job payload
-    identically whether a cron fire or a direct enqueue produced it;
+    affinity: the awaitable is awaited back on the loop under the SAME
+    per-factory deadline, not a second one.  ``BaseModel`` results are
+    converted via ``.model_dump(mode="json")``, the same JSON-safe
+    projection :meth:`~taskq.client.JobsClient.enqueue` stores, so a
+    ``Decimal``, an enum, or a custom serialiser round-trips through the job
+    payload identically whether a cron fire or a direct enqueue produced it;
     ``dict`` results are returned as-is.  Raises ``TypeError`` for
     unexpected return types.
 
@@ -615,9 +671,9 @@ async def resolve_payload(
     Raises:
         TypeError: factory returned an unexpected type (not dict or
             BaseModel).
-        TimeoutError: the factory call, or the awaitable it returned,
-            outlived the 5 s per-factory deadline; the message names the
-            factory.
+        TimeoutError: the factory's whole budget (5 s at the default, or
+            *timeout_s*) elapsed across its call and the awaitable it
+            returned; the message names the factory and the budget.
         ImportError / AttributeError: propagated from :func:`_resolve_factory`.
         RuntimeError: the factory pool refused the call without running it:
             every thread is stranded on factories that never returned and
@@ -626,6 +682,14 @@ async def resolve_payload(
     """
     if payload_factory is not None:
         factory = _resolve_factory(payload_factory)
+        # ONE deadline for the whole factory, captured before either phase
+        # runs: the call phase and, for a factory that returns one, the
+        # awaitable's await spend the same budget, so the pair cannot hold
+        # 2 x timeout_s. _resolve_factory stays outside it, importing a
+        # module is a one-time cached cost of the dotted path, not part of
+        # the factory's declared budget.
+        budget_s = _FACTORY_TIMEOUT_S if timeout_s is None else timeout_s
+        deadline_at = _loop_clock() + budget_s
         result: object
         if inspect.iscoroutinefunction(factory):
             # Calling a coroutine function builds a coroutine object and
@@ -643,7 +707,8 @@ async def resolve_payload(
                 result = await _await_factory_bounded(
                     payload_factory,
                     asyncio.wrap_future(future, loop=loop),
-                    timeout_s=timeout_s,
+                    deadline_at=deadline_at,
+                    budget_s=budget_s,
                 )
             except SystemExit as exc:
                 raise SystemExitCarrierError(exc, source="cron payload factory") from exc
@@ -661,12 +726,21 @@ async def resolve_payload(
                     call.waiter_gone = True
                     if call in _running_factory_calls:
                         _abandoned_factory_calls.add(call)
+                # The call keeps running after this waiter leaves, and a sync
+                # factory may still return an awaitable nobody will await.
+                future.add_done_callback(_close_abandoned_awaitable)
                 raise
         if inspect.isawaitable(result):
             # An awaitable-returning factory keeps loop affinity: its body
-            # runs here, on the loop, under the same deadline.
+            # runs here, on the loop, under whatever is left of the budget
+            # the call phase above shared with it.
             try:
-                result = await _await_factory_bounded(payload_factory, result, timeout_s=timeout_s)
+                result = await _await_factory_bounded(
+                    payload_factory,
+                    result,
+                    deadline_at=deadline_at,
+                    budget_s=budget_s,
+                )
             except SystemExit as exc:
                 raise SystemExitCarrierError(exc, source="cron payload factory") from exc
         if isinstance(result, BaseModel):

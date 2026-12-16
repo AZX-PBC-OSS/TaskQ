@@ -16,9 +16,8 @@ by path and pins the operator-visible count for each:
    cannot re-emit;
 3. leader failover mid-tick — the old leader's rollback reports nothing,
    the new leader's committed re-fire counts once;
-4. budget deferral, committed — counted (the suppression UPDATE durably
-   advances past the owed slots); budget deferral rolled back — nothing,
-   re-attempted, counted once on the commit;
+4. budget deferral, committed or rolled back — no skip count while the owed
+   slots remain owed; the later committed fire counts them once;
 5. the auto-disable boundary — a failing schedule's strikes count
    NOTHING (its UPDATE never advances ``next_fire_at``, the slots are
    re-attempted) right through the disable itself.
@@ -65,7 +64,7 @@ from .test_cron_loop import (
     _FakeCronConn,
     _make_actor_config_row,
     _make_schedule_row,
-    _SteppableMonotonic,
+    _SteppableClock,
     _success_updates,
     _suppression_updates,
     _tick,
@@ -373,7 +372,7 @@ async def test_leader_failover_mid_tick_counts_the_drop_exactly_once(
 # ── census path 4: budget deferral, committed and rolled back ──────────
 
 
-async def test_a_budget_deferred_suppression_counts_only_once_it_commits(
+async def test_a_rolled_back_budget_deferral_leaves_the_later_fire_counted_once(
     metric_reader: InMemoryMetricReader,
     gate_maps: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -381,11 +380,8 @@ async def test_a_budget_deferred_suppression_counts_only_once_it_commits(
     """The budget-deferral census, both halves.
 
     Tick 1: the consumer fires and eats the funded grant; the OVERDUE
-    schedule behind it defers (its ``skipped_slots`` were already
-    computed in planning) and the suppression UPDATE durably advances it
-    past the owed slots. The COMMIT fails. Nothing is counted: the
-    rolled-back suppression did not durably advance anything — the owed
-    slots are re-attempted.
+    schedule behind it defers for one cadence, keeping its owed slots. The
+    COMMIT fails. Nothing is counted: the owed slots are re-attempted.
 
     Tick 2: with budget to fund both factories, the consumer fires (2
     dropped hourly slots) and the deferred schedule fires (3 dropped
@@ -418,7 +414,7 @@ async def test_a_budget_deferred_suppression_counts_only_once_it_commits(
     )
     settings = _runaway_settings()
     backend = InMemoryBackend(clock=FakeClock(_NOW))
-    fake_time = _SteppableMonotonic(100.0)
+    fake_time = _SteppableClock(100.0)
 
     async def _grant_consuming_resolver(
         row: object, *, timeout_s: float | None = None
@@ -427,7 +423,7 @@ async def test_a_budget_deferred_suppression_counts_only_once_it_commits(
         return {}
 
     monkeypatch.setattr(cron_loop, "resolve_payload", _grant_consuming_resolver)
-    monkeypatch.setattr(cron_loop, "time", fake_time)
+    monkeypatch.setattr(cron_loop, "_loop_clock", fake_time)
 
     async with conn.transaction():
         fired = await _tick(conn, settings, backend)
@@ -465,18 +461,16 @@ async def test_a_budget_deferred_suppression_counts_only_once_it_commits(
     assert _gauge_depths(metric_reader) == {"consumer_actor": 2, "deferred_runaway_actor": 3}
 
 
-async def test_a_committed_budget_deferral_counts_its_skips_from_the_suppression_alone(
+async def test_a_committed_budget_deferral_counts_only_the_later_actual_fire(
     metric_reader: InMemoryMetricReader,
     gate_maps: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The census row for the committed deferral, on the gated path, with
-    the suppression as the only possible source of the count: the
-    deferred schedule never fires — its owed slots are dropped purely by
-    the committed suppression UPDATE advancing ``next_fire_at`` past
-    them. If the suppression stopped carrying its ``skipped_slots``, the
-    drops would vanish from the metrics plane (the one silent-loss hole
-    the fix closed)."""
+    """A one-cadence deferral keeps slots owed and must not count them.
+
+    The deferred schedule's next committed fire counts the catch-up drops once.
+    Counting the deferral too would report six drops for three owed slots.
+    """
     consumer_id, deferred_id = new_uuid(), new_uuid()
     conn = _GatedCronConn(
         pid=2**30 + 41,
@@ -503,16 +497,18 @@ async def test_a_committed_budget_deferral_counts_its_skips_from_the_suppression
     )
     settings = _runaway_settings()
     backend = InMemoryBackend(clock=FakeClock(_NOW))
-    fake_time = _SteppableMonotonic(100.0)
+    fake_time = _SteppableClock(100.0)
 
     async def _grant_consuming_resolver(
         row: object, *, timeout_s: float | None = None
     ) -> dict[str, object]:
-        fake_time.advance(timeout_s or 0.0)
+        # Leave 1.0s funded: below the 1.125s minimum factory grant, but
+        # enough for the deferred schedule's backlog walk to observe depth.
+        fake_time.advance(max(0.0, (timeout_s or 0.0) - 1.0))
         return {}
 
     monkeypatch.setattr(cron_loop, "resolve_payload", _grant_consuming_resolver)
-    monkeypatch.setattr(cron_loop, "time", fake_time)
+    monkeypatch.setattr(cron_loop, "_loop_clock", fake_time)
 
     async with conn.transaction():
         fired = await _tick(conn, settings, backend)
@@ -523,17 +519,37 @@ async def test_a_committed_budget_deferral_counts_its_skips_from_the_suppression
         dict(p.attributes or {})["actor"]: p.value
         for p in counter_data_points(metric_reader, _SKIP_COUNTER)
     }
-    assert by_actor.get("deferred_runaway_actor") == 3, (
-        "the deferred schedule never fired - its three dropped slots can "
-        "only have come from the committed suppression's carried count; "
-        "if this reads 0 (or is missing), the budget-deferral drops are "
-        "silently lost again"
+    assert "deferred_runaway_actor" not in by_actor, (
+        "the deferral advanced only one cadence; its three historical slots "
+        "remain owed and cannot be reported as dropped"
     )
     assert by_actor.get("consumer_actor") == 2
     assert _gauge_depths(metric_reader) == {
         "consumer_actor": 2,
         "deferred_runaway_actor": 3,
-    }, "the gauge takes the suppression's depth too, not just the counter's"
+    }, "the gauge may show the still-owed depth without counting it as dropped"
+
+    async def _fast_resolver(row: object, *, timeout_s: float | None = None) -> dict[str, object]:
+        return {}
+
+    monkeypatch.setattr(cron_loop, "resolve_payload", _fast_resolver)
+    async with conn.transaction():
+        fired = await _tick(conn, settings, backend)
+    assert fired == 2
+    conn.deliver_commit_notify()
+
+    by_actor = {
+        dict(p.attributes or {})["actor"]: p.value
+        for p in counter_data_points(metric_reader, _SKIP_COUNTER)
+    }
+    assert by_actor.get("deferred_runaway_actor") == 3, (
+        "the actual fire must count its three drops once, not zero and not "
+        "six from charging the earlier deferral as well"
+    )
+    assert _gauge_depths(metric_reader) == {
+        "consumer_actor": 2,
+        "deferred_runaway_actor": 3,
+    }
 
 
 # ── census path 5: the auto-disable boundary counts nothing ────────────

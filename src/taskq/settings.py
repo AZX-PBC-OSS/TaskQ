@@ -3426,9 +3426,9 @@ class WorkerSettings(TaskQSettings):
     cron_payload_factory_timeout: float = Field(
         default=5.0,
         validator=_positive_finite_float,
-        description="TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT. Per-call deadline "
-        "for a cron schedule's payload factory (both the off-loop call and "
-        "the coroutine a factory returns). Default 5.0s. The tick clamps it "
+        description="TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT. Single budget "
+        "for a cron schedule's payload factory, shared by the off-loop call "
+        "and any coroutine it returns. Default 5.0s. The tick clamps it "
         "to stay strictly inside what is left of the leader's whole-tick "
         "deadline (dispatcher_command_timeout), so a factory that runs and "
         "outlives its granted deadline takes the named per-schedule failure "

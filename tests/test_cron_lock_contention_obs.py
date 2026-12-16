@@ -37,10 +37,14 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 import taskq.obs as obs_mod
 import taskq.obs._otel as otel_mod
 from taskq.constants import schema_lock_name
-from taskq.settings import WorkerSettings
 from taskq.testing.actor import FakeBackend, as_backend
 from taskq.testing.otel import counter_data_points
+from taskq.testing.settings import make_integration_settings
 from taskq.worker import cron_loop
+
+_SETTINGS = make_integration_settings("postgresql://taskq:taskq@127.0.0.1:1/taskq")
+"""Fully defaulted worker settings: the tick reads the whole-tick deadline
+(``dispatcher_command_timeout``) from its settings on entry to date itself."""
 
 if TYPE_CHECKING:
     import asyncpg
@@ -114,7 +118,7 @@ def metric_reader(monkeypatch: pytest.MonkeyPatch) -> InMemoryMetricReader:
 async def _tick(conn: _RecordingConn) -> int:
     return await cron_loop.tick_cron(
         cast("asyncpg.Connection", conn),
-        WorkerSettings(),
+        _SETTINGS,
         as_backend(FakeBackend()),
         "public",
         _WORKER_ID,

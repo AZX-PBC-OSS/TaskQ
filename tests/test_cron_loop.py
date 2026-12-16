@@ -19,9 +19,12 @@ to the ambient trace context.
 
 import asyncio
 import re
+import threading
 from collections.abc import AsyncIterator, Callable, Iterator, Mapping
 from contextlib import suppress as contextlib_suppress
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
+from enum import StrEnum
 from typing import Any
 from uuid import UUID
 
@@ -32,11 +35,13 @@ import structlog.testing
 from asyncpg.exceptions import InterfaceError, UniqueViolationError
 from opentelemetry import trace
 from opentelemetry.trace import StatusCode
+from pydantic import BaseModel
 
 from taskq._ids import new_uuid
-from taskq.backend._protocol import EnqueueArgs, JobRow
+from taskq.actor import actor as actor_decorator
+from taskq.backend._protocol import EnqueueArgs, JobFilter, JobRow
 from taskq.constants import cron_commit_gate_channel
-from taskq.cron import _factory_cache
+from taskq.cron import _factory_cache, cron
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.clock import FakeClock
@@ -45,7 +50,12 @@ from taskq.testing.otel import counter_data_points, setup_meter, setup_tracer
 from taskq.worker import cron_loop
 from taskq.worker.cron_loop import ActorFirePolicy, tick_cron
 
-from .test_leader import FakeConn, _FakeTransaction, _worker_settings
+from .test_leader import (
+    FakeConn,
+    _cron_loop_leader,
+    _FakeTransaction,
+    _worker_settings,
+)
 
 # The fake connection's server clock: every croniter seed in a tick comes
 # from this single domain, so the tests seed schedule rows relative to it.
@@ -299,8 +309,15 @@ async def _tick(
     backend: InMemoryBackend,
     worker_id: UUID | None = None,
     actor_policies: Mapping[str, ActorFirePolicy] | None = None,
+    tick_deadline_at: float | None = None,
 ) -> int:
-    """Drive one tick inside the caller-owned transaction the contract requires."""
+    """Drive one tick inside the caller-owned transaction the contract requires.
+
+    *tick_deadline_at* is passed straight through, so a test can hand the tick
+    the absolute deadline a leader iteration would (time already spent before
+    the tick is visible to it) or leave it ``None`` for a standalone caller's
+    own ``dispatcher_command_timeout`` budget.
+    """
     async with conn.transaction():
         return await tick_cron(
             conn,
@@ -309,6 +326,7 @@ async def _tick(
             "taskq",
             worker_id if worker_id is not None else new_uuid(),
             actor_policies=actor_policies,
+            tick_deadline_at=tick_deadline_at,
         )
 
 
@@ -1806,7 +1824,9 @@ async def test_cancelled_error_mid_savepoint_rolls_back_and_writes_no_strikes(
 # ── the factory deadline's budget math ─────────────────────────────────
 #
 # The per-factory deadline is ``min(cron_payload_factory_timeout, what the
-# tick has left of its whole-tick budget after the write reserve)``.  Any
+# tick has left of its whole-tick budget after the write reserve)``, measured
+# against the tick's ABSOLUTE deadline on the loop clock rather than from the
+# tick's own entry (see ``_grant_at``).  Any
 # floor under that clamp lets each factory wait exceed the budget the tick
 # actually has - and a batch of hung factories sums those floors past the
 # leader's whole-tick ``asyncio.timeout``: the outer deadline wins, the
@@ -1816,6 +1836,20 @@ async def test_cancelled_error_mid_savepoint_rolls_back_and_writes_no_strikes(
 # into an immediate, named per-schedule failure.
 
 
+def _grant_at(settings: WorkerSettings, elapsed_s: float) -> float | None:
+    """The factory grant a tick that has spent *elapsed_s* of its budget gets.
+
+    A standalone tick's deadline is its entry plus
+    ``dispatcher_command_timeout``, so entry is time zero and the absolute
+    deadline the tick hands the planner is the setting itself.
+    """
+    return cron_loop._factory_deadline(
+        settings,
+        tick_deadline_at=settings.dispatcher_command_timeout,
+        now=elapsed_s,
+    )
+
+
 class TestFactoryDeadlineMath:
     """The clamp/reserve/exhaustion edges of the per-factory deadline."""
 
@@ -1823,7 +1857,7 @@ class TestFactoryDeadlineMath:
         settings = _cron_settings(
             DISPATCHER_COMMAND_TIMEOUT="5.0", CRON_PAYLOAD_FACTORY_TIMEOUT="2.0"
         )
-        assert cron_loop._factory_deadline(settings, 0.0) == 2.0
+        assert _grant_at(settings, 0.0) == 2.0
 
     def test_the_write_reserve_stays_unspent(self) -> None:
         settings = _cron_settings(
@@ -1831,20 +1865,20 @@ class TestFactoryDeadlineMath:
         )
         # A fresh tick at the matching defaults: the clamp holds the 10%
         # write reserve back from the factory.
-        assert cron_loop._factory_deadline(settings, 0.0) == 4.5
+        assert _grant_at(settings, 0.0) == 4.5
         # Two seconds in, the clamp tracks what the tick actually has left.
-        assert cron_loop._factory_deadline(settings, 2.0) == 2.5
+        assert _grant_at(settings, 2.0) == 2.5
 
     def test_a_spent_tick_funds_no_factory_wait(self) -> None:
         settings = _cron_settings(
             DISPATCHER_COMMAND_TIMEOUT="5.0", CRON_PAYLOAD_FACTORY_TIMEOUT="5.0"
         )
-        assert cron_loop._factory_deadline(settings, 4.5) is None, (
+        assert _grant_at(settings, 4.5) is None, (
             "a tick at the edge of its funded budget must not grant even a "
             "minimal wait - per-factory floors are what sum a hung batch "
             "past the whole-tick deadline"
         )
-        assert cron_loop._factory_deadline(settings, 100.0) is None
+        assert _grant_at(settings, 100.0) is None
 
     def test_a_leftover_below_the_minimum_fundable_grant_funds_no_wait(self) -> None:
         """A micro-grant is a lottery ticket, not a budget: factories faster
@@ -1855,16 +1889,16 @@ class TestFactoryDeadlineMath:
             DISPATCHER_COMMAND_TIMEOUT="5.0", CRON_PAYLOAD_FACTORY_TIMEOUT="5.0"
         )
         # 0.5s left of the funded budget: below the 1.125s threshold.
-        assert cron_loop._factory_deadline(settings, 4.0) is None, (
+        assert _grant_at(settings, 4.0) is None, (
             "a leftover too small to honour the declared factory scale must "
             "fund no call - granting it strikes, via a plain TimeoutError, "
             "any factory slower than itself: evidence manufactured against "
             "a schedule whose only defect was planning behind a monopolizer"
         )
         # Exactly at the threshold: fundable (>=, not >).
-        assert cron_loop._factory_deadline(settings, 3.375) == 1.125
+        assert _grant_at(settings, 3.375) == 1.125
         # Above it: the leftover is the grant, as before.
-        assert cron_loop._factory_deadline(settings, 3.0) == 1.5
+        assert _grant_at(settings, 3.0) == 1.5
 
     def test_a_tight_factory_budget_needs_only_its_full_declared_grant(self) -> None:
         """The threshold is capped by the configured timeout: a fleet whose
@@ -1877,12 +1911,12 @@ class TestFactoryDeadlineMath:
         )
         # 0.4s left: a partial grant below the declared 0.5s budget,
         # refused (a 0.45s factory would strike on it).
-        assert cron_loop._factory_deadline(settings, 4.1) is None
+        assert _grant_at(settings, 4.1) is None
         # 0.5s left: the full declared budget fits, granted.
-        assert cron_loop._factory_deadline(settings, 4.0) == 0.5
+        assert _grant_at(settings, 4.0) == 0.5
         # Room to spare: the configured budget is the grant, floor or no
         # floor.
-        assert cron_loop._factory_deadline(settings, 0.0) == 0.5
+        assert _grant_at(settings, 0.0) == 0.5
 
     def test_a_tiny_tick_still_funds_its_first_factory(self) -> None:
         """At the smallest whole-tick deadline the funded budget is 0.9s and
@@ -1892,11 +1926,231 @@ class TestFactoryDeadlineMath:
         settings = _cron_settings(
             DISPATCHER_COMMAND_TIMEOUT="1.0", CRON_PAYLOAD_FACTORY_TIMEOUT="1.0"
         )
-        assert cron_loop._factory_deadline(settings, 0.0) == pytest.approx(0.9)
+        assert _grant_at(settings, 0.0) == pytest.approx(0.9)
         # 0.077s left, the review's micro-grant: refused.
-        assert cron_loop._factory_deadline(settings, 0.823) is None
+        assert _grant_at(settings, 0.823) is None
         # 0.3s left: above the 0.225s threshold, granted.
-        assert cron_loop._factory_deadline(settings, 0.6) == pytest.approx(0.3)
+        assert _grant_at(settings, 0.6) == pytest.approx(0.3)
+
+
+class TestSkipWalkSlice:
+    """The skip-walk slice is a share of what is LEFT of the tick deadline."""
+
+    def test_the_slice_is_a_share_of_the_remaining_deadline(self) -> None:
+        # A standalone tick owns its whole 5.0s configured budget: the slice is
+        # unchanged from the pre-deadline behaviour (0.1 x 5.0).
+        assert cron_loop._skip_walk_slice(tick_deadline_at=5.0, now=0.0) == pytest.approx(0.5)
+        # A tick entered two seconds late walks with 0.1 x the 3.0s it has
+        # left, not the configured slice: the walk must not outlive the
+        # deadline it is counting for.
+        assert cron_loop._skip_walk_slice(tick_deadline_at=5.0, now=2.0) == pytest.approx(0.3)
+
+    def test_a_spent_deadline_leaves_no_walk_slice(self) -> None:
+        assert cron_loop._skip_walk_slice(tick_deadline_at=5.0, now=5.0) == 0.0
+        assert cron_loop._skip_walk_slice(tick_deadline_at=5.0, now=9.0) == 0.0
+
+
+async def test_a_skip_walk_preserves_the_write_reserve_after_earlier_tick_work(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Earlier tick work must not leave a walk spending the write reserve."""
+    fake_time = _SteppableClock(100.0)
+    monkeypatch.setattr(cron_loop, "_loop_clock", fake_time)
+    settings = _cron_settings()
+    write_reserve = settings.dispatcher_command_timeout * cron_loop._TICK_WRITE_RESERVE_FRACTION
+    tick_deadline_at = fake_time() + write_reserve + 0.125
+
+    def _next_fire(
+        cron_expr: str,
+        timezone_name: str,
+        after: datetime,
+        dst_strategy: str = "skip",
+    ) -> list[datetime]:
+        if after < _NOW:
+            fake_time.advance(0.0625)
+        return [after + timedelta(hours=1)]
+
+    monkeypatch.setattr(cron_loop, "compute_next_fire_after", _next_fire)
+    row = _make_schedule_row(
+        actor="deadline_bounded_walk_actor",
+        cron_expr="0 * * * *",
+        next_fire_at=_NOW - timedelta(days=1),
+    )
+
+    plan = await cron_loop._plan_fire(
+        row,
+        _NOW,
+        settings,
+        {
+            "deadline_bounded_walk_actor": cron_loop._ActorConfig(
+                queue="default", max_attempts=3, retry_kind="transient"
+            )
+        },
+        tick_deadline_at=tick_deadline_at,
+        walk_budget=cron_loop._SkipWalkBudget(0.5),
+    )
+
+    assert plan.skipped_slots_partial
+    assert plan.skipped_slots > 0
+    assert fake_time() <= tick_deadline_at - write_reserve, (
+        "the walk reused the allowance sized before earlier tick work or spent "
+        "the reserve required by the tick's writes and COMMIT"
+    )
+
+
+# ── the tick's budget is measured against the leader's deadline ──────
+#
+# The leader's iteration arms its tick scope AT an absolute instant on the
+# loop clock and passes that instant in.  Time the iteration spent before the
+# tick (the deferred conn.reset() repair) is therefore already charged to the
+# factory grant: a tick that dated itself from its own entry would hand out a
+# grant that outlives the leader's asyncio.timeout_at, and that cancellation
+# rolls back every healthy peer and strike planned beside the factory.
+
+
+async def test_a_tick_entering_late_grants_only_what_is_left_of_its_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A grant is sized from the tick's absolute deadline, not from its entry.
+
+    Entry is the only moment a tick can read its own clock, so a tick whose
+    iteration already spent time before it must see the remainder: 3.0s left of
+    a 5.0s iteration funds 2.5s of factory after the write reserve, not 4.5s.
+    """
+    granted: list[float | None] = []
+
+    async def _recording_resolver(
+        row: object, *, timeout_s: float | None = None
+    ) -> dict[str, object]:
+        granted.append(timeout_s)
+        return {}
+
+    monkeypatch.setattr(cron_loop, "resolve_payload", _recording_resolver)
+    fake_time = _SteppableClock(100.0)
+    monkeypatch.setattr(cron_loop, "_loop_clock", fake_time)
+
+    conn = _FakeCronConn(
+        schedule_rows=[
+            _make_schedule_row(
+                actor="late_entry_actor",
+                cron_expr="0 * * * *",
+                payload_factory="tests.test_cron_loop._fast_unit_factory",
+                next_fire_at=datetime(2025, 1, 1, 10, 0, 0, tzinfo=UTC),
+            )
+        ],
+        actor_config_rows=[_make_actor_config_row(actor="late_entry_actor")],
+    )
+    settings = _cron_settings(DISPATCHER_COMMAND_TIMEOUT="5.0", CRON_PAYLOAD_FACTORY_TIMEOUT="5.0")
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+
+    fired = await _tick(conn, settings, backend, tick_deadline_at=fake_time() + 3.0)
+
+    assert fired == 1
+    assert granted == [pytest.approx(2.5)], (
+        "the factory was granted a wait sized from the tick's own entry (4.5s) "
+        "instead of from the deadline the leader handed it: 1.5s of the "
+        "iteration was already spent before the tick ran, and a grant that "
+        "ignores it holds the cron advisory lock past the leader's "
+        "asyncio.timeout_at, which cancels - and rolls back - the whole tick"
+    )
+
+
+async def test_a_tick_entering_below_the_fundable_minimum_defers_without_striking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late entry that leaves too little for a fundable grant defers.
+
+    The factory never ran, so there is no evidence against the schedule: it
+    must take the one-cadence suppression (no strike, no failure UPDATE), the
+    same outcome a tick whose budget a neighbour consumed gets.
+    """
+    called: list[str | None] = []
+
+    async def _recording_resolver(
+        row: object, *, timeout_s: float | None = None
+    ) -> dict[str, object]:
+        called.append(timeout_s)
+        return {}
+
+    monkeypatch.setattr(cron_loop, "resolve_payload", _recording_resolver)
+    fake_time = _SteppableClock(100.0)
+    monkeypatch.setattr(cron_loop, "_loop_clock", fake_time)
+
+    schedule_id = new_uuid()
+    conn = _FakeCronConn(
+        schedule_rows=[
+            _make_schedule_row(
+                actor="starved_entry_actor",
+                cron_expr="0 * * * *",
+                payload_factory="tests.test_cron_loop._fast_unit_factory",
+                next_fire_at=datetime(2025, 1, 1, 10, 0, 0, tzinfo=UTC),
+                schedule_id=schedule_id,
+            )
+        ],
+        actor_config_rows=[_make_actor_config_row(actor="starved_entry_actor")],
+    )
+    settings = _cron_settings(DISPATCHER_COMMAND_TIMEOUT="5.0", CRON_PAYLOAD_FACTORY_TIMEOUT="5.0")
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+
+    # 1.5s left of the iteration: 1.0s after the write reserve, below the
+    # 1.125s minimum fundable grant of a 5.0s tick.
+    fired = await _tick(conn, settings, backend, tick_deadline_at=fake_time() + 1.5)
+
+    assert fired == 0
+    assert called == [], "the factory must never run without a fundable grant"
+    assert _failure_updates(conn) == [], (
+        "a factory that never ran is no evidence against the schedule: the "
+        "late entry must defer it, never strike it"
+    )
+    suppression_updates = _suppression_updates(conn)
+    assert len(suppression_updates) == 1
+    assert suppression_updates[0][1][0] == [schedule_id]
+
+
+async def test_a_standalone_tick_grants_the_full_configured_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A caller that owns no enclosing scope gets the whole setting.
+
+    ``tick_cron`` without ``tick_deadline_at`` (an admin script, a test, any
+    pre-plumbing caller) synthesizes its own deadline one
+    ``dispatcher_command_timeout`` out, so its factory grant is exactly the
+    clamp a fresh tick always had.
+    """
+    granted: list[float | None] = []
+
+    async def _recording_resolver(
+        row: object, *, timeout_s: float | None = None
+    ) -> dict[str, object]:
+        granted.append(timeout_s)
+        return {}
+
+    monkeypatch.setattr(cron_loop, "resolve_payload", _recording_resolver)
+    fake_time = _SteppableClock(100.0)
+    monkeypatch.setattr(cron_loop, "_loop_clock", fake_time)
+
+    conn = _FakeCronConn(
+        schedule_rows=[
+            _make_schedule_row(
+                actor="standalone_actor",
+                cron_expr="0 * * * *",
+                payload_factory="tests.test_cron_loop._fast_unit_factory",
+                next_fire_at=datetime(2025, 1, 1, 10, 0, 0, tzinfo=UTC),
+            )
+        ],
+        actor_config_rows=[_make_actor_config_row(actor="standalone_actor")],
+    )
+    settings = _cron_settings(DISPATCHER_COMMAND_TIMEOUT="5.0", CRON_PAYLOAD_FACTORY_TIMEOUT="5.0")
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+
+    fired = await _tick(conn, settings, backend, tick_deadline_at=None)
+
+    assert fired == 1
+    assert granted == [pytest.approx(4.5)], (
+        "a standalone tick lost part of its configured budget: with no "
+        "enclosing scope the deadline is entry + dispatcher_command_timeout, "
+        "which funds min(cron_payload_factory_timeout, 0.9 x 5.0) = 4.5s"
+    )
 
 
 # ── tick-budget exhaustion defers the schedule instead of striking it ──
@@ -1923,17 +2177,20 @@ def _suppression_updates(
     return [(sql, args) for sql, args in conn.fetch_calls if "SET next_fire_at = CASE" in sql]
 
 
-class _SteppableMonotonic:
-    """A ``time`` module double whose ``monotonic()`` the test advances in
-    steps, the same seam the integration tier's skewed-datetime shims
-    use (``test_cron_integration.py``), applied to the tick's elapsed
-    clock so the funded-budget boundary is reached deterministically
-    without a real factory hang on every tick."""
+class _SteppableClock:
+    """A clock double a test advances in steps, patched over
+    ``cron_loop._loop_clock``.
+
+    The tick derives every elapsed measure (the factory grant's remaining
+    budget, the skip-walk slice and the walk's own spend) from that one clock,
+    so stepping it reaches the funded-budget boundary deterministically without
+    a real factory hang on every tick.
+    """
 
     def __init__(self, t0: float) -> None:
         self._now = t0
 
-    def monotonic(self) -> float:
+    def __call__(self) -> float:
         return self._now
 
     def advance(self, seconds: float) -> None:
@@ -1980,7 +2237,7 @@ async def test_budget_exhausted_factory_schedule_is_deferred_not_struck(
     settings = _cron_settings()  # 5.0s whole tick → 4.5s funded
     backend = InMemoryBackend(clock=FakeClock(_NOW))
 
-    fake_time = _SteppableMonotonic(100.0)
+    fake_time = _SteppableClock(100.0)
     resolver_calls: list[str | None] = []
 
     async def _grant_consuming_resolver(
@@ -1995,7 +2252,7 @@ async def test_budget_exhausted_factory_schedule_is_deferred_not_struck(
         return {}
 
     monkeypatch.setattr(cron_loop, "resolve_payload", _grant_consuming_resolver)
-    monkeypatch.setattr(cron_loop, "time", fake_time)
+    monkeypatch.setattr(cron_loop, "_loop_clock", fake_time)
 
     import structlog.testing
 
@@ -2232,7 +2489,7 @@ async def test_the_march_arc_defers_the_peer_quietly_until_the_operator_knob_fre
         DISPATCHER_COMMAND_TIMEOUT="1.0", CRON_PAYLOAD_FACTORY_TIMEOUT="0.5"
     )
 
-    fake_time = _SteppableMonotonic(100.0)
+    fake_time = _SteppableClock(100.0)
     granted: list[float | None] = []
     durations = {
         "tests.test_cron_loop._knob_monopolizer_factory": 0.70,
@@ -2258,7 +2515,7 @@ async def test_the_march_arc_defers_the_peer_quietly_until_the_operator_knob_fre
         return {}
 
     monkeypatch.setattr(cron_loop, "resolve_payload", _duration_resolver)
-    monkeypatch.setattr(cron_loop, "time", fake_time)
+    monkeypatch.setattr(cron_loop, "_loop_clock", fake_time)
     deferral_actors: list[str] = []
     monkeypatch.setattr(cron_loop, "record_cron_budget_deferral", deferral_actors.append)
 
@@ -2355,7 +2612,7 @@ async def test_healthy_factory_peer_survives_the_hung_neighbours_drain_and_fires
     peer_id = new_uuid()
     settings = _cron_settings()  # 5.0s whole tick → 4.5s funded, 3-strike threshold
 
-    fake_time = _SteppableMonotonic(100.0)
+    fake_time = _SteppableClock(100.0)
     granted: list[float | None] = []
 
     async def _grant_consuming_resolver(
@@ -2375,7 +2632,7 @@ async def test_healthy_factory_peer_survives_the_hung_neighbours_drain_and_fires
         return {}
 
     monkeypatch.setattr(cron_loop, "resolve_payload", _grant_consuming_resolver)
-    monkeypatch.setattr(cron_loop, "time", fake_time)
+    monkeypatch.setattr(cron_loop, "_loop_clock", fake_time)
 
     backend = InMemoryBackend(clock=FakeClock(_NOW))
 
@@ -3117,3 +3374,290 @@ async def test_cron_fire_onto_a_running_queue_is_not_reported() -> None:
 
     assert [e for e in captured if e["event"] == "cron fired to paused queue"] == []
     assert [e for e in captured if e["event"] == "cron fired"]
+
+
+# ── the assembled typed cron pipeline ────────────────────────────────
+#
+# The three cron slices meet only here: a schedule DECLARED from a typed
+# actor symbol with a callable payload factory, fired by the real leader
+# loop, planned by the real tick against the leader's own absolute deadline,
+# and resolved by the real payload resolver on its daemon worker executor.
+# Each slice is pinned on its own elsewhere; this is the pin that the
+# declaration's stored dotted path is what the tick imports, that the
+# factory's BaseModel reaches the job payload in JSON mode, and that the
+# whole chain runs inside one leader iteration.
+
+
+class _PipelineTone(StrEnum):
+    WARM = "warm"
+
+
+class _PipelinePayload(BaseModel):
+    amount: Decimal
+    tone: _PipelineTone
+
+
+@actor_decorator(name="typed_pipeline_actor")
+async def _typed_pipeline_actor(payload: _PipelinePayload) -> None:
+    """The typed actor a cron schedule is declared for."""
+
+
+_PIPELINE_FACTORY_THREADS: list[str] = []
+"""Thread names the typed pipeline's factory was called on: module scope
+because the factory is reached only through its dotted path."""
+
+
+def _typed_pipeline_factory() -> _PipelinePayload:  # pyright: ignore[reportUnusedFunction]  # Why: reached only through the schedule's stored dotted path; nothing imports it by name.
+    """A sync payload factory: runs on the factory pool's daemon thread and
+    returns a model whose ``Decimal`` and enum need JSON-mode serialization."""
+    _PIPELINE_FACTORY_THREADS.append(threading.current_thread().name)
+    return _PipelinePayload(amount=Decimal("12.50"), tone=_PipelineTone.WARM)
+
+
+async def _jobs_landed(backend: InMemoryBackend, actor_name: str) -> bool:
+    """Whether the backend already holds a job for *actor_name*."""
+    return bool(await backend.list_jobs(JobFilter(actor=actor_name)))
+
+
+async def test_the_assembled_typed_pipeline_fires_through_the_leader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """One declared schedule fires end to end through the real leader loop.
+
+    ``MaintenanceLeader._cron_loop`` opens the transaction and hands
+    ``tick_cron`` the instant its own deadline expires; the tick plans the
+    schedule and the shared resolver calls the declared factory on its daemon
+    executor.  The job that lands carries the factory's model dumped in JSON
+    mode, exactly as a direct client enqueue would store it.
+    """
+    from taskq import scheduler
+
+    # The declaration registers its spec process-wide; keep this test's
+    # schedule out of every other suite's registry scan.
+    monkeypatch.setattr(scheduler, "_CRON_REGISTRY", [])
+    spec = cron("0 * * * *", _typed_pipeline_actor, payload_factory=_typed_pipeline_factory)
+    assert spec.payload_factory == f"{_typed_pipeline_factory.__module__}._typed_pipeline_factory"
+
+    schedule_id = new_uuid()
+    # The stored row the tick reads: exactly what registration/convergence
+    # writes for a declared spec (actor name, expression, stored dotted path).
+    conn = _FakeCronConn(
+        schedule_rows=[
+            _make_schedule_row(
+                actor=spec.actor,
+                cron_expr=spec.cron_expr,
+                payload_factory=spec.payload_factory,
+                next_fire_at=datetime(2025, 1, 1, 10, 0, 0, tzinfo=UTC),
+                schedule_id=schedule_id,
+            )
+        ],
+        actor_config_rows=[_make_actor_config_row(actor=spec.actor)],
+    )
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    leader, _deps = _cron_loop_leader(
+        conn,
+        monkeypatch,
+        settings=_cron_settings(),
+        backend=backend,
+        tick_failures=None,
+    )
+
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(leader._cron_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await wait_for_condition(
+            lambda: _jobs_landed(backend, spec.actor),
+            description="the leader's cron tick to enqueue the declared schedule's job",
+            timeout=10.0,
+        )
+    finally:
+        shutdown.set()
+        task.cancel()
+        with contextlib_suppress(asyncio.CancelledError):
+            await task
+
+    jobs = await backend.list_jobs(JobFilter(actor=spec.actor))
+    assert len(jobs) == 1, (
+        f"the declared schedule enqueued {len(jobs)} jobs, not one: the tick "
+        "planned the fire but the resolved payload never reached the enqueue"
+    )
+    job = jobs[0]
+    assert job.payload == {"amount": "12.50", "tone": "warm"}, (
+        "the factory's BaseModel reached the job payload un-dumped or in python "
+        "mode: a Decimal or an enum member in jsonb is what a direct client "
+        f"enqueue never stores; got {job.payload!r}"
+    )
+    assert job.metadata.get("cron_schedule_id") == str(schedule_id), (
+        "the fire must stamp its schedule's provenance so the tick can tell "
+        "its own already-delivered DST twins apart"
+    )
+    assert job.queue == "default"
+    assert _PIPELINE_FACTORY_THREADS and _PIPELINE_FACTORY_THREADS[-1].startswith(
+        "taskq-cron-factory-"
+    ), (
+        "the factory did not run on its daemon worker pool (thread names start "
+        f"'taskq-cron-factory-'): it ran on {_PIPELINE_FACTORY_THREADS} - "
+        "inline on the loop, a blocking factory would freeze every timer on "
+        "it, the tick's own deadline included"
+    )
+
+    success_updates = _success_updates(conn)
+    assert len(success_updates) == 1, "the fired schedule advanced inside the leader's transaction"
+    assert success_updates[0][1][0] == [schedule_id]
+
+
+# ── a repair before the tick is charged to the factory's grant ────────
+#
+# The composed shape of the deadline contract: a leader iteration that fails
+# once leaves the connection to repair, the next iteration's repair eats most
+# of that iteration's deadline, and the REAL tick then plans the factory-backed
+# schedule with what is left.  A grant sized from the tick's own entry would
+# hold the cron lock past the leader's asyncio.timeout_at; the outer deadline
+# would then cancel the tick, rolling back the batch instead of recording the
+# named, strike-free deferral.
+
+_REPAIR_DELAY_S = 4.2
+"""Most of the 5.0s tick deadline below: what a stalled `conn.reset()` costs."""
+
+
+class _SlowRepairCronConn(_FakeCronConn):
+    """A tick connection whose first statement is cut, and whose repair is slow.
+
+    The cut leaves the leader's transaction state unknown (its deadline-family
+    branch), so the next iteration runs the deferred ``reset()``, which here
+    consumes most of that iteration's deadline exactly as a stalled transport
+    does.
+    """
+
+    def __init__(self, **kwargs: Any) -> None:
+        super().__init__(**kwargs)
+        self.cut_next_fetch = True
+        self.reset_calls = 0
+        self.transaction_depth = 0
+        self.committed_ticks = 0
+
+    def transaction(self) -> _FakeTransaction:
+        """Record only the leader's outer commit, not enqueue savepoints."""
+        conn = self
+
+        class _RecordingTransaction(_FakeTransaction):
+            async def __aenter__(self) -> None:
+                conn.transaction_depth += 1
+                await super().__aenter__()
+
+            async def __aexit__(self, exc_type: object, *args: object) -> None:
+                try:
+                    await super().__aexit__(exc_type, *args)
+                finally:
+                    conn.transaction_depth -= 1
+
+            async def commit(self) -> None:
+                await super().commit()
+                if conn.transaction_depth == 1:
+                    conn.committed_ticks += 1
+
+        return _RecordingTransaction()
+
+    async def fetch(self, sql: str, *args: object) -> list[_FakeCronRecord]:
+        if self.cut_next_fetch:
+            self.cut_next_fetch = False
+            raise asyncpg.QueryCanceledError("canceling statement due to statement timeout")
+        return await super().fetch(sql, *args)
+
+    async def reset(self) -> None:
+        await asyncio.sleep(_REPAIR_DELAY_S)
+        self.reset_calls += 1
+
+
+@pytest.mark.slow
+async def test_a_slow_repair_before_the_tick_commits_peer_outcomes_and_defers_without_striking(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A late-entry tick commits its healthy peer and failure outcomes.
+
+    The factory-backed schedule's remaining grant falls below the fundable
+    minimum, so it retries without a strike. Its healthy static-payload peer
+    still fires, and an independent planning error still strikes. Waiting for
+    the outer transaction commit proves the whole batch survived transaction
+    exit rather than merely issuing writes before cancellation.
+    """
+    schedule_id = new_uuid()
+    healthy_id = new_uuid()
+    failing_id = new_uuid()
+    conn = _SlowRepairCronConn(
+        schedule_rows=[
+            _make_schedule_row(
+                actor="repaired_late_actor",
+                cron_expr="0 * * * *",
+                payload_factory="tests.test_cron_loop._fast_unit_factory",
+                next_fire_at=datetime(2025, 1, 1, 10, 0, 0, tzinfo=UTC),
+                schedule_id=schedule_id,
+            ),
+            _make_schedule_row(
+                actor="repaired_healthy_actor",
+                cron_expr="0 * * * *",
+                metadata={"static_payload": {"outcome": "fired"}},
+                next_fire_at=datetime(2025, 1, 1, 10, 0, 30, tzinfo=UTC),
+                schedule_id=healthy_id,
+            ),
+            _make_schedule_row(
+                actor="repaired_missing_actor",
+                cron_expr="0 * * * *",
+                next_fire_at=datetime(2025, 1, 1, 10, 1, 0, tzinfo=UTC),
+                schedule_id=failing_id,
+            ),
+        ],
+        actor_config_rows=[
+            _make_actor_config_row(actor="repaired_late_actor"),
+            _make_actor_config_row(actor="repaired_healthy_actor"),
+        ],
+    )
+    settings = _cron_settings(DISPATCHER_COMMAND_TIMEOUT="5.0", CRON_PAYLOAD_FACTORY_TIMEOUT="5.0")
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    leader, _deps = _cron_loop_leader(
+        conn, monkeypatch, settings=settings, backend=backend, tick_failures=None
+    )
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(leader._cron_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await wait_for_condition(
+            lambda: conn.committed_ticks == 1,
+            description="the repaired leader iteration to commit every schedule outcome",
+            timeout=15.0,
+        )
+    finally:
+        shutdown.set()
+        task.cancel()
+        with contextlib_suppress(asyncio.CancelledError):
+            await task
+
+    assert conn.committed_ticks == 1
+    assert conn.reset_calls == 1, (
+        f"the deferred repair ran {conn.reset_calls} times, not once: the pin "
+        "did not reach a committed late-entry tick"
+    )
+    suppression_updates = _suppression_updates(conn)
+    assert len(suppression_updates) == 1
+    _, args = suppression_updates[0]
+    assert args[0] == [schedule_id], "the starved schedule advanced one leader cadence"
+    next_fires: object = args[1]
+    assert isinstance(next_fires, list)
+    assert next_fires[0] == _NOW + timedelta(seconds=1.0), (
+        "the deferral must retry one cadence out, not skip the schedule's next "
+        "cron slot: the slot is still owed, only its funding was missing"
+    )
+
+    failure_updates = _failure_updates(conn)
+    assert len(failure_updates) == 1
+    assert failure_updates[0][1][0] == [failing_id], (
+        "the independent planning failure must survive the same commit"
+    )
+    success_updates = _success_updates(conn)
+    assert len(success_updates) == 1
+    assert success_updates[0][1][0] == [healthy_id], "the healthy peer must survive the same commit"
+    healthy_jobs = await backend.list_jobs(JobFilter(actor="repaired_healthy_actor"))
+    assert len(healthy_jobs) == 1
+    assert healthy_jobs[0].payload == {"outcome": "fired"}
+    assert await backend.list_jobs(JobFilter(actor="repaired_late_actor")) == [], (
+        "a deferred schedule must not enqueue a job"
+    )

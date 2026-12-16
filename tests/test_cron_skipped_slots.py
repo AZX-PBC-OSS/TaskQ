@@ -66,7 +66,7 @@ from .test_cron_loop import (
     _FakeCronConn,
     _make_actor_config_row,
     _make_schedule_row,
-    _SteppableMonotonic,
+    _SteppableClock,
     _success_updates,
     _suppression_updates,
     _tick,
@@ -449,20 +449,16 @@ async def test_runaway_fan_out_shape_fires_survive_and_are_counted(
     assert not _suppression_updates(conn)
 
 
-async def test_a_budget_deferred_overdue_schedule_still_counts_its_skips(
+async def test_a_budget_deferred_overdue_schedule_keeps_its_skips_uncounted(
     metric_reader: InMemoryMetricReader,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The silent-loss probe: OVERDUE (beyond-window) schedules whose fires
-    are then DEFERRED for tick budget. The skips already happened in
-    planning and the suppression UPDATE durably advances next_fire_at past
-    the owed slots — if the counter only counted committed SUCCESSES, this
-    shape would drop the slots from the metrics plane entirely. It must
-    not: the deferral carries the skip count onto the counter.
+    """A one-cadence deferral does not drop the overdue slots it keeps owed.
 
-    The budget consumer is the MORE overdue schedule (next_fire_at order),
-    so it skips and consumes the funded grant; the second schedule skips
-    and defers with nothing left to fund its factory."""
+    The budget consumer fires and counts its own drops. The deferred schedule
+    must produce neither a skip count nor a missed-slot warning until a later
+    fire actually advances past those slots.
+    """
     consumer_id, deferred_id = new_uuid(), new_uuid()
     conn = _FakeCronConn(
         schedule_rows=[
@@ -489,35 +485,39 @@ async def test_a_budget_deferred_overdue_schedule_still_counts_its_skips(
     backend = InMemoryBackend(clock=FakeClock(_NOW))
     settings = _runaway_settings()
 
-    fake_time = _SteppableMonotonic(100.0)
+    fake_time = _SteppableClock(100.0)
 
     async def _grant_consuming_resolver(
         row: object, *, timeout_s: float | None = None
     ) -> dict[str, object]:
-        """The full-grant factory: consumes exactly its granted deadline of
-        the tick's elapsed budget and succeeds, leaving nothing funded for
-        the schedule behind it (the ``tests/test_cron_loop.py`` idiom)."""
-        fake_time.advance(timeout_s or 0.0)
+        """Leave 1.0s funded: below the factory minimum, but enough for
+        the deferred schedule's backlog walk to observe its depth."""
+        fake_time.advance(max(0.0, (timeout_s or 0.0) - 1.0))
         return {}
 
     monkeypatch.setattr(cron_loop, "resolve_payload", _grant_consuming_resolver)
-    monkeypatch.setattr(cron_loop, "time", fake_time)
+    monkeypatch.setattr(cron_loop, "_loop_clock", fake_time)
 
-    fired = await _tick(conn, settings, backend)
+    with structlog.testing.capture_logs() as captured:
+        fired = await _tick(conn, settings, backend)
 
     assert fired == 1, "the consumer fires; the deferred schedule does not"
     points = counter_data_points(metric_reader, _SKIP_COUNTER)
     by_actor = {dict(p.attributes or {})["actor"]: p.value for p in points}
-    # consumer_actor: owed 09:50 on an hourly expr, recomputed to 11:00 =
-    # two dropped occurrences (09:50, 10:00). deferred_runaway_actor: owed
-    # 09:55 on */5, recomputed to 10:10 = three dropped occurrences (09:55,
-    # 10:00, 10:05).
+    # The consumer dropped two hourly occurrences. The deferred schedule's
+    # three historical occurrences remain owed under its one-cadence retry.
     assert by_actor.get("consumer_actor") == 2
-    assert by_actor.get("deferred_runaway_actor") == 3, (
-        "a budget-deferred fire of an overdue schedule durably advanced "
-        "next_fire_at past the owed slots - the skipped slots must be "
-        "counted on the same series as any other skip, not lost"
-    )
+    assert "deferred_runaway_actor" not in by_actor
+    assert _gauge_depths(metric_reader) == {
+        "consumer_actor": 2,
+        "deferred_runaway_actor": 3,
+    }, "the gauge reports owed depth without charging it to the skip counter"
+    assert [
+        entry
+        for entry in captured
+        if entry["event"] == "cron missed slots skipped"
+        and entry["actor"] == "deferred_runaway_actor"
+    ] == [], "a deferral must not claim to have skipped slots it will retry"
 
 
 async def test_the_gauge_publishes_from_the_committed_emission(

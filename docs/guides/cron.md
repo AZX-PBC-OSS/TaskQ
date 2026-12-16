@@ -18,12 +18,12 @@ must happen on a clock: nightly reports, hourly syncs, per-tenant refreshes.
    enqueues a job for each due schedule.
 5. After firing, the leader computes the next fire time and updates `next_fire_at`.
 
-The loop ticks once a second inside a short transaction. A tick opens with one
-statement: the schema's cron advisory try-lock (a materialized CTE, so it is taken
-exactly once and before the read), the planning clock, and the due read gated on the
-lock verdict. An idle tick costs `BEGIN`, that statement, and `COMMIT`. A leader that
-loses the try-lock during a handover reads nothing and records
-`taskq.cron.lock_contention`.
+The loop ticks once a second inside a short transaction. A tick first probes the
+schema's cron advisory try-lock, then reads the planning clock and due schedules in a
+second statement only after the lock is held, so the due read's snapshot postdates the
+lock. An idle tick costs `BEGIN`, those two statements, and `COMMIT`; the due bound
+stays an index condition. A leader that loses the try-lock during a handover reads
+nothing and records `taskq.cron.lock_contention`.
 
 ## The `cron()` function
 
@@ -120,6 +120,15 @@ shutdown. Waiting calls and permanently hung threads are both bounded per proces
 pathological factory fails loudly (a per-schedule failure naming the pool) rather than
 accumulating threads for the life of the process. A single hung factory that returns
 releases its slot and needs no restart.
+
+Both phases share one `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` budget (default 5 s): a sync
+factory that spends part of it in the call and then returns a coroutine gets only the
+remainder for the await, so the pair can never hold twice the configured deadline. That
+budget is clamped to stay inside what remains of the tick's own deadline, counted from
+the instant the leader's iteration started rather than from the tick's own entry, so
+time the leader spent before the tick (for example, repairing a connection) shrinks the
+grant instead of pushing it past the deadline that will cancel the tick. A hung factory
+therefore takes a named per-schedule failure rather than cancelling the whole tick.
 
 ```python no-exec - not executed: fragment, names bound by an earlier fence
 # myapp/payloads.py

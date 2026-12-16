@@ -21,12 +21,14 @@ property test - compute_next_fire_after always returns a datetime
 
 import asyncio
 import contextlib
+import importlib
+import inspect
 import os
 import subprocess
 import sys
 import textwrap
 import threading
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -755,6 +757,232 @@ async def test_resolve_payload_awaits_a_factory_returned_awaitable() -> None:
     result = await resolve_payload(f"{__name__}._awaitable_invoice_factory", {})
 
     assert result == {"amount": "4", "tone": "warm"}
+
+
+# ── one budget for a coroutine-returning sync factory ─────────────────
+#
+# A sync factory that RETURNS a coroutine spends the budget twice if each
+# phase gets its own ``wait_for``: the call on the worker thread, then the
+# await of what it returned.  The published contract is one ``timeout_s``
+# for the factory, so the tick's whole-tick clamp holds as promised and a
+# factory that hangs in either phase is cut (and struck) inside its grant
+# instead of past the leader's ``asyncio.timeout_at``.
+
+
+class _SteppableClock:
+    """A loop-clock double patched over ``cron._loop_clock``.
+
+    Only the factory's REMAINING-budget arithmetic reads this clock; the
+    ``asyncio.wait_for`` deadline it computes is still real, short and
+    bounded by the budget under test.
+    """
+
+    def __init__(self, t0: float) -> None:
+        self._now = t0
+
+    def __call__(self) -> float:
+        return self._now
+
+    def advance(self, seconds: float) -> None:
+        self._now += seconds
+
+
+class _TwoPhaseFactoryState:
+    """State shared between a two-phase budget test and its dotted-path factory.
+
+    The factory is reachable only through the schedule's stored
+    ``payload_factory`` path, so the call-phase spend it simulates and the
+    coroutine it hands back are published here: the test drives the first and
+    asserts on the second when the resolve returns.
+    """
+
+    def __init__(self) -> None:
+        self.clock = _SteppableClock(0.0)
+        self.call_phase_spend = 0.0
+        self.awaitable: Coroutine[Any, Any, object] | None = None
+        self.second_phase_ran = False
+
+
+_two_phase_state = _TwoPhaseFactoryState()
+
+#: Held by the slow-call factory below until the test has let the deadline cut
+#: its waiter: an event, so the ordering is the test's, not the clock's.
+_two_phase_call_release = threading.Event()
+_two_phase_call_started = threading.Event()
+
+
+async def _two_phase_second_phase(delay_s: float) -> _InvoicePayload:
+    """The coroutine a two-phase factory returns: loop-affine work the
+    remaining budget must still be able to cut."""
+    await asyncio.sleep(delay_s)
+    _two_phase_state.second_phase_ran = True
+    return _InvoicePayload(amount=Decimal("9"), tone=_Tone.WARM)
+
+
+def _two_phase_invoice_factory() -> Awaitable[_InvoicePayload]:  # pyright: ignore[reportUnusedFunction]  # Why: resolved at runtime via its dotted path (payload_factory), never imported; pyright cannot see the string reference.
+    """Sync factory that spends ``call_phase_spend`` and returns a coroutine."""
+    _two_phase_state.clock.advance(_two_phase_state.call_phase_spend)
+    coroutine = _two_phase_second_phase(0.5)
+    _two_phase_state.awaitable = coroutine
+    return coroutine
+
+
+def _two_phase_slow_call_factory() -> Awaitable[_InvoicePayload]:  # pyright: ignore[reportUnusedFunction]  # Why: resolved at runtime via its dotted path (payload_factory), never imported; pyright cannot see the string reference.
+    """Sync factory whose CALL phase outlives the budget it then returns an
+    awaitable for: the waiter is gone before the awaitable exists.
+
+    Blocked on the test's release event rather than a sleep, so the call cannot
+    finish before the deadline has cut its waiter.  The wait is bounded so a
+    failing test cannot park this pool thread for the process's life.
+    """
+    _two_phase_call_started.set()
+    _two_phase_call_release.wait(timeout=10.0)
+    coroutine = _two_phase_second_phase(0.5)
+    _two_phase_state.awaitable = coroutine
+    return coroutine
+
+
+def _arm_two_phase_factory(monkeypatch: pytest.MonkeyPatch, *, spend_s: float) -> None:
+    """Point the factories at a fresh steppable clock and reset their state."""
+    clock = _SteppableClock(100.0)
+    # Why the importlib lookup: ``taskq`` re-exports the ``cron`` decorator under
+    # the submodule's own name, so ``import taskq.cron as ...`` binds the function.
+    cron_module = importlib.import_module("taskq.cron")
+    monkeypatch.setattr(cron_module, "_loop_clock", clock)
+    _two_phase_state.clock = clock
+    _two_phase_state.call_phase_spend = spend_s
+    _two_phase_state.awaitable = None
+    _two_phase_state.second_phase_ran = False
+    _two_phase_call_release.clear()
+    _two_phase_call_started.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_coroutine_returning_factory_spends_one_budget_across_both_phases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The await phase gets the REMAINDER of the budget, not a second one.
+
+    The call phase spends 0.8s of a 1.0s budget, so the returned coroutine has
+    ~0.2s left: work that needs 0.5s must be cut as a ``TimeoutError`` naming
+    the factory.  A fresh budget for the second phase would let that same work
+    finish and hand back a payload, letting the two phases exceed the single
+    1.0s grant.
+    """
+    _arm_two_phase_factory(monkeypatch, spend_s=0.8)
+
+    with pytest.raises(TimeoutError, match="timed out after 1s") as exc_info:
+        await resolve_payload(f"{__name__}._two_phase_invoice_factory", {}, timeout_s=1.0)
+
+    assert f"{__name__}._two_phase_invoice_factory" in str(exc_info.value), (
+        "the failure must name the factory whose phases outran the budget"
+    )
+    assert not _two_phase_state.second_phase_ran, (
+        "the returned coroutine completed: it was awaited past the budget's end"
+    )
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_budget_closes_the_returned_coroutine_without_awaiting_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A budget spent in the call phase closes the coroutine it returns.
+
+    Nothing may be awaited once the only budget is gone, and a coroutine left
+    unawaited is a ``RuntimeWarning`` against a factory that did exactly what
+    its contract allows.  The resolve therefore fails with the named
+    ``TimeoutError`` and the coroutine is closed, never started.
+    """
+    _arm_two_phase_factory(monkeypatch, spend_s=1.5)
+
+    with pytest.raises(TimeoutError, match="timed out after 1s") as exc_info:
+        await resolve_payload(f"{__name__}._two_phase_invoice_factory", {}, timeout_s=1.0)
+
+    assert f"{__name__}._two_phase_invoice_factory" in str(exc_info.value)
+    awaitable = _two_phase_state.awaitable
+    assert awaitable is not None, "the factory never ran, so the test proves nothing"
+    assert inspect.getcoroutinestate(awaitable) == inspect.CORO_CLOSED, (
+        "the coroutine the factory returned was left unawaited and unclosed: "
+        "Python reports `coroutine ... was never awaited` against a factory "
+        "whose call phase simply used its whole budget"
+    )
+    assert not _two_phase_state.second_phase_ran
+
+
+@pytest.mark.asyncio
+async def test_a_coroutine_arriving_after_its_waiter_left_is_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A call that outlives its budget and THEN returns a coroutine leaks nothing.
+
+    The cut ends the wait, not the call: the factory keeps running on its
+    worker thread and can still hand back a coroutine no one will await.  That
+    coroutine must be closed as it arrives, or its frame is retained and Python
+    eventually reports it as never awaited.
+    """
+    _arm_two_phase_factory(monkeypatch, spend_s=0.0)
+
+    try:
+        with pytest.raises(TimeoutError, match=r"timed out after 0\.05s"):
+            await resolve_payload(f"{__name__}._two_phase_slow_call_factory", {}, timeout_s=0.05)
+    finally:
+        # Do not strand the factory thread when the timeout assertion fails.
+        _two_phase_call_release.set()
+    # The awaitable it returns arrives with nobody to await it.
+
+    async def _awaitable_closed() -> bool:
+        awaitable = _two_phase_state.awaitable
+        return awaitable is not None and inspect.getcoroutinestate(awaitable) == inspect.CORO_CLOSED
+
+    await wait_for_condition(
+        _awaitable_closed,
+        description="the awaitable the abandoned call returned to be closed",
+        timeout=5.0,
+    )
+    assert not _two_phase_state.second_phase_ran
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_waiter_closes_an_awaitable_returned_afterwards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Outer-scope cancellation also cleans up a late coroutine result.
+
+    The leader can cancel the resolver before its own factory deadline. The
+    synchronous call cannot be interrupted, so its eventual coroutine still
+    needs an owner that closes it after the cancelled waiter has left.
+    """
+    _arm_two_phase_factory(monkeypatch, spend_s=0.0)
+    resolution = asyncio.create_task(
+        resolve_payload(f"{__name__}._two_phase_slow_call_factory", {}, timeout_s=30.0)
+    )
+    try:
+        await wait_for_condition(
+            _two_phase_call_started.is_set,
+            description="the synchronous factory to start before its waiter is cancelled",
+        )
+        resolution.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await resolution
+
+        _two_phase_call_release.set()
+
+        async def _awaitable_closed() -> bool:
+            awaitable = _two_phase_state.awaitable
+            return (
+                awaitable is not None
+                and inspect.getcoroutinestate(awaitable) == inspect.CORO_CLOSED
+            )
+
+        await wait_for_condition(
+            _awaitable_closed,
+            description="the coroutine returned after cancellation to be closed",
+        )
+        assert not _two_phase_state.second_phase_ran
+    finally:
+        _two_phase_call_release.set()
+        resolution.cancel()
+        await asyncio.gather(resolution, return_exceptions=True)
 
 
 # ── register_cron adds to registry; get_registered_crons returns it ──

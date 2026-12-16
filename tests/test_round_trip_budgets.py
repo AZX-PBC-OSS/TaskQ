@@ -372,10 +372,11 @@ async def test_an_idle_cron_tick_is_two_statements(monkeypatch: Any) -> None:
     once-a-second idle tick buys the due read a snapshot that postdates
     the lock."""
     import taskq.obs._otel as otel_mod
-    from taskq.settings import WorkerSettings
     from taskq.testing.actor import FakeBackend, as_backend
+    from taskq.testing.settings import make_integration_settings
     from taskq.worker.cron_loop import tick_cron
 
+    settings = make_integration_settings("postgresql://taskq:taskq@127.0.0.1:1/taskq")
     for enabled in (False, True):
         monkeypatch.setattr(otel_mod, "_otel_enabled", enabled)
         conn = _RecordingConn(
@@ -386,7 +387,7 @@ async def test_an_idle_cron_tick_is_two_statements(monkeypatch: Any) -> None:
         )
         fired = await tick_cron(
             conn,  # type: ignore[arg-type]  # Why: duck-typed recording connection.
-            WorkerSettings(),
+            settings,
             as_backend(FakeBackend()),
             _SCHEMA_LABEL,
             new_uuid(),
@@ -406,14 +407,14 @@ async def test_an_idle_cron_tick_is_two_statements(monkeypatch: Any) -> None:
 async def test_a_contended_cron_tick_issues_no_due_read() -> None:
     """``got = false`` ends the tick after the probe: the due statement is
     never issued and nothing fires."""
-    from taskq.settings import WorkerSettings
     from taskq.testing.actor import FakeBackend, as_backend
+    from taskq.testing.settings import make_integration_settings
     from taskq.worker.cron_loop import tick_cron
 
     conn = _RecordingConn({"pg_try_advisory_xact_lock": [_Record({"got": False})]})
     fired = await tick_cron(
         conn,  # type: ignore[arg-type]  # Why: duck-typed recording connection.
-        WorkerSettings(),
+        make_integration_settings("postgresql://taskq:taskq@127.0.0.1:1/taskq"),
         as_backend(FakeBackend()),
         _SCHEMA_LABEL,
         new_uuid(),
