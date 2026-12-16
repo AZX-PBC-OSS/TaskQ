@@ -45,7 +45,6 @@ from taskq.testing.otel import setup_tracer
 from taskq.worker import cron_loop
 from taskq.worker.cron_loop import tick_cron
 
-from ._ns_patch import patch_ns
 from ._pg_locks import wait_for_lock_waiter
 from .test_rt_cron_harness import (
     _HOURLY,
@@ -762,7 +761,7 @@ class TestMidTickTimingUpdate:
         target_next_fire_at = due + timedelta(hours=6)
 
         clock = [1_000.0]
-        patch_ns(monkeypatch, cron_loop, "time", monotonic=lambda: clock[0])
+        monkeypatch.setattr(cron_loop, "_loop_clock", lambda: clock[0])
 
         with wedge_events() as (entered, gate), structlog.testing.capture_logs() as logs:
 
@@ -849,7 +848,7 @@ class TestMidTickTimingUpdate:
         target_next_fire_at = due + timedelta(hours=8)
 
         clock = [2_000.0]
-        patch_ns(monkeypatch, cron_loop, "time", monotonic=lambda: clock[0])
+        monkeypatch.setattr(cron_loop, "_loop_clock", lambda: clock[0])
 
         holder = await asyncpg.connect(module_pg_schema.pg_dsn)
         try:
