@@ -3803,6 +3803,31 @@ _cron_slots_behind_gauge = _module_observable_gauge(
 # iterator over a frozen object.
 
 
+def record_sweep_duration(sweep_name: str, duration_ms: float) -> None:
+    """Record one maintenance call's wall-clock duration on every exit path."""
+    _sweep_duration_ms.record(duration_ms, {"sweep_name": sweep_name})
+
+
+_sweep_duration_ms = _module_histogram(
+    "taskq.maintenance_leader.sweep_duration_ms",
+    attr="_sweep_duration_ms",
+    description="Per-sweep-tick wall-clock duration in milliseconds.",
+    unit="ms",
+)
+
+
+def record_sweep_rows(sweep_name: str, rows: int) -> None:
+    """Record rows committed by a maintenance call, including partial drains."""
+    _sweep_rows.add(rows, {"sweep_name": sweep_name})
+
+
+_sweep_rows = _module_counter(
+    "taskq.maintenance_leader.sweep_rows",
+    attr="_sweep_rows",
+    description="Rows affected per sweep tick, with sweep_name label.",
+)
+
+
 def record_sweep_timeout(sweep_name: str) -> None:
     """Count a sweep or sampler read that did not complete.
 
@@ -3907,11 +3932,12 @@ def record_sweep_success(sweep_name: str, *, cadence_s: float | None = None) -> 
     sweep still making progress?" independently of row counts, so a
     sweep that finds zero eligible rows every tick (healthy) is
     distinguishable from one that never completes (stalled). The
-    row-count counter and the duration histogram share this call site
-    but not this sample population: a timed-out sweep records duration
-    and a timeout but no row sample, so rows and duration must be read
-    as different populations, which the sweep_timeouts counter
-    reconciles.
+    row-count counter and the duration histogram have a broader sample
+    population than this success stamp: a timed-out sweep records duration
+    and a timeout but no success stamp. Its row counter reports only
+    committed work, so a failure before the first commit emits no row
+    sample while a partial drain reports its committed prefix. The
+    sweep_timeouts counter reconciles these different populations.
 
     *cadence_s* registers the sweep's own repeat interval when its setting
     names one (a cadence-gated arm); ``None`` leaves the leader's

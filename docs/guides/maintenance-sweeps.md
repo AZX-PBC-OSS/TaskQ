@@ -177,8 +177,10 @@ instead of stretching it.
   reasons when a sweep has not succeeded within three of its intervals or is on
   the reduced tier. This does not turn readiness into `503`; it is an operator
   signal in the body.
-- A timed-out batch records duration but no row sample, because no rows
-  committed. Read row counts beside the timeout counter.
+- A timed-out batch records duration but no rows for that aborted batch. If a
+  multi-batch drain committed earlier batches, its row sample reports that
+  committed prefix; a failure before the first commit emits no row sample.
+  Read row counts beside the timeout counter.
 
 A fresh process with no sweep samples reports `degraded: false` with "no
 sweep has completed yet". If aborted batches latch the reduced tier before the

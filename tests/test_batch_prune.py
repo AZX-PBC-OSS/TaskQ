@@ -30,6 +30,7 @@ from taskq.backend.postgres import PostgresBackend
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_job_row
+from taskq.testing.otel import counter_data_points, histogram_points, setup_meter
 from taskq.worker._leader_shared import complete_stale_batches
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
@@ -424,6 +425,48 @@ async def test_prune_old_batches_without_a_statement_timeout_runs_autocommit() -
     assert conn.executed == [], "no GUC statement may run when no bound was asked for"
 
 
+class _TimeoutAcquirePool(_RecordingAcquirePool):
+    """A pool whose checkout exceeds the caller's acquisition bound."""
+
+    async def _checkout(self) -> ConnLike:
+        raise TimeoutError("checkout deadline")
+
+
+async def test_postgres_prune_records_duration_when_checkout_times_out(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A checkout refusal still reaches the sweep's duration metric.
+
+    The batch helper never runs in this case, so there is no committed row
+    sample to report; the failed acquisition must not be invisible.
+    """
+    reader = setup_meter(monkeypatch)
+    conn = _BoundedDrainConn(counts=[])
+    pool = _TimeoutAcquirePool(conn)
+    deps = SimpleNamespace(settings=SimpleNamespace(schema_name="taskq"), worker_pool=pool)
+    backend = PostgresBackend(
+        cast(BackendDeps, deps),
+        FakeClock(_START),
+        cancellation_grace_period=timedelta(0),
+        cleanup_grace_period=timedelta(0),
+    )
+
+    with pytest.raises(TimeoutError, match="checkout deadline"):
+        await backend.prune_old_batches(
+            _START,
+            acquire_timeout=0.01,
+            statement_timeout_ms=1000,
+        )
+
+    durations = [
+        point
+        for point in histogram_points(reader, "taskq.maintenance_leader.sweep_duration_ms")
+        if point.attributes == {"sweep_name": "prune"}
+    ]
+    assert len(durations) == 1 and durations[0].count == 1
+    assert counter_data_points(reader, "taskq.maintenance_leader.sweep_rows") == []
+
+
 class _AbortingDrainConn(_FetchvalScriptConn):
     """Answers the first batch, then raises the server-side cancel."""
 
@@ -436,9 +479,12 @@ class _AbortingDrainConn(_FetchvalScriptConn):
         return await super().fetchval(sql, *args)
 
 
-async def test_prune_old_batches_reports_committed_rows_on_the_failure_path() -> None:
+async def test_prune_old_batches_reports_committed_rows_on_the_failure_path(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A batch abort still reports how far the drain got: the summary is
     emitted on the way out, not only when the drain finishes."""
+    reader = setup_meter(monkeypatch)
     conn = _AbortingDrainConn(first_count=1000)
     with (  # Why: the log capture must wrap the raising call, so one statement carries both context managers.
         structlog.testing.capture_logs() as captured,
@@ -455,6 +501,15 @@ async def test_prune_old_batches_reports_committed_rows_on_the_failure_path() ->
         "the failure summary must survive the supported warning-only event stream"
     )
     assert isinstance(summaries[0]["duration_ms"], int)
+    row_points = [
+        point
+        for point in counter_data_points(reader, "taskq.maintenance_leader.sweep_rows")
+        if point.attributes == {"sweep_name": "prune"}
+    ]
+    assert len(row_points) == 1 and row_points[0].value == 1000, (
+        "the rows committed before the abort must reach the metric plane, "
+        "not only the structured log"
+    )
 
 
 async def test_prune_old_batches_reports_the_drained_total() -> None:

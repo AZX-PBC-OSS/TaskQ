@@ -45,9 +45,9 @@ from taskq.constants import (
 from taskq.dlq import (
     _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE as _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: re-exported so the sweep's statement bundle stays in one place; the definition lives in the driver-free taskq.dlq so the backend read and taskq.insights execute the same text.
 )
+from taskq.obs import _otel as _sweep_metrics
 from taskq.obs import (
     get_logger,
-    get_meter,
     record_archived_jobs,
     record_expired_archive_jobs,
     record_pruned_jobs,
@@ -70,7 +70,6 @@ __all__ = [
 ]
 
 log: structlog.stdlib.BoundLogger = get_logger(__name__)
-_meter = get_meter()
 
 _TERMINAL_NOT_IN = "NOT IN (" + ",".join(f"'{s}'" for s in TERMINAL_STATUSES) + ")"
 
@@ -78,15 +77,10 @@ _EK1 = "scheduled_wake_backend_unimplemented"
 _EK2 = "sweep_expired_locks_backend_unimplemented"
 _EK3 = "sweep_deadline_exceeded_backend_unimplemented"
 
-_sweep_duration_hist = _meter.create_histogram(
-    name="taskq.maintenance_leader.sweep_duration_ms",
-    unit="ms",
-    description="Per-sweep-tick wall-clock duration in milliseconds.",
-)
-_sweep_rows_counter = _meter.create_counter(
-    name="taskq.maintenance_leader.sweep_rows",
-    description="Rows affected per sweep tick, with sweep_name label.",
-)
+# The backend's multi-batch drains and the leader's per-tick calls publish to
+# the same instruments; these aliases preserve this module's emitter seam.
+_sweep_duration_hist = _sweep_metrics._sweep_duration_ms  # pyright: ignore[reportPrivateUsage]  # Why: one canonical instrument, shared across the backend and worker layers.
+_sweep_rows_counter = _sweep_metrics._sweep_rows  # pyright: ignore[reportPrivateUsage]  # Why: same canonical-instrument rationale as above.
 
 
 # Split so a timed-out sweep call can record its duration without a row

@@ -59,7 +59,7 @@ from taskq.constants import (
     require_schema,
     validate_positive,
 )
-from taskq.obs import get_logger
+from taskq.obs import get_logger, record_sweep_rows
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
@@ -1090,6 +1090,10 @@ async def prune_old_batches(
         failed = True
         raise
     finally:
+        # A failed call with no commits emits no fabricated zero-row sample;
+        # committed partial progress is always countable on the metric plane.
+        if total > 0 or not failed:
+            record_sweep_rows("prune", total)
         # A failure summary is an anomaly, not a happy-path completion:
         # its own event keeps the partial count visible in every event stream.
         (logger.warning if failed else logger.info)(
