@@ -214,8 +214,8 @@ class TestWakeCallbackRouting:
     def test_empty_and_malformed_payloads_are_dropped(
         self, notify_parse_failed_count: list[int]
     ) -> None:
-        """The empty reconnect wake is uncounted; every payload that is not a
-        JSON object is one counted, logged parse failure."""
+        """An empty payload is uncounted; every payload that is not a JSON
+        object is one counted, logged parse failure."""
         backend, event = _wake_backend()
         cb = _make_leader_wake_callback(backend, new_uuid())
         for payload in ("", "not json", "[1, 2]", "null", "42", '"resigning"'):

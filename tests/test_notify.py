@@ -2126,7 +2126,7 @@ class TestCancelEventRouting:
             assert not event.is_set(), "event must not fire for non-cancel type"
 
     async def test_events_callback_ignores_empty_payload(self) -> None:
-        """Fleet events callback silently ignores empty payload (reconnect trigger)."""
+        """Fleet events callback silently ignores an empty payload."""
         backend = _make_backend()
         cb = _make_events_callback(backend, _WORKER_ID)
 

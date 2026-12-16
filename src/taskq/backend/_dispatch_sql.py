@@ -2077,25 +2077,13 @@ _ROUND_ROBIN_CANDIDATES_LATERAL = """\
       -- cohorts' equality probe, and `IS NOT DISTINCT FROM` is never
       -- an Index Cond on this index (measured: a seq scan).
       --
-      -- The single-key ScalarArrayOp (`= ANY (ARRAY[k.fkey])` rather
-      -- than `= k.fkey`) with the cohort expression leading the ORDER
-      -- BY is one structural pin on that index. k.fkey is itself the
-      -- COALESCE-normalized key and never NULL, so the two forms match
-      -- exactly the same rows, but only plain equality puts them in one
-      -- EquivalenceClass: the outer loop then makes the cohort term
-      -- constant per probe, the planner drops it from the pathkeys, and
-      -- the leftover (priority DESC, scheduled_at, id) order is served
-      -- without a sort by the narrower
-      -- jobs_unrouted_actor_dispatch_idx, which discards every other
-      -- cohort's rows as a post-index Filter (measured at a 100:1
-      -- tenant skew: 10,000 rows discarded across the round's two
-      -- cohort probes to return the same 100 each). A ScalarArrayOp
-      -- builds no such equivalence, so the leading pathkey survives and
-      -- no unrouted index but jobs_unrouted_round_robin_probe_idx
-      -- starts with the cohort key, in custom and generic plans alike.
-      -- It keeps the exact 01.00.22_01 expression-statistics selectivity
-      -- that plain equality had; range bounds would price at the default
-      -- range selectivity and lose the ordered walk.
+      -- The single-key ScalarArrayOp and leading cohort ORDER BY keep
+      -- plain equality from merging the cohort expression and k.fkey into
+      -- one EquivalenceClass and dropping the cohort pathkey. Without
+      -- that pathkey, the cohort-less priority index serves the order and
+      -- filters every other cohort. k.fkey is COALESCE-normalized and
+      -- non-NULL, so row selection and expression-statistics selectivity
+      -- are unchanged; the module docstring carries the skewed-plan detail.
       --
       -- Two bounds per probe, in different units on purpose. The SCAN
       -- bound ($2 * $5) is a pure parameter expression: a LIMIT the

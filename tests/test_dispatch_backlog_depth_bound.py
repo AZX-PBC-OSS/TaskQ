@@ -19,10 +19,12 @@ scan, the estimate-driven flip the cohort expression's statistics close;
 index, discarding every other cohort's rows as a post-index Filter (the
 skewed-cohort regime below, in custom and generic plans alike).
 
-Oracle: EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) of the production
-constants, executed once per seeded depth (1k and 30k due pending rows;
-one actor, one queue, one fairness_key cohort). A node's ``Actual Rows``
-multiplied by its ``Actual Loops`` is its exact total row work -
+Oracle: actual JSON plans of the production constants, using EXPLAIN
+(ANALYZE, BUFFERS, FORMAT JSON). The forced-generic skew leg executes a
+prepared statement and captures auto_explain's equivalent plan because
+PostgreSQL forbids ANALYZE with GENERIC_PLAN. Seeds cover single-cohort
+depth, 10,000:100 analyzed cohort skew, and re-pended backlogs. A node's
+``Actual Rows`` multiplied by its ``Actual Loops`` is its total row work -
 deterministic for a fixed seed, the same doctrine as the loop-count
 oracle in tests/test_sweepaudit_dispatch_bound.py - so the pin asserts
 row counts, never wall time. A depth-bounded dispatch's widest node
@@ -478,8 +480,8 @@ async def test_round_robin_cohort_probe_reads_one_window_per_cohort_under_skew(
     read and discarded, ``Rows Removed by Filter`` 5,000 at two probe
     loops, to return the same 200). The single-key ScalarArrayOp plus the
     leading cohort ORDER BY term keeps that term in the pathkeys, so the
-    cohort-keyed index is the only shape that serves both the seek and the order, and
-    each probe stops at its LIMIT.
+    cohort-keyed index is the only shape that serves both the seek and the
+    order, and each probe stops at its LIMIT.
     """
     rendered = DISPATCH_ROUND_ROBIN_SQL.format(schema=depth_schema)
     conn = await asyncpg.connect(pg_dsn)
