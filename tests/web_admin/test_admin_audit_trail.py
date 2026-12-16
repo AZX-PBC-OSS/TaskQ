@@ -79,18 +79,30 @@ def _get_csrf_token(client: Any) -> str:
 
 
 class _RecordingConnection(StubConnection):
-    """Connection stub that records execute() calls and transaction() uses."""
+    """Connection stub that records execute() calls and active transaction depth."""
 
     def __init__(self, **kwargs: object) -> None:
         super().__init__(**kwargs)  # type: ignore[arg-type]  # Why: the fail-closed stub's script machinery (the render scripts + any per-test scripts) lives on the base.
         self.execute_calls: list[tuple[str, tuple[object, ...]]] = []
+        self.execute_depths: list[int] = []
         self.transaction_depth = 0
         self.max_transaction_depth = 0
 
     def transaction(self, **kwargs: Any) -> Any:
-        self.transaction_depth += 1
-        self.max_transaction_depth = max(self.max_transaction_depth, self.transaction_depth)
-        return super().transaction(**kwargs)
+        conn = self
+        inner = super().transaction(**kwargs)
+
+        class _TrackedTransaction:
+            async def __aenter__(self) -> Any:
+                conn.transaction_depth += 1
+                conn.max_transaction_depth = max(conn.max_transaction_depth, conn.transaction_depth)
+                return await inner.__aenter__()
+
+            async def __aexit__(self, *args: object) -> Any:
+                conn.transaction_depth -= 1
+                return await inner.__aexit__(*args)
+
+        return _TrackedTransaction()
 
     async def execute(self, query: str, *args: object) -> str:
         if is_bounded_read_setup(query):
@@ -99,6 +111,7 @@ class _RecordingConnection(StubConnection):
             # the CSRF-minting page load that preceded the refusal.
             return "SELECT 1"
         self.execute_calls.append((query, args))
+        self.execute_depths.append(self.transaction_depth)
         return "UPDATE 1"
 
 
@@ -138,6 +151,14 @@ def _make_app(pool: Any, **kwargs: Any) -> Any:
 
 def _audit_inserts(conn: _RecordingConnection) -> list[tuple[str, tuple[object, ...]]]:
     return [(sql, args) for sql, args in conn.execute_calls if "admin_audit" in sql]
+
+
+def _audit_insert_depths(conn: _RecordingConnection) -> list[int]:
+    return [
+        depth
+        for (sql, _), depth in zip(conn.execute_calls, conn.execute_depths, strict=True)
+        if "admin_audit" in sql
+    ]
 
 
 # ── principal_subject normalization ─────────────────────────────────────
@@ -300,8 +321,10 @@ def test_schedule_enable_writes_audit_row_in_the_same_transaction(
     assert args[2] == "schedule"
     assert args[3] == str(sid)
     # The audit row was written inside the mutation's transaction block,
-    # not after it: the same-transaction guarantee is the pin.
-    assert conn.max_transaction_depth >= 1
+    # not after it: checking active depth at the INSERT stays sensitive even
+    # after the CSRF GET opened its own read-only transactions.
+    assert _audit_insert_depths(conn) == [1]
+    assert conn.transaction_depth == 0
 
 
 def test_schedule_disable_writes_audit_row(
@@ -540,7 +563,8 @@ def test_snooze_writes_its_audit_row_in_the_mutations_own_transaction(
     assert detail["requested_delay_seconds"] == 900
     assert datetime.fromisoformat(detail["scheduled_at"]) == scheduled_at
     # Written inside the mutation's transaction, not after it.
-    assert conn.max_transaction_depth >= 1
+    assert _audit_insert_depths(conn) == [1]
+    assert conn.transaction_depth == 0
     # The backend received the normalized operator subject, not a principal
     # object: the event detail it writes names the same identity as the trail.
     assert backend.snooze_calls[0][2] == "ops-admin@example.com"

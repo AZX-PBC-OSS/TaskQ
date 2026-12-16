@@ -78,9 +78,15 @@ from taskq.constants import (
 from taskq.web.admin._constants import (  # pyright: ignore[reportPrivateUsage]  # Why: the admin constants module publishes the page size the page statements fetch.
     _FETCH_SIZE,
 )
+from taskq.web.admin.history import (  # pyright: ignore[reportPrivateUsage]  # Why: pinning the production history summary builder directly rather than a copy that could drift.
+    _SUMMARY_LIMIT,
+    _history_summary_sql,
+)
 from taskq.web.admin.jobs import (  # pyright: ignore[reportPrivateUsage]  # Why: the admin module's own builders are the queries being pinned; a hand-copied shape would drift from the real page.
     _ARCHIVE_COLS,
+    _CAPPED_COUNT_SQL,
     _SORTABLE_ARCHIVE,
+    _TOTAL_COUNT_LIMIT,
     _build_paginated_sql,
     _build_where,
 )
@@ -727,5 +733,69 @@ async def test_archive_walk_matches_reference_order(
             "the full walked archive diverges from the reference ordering — the NULL "
             "tail was dropped or reordered by the two-branch page shape"
         )
+    finally:
+        await conn.close()
+
+
+# ── history summary and capped-count pins ────────────────────────────────
+
+
+async def test_history_summary_is_index_served_at_archive_depth(
+    pg_dsn: str, scan_schema: str, archive_seeded: None
+) -> None:
+    """``_history_summary_sql`` at a 100k archive: bounded index scan on
+    ``jobs_archive_seam_idx`` with row work at window scale, never an
+    archive-wide top-N sort or Seq Scan."""
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        terminal = sorted({"succeeded", "failed", "cancelled", "crashed", "abandoned"})
+        sql = _history_summary_sql(scan_schema)
+        plan = await _explain(conn, sql, terminal, None, None, None)
+
+        _assert_no_scan_on(plan, "jobs_archive")
+        index_names = [
+            n.get("Index Name", "") for n in _walk(plan) if "Index" in n.get("Node Type", "")
+        ]
+        assert "jobs_archive_seam_idx" in index_names, (
+            f"_history_summary_sql did not run on jobs_archive_seam_idx: {index_names}"
+        )
+        seam_seeks = [
+            int(n.get("Index Searches", 0) or 0)
+            for n in _walk(plan)
+            if n.get("Index Name") == "jobs_archive_seam_idx"
+        ]
+        assert seam_seeks and min(seam_seeks) >= 1, (
+            f"_history_summary_sql reported Index Searches=0 on jobs_archive_seam_idx: {seam_seeks}"
+        )
+        widest, label = _widest_row_touches(plan)
+        bound = 4 * _SUMMARY_LIMIT
+        assert widest <= bound, (
+            f"_history_summary_sql's widest node ({label}) touched {widest:.0f} rows at a "
+            f"{_ARCHIVE_ROWS:,}-row archive (bound {bound}): archive-proportional scan or sort"
+        )
+    finally:
+        await conn.close()
+
+
+async def test_capped_jobs_count_stops_at_cap_on_archive_depth(
+    pg_dsn: str, scan_schema: str, archive_seeded: None
+) -> None:
+    """``_CAPPED_COUNT_SQL`` stops one row past the cap on a 100k archive
+    instead of scanning the whole table."""
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        terminal = sorted({"succeeded", "failed", "cancelled", "crashed", "abandoned"})
+        where, params = _build_where(terminal, None, None, None, None, None, None, None)
+        sql = _CAPPED_COUNT_SQL.format(table=f'"{scan_schema}".jobs_archive', where=where)
+        plan = await _explain(conn, sql, *params)
+
+        widest, label = _widest_row_touches(plan)
+        bound = 2 * _TOTAL_COUNT_LIMIT
+        assert widest <= bound, (
+            f"_CAPPED_COUNT_SQL's widest node ({label}) touched {widest:.0f} rows at a "
+            f"{_ARCHIVE_ROWS:,}-row archive (bound {bound}): failed to stop early at the cap"
+        )
+        count = int(await conn.fetchval(sql, *params))
+        assert count == _TOTAL_COUNT_LIMIT
     finally:
         await conn.close()
