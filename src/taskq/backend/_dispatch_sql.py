@@ -64,32 +64,49 @@ The geometry below pins each stage to the round's own constants:
   later rounds, the depth contract's standing rule). The rank cut sits
   before identity_dedup deliberately: the shipped window counted
   identity-duplicate rows, so a post-dedup cut would silently widen it.
-* the per-cohort probes' ordered-walk-vs-bitmap choice is an ESTIMATE
-  comparison, and it stays honest only while the cohort-key expression
-  has statistics. The round-robin and re-pended arms constrain their
-  probes with ``COALESCE(fairness_key, '__null__') = <key>`` (the
-  index's own second key expression, verbatim, or the qual stops being
-  an Index Cond); without a statistics object naming that expression
-  the planner prices its selectivity at the default eqsel (0.005), the
-  bitmap+sort alternative's range estimate collapses
-  (measured est=51 rows for an 18,764-row range on the 94,010-row
-  re-pended deep-backlog audit corpus), and the bounded walk loses to
-  a plan that bitmap-visits the whole cohort range: 94k index entries +
-  28k heap blocks per round to claim 50 jobs, 57-75 ms, where the
-  ordered walk costs 3.8-4.6 ms. Migration 01.00.22_01 ships
+* the per-cohort probes keep their cohort qual as an Index Cond so the
+  probe stays an ordered walk that stops at its LIMIT. That is held two
+  ways, by population. The label-routed round-robin arm has a competing
+  narrower index, so its shape pins the walk structurally: it matches
+  the cohort with the single-key ScalarArrayOp
+  ``COALESCE(fairness_key, '__null__') = ANY (ARRAY[k.fkey])`` and leads
+  its ORDER BY with the cohort expression, which stops the planner from
+  putting the expression and the outer key into one EquivalenceClass.
+  Plain equality there collapses the cohort term out of the pathkeys and
+  hands the probe to ``jobs_unrouted_actor_dispatch_idx``, which serves
+  the remaining order without a sort and then discards every other
+  cohort's rows as a Filter (measured at a 100:1 tenant skew: 10,000
+  rows removed per round to return the same 100 per cohort probe). The
+  array form keeps the exact equality selectivity, so 01.00.22_01's
+  expression statistics still price the walk. The re-pended arms have no
+  competing ordered index, so their ordered-walk-vs-bitmap choice is left
+  as an ESTIMATE comparison, and it stays honest only while the
+  cohort-key expression has statistics. Those arms constrain their probes
+  with
+  ``COALESCE(fairness_key, '__null__') = <key>`` (the index's own key
+  expression, verbatim, or the qual stops being an Index Cond); without
+  a statistics object naming that expression the planner prices its
+  selectivity at the default eqsel (0.005), the bitmap+sort
+  alternative's range estimate collapses (measured est=51 rows for an
+  18,764-row range on the 94,010-row re-pended deep-backlog audit
+  corpus), and the bounded walk loses to a plan that bitmap-visits the
+  whole cohort range: 94k index entries + 28k heap blocks per round to
+  claim 50 jobs, 57-75 ms, where the ordered walk costs 3.8-4.6 ms.
+  Migration 01.00.22_01 ships
   ``CREATE STATISTICS ... ON (COALESCE(fairness_key, '__null__'))`` on
   jobs (and the ANALYZE that collects it); with the expression's
   selectivity measured, the bitmap alternative is priced at the
   cohort's REAL range and is chosen only where that range is genuinely
   small (where its full-range visit is bounded anyway), so the depth
-  contract holds at shallow and deep backlog alike. Template shapes
-  cannot arbitrate this comparison (the ordered estimate is the window
-  x random_page_cost whatever the shape; evaluated and rejected: the
-  COALESCE window-qual rewrite, per-arm probe splits, the two-step
+  contract holds at shallow and deep backlog alike. For those arms no
+  template shape arbitrates the comparison (the ordered estimate is the
+  window x random_page_cost whatever the shape; evaluated and rejected:
+  the COALESCE window-qual rewrite, per-arm probe splits, the two-step
   id-array shape, and the unfoldable scan bound, which re-opens the
-  JIT cascade above), which is why the fix ships as statistics rather
-  than as SQL. Pinned by
-  tests/test_dispatch_backlog_depth_bound.py's re-pended regime oracle.
+  JIT cascade above), which is why their half of the fix ships as
+  statistics rather than as SQL. Pinned by
+  tests/test_dispatch_backlog_depth_bound.py's skewed-cohort and
+  re-pended regime oracles.
 * ``top_ids`` finalizes the LIMIT-ed id set before the statement
   touches the heap a second time, and ``locked`` then drives ``jobs``
   by primary key through a correlated LATERAL, a materialized CTE is an
@@ -2052,13 +2069,33 @@ _ROUND_ROBIN_CANDIDATES_LATERAL = """\
       --  priority DESC, scheduled_at, id) WHERE status = 'pending'
       --  AND NOT assignment_routed:
       -- the three-column equality prefix is an Index Cond, the
-      -- priority DESC order is the index's own within that prefix, and
-      -- the STABLE due bounds are index-level conditions, so each
-      -- probe is an ordered scan that stops at its LIMIT. The COALESCE
-      -- equality is what folds the NULL cohort into one probe: a bare
+      -- cohort-then-priority order is the index's own, and the STABLE
+      -- due bounds are index-level conditions, so each probe is an
+      -- ordered scan that stops at its LIMIT. The COALESCE equality is
+      -- what folds the NULL cohort into one probe: a bare
       -- `fairness_key IS NULL` qual does not combine with the keyed
       -- cohorts' equality probe, and `IS NOT DISTINCT FROM` is never
       -- an Index Cond on this index (measured: a seq scan).
+      --
+      -- The single-key ScalarArrayOp (`= ANY (ARRAY[k.fkey])` rather
+      -- than `= k.fkey`) with the cohort expression leading the ORDER
+      -- BY is one structural pin on that index. k.fkey is itself the
+      -- COALESCE-normalized key and never NULL, so the two forms match
+      -- exactly the same rows, but only plain equality puts them in one
+      -- EquivalenceClass: the outer loop then makes the cohort term
+      -- constant per probe, the planner drops it from the pathkeys, and
+      -- the leftover (priority DESC, scheduled_at, id) order is served
+      -- without a sort by the narrower
+      -- jobs_unrouted_actor_dispatch_idx, which discards every other
+      -- cohort's rows as a post-index Filter (measured at a 100:1
+      -- tenant skew: 10,000 rows discarded across the round's two
+      -- cohort probes to return the same 100 each). A ScalarArrayOp
+      -- builds no such equivalence, so the leading pathkey survives and
+      -- no unrouted index but jobs_unrouted_round_robin_probe_idx
+      -- starts with the cohort key, in custom and generic plans alike.
+      -- It keeps the exact 01.00.22_01 expression-statistics selectivity
+      -- that plain equality had; range bounds would price at the default
+      -- range selectivity and lose the ordered walk.
       --
       -- Two bounds per probe, in different units on purpose. The SCAN
       -- bound ($2 * $5) is a pure parameter expression: a LIMIT the
@@ -2080,6 +2117,14 @@ _ROUND_ROBIN_CANDIDATES_LATERAL = """\
       -- LEAST when the actor holds nothing in this queue's cap), so a
       -- full queue-cap bucket admits zero rows of its holder actors on
       -- THIS queue and touches their claims on no other queue.
+      --
+      -- The probe's LIMIT comes first, so every sort in this arm runs
+      -- over probe output, never over the backlog: the probe returns
+      -- rows in (cohort, priority DESC, scheduled_at, id) order while
+      -- cohort_rank numbers rows in priority order, and the fairness
+      -- window partitions and orders what the cohort cut admitted, so
+      -- each sort sees at most cohorts * limit_n * oversample rows for
+      -- the pair.
       SELECT c.id, c.actor, c.identity_key, c.fairness_key,
              c.priority, c.scheduled_at,
              ROW_NUMBER() OVER (
@@ -2111,10 +2156,11 @@ _ROUND_ROBIN_CANDIDATES_LATERAL = """\
                 AND j2.status = 'pending'
                 AND j2.deps_pending = 0
 __WF_FENCE__
-                AND COALESCE(j2.fairness_key, '__null__') = k.fkey
+                AND COALESCE(j2.fairness_key, '__null__') = ANY (ARRAY[k.fkey])
                 AND j2.scheduled_at <= statement_timestamp()
                 AND (j2.schedule_to_close IS NULL OR j2.schedule_to_close > statement_timestamp())
-              ORDER BY j2.priority DESC, j2.scheduled_at, j2.id
+              ORDER BY COALESCE(j2.fairness_key, '__null__'),
+                       j2.priority DESC, j2.scheduled_at, j2.id
               LIMIT $2::int * $5::int
             ) p
           ) ck

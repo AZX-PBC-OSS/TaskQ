@@ -42,6 +42,7 @@ import pytest
 from taskq import migrate as migrate_mod
 from taskq._ids import new_base62, new_uuid
 from taskq.backend._dispatch_sql import (
+    _REPENDED_ROUND_ROBIN_LATERAL,  # pyright: ignore[reportPrivateUsage]  # Why: the round-robin arm's re-pended twin keeps plain cohort equality; pinning the production constant, not a copy.
     _ROUND_ROBIN_CANDIDATES_LATERAL,  # pyright: ignore[reportPrivateUsage]  # Why: pinning the production lateral, not a copy; a copy could drift from the SQL that actually runs.
     _STRICT_FIFO_CANDIDATES_LATERAL,  # pyright: ignore[reportPrivateUsage]  # Why: same as above - the static shape pins read the template fragment.
     _STRICT_FIFO_CANDIDATES_LATERAL_PLAIN,  # pyright: ignore[reportPrivateUsage]  # Why: the live-planner pins must EXPLAIN the text production dispatches (the hole resolved as the plain render resolves it), never the template's raw hole.
@@ -101,7 +102,15 @@ def test_unrouted_dispatch_arms_use_the_marker_and_fairness_key() -> None:
     for lateral in (_STRICT_FIFO_CANDIDATES_LATERAL, _ROUND_ROBIN_CANDIDATES_LATERAL):
         assert "AND NOT j2.assignment_routed" in lateral
         assert "AND j2.status = 'pending'" in lateral
-    assert "COALESCE(j2.fairness_key, '__null__') = k.fkey" in _ROUND_ROBIN_CANDIDATES_LATERAL
+    assert (
+        "COALESCE(j2.fairness_key, '__null__') = ANY (ARRAY[k.fkey])"
+        in _ROUND_ROBIN_CANDIDATES_LATERAL
+    )
+    assert "ORDER BY COALESCE(j2.fairness_key, '__null__')," in _ROUND_ROBIN_CANDIDATES_LATERAL
+    # The assignment-routed twin keeps plain equality: it has no competing
+    # ordered index to collapse onto, so it stays an estimate comparison
+    # priced by migration 01.00.22_01's expression statistics.
+    assert "COALESCE(j2.fairness_key, '__null__') = tk.fkey" in _REPENDED_ROUND_ROBIN_LATERAL
 
 
 def test_marker_round_files_stay_transactional() -> None:
@@ -624,24 +633,17 @@ async def test_round_robin_lateral_probe_rides_the_unrouted_index(
     pg_dsn: str, mixed_population_schema: str
 ) -> None:
     """Same oracle for the round-robin candidates lateral (rr_keys
-    literalized to the one seeded cohort): the probe must ride an
-    UNROUTED marker-partial index and visit zero re-pended rows.
+    literalized to the one seeded cohort): the probe must ride
+    jobs_unrouted_round_robin_probe_idx, visit no re-pended row, and
+    discard none of the cohort it seeks.
 
-    Which of the two unrouted marker indexes carries the probe is the
-    planner's estimate comparison, not a contract: the cohort-equality
-    qual (``COALESCE(fairness_key, '__null__') = <key>``) is an Index
-    Cond on jobs_unrouted_round_robin_probe_idx and a post-scan Filter on
-    jobs_unrouted_actor_dispatch_idx, and migration 01.00.22_01's
-    expression statistics - the fixture's ANALYZE populates them with a
-    single all-NULL cohort, honestly pricing the equality at selectivity
-    1.0 - legitimately re-price that comparison at this population. What
-    is a contract is the PARTIAL-index predicate: either marker index
-    contains unrouted rows only, so the probe visits zero re-pended rows
-    (asserted below via the Rows-Removed oracle). The deep regime's
-    bounded-walk contract is pinned separately by
-    tests/test_dispatch_backlog_depth_bound.py, whose re-pended pins red
-    without the statistics object - the mutation proof that the depth
-    contract and this toy-scale index choice are different claims."""
+    This lateral's cohort qual is the single-key ScalarArrayOp and its
+    ORDER BY leads with the cohort expression, which is what keeps the
+    cohort term in the pathkeys and the narrower
+    jobs_unrouted_actor_dispatch_idx (priority-descending, no cohort
+    column) out of the running at every scale. The deep-backlog skew
+    regime that motivates the form is pinned separately by
+    tests/test_dispatch_backlog_depth_bound.py's skewed-cohort oracle."""
     conn = await asyncpg.connect(pg_dsn)
     try:
         plan = await _explain_analyze(
@@ -653,10 +655,9 @@ async def test_round_robin_lateral_probe_rides_the_unrouted_index(
             timedelta(seconds=30),
             2,
         )
-        assert (
-            "jobs_unrouted_round_robin_probe_idx" in plan
-            or "jobs_unrouted_actor_dispatch_idx" in plan
-        ), f"the round-robin probe must ride an unrouted marker-partial index:\n{plan}"
+        assert "jobs_unrouted_round_robin_probe_idx" in plan, (
+            f"the round-robin probe must ride the cohort-keyed marker index:\n{plan}"
+        )
         assert "Rows Removed by Filter" not in plan, (
             "the probe walked rows it cannot admit: the NOT assignment_routed "
             "conjunct must be the index predicate, not a post-scan Filter:\n"
