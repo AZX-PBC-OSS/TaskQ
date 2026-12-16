@@ -12,7 +12,9 @@ entity already happened inside the period?". These pins drive the real
   PostgreSQL's clock (backdating ``created_at`` is the injected clock, never a
   sleep);
 * ``DEFAULT_UNIQUE_STATES`` and a custom ``unique_states`` decide which states
-  match, and the newest MATCHING run is the answer;
+  match, and the newest MATCHING run is the answer, while a committed pending
+  workflow root (an interrupted-create orphan, nodeless) is never the answer,
+  whatever the match set contains;
 * the identity is scoped by workflow — two workflows never dedupe each other —
   and is stored on the root row the preflight reads;
 * an explicit ``run_key`` always outranks the window on a dual match, the
@@ -60,8 +62,8 @@ from taskq.workflows import (
 from taskq.workflows import _unique_for as unique_for_mod
 from taskq.workflows._admission import max_active_runs_lock_key
 from taskq.workflows._unique_for import unique_for_lock_key
-from taskq.workflows.ledger import run_idempotency_scope
-from tests._wf_fixtures import hold_advisory_lock
+from taskq.workflows.ledger import RunClaim, insert_flow_run, run_idempotency_scope
+from tests._wf_fixtures import FlowStandIn, hold_advisory_lock
 
 pytestmark = pytest.mark.integration
 
@@ -122,6 +124,31 @@ async def _mark_run_terminal(
         "WHERE id = $1 OR (metadata->>'flow_id')::uuid = $1",
         flow_id,
         status,
+    )
+
+
+async def _plant_pending_orphan(
+    wf_conn: asyncpg.Connection, runner: FlowRunner, workflow: str, *, identity_key: str
+) -> RunClaim:
+    """Plant the interrupted-create signature for one identity: a committed
+    ``pending`` root with no node rows, the way a create killed between its root
+    commit and its node pass leaves the identity behind."""
+    return await insert_flow_run(
+        wf_conn,
+        runner.wsql,
+        entry=FlowStandIn(workflow),
+        run_key=f"orphan:{identity_key}",
+        identity_key=identity_key,
+    )
+
+
+async def _node_row_count(conn: asyncpg.Connection, schema: str, flow_id: JobId) -> int:
+    return int(
+        await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".jobs '
+            "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key <> '__flow__'",
+            flow_id,
+        )
     )
 
 
@@ -342,20 +369,18 @@ async def test_the_newest_matching_state_wins_under_default_and_custom_sets(
     assert failed_hit.status == "failed"
 
 
-@pytest.mark.parametrize("window_status", ["pending", "scheduled"])
-async def test_the_default_set_matches_pending_and_scheduled_runs(
+async def test_the_default_set_matches_a_scheduled_run(
     wf_pool: asyncpg.Pool,
     wf_schema: str,
     wf_conn: asyncpg.Connection,
-    window_status: str,
 ) -> None:
-    name = f"uniq_default_{window_status}_{_suffix()}"
+    name = f"uniq_default_scheduled_{_suffix()}"
     runner = _runner(_leaf_app(name, unique_for=timedelta(minutes=15)), name, wf_pool, wf_schema)
     first = await runner.create_flow(identity_key="acct-state")
     await wf_conn.execute(
         f'UPDATE "{wf_schema}".jobs SET status = $2 WHERE id = $1',
         first.flow_id,
-        window_status,
+        "scheduled",
     )
 
     replay = await runner.create_flow(identity_key="acct-state")
@@ -363,7 +388,7 @@ async def test_the_default_set_matches_pending_and_scheduled_runs(
     assert replay.created is False
     assert replay.dedup_reason == "unique_for"
     assert replay.flow_id == first.flow_id
-    assert replay.status == window_status
+    assert replay.status == "scheduled"
     assert len(await _roots(wf_conn, wf_schema, name)) == 1
 
 
@@ -410,6 +435,92 @@ async def test_the_default_set_dedupes_against_a_completed_run(
         "succeeded",
         "unique_for",
     )
+
+
+# ── pending roots are interrupted-create orphans, never dedupe hits ─────
+
+
+async def test_a_pending_orphan_is_never_the_window_answer(
+    wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
+) -> None:
+    """The only in-window identity row is a committed ``pending`` root with no
+    node rows: an interrupted-create orphan, not a run. The window must skip it
+    and the create must proceed, or every retry after a killed create would
+    dedupe into the nodeless orphan forever."""
+    name = f"uniq_orphan_window_{_suffix()}"
+    runner = _runner(_leaf_app(name, unique_for=timedelta(minutes=15)), name, wf_pool, wf_schema)
+    orphan = await _plant_pending_orphan(wf_conn, runner, name, identity_key="acct-orphan")
+    assert orphan.created and orphan.status == "pending"
+    assert await _node_row_count(wf_conn, wf_schema, orphan.flow_id) == 0, (
+        "the planted orphan is not nodeless: the fixture is not the interrupted-create shape"
+    )
+
+    fresh = await runner.create_flow(identity_key="acct-orphan")
+
+    assert fresh.created is True
+    assert fresh.dedup_reason is None
+    assert fresh.flow_id != orphan.flow_id
+    assert len(await _roots(wf_conn, wf_schema, name)) == 2, (
+        "the window answered with the orphan instead of creating a fresh run"
+    )
+
+
+async def test_a_fresh_run_key_skips_a_pending_orphan(
+    wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
+) -> None:
+    """A run key that names nothing falls through to the window, and the window
+    must not hand back a pending orphan: the keyed create proceeds fresh rather
+    than returning a run that does not exist yet."""
+    name = f"uniq_orphan_key_{_suffix()}"
+    runner = _runner(_leaf_app(name, unique_for=timedelta(minutes=15)), name, wf_pool, wf_schema)
+    orphan = await _plant_pending_orphan(wf_conn, runner, name, identity_key="acct-orphan")
+    assert orphan.created and orphan.status == "pending"
+
+    fresh = await runner.create_flow(run_key="fresh:key", identity_key="acct-orphan")
+
+    assert fresh.created is True
+    assert fresh.dedup_reason is None
+    assert fresh.flow_id != orphan.flow_id
+    assert len(await _roots(wf_conn, wf_schema, name)) == 2, (
+        "the window answered with the orphan instead of creating a fresh run"
+    )
+
+
+@pytest.mark.parametrize("valid_status", ["running", "succeeded"])
+async def test_the_window_skips_a_newer_orphan_and_returns_the_older_valid_run(
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    wf_conn: asyncpg.Connection,
+    valid_status: str,
+) -> None:
+    """An older in-window valid run still answers the identity when a newer
+    ``pending`` orphan sits in front of it: the orphan is skipped, not the
+    dedupe."""
+    name = f"uniq_orphan_behind_{valid_status}_{_suffix()}"
+    runner = _runner(_leaf_app(name, unique_for=timedelta(minutes=15)), name, wf_pool, wf_schema)
+    valid = await runner.create_flow(identity_key="acct-mixed")
+    assert valid.created
+    if valid_status == "succeeded":
+        await _mark_run_terminal(wf_conn, wf_schema, valid.flow_id, "succeeded")
+    # The injected clock: the orphan is committed strictly later, so the
+    # preflight's newest-first walk meets the orphan first and must walk past
+    # it to the valid run.
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET created_at = clock_timestamp() - $2::interval '
+        "WHERE id = $1",
+        valid.flow_id,
+        timedelta(seconds=5),
+    )
+    orphan = await _plant_pending_orphan(wf_conn, runner, name, identity_key="acct-mixed")
+    assert orphan.created and orphan.status == "pending"
+
+    replay = await runner.create_flow(identity_key="acct-mixed")
+
+    assert replay.created is False
+    assert replay.dedup_reason == "unique_for"
+    assert replay.flow_id == valid.flow_id
+    assert replay.status == valid_status
+    assert len(await _roots(wf_conn, wf_schema, name)) == 2
 
 
 # ── run-key precedence ──────────────────────────────────────────────────
@@ -469,11 +580,10 @@ async def test_a_window_does_not_intercept_a_run_key_completing_an_interrupted_c
     wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
 ) -> None:
     """A pending nodeless root (a create killed before its node pass committed)
-    occupies the identity, so the window would happily hand it back as a dedupe
-    hit — a run key replay must instead COMPLETE it, or the key is stranded on an
-    orphan the reaper can only fail."""
-    from taskq.workflows.ledger import insert_flow_run
-    from tests._wf_fixtures import FlowStandIn
+    owns the replay key: the run-key path must COMPLETE it instead of adopting
+    it as a claim, or the key is stranded on an orphan the reaper can only
+    fail. The window skips pending roots outright, so this completion is the
+    only route the orphan's identity has back to a real run."""
 
     name = f"uniq_orphan_{_suffix()}"
     runner = _runner(_leaf_app(name, unique_for=timedelta(minutes=15)), name, wf_pool, wf_schema)
@@ -491,12 +601,9 @@ async def test_a_window_does_not_intercept_a_run_key_completing_an_interrupted_c
     assert replay.created is False
     assert replay.dedup_reason == "run_key"
     assert replay.status == "running", "the window returned the orphan instead of completing it"
-    census = await wf_conn.fetchval(
-        f'SELECT count(*) FROM "{wf_schema}".jobs '
-        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key <> '__flow__'",
-        orphan.flow_id,
+    assert await _node_row_count(wf_conn, wf_schema, orphan.flow_id) > 0, (
+        "the interrupted create was returned with no node rows"
     )
-    assert int(census) > 0, "the interrupted create was returned with no node rows"
     assert await runner.drive(orphan.flow_id) == "terminal"
 
 

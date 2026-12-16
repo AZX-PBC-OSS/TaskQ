@@ -23,8 +23,9 @@ Pins (the ticket's numbering, the ones this suite carries):
 
 from __future__ import annotations
 
+import asyncio
 import json
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from typing import Any
 
@@ -44,7 +45,9 @@ from taskq.workflows import (
     StepContext,
     WorkflowApp,
     build,
+    gather,
     loop,
+    step,
 )
 from taskq.workflows._sweep import sweep_loop_budget
 
@@ -68,6 +71,7 @@ def _loop_app(
     max_iterations: int | None = None,
     budget_s: float | None = None,
     initial: object | None = None,
+    until: Any | None = None,
     redact: Callable[[str], str] | None = None,
     name: str = "counter_flow",
 ) -> tuple[WorkflowApp, str]:
@@ -82,6 +86,7 @@ def _loop_app(
                 max_iterations=max_iterations,
                 budget_s=budget_s,
                 initial=initial,
+                until=until,
             )
         )
 
@@ -1588,3 +1593,438 @@ async def test_exhaust_loop_requires_explicit_redact_and_redacts_caller_message(
     )
     assert job_msg == "raw secret [tenant]", job_msg
     assert ledger_msg == "raw secret [tenant]", ledger_msg
+
+
+# ── the until= predicate boundary (user code fails the loop, never
+#    reclaims) ──────────────────────────────────────────────────────────
+
+
+def _until_failure_app(
+    until: Any,
+    *,
+    name: str,
+    redact: Callable[[str], str] | None = None,
+) -> WorkflowApp:
+    """A one-step loop whose until predicate is *until*; the body is a
+    tripwire (a run would be visible as a ``.iter0`` ledger row, which the
+    predicate-failure pins refuse)."""
+
+    async def tripwire_body(ctx: StepContext, carry: object) -> object:
+        raise AssertionError("the loop body must never run when the until predicate fails")
+
+    app, _ = _loop_app(tripwire_body, max_iterations=3, until=until, redact=redact, name=name)
+    return app
+
+
+async def test_until_predicate_application_error_fails_node_ledger_and_root_without_running_the_body(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """An async until= predicate raising an application exception fails the
+    loop through exhaustion: the node's named ``loop_body_failed`` state, the
+    loop's own ledger terminal with the matching class and message, the root
+    failed, the body never invoked, no ``.iter0`` row."""
+
+    async def refusing_until() -> bool:
+        raise ValueError("the predicate refuses")
+
+    app = _until_failure_app(refusing_until, name="until_value_error_loop")
+    runner = await _runner_of(app, "until_value_error_loop", wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+
+    node = await wf_conn.fetchrow(
+        f"SELECT status, error_class, error_message, metadata->>'iteration_state' AS state "
+        f'FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    assert node["status"] == "failed", dict(node)
+    assert node["error_class"] == "LoopBodyFailure", dict(node)
+    assert node["state"] == "loop_body_failed", dict(node)
+    assert node["error_message"].startswith("the loop until predicate failed: ValueError:"), node[
+        "error_message"
+    ]
+
+    ledger = await wf_conn.fetchrow(
+        f'SELECT status::text AS status, error_class, error_message FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND step_key = 'counter' AND status = 'failed'",
+        flow_id,
+    )
+    assert ledger is not None, "the until boundary wrote no failed ledger terminal"
+    assert ledger["error_class"] == "LoopBodyFailure", dict(ledger)
+    assert ledger["error_message"] == node["error_message"], dict(ledger)
+
+    iterations = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND step_key LIKE 'counter.iter%'",
+        flow_id,
+    )
+    assert iterations == 0, iterations
+
+    root_status = await wf_conn.fetchval(
+        f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', flow_id
+    )
+    assert root_status == "failed", root_status
+
+
+async def test_until_predicate_failure_after_a_committed_iteration_preserves_history(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A later predicate failure keeps prior iterations and runs no new body.
+
+    The first predicate call admits one Refine. The second fails before the
+    next iteration claim, so iter0 remains succeeded, no iter1 row appears,
+    and the outer loop and root fail through the same exhaustion route.
+    """
+    predicate_calls = 0
+
+    async def fail_on_second_pass() -> bool:
+        nonlocal predicate_calls
+        predicate_calls += 1
+        if predicate_calls == 1:
+            return False
+        raise ValueError("the second predicate pass failed")
+
+    spawns: list[int] = []
+
+    async def one_iteration(ctx: StepContext, carry: Counter) -> Refine[Counter]:
+        spawns.append(carry.acc + 1)
+        return Refine(Counter(acc=carry.acc + 1))
+
+    app, name = _loop_app(
+        one_iteration,
+        max_iterations=5,
+        initial=Counter(),
+        until=fail_on_second_pass,
+        name="until_fails_after_iteration_loop",
+    )
+    runner = await _runner_of(app, name, wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+
+    assert await runner.drive(flow_id) == "terminal"
+
+    assert spawns == [1], spawns
+    node = await wf_conn.fetchrow(
+        f"SELECT status, error_class, error_message, metadata->>'iteration_state' AS state "
+        f'FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    assert (node["status"], node["error_class"], node["state"]) == (
+        "failed",
+        "LoopBodyFailure",
+        "loop_body_failed",
+    ), dict(node)
+    assert node["error_message"].startswith(
+        "the loop until predicate failed: ValueError: the second predicate pass failed"
+    )
+
+    ledger = await wf_conn.fetch(
+        f'SELECT step_key, status::text AS status FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1",
+        flow_id,
+    )
+    assert {row["step_key"]: row["status"] for row in ledger} == {
+        "counter": "failed",
+        "counter.iter0": "succeeded",
+    }, [dict(row) for row in ledger]
+    root_status = await wf_conn.fetchval(
+        f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', flow_id
+    )
+    assert root_status == "failed", root_status
+
+
+async def test_until_predicate_keyerror_names_the_leaf_type_in_the_message(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A KeyError escaping the predicate records its own type in the
+    persisted message (the diagnosis names what actually failed)."""
+
+    async def missing_until() -> bool:
+        raise KeyError("threshold")
+
+    app = _until_failure_app(missing_until, name="until_key_error_loop")
+    runner = await _runner_of(app, "until_key_error_loop", wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+
+    node_message = await wf_conn.fetchval(
+        f'SELECT error_message FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert isinstance(node_message, str)
+    assert node_message.startswith("the loop until predicate failed: KeyError:"), node_message
+    assert "threshold" in node_message, node_message
+
+
+async def test_until_predicate_connection_error_fails_durably_never_reclaims(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A user ConnectionError inside the predicate is author-supplied user
+    code failing, not machinery: the loop exhausts durably as a body
+    failure instead of reclaiming forever."""
+
+    async def transport_until() -> bool:
+        raise ConnectionError("the predicate's own transport broke")
+
+    app = _until_failure_app(transport_until, name="until_connection_error_loop")
+    runner = await _runner_of(app, "until_connection_error_loop", wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+
+    node = await wf_conn.fetchrow(
+        f'SELECT status, error_class FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    assert node["status"] == "failed", dict(node)
+    assert node["error_class"] == "LoopBodyFailure", dict(node)
+
+    reclaimed = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND status = 'crashed'",
+        flow_id,
+    )
+    assert reclaimed == 0, reclaimed
+
+
+async def test_synchronous_until_predicate_invocation_error_fails_cleanly(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """The boundary includes the predicate call itself, before an awaitable
+    exists, so a synchronous raise cannot escape into machinery routing."""
+
+    def refusing_until() -> Awaitable[bool]:
+        raise ValueError("the synchronous predicate call failed")
+
+    app = _until_failure_app(refusing_until, name="until_sync_invocation_error_loop")
+    runner = await _runner_of(app, "until_sync_invocation_error_loop", wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+
+    node = await wf_conn.fetchrow(
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    assert node["status"] == "failed", dict(node)
+    assert node["error_class"] == "LoopBodyFailure", dict(node)
+    assert node["error_message"].startswith("the loop until predicate failed: ValueError:"), node[
+        "error_message"
+    ]
+
+
+async def test_synchronous_until_predicate_returning_bool_fails_cleanly(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A synchronous predicate (``until=lambda: True``) raises TypeError at
+    the await; the boundary catches it and fails the loop cleanly, never
+    the body."""
+
+    app = _until_failure_app(lambda: True, name="until_sync_bool_loop")
+    runner = await _runner_of(app, "until_sync_bool_loop", wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+
+    node = await wf_conn.fetchrow(
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    assert node["status"] == "failed", dict(node)
+    assert node["error_class"] == "LoopBodyFailure", dict(node)
+    assert node["error_message"].startswith("the loop until predicate failed: TypeError:"), node[
+        "error_message"
+    ]
+
+    root_status = await wf_conn.fetchval(
+        f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', flow_id
+    )
+    assert root_status == "failed", root_status
+
+
+async def test_until_predicate_meeting_completes_the_loop(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A synchronous wrapper returning an awaitable remains valid: False
+    then True runs the body once and finalizes with the committed carry."""
+
+    passes = {"n": 0}
+
+    async def evaluate() -> bool:
+        passes["n"] += 1
+        return passes["n"] >= 2
+
+    def met_on_second_pass() -> Awaitable[bool]:
+        return evaluate()
+
+    spawns: list[int] = []
+
+    async def counting_body(ctx: StepContext, carry: object) -> object:
+        acc = carry.acc + 1 if isinstance(carry, Counter) else 1
+        spawns.append(acc)
+        return Refine(Counter(acc=acc))
+
+    app, name = _loop_app(
+        counting_body,
+        max_iterations=5,
+        initial=Counter(),
+        until=met_on_second_pass,
+        name="until_meets_loop",
+    )
+    runner = await _runner_of(app, name, wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+    assert spawns == [1], spawns
+    assert await runner.result(flow_id) == {"acc": 1}
+
+    node_status = await wf_conn.fetchval(
+        f'SELECT status FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node_status == "succeeded", node_status
+
+
+async def test_until_predicate_failure_redacts_the_escalation_message(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """The predicate's persisted failure and its escalation carry the same
+    redacted message, so the workflow hook cannot be bypassed by the outbox."""
+
+    async def secret_until() -> bool:
+        raise ValueError("predicate failed for tenant-acme")
+
+    app = _until_failure_app(
+        secret_until,
+        name="until_redacted_escalation_loop",
+        redact=_mask_tenant_acme,
+    )
+    runner = await _runner_of(app, "until_redacted_escalation_loop", wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+
+    node_message = await wf_conn.fetchval(
+        f'SELECT error_message FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert isinstance(node_message, str)
+    assert "tenant-acme" not in node_message
+    assert "[tenant]" in node_message
+
+    escalation = await wf_conn.fetchrow(
+        f'SELECT bindings FROM "{wf_schema}".wf_outbox '
+        "WHERE flow_id = $1 AND consumer_step_key = 'loop.escalation'",
+        flow_id,
+    )
+    assert escalation is not None
+    bindings = escalation["bindings"]
+    bindings_doc = json.loads(bindings) if isinstance(bindings, str) else bindings
+    bindings_text = json.dumps(bindings_doc)
+    assert "tenant-acme" not in bindings_text, bindings_text
+    assert "[tenant]" in bindings_text, bindings_text
+    assert bindings_doc["payload"]["wf_args"][0]["message"] == node_message
+
+
+async def test_until_predicate_failure_defers_root_failure_for_a_running_sibling(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A predicate failure exhausts its own node but leaves the root running
+    while another worker's claimed sibling unwinds cooperatively."""
+
+    async def failing_until() -> bool:
+        raise ValueError("stop this branch")
+
+    async def sibling_body(ctx: StepContext) -> dict[str, bool]:
+        return {"finished": True}
+
+    app = WorkflowApp()
+
+    @app.workflow("until_cooperative_sibling_flow")
+    def cooperative_flow() -> Promise[object]:
+        return build(
+            gather(
+                [
+                    loop("counter", _exhaust_body, max_iterations=3, until=failing_until),
+                    step(sibling_body, key="sibling"),
+                ]
+            )
+        )
+
+    runner = await _runner_of(app, "until_cooperative_sibling_flow", wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    sibling_id = await wf_conn.fetchval(
+        f'SELECT id FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'sibling' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'running', "
+        "locked_by_worker = $2, lock_expires_at = now() + interval '90 seconds', "
+        "attempt = 1, claim_epoch = 1 WHERE id = $1",
+        sibling_id,
+        new_uuid(),
+    )
+
+    assert await runner.tick(flow_id) is True
+
+    root_status = await wf_conn.fetchval(
+        f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', flow_id
+    )
+    assert root_status == "running", root_status
+    loop_status = await wf_conn.fetchval(
+        f'SELECT status FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert loop_status == "failed", loop_status
+    sibling = await wf_conn.fetchrow(
+        f"SELECT status, cancel_phase, metadata->>'cancel_phase' AS metadata_phase "
+        f'FROM "{wf_schema}".jobs WHERE id = $1',
+        sibling_id,
+    )
+    assert sibling is not None
+    assert sibling["status"] == "running", dict(sibling)
+    assert sibling["cancel_phase"] == 1, dict(sibling)
+    assert sibling["metadata_phase"] == "cooperative", dict(sibling)
+
+
+async def test_until_predicate_cancelled_error_propagates_untouched(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """CancelledError from the predicate is never a loop failure: it
+    propagates to the operator-cancellation recovery and the row stays for
+    the crash-window sweep (the orphaned-loop shape, not LoopBodyFailure)."""
+
+    async def cancelling_until() -> bool:
+        raise asyncio.CancelledError("the operator's cancel landed in the predicate")
+
+    app = _until_failure_app(cancelling_until, name="until_cancelled_loop")
+    runner = await _runner_of(app, "until_cancelled_loop", wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    with pytest.raises(asyncio.CancelledError, match="operator's cancel"):
+        await runner.drive(flow_id, max_ticks=10)
+
+    node = await wf_conn.fetchrow(
+        f"SELECT status, error_class, metadata->>'iteration_state' AS state "
+        f'FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    assert node["state"] != "loop_body_failed", dict(node)
+    assert node["error_class"] != "LoopBodyFailure", dict(node)
+
+    iterations = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND step_key LIKE 'counter.iter%'",
+        flow_id,
+    )
+    assert iterations == 0, iterations

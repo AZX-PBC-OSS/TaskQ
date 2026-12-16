@@ -41,6 +41,7 @@ import taskq.obs as obs_mod
 import taskq.obs._otel as otel_mod
 from taskq._ids import new_job_id, new_uuid
 from taskq.actor import ActorRef
+from taskq.backend._protocol import JobId
 from taskq.cli import _load_actor_registry, app
 from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.exceptions import ReservationUnavailable
@@ -55,6 +56,8 @@ from taskq.testing.fixtures import ModulePgSchema, _open_pg_backend_on_schema
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_enqueue_args
 from taskq.testing.otel import counter_data_points, counter_value
+from taskq.workflows._progress import ProgressEmitter
+from taskq.workflows._sql import WorkflowSql
 
 runner = CliRunner()
 
@@ -488,9 +491,42 @@ class _FailingConnCtx:
         pass
 
 
+class _NoOpTransaction:
+    async def __aenter__(self) -> None:
+        return None
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
 class _FailingConn:
+    def transaction(self) -> _NoOpTransaction:
+        return _NoOpTransaction()
+
     async def fetchrow(self, *args: object) -> Any:
         raise asyncpg.PostgresError("simulated flush UPDATE failure")
+
+
+class _BlockingAcquireCtx:
+    def __init__(self, started: asyncio.Event) -> None:
+        self._started = started
+
+    async def __aenter__(self) -> Any:
+        self._started.set()
+        await asyncio.Event().wait()
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
+
+
+class _BlockingAcquirePool:
+    """A pool whose ``acquire`` blocks until cancelled."""
+
+    def __init__(self) -> None:
+        self.started = asyncio.Event()
+
+    def acquire(self) -> _BlockingAcquireCtx:
+        return _BlockingAcquireCtx(self.started)
 
 
 class TestProgressFlushFailureIsCounted:
@@ -639,3 +675,91 @@ class TestProgressFlushFailureIsCounted:
             "a total pool outage and a single-job flush failure share the same "
             f"log kind: {loop_kinds & job_kinds}"
         )
+
+    async def test_workflow_emitter_flush_failure_increments_counter(
+        self, otel_reader: InMemoryMetricReader
+    ) -> None:
+        """A workflow ProgressEmitter DB write error increments the flush-failure counter."""
+        emitter = ProgressEmitter(
+            _StatementFailingPool(),  # type: ignore[arg-type]  # Why: minimal stand-in for asyncpg.Pool; only acquire/transaction/fetchrow are reached.
+            WorkflowSql.build("taskq"),
+            flow_id=JobId(new_uuid()),
+            node_id=JobId(new_uuid()),
+            cadence_s=0.005,
+        )
+        await emitter.emit(50, "working", None)
+        await emitter.aclose()
+
+        assert emitter.write_errors == 1
+        assert counter_value(otel_reader, "taskq.progress.flush_failures") == 1
+        dps = counter_data_points(otel_reader, "taskq.progress.flush_failures")
+        assert dps and dps[0].attributes == {
+            "stage": "workflow_node",
+            "error_type": "PostgresError",
+        }, f"workflow emitter flush failure must carry stage='workflow_node': {dps}"
+
+    async def test_workflow_emitter_aclose_inflight_timeout_increments_counter(
+        self,
+        otel_reader: InMemoryMetricReader,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """An in-flight cadence wait timing out during aclose increments the counter."""
+        pool = _BlockingAcquirePool()
+        emitter = ProgressEmitter(
+            pool,  # type: ignore[arg-type]  # Why: minimal stand-in for asyncpg.Pool; only acquire() is reached.
+            WorkflowSql.build("taskq"),
+            flow_id=JobId(new_uuid()),
+            node_id=JobId(new_uuid()),
+            cadence_s=0.0,
+        )
+        real_wait_for = asyncio.wait_for
+        await emitter.emit(25, "in-flight", None)
+        await real_wait_for(pool.started.wait(), timeout=5.0)
+
+        monkeypatch.setattr(
+            asyncio,
+            "wait_for",
+            lambda awaitable, timeout=None: real_wait_for(awaitable, timeout=0.01),
+        )
+        await emitter.aclose()
+
+        assert emitter.write_errors == 1
+        assert counter_value(otel_reader, "taskq.progress.flush_failures") == 1
+        dps = counter_data_points(otel_reader, "taskq.progress.flush_failures")
+        assert dps and dps[0].attributes == {
+            "stage": "workflow_node",
+            "error_type": "TimeoutError",
+        }, f"workflow emitter close-wait timeout must carry stage='workflow_node': {dps}"
+
+    async def test_workflow_emitter_aclose_final_drain_timeout_increments_counter(
+        self,
+        otel_reader: InMemoryMetricReader,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """Both aclose wait and final-drain timeouts increment the flush-failure counter."""
+        pool = _BlockingAcquirePool()
+        emitter = ProgressEmitter(
+            pool,  # type: ignore[arg-type]  # Why: minimal stand-in for asyncpg.Pool; only acquire() is reached.
+            WorkflowSql.build("taskq"),
+            flow_id=JobId(new_uuid()),
+            node_id=JobId(new_uuid()),
+            cadence_s=60.0,
+        )
+        real_wait_for = asyncio.wait_for
+        await emitter.emit(75, "pending", None)
+
+        monkeypatch.setattr(
+            asyncio,
+            "wait_for",
+            lambda awaitable, timeout=None: real_wait_for(awaitable, timeout=0.01),
+        )
+        await emitter.aclose()
+
+        assert pool.started.is_set(), "final drain must reach the blocking acquire"
+        assert emitter.write_errors == 2
+        assert counter_value(otel_reader, "taskq.progress.flush_failures") == 2
+        dps = counter_data_points(otel_reader, "taskq.progress.flush_failures")
+        assert dps and dps[0].attributes == {
+            "stage": "workflow_node",
+            "error_type": "TimeoutError",
+        }, f"workflow emitter final-drain timeout must carry stage='workflow_node': {dps}"

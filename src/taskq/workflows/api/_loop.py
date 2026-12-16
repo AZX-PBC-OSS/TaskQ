@@ -111,10 +111,12 @@ class Refine[T]:
         self.feedback = feedback
 
 
-#: The ``until=`` predicate's type (the fanout proof's, hit live):
-#: ``Callable[[], Awaitable[bool]]`` — awaited by the driver. A bare sync
-#: closure returning a coroutine object is truthy — a value the
-#: driver must never trust; the predicate is awaited.
+#: The ``until=`` predicate's type: ``Callable[[], Awaitable[bool]]``,
+#: awaited by the driver on each iteration. A synchronous wrapper that
+#: returns an awaitable (such as a coroutine object) is valid because the
+#: driver awaits the returned awaitable; a bare synchronous predicate that
+#: returns a non-awaitable value such as ``lambda: True`` is invalid and
+#: raises ``TypeError`` when awaited.
 UntilPredicate = Callable[[], Awaitable[bool]]
 
 
@@ -272,11 +274,12 @@ def loop(
     named gap this split closes: the two meanings resolved by distant
     isinstance branches were a dict carry passing UNCHECKED).
 
-    ``until=`` is AWAITED per iteration (``Callable[[], Awaitable[bool]]``
-    — a sync closure returning a coroutine object is the rejected
-    dragon). ``max_iterations`` and ``budget_s`` are TWO DIFFERENT walls;
-    unset ``until`` with both unset is the "waits forever" class — the
-    validate warning.
+    ``until=`` is awaited per iteration (``Callable[[], Awaitable[bool]]``).
+    A synchronous wrapper returning an awaitable is valid and awaited; a
+    bare synchronous predicate returning a non-awaitable (such as
+    ``lambda: True``) is invalid and fails the loop with ``TypeError``.
+    ``max_iterations`` and ``budget_s`` are two different walls; unset
+    ``until`` with both unset triggers the validation warning.
 
     ``gates=`` declares the body's HOLD gates (the hold gate's addition — the
     typed door's compile visibility): a mid-loop ``wait_signal`` the

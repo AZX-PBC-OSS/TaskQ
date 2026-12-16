@@ -827,6 +827,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
          advisory lock, re-checks an explicit run key, then asks for the newest
          run of that identity created inside the window in *unique_states*
          (default: the workflow's declaration, itself ``DEFAULT_UNIQUE_STATES``).
+         A committed ``pending`` root is never the window's answer, whatever the
+         match set contains: a pending workflow root is the interrupted-create
+         signature (its node pass never committed), so the window skips it and
+         the create proceeds, the same rule ``adopt_committed_run`` applies to
+         explicit run keys.
          A match returns that run as
          ``RunClaim(created=False, dedup_reason="unique_for")`` WITHOUT taking
          the capacity lock, so a dedupe hit is never refused by a full
@@ -2473,46 +2478,38 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # a cold cache would otherwise have to acquire a connection from the
             # very pool the body is holding.
             await prime_pool_target(self.pool)
-        try:
-            step_input = (
-                await self._flow_input(flow_id) if flow_input is FLOW_INPUT_UNREAD else flow_input
-            )
-            ctx = build_step_context(
-                flow_id=flow_id,
-                job_id=JobId(row["id"]),
-                node_key=row["step_key"],
-                attempt=logical_attempt,
-                physical_attempt=attempt,
-                pool=self.pool,
-                wsql=self.wsql,
-                input=step_input,
-                map_index=row["map_index"],
-                ledger_id=ledger_id,
-                worker_id=self._worker_id,
-                is_chain_source=is_chain_source,
-                workflow_name=self.compiled.name,
-                redact=self._redact_hook(),
-                progress=emitter,
-                claim_epoch=claim_epoch,
-                # the run's declared admission control, handed to every
-                # ctx.emit_batch — the workflow-level declare's runtime wiring.
-                max_in_flight=getattr(self.compiled, "max_in_flight", None),
-                # the runtime info (the context contract — the observability
-                # primitive the body asserts on).
-                flow_name=self.compiled.name,
-                queue=self._body_queue(node, row),
-                claimed_at=datetime.now(UTC),
-                run_priority=run_priority,
-                cancel_state=cancel_state,
-                lock_lease=self._lock_lease,
-            )
-        except asyncio.CancelledError:
-            # The unfolded path's flow-input read is an await between the
-            # emitter's arming and the body boundary: cancellation here must
-            # not leave the cadence task alive to write this attempt's progress
-            # after its claim is released.
-            await emitter.aclose()
-            raise
+        step_input = (
+            await self._flow_input(flow_id) if flow_input is FLOW_INPUT_UNREAD else flow_input
+        )
+        ctx = build_step_context(
+            flow_id=flow_id,
+            job_id=JobId(row["id"]),
+            node_key=row["step_key"],
+            attempt=logical_attempt,
+            physical_attempt=attempt,
+            pool=self.pool,
+            wsql=self.wsql,
+            input=step_input,
+            map_index=row["map_index"],
+            ledger_id=ledger_id,
+            worker_id=self._worker_id,
+            is_chain_source=is_chain_source,
+            workflow_name=self.compiled.name,
+            redact=self._redact_hook(),
+            progress=emitter,
+            claim_epoch=claim_epoch,
+            # the run's declared admission control, handed to every
+            # ctx.emit_batch (the workflow-level declare's runtime wiring).
+            max_in_flight=getattr(self.compiled, "max_in_flight", None),
+            # the runtime info (the context contract, the observability
+            # primitive the body asserts on).
+            flow_name=self.compiled.name,
+            queue=self._body_queue(node, row),
+            claimed_at=datetime.now(UTC),
+            run_priority=run_priority,
+            cancel_state=cancel_state,
+            lock_lease=self._lock_lease,
+        )
 
         async def _route_deterministic_refusal(exc: Exception) -> str:
             """Route a deterministic authoring refusal to the ladder.
@@ -2521,11 +2518,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             :class:`EmitOutsideChainSourceError` are deterministic authoring
             failures: routing them through the machinery reclaim boundary
             would re-crash the same statement forever. They terminal-fail on
-            the first attempt with the named class on the record. The emitter
-            closes first — the refusal can arrive straight from the body
-            boundary, where the buffer is still armed (the close is an
-            idempotent no-op for the finalize seats, which already closed it)."""
-            await emitter.aclose()
+            the first attempt with the named class on the record. The emitter's
+            one close already ran on every ordinary-path exit, before this
+            refusal's terminal write."""
             return await self._route_refused_attempt(
                 flow_id,
                 row,
@@ -2538,207 +2533,214 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             )
 
         try:
-            # the parents' results' read and the arg resolution ran before the
-            # try — a resolution failure (a parent with no result yet, a
-            # payload decode) escaped the ladder's classification and killed
-            # the worker (the exception surfaced on the dispatch loop, the
-            # whole process died with every live run of its estate). The
-            # boundary is the execution's boundary: from the ledger claim on,
-            # anything the attempt raises routes through the ladder — never
-            # through the worker's skull.
-            payload_raw = row["payload"]
-            payload = _json_loads(payload_raw) if isinstance(payload_raw, str) else payload_raw
-            assert isinstance(payload, dict)  # the Any-contract walk (the seed wrote the shape)
-            payload_doc: dict[str, object] = payload  # pyright: ignore[reportUnknownVariableType]  # Why: the Any-contract walk's boundary — the seed wrote the shape; the assert is the runtime check.
-            # Payload-carried and compiled zero-parent body nodes need no
-            # wf_edge read. Bodyless joins and dynamic nodes still read it:
-            # their durable parents can differ from the static declaration.
-            # Streaming emit children also avoid their running chain_source's
-            # NULL result.
-            skips_parent_read = body is not None and (
-                ITEM_KEY in payload_doc
-                or row["step_key"] in self._terminal_effects
-                or (node is None and bool(payload_doc.get(WF_ARGS_KEY)))
-                or (node is not None and not node.parents)
-            )
-            if skips_parent_read:
-                parents_ordered: list[tuple[str, object]] = []
-                parents_by_key: dict[str, object] = {}
-            else:
-                parents_ordered, parents_by_key = await self._parent_results(row["id"])
-            args = self._resolve_args(
-                node, body, parents_by_key, payload_doc, node_key=row["step_key"]
-            )
-
-            # Cross-run step cache claim-path lookup (opt-in via ``cache=`` on
-            # plain steps): address is a recursive hash of the body's
-            # code-version hash plus the resolved input's canonical JSONB. A hit (the row's freshness leg, the DB clock) delivers the
-            # cached envelope through the ordinary fenced finalize — the body
-            # never runs, the node row carries the receipt. A miss runs the
-            # body; the store happens on terminal-succeeded only (the
-            # failed-run-squats-the-key bug closed by construction).
-            cache_address: str | None = None
-            cache_hit: CachedStep | None = None
-            if node is not None and node.cache and body is not None and node.kind == "step":
-                code_version = self._body_code_version(row["step_key"], node, body)
-                if code_version is None:
-                    logger.warning(
-                        "step-cache-unaddressable",
-                        run_id=str(flow_id),
-                        node=row["step_key"],
-                        error="the body's code-version hash is not reproducible — caching NOTHING",
-                    )
+            try:
+                # the parents' results' read and the arg resolution ran before the
+                # try — a resolution failure (a parent with no result yet, a
+                # payload decode) escaped the ladder's classification and killed
+                # the worker (the exception surfaced on the dispatch loop, the
+                # whole process died with every live run of its estate). The
+                # boundary is the execution's boundary: from the ledger claim on,
+                # anything the attempt raises routes through the ladder — never
+                # through the worker's skull.
+                payload_raw = row["payload"]
+                payload = _json_loads(payload_raw) if isinstance(payload_raw, str) else payload_raw
+                assert isinstance(payload, dict)  # the Any-contract walk (the seed wrote the shape)
+                payload_doc: dict[str, object] = payload  # pyright: ignore[reportUnknownVariableType]  # Why: the Any-contract walk's boundary — the seed wrote the shape; the assert is the runtime check.
+                # Payload-carried and compiled zero-parent body nodes need no
+                # wf_edge read. Bodyless joins and dynamic nodes still read it:
+                # their durable parents can differ from the static declaration.
+                # Streaming emit children also avoid their running chain_source's
+                # NULL result.
+                skips_parent_read = body is not None and (
+                    ITEM_KEY in payload_doc
+                    or row["step_key"] in self._terminal_effects
+                    or (node is None and bool(payload_doc.get(WF_ARGS_KEY)))
+                    or (node is not None and not node.parents)
+                )
+                if skips_parent_read:
+                    parents_ordered: list[tuple[str, object]] = []
+                    parents_by_key: dict[str, object] = {}
                 else:
-                    from taskq.workflows._cache import cache_address as _cache_address
-                    from taskq.workflows.api._runner_codec import encode_data_arg
+                    parents_ordered, parents_by_key = await self._parent_results(row["id"])
+                args = self._resolve_args(
+                    node, body, parents_by_key, payload_doc, node_key=row["step_key"]
+                )
 
-                    cache_address = _cache_address(code_version, [encode_data_arg(a) for a in args])
-                    from taskq.workflows._cache import lookup_step_cache
+                # Cross-run step cache claim-path lookup (opt-in via ``cache=`` on
+                # plain steps): address is a recursive hash of the body's
+                # code-version hash plus the resolved input's canonical JSONB. A hit (the row's freshness leg, the DB clock) delivers the
+                # cached envelope through the ordinary fenced finalize — the body
+                # never runs, the node row carries the receipt. A miss runs the
+                # body; the store happens on terminal-succeeded only (the
+                # failed-run-squats-the-key bug closed by construction).
+                cache_address: str | None = None
+                cache_hit: CachedStep | None = None
+                if node is not None and node.cache and body is not None and node.kind == "step":
+                    code_version = self._body_code_version(row["step_key"], node, body)
+                    if code_version is None:
+                        logger.warning(
+                            "step-cache-unaddressable",
+                            run_id=str(flow_id),
+                            node=row["step_key"],
+                            error="the body's code-version hash is not reproducible — caching NOTHING",
+                        )
+                    else:
+                        from taskq.workflows._cache import cache_address as _cache_address
+                        from taskq.workflows.api._runner_codec import encode_data_arg
 
-                    hit = await lookup_step_cache(self.pool, self.wsql, address=cache_address)
-                    if hit is not None:
-                        # the cached envelope is the result — the finalize runs
-                        # outside the body boundary (the claim tail, below —
-                        # the unify arm): the body never runs, the same typed
-                        # decode downstream.
-                        cache_hit = hit
+                        cache_address = _cache_address(
+                            code_version, [encode_data_arg(a) for a in args]
+                        )
+                        from taskq.workflows._cache import lookup_step_cache
 
-            if cache_hit is not None:
-                # the body never runs — the cached envelope's finalize is the
-                # claim tail's (below, outside the body boundary: the unify arm
-                # — a finalize fault there is machinery, never a body failure).
-                pass
-            elif body is None:
-                # the join's result is the decoded parents' list — the flat
-                # shape the downstream body's list param declares (the gather's
-                # contract): a gather whose every parent returned a list
-                # flattens one level (the barrier over per-stage lists); the
-                # map join packs the items as-is (a map over list items is a
-                # collect of lists — never flattened). Edge order (map children
-                # distinct, the gather's wiring order).
-                parents_values = [r for _key, r in parents_ordered]
-                if (
-                    node is not None
-                    and node.kind == "gather"
-                    and parents_values
-                    and all(isinstance(v, list) for v in parents_values)
-                ):
-                    parents_values = [
-                        item for v in parents_values for item in cast(list[object], v)
-                    ]
-                # The collected result's cap: the envelope
-                # compacts past the estate's result cap — the same
-                # discipline the failures' collect ships (the cap, the
-                # __truncated__ marker, the detail on the child
-                # rows). Under the cap: byte-identical.
-                result = _bounded_collect(parents_values)
-                collected = parents_values
-            else:
-                deadline_s = self._body_deadline_seconds(row)
-                if deadline_s is None:
-                    # The control (the byte-identical law): no declaration
-                    # anywhere (the row's column NULL, no worker default)
-                    # — the body invoked inline, no task, no machinery, no
-                    # deadline.
-                    async with self._deps_scope(body, len(args)) as deps_tail:
-                        outcome_value = await body(ctx, *args, *deps_tail)
+                        hit = await lookup_step_cache(self.pool, self.wsql, address=cache_address)
+                        if hit is not None:
+                            # the cached envelope is the result — the finalize runs
+                            # outside the body boundary (the claim tail, below —
+                            # the unify arm): the body never runs, the same typed
+                            # decode downstream.
+                            cache_hit = hit
+
+                if cache_hit is not None:
+                    # the body never runs — the cached envelope's finalize is the
+                    # claim tail's (below, outside the body boundary: the unify arm
+                    # — a finalize fault there is machinery, never a body failure).
+                    pass
+                elif body is None:
+                    # the join's result is the decoded parents' list — the flat
+                    # shape the downstream body's list param declares (the gather's
+                    # contract): a gather whose every parent returned a list
+                    # flattens one level (the barrier over per-stage lists); the
+                    # map join packs the items as-is (a map over list items is a
+                    # collect of lists — never flattened). Edge order (map children
+                    # distinct, the gather's wiring order).
+                    parents_values = [r for _key, r in parents_ordered]
+                    if (
+                        node is not None
+                        and node.kind == "gather"
+                        and parents_values
+                        and all(isinstance(v, list) for v in parents_values)
+                    ):
+                        parents_values = [
+                            item for v in parents_values for item in cast(list[object], v)
+                        ]
+                    # The collected result's cap: the envelope
+                    # compacts past the estate's result cap — the same
+                    # discipline the failures' collect ships (the cap, the
+                    # __truncated__ marker, the detail on the child
+                    # rows). Under the cap: byte-identical.
+                    result = _bounded_collect(parents_values)
+                    collected = parents_values
                 else:
-                    # The deadline (the start_to_close bound — the
-                    # vanilla enforcement, imported: the
-                    # TimeoutError-conflation fix, the unwind budget,
-                    # the hostile-finally handling inherited). The body
-                    # runs in its own task; the deadline's expiry raises
-                    # the marker (a bare TimeoutError the body raised
-                    # stays its own ordinary failure — the same split the
-                    # vanilla rows record); a body-raised Snooze within
-                    # the window propagates (the deferral wins the race —
-                    # the vanilla's own semantics).
-                    from taskq.worker._consumer import (
-                        _enforce_start_to_close,  # pyright: ignore[reportPrivateUsage]  # Why: the deadline enforcement is the consumer module's shared machinery by design (the wf face imports the same function — the three holes, the unwind budget, the hostile-finally handling inherited); the private name is the honest boundary of that import.
-                    )
+                    deadline_s = self._body_deadline_seconds(row)
+                    if deadline_s is None:
+                        # The control (the byte-identical law): no declaration
+                        # anywhere (the row's column NULL, no worker default)
+                        # — the body invoked inline, no task, no machinery, no
+                        # deadline.
+                        async with self._deps_scope(body, len(args)) as deps_tail:
+                            outcome_value = await body(ctx, *args, *deps_tail)
+                    else:
+                        # The deadline (the start_to_close bound — the
+                        # vanilla enforcement, imported: the
+                        # TimeoutError-conflation fix, the unwind budget,
+                        # the hostile-finally handling inherited). The body
+                        # runs in its own task; the deadline's expiry raises
+                        # the marker (a bare TimeoutError the body raised
+                        # stays its own ordinary failure — the same split the
+                        # vanilla rows record); a body-raised Snooze within
+                        # the window propagates (the deferral wins the race —
+                        # the vanilla's own semantics).
+                        from taskq.worker._consumer import (
+                            _enforce_start_to_close,  # pyright: ignore[reportPrivateUsage]  # Why: the deadline enforcement is the consumer module's shared machinery by design (the wf face imports the same function — the three holes, the unwind budget, the hostile-finally handling inherited); the private name is the honest boundary of that import.
+                        )
 
-                    # Resolve before arming the body's deadline, then transfer
-                    # the lease into the body task. The enforcement may return
-                    # with a timed-out body still unwinding; only that task's
-                    # own finally may release the dependency it is still using.
-                    deps_scope = self._deps_scope(body, len(args))
-                    deps_tail = await deps_scope.__aenter__()
-                    body_started = False
+                        # Resolve before arming the body's deadline, then transfer
+                        # the lease into the body task. The enforcement may return
+                        # with a timed-out body still unwinding; only that task's
+                        # own finally may release the dependency it is still using.
+                        deps_scope = self._deps_scope(body, len(args))
+                        deps_tail = await deps_scope.__aenter__()
+                        body_started = False
 
-                    async def _run_wf_body(
-                        _job: object, run_ctx: object
-                    ) -> object:  # the enforcement's shared face: the row is opaque here
-                        nonlocal body_started
-                        body_started = True
+                        async def _run_wf_body(
+                            _job: object, run_ctx: object
+                        ) -> object:  # the enforcement's shared face: the row is opaque here
+                            nonlocal body_started
+                            body_started = True
+                            try:
+                                return await body(cast("StepContext", run_ctx), *args, *deps_tail)
+                            finally:
+                                await deps_scope.__aexit__(None, None, None)
+
                         try:
-                            return await body(cast("StepContext", run_ctx), *args, *deps_tail)
+                            outcome_value = await _enforce_start_to_close(
+                                _run_wf_body, None, ctx, deadline_s
+                            )
                         finally:
-                            await deps_scope.__aexit__(None, None, None)
+                            if not body_started:
+                                await deps_scope.__aexit__(None, None, None)
+                    chain = self._chain_steps.get(row["step_key"])
+                    if chain is not None:
+                        # Only capture the completed body/value here. Routing and all
+                        # persistence execute after the body exception boundary.
+                        chain_success = (chain, outcome_value, payload_doc)
+                    elif isinstance(outcome_value, Exit):
+                        # the sentinel ends the node now — terminal-succeed with
+                        # the typed payload, the downstream graph marked
+                        # skipped-with-the-record. The payload is ENCODED and
+                        # validated HERE, inside the body boundary: a payload the
+                        # JSON layer refuses (an unserialisable authoring value) is
+                        # a body failure the ladder names on the record, never a
+                        # machinery escape that would leave the row `running`.
+                        # The finalize itself runs at the machinery boundary, after
+                        # the emitter's one close.
+                        exit_payload = cast("Exit[object]", outcome_value)  # pyright: ignore[reportUnknownArgumentType]  # Why: the body's object-typed return — the isinstance guard is the runtime shape check; the sentinel's payload is the walk's boundary.
+                        exit_result = {"value": jsonable(exit_payload.payload), "exit": True}
+                        _jsonb(exit_result)
+                    else:
+                        if node is not None and node.map_arms is not None:
+                            # the typed route's arm dispatch — on the live elements.
+                            # A non-list return or a no-arm element is the loud death:
+                            # RouterNotTotal escapes into the body-failure boundary
+                            # below and the deterministic ladder terminal-fails the
+                            # source on attempt 1 with ``error_class='RouterNotTotal'``
+                            # — NOTHING routes (the skip-silent shape is dead).
 
-                    try:
-                        outcome_value = await _enforce_start_to_close(
-                            _run_wf_body, None, ctx, deadline_s
-                        )
-                    finally:
-                        if not body_started:
-                            await deps_scope.__aexit__(None, None, None)
-                chain = self._chain_steps.get(row["step_key"])
-                if chain is not None:
-                    # Only capture the completed body/value here. Routing and all
-                    # persistence execute after the body exception boundary.
-                    chain_success = (chain, outcome_value, payload_doc)
-                elif isinstance(outcome_value, Exit):
-                    # the sentinel ends the node now — terminal-succeed with
-                    # the typed payload, the downstream graph marked
-                    # skipped-with-the-record. The payload is ENCODED and
-                    # validated HERE, inside the body boundary: a payload the
-                    # JSON layer refuses (an unserialisable authoring value) is
-                    # a body failure the ladder names on the record, never a
-                    # machinery escape that would leave the row `running`.
-                    # The finalize itself runs at the machinery boundary, after
-                    # the emitter's one close.
-                    exit_payload = cast("Exit[object]", outcome_value)  # pyright: ignore[reportUnknownArgumentType]  # Why: the body's object-typed return — the isinstance guard is the runtime shape check; the sentinel's payload is the walk's boundary.
-                    exit_result = {"value": jsonable(exit_payload.payload), "exit": True}
-                    _jsonb(exit_result)
-                else:
-                    if node is not None and node.map_arms is not None:
-                        # the typed route's arm dispatch — on the live elements.
-                        # A non-list return or a no-arm element is the loud death:
-                        # RouterNotTotal escapes into the body-failure boundary
-                        # below and the deterministic ladder terminal-fails the
-                        # source on attempt 1 with ``error_class='RouterNotTotal'``
-                        # — NOTHING routes (the skip-silent shape is dead).
-
-                        # No identity read happens here: this is the BODY failure
-                        # boundary, and a runner-issued catalog statement escaping it
-                        # would be recorded as a body failure. A route's width is
-                        # bounded by jobs.deps_pending (the join counter); the fork's
-                        # own validate_fork call below sits on this body path, inside
-                        # the execution ladder's try, so the bound's exceed is the
-                        # deterministic named refusal, never a mid-finalize raise.
-                        route_fork = self._route_fork(
-                            row,
-                            node,
-                            outcome_value,
-                            run_priority=run_priority,
-                        )
-                    result = encode_result(outcome_value)
-        except asyncio.CancelledError:
-            # Cancellation (a shutdown escalation, an operator's phase-2
-            # delivery) reaches this frame while the emitter's cadence task may
-            # still be armed. Close it before the claim is released: the
-            # flush is node-keyed and unfenced, so a surviving task could write
-            # this attempt's progress onto a row a peer now owns. The
-            # cancellation itself propagates to the claim's own disposition.
-            await emitter.aclose()
-            raise
+                            # No identity read happens here: this is the BODY failure
+                            # boundary, and a runner-issued catalog statement escaping it
+                            # would be recorded as a body failure. A route's width is
+                            # bounded by jobs.deps_pending (the join counter); the fork's
+                            # own validate_fork call below sits on this body path, inside
+                            # the execution ladder's try, so the bound's exceed is the
+                            # deterministic named refusal, never a mid-finalize raise.
+                            route_fork = self._route_fork(
+                                row,
+                                node,
+                                outcome_value,
+                                run_priority=run_priority,
+                            )
+                        result = encode_result(outcome_value)
+            finally:
+                # The attempt's ONE close, structural: every ordinary-path exit
+                # (a value, a typed exit, a hold, a deferral, a refusal, a
+                # deadline, a failure, a cancellation) drains the buffer here,
+                # before the handlers below write the disposition they own. A
+                # flush task that outlived the attempt would write this node's
+                # progress onto a row a peer may now own (the flush is
+                # node-keyed and unfenced), so the close is unconditional; it
+                # counts and swallows its own flush failures, and a caller's
+                # cancellation passes the ladder below untouched because
+                # CancelledError is not an Exception. The hold is the one park
+                # its raising wait already committed, so there the close is the
+                # last thing the attempt does.
+                await emitter.aclose()
         except NodeHeldError as held:
             # the node rests in the held representation (pending + the deadline
             # + the signal row as truth) — no terminal, no ledger failure; the
             # resume re-executes the body from the top. The runner's tick
-            # reports it ran. The buffer's final flush runs first (bounded,
+            # reports it ran. The buffer's final flush already ran (bounded,
             # best-effort — the hold is not a terminal; the progress survives).
-            await emitter.aclose()
             logger.info(
                 "node.held",
                 run_id=str(flow_id),
@@ -2756,7 +2758,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # deferral route's claim fence uses: no consumed outcome, no
             # ladder attempt, and the stale attempt's own ledger row is fenced
             # so it cannot outlive the claim it no longer holds.
-            await emitter.aclose()
             logger.info(
                 "node.hold-mint-fenced",
                 run_id=str(flow_id),
@@ -2791,7 +2792,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 return await _route_deterministic_refusal(
                     EmitOutsideChainSourceError(row["step_key"], cause=exc)
                 )
-            await emitter.aclose()
             return await self._defer_step(
                 flow_id,
                 row,
@@ -2809,14 +2809,13 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # (the join's accounting unchanged). The catch's placement is the
             # vanilla catch's own: around the body invocation, before the
             # ladder's body-failure catch — the signals are the body's control
-            # flow, never a failure the ladder may classify. The buffer closes
+            # flow, never a failure the ladder may classify. The buffer closed
             # first (the asymmetry's ordering law — the progress published
             # before the deferral survives it). the seat: this is the runner's
             # step-body seam (the step, the chain, the map's item children, the
             # route's arms — every body this tail invokes); the loop driver's
             # iteration bodies have their own boundary (the loop's body-failure
             # face, unchanged).
-            await emitter.aclose()
             record_step_deferred(trace.get_current_span(), exc)
             verdict = await self._defer_step(
                 flow_id,
@@ -2842,7 +2841,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # the clock's win is final). The cancel mark is fenced in-statement
             # (the vanilla mark_retry's own law: a phase-carrying row matches
             # no arm — the cancel wins).
-            await emitter.aclose()
             return await self._deadline_disposition(
                 flow_id,
                 row,
@@ -2853,9 +2851,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 ledger_claimed_at=ledger_claimed_at,
             )
         except Exception as exc:  # Why: the ladder's boundary — any body failure routes through the retry classification.
-            # the final flush is bounded and best-effort — it can cost
-            # freshness, never the ladder's correctness.
-            await emitter.aclose()
             # THE EMBEDDED CONTROL SIGNAL (R3/A9.3): a grouped/wrapped
             # deterministic authoring failure keeps its N2 precedence (the
             # ladder's own classification below re-finds it), and otherwise
@@ -2914,9 +2909,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
 
         try:
             # everything from here to the return is the machinery's own
-            # statements (the emitter close, the finalize on either face, the
-            # receipt write, the cache store) — the body boundary above already
-            # routed the body's exceptions, so any exception reaching this
+            # statements (the finalize on either face, the receipt write, the
+            # cache store) — the body boundary above already routed the body's
+            # exceptions and closed the emitter, so any exception reaching this
             # boundary escaped the machinery. The classifier's law applies
             # symmetrically to both finalize faces: an infra fault (the storm's
             # ConnectionError class — :func:`is_infra_fault`) is the reclaim
@@ -2926,7 +2921,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # cached: the body still never runs), and the escape is preserved
             # (the re-raise — the driver's loop counts it, the F2-2 arm).
             # Anything else re-raises unchanged (the loud escape).
-            await emitter.aclose()
             if exit_result is not None:
                 exit_final = await self._finalize_exit(
                     flow_id,
@@ -3360,7 +3354,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         attempt: int,
         node: Any,
         result: dict[str, object] | None,
-        emitter: ProgressEmitter | None = None,
         *,
         claim_epoch: int = 0,
         prebuilt_route_fork: ForkSpec | None = None,

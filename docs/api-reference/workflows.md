@@ -779,13 +779,18 @@ the test/demo driver:
   counted on `taskq.backpressure.errors`). `identity_key=` names the business
   entity the run belongs to, `unique_for=` is the dedupe window for this
   create (overriding the workflow's declaration), and `unique_states=` is the
-  set of run states the window matches (default: `pending`, `scheduled`,
-  `running`, `succeeded`). With both an
+  set of run states the window matches (default declaration: `pending`,
+  `scheduled`, `running`, `succeeded`, with `pending` always skipped for
+  workflow roots). With both an
   `identity_key` and a window, a run of that identity created inside the
   window is returned instead of a second one being created —
   `RunClaim(created=False, dedup_reason="unique_for")`, never refused by a
-  full `max_active_runs` window because it consumes no capacity. An explicit
-  `run_key` always outranks the window when it names a run
+  full `max_active_runs` window because it consumes no capacity. A committed
+  `pending` workflow root is never the window's answer, whatever
+  `unique_states=` contains: a pending root is the interrupted-create
+  signature (its node pass never committed), so the window skips it and the
+  create proceeds. An explicit `run_key` always outranks the window when it
+  names a run
   (`dedup_reason="run_key"`) and does not pre-empt it when it does not. A
   window without an `identity_key` is a documented no-op that warns once per
   runner (`workflow_unique_for_ignored`), exactly as the vanilla enqueue does.

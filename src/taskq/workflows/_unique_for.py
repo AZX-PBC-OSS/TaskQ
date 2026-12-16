@@ -4,8 +4,10 @@
 one run of this workflow for this business entity in this period". The entity
 is the caller's ``identity_key`` (stored on the run's root row), the period is
 the caller's window, and ``unique_states`` decides which run states count as a
-match — the default folds ``succeeded`` in, because the work having already
-happened is exactly what the window exists to detect.
+match (the default includes ``succeeded`` because completed work is what the
+window exists to detect). Committed ``pending`` workflow roots are always
+excluded regardless of ``unique_states`` because they represent interrupted
+creates whose node rows never committed.
 
 The pairing rule is the vanilla one and is enforced identically here: a window
 without an identity is a documented no-op, never an error. What the contract
@@ -259,7 +261,12 @@ async def find_run_within_window(
     *scope* is the workflow's immutable run scope (``workflow-run:<name>``),
     so the identity is never shared across workflows. *states* is the caller's
     match set: a run whose root is in another state is not this identity's
-    answer for the window and the create proceeds.
+    answer for the window and the create proceeds. A committed ``pending``
+    root is never returned, whatever *states* says: a pending workflow root is
+    the interrupted-create signature (its node pass never committed), so the
+    window skips it and the create proceeds, the same rule
+    :func:`~taskq.workflows._admission.adopt_committed_run` applies to explicit
+    run keys.
 
     A matched terminal run is reported at WARNING: the identity stays pinned to
     a run that will never do this work again for the rest of the window, which
