@@ -779,8 +779,9 @@ the test/demo driver:
   counted on `taskq.backpressure.errors`). `identity_key=` names the business
   entity the run belongs to, `unique_for=` is the dedupe window for this
   create (overriding the workflow's declaration), and `unique_states=` is the
-  set of run states the window matches (default: `pending`, `scheduled`,
-  `running`, `succeeded`). With both an
+  set of run states the window matches (default declaration: `pending`,
+  `scheduled`, `running`, `succeeded`, with `pending` always skipped for
+  workflow roots). With both an
   `identity_key` and a window, a run of that identity created inside the
   window is returned instead of a second one being created —
   `RunClaim(created=False, dedup_reason="unique_for")`, never refused by a

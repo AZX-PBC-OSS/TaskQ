@@ -1572,8 +1572,9 @@ The producer names the entity on the create —
 window gets the first run back instead of a second one.
 
 The window is per `(workflow, identity_key)` and is matched against the run
-states in `unique_states` (default `pending`, `scheduled`, `running`,
-`succeeded`). A create that finds a match inside the window returns THAT run —
+states in `unique_states`. The default declaration is `pending`, `scheduled`,
+`running`, `succeeded`, but `pending` is always skipped for workflow roots as
+explained below. A create that finds a match inside the window returns THAT run —
 `RunClaim(created=False, dedup_reason="unique_for")` — instead of creating a
 second one. A deduped create consumes no capacity, so it is never refused by a
 full `max_active_runs` window.

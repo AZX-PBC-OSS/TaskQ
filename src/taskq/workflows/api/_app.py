@@ -611,8 +611,9 @@ class WorkflowApp:
         creating a burst of duplicates. ``None`` is the undeclared default.
         ``unique_states=`` is the set of run states the window matches
         (default ``DEFAULT_UNIQUE_STATES``: ``pending``, ``scheduled``,
-        ``running`` and ``succeeded`` — a completed run keeps its identity
-        for the rest of the window). A committed ``pending`` workflow root is
+        ``running`` and ``succeeded``, with ``pending`` always skipped for
+        workflow roots — a completed run keeps its identity for the rest of
+        the window). A committed ``pending`` workflow root is
         never matched, whatever ``unique_states`` contains: a pending root is
         the interrupted-create signature (its node pass never committed), so
         the window skips it and the create proceeds. A window without an

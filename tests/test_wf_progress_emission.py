@@ -274,15 +274,17 @@ class _FirstStatementGate:
     executed, the buffer already handed over), every later caller passes.
     Deterministic: the pause is an ``asyncio.Event``, never a sleep race."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, first_error: Exception | None = None) -> None:
         self.write_started = asyncio.Event()
         self.release = asyncio.Event()
+        self.first_error = first_error
 
-    async def pause_once(self) -> None:
+    async def pause_once(self) -> bool:
         if self.write_started.is_set():
-            return
+            return False
         self.write_started.set()
         await self.release.wait()
+        return True
 
 
 class _BarrierConn:
@@ -296,7 +298,9 @@ class _BarrierConn:
         return self._conn.transaction()
 
     async def fetchrow(self, sql: str, *args: object) -> Any:
-        await self._gate.pause_once()
+        first = await self._gate.pause_once()
+        if first and self._gate.first_error is not None:
+            raise self._gate.first_error
         return await self._conn.fetchrow(sql, *args)
 
     async def execute(self, sql: str, *args: object) -> Any:
@@ -373,6 +377,47 @@ async def test_emission_during_inflight_flush_rides_the_next_cadence_cycle(
         assert emitter.write_errors == 0
     finally:
         await emitter.aclose()  # idempotent; reaps the task whatever the pin saw
+
+
+async def test_emission_during_failed_flush_rides_the_next_cadence_cycle(
+    wf_pool: asyncpg.Pool, wf_sql: Any, wf_schema: str
+) -> None:
+    """A transient write failure must not strand an emission buffered meanwhile.
+
+    The first flush fails after B has replaced the pending buffer. The same
+    cadence task must still drain B on its next cycle, while recording A's
+    failed write and B's successful occurrence count honestly.
+    """
+    gate = _FirstStatementGate(first_error=ConnectionError("transient flush failure"))
+    emitter = ProgressEmitter(
+        _GatedFlushPool(wf_pool, gate),  # pyright: ignore[reportArgumentType]
+        wf_sql,
+        flow_id=JobId(new_uuid()),
+        node_id=JobId(new_uuid()),
+        cadence_s=0.01,
+    )
+    try:
+        await emitter.emit(25, "A", None)
+        flush_task = emitter._flush_task  # pyright: ignore[reportPrivateUsage]
+        assert flush_task is not None
+        await asyncio.wait_for(gate.write_started.wait(), timeout=5.0)
+        await emitter.emit(75, "B", None)
+        gate.release.set()
+
+        await asyncio.wait_for(flush_task, timeout=5.0)
+
+        state = await wf_pool.fetchrow(
+            f"""SELECT pct, message, occurrences FROM "{wf_schema}".wf_node_progress
+                WHERE node_id = $1 AND channel = 'progress'""",
+            emitter._node_id,  # pyright: ignore[reportPrivateUsage]
+        )
+        assert state is not None, "B remained buffered after A's failed write"
+        assert (state["pct"], state["message"], state["occurrences"]) == (75, "B", 1)
+        assert emitter.flushes == 2
+        assert emitter.appended == 1, "A must not be counted as a committed append"
+        assert emitter.write_errors == 1
+    finally:
+        await emitter.aclose()
 
 
 async def test_flush_failure_never_fails_the_body(wf_sql: Any, wf_schema: str) -> None:

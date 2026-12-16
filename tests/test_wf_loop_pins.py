@@ -1668,6 +1668,74 @@ async def test_until_predicate_application_error_fails_node_ledger_and_root_with
     assert root_status == "failed", root_status
 
 
+async def test_until_predicate_failure_after_a_committed_iteration_preserves_history(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A later predicate failure keeps prior iterations and runs no new body.
+
+    The first predicate call admits one Refine. The second fails before the
+    next iteration claim, so iter0 remains succeeded, no iter1 row appears,
+    and the outer loop and root fail through the same exhaustion route.
+    """
+    predicate_calls = 0
+
+    async def fail_on_second_pass() -> bool:
+        nonlocal predicate_calls
+        predicate_calls += 1
+        if predicate_calls == 1:
+            return False
+        raise ValueError("the second predicate pass failed")
+
+    spawns: list[int] = []
+
+    async def one_iteration(ctx: StepContext, carry: Counter) -> Refine[Counter]:
+        spawns.append(carry.acc + 1)
+        return Refine(Counter(acc=carry.acc + 1))
+
+    app, name = _loop_app(
+        one_iteration,
+        max_iterations=5,
+        initial=Counter(),
+        until=fail_on_second_pass,
+        name="until_fails_after_iteration_loop",
+    )
+    runner = await _runner_of(app, name, wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+
+    assert await runner.drive(flow_id) == "terminal"
+
+    assert spawns == [1], spawns
+    node = await wf_conn.fetchrow(
+        f"SELECT status, error_class, error_message, metadata->>'iteration_state' AS state "
+        f'FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    assert (node["status"], node["error_class"], node["state"]) == (
+        "failed",
+        "LoopBodyFailure",
+        "loop_body_failed",
+    ), dict(node)
+    assert node["error_message"].startswith(
+        "the loop until predicate failed: ValueError: the second predicate pass failed"
+    )
+
+    ledger = await wf_conn.fetch(
+        f'SELECT step_key, status::text AS status FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1",
+        flow_id,
+    )
+    assert {row["step_key"]: row["status"] for row in ledger} == {
+        "counter": "failed",
+        "counter.iter0": "succeeded",
+    }, [dict(row) for row in ledger]
+    root_status = await wf_conn.fetchval(
+        f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', flow_id
+    )
+    assert root_status == "failed", root_status
+
+
 async def test_until_predicate_keyerror_names_the_leaf_type_in_the_message(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:
