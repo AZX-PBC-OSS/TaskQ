@@ -48,8 +48,11 @@ pytest.importorskip("opentelemetry.exporter.prometheus")
 
 from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP
 from tests._prom_review import (
+    _PROM_PORT_BASE,  # pyright: ignore[reportPrivateUsage]  # Why: the band floor is the harness's own published partition bound; the assertion tracks that one source of truth.
+    _PROM_PORT_STRIDE,  # pyright: ignore[reportPrivateUsage]  # Why: the slot geometry of the same published partition; the staged draw speaks in slot offsets.
     Exposition,
     docker_available,
+    free_tcp_port,
     once_per_invocation,
     parse_exposition,
     run_emitter_probe,
@@ -1796,6 +1799,57 @@ def test_every_alert_rule_fires_on_real_names_and_labels(
     }
     out = run_promtool_rule_tests(RULES_PATH, yaml.safe_dump(test_doc), tmp_path)
     assert "SUCCESS" in out, out
+
+
+def test_reserved_port_bands_stay_clear_of_stealable_ranges(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reserved-but-unbound probe port is a stealable one.
+
+    The follower's port sits reserved for over a minute before its
+    subprocess binds it, so a draw from the OS ephemeral range or from
+    docker's published-container range (together 32768-65535 on the
+    linux and macOS hosts this suite runs on) is exposed to every local
+    TCP consumer: a stolen port kills the follower's exporter bind
+    (EADDRINUSE) and its scrape refuses for the whole poll, failing
+    every fixture consumer behind an opaque PROBE_TASK_FAILED wall -
+    the gate failure this pin guards against repeating."""
+    monkeypatch.setattr("tests._prom_review._RESERVED_PORTS", set())
+    for _ in range(3):
+        port = free_tcp_port()
+        assert port >= _PROM_PORT_BASE
+        assert not 32768 <= port <= 65535
+
+
+def test_port_draws_never_rehand_a_reserved_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Two of one process's reservations are outstanding at once - the
+    follower's port stays reserved-but-unbound for over a minute while
+    the main worker's is already bound - so a draw that re-hands a
+    reserved slot kills the follower's exporter bind (EADDRINUSE) with
+    probability 1/band per probe run: a systematic flake, not an
+    environmental one. Staged by forcing a later draw onto the reserved
+    slot (the randomness boundary is the only thing doubled here) and
+    asserting the draw rotates to a different port."""
+    import itertools
+    import random
+
+    monkeypatch.setattr("tests._prom_review._RESERVED_PORTS", set())
+    first = free_tcp_port()
+    reserved_offset = (first - _PROM_PORT_BASE) % _PROM_PORT_STRIDE
+    calls = itertools.count()
+
+    def forced(_bound: int) -> int:
+        # Offer the reserved slot three times, then walk the rest of the
+        # band: whatever earlier draws took, the rotation must skip the
+        # reserved slot and still hand out a bindable port.
+        n = next(calls)
+        return reserved_offset if n < 3 else (reserved_offset + 1 + n - 3) % _PROM_PORT_STRIDE
+
+    monkeypatch.setattr(random, "randrange", forced)
+    second = free_tcp_port()
+    assert second != first
 
 
 @pytest.mark.skipif(
