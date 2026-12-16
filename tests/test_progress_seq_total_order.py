@@ -334,7 +334,8 @@ class _MergePool:
     def __init__(self, row_seq: list[int]) -> None:
         self._row_seq = row_seq
 
-    def acquire(self) -> "_AcquiredConn":
+    def acquire(self, timeout: float | None = None) -> "_AcquiredConn":
+        del timeout  # The merge contract is per-row, not per-checkout.
         return _AcquiredConn(_MergeConn(self._row_seq))
 
 

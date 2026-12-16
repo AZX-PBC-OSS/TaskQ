@@ -49,6 +49,16 @@ _FLUSH_BATCH_ROWS: Final[int] = 32
 # 256 rows per tick at the 0.5 s coalesce cadence.
 _FLUSH_MAX_BATCHES_PER_TICK: Final[int] = 8
 
+# The slack a whole-tick deadline keeps under Detector 2's staleness
+# budget: a tick may spend its entire budget and the loop still has this
+# much room for the next coalesce sleep before the tick ages out.
+_TICK_DEADLINE_MARGIN: Final[float] = 0.5
+
+# The smallest whole-tick deadline the clamp hands out. Below this a tick
+# cannot do useful work anyway, and the coalesce interval's own 0.1 s
+# minimum is the floor the operator already owns.
+_MIN_TICK_BUDGET: Final[float] = 0.1
+
 
 # The flush UPDATE's template (the single-source-of-truth statement, the
 # two call sites render it per schema through the shared render — the
@@ -69,6 +79,43 @@ _FLUSH_UPDATE_SQL: Final[str] = (
     "  AND j.attempt = f.attempt "
     "RETURNING j.id, j.progress_seq"
 )
+
+
+def _tick_budget(
+    coalesce_interval: float,
+    liveness: LoopLiveness | None,
+    acquire_timeout: float | None,
+) -> float | None:
+    """The whole-tick deadline for one flush tick, or ``None`` when unbounded.
+
+    ``acquire_timeout`` bounds one PostgreSQL checkout, but a tick performs
+    up to :data:`_FLUSH_MAX_BATCHES_PER_TICK` of them plus the statement
+    work between, so a hung pool or a hung statement could stall the loop
+    past Detector 2's staleness budget and get a healthy worker force
+    exited. When ``liveness`` is wired the budget is therefore clamped so a
+    tick that spends all of it still leaves the next coalesce sleep room
+    inside the detector's budget:
+
+    ``tick_budget + coalesce_interval <= staleness_budget - 0.4``
+
+    A worker configured with a staleness budget at or below
+    ``coalesce_interval + 0.5`` has no window to clamp into. Those settings
+    stay valid (the coalesce sleep alone already sits inside the budget, so
+    the configuration, not the clamp, is what would trip the detector); the
+    tick keeps the plain ``acquire_timeout`` bound rather than rejecting
+    the worker.
+    """
+    if acquire_timeout is None:
+        return None
+    if liveness is None:
+        return acquire_timeout
+    staleness_budget = max(coalesce_interval * liveness.grace_factor, liveness.stale_floor)
+    if staleness_budget <= coalesce_interval + _TICK_DEADLINE_MARGIN:
+        return acquire_timeout
+    return min(
+        acquire_timeout,
+        max(_MIN_TICK_BUDGET, staleness_budget - coalesce_interval - _TICK_DEADLINE_MARGIN),
+    )
 
 
 def _flush_update_sql(schema: str) -> str:
@@ -164,6 +211,8 @@ async def _flush_buffer(
     worker_id: UUID,
     buffer: _ProgressBuffer,
     progress_buffers: dict[UUID, _ProgressBuffer],
+    *,
+    acquire_timeout: float | None = None,
 ) -> None:
     """Execute the flush UPDATE for one dirty buffer.
 
@@ -172,6 +221,12 @@ async def _flush_buffer(
     (pre-terminal) and crash-flush paths carry the identical per-row
     fencing gate, running + this worker + this attempt epoch, and the
     identical per-row merge semantics.
+
+    ``acquire_timeout`` bounds the pool checkout, so a saturated pool fails
+    this flush at that budget instead of parking the caller (which for the
+    pre-terminal and crash paths runs inside ``shield_with_retrieval``, a
+    detached task nothing else can cancel). ``None`` keeps asyncpg's
+    unbounded wait, for a standalone caller with no worker settings.
     """
     sql = _flush_update_sql(schema)
 
@@ -188,7 +243,7 @@ async def _flush_buffer(
         # loop-level pool_getter handler uses, and must not be folded
         # into the per-job handler below. The statement runs in its own
         # try so only its failures count as per-job.
-        async with worker_pool.acquire() as conn:
+        async with worker_pool.acquire(timeout=acquire_timeout) as conn:
             try:
                 row = await conn.fetchrow(
                     sql,
@@ -199,8 +254,6 @@ async def _flush_buffer(
                     worker_id,
                 )
             except Exception as exc:
-                if isinstance(exc, asyncio.CancelledError):
-                    raise
                 # A failed flush UPDATE loses only this job's progress
                 # delta; the pool stages above lose every job's, hence
                 # the distinct kinds and stage labels.
@@ -216,8 +269,6 @@ async def _flush_buffer(
                 )
                 return
     except Exception as exc:
-        if isinstance(exc, asyncio.CancelledError):
-            raise
         # A pool-wide acquire failure/exhaustion loses every job's flush
         # this tick, exactly like the loop-level pool_getter failure ,
         # hence the pool event/kind and stage, never the per-job ones.
@@ -250,6 +301,8 @@ async def _flush_buffer_immediate(
     job_id: UUID,
     worker_id: UUID,
     progress_buffers: dict[UUID, _ProgressBuffer],
+    *,
+    acquire_timeout: float | None = None,
 ) -> None:
     """Immediate flush for pre-terminal and crash-flush paths.
 
@@ -282,7 +335,15 @@ async def _flush_buffer_immediate(
         return
     buffer.flush_in_flight = True
     try:
-        await _flush_buffer(worker_pool, schema, job_id, worker_id, buffer, progress_buffers)
+        await _flush_buffer(
+            worker_pool,
+            schema,
+            job_id,
+            worker_id,
+            buffer,
+            progress_buffers,
+            acquire_timeout=acquire_timeout,
+        )
     finally:
         # Reopened on every exit, statement failure included: a gate left
         # shut would make every later immediate flush skip this buffer
@@ -296,6 +357,9 @@ async def _flush_dirty_set(
     worker_id: UUID,
     progress_buffers: dict[UUID, _ProgressBuffer],
     dirty: list[tuple[UUID, _ProgressBuffer]],
+    *,
+    acquire_timeout: float | None = None,
+    deadline: float | None = None,
 ) -> None:
     """Flush one tick's dirty set in bounded row-batches.
 
@@ -324,10 +388,16 @@ async def _flush_dirty_set(
 
     Per-buffer flush serialization (the ``flush_in_flight`` gate): this
     tick latches each batched buffer's gate before its first await and
-    reopens it in the retire step (and in a finally on the error paths),
-    while the immediate path skips a latched buffer instead of issuing a
-    second statement, so the same unretired delta can never be applied
-    twice and the terminal write's absolute SET never regresses the row.
+    reopens it once that batch no longer holds a snapshot (and every
+    still-latched gate on the way out), while the immediate path skips a
+    latched buffer instead of issuing a second statement, so the same
+    unretired delta can never be applied twice and the terminal write's
+    absolute SET never regresses the row.
+
+    ``acquire_timeout`` bounds a batch's checkout, and ``deadline`` (the
+    loop's whole-tick monotonic bound) caps it to what is left of the tick; a
+    batch whose tick budget is already spent is not started at all, staying
+    dirty and unlatched for the next tick.
     """
     sql = _flush_update_sql(schema)
 
@@ -384,88 +454,118 @@ async def _flush_dirty_set(
         for _snapshot in batch:
             _snapshot[1].flush_in_flight = True
 
-    for batch in batches:
-        batch_job_ids = [snapshot[0] for snapshot in batch]
+    # The batches this tick has not started yet. A batch leaves this list
+    # only once its own ``finally`` owns reopening its gates, so what is
+    # left here at the end is exactly the set of gates the tick latched
+    # and never reached.
+    unstarted = list(batches)
+    try:
+        while unstarted:
+            batch_timeout = acquire_timeout
+            if deadline is not None:
+                remaining = deadline - asyncio.get_running_loop().time()
+                if remaining <= 0.0:
+                    # The whole-tick budget is spent (or a previous batch's
+                    # checkout consumed it): every remaining batch stays
+                    # dirty for the next tick, the same incremental-commit
+                    # discipline the tick cap applies.
+                    break
+                batch_timeout = (
+                    remaining if acquire_timeout is None else min(acquire_timeout, remaining)
+                )
+            batch = unstarted.pop(0)
+            batch_job_ids = [snapshot[0] for snapshot in batch]
 
-        try:
             try:
-                async with pool.acquire() as conn:
-                    try:
-                        rows = await conn.fetch(
-                            sql,
-                            batch_job_ids,
-                            [snapshot[2] for snapshot in batch],
-                            [snapshot[4] for snapshot in batch],
-                            [snapshot[1].attempt for snapshot in batch],
-                            worker_id,
-                        )
-                    except Exception as exc:
-                        if isinstance(exc, asyncio.CancelledError):
-                            raise
-                        # This batch's statement failed: only its jobs lose
-                        # their flush this tick, their buffers stay dirty,
-                        # deltas intact, and the tick goes on to the later
-                        # batches (per-batch isolation: no single unit may
-                        # stall the tick). Per-job lines keep the
-                        # getter-failure handler's per-job labeling shape;
-                        # the stage names the batch as the unit that failed,
-                        # distinct from the single-row statement's per_job
-                        # stage.
-                        for job_id in batch_job_ids:
-                            _log.error(
-                                "progress-flush-error",
-                                job_id=str(job_id),
-                                error=str(exc),
-                                kind="progress_flush_error",
+                try:
+                    async with pool.acquire(timeout=batch_timeout) as conn:
+                        try:
+                            rows = await conn.fetch(
+                                sql,
+                                batch_job_ids,
+                                [snapshot[2] for snapshot in batch],
+                                [snapshot[4] for snapshot in batch],
+                                [snapshot[1].attempt for snapshot in batch],
+                                worker_id,
                             )
-                            record_progress_flush_failure(
-                                stage="batch",
-                                error_type=type(exc).__name__,
-                            )
-                        continue
-            except Exception as exc:
-                if isinstance(exc, asyncio.CancelledError):
-                    raise
-                # A pool acquire failure/exhaustion loses this batch's jobs
-                # this tick, exactly like the loop-level pool_getter failure
-                # , hence the pool event/kind and stage, never the statement
-                # ones. Later batches still get their own checkout.
-                for job_id in batch_job_ids:
+                        except Exception as exc:
+                            # This batch's statement failed: only its jobs lose
+                            # their flush this tick, their buffers stay dirty,
+                            # deltas intact, and the tick goes on to the later
+                            # batches (per-batch isolation: no single unit may
+                            # stall the tick). Per-job lines keep the
+                            # getter-failure handler's per-job labeling shape;
+                            # the stage names the batch as the unit that failed,
+                            # distinct from the single-row statement's per_job
+                            # stage.
+                            for job_id in batch_job_ids:
+                                _log.error(
+                                    "progress-flush-error",
+                                    job_id=str(job_id),
+                                    error=str(exc),
+                                    kind="progress_flush_error",
+                                )
+                                record_progress_flush_failure(
+                                    stage="batch",
+                                    error_type=type(exc).__name__,
+                                )
+                            continue
+                except Exception as exc:
+                    # A pool acquire failure/exhaustion loses this batch's jobs
+                    # this tick, exactly like the loop-level pool_getter failure
+                    # , hence the pool event/kind and stage, never the statement
+                    # ones. One line per batch, not per job: the batch is the
+                    # unit that failed, and a saturated pool would otherwise
+                    # turn every tick into a log flood. Later batches still get
+                    # their own checkout.
                     _log.error(
                         "progress-flush-pool-error",
-                        job_id=str(job_id),
+                        job_count=len(batch_job_ids),
                         error=str(exc),
+                        error_class=type(exc).__name__,
                         kind="progress_flush_pool_error",
+                        stage="pool",
                     )
                     record_progress_flush_failure(
                         stage="pool",
                         error_type=type(exc).__name__,
                     )
-                continue
-
-            returned_seqs: dict[UUID, int] = {row["id"]: row["progress_seq"] for row in rows}
-            for job_id, buffer, snapshot_delta, snapshot_state, _state_doc in batch:
-                # The gate opens the moment this tick's statement no longer
-                # holds a snapshot of the buffer, retired here or dropped
-                # as fenced out, so an immediate flush racing the tail of
-                # this tick never sees a stale latch.
-                buffer.flush_in_flight = False
-                returned_seq = returned_seqs.get(job_id)
-                if returned_seq is None:
-                    _log.debug("progress-flush-no-row", job_id=str(job_id))
-                    # The per-row idempotency gate fenced this row out
-                    # (reclaimed, terminal, or a later attempt epoch owns it).
-                    _drop_fenced_out_buffer(progress_buffers, job_id, buffer)
                     continue
-                _retire_flushed_snapshot(buffer, returned_seq, snapshot_delta, snapshot_state)
-        finally:
-            # Every path that never reached the retire loop (statement
-            # failure, pool failure, task cancellation mid-batch) reopens
-            # the batch's gates here: a latch left shut would make the
-            # tick's own snapshot phase skip the buffer on every future
-            # tick and starve it of flushes. Retired buffers were already
-            # reopened above; this is the safety net for the rest.
-            for _snapshot in batch:
+
+                returned_seqs: dict[UUID, int] = {row["id"]: row["progress_seq"] for row in rows}
+                for job_id, buffer, snapshot_delta, snapshot_state, _state_doc in batch:
+                    # The gate opens the moment this tick's statement no longer
+                    # holds a snapshot of the buffer, retired here or dropped
+                    # as fenced out, so an immediate flush racing the tail of
+                    # this tick never sees a stale latch.
+                    buffer.flush_in_flight = False
+                    returned_seq = returned_seqs.get(job_id)
+                    if returned_seq is None:
+                        _log.debug("progress-flush-no-row", job_id=str(job_id))
+                        # The per-row idempotency gate fenced this row out
+                        # (reclaimed, terminal, or a later attempt epoch owns it).
+                        _drop_fenced_out_buffer(progress_buffers, job_id, buffer)
+                        continue
+                    _retire_flushed_snapshot(buffer, returned_seq, snapshot_delta, snapshot_state)
+            finally:
+                # Every path that never reached the retire loop (statement
+                # failure, pool failure, task cancellation mid-batch) reopens
+                # the batch's gates here: a latch left shut would make the
+                # tick's own snapshot phase skip the buffer on every future
+                # tick and starve it of flushes. Retired buffers were already
+                # reopened above; this is the safety net for the rest.
+                for _snapshot in batch:
+                    _snapshot[1].flush_in_flight = False
+    finally:
+        # The batches this tick never started hold no snapshot of ours, so
+        # their gates are still ours to reopen: a whole-tick timeout or a
+        # cancellation between batches must not leave them latched, or every
+        # later immediate and background flush of those jobs is locked out
+        # for the life of the buffer. Started batches were reopened by their
+        # own ``finally`` and a later immediate flush may already hold one of
+        # those gates again, so they are deliberately not touched here.
+        for pending in unstarted:
+            for _snapshot in pending:
                 _snapshot[1].flush_in_flight = False
 
 
@@ -512,6 +612,7 @@ async def progress_flush_loop(
     shutdown: asyncio.Event,
     liveness: LoopLiveness | None = None,
     dirty_event: asyncio.Event | None = None,
+    acquire_timeout: float | None = None,
 ) -> None:
     """Flush loop: drains dirty buffers at the coalesce cadence until shutdown.
 
@@ -541,6 +642,16 @@ async def progress_flush_loop(
     leaves dirty buffers behind (the batch cap, a failed statement, or a
     write landing mid-flush) is followed by another tick, never by a
     park: the loop only parks once its scan finds nothing left.
+
+    ``acquire_timeout`` (the worker's
+    ``WorkerSettings.dispatcher_command_timeout``) bounds every checkout
+    the tick performs. The whole tick is additionally wrapped in a single
+    deadline (:func:`_tick_budget`). When the configured staleness budget
+    leaves room beyond the coalesce interval, this keeps a hung pool or
+    statement from stalling the loop past Detector 2's budget: the tick is
+    cancelled at that deadline, records ``progress-flush-tick-timeout``
+    and the ``tick`` failure stage, and leaves its buffers dirty for the
+    next tick rather than escalating the unexpected-error backstop.
     """
     require_schema(schema)
 
@@ -562,6 +673,7 @@ async def progress_flush_loop(
     # lost), and re-raises deliberately at the cap rather than retrying a
     # real bug forever.
     guard = UnexpectedLoopErrorGuard("progress_flush")
+    tick_budget = _tick_budget(coalesce_interval, liveness, acquire_timeout)
 
     while not shutdown.is_set():
         if dirty_event is not None and not _any_dirty(progress_buffers):
@@ -611,12 +723,41 @@ async def progress_flush_loop(
             continue
 
         try:
-            await _flush_dirty_set(pool, schema, worker_id, progress_buffers, dirty)
+            if tick_budget is None:
+                await _flush_dirty_set(pool, schema, worker_id, progress_buffers, dirty)
+            else:
+                deadline = asyncio.get_running_loop().time() + tick_budget
+                try:
+                    async with asyncio.timeout(tick_budget):
+                        await _flush_dirty_set(
+                            pool,
+                            schema,
+                            worker_id,
+                            progress_buffers,
+                            dirty,
+                            acquire_timeout=acquire_timeout,
+                            deadline=deadline,
+                        )
+                except TimeoutError:
+                    # The whole-tick deadline, never a handled per-batch
+                    # failure (those are caught inside _flush_dirty_set):
+                    # one batch's checkout or statement outlived the tick.
+                    # The buffers stay dirty and their gates reopened, so
+                    # the next tick retries; the tick is a bounded,
+                    # expected degradation, not an unexpected loop error.
+                    _log.error(
+                        "progress-flush-tick-timeout",
+                        kind="progress_flush_tick_timeout",
+                        error="the progress flush tick exceeded its deadline",
+                        tick_budget=tick_budget,
+                        dirty_jobs=len(dirty),
+                    )
+                    record_progress_flush_failure(stage="tick", error_type="TimeoutError")
             # A tick whose flush completed without error resets the
             # backstop's streak (the reset-on-success contract): a handled
-            # per-batch failure inside _flush_dirty_set counts as the
-            # tick's work completing, those failures carry their own
-            # records and must not reach the cap.
+            # per-batch failure inside _flush_dirty_set, or the tick's own
+            # deadline, counts as the tick's work completing, those
+            # failures carry their own records and must not reach the cap.
             guard.ok()
         except asyncio.CancelledError:
             raise

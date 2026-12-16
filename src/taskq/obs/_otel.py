@@ -2442,15 +2442,30 @@ def record_progress_publish_failure(channel: str, error_type: str) -> None:
 def record_progress_flush_failure(stage: str, error_type: str) -> None:
     """Bump the progress.flush_failures counter.
 
-    ``stage`` must be ``'per_job'`` (one job's flush UPDATE failed, that
-    job's progress since the last flush is lost), ``'pool'`` (a pool
-    could not be obtained at all, the loop-level getter failed, or the
-    per-job acquire failed/exhausted, so every job's progress is lost),
-    or ``'workflow_node'`` (a workflow node's ``ProgressEmitter`` flush
-    or close wait/drain failed, so that node's buffered progress was
-    lost). These stages represent materially different incidents and must
-    stay distinguishable in an alert rule.
-    ``error_type`` is the exception class name.
+    ``stage`` names the unit that lost the flush, and each is a materially
+    different incident that must stay distinguishable in an alert rule:
+
+    ``'per_job'``
+        one job's flush UPDATE statement failed, so that job's progress
+        since its last flush is lost.
+    ``'batch'``
+        one bounded row-batch's statement failed inside a tick, so every
+        job in that batch lost this tick's flush (their buffers stay
+        dirty for the next one).
+    ``'pool'``
+        a PostgreSQL connection could not be obtained: the loop-level
+        pool getter failed, a single-row flush's checkout failed or
+        exhausted (including its ``TimeoutError``), or a tick batch's
+        checkout did.
+    ``'tick'``
+        the whole flush tick exceeded its deadline, leaving every buffer
+        it had not yet flushed dirty for the next tick.
+    ``'workflow_node'``
+        a workflow node's ``ProgressEmitter`` flush or close wait/drain
+        failed, losing that node's buffered progress.
+
+    ``error_type`` is the exception class name (``'TimeoutError'`` for
+    the ``tick`` stage, which has no exception of its own).
     Respects ``_otel_enabled``, no-op when False.
     """
     if not _otel_enabled:
@@ -2459,7 +2474,8 @@ def record_progress_flush_failure(stage: str, error_type: str) -> None:
         "taskq.progress.flush_failures",
         description=(
             "Progress flush failures, by stage. Attributes: stage "
-            "('per_job' | 'pool' | 'workflow_node'), error_type (exception class name)."
+            "('per_job' | 'batch' | 'pool' | 'tick' | 'workflow_node'), error_type "
+            "(exception class name)."
         ),
     ).add(1, {"stage": stage, "error_type": error_type})
 

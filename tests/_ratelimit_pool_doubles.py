@@ -11,6 +11,11 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
+CHECKOUT_TIMEOUT_MESSAGE = "could not acquire a pool connection in time"
+"""The message both lapsed-checkout doubles raise, so a test can assert that
+an operator's log record carried the checkout's cause without pinning prose
+of its own."""
+
 
 class StarvableCheckoutPool:
     """A pool with no free connection whose checkout honours its budget.
@@ -29,7 +34,7 @@ class StarvableCheckoutPool:
         if timeout is None:
             await asyncio.Event().wait()  # never resolves: the unbounded hang
         await asyncio.sleep(timeout)
-        raise TimeoutError("starved: could not acquire a pool connection")
+        raise TimeoutError(CHECKOUT_TIMEOUT_MESSAGE)
         yield  # pragma: no cover - unreachable, keeps the generator a generator
 
 
@@ -38,7 +43,7 @@ class CheckoutTimeout:
     bounded wait expires."""
 
     async def __aenter__(self) -> object:
-        raise TimeoutError("could not acquire a pool connection in time")
+        raise TimeoutError(CHECKOUT_TIMEOUT_MESSAGE)
 
     async def __aexit__(self, *exc: object) -> None:
         return None

@@ -115,6 +115,10 @@ _ANOMALY_REPRESENTATIVES = (
     # stream's re-check, so an operator reads the crash itself rather than a
     # contradictory revocation line.
     "sse-session-verifier-error",
+    # The background progress flush tick overran its deadline (a hung pool or
+    # statement): the progress stream has stalled, which an operator watching
+    # for lost telemetry needs at every events level.
+    "progress-flush-tick-timeout",
     "migration-concurrent-index-failed",
     "migrate-status-invalid-index-check-failed",
     "isolate-pool-unavailable-release",
@@ -576,6 +580,36 @@ def test_progress_stream_anomalies_are_classified_not_merely_passing(
     with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
         log.warning(event_name)
     assert [entry["event"] for entry in cap] == [event_name]
+
+
+def test_progress_flush_tick_timeout_is_classified_not_merely_passing(
+    events_level: object,
+) -> None:
+    """The flush tick's deadline line is a classified anomaly by NAME.
+
+    Production emits it at ERROR, which survives every level by the stdlib
+    rule alone. The INFO arm proves the name is classified rather than passing
+    vacuously through the fail-open path, so a re-levelled call site stays a
+    deliberate choice instead of a silently suppressed one.
+    """
+    assert _capture_with_filter("info", ("progress-flush-tick-timeout",)) == [
+        {"event": "progress-flush-tick-timeout", "methods": ["info", "warning", "error"]}
+    ], "the INFO precondition must reach the stream before the off assertion can prove suppression"
+
+    obs_mod.set_events_level("off")
+    structlog.configure(
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    log = obs_mod.get_logger("taskq.progress._flush")
+
+    with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+        log.info("progress-flush-tick-timeout")
+    assert cap == []
+
+    with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+        log.error("progress-flush-tick-timeout")
+    assert [entry["event"] for entry in cap] == ["progress-flush-tick-timeout"]
 
 
 def test_filter_at_debug_adds_internals(events_level: object) -> None:

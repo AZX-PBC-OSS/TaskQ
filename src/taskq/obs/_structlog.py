@@ -180,7 +180,8 @@ preserved``,
 ``slot-pool-acquire-failed``,                      everywhere by the stdlib
 ``slot-conn-terminated-``                          rule; classified so the
 ``transaction-in-flight``,                         table is total).
-``slot-pool-release-skipped-*``
+``slot-pool-release-skipped-*``,
+``progress-flush-tick-timeout``
 ``worker-watchdog-trip``               ANOMALY     stdlib CRITICAL; survives
                                                    at every level.
 ``watchdog-lag-thread-exited``         ANOMALY
@@ -614,6 +615,9 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "progress-stream-resolver-not-reinvocable",
         "pool-release-failed",
         "pool-conn-dead-on-acquire",
+        # The progress flush tick overran its whole-tick deadline: a hung
+        # pool or statement, recorded per tick until the flush recovers.
+        "progress-flush-tick-timeout",
         "slot-pool-acquire-failed",
         "slot-conn-terminated-transaction-in-flight",
         "slot-pool-release-skipped-pool-closed",

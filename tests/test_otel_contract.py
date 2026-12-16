@@ -21,6 +21,7 @@ dataclasses, which the public path does not promise field-by-field.
 # identifier, and every value is $-bound (the tests/web_admin/test_batch_detail_pg.py
 # header's own rule for the real-PG seeding this file carries).
 
+import asyncio
 import dataclasses
 from datetime import UTC, datetime, timedelta
 from typing import Any, Literal
@@ -861,7 +862,8 @@ class _FlushPool:
         self._conn = conn
         self._acquire_error = acquire_error
 
-    def acquire(self) -> Any:
+    def acquire(self, timeout: float | None = None) -> Any:
+        del timeout  # The stage split is the contract under test, not the checkout bound.
         if self._acquire_error is not None:
             raise self._acquire_error
         conn = self._conn
@@ -920,6 +922,89 @@ async def test_progress_flush_failures_carry_the_stage_split(
     points = counter_data_points(meter_reader, "taskq.progress.flush_failures")
     assert len(points) == 1
     assert points[0].attributes == {"stage": expected_stage, "error_type": expected_error_type}
+
+
+async def test_flush_tick_pool_failures_count_once_per_batch(meter_reader: Any) -> None:
+    """A saturated pool in a tick counts per failed batch, not per job.
+
+    The counter measures incidents: 33 dirty jobs over two row-batches are two
+    failed batches, so one series carrying the pool stage and the timeout's
+    class name must read 2. Counting per job would turn a pool outage into 33
+    alerts inside one coalesce window.
+    """
+    from taskq.progress._buffer import _ProgressBuffer  # pyright: ignore[reportPrivateUsage]
+    from taskq.progress._flush import (  # pyright: ignore[reportPrivateUsage]
+        _FLUSH_BATCH_ROWS,
+        _flush_dirty_set,
+    )
+    from tests._ratelimit_pool_doubles import RecordingCheckoutPool
+
+    buffers: dict[UUID, _ProgressBuffer] = {}
+    for _ in range(_FLUSH_BATCH_ROWS + 1):
+        job_id = new_uuid()
+        buf = _ProgressBuffer(job_id=job_id, base_seq=0, attempt=1)
+        buf.pending_seq_delta = 1
+        buf.pending_state["step"] = 1
+        buf.dirty = True
+        buffers[job_id] = buf
+
+    await _flush_dirty_set(
+        RecordingCheckoutPool(times_out=True),  # pyright: ignore[reportArgumentType]  # Why: only acquire(timeout=...) is reached on the saturated path.
+        "taskq",
+        new_uuid(),
+        buffers,
+        list(buffers.items()),
+    )
+
+    [point] = counter_data_points(meter_reader, "taskq.progress.flush_failures")
+    assert point.attributes == {"stage": "pool", "error_type": "TimeoutError"}
+    assert point.value == 2, (
+        f"one increment per failed batch (2), not per job ({len(buffers)}): {point.value}"
+    )
+
+
+def test_progress_flush_tick_timeout_carries_the_tick_stage(meter_reader: Any) -> None:
+    """A tick that overruns its deadline records the ``tick`` stage.
+
+    The stage is what separates "one connection could not be checked out"
+    from "the whole tick was cancelled", which an operator pages on
+    differently: a stalled tick means a slow statement or a wedged pool and
+    the flush loop is falling behind, while a pool-stage failure is a lost
+    batch that the next tick retries.
+    """
+    from taskq.progress._buffer import _ProgressBuffer  # pyright: ignore[reportPrivateUsage]
+    from taskq.progress._flush import progress_flush_loop  # pyright: ignore[reportPrivateUsage]
+    from taskq.worker._watchdog import LoopLiveness
+    from tests._progress_pool_doubles import StallingCheckoutPool
+    from tests._virtual_clock import run_virtual
+
+    job_id, worker_id = new_uuid(), new_uuid()
+    coalesce_interval = 0.5
+    pool = StallingCheckoutPool(stall="statement")
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        buf = _ProgressBuffer(job_id=job_id, base_seq=0, attempt=1)
+        buf.pending_seq_delta = 1
+        buf.dirty = True
+        shutdown = asyncio.Event()
+        loop.call_later(coalesce_interval, shutdown.set)
+        await progress_flush_loop(
+            lambda: pool,  # pyright: ignore[reportArgumentType]  # Why: only acquire/statement are reached on the stalled path.
+            "taskq",
+            worker_id,
+            {job_id: buf},
+            coalesce_interval,
+            shutdown,
+            liveness=LoopLiveness(grace_factor=3.0, stale_floor=0.5, clock=loop.time),
+            acquire_timeout=5.0,
+        )
+
+    run_virtual(scenario)
+
+    [point] = counter_data_points(meter_reader, "taskq.progress.flush_failures")
+    assert point.attributes == {"stage": "tick", "error_type": "TimeoutError"}
+    assert point.value == 1
 
 
 # ── Label pins: the remaining unasserted emit sites ──────────────────────

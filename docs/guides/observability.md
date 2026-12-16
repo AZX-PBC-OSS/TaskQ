@@ -278,7 +278,7 @@ In a workgroup, ambient `TASKQ_METRICS_PORT` is ignored on children. Set
 | `taskq_workflows_chain_barriers_armed` | gauge | chain barriers still waiting on work |
 | `taskq_workflows_oldest_armed_barrier_age_seconds` | gauge | age of the oldest waiting barrier |
 | `taskq_progress_publish_failures_total` | counter | failed Redis publishes by channel |
-| `taskq_progress_flush_failures_total` | counter | failed progress flushes to Postgres (`taskq.progress.flush_failures`), labeled by `stage` and `error_type`: `stage="per_job"` (one job's flush update failed), `stage="pool"` (no pool connection could be obtained, affecting every job), and `stage="workflow_node"` (a workflow node's `ProgressEmitter` flush or close wait/drain failed, losing that node's buffered progress). Keeping `per_job`, `pool`, and `workflow_node` distinct lets alert rules separate pool-wide outages from single-job or workflow-node losses. |
+| `taskq_progress_flush_failures_total` | counter | failed progress flushes to Postgres (`taskq.progress.flush_failures`), labeled by `stage` and `error_type`: `stage="per_job"` (one job's flush update failed), `stage="batch"` (one bounded row-batch's statement failed inside a flush tick, losing every job in that batch this tick), `stage="pool"` (no Postgres connection could be obtained: the pool getter failed, or a checkout failed or timed out, including the `TimeoutError` a saturated pool raises), `stage="tick"` (the whole flush tick exceeded its deadline, so a hung pool or statement cancelled it and the unflushed buffers wait for the next tick), and `stage="workflow_node"` (a workflow node's `ProgressEmitter` flush or close wait/drain failed, losing that node's buffered progress). Keeping the stages distinct lets alert rules separate pool-wide outages and stalled ticks from single-job, batch, or workflow-node losses. |
 | `taskq_admin_sse_connections` | gauge | admin SSE connections by topic |
 | `taskq_admin_sse_rejections_total` | counter | refused SSE connections by reason |
 | `taskq_admin_sse_listen_connections` | gauge | dedicated LISTEN connections |
@@ -351,6 +351,7 @@ Every line carries the job and worker context when it applies (`job_id`,
 | `terminal-write-failed` | error | no committed outcome was confirmed; lease reclaim owns the row |
 | `pool-conn-dead-on-acquire` | warning | the pool handed out a connection the server had killed |
 | `pool-release-failed` | warning | a connection release failed or timed out |
+| `progress-flush-tick-timeout` | error | the background progress flush tick overran its deadline (a hung pool or statement); the unflushed buffers are retried on the next tick |
 | `worker-registration-restored` | warning | a live worker's row was reaped and restored |
 | `event-loop-stall-attributed` | warning | the watcher attributed a stall to an actor |
 | `queue-cap-refresh-applied` | info | a queue cap change reached the worker |

@@ -45,6 +45,7 @@ from taskq.worker._consumer import consume_one_job
 from taskq.worker.cancel import ActiveJobRegistry
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.shutdown import ShutdownPhase
+from tests._ratelimit_pool_doubles import RecordingCheckoutPool
 from tests._state_change_redis import RecordingStateChangeRedis
 
 _NOW = datetime(2025, 1, 1, tzinfo=UTC)
@@ -82,6 +83,10 @@ class _TxFakeBackend(FakeBackend):
     BACKEND_PROTOCOL_VERSION: int = 1
     supports_transactional_simulation: bool = True
 
+    def __init__(self) -> None:
+        super().__init__()
+        self.progress_writes: list[tuple[int, dict[str, object] | None]] = []
+
     async def mark_succeeded_with_conn(
         self,
         conn: object,
@@ -96,6 +101,7 @@ class _TxFakeBackend(FakeBackend):
         attempt: int | None = None,
         claim_epoch: int | None = None,
     ) -> bool:
+        self.progress_writes.append((progress_seq, progress_state))
         return await self.mark_succeeded(
             job_id,
             worker_id,
@@ -134,7 +140,8 @@ class _RecordingPool:
             self._pool.statements.append(query)
             return {"progress_seq": 1}
 
-    def acquire(self) -> "_RecordingPool._Acquired":
+    def acquire(self, timeout: float | None = None) -> "_RecordingPool._Acquired":
+        del timeout  # This double records the progress statement, not the checkout bound.
         return self._Acquired(self)
 
 
@@ -206,7 +213,7 @@ async def test_transactional_missing_own_entry_still_succeeds() -> None:
 
 
 async def _succeed_with_dirty_buffer(
-    *, transaction_conn: object | None
+    *, transaction_conn: object | None, pool: object | None = None
 ) -> tuple[str, _TxFakeBackend, _ProgressBuffer, UUID]:
     backend = _TxFakeBackend()
     clock: Clock = FakeClock(_NOW)
@@ -216,7 +223,7 @@ async def _succeed_with_dirty_buffer(
 
     deps = MagicMock(spec=WorkerDeps)
     deps.progress_buffers = buffers
-    deps.worker_pool = None
+    deps.worker_pool = pool
     deps.settings = _settings()
     deps.redis_client = None
     deps.disowned_jobs = set()
@@ -274,6 +281,29 @@ async def test_autonomous_terminal_write_retires_the_progress_buffer() -> None:
 
 async def test_transactional_terminal_write_retires_the_progress_buffer() -> None:
     await _assert_buffer_retired(_TxFakeConnection())
+
+
+async def test_transactional_progress_flush_checkout_carries_the_dispatcher_budget() -> None:
+    """The per-slot transactional path bounds its progress flush too.
+
+    A saturated pool must fail this flush at the worker's dispatcher budget
+    rather than park the transactional attempt, and the terminal write that
+    follows still carries the absolute ``progress_seq`` / ``progress_state``
+    the buffer holds, so no progress event is lost to the failed flush.
+    """
+    pool = RecordingCheckoutPool(times_out=True)
+    outcome, backend, buf, _job_id = await _succeed_with_dirty_buffer(
+        transaction_conn=_TxFakeConnection(), pool=pool
+    )
+
+    assert outcome == "succeeded"
+    assert pool.acquire_timeouts == [_settings().dispatcher_command_timeout], (
+        "the transactional flush's checkout must carry the worker's dispatcher budget"
+    )
+    assert buf.pending_seq_delta >= 1, "the failed flush must not retire the delta"
+    assert backend.progress_writes == [
+        (buf.base_seq + buf.pending_seq_delta + 1, dict(buf.pending_state))
+    ]
 
 
 # ── cooperative cancel carries progress only when there is progress ──

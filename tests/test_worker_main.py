@@ -352,14 +352,16 @@ def test_progress_signal_preserves_existing_worker_deps_positional_order() -> No
     )
 
 
-async def test_progress_flush_receives_the_worker_dirty_signal(settings: WorkerSettings) -> None:
-    """Bootstrap connects the same deps event that consumer contexts signal."""
-    captured_events: list[object] = []
+async def test_progress_flush_receives_the_dirty_signal_and_checkout_budget(
+    settings: WorkerSettings,
+) -> None:
+    """Bootstrap wires the deps event the consumer signals and the flush budget."""
+    captured: list[dict[str, object]] = []
 
     with _use_test_harness(settings) as h:
 
         async def _capture_flush(*args: object, **kwargs: object) -> None:
-            captured_events.append(kwargs.get("dirty_event"))
+            captured.append(dict(kwargs))
             if h.shutdown_event is not None:
                 await h.shutdown_event.wait()
 
@@ -367,7 +369,13 @@ async def test_progress_flush_receives_the_worker_dirty_signal(settings: WorkerS
             assert await _main(settings) == 0
 
         assert h.deps is not None
-        assert captured_events == [h.deps.progress_dirty_event]
+        assert captured == [
+            {
+                "liveness": h.deps.liveness,
+                "dirty_event": h.deps.progress_dirty_event,
+                "acquire_timeout": settings.dispatcher_command_timeout,
+            }
+        ], f"the flush loop must be spawned with the worker's own wiring: {captured}"
 
 
 async def test_main_emits_actor_capacity_lines_from_the_post_sync_read(

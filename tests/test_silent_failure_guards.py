@@ -470,7 +470,8 @@ class _FailingPool:
     """A pool whose ``acquire`` raises - a pool-wide outage: every job's
     flush that tick is lost, not just one job's."""
 
-    def acquire(self) -> Any:
+    def acquire(self, timeout: float | None = None) -> Any:
+        del timeout  # The outage arm fails every checkout, whatever budget it carries.
         raise asyncpg.PostgresConnectionError("pool acquire failed")
 
 
@@ -479,7 +480,8 @@ class _StatementFailingPool:
     ``fetchrow`` raises - the per-job flush failure path (the UPDATE
     itself fails; only this job's delta is lost)."""
 
-    def acquire(self) -> "_FailingConnCtx":
+    def acquire(self, timeout: float | None = None) -> "_FailingConnCtx":
+        del timeout  # The statement is the failure under test, not the checkout.
         return _FailingConnCtx()
 
 
@@ -525,7 +527,8 @@ class _BlockingAcquirePool:
     def __init__(self) -> None:
         self.started = asyncio.Event()
 
-    def acquire(self) -> _BlockingAcquireCtx:
+    def acquire(self, timeout: float | None = None) -> _BlockingAcquireCtx:
+        del timeout  # The double parks instead of honouring the budget.
         return _BlockingAcquireCtx(self.started)
 
 

@@ -35,7 +35,9 @@ def _make_pool_mock(*, returning_row: dict[str, object] | None = None) -> MagicM
     pool = MagicMock()
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[AsyncMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[AsyncMock, None]:
         yield conn
 
     pool.acquire = _acquire
