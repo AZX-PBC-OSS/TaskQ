@@ -566,11 +566,28 @@ class TestDispatchRoundRobinSql:
         rendered = DISPATCH_ROUND_ROBIN_SQL.format(schema="taskq")
         candidates_body = _cte_body(rendered, "candidates")
         assert "FROM rr_keys k" in candidates_body
-        assert "COALESCE(j2.fairness_key, '__null__') = k.fkey" in candidates_body, (
-            "the per-cohort probe must equality-match the COALESCE-normalized "
-            "key on jobs_unrouted_round_robin_probe_idx (a bare IS NULL probe "
-            "cannot share the keyed cohorts' path; IS NOT DISTINCT FROM "
-            "never indexes)"
+        assert "COALESCE(j2.fairness_key, '__null__') = ANY (ARRAY[k.fkey])" in candidates_body, (
+            "the per-cohort probe must match the COALESCE-normalized key through "
+            "the single-key ScalarArrayOp: plain equality shares an "
+            "EquivalenceClass with the outer key, so the leading ORDER BY term "
+            "drops out of the pathkeys and the narrower "
+            "jobs_unrouted_actor_dispatch_idx wins at the cost of a post-index "
+            "Filter over every other cohort. A bare IS NULL probe cannot share "
+            "the keyed cohorts' path either, and IS NOT DISTINCT FROM never "
+            "indexes"
+        )
+        assert (
+            re.search(
+                r"ORDER BY COALESCE\(j2\.fairness_key, '__null__'\),\s+"
+                r"j2\.priority DESC, j2\.scheduled_at, j2\.id",
+                candidates_body,
+            )
+            is not None
+        ), (
+            "the probe's ORDER BY must lead with the cohort expression, the "
+            "index's third key column: it is what keeps the cohort term in the "
+            "pathkeys beside the ScalarArrayOp, so "
+            "jobs_unrouted_round_robin_probe_idx serves the order without a sort"
         )
         # The admission LIMIT carries the queue-cap headroom fold:
         # least(pac.residual, queue_cap_headroom) * $5, NULL

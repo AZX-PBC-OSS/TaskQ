@@ -2210,7 +2210,8 @@ async def _enqueue_batch_fast(
     # result_expires_at from the server clock inside the same transaction ,
     # never from this process's Python clock. Every row lands as
     # COPY_ENQUEUE_STATUS so the INSERT trigger stays silent; the fixup
-    # wakes the fleet itself, once, only if it made any row runnable.
+    # wakes each distinct queue that received a runnable row, once, and
+    # nobody when it made no row runnable.
     # Same per-item annotation as _enqueue_batch's build loop (including
     # the index_base shift): the COPY record tuples are serialized here,
     # before any statement is issued, so a NUL-bearing item rejects the

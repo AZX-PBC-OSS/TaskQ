@@ -2788,12 +2788,17 @@ raises, so nothing points you at the call site; audit for them explicitly.
   payload and woke every worker's producer; it now names the row's queue
   (migration `01.00.16_01`, applied automatically), and a worker's listener
   wakes its producer only when the payload names a queue the worker serves.
-  An EMPTY payload wakes every subscriber unfiltered (the COPY fixup's bulk
-  wake, or an older trigger still live in a rolling deploy). A filtered wake
-  never drops work: the worker's jittered fallback poll stays authoritative,
-  so the worst case for a dropped wake is one poll interval of added
-  latency. External code that LISTENs on the wake channel and parses
-  payloads (nothing in TaskQ does) sees the new payload shape.
+  The COPY bulk path (`enqueue_batch_fast_fixup`) now follows the same
+  contract: instead of emitting an empty payload, it emits one queue-named
+  payload per distinct newly pending queue (and nothing when all imported
+  rows remain scheduled). An EMPTY payload still wakes every subscriber
+  unfiltered (from lock-expiry reclaim, admin retry, a manual wake, the
+  reconnect backfill, or an older trigger still live in a rolling deploy). A
+  filtered wake never drops work: the worker's jittered fallback poll stays
+  authoritative, so the worst case for a dropped wake is one poll interval of
+  added latency. External code that LISTENs on the wake channel and parses
+  payloads (nothing in TaskQ does) sees queue-named payloads for both
+  trigger inserts and COPY batches instead of `''`.
 
 * **`ctx.progress()` coalesces Redis publishes: at most one publish per job
   is in flight at a time.** Every call used to fire its own background

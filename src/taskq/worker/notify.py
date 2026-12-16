@@ -119,6 +119,40 @@ _notify_payload_parse_failed_counter = _meter.create_counter(
     unit="1",
 )
 
+# Dead-connection, server-intervention, and socket/timeout errors a
+# best-effort UNLISTEN on a dropped connection may raise and still be
+# treated as "the channel is gone, carry on".
+#
+# asyncpg exception hierarchy:
+#   - ConnectionDoesNotExistError derives from PostgresConnectionError
+#   - AdminShutdownError and QueryCanceledError derive from
+#     OperatorInterventionError (not PostgresConnectionError)
+#   - TimeoutError derives from OSError, so OSError covers both
+#
+# asyncio.CancelledError is a BaseException outside this tuple, so
+# cancellation still propagates. Programming errors (ValueError, TypeError,
+# AttributeError) and RuntimeError (including ForkedInheritedProcessError)
+# are excluded from recovery so driver/seam breakage and fail-closed fork
+# refusals propagate loudly instead of hiding behind a reconnect.
+_RECOVERY_UNLISTEN_ERRORS: tuple[type[BaseException], ...] = (
+    asyncpg.InterfaceError,
+    asyncpg.InternalClientError,
+    asyncpg.PostgresConnectionError,
+    asyncpg.AdminShutdownError,
+    asyncpg.QueryCanceledError,
+    OSError,
+)
+
+# Shutdown teardown extends the recovery set with RuntimeError and
+# AttributeError for mid-reconnect races and optional deps.notify_conn
+# teardown (for example _close_notify_conn clearing deps.notify_conn to None
+# while the listener unwinds).
+_SHUTDOWN_UNLISTEN_ERRORS: tuple[type[BaseException], ...] = (
+    *_RECOVERY_UNLISTEN_ERRORS,
+    RuntimeError,
+    AttributeError,
+)
+
 _active_listeners: set[PostgresBackend] = set()
 _connected_lookup: dict[PostgresBackend, bool] = {}
 
@@ -176,6 +210,31 @@ _connected_gauge = _meter.create_observable_gauge(
 # -- Internal helpers ----------------------------------------------------
 
 
+def _parse_notify_json_object(payload: str, channel: str) -> dict[str, object] | None:
+    """Decode a NOTIFY payload into the JSON envelope's object form.
+
+    Returns None for an empty payload without counting it as a failure.
+    Malformed text and valid non-object JSON (``null``, a number, a string,
+    an array) also return None after counting the drop once and logging the
+    payload's head once. A reader that gets None must drop the notification:
+    a foreign writer on a channel TaskQ does not exclusively own may send any bytes,
+    and none of them may raise inside the sync callback asyncpg invokes
+    from its protocol loop.
+    """
+    if not payload:
+        return None
+    decoded: object
+    try:
+        decoded = json_loads(payload)
+    except Exception:  # Why: the payload comes from a channel any writer can reach; every decode failure is a drop with its counter, never a crash in asyncpg's protocol callback.
+        decoded = None
+    if isinstance(decoded, dict):
+        return cast("dict[str, object]", decoded)
+    _notify_payload_parse_failed_counter.add(1)
+    logger.debug("notify-payload-parse-failed", channel=channel, payload=payload[:200])
+    return None
+
+
 def _make_callback(
     backend: PostgresBackend,
 ) -> Callable[[asyncpg.Connection, int, str, str], None]:
@@ -185,15 +244,18 @@ def _make_callback(
     ``backend._wake_subscribers``, and calls ``event.set()`` on each
     subscriber the notification can serve.
 
-    Payload filtering: insert triggers and scheduled promotions carry the
-    row's routing queue as the NOTIFY payload, and each subscriber records
-    the queue set it claims, so a worker wakes only for work it can claim
-    (without the filter, a 50-worker fleet answers every event with a full
-    claim round per worker). An EMPTY payload means "wake everything": it comes from
-    an older trigger still live in a rolling deploy, or from the COPY
-    fixup's bulk wake, and neither can be filtered safely. A subscriber
-    registered with ``queues=None`` (the default) keeps the
-    wake-everything contract.
+    Payload filtering: insert triggers, scheduled promotions, and the COPY
+    batch fixup carry the row's routing queue as the NOTIFY payload, and
+    each subscriber records the queue set it claims, so a worker wakes only
+    for work it can claim (without the filter, a 50-worker fleet answers
+    every event with a full claim round per worker). An EMPTY payload means
+    "wake everything": it comes from lock-expiry reclaim (``_sweeps.py``)
+    or admin retry (``postgres.py::_retry_job``), where re-pended rows
+    follow the actor's current assignment rather than a retained queue
+    label, or from an older producer or trigger in a rolling deploy, a
+    manual wake, or a reconnect backfill's simulated wake, and none can be
+    filtered safely. A subscriber registered with ``queues=None`` (the
+    default) keeps the wake-everything contract.
     """
 
     def _on_notify(
@@ -300,8 +362,9 @@ def _make_events_callback(
     Payload is a JSON object with a ``"type"`` discriminator.  Currently
     only ``"cancel"`` is handled.  The ``"worker_id"`` field is checked
     against this worker's ID; non-matching events are silently dropped -
-    the heartbeat poll remains authoritative.  Unparseable payloads (e.g.
-    empty reconnect-triggers) are silently ignored.
+    the heartbeat poll remains authoritative.  A payload that does not
+    decode to a JSON object is dropped with one parse-failure count, and
+    an empty payload is dropped uncounted.
     """
     worker_id_str = str(worker_id)
 
@@ -312,13 +375,8 @@ def _make_events_callback(
         payload: str,
     ) -> None:
         _notify_received_counter.add(1)
-        if not payload:
-            return
-        try:
-            msg: dict[str, object] = json_loads(payload)
-        except Exception:  # Why: a malformed payload on a channel TaskQ does not exclusively own must be dropped with its counter, never crash the sync callback asyncpg invokes.
-            _notify_payload_parse_failed_counter.add(1)
-            logger.debug("notify-payload-parse-failed", channel=channel, payload=payload[:200])
+        msg = _parse_notify_json_object(payload, channel)
+        if msg is None:
             return
         if msg.get("type") != "cancel":
             return
@@ -346,7 +404,9 @@ def _make_worker_events_callback(
 
     This channel is subscribed by only one worker, so no worker_id
     filtering is needed.  The ``"type"`` discriminator is still parsed so
-    future event types can be routed here without a channel rename.
+    future event types can be routed here without a channel rename, and
+    the JSON-object validation is the same drop-with-its-counter contract
+    the fleet-wide callback applies.
     """
 
     def _on_worker_event(
@@ -356,15 +416,8 @@ def _make_worker_events_callback(
         payload: str,
     ) -> None:
         _notify_received_counter.add(1)
-        if not payload:
-            return
-        try:
-            msg: dict[str, object] = json_loads(payload)
-        except (
-            Exception
-        ):  # Why: same drop-with-its-counter contract as the fleet-wide callback above.
-            _notify_payload_parse_failed_counter.add(1)
-            logger.debug("notify-payload-parse-failed", channel=channel, payload=payload[:200])
+        msg = _parse_notify_json_object(payload, channel)
+        if msg is None:
             return
         if msg.get("type") != "cancel":
             return
@@ -395,10 +448,12 @@ def _make_leader_wake_callback(
     election loop, the same payload-kind discipline the events callback
     applies:
 
-    - an empty payload (an unparseable foreign NOTIFY, or a reconnect
-      wake aimed at the dispatch channel),
-    - a payload of any other ``"type"`` (future events may share the
-      channel without a rename),
+    - an empty payload, dropped uncounted, or a payload that does not
+      decode to a JSON object (a foreign writer's malformed text, ``null``,
+      a number, a string, an array), dropped with one parse-failure count
+      and one truncated log without raising into asyncpg's protocol loop,
+    - a valid object of any other ``"type"`` (future events may share the
+      channel without a rename), dropped uncounted,
     - this worker's own echo: the resigner hears its own broadcast and
       must not wake itself (a pod that just handed the row back must not
       immediately re-win it, and an unassumable holder that hands back
@@ -423,23 +478,13 @@ def _make_leader_wake_callback(
         payload: str,
     ) -> None:
         _notify_received_counter.add(1)
-        if not payload:
+        msg = _parse_notify_json_object(payload, channel)
+        if msg is None:
             return
-        try:
-            msg: object = json_loads(payload)
-        except Exception:
-            logger.debug("notify-payload-parse-failed", channel=channel, payload=payload[:200])
-            return
-        if not isinstance(msg, dict):
-            # Valid JSON of the wrong shape (a list, a scalar): the same
-            # wrong-schema drop as a parse failure, never a crash in a
-            # callback asyncpg invokes inside the protocol.
-            logger.debug("notify-payload-parse-failed", channel=channel, payload=payload[:200])
-            return
-        payload_kind: object = cast("dict[str, object]", msg).get("type")
+        payload_kind: object = msg.get("type")
         if payload_kind != LEADER_RESIGNED_EVENT:
             return
-        if str(cast("dict[str, object]", msg).get("worker_id", "")) == worker_id_str:
+        if str(msg.get("worker_id", "")) == worker_id_str:
             logger.debug(
                 "leader_wake_own_echo_dropped",
                 kind="leader_wake_own_echo_dropped",
@@ -454,7 +499,7 @@ def _make_leader_wake_callback(
             kind="leader_wake_received",
             channel=channel,
             pid=pid,
-            resigned_worker_id=str(cast("dict[str, object]", msg).get("worker_id") or ""),
+            resigned_worker_id=str(msg.get("worker_id") or ""),
         )
 
     return _on_leader_wake
@@ -696,13 +741,15 @@ async def _recover_notify_conn(
     )
     for entry in channels:
         channel, on_notify = entry.channel, entry.callback
-        # Why bounded + TimeoutError suppressed: the unlisten is a
-        # best-effort network round trip on a conn already judged
-        # dead, unbounded, a wedged conn parks the health check's
-        # reconnect path forever. notify_listener_setup_timeout is
-        # the loop family's existing execute bound; a timeout is
-        # another suppressed failure, not a crash.
-        with contextlib.suppress(asyncpg.InterfaceError, TimeoutError):
+        # Why bounded + suppressed: the unlisten is a best-effort network
+        # round trip on a conn already judged dead; unbounded, a wedged conn
+        # parks the health check's reconnect path forever.
+        # notify_listener_setup_timeout is the loop family's existing execute
+        # bound, and _RECOVERY_UNLISTEN_ERRORS suppresses only dead-connection,
+        # server-intervention, and socket/timeout errors so RuntimeError
+        # (including ForkedInheritedProcessError) and AttributeError still
+        # propagate loudly.
+        with contextlib.suppress(*_RECOVERY_UNLISTEN_ERRORS):
             await asyncio.wait_for(
                 conn.remove_listener(channel, on_notify),  # pyright: ignore[reportArgumentType]  # Why: stubs over-narrow callback type; runtime accepts sync callbacks
                 timeout=float(deps.settings.notify_listener_setup_timeout),
@@ -960,21 +1007,15 @@ async def notify_listener_loop(
         try:
             for entry in channels:
                 channel, on_notify_callback = entry.channel, entry.callback
-                # Why bounded + TimeoutError suppressed: the teardown unlisten
-                # is a best-effort network round trip, unbounded, a wedged
-                # notify conn stalls the listener's shutdown past every
-                # shutdown budget and the ShutdownWatchdog force-exits the
-                # process for it. notify_listener_setup_timeout is the loop
-                # family's existing execute bound; a timeout is another
-                # suppressed failure, not a crash.
-                with contextlib.suppress(
-                    asyncpg.InterfaceError,
-                    RuntimeError,
-                    AttributeError,
-                    TimeoutError,
-                    asyncpg.QueryCanceledError,  # Why: the shutdown unlisten is best-effort on a conn being dropped; a server cancel or role-level statement_timeout racing it must not escape this finally - a raise here would replace the in-flight shutdown exception and read as a listener crash instead of a suppressed teardown round trip.
-                    OSError,  # Why: same best-effort contract, the socket can die mid-unlisten (the conn-loss family the teardown close already owns).
-                ):
+                # Why bounded + suppressed: the teardown unlisten is a
+                # best-effort network round trip, unbounded, a wedged notify
+                # conn stalls the listener's shutdown past every shutdown
+                # budget and the ShutdownWatchdog force-exits the process for
+                # it. notify_listener_setup_timeout is the loop family's
+                # existing execute bound, and _SHUTDOWN_UNLISTEN_ERRORS covers
+                # dead-connection, socket/timeout, and shutdown-race shapes;
+                # anything outside it still propagates.
+                with contextlib.suppress(*_SHUTDOWN_UNLISTEN_ERRORS):
                     await asyncio.wait_for(
                         deps.notify_conn.remove_listener(channel, on_notify_callback),  # pyright: ignore[reportArgumentType, reportOptionalMemberAccess]  # Why: stubs over-narrow callback type; notify_conn is non-None after open_worker_deps
                         timeout=float(deps.settings.notify_listener_setup_timeout),

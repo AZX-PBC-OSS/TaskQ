@@ -1448,12 +1448,23 @@ def _schedule_restart(
     retry forever at monitor-tick cadence. Must be called with
     ``child.restart_lock`` held.
 
+    While a respawn task is still active (backoff sleep or spawn in
+    flight) this returns ``None`` untouched: the exit path clears the
+    process slot before its replacement exists, so every 0.5 s monitor
+    tick would otherwise re-enter here as ``spawn_failed`` and burn a
+    burst token, multiply backoff, and log a spurious schedule per tick
+    during a single normal restart backoff. When the respawn task
+    finishes having failed to spawn, it is ``done()`` and real retries
+    resume through the ordinary budget below.
+
     Returns the delay to sleep before the spawn attempt, or ``None`` if
-    the burst budget is exhausted and no restart is permitted. Budget
-    exhaustion latches ``gave_up``, the caller must not schedule this
-    child again (the monitor skips given-up children), so the critical
-    fires exactly once per child.
+    a respawn is already in flight or the burst budget is exhausted and
+    no restart is permitted. Budget exhaustion latches ``gave_up``, the
+    caller must not schedule this child again (the monitor skips
+    given-up children), so the critical fires exactly once per child.
     """
+    if child.respawn_task is not None and not child.respawn_task.done():
+        return None
     if not _prune_burst(child, scfg):
         child.gave_up = True
         logger.critical(

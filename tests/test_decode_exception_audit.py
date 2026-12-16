@@ -533,22 +533,10 @@ class _BackendStub:
         self._wake_subscribers: list[asyncio.Event] = []
 
 
-@pytest.fixture()
-def _notify_counter(monkeypatch: pytest.MonkeyPatch) -> list[int]:
-    calls = [0]
-
-    class _Counting:
-        def add(self, amount: int, **_kw: object) -> None:
-            calls[0] += amount
-
-    monkeypatch.setattr(notify_mod, "_notify_payload_parse_failed_counter", _Counting())
-    return calls
-
-
 @pytest.mark.parametrize("callback_name", ["_make_events_callback", "_make_worker_events_callback"])
 def test_notify_hostile_payload_drops_with_its_counter(
     callback_name: str,
-    _notify_counter: list[int],
+    notify_parse_failed_count: list[int],
 ) -> None:
     """A payload that is not the cancel envelope (binary garbage, hostile
     deep nest) is dropped, the drop is counted, and the sync callback
@@ -562,13 +550,13 @@ def test_notify_hostile_payload_drops_with_its_counter(
     )
     for hostile in ("not-json{{{", "\xff\xfe binary", '{"type":', "[" * 10_000):
         cb(None, 0, "channel", hostile)  # pyright: ignore[reportArgumentType]  # Why: asyncpg passes a real Connection at runtime; the callback never touches it on this path.
-    assert _notify_counter[0] == 4, (
+    assert notify_parse_failed_count[0] == 4, (
         "every dropped payload must increment taskq.notify.payload_parse_failed"
     )
     assert backend._cancel_subscribers == []
 
 
-def test_notify_valid_cancel_payload_still_wakes(_notify_counter: list[int]) -> None:
+def test_notify_valid_cancel_payload_still_wakes(notify_parse_failed_count: list[int]) -> None:
     """The counter counts only DROPS: a well-formed cancel envelope still
     wakes the subscribers and does not touch the parse-failed counter."""
     from taskq._json import dumps_str
@@ -580,7 +568,7 @@ def test_notify_valid_cancel_payload_still_wakes(_notify_counter: list[int]) -> 
     payload = dumps_str({"type": "cancel", "job_id": "x", "worker_id": str(_WORKER_ID)})
     cb(None, 0, "channel", payload)  # pyright: ignore[reportArgumentType]  # Why: duck-typed backend/connection, see above.
     assert event.is_set()
-    assert _notify_counter[0] == 0
+    assert notify_parse_failed_count[0] == 0
 
 
 # ── the aad JWT claim decode: depth-bounded, no recursion escape ──────

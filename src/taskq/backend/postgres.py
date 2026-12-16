@@ -2391,9 +2391,12 @@ class PostgresBackend:
 
         ``queues=None`` (or an empty set) wakes on every notification, the
         historical contract. A queue set wakes when the payload's routing
-        queue (from an insert trigger or scheduled promotion) is served by
-        this subscriber, or when the payload is empty (an older trigger
-        still in a rolling deploy, or the COPY fixup's bulk wake).
+        queue (from an insert trigger, a scheduled promotion, or the COPY
+        batch fixup) is served by this subscriber, or when the payload is
+        empty (lock-expiry reclaim and admin retry, where re-pended rows
+        follow the actor's current assignment rather than a retained queue
+        label, an older producer or trigger in a rolling deploy, a manual
+        wake, or a reconnect backfill's simulated wake).
 
         Returns a :class:`~taskq.queue_capacity.QueueWakeSignal` (an
         ``asyncio.Event`` subclass) so budgeted dispatchers can distinguish
