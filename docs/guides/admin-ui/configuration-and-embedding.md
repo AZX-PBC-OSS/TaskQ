@@ -165,9 +165,7 @@ bundle = create_router(
     auth_dependency=require_operator,
     base_path="/admin",
     backend=None,
-    actor_fire_policies={
-        name: project_actor_fire_policy(ref) for name, ref in actors.items()
-    },
+    actor_fire_policies={name: project_actor_fire_policy(ref) for name, ref in actors.items()},
     include_in_schema=False,
     redirect_bare_prefix=False,
 )

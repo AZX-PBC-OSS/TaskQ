@@ -9,8 +9,14 @@ the process environment, and defaults.
 ## How to read this page
 
 - **Environment Variable** is the name you export or put in a `.env` file.
-- **Field** is the same setting in `TaskQSettings` field spelling, which is the
-  name `load_with_overrides({"field": value})` takes.
+- **Field** is the setting's name on the class that owns it. Most rows are
+  worker settings: `WorkerSettings` subclasses `TaskQSettings` and owns the
+  worker-only leaves, so load those with
+  `WorkerSettings.load_with_overrides({"field": value})`. A leaf that lives on
+  `TaskQSettings` loads through `TaskQSettings.load_with_overrides(...)` too.
+  The 21 SSO rows belong to the separate `OIDCSettings` and `SAMLSettings`
+  models: read them as `settings.oidc.field` and `settings.saml.field`, and
+  see [SSO](../sso.md).
 - **Default** is the shipped value. `unset` means there is no value until you
   provide one, and `empty` means an empty string.
 - **Bounds / Notes** holds the fixed limits and the related settings a value
@@ -24,7 +30,8 @@ conflicts at once.
 
 ## Client and worker scope
 
-`TaskQ`, `JobsClient`, and `ActorsClient` read 24 settings and ignore the rest:
+Twenty-four settings make up the field allowlist of a `TaskQ(settings={...})`
+mapping:
 
 - connection source: `pg_dsn`, `pg_dsn_direct`, `pg_dsn_pooled`, `schema_name`
 - Redis: `redis_url`, `redis_protocol`
@@ -38,16 +45,36 @@ conflicts at once.
 - client behaviour: `idempotency_key_max_bytes`, `queues_strict`,
   `schedule_drain_statement_timeout_ms`, `admin_worker_liveness_seconds`
 
-Two consequences follow from that list:
+A mapping that names anything else fails at construction, so a typo is caught
+before a connection opens. The same list bounds what an environment-only
+client reads, but each client takes its configuration differently:
 
-- A mapping passed as `TaskQ(settings={...})` is refused when it names a
-  setting outside the list, so a typo fails at construction.
-- The client resolves only its own values, so a malformed `TASKQ_ADMIN_PORT`
-  cannot break an embedder's `TaskQ(...)` call.
+- **`TaskQ()` with no arguments** resolves the pool, TLS, lock-budget, and
+  client-behaviour fields above, plus `TASKQ_SCHEMA_NAME`, from the process
+  environment and the `.env` cascade. It does not read `TASKQ_PG_DSN`,
+  `TASKQ_PG_DSN_DIRECT`, or `TASKQ_PG_DSN_POOLED`: pass `dsn=`, `pool=`, or
+  `pool_factory=`, or construction raises
+  `ValueError: TaskQ requires one of 'dsn', 'pool' or 'pool_factory'`.
+  `TASKQ_REDIS_URL` is read only when a `redis_provider` supplies the broker;
+  pass `redis_url=` or `redis_client=` otherwise. A malformed unrelated
+  variable such as `TASKQ_ADMIN_PORT` cannot fail this path.
+- **`TaskQ(settings={...})`** checks the mapping against the 24 names and
+  raises `ValueError` for an unsupported field.
+- **`JobsClient(backend, settings=...)`** takes a whole `TaskQSettings` and
+  reads the client fields it needs from it, including
+  `idempotency_key_max_bytes`, `queues_strict`, `schema_name`, `redis_url`,
+  `redis_protocol`, and `admin_worker_liveness_seconds`. It applies no
+  24-field allowlist.
+- **`ActorsClient(pool, schema="taskq")`** takes an already-open pool and a
+  schema name. It accepts no settings object and reads no variable.
 
-Everything else is read by the worker, the CLI, the admin UI, the workgroup
-supervisor, or a migrations command. The worker still validates every setting
-it loads, including the admin ones, but it takes no action on them.
+The remaining settings belong to the worker, the CLI, the admin UI, the
+workgroup supervisor, or a migrations command. Three belong to the example
+trigger app: `TASKQ_EXAMPLE_HOST` and `TASKQ_EXAMPLE_PORT` set its bind
+address in `examples/docker-compose.yml` and `examples/.env.example`, and
+`TASKQ_ADMIN_URL` builds the redirect URLs `examples/app.py` returns. The
+worker still validates every setting it loads, including the admin ones, but
+it takes no action on them.
 
 ## Core and PostgreSQL
 
@@ -147,9 +174,9 @@ query, the wake-up channel, and the admission locks on the enqueue path.
 | `TASKQ_CLAIM_CURSOR_RESET_SECONDS` | `claim_cursor_reset_seconds` | float | `0.0` | `0` to `86400`, seconds; `0` disables | Keeps a per-queue high-water mark of claimed job IDs and bounds the claim query at it, then forgets the mark at this interval (jittered by 50 percent). Rows below the mark stay invisible until the reset, so leave it off unless your claim plans are measurably slow. |
 | `TASKQ_DISPATCH_SCOPE_BY_HOME_QUEUE` | `dispatch_scope_by_home_queue` | bool | `false` | deprecated, no effect | Accepted so older configurations keep loading. Dispatch routes by assignment now. |
 | `TASKQ_QUEUE_CAP_REFRESH_INTERVAL` | `queue_cap_refresh_interval` | float | `30.0` | `>= 1.0`, seconds | Fallback cadence for refreshing a queue's live `max_concurrent` value. |
-| `TASKQ_MAX_PENDING_LOCK_TIMEOUT_MS` | `max_pending_lock_timeout_ms` | float | `5000.0` | `> 0`, milliseconds; `0` removes the server-side lock timeout | Wait for the max-pending advisory lock on one enqueue. |
-| `TASKQ_UNIQUE_FOR_LOCK_TIMEOUT_MS` | `unique_for_lock_timeout_ms` | float | `5000.0` | `> 0`, milliseconds; `0` removes the server-side lock timeout | Wait for the `unique_for` single-flight lock on one enqueue. |
-| `TASKQ_IDEMPOTENCY_LOCK_TIMEOUT_MS` | `idempotency_lock_timeout_ms` | float | `5000.0` | `> 0`, milliseconds; `0` removes the server-side lock timeout | Wait when another uncommitted transaction holds the same idempotency key. |
+| `TASKQ_MAX_PENDING_LOCK_TIMEOUT_MS` | `max_pending_lock_timeout_ms` | float | `5000.0` | finite; milliseconds; `0` or less waits indefinitely server-side | Wait for the max-pending advisory lock on one enqueue. |
+| `TASKQ_UNIQUE_FOR_LOCK_TIMEOUT_MS` | `unique_for_lock_timeout_ms` | float | `5000.0` | finite; milliseconds; `0` or less waits indefinitely server-side | Wait for the `unique_for` single-flight lock on one enqueue. |
+| `TASKQ_IDEMPOTENCY_LOCK_TIMEOUT_MS` | `idempotency_lock_timeout_ms` | float | `5000.0` | finite; milliseconds; `0` or less waits indefinitely server-side | Wait when another uncommitted transaction holds the same idempotency key. |
 | `TASKQ_IDEMPOTENCY_KEY_MAX_BYTES` | `idempotency_key_max_bytes` | int | `1024` | `1` to `1300`, UTF-8 bytes | Longest idempotency key and scope accepted. The bound matches the composite unique index. |
 | `TASKQ_MAX_RETRY_BACKOFF` | `max_retry_backoff` | duration | `24h` | positive | Ceiling on any single retry delay, applied on top of an actor's own retry cap. |
 | `TASKQ_DEFAULT_START_TO_CLOSE` | `default_start_to_close` | duration | unset | positive | Per-attempt execution timeout used when neither the enqueue call nor the actor declares one. |
@@ -216,7 +243,7 @@ restarts a stuck worker.
 | `TASKQ_HEALTH_PG_PING_TIMEOUT` | `health_pg_ping_timeout` | float | `0.2` | `>= 0.0`, seconds | Time the readiness ping waits for a dispatcher connection. |
 | `TASKQ_HEALTH_TASKS_ENABLED` | `health_tasks_enabled` | bool | `false` | | Exposes `/tasks`, which dumps every asyncio task and its stack, on the Unix socket. |
 | `TASKQ_HEALTH_TOKEN` | `health_token` | secret | empty | | Bearer token for the health and metrics routes and for the supervisor's aggregate health listener. When set, those routes require it. |
-| `TASKQ_HEALTH_REQUIRE_TOKEN` | `health_require_token` | bool | `true` | | Fails closed when no token is set outside a development environment. |
+| `TASKQ_HEALTH_REQUIRE_TOKEN` | `health_require_token` | bool | `true` | checked by `taskq ui serve` and the workgroup supervisor only | Fails closed at startup when `TASKQ_HEALTH_TOKEN` is empty outside a development environment. A standalone worker's health and metrics listeners, and a workgroup child's, never check it, so leave `TASKQ_HEALTH_PORT` and `TASKQ_METRICS_PORT` unset or protect them with network policy. |
 | `TASKQ_METRICS_PORT` | `metrics_port` | int | unset | `1` to `65535`; unset means no listener | Port for the worker's own Prometheus scrape listener. |
 | `TASKQ_METRICS_HOST` | `metrics_host` | str | unset | | Bind address for the Prometheus listener alone, overriding `TASKQ_HEALTH_HOST` so scrapes and health checks can sit on different interfaces. |
 | `TASKQ_WATCHDOG_ENABLED` | `watchdog_enabled` | bool | `true` | | Master switch for the in-worker detectors: shutdown deadline, stale loop ticks, sibling contract, and event-loop lag. |
@@ -254,7 +281,7 @@ These settings set their cadence and their batch sizes.
 | `TASKQ_PRUNE_SCHEDULE_UTC` | `prune_schedule_utc` | str | `03:00` | `HH:MM` in UTC | Daily time for the prune sweep. Ignored when `TASKQ_PRUNE_CRON_EXPR` is set. |
 | `TASKQ_PRUNE_CRON_EXPR` | `prune_cron_expr` | str | unset | five-field cron expression | Prune schedule. Takes precedence over `TASKQ_PRUNE_SCHEDULE_UTC`. |
 | `TASKQ_PRUNE_BATCH_SIZE` | `prune_batch_size` | int | `10000` | `>= 1` | Rows deleted per batch. |
-| `TASKQ_PRUNE_RETENTION_PERIOD` | `prune_retention_period` | duration | `30d` | non-negative | Fallback retention for terminal statuses that have no setting of their own. |
+| `TASKQ_PRUNE_RETENTION_PERIOD` | `prune_retention_period` | duration | `30d` | non-negative; currently inert | Reserved as a global fallback for terminal statuses with no setting of their own. The prune reads the four per-status fields below, which already cover every terminal status, so setting this value changes nothing today. Size `TASKQ_PRUNE_RETENTION_SUCCEEDED`, `_FAILED`, `_CANCELLED`, and `_ABANDONED` instead. |
 | `TASKQ_PRUNE_RETENTION_SUCCEEDED` | `prune_retention_succeeded` | duration | `30d` | non-negative; `0` archives at the next sweep | Time a succeeded job stays in the hot table before the prune moves it to the archive. |
 | `TASKQ_PRUNE_RETENTION_FAILED` | `prune_retention_failed` | duration | `90d` | non-negative; `0` archives at the next sweep | Time a failed job stays in the hot table before the prune moves it to the archive. |
 | `TASKQ_PRUNE_RETENTION_CANCELLED` | `prune_retention_cancelled` | duration | `30d` | non-negative; `0` archives at the next sweep | Time a cancelled job stays in the hot table before the prune moves it to the archive. |
@@ -262,7 +289,7 @@ These settings set their cadence and their batch sizes.
 | `TASKQ_ARCHIVE_RETENTION_PERIOD` | `archive_retention_period` | duration | `365d` | non-negative | How long archived jobs stay in the archive table before hard deletion. |
 | `TASKQ_ARCHIVE_EXPIRY_SCHEDULE_UTC` | `archive_expiry_schedule_utc` | str | `04:00` | `HH:MM` in UTC | Daily time for the archive expiry sweep. |
 | `TASKQ_ARCHIVE_EXPIRY_CRON_EXPR` | `archive_expiry_cron_expr` | str | unset | five-field cron expression | Archive expiry schedule. Takes precedence over `TASKQ_ARCHIVE_EXPIRY_SCHEDULE_UTC`. |
-| `TASKQ_TIMESCALEDB_HYPERTABLES` | `timescaledb_hypertables` | bool | `false` | | Uses TimescaleDB hypertables for the retention tables and lets Timescale manage their retention policies. |
+| `TASKQ_TIMESCALEDB_HYPERTABLES` | `timescaledb_hypertables` | bool | `false` | read by `taskq migrate up` only; the worker and client never consult it | Converts the retention tables to TimescaleDB hypertables at deploy time and, on a server with the Timescale License, registers retention and compression policies. An Apache-licensed server converts the tables and registers no policies. Row-level sweeps keep running above the policy floor. See [TimescaleDB](../timescaledb.md). |
 
 ## Dead-Letter Queue
 
@@ -293,8 +320,8 @@ on and decide how long its rows are kept.
 | Environment Variable | Field | Type | Default | Bounds / Notes | Description |
 |---|---|---|---|---|---|
 | `TASKQ_WORKFLOWS_ENABLED` | `workflows_enabled` | bool | `true` | | Runs the workflow sweeps, the progress and hold samplers, and the emit drain on this worker, and keeps it eligible to execute workflow bodies. |
-| `TASKQ_WORKFLOW_OUTBOX_RETENTION_PERIOD` | `workflow_outbox_retention_period` | duration | `1d` | non-negative | Age at which a delivered outbox row is deleted. The row has already been consumed, so deleting it loses no work. |
-| `TASKQ_WORKFLOW_STEP_CACHE_SWEEP_PERIOD` | `workflow_step_cache_sweep_period` | duration | `1h` | non-negative | How often the leader deletes expired rows from the cross-run step cache. Lookups already refuse expired rows; this removes them. |
+| `TASKQ_WORKFLOW_OUTBOX_RETENTION_PERIOD` | `workflow_outbox_retention_period` | duration | `1d` | non-negative; `0` disables the sweep | Age at which a delivered outbox row is deleted. The row has already been consumed, so deleting it loses no work. |
+| `TASKQ_WORKFLOW_STEP_CACHE_SWEEP_PERIOD` | `workflow_step_cache_sweep_period` | duration | `1h` | non-negative; `0` disables the sweep | How often the leader deletes expired rows from the cross-run step cache. Lookups already refuse expired rows; this removes them. |
 | `TASKQ_WORKFLOW_EDGE_RETENTION_PERIOD` | `workflow_edge_retention_period` | duration | `0` (disabled) | non-negative; `0` disables the sweep | Age past a terminal flow's finish at which its edge rows are deleted. |
 | `TASKQ_WORKFLOW_STEP_LEDGER_RETENTION_PERIOD` | `workflow_step_ledger_retention_period` | duration | `0` (disabled) | non-negative; `0` disables the sweep | Age past a terminal flow's finish at which its step ledger rows are deleted. This table grows fastest. |
 | `TASKQ_WORKFLOW_JOIN_FIRE_RETENTION_PERIOD` | `workflow_join_fire_retention_period` | duration | `0` (disabled) | non-negative; `0` disables the sweep | Age past a terminal flow's finish at which its join fire rows are deleted. A terminal flow can never re-fire. |
@@ -316,8 +343,8 @@ The admin UI has its own bind address, action switches, and safety gates.
 | `TASKQ_ADMIN_WORKER_LIVENESS_SECONDS` | `admin_worker_liveness_seconds` | int | `30` | `>= 1`, seconds | How recent a worker's `last_seen_at` must be for the worker to count as alive. It drives the admin orphan banner, the live worker gauge, and the leader's watchdog verdict. |
 | `TASKQ_ADMIN_ACTIONS_ENABLED` | `admin_actions_enabled` | bool | `false` | | Allows state-changing actions in the admin UI: run a schedule now, enable, disable, or skip a schedule, retry a job, cancel a job, pause or resume a queue, and set a queue's `max_concurrent` cap. |
 | `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET` | `admin_ui_allow_rate_limit_reset` | bool | `false` | | Shows the rate-limit reset button and serves the reset endpoint. |
-| `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` | `admin_ui_allow_dlq_redrive` | bool | `false` | | Shows the redrive controls and serves the redrive endpoints for dead letters. |
-| `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` | `admin_ui_allow_bulk_cancel` | bool | `false` | | Serves the bulk cancel review page and the write behind it. |
+| `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` | `admin_ui_allow_dlq_redrive` | bool | `false` | requires `TASKQ_ADMIN_ACTIONS_ENABLED` | Shows the redrive controls and serves the redrive endpoints for dead letters. Both switches must be true. |
+| `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` | `admin_ui_allow_bulk_cancel` | bool | `false` | requires `TASKQ_ADMIN_ACTIONS_ENABLED` | Serves the bulk cancel review page and the write behind it. Both switches must be true. |
 | `TASKQ_ADMIN_BULK_CANCEL_MAX` | `admin_bulk_cancel_max` | int | `500` | `1` to `10000` | Most jobs one bulk cancel may write. A larger target is refused with a 409 before anything is written. |
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `admin_ui_require_auth` | bool | `true` | | Fails closed when the router is mounted without an auth dependency outside a development environment. |
 | `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED` | `admin_ui_workflows_enabled` | bool | `true` | | Set it to false to serve no workflow surface: the Workflows tab, the workflow pages, the run API, and the hold feed all answer 404. |
@@ -344,8 +371,8 @@ is refused rather than truncated.
 ## OIDC and SAML SSO
 
 Single sign-on for the admin UI uses `TASKQ_OIDC_*` or `TASKQ_SAML_*`, selected
-by `TASKQ_SSO_BACKEND`. Install the matching extra: `taskq[oidc]` or
-`taskq[saml]`.
+by `TASKQ_SSO_BACKEND`. Install the matching extra: `taskq-py[oidc]` or
+`taskq-py[saml]`.
 
 | Environment Variable | Field | Type | Default | Bounds / Notes | Description |
 |---|---|---|---|---|---|

@@ -15,7 +15,7 @@ Asserted behavior is read from the library's public surfaces, not guessed:
   carrying the job's full accumulated state - the snapshot the endpoint
   reads from the ``jobs`` row's ``progress_state`` jsonb - and the stream
   closes with ``done`` (``web/progress.py``; docs/guides/progress.md,
-  "Reconnect semantics").
+  "Reconnect.").
 - Fanout: every subscriber on the global channel receives the identical
   event sequence; within a worker's lifetime no event's ``seq`` repeats and
   the terminal event strictly follows every event before it (the seq total
@@ -82,7 +82,7 @@ async def test_progress_persisted_to_pg(
     """A consumer resuming after completion observes the durable snapshot.
 
     Persistence is proven through the documented resume contract
-    (docs/guides/progress.md, "Reconnect semantics"): a client that
+    (docs/guides/progress.md, "Reconnect."): a client that
     reconnects with a cursor behind the durable snapshot receives exactly
     one catch-up terminal event - the accumulated state snapshot the
     endpoint reads from the ``jobs`` row - and the stream closes with

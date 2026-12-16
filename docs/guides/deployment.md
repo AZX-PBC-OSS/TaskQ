@@ -169,7 +169,7 @@ Choose the predicate:
 An uninitialized schema returns `is_ready=False`. Database and discovery errors
 propagate, so an unreadable ledger never reports healthy.
 
-```python no-exec - illustrative readiness check, needs a live connection
+```python
 import asyncpg
 
 from taskq.migrate import SchemaStatus, schema_status
@@ -187,7 +187,33 @@ async def check_schema_readiness(
 Wrap standalone calls in `asyncio.timeout(...)` when your check has no budget
 of its own. Checks registered through
 `taskq.worker.health.register_readiness_check` already get
-`TASKQ_HEALTH_READINESS_CHECK_TIMEOUT`.
+`TASKQ_HEALTH_READINESS_CHECK_TIMEOUT`:
+
+```python
+from taskq.worker.health import register_readiness_check
+
+
+async def ping_search_index() -> bool:
+    """Replace with your application's real dependency probe."""
+    return True
+
+
+async def search_index_reachable() -> str | None:
+    """Return None when healthy, or a reason string when not."""
+    if not await ping_search_index():
+        return "search index unreachable"
+    return None
+
+
+register_readiness_check("search_index", search_index_reachable)
+```
+
+Registered checks run on both transports and on `taskq health ready`. They fail
+closed: a check that returns a reason string, raises, or outruns
+`TASKQ_HEALTH_READINESS_CHECK_TIMEOUT` marks the worker unready and includes
+its reason in the `/ready` response. Call
+`unregister_readiness_check("search_index")` if you need to remove a check at
+runtime or in tests.
 
 ### DDL against a live fleet
 

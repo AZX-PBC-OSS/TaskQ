@@ -120,7 +120,6 @@ nav:
           - CLI: guides/cli.md
       - Testing:
           - Testing Guide: guides/testing.md
-          - Testing Patterns & Practices: examples/testing-patterns.md
           - Advanced Testing & Templates: guides/testing/advanced-testing.md
           - The Scenario Grounds: guides/scenario-grounds.md
   - Workflows:
@@ -198,9 +197,13 @@ nav:
 # Broken in-page anchors are a doc defect a reader hits by clicking, and MkDocs'
 # default level for them is ``info``, which ``--strict`` does not fail on. Raise
 # it to ``warn`` so the docs gate enforces the claim instead of asserting it.
+# A page present under ``docs/`` but missing from ``nav:`` likewise defaults to
+# ``info``, which would let a new page ship invisible; raise that too.
 validation:
   links:
     anchors: warn
+  nav:
+    omitted_files: warn
 
 extra:
   social:

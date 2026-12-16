@@ -61,6 +61,7 @@ Several fields use `0` as a sentinel, and the meaning differs by family:
 | statement cache lifetime | cache indefinitely |
 | lock-wait budgets (`*_LOCK_TIMEOUT_MS`) | wait indefinitely server-side |
 | deletion sweeps (`TASKQ_EVENT_RETENTION_PERIOD`, `TASKQ_KEYED_ROW_RECLAIM_PERIOD`, `TASKQ_DLQ_CLOSED_RETENTION_PERIOD`) | sweep disabled |
+| workflow retention sweeps (`TASKQ_WORKFLOW_OUTBOX_RETENTION_PERIOD`, `TASKQ_WORKFLOW_STEP_CACHE_SWEEP_PERIOD`) | sweep disabled |
 | prune and archive retention | archive or expire at the next sweep |
 | `TASKQ_HEALTH_PORT` | bind an ephemeral port; unset is the real "off" |
 
@@ -225,7 +226,7 @@ without it.
 | `TASKQ_HEALTH_HOST` | `0.0.0.0` | bind host for the TCP and metrics listeners |
 | `TASKQ_HEALTH_PORT` | none | TCP health listener; unset means none |
 | `TASKQ_HEALTH_TOKEN` | empty | bearer token for the admin and supervisor health routes |
-| `TASKQ_HEALTH_REQUIRE_TOKEN` | `true` | fail closed without a token outside dev |
+| `TASKQ_HEALTH_REQUIRE_TOKEN` | `true` | fail closed without a token outside dev, in `taskq ui serve` and the workgroup supervisor only |
 | `TASKQ_HEALTH_PG_PING_TIMEOUT` | `0.2` | readiness ping budget |
 | `TASKQ_HEALTH_TASKS_ENABLED` | `false` | privileged `/tasks` stack dump on the Unix socket |
 | `TASKQ_METRICS_PORT` | none | Prometheus scrape listener; off until set |
@@ -233,8 +234,10 @@ without it.
 | `TASKQ_LOG_LEVEL` | `INFO` | logger level |
 | `TASKQ_LOG_EVENTS_LEVEL` | `info` | operational event stream: `info`, `warning`, `off`, `debug` |
 
-The standalone worker metrics endpoint is unauthenticated. Bind it to the pod
-network with `TASKQ_METRICS_HOST` or network policy.
+The standalone worker's health and metrics listeners are unauthenticated:
+`TASKQ_HEALTH_REQUIRE_TOKEN` is enforced by `taskq ui serve` and the workgroup
+supervisor, not by a worker's own listeners. Leave `TASKQ_HEALTH_PORT` and
+`TASKQ_METRICS_PORT` unset, or reach them only over the pod network.
 
 ## Shutdown and until-idle
 
@@ -383,10 +386,29 @@ TASKQ_LOG_FORMAT=json
 
 ## Extending settings
 
-Subclass `TaskQSettings` or `WorkerSettings` to add application fields. New
-fields follow the same `TASKQ_` prefix and load through the same cascade. Do
-not read `os.environ` directly in application code; pass the loaded settings
-object where it is needed.
+Subclass `TaskQSettings` or `WorkerSettings` to add application fields. The
+subclass inherits the `TASKQ_` prefix, so a field named `stripe_api_key` loads
+from `TASKQ_STRIPE_API_KEY` through the same cascade:
+
+```python
+from dotenvmodel import Field
+
+from taskq.settings import WorkerSettings
+
+
+class AppSettings(WorkerSettings):
+    stripe_api_key: str = Field(description="Stripe secret key")
+    sentry_dsn: str | None = Field(default=None)
+
+
+settings = AppSettings.load_from_dict({"TASKQ_STRIPE_API_KEY": "sk_test_123"})
+print(settings.stripe_api_key, settings.sentry_dsn)
+```
+
+`AppSettings.load()` applies every `TASKQ_*` validation rule to the inherited
+fields. Additional fields follow dotenvmodel's own resolution and `.env`
+cascade. Do not read `os.environ` directly in application code; pass the loaded
+settings object where it is needed.
 
 ## Related documentation
 

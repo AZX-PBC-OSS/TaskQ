@@ -143,9 +143,7 @@ class Backend(Protocol):
         attempt: int | None = None,
         claim_epoch: int | None = None,
     ) -> bool: ...
-    async def poll_reclaim_events(
-        self, after_id: int, limit: int = 100
-    ) -> list[EventRow]: ...
+    async def poll_reclaim_events(self, after_id: int, limit: int = 100) -> list[EventRow]: ...
 ```
 
 Behavior worth knowing at this layer:

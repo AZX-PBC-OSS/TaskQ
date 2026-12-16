@@ -71,6 +71,7 @@ from pydantic import BaseModel
 from taskq.settings import TaskQSettings
 from taskq.workflows import (
     Done,
+    Expired,
     FlowRunner,
     HitlClient,
     Promise,
@@ -220,16 +221,19 @@ def _labeled_doc(item: Summary | Unreadable) -> str:
             assert_never(it)
 
 
-async def review_iteration(ctx: StepContext, carry: int) -> Done[str] | Refine[str]:
-    """Shapes 3+6 — the hold INSIDE the loop: the typed review pauses
-    the budget (the hold counts for nothing on wake); a reject refines
-    with the note; the walls are the cap + the budget, named."""
-    decision = await ctx.wait_signal(
+async def review_iteration(ctx: StepContext, carry: int) -> Done[str] | Refine[int]:
+    """Hold inside the loop: the typed review pauses the budget while waiting
+    for a decision, a reject refines, and an expired hold completes cleanly."""
+    outcome = await ctx.wait_signal(
         (ReviewDecision,), timeout_s=7 * 24 * 3600.0, reason="editorial review before publish"
     )
-    if decision.verdict == "approve":
-        return Done(decision.note)
-    return Refine(carry + 1)
+    match outcome:
+        case ReviewDecision() as decision:
+            if decision.verdict == "approve":
+                return Done(decision.note)
+            return Refine(carry + 1)
+        case Expired():
+            return Done("review expired")
 
 
 async def publish_body(
@@ -425,8 +429,8 @@ main_task = asyncio.run(main())
 
 **Run it live.** Start the example app (`examples/app.py`, with the graph wired
 in `examples/workflows.py`) to serve the same graph over HTTP with the run
-explorer attached. The docs test lane executes the fence below, and the fast
-lane compiles and validates the graph without containers.
+explorer attached. The docs test lane executes the fence above, and the example
+test suite compiles and validates the graph without containers.
 
 ---
 

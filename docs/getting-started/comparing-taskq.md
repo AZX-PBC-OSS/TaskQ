@@ -6,7 +6,7 @@ The comparisons reflect TaskQ 0.3.x and the public documentation of the other to
 
 ## What TaskQ is
 
-TaskQ is a Python 3.12+ library that stores jobs, queues, leases, retries, and workflow state in PostgreSQL. Producers insert rows; workers claim rows with a `FOR NO KEY UPDATE ... SKIP LOCKED` query; a heartbeat renews the lease; a maintenance leader reclaims work whose owner disappeared. There is no broker to deploy.
+TaskQ is a Python 3.12+ library that stores jobs, queues, leases, retries, and workflow state in PostgreSQL. Producers insert rows; workers claim rows with a `FOR UPDATE ... SKIP LOCKED` query; a heartbeat renews the lease; a maintenance leader reclaims work whose owner disappeared. There is no broker to deploy.
 
 The important consequences:
 
@@ -92,8 +92,7 @@ from taskq import actor
 
 
 @actor
-async def send_receipt(payload: ReceiptPayload) -> ReceiptResult:
-    ...
+async def send_receipt(payload: ReceiptPayload) -> ReceiptResult: ...
 
 
 handle = await tq.enqueue(send_receipt, ReceiptPayload(order_id="ord_101"))

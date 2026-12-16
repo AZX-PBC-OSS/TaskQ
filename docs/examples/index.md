@@ -18,8 +18,11 @@ Start here once you have a database and a worker running.
 | Page | What you get |
 |---|---|
 | [Developer recipes](developer-recipes.md) | Typed actors, batches, FastAPI streaming, rate limits, workflows, cron, and fast tests. |
+| [Usage patterns](usage-patterns.md) | Picking the unit of work, transactional enqueues, deduplication, tenant isolation, rate-limited APIs, and long-running jobs. |
+| [Testing patterns](testing-patterns.md) | Choosing a test tier, template-database tests, workflow tests, Admin UI tests, and DI overrides. |
 | [Document ingestion pipeline](doc-ingest.md) | A complete fan-out pipeline that extracts, enriches, and indexes documents. |
 | [Tutorial](../guides/tutorial.md) | The same core features assembled into a runnable application. |
+| [LedgerWatch adoption story](../guides/ledgerwatch-adoption.md) | A compliance service built on TaskQ workflows, with the full example and the lessons from the build. |
 
 ## Operating and managing TaskQ
 

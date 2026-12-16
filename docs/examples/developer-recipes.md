@@ -14,7 +14,7 @@ pip install "taskq-py[redis,fastapi,flows]"
 taskq migrate up
 ```
 
-See [Installation](../getting-started/installation.md) for the full setup and the environment variables that `TaskQ()` reads, including `TASKQ_PG_DSN`.
+See [Installation](../getting-started/installation.md) for the full setup and the environment variables that `TaskQSettings.load()` reads, including `TASKQ_PG_DSN`.
 
 ## 1. A typed actor, a typed handle, and the result
 
@@ -26,6 +26,7 @@ import asyncio
 from pydantic import BaseModel
 
 from taskq import JobHandle, RetryPolicy, TaskQ, actor
+from taskq.settings import TaskQSettings
 
 
 class ResizeRequest(BaseModel):
@@ -44,7 +45,7 @@ async def resize_image(payload: ResizeRequest) -> ResizeResult:
 
 
 async def main() -> None:
-    async with TaskQ() as tq:
+    async with TaskQ(settings=TaskQSettings.load()) as tq:
         handle: JobHandle[ResizeResult] = await tq.enqueue(
             resize_image,
             ResizeRequest(image_id="img-1", width=640),
@@ -59,7 +60,7 @@ asyncio.run(main())
 What to notice:
 
 - `resize_image` is an `ActorRef[ResizeRequest, ResizeResult]`. Passing it to `enqueue` is what ties the payload and result models to the handle.
-- `TaskQ()` with no arguments resolves its DSN from the environment. Pass `dsn=...` when you want to be explicit.
+- `TaskQ(settings=TaskQSettings.load())` reads `TASKQ_PG_DSN`, `TASKQ_SCHEMA_NAME`, and optional Redis settings from the environment. Pass `dsn=os.environ["TASKQ_PG_DSN"]` (or an existing `pool=`) when you want to supply the connection explicitly; calling `TaskQ()` with no connection source raises `ValueError`.
 - `handle.wait()` blocks until the job reaches a terminal state. It raises `JobFailed` for a failed job, `ResultUnavailable` when no result was stored, and `TimeoutError` when the timeout elapses.
 - The worker that imports `resize_image` must be running and configured for the actor's queue. A job enqueued for an actor that no worker declares stays parked and is reported by the stranded-jobs check.
 
@@ -233,6 +234,7 @@ from fastapi.responses import StreamingResponse
 from pydantic import BaseModel
 
 from taskq import JobContext, JobId, TaskQ, actor
+from taskq.settings import TaskQSettings
 
 
 class VideoRequest(BaseModel):
@@ -244,9 +246,7 @@ class VideoResult(BaseModel):
 
 
 @actor(queue="media")
-async def transcode_video(
-    payload: VideoRequest, ctx: JobContext[VideoRequest]
-) -> VideoResult:
+async def transcode_video(payload: VideoRequest, ctx: JobContext[VideoRequest]) -> VideoResult:
     chunks = 20
     for index in range(chunks):
         await asyncio.sleep(0.1)  # the real encoder call goes here
@@ -260,7 +260,7 @@ async def transcode_video(
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
-    tq = TaskQ()
+    tq = TaskQ(settings=TaskQSettings.load())
     await tq.open()
     app.state.tq = tq
     try:
@@ -313,7 +313,7 @@ What to notice:
 
 Declare the limits on the actor. TaskQ acquires them when a worker claims the job, so a denied job is rescheduled without consuming a worker slot or a retry attempt.
 
-```python no-exec - requires PostgreSQL, Redis, and a running worker
+```python
 from datetime import timedelta
 
 from pydantic import BaseModel
@@ -500,9 +500,7 @@ app = WorkflowApp()
     ),
 )
 def publish_docs() -> Promise[object]:
-    docs: Promise[list[str]] = step(
-        read_batch, Batch(doc_ids=["doc-1", "doc-2"]), key="batch"
-    )
+    docs: Promise[list[str]] = step(read_batch, Batch(doc_ids=["doc-1", "doc-2"]), key="batch")
     extracted: Promise[list[Extracted]] = map_source(docs, extract, on_failure="collect")
     approval: Promise[Approval] = step(review, extracted, key="review", gates=(REVIEW_GATE,))
     return build(step(publish, extracted, approval, key="publish"))
@@ -565,7 +563,7 @@ See [Workflows](../guides/workflows.md) for fan-out options, typing rules, timer
 
 Register a schedule with `cron()` at import time. The worker's maintenance leader fires it on the declared cadence and enqueues the named actor.
 
-```python no-exec - requires a migrated PostgreSQL database and a running worker
+```python
 from datetime import UTC, datetime
 
 import asyncpg
@@ -608,9 +606,7 @@ async def sync_orders(
             if inserted == "INSERT 0 0":
                 return SyncOutcome(ran=False)
 
-            await conn.execute(
-                "UPDATE orders SET synced_at = now() WHERE synced_at IS NULL"
-            )
+            await conn.execute("UPDATE orders SET synced_at = now() WHERE synced_at IS NULL")
     return SyncOutcome(ran=True)
 
 

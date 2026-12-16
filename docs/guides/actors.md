@@ -899,13 +899,13 @@ from taskq.retry import RetryPolicy
 
 @actor(
     retry=RetryPolicy(
-        kind="transient",        # "transient" | "indefinite" | "non_retryable"
-        max_attempts=5,          # ignored for kind="indefinite"
-        backoff="exponential",   # "exponential" | "linear" | "fixed"
+        kind="transient",  # "transient" | "indefinite" | "non_retryable"
+        max_attempts=5,  # ignored for kind="indefinite"
+        backoff="exponential",  # "exponential" | "linear" | "fixed"
         base=timedelta(seconds=10),
         cap=timedelta(hours=2),
         jitter=0.2,
-        time_budget=None,        # only used for kind="indefinite"
+        time_budget=None,  # only used for kind="indefinite"
     )
 )
 async def flaky_call(payload: CallPayload) -> CallResult: ...

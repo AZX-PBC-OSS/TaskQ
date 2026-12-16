@@ -100,17 +100,17 @@ items comes back as `BatchHandle[R]`, and a mixed batch comes back as
 from taskq import EnqueueItem
 
 EnqueueItem(
-    actor_ref=my_actor,        # ActorRef[P, R]
-    payload=MyPayload(...),    # validated against actor.payload_type
+    actor_ref=my_actor,  # ActorRef[P, R]
+    payload=MyPayload(...),  # validated against actor.payload_type
     scheduled_at=None,
     priority=None,
     fairness_key=None,
-    idempotency_key=None,      # at most 1024 UTF-8 bytes by default
+    idempotency_key=None,  # at most 1024 UTF-8 bytes by default
     idempotency_scope=None,
     identity_key=None,
     metadata={},
     tags=None,
-    start_to_close=None,       # per-attempt execution timeout
+    start_to_close=None,  # per-attempt execution timeout
 )
 ```
 
@@ -588,9 +588,9 @@ from taskq import BatchFilter
 
 BatchFilter(
     queue="notifications",  # str | None
-    active=True,            # bool | None: True is active, False is terminal
-    batch_id=batch_id,      # UUID | None
-    limit=50,               # int, default 100
+    active=True,  # bool | None: True is active, False is terminal
+    batch_id=batch_id,  # UUID | None
+    limit=50,  # int, default 100
 )
 ```
 

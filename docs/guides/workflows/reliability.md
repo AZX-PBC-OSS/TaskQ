@@ -583,7 +583,9 @@ async def import_rows(ctx: StepContext) -> dict[str, int]:
 
 @app.workflow(
     "tenant_import_report",
-    on_terminal=TerminalEffect(body=report, policy=ExecutionPolicy(actor="reports", queue="default")),
+    on_terminal=TerminalEffect(
+        body=report, policy=ExecutionPolicy(actor="reports", queue="default")
+    ),
 )
 def tenant_import_report() -> Promise[object]:
     return build(step(import_rows, key="import"))

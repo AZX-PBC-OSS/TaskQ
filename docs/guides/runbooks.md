@@ -65,8 +65,10 @@ age rather than depth because a deep queue that drains is healthy throughput.
    the cap beside the slots it is spending and a `draining` count for jobs
    still running above it. A draining count that never falls means those jobs
    are not finishing, not that the cap failed to apply.
-4. The queue should be paused: `taskq queues resume <queue>` restarts the
-   work. See [Pausing a queue](ops.md#pausing-a-queue).
+4. The queue was paused unintentionally, or the work should start again:
+   `taskq queues resume <queue>` resumes it. Do not resume a queue that was
+   paused on purpose, for a failing downstream, a moving shard, or a
+   suspended tenant. See [Pausing a queue](ops.md#pausing-a-queue).
 5. Confirm recovery: age falls below the threshold and depth drains.
 
 Do not delete or re-enqueue the pending pile. Those rows are eligible work

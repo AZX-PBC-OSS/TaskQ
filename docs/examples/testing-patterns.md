@@ -54,6 +54,7 @@ async def main() -> None:
     assert isinstance(result, DoubleResult)
     assert result.doubled == 42
 
+
 asyncio.run(main())
 ```
 
@@ -92,9 +93,7 @@ async def double_value(payload: DoublePayload) -> DoubleResult:
 
 async def main() -> None:
     backend = InMemoryBackend(clock=FakeClock(start=datetime(2025, 1, 1, tzinfo=UTC)))
-    backend.register_stub(
-        double_value, lambda payload, ctx: {"doubled": payload["value"] * 2}
-    )
+    backend.register_stub(double_value, lambda payload, ctx: {"doubled": payload["value"] * 2})
     client = JobsClient(backend)
     handle = await client.enqueue(double_value, DoublePayload(value=21))
     await backend.run_until_drained()
@@ -103,6 +102,7 @@ async def main() -> None:
     row = await backend.get(handle.job_id)
     assert_job_terminal(row, "succeeded")
     assert_attempt(await backend.get_attempts(handle.job_id), 0, outcome="succeeded")
+
 
 asyncio.run(main())
 ```
@@ -130,16 +130,20 @@ from taskq.context import JobContext
 from taskq.testing import InMemoryBackend
 from taskq.testing.fixtures import ActorRunnerCallable
 
+
 class Greet(BaseModel):
     name: str
 
+
 class Greeting(BaseModel):
     text: str
+
 
 @actor(name="greet")
 async def greet(payload: Greet, ctx: JobContext[Greet]) -> Greeting:
     await ctx.progress(step=1, detail="building greeting")
     return Greeting(text=f"hello {payload.name}")
+
 
 async def test_greet(
     actor_runner: ActorRunnerCallable,
@@ -153,9 +157,7 @@ async def test_greet(
 and the full mapping is also readable as `ctx.deps`:
 
 ```python no-exec - fragment, inside a test using the actor_runner fixture
-async def test_repeat(
-    actor_runner: ActorRunnerCallable, memory_jobs: InMemoryBackend
-) -> None:
+async def test_repeat(actor_runner: ActorRunnerCallable, memory_jobs: InMemoryBackend) -> None:
     def repeat(payload: Greet, *, times: int) -> Greeting:
         return Greeting(text=payload.name * times)
 
@@ -199,6 +201,7 @@ async def fan_out(payload: Batch) -> None:
 async def child(payload: ChildPayload) -> ChildPayload:
     return payload
 
+
 seen: list[str] = []
 
 
@@ -223,6 +226,7 @@ async def main() -> None:
     await backend.run_until_drained()
 
     assert seen == ["a", "b"]
+
 
 asyncio.run(main())
 ```
@@ -272,9 +276,7 @@ async def main() -> None:
         raise ValueError("boom")
 
     backend.register_stub(always_fails, fail, retry=POLICY)
-    args = make_enqueue_args(
-        actor="always_fails", payload={}, max_attempts=3, scheduled_at=START
-    )
+    args = make_enqueue_args(actor="always_fails", payload={}, max_attempts=3, scheduled_at=START)
     await backend.enqueue(args)
     await backend.run_until_drained()
 
@@ -286,6 +288,7 @@ async def main() -> None:
 
     clock.advance(timedelta(minutes=5))
     assert clock.now() == START + timedelta(minutes=5, seconds=15)
+
 
 asyncio.run(main())
 ```
@@ -351,6 +354,7 @@ async def main() -> None:
     assert budget_row is not None and budget_row.status == "succeeded"
     assert budget_row.attempt == 2
 
+
 asyncio.run(main())
 ```
 
@@ -370,9 +374,7 @@ START = datetime(2025, 1, 1, tzinfo=UTC)
 
 async def main() -> None:
     backend = InMemoryBackend(clock=FakeClock(start=START))
-    backend.register_stub(
-        "late_actor", lambda payload, ctx: {"ok": 1}, payload_type=EmptyPayload
-    )
+    backend.register_stub("late_actor", lambda payload, ctx: {"ok": 1}, payload_type=EmptyPayload)
     args = make_enqueue_args(
         actor="late_actor",
         payload={},
@@ -385,6 +387,7 @@ async def main() -> None:
     row = await backend.get(args.id)
     assert row is not None and row.status == "failed"
     assert row.error_class == "DeadlineExceeded"
+
 
 asyncio.run(main())
 ```
@@ -439,6 +442,7 @@ async def main() -> None:
 
     assert fake.sent == ["ada@example.com"]
 
+
 asyncio.run(main())
 ```
 
@@ -488,10 +492,12 @@ RUN_TOKEN = hashlib.sha256(
     (os.environ.get("TASKQ_TEST_RUN_TOKEN") or str(uuid4())).encode()
 ).hexdigest()[:8]
 
+
 @pytest.fixture(scope="session")
 def template_prefix(request: pytest.FixtureRequest) -> str:
     worker = getattr(request.config, "workerinput", {}).get("workerid", "master")
     return f"tq_test_{RUN_TOKEN}_{worker}_"
+
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
 async def sealed_template(template_prefix: str) -> AsyncIterator[str]:
@@ -502,6 +508,7 @@ async def sealed_template(template_prefix: str) -> AsyncIterator[str]:
         yield name
     finally:
         await drop_template_db(ADMIN_DSN, name, expected_prefix=template_prefix)
+
 
 @pytest_asyncio.fixture(scope="module")
 async def module_pg_schema(
@@ -536,14 +543,18 @@ from pydantic import BaseModel
 from taskq import actor
 from taskq.testing import DEFAULT_ACTORS, reset_schema, seed_actors
 
+
 class Invoice(BaseModel):
     account_id: str
+
 
 @actor(name="billing", queue="billing", max_concurrent=4)
 async def billing(payload: Invoice) -> None: ...
 
+
 async def reset_this_test(conn: asyncpg.Connection, schema: str) -> None:
     await reset_schema(conn, schema, actors=[*DEFAULT_ACTORS, billing])
+
 
 async def add_one_actor(conn: asyncpg.Connection, schema: str) -> None:
     await seed_actors(conn, schema, actors=[billing])
@@ -560,6 +571,7 @@ migrations, and it does not depend on that base after it is sealed:
 
 ```python no-exec - fragment, admin DSN comes from the suite
 from taskq.testing.template import ensure_migrated_template_db
+
 
 async def build_templates(prefix: str) -> tuple[str, str]:
     pre = await ensure_migrated_template_db(
@@ -587,6 +599,7 @@ import asyncpg
 
 from taskq.testing.template import clone_scratch_db
 
+
 async def clone_for_reporting(prefix: str) -> str:
     async def grant_app_role(conn: asyncpg.Connection, db_name: str) -> None:
         await conn.execute(f'GRANT CONNECT ON DATABASE "{db_name}" TO app_role')
@@ -612,6 +625,7 @@ fingerprint.
 import asyncpg
 
 from taskq.testing import get_job_triple, setup_running_job
+
 
 async def seed_running(conn: asyncpg.Connection, schema: str) -> None:
     worker_id, job_id = await setup_running_job(
@@ -670,6 +684,7 @@ async def enrich(ctx: StepContext, doc: Doc) -> Enriched:
 async def publish(ctx: StepContext, items: list[Enriched]) -> list[str]:
     return [item.id for item in items]
 
+
 app = WorkflowApp()
 
 
@@ -687,6 +702,7 @@ async def main() -> None:
 
     # A body that ignores ctx is an ordinary coroutine: call it directly.
     assert await publish(cast(StepContext, None), [Enriched(id="a")]) == ["a"]
+
 
 asyncio.run(main())
 ```
@@ -708,17 +724,22 @@ from pydantic import BaseModel
 
 from taskq.workflows import FlowRunner, Promise, StepContext, WorkflowApp, build, step
 
+
 class Total(BaseModel):
     value: int
+
 
 async def add_body(ctx: StepContext, left: int, right: int) -> Total:
     return Total(value=left + right)
 
+
 app = WorkflowApp()
+
 
 @app.workflow("adder")
 def adder() -> Promise[object]:
     return build(step(add_body, 20, 22, key="add"))
+
 
 async def test_adder(pool: asyncpg.Pool, schema: str) -> None:
     runner = FlowRunner(app.get("adder"), pool, schema)
@@ -754,8 +775,10 @@ from taskq.workflows import (
     step,
 )
 
+
 class Approval(BaseModel):
     verdict: str
+
 
 async def approval_body(ctx: StepContext) -> str:
     outcome = await ctx.wait_signal((Approval,), timeout_s=timedelta(minutes=5))
@@ -765,11 +788,14 @@ async def approval_body(ctx: StepContext) -> str:
         case Expired():
             return "expired"
 
+
 app = WorkflowApp()
+
 
 @app.workflow("approval")
 def approval() -> Promise[object]:
     return build(step(approval_body, key="approve"))
+
 
 async def test_approval(pool: asyncpg.Pool, schema: str) -> None:
     runner = FlowRunner(app.get("approval"), pool, schema)
@@ -802,15 +828,19 @@ import asyncpg
 
 from taskq.workflows import FlowRunner, Promise, StepContext, WorkflowApp, build, step
 
+
 async def timer_body(ctx: StepContext) -> str:
     await ctx.wait_until(datetime.now(UTC) - timedelta(seconds=1))
     return "woke"
 
+
 app = WorkflowApp()
+
 
 @app.workflow("timer")
 def timer() -> Promise[object]:
     return build(step(timer_body, key="timer"))
+
 
 async def test_timer(pool: asyncpg.Pool, schema: str) -> None:
     runner = FlowRunner(app.get("timer"), pool, schema)
@@ -845,27 +875,35 @@ from taskq.workflows import (
     step,
 )
 
+
 class Approval(BaseModel):
     verdict: str
+
 
 async def wait_forever_body(ctx: StepContext) -> str:
     await ctx.wait_signal((Approval,), timeout_s=None)
     return "never"
 
+
 async def failing_body(ctx: StepContext) -> str:
     raise ValueError("cannot publish")
 
+
 wait_app = WorkflowApp()
+
 
 @wait_app.workflow("wait")
 def wait_workflow() -> Promise[object]:
     return build(step(wait_forever_body, key="wait"))
 
+
 fail_app = WorkflowApp()
+
 
 @fail_app.workflow("fail")
 def fail_workflow() -> Promise[object]:
     return build(step(failing_body, key="fail"))
+
 
 async def test_cancel(pool: asyncpg.Pool, schema: str) -> None:
     runner = FlowRunner(wait_app.get("wait"), pool, schema)
@@ -880,6 +918,7 @@ async def test_cancel(pool: asyncpg.Pool, schema: str) -> None:
     assert await runner.drive(claim.flow_id) == "terminal"
     with pytest.raises(WorkflowRunCancelledError):
         await runner.result(claim.flow_id)
+
 
 async def test_failure_raises(pool: asyncpg.Pool, schema: str) -> None:
     runner = FlowRunner(fail_app.get("fail"), pool, schema)
@@ -896,7 +935,7 @@ A body can branch on `ctx.cancel_origin`. Seed the origin directly in a unit
 test instead of driving a real cancel, and use `CancelOrigin.SHUTDOWN` for the
 drain branch:
 
-```python no-exec - fragment, builds a harness context for a cancellation branch
+```python
 from taskq.context import CancelOrigin
 from taskq.testing import EmptyPayload, make_job_context
 
@@ -915,8 +954,10 @@ from fastapi import FastAPI, HTTPException
 from taskq import TaskQ
 from taskq.web.admin import create_router, setup_admin_state
 
+
 async def require_user() -> str:
     raise HTTPException(status_code=401, detail="no session")
+
 
 async def make_admin_app(client: TaskQ) -> FastAPI:
     bundle = create_router(

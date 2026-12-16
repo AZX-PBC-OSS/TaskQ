@@ -1,29 +1,13 @@
 # ruff: noqa: S608, S102  # Why: the schema is a fixture-derived test identifier and the doc fence is the under-test artifact (exec'd — the docs lane's own pattern, test_doc_ingest_example.py).
-"""DOC-TRUTH PINS — the doc-ingest fence (docs/examples/
-doc-ingest.md) is CODE THAT RUNS, and its OUTPUT claims are pinned where
-they are executable (each pin drove its own fence).
+"""Behavioral contract tests for the doc-ingest workflow example.
 
-The fence ships four doc-vs-code divergences; three are executable
-claims and pin here, strict-xfail until the fence is fixed (the fix
-flips the pin to XPASS-strict — remove the marker WITH the fix):
+Executes the code fence in ``docs/examples/doc-ingest.md`` against Postgres
+and verifies its runtime guarantees:
 
-* (c) ``create_flow(input=…)`` is ACCEPTED but IGNORED — the ingest
-  step's params are baked into the wiring (``IngestBatch(doc_ids=
-  sorted(_DOC_SOURCE))``), so the run row's input never reaches the
-  body. the PIN: a one-doc input fans a one-doc map.
-* (d) the terminal ``PublishReport`` hardcodes ``dead_lettered=[]`` /
-  ``failed=[]`` while the doc claims "the failures ride the report,
-  named". the PIN: a dead-lettered doc is NAMED in the terminal report
-  and never rides the published list.
-* (e) the published list DOUBLE-COUNTS every doc (the barrier's gather
-  concatenates [summaries + entities]). the PIN: each doc is named once.
-
-The fourth, (b) — the fence's ``drive(until="terminal")`` spins ~166 s
-PAST the hold, the ``max_ticks`` verdict silently discarded — pins as a
-static doc-truth assertion (the fence must drive ``until="held"`` before
-the resolve). (a) — the bare ``os.environ[...]`` KeyError on the
-undocumented env vars — is a fence-text defect with no feasible
-assertion shape; it lives in DEFECTS.md with the exact fix text.
+* ``create_flow(input=...)`` feeds the caller's batch into the ingest map.
+* Unreadable documents are named in ``dead_lettered`` (never ``published``).
+* Each published document appears once in the terminal ``PublishReport``.
+* An unanswered review hold expires cleanly instead of raising on ``Expired``.
 """
 
 from __future__ import annotations
@@ -100,16 +84,36 @@ async def _drive_to_terminal_report(
     return dict(report["value"])
 
 
-def test_the_fence_drives_to_the_hold_not_past_it(example_fence: str) -> None:
-    """The fence must drive ``until="held"`` before it lists and resolves
-    the hold — the documented flow (hold → answer it) instead of the
-    shipped ~166 s blind spin whose discarded 'max_ticks' return looks
-    exactly like progress."""
-    assert 'until="held"' in example_fence, (
-        'the fence never drives until="held" — run_nightly_refresh\'s bare '
-        "`await runner.drive(run_id)` spins to max_ticks PAST the review "
-        "hold (~166s measured) and the verdict is discarded"
+async def test_the_review_expiry_arm_completes_cleanly(
+    module_pg_schema: Any,
+    wf_pool: asyncpg.Pool,
+    wf_conn: asyncpg.Connection,
+    example_ns: dict[str, Any],
+) -> None:
+    """An unanswered review hold expires cleanly into a terminal report."""
+    from taskq.workflows import FlowRunner
+    from tests._wf_fixtures import expire_holds
+
+    schema = module_pg_schema.schema_name
+    compiled = example_ns["app"].get("doc_ingest_truth")
+    runner = FlowRunner(compiled, wf_pool, schema)
+    run_id = (
+        await runner.create_flow(input=example_ns["IngestBatch"](doc_ids=["doc-000"]))
+    ).flow_id
+    assert await runner.drive(run_id, until="held") == "held", "the run never held"
+
+    await expire_holds(wf_conn, schema, run_id, timer_only=False)
+    assert await runner.drive(run_id) == "terminal"
+
+    root_status = await wf_conn.fetchval(
+        f'SELECT status FROM "{schema}".jobs WHERE id = $1', run_id
     )
+    assert root_status == "succeeded", (
+        f"an expired review hold failed the run with status {root_status!r}"
+    )
+    report = example_ns["PublishReport"].model_validate(await runner.result(run_id))
+    assert report.published == ["doc-000"], report
+    assert report.review_note == "review expired", report
 
 
 async def test_the_run_input_is_honored(

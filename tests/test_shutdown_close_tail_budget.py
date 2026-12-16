@@ -267,7 +267,7 @@ def test_startup_warning_remedy_cross_references_the_upgrading_entry() -> None:
     with structlog.testing.capture_logs() as logs:
         _emit_startup_warnings(s)
     entry = next(log for log in logs if log["event"] == "shutdown-budget-exceeds-termination-grace")
-    assert "docs/guides/upgrading.md" in entry["remedy"]
+    assert "docs/guides/upgrading/behavior-changes.md" in entry["remedy"]
     assert "75s" in entry["remedy"]
 
 

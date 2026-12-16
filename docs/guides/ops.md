@@ -283,7 +283,9 @@ pooled = 10 * 24              = 240
 total  = 342
 ```
 
-On the slot-pool path the same fleet needs 512 direct connections.
+On the slot-pool path (`slot_pool = max_concurrency + 1`) the same fleet needs
+272 direct connections (`10 * (4 + 4 + 2 + 17) + 2`), and 512 in total once the
+240 pooled connections are added.
 
 Check the total against `max_connections` with two multipliers: your
 application's pools, and a rolling deploy that briefly runs about twice the
@@ -334,6 +336,21 @@ running, and lease expiry reclaims it. Cover all five connection roles in your
 factories: a partial override yields a worker that starts, dispatches nothing,
 and never logs `leader-elected`. See [Managed identities](managed-identities.md).
 
+!!! warning "A NOTIFY reconnect can hold the lock for about 155 seconds"
+
+    A NOTIFY connection reconnect (health-check failure, a dropped connection,
+    or a `SIGHUP` reload) serializes on `notify_reconnect_lock` for the sum of
+    its bounded steps: the credential factory call
+    (`TASKQ_RELOAD_FACTORY_TIMEOUT`, 30 s by default), six channels times a
+    `LISTEN` execute and an `add_listener` registration each
+    (`TASKQ_NOTIFY_LISTENER_SETUP_TIMEOUT`, 10 s by default, so 120 s), and the
+    failed connection's bounded close (5 s). That is about 155 s at the shipped
+    defaults. For that span a concurrent reload reports the NOTIFY connection
+    as failed and dispatch runs on the poll fallback instead of NOTIFY wakeups,
+    which looks like a wedged worker from outside. It is bounded and resolves
+    on its own; widening any of those three timeouts raises the worst case by
+    the same amount.
+
 ### Database performance knobs
 
 - **JIT off for the queue role.** `ALTER ROLE taskq SET jit = off;` avoids a
@@ -351,6 +368,26 @@ and never logs `leader-elected`. See [Managed identities](managed-identities.md)
   scans the table. See [Runbooks](runbooks.md#a-schema-change-under-a-live-fleet-the-online-not-null-pattern).
 - **Leave `io_method` at `worker`.** `io_uring` is unavailable on some managed
   platforms and blocked by Docker's default seccomp profile.
+
+### PostgreSQL 19 upgrade notes
+
+TaskQ supports PostgreSQL 18.6 and 19 from the same code. Two server-side
+changes still need action before or during the upgrade:
+
+- **Exact-match wait-event dashboards.** Two `pg_stat_activity` pairs were
+  renamed, and both halves of each pair change together. The 18-era type and
+  event (`BufferPin`, `BufferPin`) is reported as (`Buffer`,
+  `BufferCleanup`), and the 18 `LWLock` event `BufferContent` splits into
+  `BufferShared`, `BufferShareExclusive`, and `BufferExclusive` under the new
+  `Buffer` type. A dashboard or alert that matches both columns exactly stops
+  matching without an error, and swapping only the event name while keeping
+  `wait_event_type = 'LWLock'` matches nothing either. Update both columns
+  before the fleet upgrades, and read the names the target server actually
+  reports from `SELECT type, name FROM pg_wait_events`.
+- **`io_workers` no longer exists.** On 19 the GUC is split into
+  `io_min_workers` and `io_max_workers`. A PG 18 tuning pass that ran
+  `ALTER SYSTEM SET io_workers` does not apply, so re-issue it as
+  `io_max_workers` (with `io_min_workers` for the warm floor).
 
 ## Daily checks
 

@@ -20,7 +20,7 @@ suite (``test_wf_substep_scope_pins.py`` + the five updated selectors' files,
    committed pin asserts the warning FIRES for a bare row and never that it
    stays quiet for a scoped one, so logging unconditionally stays green.
 3. The loop body's scoped key text, ``<job id>.iter<n>/<name>``, which
-   ``docs/guides/upgrading.md`` publishes as the operator's replacement SQL.
+   ``docs/guides/upgrading/breaking-changes.md`` publishes as the operator's replacement SQL.
    Every committed loop pin asserts per-iteration BEHAVIOUR, which any
    distinct-per-iteration spelling satisfies; changing the scope's ``.iter``
    segment leaves them green and the published SQL silently empty.
@@ -154,7 +154,7 @@ async def test_a_scoped_substep_replay_does_not_log_the_legacy_replay_warning(
 async def test_a_loop_bodys_substep_rows_carry_the_published_iteration_key(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:
-    """``docs/guides/upgrading.md`` publishes the loop substep key as
+    """``docs/guides/upgrading/breaking-changes.md`` publishes the loop substep key as
     ``job_id::text || '.iter<n>/<name>'`` — the shape an operator's
     replacement SQL selects on. Two iterations recording ``ctx.substep("x")``
     leave exactly those two keys beside the loop's own iteration rows."""

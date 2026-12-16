@@ -53,9 +53,7 @@ class RenderResult(BaseModel):
 
 
 @actor(queue="io", retry=RetryPolicy(max_attempts=3), max_concurrent=8)
-async def render_document(
-    payload: RenderPayload, ctx: JobContext[RenderPayload]
-) -> RenderResult:
+async def render_document(payload: RenderPayload, ctx: JobContext[RenderPayload]) -> RenderResult:
     ctx.check_cancelled()
     pages = payload.page_to - payload.page_from + 1
     return RenderResult(pages_rendered=pages)
@@ -115,8 +113,7 @@ async def place_order(tq: TaskQ, pool: asyncpg.Pool, order: OrderPayload) -> int
     async with pool.acquire() as conn:
         async with conn.transaction():
             order_id: int = await conn.fetchval(
-                "INSERT INTO orders (customer_id, total_cents) "
-                "VALUES ($1, $2) RETURNING id",
+                "INSERT INTO orders (customer_id, total_cents) VALUES ($1, $2) RETURNING id",
                 order.customer_id,
                 order.total_cents,
             )
@@ -194,8 +191,7 @@ from taskq import actor
 
 
 @actor(queue="sync", unique_for=timedelta(hours=1))
-async def sync_account(payload: SyncPayload) -> None:
-    ...
+async def sync_account(payload: SyncPayload) -> None: ...
 
 
 # unique_for compares (actor, identity_key) inside the window. Without
@@ -220,9 +216,7 @@ from taskq import JobContext, RetryPolicy, actor
 
 
 @actor(queue="billing", retry=RetryPolicy(max_attempts=5))
-async def charge_invoice(
-    payload: ChargePayload, ctx: JobContext[ChargePayload]
-) -> ChargeResult:
+async def charge_invoice(payload: ChargePayload, ctx: JobContext[ChargePayload]) -> ChargeResult:
     ctx.log.info("charge.start", invoice_id=payload.invoice_id, attempt=ctx.attempt)
     # Two separately enqueued jobs for one invoice collapse onto the same key.
     # A re-run of THIS job (a crash after the call, a reclaimed lease) also
@@ -274,9 +268,7 @@ for tenant_id, documents in batch_by_tenant.items():
         [
             EnqueueItem(
                 actor_ref=ingest_document,
-                payload=IngestPayload(
-                    tenant_id=tenant_id, document_id=doc.document_id
-                ),
+                payload=IngestPayload(tenant_id=tenant_id, document_id=doc.document_id),
                 fairness_key=tenant_id,
                 idempotency_key=f"ingest:{tenant_id}:{doc.document_id}",
             )
@@ -389,9 +381,7 @@ class SummarizePayload(BaseModel):
         ),
     ],
 )
-async def summarize(
-    payload: SummarizePayload, ctx: JobContext[SummarizePayload]
-) -> None:
+async def summarize(payload: SummarizePayload, ctx: JobContext[SummarizePayload]) -> None:
     ctx.log.info("summarize", tenant=payload.tenant_id, document=payload.document_id)
 
 
@@ -493,9 +483,7 @@ from taskq import JobContext, RetryPolicy, actor
     retry=RetryPolicy(max_attempts=2),
     start_to_close=timedelta(minutes=20),
 )
-async def reindex_items(
-    payload: ReindexPayload, ctx: JobContext[ReindexPayload]
-) -> ReindexReport:
+async def reindex_items(payload: ReindexPayload, ctx: JobContext[ReindexPayload]) -> ReindexReport:
     outcomes = await ctx.for_each(
         payload.items,
         reindex_one,
@@ -507,9 +495,7 @@ async def reindex_items(
     if outcomes.failed_count > outcomes.total * 0.1:
         # Raising re-runs the whole pass on retry. Only do this when the
         # failing items are likely to succeed next time.
-        raise RuntimeError(
-            f"{outcomes.failed_count} of {outcomes.total} items failed"
-        )
+        raise RuntimeError(f"{outcomes.failed_count} of {outcomes.total} items failed")
     return ReindexReport(total=outcomes.total, succeeded=outcomes.succeeded)
 ```
 
@@ -577,9 +563,7 @@ from taskq import JobContext, actor
 
 
 @actor(queue="cpu", start_to_close=timedelta(hours=2))
-async def rebuild_index(
-    payload: RebuildPayload, ctx: JobContext[RebuildPayload]
-) -> RebuildResult:
+async def rebuild_index(payload: RebuildPayload, ctx: JobContext[RebuildPayload]) -> RebuildResult:
     done = await load_checkpoint(ctx.job_id)
     remaining = [shard for shard in payload.shards if shard > done]
     total = len(payload.shards)
@@ -716,17 +700,13 @@ from taskq import IdempotencyKey, JobContext, RetryPolicy, actor, cron
 
 
 @actor(queue="triggers", retry=RetryPolicy(max_attempts=3))
-async def nightly_tenant_sync(
-    payload: NightlyPayload, ctx: JobContext[NightlyPayload]
-) -> None:
+async def nightly_tenant_sync(payload: NightlyPayload, ctx: JobContext[NightlyPayload]) -> None:
     for tenant_id in await list_active_tenants():
         await ctx.jobs.enqueue(
             sync_tenant,
             SyncPayload(tenant_id=tenant_id),
             fairness_key=tenant_id,
-            idempotency_key=IdempotencyKey(
-                f"nightly:{payload.run_date}:{tenant_id}"
-            ),
+            idempotency_key=IdempotencyKey(f"nightly:{payload.run_date}:{tenant_id}"),
         )
 
 

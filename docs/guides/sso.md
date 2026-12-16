@@ -90,7 +90,7 @@ When a user belongs to more than about 200 groups, Entra omits the `groups`
 claim and sends a marker instead. Supply a `group_resolver` to fetch groups
 from Microsoft Graph. Add `Group.Read.All` to `TASKQ_OIDC_SCOPE`.
 
-```python no-exec - illustrative resolver, placeholders need your tenant values
+```python
 import httpx2
 
 from taskq.web.admin.auth import OIDCAuthConfig, OIDCTokenContext, create_oidc_auth

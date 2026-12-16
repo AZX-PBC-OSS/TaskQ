@@ -60,12 +60,16 @@ import asyncio
 
 from taskq import TaskQ
 
+
 async def main() -> None:
     async with TaskQ(
         dsn="postgresql://taskq_app@pgbouncer.internal:6432/taskq?sslmode=require",
-        schema="taskq", min_pool_size=2, max_pool_size=10,
+        schema="taskq",
+        min_pool_size=2,
+        max_pool_size=10,
         redis_url="rediss://redis.internal:6380/0",
-        enable_redis=True, lazy_redis_open=False,
+        enable_redis=True,
+        lazy_redis_open=False,
     ) as tq:
         print("schema:", tq.schema, "redis ready:", await tq.ping_redis())
 
@@ -181,8 +185,9 @@ async def configure_ingest(pool: asyncpg.Pool) -> None:
 Tag each enqueue with the tenant identifier:
 
 ```python no-exec - illustrative enqueue against your own actor registry
-handle = await tq.enqueue(ingest_document, IngestPayload(document_id=doc_id),
-                          queue="ingest", fairness_key=tenant_id)
+handle = await tq.enqueue(
+    ingest_document, IngestPayload(document_id=doc_id), queue="ingest", fairness_key=tenant_id
+)
 ```
 
 The same configuration from the shell:
@@ -324,18 +329,20 @@ from fastapi import FastAPI
 from taskq import TaskQ
 from taskq.settings import TaskQSettings
 from taskq.web.admin import create_router, setup_admin_state, teardown_admin_state
+
 settings = TaskQSettings.load()
 tq = TaskQ(settings=settings)
 
 # Built before anything opens: construction reads client.schema only.
 bundle = create_router(
-    client=tq,                        # routes follow the client's schema, backend, and Redis
-    auth_dependency=require_operator, # your FastAPI dependency
+    client=tq,  # routes follow the client's schema, backend, and Redis
+    auth_dependency=require_operator,  # your FastAPI dependency
     extra_form_fields={"host_csrf"},  # your own hidden form field name
-    enable_workflows=True,            # an explicit boolean wins over the setting
+    enable_workflows=True,  # an explicit boolean wins over the setting
     base_path="/admin",
     settings=settings,
 )
+
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
@@ -418,10 +425,13 @@ from azure.identity.aio import DefaultAzureCredential
 from taskq.aad import EntraIdProvider
 from taskq.aws import RdsIamProvider
 from taskq.vault import VaultDynamicProvider
+
 # Microsoft Entra ID: managed identity, token as the Postgres password.
 entra = EntraIdProvider(DefaultAzureCredential(), managed_identity_client_id="<mi-client-id>")
 # AWS IAM RDS: SigV4 token as the password, 15 minute lifetime.
-rds = RdsIamProvider("postgresql://taskq_iam@db.internal:5432/taskq?sslmode=require", region="eu-west-1")
+rds = RdsIamProvider(
+    "postgresql://taskq_iam@db.internal:5432/taskq?sslmode=require", region="eu-west-1"
+)
 # HashiCorp Vault: a fresh username and password lease pair per build.
 vault = VaultDynamicProvider(
     hvac.Client(url="https://vault.internal:8200"),
@@ -436,6 +446,7 @@ Set the cadence for an embedded worker with a `ReloadSchedule`. `configured` is 
 from taskq.auth import ReloadSchedule, build_worker_connections
 from taskq.settings import WorkerSettings
 from taskq.worker import worker_main
+
 settings = WorkerSettings.load()
 connections = build_worker_connections(
     settings,
@@ -486,10 +497,13 @@ import asyncio
 
 from taskq.migrate import apply_pending_locked
 
-applied = asyncio.run(apply_pending_locked(
-    "postgresql://taskq_migrator@db.internal:5432/taskq?sslmode=require",
-    schema="taskq", phase="pre",
-))
+applied = asyncio.run(
+    apply_pending_locked(
+        "postgresql://taskq_migrator@db.internal:5432/taskq?sslmode=require",
+        schema="taskq",
+        phase="pre",
+    )
+)
 print([migration.filename for migration in applied])
 ```
 

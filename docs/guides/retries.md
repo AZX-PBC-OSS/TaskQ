@@ -11,7 +11,7 @@ about how many attempts a crash costs.
 
 The retry decision runs on genuine exceptions. Two control-flow signals, `Snooze` and
 `RetryAfter`, are handled separately and follow different attempt accounting (see
-[Control-flow signals](#9-control-flow-signals)).
+[Control-flow signals](#control-flow-signals)).
 
 Exceptions that do not derive from `Exception` are handled too: a `BaseException`
 subclass raised by an actor body (a custom panic-grade type, or `SystemExit` from a
@@ -37,17 +37,17 @@ the reload loops a credential factory must not call `sys.exit()`.
 
 ---
 
-## 1. RetryPolicy: field reference
+## RetryPolicy: field reference
 
 `RetryPolicy` is a frozen Pydantic model imported from `taskq.retry`. The module's
 full surface is indexed in the [Retry API reference](../api-reference/retry.md).
 
 | Field | Type | Default | Semantics |
 |---|---|---|---|
-| `kind` | `"transient" \| "indefinite" \| "non_retryable"` | `"transient"` | Retry strategy; see [Retry kinds](#2-retry-kinds). |
+| `kind` | `"transient" \| "indefinite" \| "non_retryable"` | `"transient"` | Retry strategy; see [Retry kinds](#retry-kinds). |
 | `max_attempts` | `int` | `3` | Maximum total attempts for `"transient"`. Must be `>= 1` and `<= 32767` (the `smallint` column ceiling); a fresh enqueue may carry at most 32766. Ignored by `"indefinite"`. |
 | `time_budget` | `timedelta \| None` | `None` | Only active when `kind="indefinite"`. The enqueue path computes `schedule_to_close = now + time_budget`. A warning fires at decoration time when set on another kind. |
-| `backoff` | `"exponential" \| "linear" \| "fixed"` | `"exponential"` | Backoff algorithm; see [Backoff algorithms](#3-backoff-algorithms). |
+| `backoff` | `"exponential" \| "linear" \| "fixed"` | `"exponential"` | Backoff algorithm; see [Backoff algorithms](#backoff-algorithms). |
 | `base` | `timedelta` | `timedelta(seconds=5)` | Starting delay. Must be `> 0`. |
 | `cap` | `timedelta` | `timedelta(hours=1)` | Per-actor ceiling on the computed delay before jitter. Must be `>= base`. |
 | `jitter` | `float` | `0.2` | Multiplicative jitter on the computed curve. Must be in `[0.0, 1.0]`. Explicit `RetryOverride.delay` values are honored exactly. |
@@ -60,7 +60,7 @@ structure are floored at the retry and reclaim writes instead.
 
 ---
 
-## 2. Retry kinds
+## Retry kinds
 
 ### `"transient"` (default)
 
@@ -123,7 +123,7 @@ async def charge_card(payload: Payload) -> Result: ...
 
 ---
 
-## 3. Backoff algorithms
+## Backoff algorithms
 
 All formulas use the 1-indexed attempt number `N`. The raw value is then jittered and
 capped globally.
@@ -212,7 +212,7 @@ arbitrary-precision integers never overflow.
 
 ---
 
-## 4. Non-retryable exceptions
+## Non-retryable exceptions
 
 `PayloadValidationError` is always non-retryable: it fails immediately with
 `error_class="PayloadValidationError"`. `RateLimitCostError` and its subclass
@@ -244,7 +244,7 @@ on_retry_exhausted=..., on_retry_exhausted_timeout=...)`.
 
     A blanket `non_retryable_exceptions=(HttpClientError,)` cannot express this,
     because the distinction is per instance. Use a
-    [`retry_classifier`](#5-retry_classifier-hook-per-instance-retry-overrides).
+    [`retry_classifier`](#retry_classifier-hook-per-instance-retry-overrides).
 
     The mirrored mistake costs as much: retrying `401` or `404` with a `"transient"`
     policy burns the whole budget on a request that can never succeed, and on an
@@ -252,7 +252,7 @@ on_retry_exhausted=..., on_retry_exhausted_timeout=...)`.
 
 ---
 
-## 5. `retry_classifier` hook: per-instance retry overrides
+## `retry_classifier` hook: per-instance retry overrides
 
 `non_retryable_exceptions` and `RetryPolicy.kind` classify by exception type.
 Sometimes one type needs different behavior per instance: a 429 should wait, a 404
@@ -627,7 +627,7 @@ still silences the computed curve's jitter for deterministic suites.
 
 ---
 
-## 6. `schedule_to_close` interaction
+## `schedule_to_close` interaction
 
 `schedule_to_close` is the absolute deadline for the whole job, all attempts
 included. It is not arbitrated in Python: the retry write itself refuses to schedule
@@ -658,7 +658,7 @@ See [Jobs & clients](jobs-clients.md) for the full `enqueue` signature.
 
 ---
 
-## 7. `start_to_close` vs `schedule_to_close`
+## `start_to_close` vs `schedule_to_close` {#7-start_to_close-vs-schedule_to_close}
 
 These sound like the same timeout and bound different things. Mixing them up produces
 either jobs that never give up or jobs cut off mid-budget.
@@ -721,7 +721,7 @@ only for actors that genuinely need more or less.
 
 ---
 
-## 8. `on_retry_exhausted` hook
+## `on_retry_exhausted` hook
 
 ```python
 type OnRetryExhausted = Callable[[JobRow, BaseException], Awaitable[None] | None]
@@ -791,7 +791,7 @@ async def process_order(payload: OrderPayload) -> OrderResult: ...
 
 ---
 
-## 9. Control-flow signals
+## Control-flow signals
 
 These exceptions are raised inside the actor body to influence scheduling without
 going through the retry path.
@@ -856,7 +856,7 @@ async def call_api(payload: Payload) -> Result:
 
 ---
 
-## 10. Complete example
+## Complete example
 
 An actor combining transient retries, exponential backoff, `Snooze` for a known
 maintenance window, and `RetryAfter` for rate limits:
@@ -912,7 +912,7 @@ Backoff schedule for this policy (jitter=0 for illustration):
 
 ---
 
-## 11. Quick-reference table
+## Quick-reference table
 
 | Scenario | Configuration |
 |---|---|
@@ -926,7 +926,7 @@ Backoff schedule for this policy (jitter=0 for illustration):
 
 ---
 
-## 12. Crash vs. shutdown: what happens to the attempt count
+## Crash vs. shutdown: what happens to the attempt count
 
 An attempt is spent at claim time: dispatch increments `attempt` when a worker locks
 the row. What happens to it when the worker goes away depends on how:
@@ -1003,7 +1003,7 @@ cost of reclaiming slow-but-alive workers. See [Workers](workers.md).
 
 ---
 
-## 13. Porting a retry budget from another queue library
+## Porting a retry budget from another queue library
 
 Attempt counts do not transfer across backoff curves: compare wall-clock coverage, not
 attempts. TaskQ's default curve is `base × 2^(N-1)` with `base = 5s`, capped at `cap`
@@ -1012,7 +1012,8 @@ deterministically from `(job_id, attempt)`. A budget of 25 attempts can span wee
 one curve and about 15 hours on TaskQ's default. Decide the wall-clock window you want
 and set `base`/`cap` (or a `time_budget`) for it. Budget for crashes too: a crashed
 worker spends an attempt exactly as a failed actor does (a workflow step keeps the two
-budgets apart, see [§12](#12-crash-vs-shutdown-what-happens-to-the-attempt-count)).
+budgets apart; see
+[Crash vs. shutdown: the attempt count](#crash-vs-shutdown-what-happens-to-the-attempt-count)).
 
 Two more behaviors to know up front. `kind="indefinite"` ignores `max_attempts`
 entirely; the row still carries the configured value, rendered with an `(indefinite)`
@@ -1032,16 +1033,16 @@ external alerting and fan-out; they are not the redrive path. See
 
 ---
 
-## 14. Workflows: the ladder inside a fan-out
+## Workflows: the ladder inside a fan-out
 
 A workflow node's retry ladder takes the `max_attempts` and retry-kind knobs this
 guide documents, but it counts failed attempts only, so crashes are budgeted apart
-(see [§12](#12-crash-vs-shutdown-what-happens-to-the-attempt-count)). The fork
-declares `max_attempts` and `retry_kind` per fan-out, and the map's children retry in
-place (same row, same arbiter tuple). New workflow declarations accept only the finite
-kinds (`transient`, `non_retryable`, and the legacy alias `permanent`); `indefinite`
-is refused at decoration and compile time, and only a previously persisted legacy row
-keeps that vocabulary.
+(see [Crash vs. shutdown: the attempt count](#crash-vs-shutdown-what-happens-to-the-attempt-count)).
+The fork declares `max_attempts` and `retry_kind` per fan-out, and the map's children
+retry in place (same row, same arbiter tuple). New workflow declarations accept only the
+finite kinds (`transient`, `non_retryable`, and the legacy alias `permanent`);
+`indefinite` is refused at decoration and compile time, and only a previously
+persisted legacy row keeps that vocabulary.
 
 Workflow-specific rules compose on top:
 

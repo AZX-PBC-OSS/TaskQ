@@ -1,5 +1,5 @@
 # ruff: noqa: S608  # Why: the schema is a fixture-derived test identifier; every value is $-bound.
-"""The mixed-executor window's memo ranking (upgrading.md's cutover claim).
+"""The mixed-executor window's memo ranking (docs/guides/upgrading/breaking-changes.md's cutover claim).
 
 A later attempt's scoped ``failed`` ledger row must hide an earlier attempt's
 bare ``succeeded`` row for the same substep, or a mixed old/new executor window

@@ -398,7 +398,7 @@ so a developer's environment cannot change results.
 
 `ErrorReporter` is a protocol with one async method:
 
-```python no-exec - illustrative protocol, implement in your app
+```python
 from typing import Protocol
 
 from taskq import JobRow

@@ -328,7 +328,8 @@ the fleet-level signal is `sum(taskq_maintenance_leader_is_leader) != 1`.
 
 Adopt by restarting the fleet onto the new release rather than rolling it: stop
 the old workers, then start the new ones. The exposure window is the deploy
-itself, not the steady state. [maintenance-sweeps.md](../maintenance-sweeps.md) §5
+itself, not the steady state.
+[Upgrade discipline for lock names](../maintenance-sweeps.md#upgrade-discipline-for-lock-names)
 has the reasoning, and the `TaskQLeaderLockContention` runbook entry carries the
 same note.
 

@@ -113,8 +113,7 @@ exponential backoff.
 
 ```python no-exec - fragment, names bound by an earlier fence
 @actor(queue="priority", max_concurrent=4, max_pending=1000)
-async def send_email(payload: SendEmailPayload) -> SendEmailResult:
-    ...
+async def send_email(payload: SendEmailPayload) -> SendEmailResult: ...
 ```
 
 Sync actors cannot be force-cancelled, so they must poll `ctx.should_abort()` in
@@ -242,8 +241,8 @@ async def main() -> None:
             send_email,
             SendEmailPayload(to="user@example.com", subject="Hello", body="World"),
         )
-        print(handle.job_id)         # UUID of the enqueued job
-        print(handle.was_existing)   # False for a fresh enqueue
+        print(handle.job_id)  # UUID of the enqueued job
+        print(handle.was_existing)  # False for a fresh enqueue
 
         # Nothing runs the job until a worker claims it. With the worker from
         # step 5 running, this returns the result; without one it times out.

@@ -33,6 +33,7 @@ from pydantic import BaseModel
 import taskq.migrate
 from taskq.settings import TaskQSettings
 from taskq.workflows import (
+    Expired,
     FlowRunner,
     HitlClient,
     Promise,
@@ -58,9 +59,13 @@ async def enrich_body(ctx: StepContext, params: DocIn) -> dict:
 
 async def review_body(ctx: StepContext, enriched: dict) -> dict:
     # The hold: the slot releases, and a pod restart changes nothing because
-    # the approval is a row. The resume delivers the typed payload.
-    decision = await ctx.wait_signal(PublishApproval, timeout_s=86400.0)
-    return {"verdict": decision.verdict}
+    # the approval is a row. The resume delivers the typed payload or Expired.
+    outcome = await ctx.wait_signal(PublishApproval, timeout_s=86400.0)
+    match outcome:
+        case PublishApproval() as decision:
+            return {"verdict": decision.verdict}
+        case Expired():
+            return {"verdict": "expired"}
 
 
 app = WorkflowApp()

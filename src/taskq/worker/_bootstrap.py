@@ -1941,8 +1941,9 @@ def _emit_startup_warnings(
                 "terminationGracePeriodSeconds), or lower "
                 "TASKQ_CANCELLATION_GRACE_PERIOD / TASKQ_CLEANUP_GRACE_PERIOD."
                 f"{isolate_note} "
-                "If this warning appeared right after an upgrade, see the "
-                "termination-grace default entry in docs/guides/upgrading.md: "
+                "If this warning appeared right after an upgrade, see "
+                "'The default termination grace period rose from 75 to 90 seconds' "
+                "in docs/guides/upgrading/behavior-changes.md: "
                 "a platform grace pinned to the old 75s default needs raising too."
             ),
         )
