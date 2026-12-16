@@ -3,9 +3,9 @@
 Both classifier shapes run in-process against the REAL event loop on the
 main thread, with the real ``LoopLagWatchdog`` thread sampling it:
 
-- ``blocking_call``: an actor whose body calls ``time.sleep`` releases the
-  GIL, so the watchdog thread keeps ticking (its own waits stay on time)
-  while the loop cannot schedule.
+- ``blocking_call``: an actor whose body blocks synchronously on a lock
+  acquire releases the GIL, so the watchdog thread keeps ticking (its own
+  waits stay on time) while the loop cannot schedule.
 - ``gil_held``: an actor whose body parses a large document with meteorjson
   holds the GIL for the whole parse, starving even the watchdog thread's
   wakeups (the second classifier signal).
@@ -16,7 +16,9 @@ running job matches, and the counter increments with the right labels.
 """
 
 import asyncio
-import time
+import contextlib
+import threading
+from collections.abc import Mapping
 from typing import Any
 
 import meteorjson
@@ -58,9 +60,19 @@ class _Payload(BaseModel):
 _GIL_DOCUMENT = b"[" + b",".join(b"1.2345678901234" for _ in range(3_000_000)) + b"]"
 
 
+# Pre-acquired lock owned by the active watchdog run and released once
+# ``_warn`` finishes emitting. ``Lock.acquire(timeout=...)`` is C-implemented
+# (pushing no Python frame above the actor body) and releases the GIL, so the
+# innermost sampled frame stays on the actor itself while exiting as soon as
+# ``_warn`` completes instead of sleeping blindly.
+_active_warn_gate: threading.Lock | None = None
+
+
 @actor(name="stall_blocking_probe", queue="default")
 async def _blocking_probe(payload: _Payload) -> None:
-    time.sleep(0.5)  # noqa: ASYNC251  # Why: blocking the loop is the scenario under test.
+    gate = _active_warn_gate
+    assert gate is not None
+    gate.acquire(timeout=5.0)
 
 
 @actor(name="stall_gil_probe", queue="default")
@@ -68,44 +80,89 @@ async def _gil_probe(payload: _Payload) -> None:
     meteorjson.loads(_GIL_DOCUMENT)
     meteorjson.loads(_GIL_DOCUMENT)
     meteorjson.loads(_GIL_DOCUMENT)
-    # Keep the loop blocked after the parses: the watchdog thread, starved
-    # since the first parse began, only gets to poll once the GIL frees,
-    # and this keeps the actor's own frame on the stack it samples there
-    # instead of racing the beat that lands when the probe returns.
-    time.sleep(0.2)  # noqa: ASYNC251  # Why: as above.
+    # Keep the loop blocked after the parses until the watchdog thread
+    # finishes sampling and emitting the warning, keeping this frame
+    # innermost on the sampled stack instead of racing loop recovery.
+    gate = _active_warn_gate
+    assert gate is not None
+    gate.acquire(timeout=5.0)
 
 
 _PROBES = {ref.name: ref for ref in (_blocking_probe, _gil_probe)}
 
 
 class _StartupSyncedWatchdog(LoopLagWatchdog):
-    """A probe watchdog that signals when its first beat lands on the loop.
+    """Watchdog subclass with deterministic startup, arming, and warn hooks.
 
-    ``_beat`` runs on the watched loop (via ``call_soon_threadsafe``), so
-    the event doubles as proof the loop scheduled after the watchdog
-    started: exactly the startup synchronization the probes need.
+    Constructed with a long ``startup_grace`` so the daemon thread starts and
+    polls while unarmed, eliminating any window where a scheduler pause while
+    waiting in ``select()`` could emit a pre-actor warning. Once the thread
+    completes its first poll, callers arm it synchronously via ``arm_now()``
+    immediately before invoking the blocking actor, and ``_warn`` releases
+    ``warn_gate`` once attribution and logging have completed.
     """
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
-        self.first_beat_landed = asyncio.Event()
+        self.warn_gate = threading.Lock()
+        self.warn_gate.acquire()
+        self._warn_gate_released = False
+        self._poll_lock = threading.Lock()
+        self._poll_count = 0
+        self._armed_poll_count = 0
+        self._waiters: list[tuple[bool, int, asyncio.Event]] = []
 
-    def _beat(self) -> None:
-        super()._beat()
-        self.first_beat_landed.set()
+    def _notify_waiters(self) -> None:
+        ready: list[asyncio.Event] = []
+        with self._poll_lock:
+            remaining: list[tuple[bool, int, asyncio.Event]] = []
+            for armed_only, target, event in self._waiters:
+                count = self._armed_poll_count if armed_only else self._poll_count
+                if count >= target:
+                    ready.append(event)
+                else:
+                    remaining.append((armed_only, target, event))
+            self._waiters = remaining
+        for event in ready:
+            with contextlib.suppress(RuntimeError):
+                self._loop.call_soon_threadsafe(event.set)
 
+    def _poll(self) -> None:
+        was_armed = self._armed()
+        super()._poll()
+        with self._poll_lock:
+            self._poll_count += 1
+            if was_armed:
+                self._armed_poll_count += 1
+        self._notify_waiters()
 
-async def _wait_for_first_beat(watchdog: _StartupSyncedWatchdog) -> None:
-    """Hold the caller until the watchdog's first beat has landed.
+    def _warn(self, lag: float) -> None:
+        try:
+            super()._warn(lag)
+        finally:
+            if not self._warn_gate_released:
+                self._warn_gate_released = True
+                self.warn_gate.release()
 
-    A startup poll measures lag from the watchdog's construction, so if
-    the loop has not scheduled since then (a CPU scheduling hiccup before
-    the probe's block begins), the poll can latch the warn before the
-    probe runs and the probe's own stall is then never re-emitted. Once
-    the first beat has been processed the watchdog's view is fresh, so
-    the only stall it can attribute inside the capture is the probe's.
-    """
-    await asyncio.wait_for(watchdog.first_beat_landed.wait(), timeout=5.0)
+    async def wait_for_polls(self, count: int, *, armed_only: bool = False) -> None:
+        """Wait until the watchdog thread has completed *count* polls."""
+        event = asyncio.Event()
+        with self._poll_lock:
+            current = self._armed_poll_count if armed_only else self._poll_count
+            if current >= count:
+                return
+            self._waiters.append((armed_only, count, event))
+        await asyncio.wait_for(event.wait(), timeout=5.0)
+
+    def arm_now(self) -> None:
+        """Refresh the beat stamp and arm via ``LoopLiveness`` synchronously.
+
+        Called on the event-loop thread immediately before entering the actor
+        so there is zero ``await`` / ``select()`` gap between arming and the
+        intentional stall.
+        """
+        self._beat()
+        self._liveness.tick("worker", period=1.0)
 
 
 @pytest.fixture
@@ -130,37 +187,46 @@ async def _run_probe(
     *,
     poll_interval: float = 0.02,
     warn_budget: float = 0.05,
+    actor_code_names: Mapping[int, str | tuple[str, ...]] | None = None,
     running_jobs: list[tuple[str, str]] | None = None,
 ) -> tuple[list[dict[str, Any]], StallAttributionTally]:
-    """Run one probe actor on the real loop with the real watchdog thread.
+    """Run one blocking actor on the real loop with the real watchdog thread.
 
     The warn budget sits above the poll interval so a single jittered
     poll can never warn, and the poll interval sits well above OS
     scheduler noise so the blocking shape cannot misclassify as GIL
     pressure (a 20ms wait would have to overshoot a further 20ms).
     """
+    global _active_warn_gate
     tally = StallAttributionTally()
-    code_map = {id(ref.fn.__code__): ref.name for ref in _PROBES.values()}
+    code_map: Mapping[int, str | tuple[str, ...]] = (
+        actor_code_names
+        if actor_code_names is not None
+        else {id(ref.fn.__code__): ref.name for ref in _PROBES.values()}
+    )
     watchdog = _StartupSyncedWatchdog(
         asyncio.get_running_loop(),
         LoopLiveness(),
         budget=100.0,
         warn_budget=warn_budget,
-        startup_grace=0.0,
+        startup_grace=60.0,
         poll_interval=poll_interval,
         actor_code_names=code_map,
         stall_tally=tally,
         list_running_jobs=lambda: running_jobs or [],
     )
+    _active_warn_gate = watchdog.warn_gate
     try:
         with structlog.testing.capture_logs() as logs:
-            # Capture opens before the watchdog thread can warn into the
-            # void, and the probe waits out startup so no pre-probe
-            # transient can latch the warn ahead of it.
+            # Start unarmed so the daemon thread can come up without risking a
+            # pre-actor warning during ``select()``, then arm synchronously
+            # right before entering the actor body.
             watchdog.start()
-            await _wait_for_first_beat(watchdog)
+            await watchdog.wait_for_polls(1)
+            watchdog.arm_now()
             await _PROBES[probe_name](_Payload())
     finally:
+        _active_warn_gate = None
         watchdog.stop()
     events: list[dict[str, Any]] = [
         dict(e) for e in logs if e["event"] == "event-loop-stall-attributed"
@@ -237,21 +303,25 @@ def test_unattributed_stall_carries_the_overflow_label(
 async def test_idle_window_fills_from_a_real_loop_and_drains() -> None:
     """The watchdog records one parked/not-parked sample per poll once
     armed, and the window drains to the aggregate exactly once: a mostly
-    idle loop (this test only sleeps) reads a majority-parked fraction
-    with a full sample count, and the drain resets to empty."""
+    idle loop (this test stays parked awaiting polls) reads a majority-parked
+    fraction with a full sample count, and the drain resets to empty."""
     idle_window = LoopIdleWindow()
-    watchdog = LoopLagWatchdog(
+    watchdog = _StartupSyncedWatchdog(
         asyncio.get_running_loop(),
         LoopLiveness(),
         budget=100.0,
         warn_budget=50.0,
-        startup_grace=0.0,
+        startup_grace=60.0,
         poll_interval=0.05,
         idle_window=idle_window,
     )
     watchdog.start()
     try:
-        await asyncio.sleep(0.35)  # ~7 polls, the loop parked between beats
+        await watchdog.wait_for_polls(1)
+        watchdog.arm_now()
+        # Six armed polls at 50ms span at least 250ms while keeping the event
+        # loop parked in select() between beats, immune to thread-startup lag.
+        await watchdog.wait_for_polls(6, armed_only=True)
     finally:
         watchdog.stop()
 
@@ -270,7 +340,7 @@ async def test_idle_window_is_absent_before_arming() -> None:
     records a sample, so the drained window is None - the honest
     'nothing observed' for a worker still in import-heavy startup."""
     idle_window = LoopIdleWindow()
-    watchdog = LoopLagWatchdog(
+    watchdog = _StartupSyncedWatchdog(
         asyncio.get_running_loop(),
         LoopLiveness(),
         budget=100.0,
@@ -281,7 +351,7 @@ async def test_idle_window_is_absent_before_arming() -> None:
     )
     watchdog.start()
     try:
-        await asyncio.sleep(0.08)
+        await watchdog.wait_for_polls(2)
     finally:
         watchdog.stop()
 
@@ -319,29 +389,12 @@ async def test_shared_code_object_parent_and_clone_disambiguate_by_active_job(
     parent = _PROBES["stall_blocking_probe"]
     clone = parent.with_options(name="stall_blocking_probe_variant")
     code_map = build_actor_code_names({parent.name: parent, clone.name: clone})
-    tally = StallAttributionTally()
-    watchdog = _StartupSyncedWatchdog(
-        asyncio.get_running_loop(),
-        LoopLiveness(),
-        budget=100.0,
-        warn_budget=0.05,
-        startup_grace=0.0,
-        poll_interval=0.02,
+    events, tally = await _run_probe(
+        "stall_blocking_probe",
         actor_code_names=code_map,
-        stall_tally=tally,
-        list_running_jobs=lambda: running_jobs,
+        running_jobs=running_jobs,
     )
-    try:
-        with structlog.testing.capture_logs() as logs:
-            # Same startup synchronization as _run_probe: capture first,
-            # then start, then hold behind the first beat.
-            watchdog.start()
-            await _wait_for_first_beat(watchdog)
-            await parent(_Payload())
-    finally:
-        watchdog.stop()
 
-    events = [dict(e) for e in logs if e["event"] == "event-loop-stall-attributed"]
     assert events, "the warn tier must emit an attributed stall warning"
     event = events[0]
     assert event["actor"] == expected_actor
