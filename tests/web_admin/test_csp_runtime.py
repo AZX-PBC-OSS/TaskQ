@@ -411,11 +411,11 @@ def test_a_timed_out_jobs_poll_surfaces_the_alert_and_recovers_under_the_ban(
 ) -> None:
     """The jobs page's own poll (admin.js's fetch loop) under the codegen ban.
 
-    Booted from the served page's config islands, the live poll's first tick
-    meets the 503 timeout page: the component raises the visible alert naming
-    the timeout and swaps nothing. The next tick meets the server's swapped
-    table fragment: the alert clears, the container is replaced by the
-    fragment, and the header's range re-reads that fragment's data-total.
+    Booted from the served page's config islands, an HTMX navigation failure
+    raises the shared stale-data alert and the live poll's first tick meets the
+    503 timeout page, raising the component's own alert without swapping. The
+    next tick meets the server's swapped table fragment: both alerts clear, the
+    container is replaced, and the header re-reads that fragment's data-total.
     """
     page = _served_url(strict_csp_admin_app, "/jobs")
     config = json.loads(page.island("taskq-job-config"))
@@ -453,6 +453,7 @@ def test_a_timed_out_jobs_poll_surfaces_the_alert_and_recovers_under_the_ban(
 
     after_failure = result["afterFailure"]
     assert after_failure["hasPollError"] is True
+    assert after_failure["sharedNoticePresent"] is True
     assert "503" in after_failure["pollError"]
     assert "timed out" in after_failure["pollError"]
     assert after_failure["rangeText"] == result["rangeBefore"], (
@@ -462,6 +463,9 @@ def test_a_timed_out_jobs_poll_surfaces_the_alert_and_recovers_under_the_ban(
 
     after_recovery = result["afterRecovery"]
     assert after_recovery["hasPollError"] is False, "a good tick clears the alert"
+    assert after_recovery["sharedNoticePresent"] is False, (
+        "a good fetch poll clears the shared HTMX stale-data alert too"
+    )
     assert after_recovery["containerSwapped"] is True
     fragment_total = int(container_match.group(1))
     assert after_recovery["totalCount"] == fragment_total, (

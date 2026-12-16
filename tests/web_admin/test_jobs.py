@@ -33,7 +33,7 @@ from taskq.web.admin._constants import (
 from taskq.web.admin.jobs import _FILTER_PARAMS, _normalize_row, _truncate_traceback
 
 from . import ServedPage, StubConnection, StubRecord, _StubPool
-from ._fixtures import admin_app, admin_client
+from ._fixtures import admin_app, admin_client, count_granted_access_exclusive_locks
 
 #: The marker, with its optional own-line separator. The separator counts
 #: toward the marker's width, so it is matched with the marker.
@@ -2579,15 +2579,8 @@ async def _assert_stalled_jobs_surfaces_answer_timeouts(
         assert counted.status_code == 503, counted.text[:400]
         assert counted.headers["retry-after"] == "5"
         assert counted.json() == {"detail": "postgres_timeout"}
-        assert (
-            await locker.fetchval(
-                "SELECT count(*) FROM pg_locks WHERE relation = $1::regclass "
-                "AND mode = 'AccessExclusiveLock' AND granted",
-                f'"{schema}".jobs',
-            )
-            == 1
-        ), (
-            "both responses arrived while the read was still blocked, so only their own bound ended them"
+        assert await count_granted_access_exclusive_locks(locker, f'"{schema}".jobs') == 1, (
+            "only the locker may hold jobs ACCESS EXCLUSIVE when both timeout 503s are answered"
         )
     finally:
         await locker.execute("ROLLBACK")

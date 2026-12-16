@@ -126,6 +126,10 @@ const jobConfig = {
 const jobConfigIsland = { textContent: "" };
 global.document = {
     addEventListener(name, fn) { listeners[name] = fn; },
+    dispatchEvent(event) {
+        if (listeners[event.type]) listeners[event.type](event);
+        return true;
+    },
     body: {
         addEventListener(name, fn) { listeners[name] = fn; },
         removeEventListener(name, fn) { if (listeners[name] === fn) delete listeners[name]; },
@@ -172,6 +176,7 @@ global.document = {
     },
 };
 global.Alpine = { data(name, factory) { components[name] = factory; } };
+global.CustomEvent = class { constructor(type) { this.type = type; } };
 // The stub form's fields: what the browser would submit from #job-filters.
 // FormData yields them verbatim and the table poll sends them as-is - the
 // /jobs route declares the table-only live toggle too.

@@ -56,6 +56,8 @@ from tests.test_insights import (
     _seed_worker,
 )
 
+from ._fixtures import count_granted_access_exclusive_locks, refresh_insights_live_workers
+
 pytestmark = pytest.mark.integration
 
 _PG_IMAGE = os.environ.get("TASKQ_TEST_PG_IMAGE") or "postgres:18-alpine"
@@ -354,9 +356,15 @@ async def lab(plain_dsn: str, timescale_dsn: str) -> AsyncIterator[_Lab]:
 @pytest.fixture(params=["plain", "timescale"], ids=["plain-pg", "hypertable"])
 async def matrix(request: pytest.FixtureRequest, lab: _Lab) -> tuple[_Mounted, _Mounted]:
     """The same test body against both containers: (mixed, healthy)."""
-    if request.param == "plain":
-        return lab.plain_mixed, lab.plain_healthy
-    return lab.ts_mixed, lab.ts_healthy
+    mounted = (
+        (lab.plain_mixed, lab.plain_healthy)
+        if request.param == "plain"
+        else (lab.ts_mixed, lab.ts_healthy)
+    )
+    for item in mounted:
+        await refresh_insights_live_workers(item.app.state.taskq_pg_pool, item.schema)
+        item.app.state.taskq_fleet_snapshot_memo.invalidate()
+    return mounted
 
 
 # ── HTTP helpers (the web_admin idiom: httpx ASGI transport) ────────────
@@ -757,6 +765,8 @@ async def test_insights_renders_the_verdicts_of_queues_past_the_page_ceiling(
 ) -> None:
     """``/insights`` is uncapped: queues past the fleet page's 200-row ceiling
     still render, each with the verdict its own facts earn."""
+    await refresh_insights_live_workers(ceiling_lab.app.state.taskq_pg_pool, ceiling_lab.schema)
+    ceiling_lab.app.state.taskq_fleet_snapshot_memo.invalidate()
     html = await _html(ceiling_lab)
 
     # The paused queue beyond the ceiling: its pause suppresses the capacity
@@ -794,6 +804,8 @@ async def test_the_fleet_endpoint_carries_the_bounded_queue_page(
     """``/api/fleet`` answers the bounded page: exactly the ceiling's worth of
     queues, the truncation flag, and only the paused queue of the three that
     sort past it."""
+    await refresh_insights_live_workers(ceiling_lab.app.state.taskq_pg_pool, ceiling_lab.schema)
+    ceiling_lab.app.state.taskq_fleet_snapshot_memo.invalidate()
     response = await _get(ceiling_lab, "/admin/api/fleet")
     assert response.status_code == 200, response.text[:400]
     body = response.json()
@@ -971,13 +983,8 @@ async def test_a_stalled_read_times_out_without_caching_or_leaking_the_bound(
             "a timed-out request must never render a partial snapshot"
         )
         assert (
-            await locker.fetchval(
-                "SELECT count(*) FROM pg_locks WHERE relation = $1::regclass "
-                "AND mode = 'AccessExclusiveLock' AND granted",
-                f'"{mounted.schema}".jobs',
-            )
-            == 1
-        ), "the response arrived while the read was still blocked"
+            await count_granted_access_exclusive_locks(locker, f'"{mounted.schema}".jobs') == 1
+        ), "only the locker may hold jobs ACCESS EXCLUSIVE when the timeout 503 is answered"
         timeout_events = [
             event for event in structlog_capture if event.get("event") == "admin-postgres-timeout"
         ]

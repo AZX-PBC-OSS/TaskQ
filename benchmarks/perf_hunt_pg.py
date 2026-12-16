@@ -248,6 +248,7 @@ async def measure_admin(
     from taskq.web.admin import history as admin_history
     from taskq.web.admin.jobs import (
         _ALL_STATUSES,  # pyright: ignore[reportPrivateUsage]
+        _CAPPED_COUNT_SQL,  # pyright: ignore[reportPrivateUsage]
         _LIVE_COLS,  # pyright: ignore[reportPrivateUsage]
         _SORTABLE_LIVE,  # pyright: ignore[reportPrivateUsage]
         _build_paginated_sql,  # pyright: ignore[reportPrivateUsage]
@@ -279,7 +280,7 @@ async def measure_admin(
         await pool.fetch(query_sql, *query_params)
         times.add("admin.jobs_list page[50]", time.perf_counter() - t0)
 
-        count_sql = f'SELECT COUNT(*) FROM "{schema}".jobs WHERE {where}'  # noqa: S608  # Why: mirrors the route's assembled count statement
+        count_sql = _CAPPED_COUNT_SQL.format(table=f'"{schema}".jobs', where=where)
         t0 = time.perf_counter()
         await pool.fetchval(count_sql, *params)
         times.add("admin.jobs_count", time.perf_counter() - t0)

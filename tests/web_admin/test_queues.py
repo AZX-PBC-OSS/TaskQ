@@ -45,6 +45,7 @@ from ._fixtures import (
     QUEUE_DRAINING_BADGE_RE,
     admin_app,
     admin_client,
+    count_granted_access_exclusive_locks,
     queue_cap_cell_markup,
     render_queues_page,
 )
@@ -2278,12 +2279,10 @@ async def test_a_lock_canceled_read_answers_503_and_leaves_no_bound_behind(
                 "application's later aggregate deadline"
             )
             assert not [e for e in captured if e.get("event") == "admin-read-timeout"]
-            granted = await locker.fetchval(
-                "SELECT count(*) FROM pg_locks WHERE relation = $1::regclass "
-                "AND mode = 'AccessExclusiveLock' AND granted",
-                f'"{schema}".jobs',
+            granted = await count_granted_access_exclusive_locks(locker, f'"{schema}".jobs')
+            assert granted == 1, (
+                "only the locker may hold jobs ACCESS EXCLUSIVE when the timeout 503 is answered"
             )
-            assert granted == 1, "the 503 arrived while the read was still blocked on the lock"
         finally:
             await locker.execute("ROLLBACK")
             await locker.close()

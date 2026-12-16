@@ -1329,6 +1329,7 @@ const statusIsland = { textContent: JSON.stringify({ chip: {}, text: {}, badgeBa
 const jobConfigIsland = { textContent: JSON.stringify({ tab: "live", liveOn: true, pollIntervalMs: 1000, basePath: "/admin", totalCount: 0 }) };
 global.document = {
     addEventListener(name, fn) { if (name === "alpine:init") fn(); },
+    dispatchEvent() { return true; },
     body: { addEventListener() {}, removeEventListener() {} },
     getElementById(id) {
         if (id === "job-filters") return form;
@@ -1363,6 +1364,7 @@ global.document = {
     },
 };
 global.Alpine = { data(name, factory) { components[name] = factory; } };
+global.CustomEvent = class { constructor(type) { this.type = type; } };
 global.FormData = class { *[Symbol.iterator]() {} };
 global.EventSource = class { addEventListener() {} close() {} };
 global.setInterval = () => 1;

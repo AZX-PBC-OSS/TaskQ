@@ -28,7 +28,8 @@ the docs' opt-in guidance actually gets acted on:
    docs/guides/timescaledb.md's read-win story does not extend to
    compressed-chunk page walks).
 2. **Count queries at scale** — ``count(*)`` on the whole archive and a
-   status-filtered count (the ``/jobs/count`` shape).
+   status-filtered full count kept as the legacy baseline. The current
+   ``/jobs/count`` route caps its count at 1,000 rows.
 3. **Retention drain at scale** — the expired cohort (100k rows,
    ``expire_at`` in the past) drained by the production sweep machinery
    (``_compose_expiry_sql`` / ``_run_prune_batch``) in 10k batches:

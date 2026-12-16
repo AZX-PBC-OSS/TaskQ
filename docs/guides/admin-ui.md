@@ -228,11 +228,13 @@ The history page's row read, recent-window summary, and optional error-class
 facet each run in their own `READ ONLY` transaction with a transaction-local
 `statement_timeout = '2000ms'` on one connection checkout under a 6 s aggregate
 deadline. A statement or aggregate overrun answers `503` with `Retry-After: 5`,
-ordinary SQL errors stay `500`, and a facet read that fails or times out
-degrades to no suggestions rather than failing the page. `GET
-/admin/api/history/stats` runs its exact aggregate in a `READ ONLY` transaction
-with `statement_timeout = '2000ms'` inside a 2.5 s deadline, answering `503
-{"detail": "postgres_timeout"}` with `Retry-After: 5` on timeout.
+and ordinary SQL errors stay `500`. A facet read that fails or is cancelled at
+its own statement bound degrades to no suggestions rather than failing the page,
+while an overrun of the page's aggregate deadline answers `503` like the
+required reads. `GET /admin/api/history/stats` runs its exact aggregate in a
+`READ ONLY` transaction with `statement_timeout = '2000ms'` inside a 2.5 s
+deadline, answering `503 {"detail": "postgres_timeout"}` with `Retry-After: 5`
+on timeout.
 
 `GET /admin/jobs/count` returns `{"count": <int>, "capped": <bool>}` for the same
 `tab` and filter parameters as `GET /admin/jobs`. At or below 1,000 matching

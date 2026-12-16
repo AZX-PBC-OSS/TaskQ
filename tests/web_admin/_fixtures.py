@@ -656,6 +656,42 @@ def admin_app(pool: Any, schema: str, **router_kwargs: Any) -> FastAPI:
     return app
 
 
+async def count_granted_access_exclusive_locks(
+    conn: asyncpg.Connection, qualified_table: str
+) -> int:
+    """Granted ACCESS EXCLUSIVE rows on *qualified_table* in this database only.
+
+    ``pg_locks`` is cluster-wide and every module database is cloned from the
+    invocation's one template, so the same table carries the same OID in each
+    sibling database: unscoped, another xdist worker's lock-holding test
+    counts here too (the scope ``check_reclaim_visibility_risk`` already
+    carries in production).
+    """
+    count = await conn.fetchval(
+        "SELECT count(*) FROM pg_locks "
+        "WHERE relation = $1::regclass "
+        "AND mode = 'AccessExclusiveLock' AND granted "
+        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        qualified_table,
+    )
+    return int(count)
+
+
+async def refresh_insights_live_workers(pool: asyncpg.Pool, schema: str) -> None:
+    """Heartbeat the insights fixtures' live workers, not their stale control.
+
+    Live workers are seeded five seconds before the module starts, while the
+    deliberately stale worker's heartbeat is fifty minutes after its start.
+    Re-heartbeating at each test's arrange phase keeps the 30-second liveness
+    verdict independent of module runtime and test order.
+    """
+    async with pool.acquire() as conn:
+        await conn.execute(
+            f'UPDATE "{schema}".workers SET last_seen_at = clock_timestamp() '  # noqa: S608  # Why: fixture-owned schema identifier.
+            "WHERE last_seen_at > started_at + interval '59 minutes'"
+        )
+
+
 def legacy_wired_admin_app(
     pool: Any, schema: str, **router_kwargs: Any
 ) -> tuple[FastAPI, AdminBundle]:

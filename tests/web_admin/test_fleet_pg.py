@@ -83,7 +83,12 @@ from tests.test_insights import (
     _seed_terminal_job,  # pyright: ignore[reportPrivateUsage]
     _seed_worker,  # pyright: ignore[reportPrivateUsage]
 )
-from tests.web_admin._fixtures import QUEUE_DRAINING_BADGE_RE, admin_app, set_admin_test_env
+from tests.web_admin._fixtures import (
+    QUEUE_DRAINING_BADGE_RE,
+    admin_app,
+    count_granted_access_exclusive_locks,
+    set_admin_test_env,
+)
 from tests.web_admin.test_insights import (
     _seed_queue_page_ceiling_fleet,  # pyright: ignore[reportPrivateUsage]  # Why: the ceiling fleet is one shape, seeded once for both suites.
     _snapshot_read_at,  # pyright: ignore[reportPrivateUsage]  # Why: the freshness disclosure's one parser, shared with the insights suite.
@@ -367,7 +372,7 @@ class _FleetLab:
 
 @pytest.fixture(scope="module")
 async def lab(plain_dsn: str) -> AsyncIterator[_FleetLab]:
-    """Migrate two schemas, seed both fleets, and mount five real admin apps.
+    """Migrate two schemas, seed both fleets, and mount six real admin apps.
 
     The dev environment is set here (not only through the per-test autouse
     fixture) because ``create_router`` resolves its settings at module-fixture
@@ -1001,14 +1006,9 @@ async def test_a_stalled_read_times_out_without_caching_or_leaking_the_bound(
         )
         assert response.headers["retry-after"] == "5"
         assert response.json() == {"detail": "postgres_timeout"}
-        assert (
-            await locker.fetchval(
-                "SELECT count(*) FROM pg_locks WHERE relation = $1::regclass "
-                "AND mode = 'AccessExclusiveLock' AND granted",
-                f'"{lab.schema}".jobs',
-            )
-            == 1
-        ), "the response arrived while the read was still blocked"
+        assert await count_granted_access_exclusive_locks(locker, f'"{lab.schema}".jobs') == 1, (
+            "only the locker may hold jobs ACCESS EXCLUSIVE when the timeout 503 is answered"
+        )
         assert elapsed >= _STATEMENT_TIMEOUT_S, (
             "the request answered while the lock was still held, so only its own "
             f"statement timeout can have ended the read (elapsed {elapsed:.1f}s)"
@@ -1161,11 +1161,11 @@ async def test_a_timeout_storm_leaves_every_pool_connection_clean(lab: _FleetLab
     session bound, holds no open transaction, and every admin surface answers
     200 again on the first try.
     """
-    bound_probe = await asyncpg.connect(lab.dsn)
+    session_reader = await asyncpg.connect(lab.dsn)
     try:
-        default_bound = await bound_probe.fetchval("SHOW statement_timeout")
+        default_bound = await session_reader.fetchval("SHOW statement_timeout")
     finally:
-        await bound_probe.close()
+        await session_reader.close()
 
     _invalidate_snapshot(lab.hygiene_app)
     locker = await asyncpg.connect(lab.dsn)

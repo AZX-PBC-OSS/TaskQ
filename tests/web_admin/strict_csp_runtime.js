@@ -805,7 +805,7 @@ async function htmxPollFailureScenario() {
         runScripts: "outside-only",
     });
     const domWindow = dom.window;
-    // htmx's history bookkeeping and chrome.js's system-theme probe are the
+    // htmx's history bookkeeping and chrome.js's system-theme check are the
     // surrounding subsystems, not the failure path under test.
     domWindow.document.evaluate = () => ({ iterateNext: () => null });
     domWindow.XPathEvaluator = class {
@@ -1003,6 +1003,18 @@ async function jobsPollFailureScenario() {
     container.id = "job-table-container";
     const form = makeElement("form");
     form.id = "job-filters";
+    const main = makeElement("main");
+    main.insertBefore = (child) => {
+        main.children.unshift(child);
+        child.parentNode = main;
+        return child;
+    };
+    main.removeChild = (child) => {
+        const index = main.children.indexOf(child);
+        if (index >= 0) main.children.splice(index, 1);
+        child.parentNode = null;
+        return child;
+    };
     // The swapped fragment, as the server rendered it: its root carries the
     // filtered total the component re-reads (the payload names the values so
     // the double cannot drift from the served attrs).
@@ -1015,8 +1027,12 @@ async function jobsPollFailureScenario() {
         getElementById: (id) => {
             if (id === "job-table-container") return container;
             if (id === "job-filters") return form;
+            if (id === "taskq-poll-degradation") {
+                return main.children.find((child) => child.id === id) || null;
+            }
             return null;
         },
+        querySelector: (selector) => selector === "main" ? main : null,
         createElement: (tag) => {
             const el = makeElement(tag);
             el.querySelector = (selector) =>
@@ -1025,6 +1041,7 @@ async function jobsPollFailureScenario() {
         },
     });
     installGlobals(dom, makeWindow(dom.document, { htmx: undefined }));
+    loadFresh("chrome.js");
 
     page.init();
     const pollHandler = intervals[0] ? intervals[0].handler : null;
@@ -1042,6 +1059,15 @@ async function jobsPollFailureScenario() {
     };
 
     const rangeBefore = page.rangeText;
+    // An operator's failed HTMX navigation uses the shared chrome alert. The
+    // fetch poll's recovery must clear that alert as well as its own.
+    dom.document.dispatchEvent({
+        type: "htmx:responseError",
+        detail: { xhr: { status: 503 } },
+    });
+    const sharedNotice = () => main.children.find(
+        (child) => child.id === "taskq-poll-degradation"
+    ) || null;
     global.fetch = () => answer(503, PAYLOAD.timeoutPage);
     pollHandler();
     await settle();
@@ -1049,6 +1075,7 @@ async function jobsPollFailureScenario() {
         pollError: page.pollError,
         rangeText: page.rangeText,
         hasPollError: page.hasPollError,
+        sharedNoticePresent: sharedNotice() !== null,
         containerSwapped: container.outerHTML === PAYLOAD.refreshed,
     };
 
@@ -1061,6 +1088,7 @@ async function jobsPollFailureScenario() {
         rangeText: page.rangeText,
         totalCount: page.totalCount,
         totalCountCapped: page.totalCountCapped,
+        sharedNoticePresent: sharedNotice() !== null,
         containerSwapped: container.outerHTML === PAYLOAD.refreshed,
     };
 

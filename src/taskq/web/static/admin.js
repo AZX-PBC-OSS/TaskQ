@@ -555,6 +555,11 @@
                             if (el) {
                                 container.outerHTML = el.outerHTML;
                                 self.pollError = "";
+                                // This fetch swap has no htmx lifecycle. Tell
+                                // the shared chrome to clear any stale-data
+                                // alert left by an earlier failed HTMX request
+                                // without faking an operator-initiated swap.
+                                document.dispatchEvent(new CustomEvent("taskq:refreshSuccess"));
                             }
                             if (window.lucide) lucide.createIcons();
                             // The range follows the table the operator is

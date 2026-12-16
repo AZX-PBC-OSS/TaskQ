@@ -107,10 +107,13 @@
 
     // The two ways an htmx request fails without a body to swap: an answer the
     // server refused (4xx/5xx) and no answer at all. No admin page configures
-    // an htmx request timeout, so there is no third event to watch.
+    // an htmx request timeout, so there is no third event to watch. The jobs
+    // page's fetch poll reports its successful swaps separately because they
+    // do not pass through htmx's event lifecycle.
     document.addEventListener("htmx:responseError", reportRefreshFailure);
     document.addEventListener("htmx:sendError", reportRefreshFailure);
     document.addEventListener("htmx:afterSwap", clearRefreshFailure);
+    document.addEventListener("taskq:refreshSuccess", clearRefreshFailure);
 
     // ── Lucide icons ────────────────────────────────────────────────────
 

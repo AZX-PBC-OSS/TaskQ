@@ -721,6 +721,7 @@ for (const [id, status] of page.rows) {
 
 global.document = {
     addEventListener(name, fn) { if (name === "alpine:init") global.alpineInit = fn; },
+    dispatchEvent() { return true; },
     body: {
         addEventListener() {},
         removeEventListener() {},
@@ -765,6 +766,7 @@ global.document = {
 };
 
 global.Alpine = { data(name, factory) { components[name] = factory; } };
+global.CustomEvent = class { constructor(type) { this.type = type; } };
 global.FormData = class { *[Symbol.iterator]() {} };
 global.EventSource = class {
     constructor(url) { this.url = url; this.handlers = {}; net.push("sse-open:" + url); global.lastEventSource = this; }

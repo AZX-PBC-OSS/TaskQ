@@ -57,6 +57,8 @@ from tests.test_insights import (
     _seed_worker,
 )
 
+from ._fixtures import refresh_insights_live_workers
+
 pytestmark = pytest.mark.integration
 
 _PG_IMAGE = os.environ.get("TASKQ_TEST_PG_IMAGE") or "postgres:18-alpine"
@@ -391,9 +393,15 @@ async def lab(plain_dsn: str, timescale_dsn: str) -> AsyncIterator[_Lab]:
 @pytest.fixture(params=["plain", "timescale"], ids=["plain-pg", "hypertable"])
 async def matrix(request: pytest.FixtureRequest, lab: _Lab) -> tuple[_Mounted, _Mounted]:
     """The same test body against both containers: (edges, twin)."""
-    if request.param == "plain":
-        return lab.plain_edges, lab.plain_twin
-    return lab.ts_edges, lab.ts_twin
+    mounted = (
+        (lab.plain_edges, lab.plain_twin)
+        if request.param == "plain"
+        else (lab.ts_edges, lab.ts_twin)
+    )
+    for item in mounted:
+        await refresh_insights_live_workers(item.pool, item.schema)
+        item.app.state.taskq_fleet_snapshot_memo.invalidate()
+    return mounted
 
 
 # ── HTTP helpers (the web_admin idiom: httpx ASGI transport) ────────────
@@ -749,6 +757,9 @@ async def test_both_engines_render_the_same_page_byte_for_byte(lab: _Lab) -> Non
     plain Postgres and TimescaleDB hypertables, across every declared
     window (minus only a per-request token, if one ever appears)."""
     for window in INSIGHTS_WINDOWS:
+        for mounted in (lab.plain_twin, lab.ts_twin):
+            await refresh_insights_live_workers(mounted.pool, mounted.schema)
+            mounted.app.state.taskq_fleet_snapshot_memo.invalidate()
         plain = await _html(lab.plain_twin, f"/admin/insights?window={window}")
         ts = await _html(lab.ts_twin, f"/admin/insights?window={window}")
         assert _normalize(plain) == _normalize(ts), (
@@ -869,6 +880,7 @@ async def test_a_parametrised_page_poll_keeps_its_selections_and_its_transport(
     carry the poll attributes again — the outerHTML self-replacement
     idiom: the transport survives its own swap, tick after tick."""
     schema = lab.plain_twin.schema
+    await refresh_insights_live_workers(lab.plain_twin.pool, schema)
     pool = await asyncpg.create_pool(plain_dsn, min_size=1, max_size=2)
     try:
         bundle = create_router(
