@@ -165,6 +165,12 @@ _CORPUS: tuple[str, ...] = (
     # incompatible operation signature, and the excluded lifecycle/backend
     # surfaces red on both checkers.
     "taskq_client_protocol_types.py",
+    # the cron declaration and schedule client surfaces bind an ``ActorRef``
+    # to its payload model: a matching model, a returned-model factory, a
+    # legacy dict, and a payload-less schedule stay clean, while another
+    # actor's model, a factory returning the wrong model, and a payload plus
+    # a factory red on both checkers.
+    "cron_schedule_client_types.py",
 )
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 

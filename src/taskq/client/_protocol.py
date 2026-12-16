@@ -26,9 +26,9 @@ Individual operations still carry their backend contracts (for example,
 from __future__ import annotations
 
 import builtins  # Why: the ``list()`` operation below would otherwise shadow the builtin in annotation scope.
-from collections.abc import Collection, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from datetime import datetime, timedelta
-from typing import Any, Protocol
+from typing import Any, Protocol, overload
 from uuid import UUID
 
 from pydantic import BaseModel, TypeAdapter
@@ -58,7 +58,7 @@ from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
 )
-from taskq.cron import CronScheduleSpec, ScheduleHandle
+from taskq.cron import CronScheduleSpec, PayloadFactoryCallable, ScheduleHandle
 from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
@@ -202,9 +202,64 @@ class TaskQClient(Protocol):
         """List batches matching *filter*."""
         ...
 
+    @overload
     async def create_schedule[P: BaseModel, R: BaseModel | None](
         self,
-        actor: str | ActorRef[P, R],
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: None = None,
+        static_payload: P | dict[str, object],
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleHandle:
+        """Create a cron schedule."""
+        ...
+
+    @overload
+    async def create_schedule[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | Callable[[], P | Awaitable[P]],
+        static_payload: None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleHandle:
+        """Create a cron schedule whose payload comes from a factory."""
+        ...
+
+    @overload
+    async def create_schedule[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: None = None,
+        static_payload: None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleHandle:
+        """Create a payload-less cron schedule for a typed actor."""
+        ...
+
+    @overload
+    async def create_schedule(
+        self,
+        actor: str | ActorRef[Any, Any],
         cron_expr: str,
         *,
         timezone: str = "UTC",
@@ -216,12 +271,102 @@ class TaskQClient(Protocol):
         enabled: bool = True,
         owner: CronScheduleOwner = "operator",
     ) -> ScheduleHandle:
+        """Accept the legacy union-typed actor and optional payload arguments."""
+        ...
+
+    @overload
+    async def create_schedule(
+        self,
+        actor: str,
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | PayloadFactoryCallable | None = None,
+        static_payload: BaseModel | dict[str, object] | None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleHandle:
+        """Create a cron schedule for an actor named as a string."""
+        ...
+
+    async def create_schedule(
+        self,
+        actor: str | ActorRef[Any, Any],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | PayloadFactoryCallable | None = None,
+        static_payload: BaseModel | dict[str, object] | None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleHandle:
         """Create a cron schedule."""
         ...
 
+    @overload
     async def converge_schedule[P: BaseModel, R: BaseModel | None](
         self,
-        actor: str | ActorRef[P, R],
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: None = None,
+        static_payload: P | dict[str, object],
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult:
+        """Create a schedule or converge an existing one to this definition."""
+        ...
+
+    @overload
+    async def converge_schedule[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | Callable[[], P | Awaitable[P]],
+        static_payload: None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult:
+        """Converge a schedule whose payload comes from a factory."""
+        ...
+
+    @overload
+    async def converge_schedule[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: None = None,
+        static_payload: None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult:
+        """Converge a payload-less schedule for a typed actor."""
+        ...
+
+    @overload
+    async def converge_schedule(
+        self,
+        actor: str | ActorRef[Any, Any],
         cron_expr: str,
         *,
         timezone: str = "UTC",
@@ -233,13 +378,48 @@ class TaskQClient(Protocol):
         enabled: bool = True,
         owner: CronScheduleOwner = "operator",
     ) -> ScheduleConvergenceResult:
+        """Accept the legacy union-typed actor and optional payload arguments."""
+        ...
+
+    @overload
+    async def converge_schedule(
+        self,
+        actor: str,
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | PayloadFactoryCallable | None = None,
+        static_payload: BaseModel | dict[str, object] | None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult:
+        """Converge a schedule for an actor named as a string."""
+        ...
+
+    async def converge_schedule(
+        self,
+        actor: str | ActorRef[Any, Any],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | PayloadFactoryCallable | None = None,
+        static_payload: BaseModel | dict[str, object] | None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult:
         """Create a schedule or converge an existing one to this definition."""
         ...
 
     async def list_schedules(
         self,
         *,
-        actor: str | None = None,
+        actor: str | ActorRef[Any, Any] | None = None,
         enabled: bool | None = None,
     ) -> builtins.list[ScheduleRecord]:
         """List cron schedules, optionally filtered by actor or enabled status."""
@@ -261,8 +441,8 @@ class TaskQClient(Protocol):
         timezone: str | None = None,
         dst_strategy: DstStrategy | None = None,
         enabled: bool | None = None,
-        payload_factory: str | None = None,
-        static_payload: dict[str, object] | None = None,
+        payload_factory: str | PayloadFactoryCallable | None = None,
+        static_payload: BaseModel | dict[str, object] | None = None,
         clear_payload_factory: bool = False,
     ) -> ScheduleRecord:
         """Update the supplied fields of a cron schedule."""

@@ -58,6 +58,10 @@ async def _test_actor(_payload: _Payload) -> None:
     pass
 
 
+def _taskq_payload_factory() -> _Payload:
+    return _Payload(value=5)
+
+
 # Result adapter for void actors
 _RA: TypeAdapter[None] = TypeAdapter(type(None))
 
@@ -1675,6 +1679,31 @@ class TestSchedules:
         assert refetched is not None
         assert refetched.id == recreated.schedule_id
         assert refetched.cron_expr == "0 4 * * *"
+
+    async def test_typed_payload_and_factory_delegation(self, pg_dsn: str) -> None:
+        """TaskQ's overloaded schedule doors forward typed payloads and callable factories."""
+        await _migrate(pg_dsn)
+        async with TaskQ(dsn=pg_dsn, schema=_SCHEMA_LABEL) as tq:
+            await tq.create_schedule(
+                _test_actor,
+                "0 * * * *",
+                name="tq-typed-payload",
+                static_payload=_Payload(value=3),
+            )
+            stored = await tq.get_schedule_by_name(_test_actor, "tq-typed-payload")
+
+            converged = await tq.converge_schedule(
+                _test_actor,
+                "0 * * * *",
+                name="tq-typed-payload",
+                payload_factory=_taskq_payload_factory,
+            )
+
+        assert stored is not None
+        assert stored.metadata["static_payload"] == {"value": 3}
+        assert converged.created is False
+        assert converged.schedule.id == stored.id
+        assert converged.schedule.payload_factory == f"{__name__}._taskq_payload_factory"
 
 
 # ---------------------------------------------------------------------------

@@ -6,6 +6,9 @@ _resolve_factory succeeds and caches.
 _resolve_factory failure - ModuleNotFoundError.
 _resolve_factory failure - AttributeError.
 cron() with both payload_factory and static_payload raises ValueError.
+cron() with an ActorRef validates and stores its payload model in JSON mode,
+       rejects non-importable payload factories, and never runs a model
+       validator for a payload-less declaration.
 property test - compute_next_fire_after always returns a datetime
        strictly after the `after` argument for valid expressions.
 """
@@ -14,10 +17,12 @@ import asyncio
 import contextlib
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Awaitable, Iterator
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
-from typing import Any, cast
+from decimal import Decimal
+from enum import StrEnum
+from typing import Any, Self, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -25,8 +30,9 @@ import pytest
 from croniter import croniter
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, model_validator
 
+from taskq import PayloadValidationError, actor
 from taskq.backend._protocol import ScheduleRecord
 from taskq.cron import (
     DST_STRATEGIES,
@@ -527,6 +533,212 @@ def test_cron_auto_registers() -> None:
     spec = cron("0 * * * *", "auto_actor")
     registered = get_registered_crons()
     assert spec in registered
+
+
+# ── Typed actor refs and payload declarations ──────────────────────────
+
+
+class _Tone(StrEnum):
+    WARM = "warm"
+
+
+class _InvoicePayload(BaseModel):
+    amount: Decimal
+    tone: _Tone
+
+
+class _OtherPayload(BaseModel):
+    other: str = ""
+
+
+@actor(name="_cron_invoice_actor")
+async def _cron_invoice_actor(payload: _InvoicePayload) -> None:
+    pass
+
+
+class _NeverValidatedPayload(BaseModel):
+    value: int = 0
+
+    @model_validator(mode="after")
+    def _refuse_validation(self) -> Self:
+        raise ValueError("a payload model must not be validated when no payload is declared")
+
+
+@actor(name="_cron_never_validated_actor")
+async def _cron_never_validated_actor(payload: _NeverValidatedPayload) -> None:
+    pass
+
+
+def _invoice_factory() -> _InvoicePayload:
+    return _InvoicePayload(amount=Decimal("2"), tone=_Tone.WARM)
+
+
+async def _async_invoice_factory() -> _InvoicePayload:
+    return _InvoicePayload(amount=Decimal("3"), tone=_Tone.WARM)
+
+
+class _AwaitableInvoicePayload:
+    def __await__(self) -> Iterator[Any]:
+        async def build() -> _InvoicePayload:
+            return _InvoicePayload(amount=Decimal("4"), tone=_Tone.WARM)
+
+        return build().__await__()
+
+
+def _awaitable_invoice_factory() -> Awaitable[_InvoicePayload]:
+    return _AwaitableInvoicePayload()
+
+
+def _exploding_invoice_factory() -> _InvoicePayload:
+    raise AssertionError("a payload factory must not be called at declaration time")
+
+
+def _make_closure_factory() -> object:
+    def _nested_factory() -> _InvoicePayload:
+        return _InvoicePayload(amount=Decimal("4"), tone=_Tone.WARM)
+
+    return _nested_factory
+
+
+class _FactoryOwner:
+    def build(self) -> _InvoicePayload:
+        return _InvoicePayload(amount=Decimal("5"), tone=_Tone.WARM)
+
+
+class _CallableFactory:
+    def __call__(self) -> _InvoicePayload:
+        return _InvoicePayload(amount=Decimal("6"), tone=_Tone.WARM)
+
+
+#: Non-importable factories a declaration must refuse: the worker imports the
+#: stored dotted path, and none of these is reachable by name.
+_NON_IMPORTABLE_FACTORIES = (
+    (lambda: _InvoicePayload(amount=Decimal("7"), tone=_Tone.WARM), "lambda"),
+    (_make_closure_factory(), "module-level function"),
+    (_FactoryOwner().build, "bound method"),
+    (_CallableFactory(), "callable instances"),
+)
+
+
+def test_cron_with_actor_ref_stores_model_payload_in_json_mode() -> None:
+    """A typed ref binds the payload model, stored JSON-safe like enqueue stores it."""
+    spec = cron(
+        "0 * * * *",
+        _cron_invoice_actor,
+        static_payload=_InvoicePayload(amount=Decimal("1.50"), tone=_Tone.WARM),
+    )
+
+    assert spec.actor == "_cron_invoice_actor"
+    assert spec.static_payload == {"amount": "1.50", "tone": "warm"}
+
+
+def test_cron_with_string_actor_stores_a_model_payload_in_json_mode() -> None:
+    """The legacy string actor keeps working and still gets JSON-safe serialization."""
+    spec = cron(
+        "0 * * * *",
+        "_cron_invoice_actor",
+        static_payload=_InvoicePayload(amount=Decimal("1.50"), tone=_Tone.WARM),
+    )
+
+    assert spec.actor == "_cron_invoice_actor"
+    assert spec.static_payload == {"amount": "1.50", "tone": "warm"}
+
+
+def test_cron_with_actor_ref_rejects_another_actors_payload_model() -> None:
+    """A mismatched payload model fails at declaration time, before registration."""
+    with pytest.raises(PayloadValidationError, match="_cron_invoice_actor"):
+        cron(
+            "0 * * * *",
+            _cron_invoice_actor,
+            static_payload=_OtherPayload(),  # pyright: ignore[reportCallIssue]  # Why: the test's point is the static mismatch the overload rejects and the runtime validation catches.
+        )
+
+    assert "_cron_invoice_actor" not in [spec.actor for spec in get_registered_crons()]
+
+
+def test_cron_with_actor_ref_rejects_an_invalid_field_dict() -> None:
+    """A dict missing a required model field fails with the field path, not a silent store."""
+    with pytest.raises(PayloadValidationError) as excinfo:
+        cron(
+            "0 * * * *",
+            _cron_invoice_actor,
+            static_payload={"tone": "warm"},  # pyright: ignore[reportCallIssue]  # Why: a typed ref rejects a raw dict statically; the test pins the runtime validation behind that door.
+        )
+
+    assert excinfo.value.actor == "_cron_invoice_actor"
+    assert [error["loc"] for error in excinfo.value.validation_errors] == [("amount",)]
+
+
+def test_cron_with_actor_ref_and_no_payload_never_validates_the_model() -> None:
+    """A payload-less declaration must not run the actor's model validators."""
+    spec = cron("0 * * * *", _cron_never_validated_actor)
+
+    assert spec.actor == "_cron_never_validated_actor"
+    assert spec.static_payload is None
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        _invoice_factory,
+        _async_invoice_factory,
+        _exploding_invoice_factory,
+    ],
+    ids=["sync", "async", "never-called"],
+)
+def test_cron_stores_a_module_level_factory_as_its_dotted_path(
+    factory: Any,
+) -> None:
+    """A callable factory becomes the importable path, and the callable is never invoked."""
+    spec = cron("0 * * * *", _cron_invoice_actor, payload_factory=factory)
+
+    assert spec.payload_factory == f"{__name__}.{factory.__qualname__}"
+    assert spec.static_payload is None
+
+
+@pytest.mark.parametrize(
+    ("factory", "diagnosis"),
+    _NON_IMPORTABLE_FACTORIES,
+    ids=["lambda", "closure", "bound-method", "callable-instance"],
+)
+def test_cron_rejects_a_payload_factory_it_cannot_import(factory: Any, diagnosis: str) -> None:
+    """Only a module-level function can be stored as a path the worker imports."""
+    with pytest.raises(ValueError, match=diagnosis):
+        cron("0 * * * *", _cron_invoice_actor, payload_factory=factory)
+
+
+def test_cron_rejects_a_factory_replaced_on_its_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stored path must resolve back to the same function, not another module attribute."""
+    original_factory = _invoice_factory
+    monkeypatch.setattr(f"{__name__}._invoice_factory", _async_invoice_factory)
+
+    with pytest.raises(ValueError, match="under that name"):
+        cron("0 * * * *", _cron_invoice_actor, payload_factory=original_factory)
+
+
+@pytest.mark.asyncio
+async def test_resolve_payload_serializes_model_results_in_json_mode() -> None:
+    """A factory's model result reaches the job payload exactly as enqueue stores it.
+
+    JSON mode is the contract for values a plain ``model_dump`` leaves as
+    Python objects: a Decimal would otherwise reach the jsonb write as a
+    non-JSON value and an enum as its member.
+    """
+    sync_result = await resolve_payload(f"{__name__}._invoice_factory", {})
+    async_result = await resolve_payload(f"{__name__}._async_invoice_factory", {})
+
+    assert sync_result == {"amount": "2", "tone": "warm"}
+    assert async_result == {"amount": "3", "tone": "warm"}
+
+
+@pytest.mark.asyncio
+async def test_resolve_payload_awaits_a_factory_returned_awaitable() -> None:
+    """The published Awaitable factory contract includes more than coroutine objects."""
+    result = await resolve_payload(f"{__name__}._awaitable_invoice_factory", {})
+
+    assert result == {"amount": "4", "tone": "warm"}
 
 
 # ── register_cron adds to registry; get_registered_crons returns it ──

@@ -17,11 +17,11 @@ either an :class:`~taskq.testing.in_memory.InMemoryBackend` (tests) or a
 import asyncio
 import builtins  # Why: the ``list()`` method below would otherwise shadow the builtin in Python 3.14 annotation scope.
 import dataclasses
-from collections.abc import Callable, Collection, Generator, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Collection, Generator, Iterable, Sequence
 from contextlib import AsyncExitStack, contextmanager
 from datetime import datetime, timedelta
 from itertools import islice
-from typing import TYPE_CHECKING, Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast, overload
 from uuid import UUID
 
 import structlog
@@ -88,7 +88,13 @@ from taskq.constants import (
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     MAX_IDEMPOTENCY_KEY_BYTES,
 )
-from taskq.cron import CronScheduleSpec
+from taskq.cron import (
+    CronScheduleSpec,
+    PayloadFactoryCallable,
+    _resolve_actor_name,  # pyright: ignore[reportPrivateUsage]  # Why: the declaration-side actor-ref resolver the cron decorator and both schedule clients share; a second copy would let the decorator and the client disagree on what an ActorRef means.
+    _resolve_payload_factory_path,  # pyright: ignore[reportPrivateUsage]  # Why: the one callable-to-dotted-path resolver; duplicating its importability rules here would let the decorator accept a factory the client rejects.
+    _serialize_static_payload,  # pyright: ignore[reportPrivateUsage]  # Why: the one JSON-safe static-payload projection, shared with cron() so a cron declaration and a create_schedule call store identical payloads.
+)
 from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
@@ -2286,15 +2292,15 @@ class JobsClient:
                 "that would mix clock domains against the server-side due-check."
             ) from exc
 
-    async def _prepare_schedule_create_args[P: BaseModel, R: BaseModel | None](
+    async def _prepare_schedule_create_args(
         self,
-        actor: str | ActorRef[P, R],
+        actor: str | ActorRef[Any, Any],
         cron_expr: str,
         *,
         timezone: str,
         dst_strategy: DstStrategy,
-        payload_factory: str | None,
-        static_payload: dict[str, object] | None,
+        payload_factory: str | PayloadFactoryCallable | None,
+        static_payload: BaseModel | dict[str, object] | None,
         name: str,
         identity_key: IdentityKey | None,
         enabled: bool,
@@ -2314,20 +2320,18 @@ class JobsClient:
                 "payload_factory and static_payload are mutually exclusive; "
                 "provide one or the other, not both"
             )
-        actor_name = actor.name if isinstance(actor, ActorRef) else actor
-        # Why: actor is stored as a name string in the DB; payload type is not preserved at the cron-schedule level
-        del actor
+        actor_name = _resolve_actor_name(actor)
+        factory_path = _resolve_payload_factory_path(payload_factory)
 
         check_no_nul_str(actor_name, what="actor")
         check_no_nul_str(name, what="name")
-        if payload_factory is not None:
-            check_no_nul_str(payload_factory, what="payload_factory")
         if identity_key is not None:
             check_no_nul_str(identity_key, what="identity_key")
 
+        serialized_payload = _serialize_static_payload(static_payload, actor=actor)
         metadata: dict[str, object] = {}
-        if static_payload is not None:
-            metadata["static_payload"] = static_payload
+        if serialized_payload is not None:
+            metadata["static_payload"] = serialized_payload
 
         now = await self._schedule_seed_now()
         next_fire = compute_next_fire_after(cron_expr, timezone, now, dst_strategy=dst_strategy)[0]
@@ -2338,7 +2342,7 @@ class JobsClient:
             timezone=timezone,
             next_fire_at=next_fire,
             dst_strategy=dst_strategy,
-            payload_factory=payload_factory,
+            payload_factory=factory_path,
             enabled=enabled,
             owner=owner,
             name=name,
@@ -2346,9 +2350,58 @@ class JobsClient:
             metadata=metadata,
         )
 
+    @overload
     async def create_schedule[P: BaseModel, R: BaseModel | None](
         self,
-        actor: str | ActorRef[P, R],
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: None = None,
+        static_payload: P | dict[str, object],
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> "ScheduleHandle": ...
+
+    @overload
+    async def create_schedule[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | Callable[[], P | Awaitable[P]],
+        static_payload: None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> "ScheduleHandle": ...
+
+    @overload
+    async def create_schedule[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: None = None,
+        static_payload: None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> "ScheduleHandle": ...
+
+    @overload
+    async def create_schedule(
+        self,
+        actor: str | ActorRef[Any, Any],
         cron_expr: str,
         *,
         timezone: str = "UTC",
@@ -2359,10 +2412,56 @@ class JobsClient:
         identity_key: IdentityKey | None = None,
         enabled: bool = True,
         owner: CronScheduleOwner = "operator",
+    ) -> "ScheduleHandle": ...
+
+    @overload
+    async def create_schedule(
+        self,
+        actor: str,
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | PayloadFactoryCallable | None = None,
+        static_payload: BaseModel | dict[str, object] | None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> "ScheduleHandle": ...
+
+    async def create_schedule(
+        self,
+        actor: str | ActorRef[Any, Any],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | PayloadFactoryCallable | None = None,
+        static_payload: BaseModel | dict[str, object] | None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
     ) -> "ScheduleHandle":
         """Create a cron schedule.  Raises :class:`ValueError` if both
         *payload_factory* and *static_payload* are provided, or if
         *cron_expr*, *timezone*, *dst_strategy*, or *owner* is invalid.
+
+        *actor* is an :class:`~taskq.actor.ActorRef` symbol or a registered
+        actor name. With a typed ref, *static_payload* takes that actor's
+        payload model (a raw ``dict`` is still accepted) and a
+        *payload_factory* callable must return the model or an awaitable of
+        it. A payload that does not validate against the actor's model
+        raises :class:`~taskq.exceptions.PayloadValidationError` before the
+        backend is touched; a valid model is stored in JSON mode, so
+        ``Decimal``, enum, and custom serialiser output matches
+        :meth:`enqueue`'s.
+
+        *payload_factory* may also be a module-level callable, stored as
+        the dotted path the worker imports. A lambda, closure, bound
+        method, or callable instance cannot be imported by name and raises
+        :class:`ValueError`.
 
         *owner* declares who owns the schedule's enable/disable lifecycle.
         ``"operator"`` (the default here: a client-created schedule is an
@@ -2403,6 +2502,39 @@ class JobsClient:
                 the earlier wall-clock time in overlaps. ``allof`` fires at
                 both occurrences in overlaps.
         """
+        return await self._create_schedule(
+            actor,
+            cron_expr,
+            timezone=timezone,
+            dst_strategy=dst_strategy,
+            payload_factory=payload_factory,
+            static_payload=static_payload,
+            name=name,
+            identity_key=identity_key,
+            enabled=enabled,
+            owner=owner,
+        )
+
+    async def _create_schedule(
+        self,
+        actor: str | ActorRef[Any, Any],
+        cron_expr: str,
+        *,
+        timezone: str,
+        dst_strategy: DstStrategy,
+        payload_factory: str | PayloadFactoryCallable | None,
+        static_payload: BaseModel | dict[str, object] | None,
+        name: str,
+        identity_key: IdentityKey | None,
+        enabled: bool,
+        owner: CronScheduleOwner,
+    ) -> "ScheduleHandle":
+        """Create a schedule from already-widened arguments.
+
+        The overloads narrow a caller's payload to its actor model; this
+        unoverloaded body is what they and ``TaskQ`` forward to, so the
+        delegation never has to satisfy an overload set from a union.
+        """
         from taskq.cron import ScheduleHandle
 
         args = await self._prepare_schedule_create_args(
@@ -2431,15 +2563,95 @@ class JobsClient:
             _backend=self._backend,
         )
 
+    @overload
     async def converge_schedule[P: BaseModel, R: BaseModel | None](
         self,
-        actor: str | ActorRef[P, R],
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: None = None,
+        static_payload: P | dict[str, object],
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult: ...
+
+    @overload
+    async def converge_schedule[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | Callable[[], P | Awaitable[P]],
+        static_payload: None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult: ...
+
+    @overload
+    async def converge_schedule[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: None = None,
+        static_payload: None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult: ...
+
+    @overload
+    async def converge_schedule(
+        self,
+        actor: str | ActorRef[Any, Any],
         cron_expr: str,
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
         payload_factory: str | None = None,
         static_payload: dict[str, object] | None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult: ...
+
+    @overload
+    async def converge_schedule(
+        self,
+        actor: str,
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | PayloadFactoryCallable | None = None,
+        static_payload: BaseModel | dict[str, object] | None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult: ...
+
+    async def converge_schedule(
+        self,
+        actor: str | ActorRef[Any, Any],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | PayloadFactoryCallable | None = None,
+        static_payload: BaseModel | dict[str, object] | None = None,
         name: str = "",
         identity_key: IdentityKey | None = None,
         enabled: bool = True,
@@ -2454,6 +2666,11 @@ class JobsClient:
         Recomputes ``next_fire_at`` only when ``cron_expr``, ``timezone``, or
         ``dst_strategy`` actually changed.
 
+        Actor, payload, and factory ergonomics are :meth:`create_schedule`'s:
+        a typed ``ActorRef`` is stored as its name, its payload model is
+        validated and stored in JSON mode, and a callable factory is
+        resolved to its dotted path.
+
         Insert-time disabled provenance (when creating a brand-new row with
         ``enabled=False``):
 
@@ -2467,6 +2684,34 @@ class JobsClient:
           legacy failure-fingerprinted rows); enable it explicitly with
           :meth:`update_schedule` (``enabled=True``).
         """
+        return await self._converge_schedule(
+            actor,
+            cron_expr,
+            timezone=timezone,
+            dst_strategy=dst_strategy,
+            payload_factory=payload_factory,
+            static_payload=static_payload,
+            name=name,
+            identity_key=identity_key,
+            enabled=enabled,
+            owner=owner,
+        )
+
+    async def _converge_schedule(
+        self,
+        actor: str | ActorRef[Any, Any],
+        cron_expr: str,
+        *,
+        timezone: str,
+        dst_strategy: DstStrategy,
+        payload_factory: str | PayloadFactoryCallable | None,
+        static_payload: BaseModel | dict[str, object] | None,
+        name: str,
+        identity_key: IdentityKey | None,
+        enabled: bool,
+        owner: CronScheduleOwner,
+    ) -> ScheduleConvergenceResult:
+        """Converge from already-widened arguments; see :meth:`_create_schedule`."""
         args = await self._prepare_schedule_create_args(
             actor,
             cron_expr,
@@ -2484,11 +2729,12 @@ class JobsClient:
     async def list_schedules(
         self,
         *,
-        actor: str | None = None,
+        actor: str | ActorRef[Any, Any] | None = None,
         enabled: bool | None = None,
     ) -> "list[ScheduleRecord]":
         """List cron schedules, optionally filtered by actor or enabled status."""
-        return await self._backend.list_schedules(actor=actor, enabled=enabled)
+        actor_name = None if actor is None else _resolve_actor_name(actor)
+        return await self._backend.list_schedules(actor=actor_name, enabled=enabled)
 
     async def get_schedule_by_name[P: BaseModel, R: BaseModel | None](
         self,
@@ -2504,7 +2750,7 @@ class JobsClient:
         :class:`ValueError` for a blank actor or a whitespace-only or
         NUL-containing name, before any storage is touched.
         """
-        actor_name = actor.name if isinstance(actor, ActorRef) else actor
+        actor_name = _resolve_actor_name(actor)
         actor_name, schedule_name = validate_schedule_key(actor_name, name)
         return await self._backend.get_schedule_by_name(actor_name, schedule_name)
 
@@ -2516,8 +2762,8 @@ class JobsClient:
         timezone: str | None = None,
         dst_strategy: DstStrategy | None = None,
         enabled: bool | None = None,
-        payload_factory: str | None = None,
-        static_payload: dict[str, object] | None = None,
+        payload_factory: str | PayloadFactoryCallable | None = None,
+        static_payload: BaseModel | dict[str, object] | None = None,
         clear_payload_factory: bool = False,
     ) -> "ScheduleRecord":
         """Update a cron schedule. Setting ``enabled=True`` clears
@@ -2525,8 +2771,16 @@ class JobsClient:
         ``disabled_by``.
 
         Raises :class:`ValueError` if both *payload_factory* and
-        *static_payload* are provided, or if *cron_expr*, *timezone*, or
-        *dst_strategy* is invalid.
+        *static_payload* are provided, if a callable *payload_factory* is not
+        a module-level function the worker can import by name, or if
+        *cron_expr*, *timezone*, or *dst_strategy* is invalid.
+
+        *payload_factory* accepts a dotted path or a module-level callable,
+        stored as the resolved dotted path. *static_payload* accepts a
+        ``BaseModel`` (stored in JSON mode, so ``Decimal``, enum, and custom
+        serialiser output matches :meth:`enqueue`'s) or a plain dict (stored
+        unchanged). This method is keyed by schedule id, so there is no actor
+        model to validate the payload against.
 
         To explicitly clear ``payload_factory`` (set the column to NULL),
         pass ``clear_payload_factory=True``; ``None`` for ``payload_factory``
@@ -2548,7 +2802,9 @@ class JobsClient:
 
         metadata: dict[str, object] | None = None
         if static_payload is not None:
-            metadata = {"static_payload": static_payload}
+            serialized_payload = _serialize_static_payload(static_payload)
+            if serialized_payload is not None:
+                metadata = {"static_payload": serialized_payload}
 
         args = ScheduleUpdateArgs(
             cron_expr=cron_expr,
@@ -2556,7 +2812,7 @@ class JobsClient:
             dst_strategy=dst_strategy,
             next_fire_at=None,
             enabled=enabled,
-            payload_factory=payload_factory,
+            payload_factory=_resolve_payload_factory_path(payload_factory),
             clear_payload_factory=clear_payload_factory,
             metadata=metadata,
         )
@@ -2579,7 +2835,7 @@ class JobsClient:
         :class:`ValueError` for a blank actor or a whitespace-only or
         NUL-containing name, before any storage is touched.
         """
-        actor_name = actor.name if isinstance(actor, ActorRef) else actor
+        actor_name = _resolve_actor_name(actor)
         actor_name, schedule_name = validate_schedule_key(actor_name, name)
         return await self._backend.delete_schedule_by_name(actor_name, schedule_name)
 

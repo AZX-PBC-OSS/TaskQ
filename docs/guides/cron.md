@@ -7,7 +7,8 @@ must happen on a clock: nightly reports, hourly syncs, per-tenant refreshes.
 
 ## How cron works
 
-1. Declare a schedule with `cron(expression, actor_name, ...)` at module import time.
+1. Declare a schedule with `cron(expression, actor, ...)` at module import time. The
+   actor is either an `ActorRef` symbol or its registered name.
 2. `cron()` validates the expression and registers the spec with `register_cron()`.
 3. At worker startup the bootstrap iterates the registered specs: by default
    (`definition_owner="operator"`) it calls `create_schedule()`, which is create-only,
@@ -27,12 +28,28 @@ loses the try-lock during a handover reads nothing and records
 ## The `cron()` function
 
 ```python
-from taskq import cron
+from decimal import Decimal
 
-# Fire every day at 03:00 UTC
-cron("0 3 * * *", "daily_report")
+from pydantic import BaseModel
 
-# Fire every 15 minutes with a static payload
+from taskq import actor, cron
+
+
+class ReportRequest(BaseModel):
+    batch_size: int = 100
+    threshold: Decimal = Decimal("0.5")
+
+
+@actor(name="daily_report")
+async def daily_report(payload: ReportRequest) -> None:
+    ...
+
+
+# Typed: the actor symbol binds the payload model statically and the payload
+# is validated and stored JSON-safe at declaration time.
+cron("0 3 * * *", daily_report, static_payload=ReportRequest(batch_size=250))
+
+# Legacy string actor with a plain dict payload still works unchanged.
 cron("*/15 * * * *", "health_check", static_payload={"endpoint": "/api/health"})
 
 # Fire every Monday at 09:00 America/New_York
@@ -49,9 +66,9 @@ cron("* * * * * */30", "ticker")
 | Parameter | Type | Default | Description |
 |---|---|---|---|
 | `expression` | `str` | required | Standard 5-field cron (`minute hour day month day_of_week`), validated with `croniter.is_valid()`. An optional 6th field is appended after the standard 5 as a seconds field, so `"* * * * * */30"` fires every 30 seconds. This is croniter's non-standard extension, not a leading seconds field: `*/30` in the first field fires every second during minutes 0 and 30. Calendar rules are croniter's: day-of-month and day-of-week combine with OR, `L` in day-of-month means the last day of the month, and a day that does not exist in a month (the 31st in April) is skipped, never clamped. |
-| `actor` | `str` | required | Name of the actor to enqueue; must match a registered `ActorRef.name`. |
-| `payload_factory` | `str \| None` | `None` | Dotted path to a callable returning a `dict` or `BaseModel`. Bounded by `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` (default 5 s). |
-| `static_payload` | `dict[str, object] \| None` | `None` | Fixed payload for every fire. Mutually exclusive with `payload_factory`. |
+| `actor` | `ActorRef` or `str` | required | The actor to enqueue: an `ActorRef` symbol (the payload model is checked statically) or its registered name. |
+| `payload_factory` | `str \| Callable \| None` | `None` | Dotted path to a callable returning a `dict` or `BaseModel`, or a module-level callable itself (stored as its dotted path). A lambda, closure, bound method, or callable instance raises `ValueError` because the worker cannot import it by name. Bounded by `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` (default 5 s). |
+| `static_payload` | `BaseModel \| dict[str, object] \| None` | `None` | Fixed payload for every fire. With an `ActorRef` actor the payload must be that actor's model and is validated at declaration time; it is stored in JSON mode, the same projection `enqueue()` uses for `Decimal`, enums, and custom serialisers. Mutually exclusive with `payload_factory`. |
 | `name` | `str` | `""` | Schedule discriminator. Multiple schedules for one actor need distinct names; `(actor, name)` is the unique key. `""` is the single legacy schedule for that actor. |
 | `identity_key` | `str \| None` | `None` | Opaque key passed to `enqueue()` on every fire, enabling an on-demand `enqueue()` with the same key to dedup against a recent fire through the actor's `unique_for`. |
 | `timezone` | `str` | `"UTC"` | IANA timezone controlling when the expression fires. |
@@ -68,6 +85,16 @@ Each fire resolves its payload one of two ways.
 
 ### Static payload
 
+Pass `static_payload={"key": "value"}` to include a fixed dict with every fire. With an
+`ActorRef` actor you can pass the payload model itself: it is validated against that
+actor's model at declaration time, so a wrong model or a missing required field raises
+`PayloadValidationError` before anything is stored. Either form is stored in JSON mode
+(`model_dump(mode="json")`), the same projection `enqueue()` uses, so a `Decimal`, an
+enum, a date, or a custom serialiser round-trips identically whether the cron tick or a
+direct enqueue produced the job. The client's `create_schedule` and `converge_schedule`
+accept a raw dict alongside an `ActorRef` as well, for callers written before the typed
+door; it is validated the same way.
+
 ```python no-exec - not executed: fragment, names bound by an earlier fence
 cron(
     "0 * * * *",
@@ -78,7 +105,10 @@ cron(
 
 ### Payload factory
 
-`payload_factory="module.path.to_callable"` is resolved with `importlib` and cached. A
+Pass `payload_factory="module.path.to_callable"` for dynamic payloads, or pass the
+module-level function itself: only its dotted path is stored, and a lambda, closure,
+bound method, or callable instance is rejected with `ValueError` because the worker must
+be able to import it by name. The path is resolved with `importlib` and cached. A
 coroutine factory is awaited on the event loop; any other callable runs on an executor
 reserved for payload factories, never the pool sync actor bodies run on, so a busy fleet
 cannot stall a schedule tick and a hung factory cannot consume actor capacity. A sync
@@ -104,7 +134,7 @@ cron("0 * * * *", "hourly_sync", payload_factory="myapp.payloads.make_sync_paylo
 ```
 
 The factory may return a `dict` (used as-is) or a `BaseModel` (converted with
-`.model_dump()`). Any other return type raises `TypeError`.
+`model_dump(mode="json")`, matching `enqueue()`). Any other return type raises `TypeError`.
 
 ### Tick budget and deferral
 
@@ -404,10 +434,18 @@ With `definition_owner="code"`:
 The `TaskQ` and `JobsClient` surfaces cover dynamic and operator schedules:
 
 - **`create_schedule(..., owner="operator")`** accepts `owner` (`"operator"` by default,
-  or `"code"`).
+  or `"code"`). The actor is an `ActorRef` symbol or its name. With a ref, a
+  `BaseModel` `static_payload` must match that actor's model (a raw dict is still
+  accepted for legacy callers and validated the same way), a `payload_factory` may be a
+  module-level callable as well as a dotted path, and both are stored the way `cron()`
+  stores them. `converge_schedule` accepts the same shapes.
 - **`update_schedule(schedule_id, *, cron_expr=..., timezone=..., dst_strategy=..., ...)`**
   updates any subset of `cron_expr`, `timezone`, `dst_strategy`, `enabled`,
-  `payload_factory`, `static_payload`, or `clear_payload_factory`. When a timing column
+  `payload_factory`, `static_payload`, or `clear_payload_factory`. `payload_factory`
+  takes a dotted path or a module-level callable; `static_payload` takes a `BaseModel`
+  (stored in JSON mode) or a plain dict (stored unchanged). The call is keyed by
+  schedule id, so there is no actor model to validate a payload against here;
+  `create_schedule` and `converge_schedule` do that validation. When a timing column
   is passed, the backend locks the row, reads its own clock, and recomputes
   `next_fire_at` only when the effective `(cron_expr, timezone, dst_strategy)` tuple
   changed.
@@ -418,8 +456,9 @@ The `TaskQ` and `JobsClient` surfaces cover dynamic and operator schedules:
   name="")`** are the by-key pair: one indexed statement instead of a filtered list.
   `get` returns the row or `None`; `delete` returns whether a row went, so a re-run is a
   no-op rather than an error. `name=""` is the canonical default name, not a wildcard.
-  Both reject a non-string actor or name with `TypeError` and a blank actor or
-  NUL-containing name with `ValueError`, before any read or delete.
+  Both accept a `str` or an `ActorRef`, reject a non-string actor or name with
+  `TypeError` and a blank actor or NUL-containing name with `ValueError`, before any
+  read or delete. `list_schedules(actor=...)` takes either form too.
 - **`disable_schedules_for_actors(actors, *, batch_size=200)`** and
   **`recover_auto_disabled_schedules(actors, *, names=None, batch_size=200)`** are
   symmetric, bounded keyset-draining bulk operations. `batch_size` caps rows per

@@ -3,7 +3,8 @@ and ScheduleSpec / client boundary validation.
 
 Exercises both ``InMemoryBackend`` and real PostgreSQL (via ``PostgresBackend``
 and ``JobsClient``) to pin definition-only convergence, atomic timing updates,
-and boundary validation. Bulk drain tests live in ``tests/test_cron_bulk_drain.py``;
+boundary validation, and the typed payload / factory doors on
+``converge_schedule``. Bulk drain tests live in ``tests/test_cron_bulk_drain.py``;
 worker bootstrap, ownership matrix, and OTel gauge wiring live in
 ``tests/test_cron_bootstrap_wiring.py``.
 """
@@ -13,15 +14,19 @@ from __future__ import annotations
 import asyncio
 import time
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 from typing import Any, ClassVar
 from zoneinfo import ZoneInfo
 
 import asyncpg
 import pytest
+from pydantic import BaseModel
 
 from taskq import (
     CronScheduleSpec,
+    PayloadValidationError,
     ScheduleConvergenceResult,
+    actor,
     cron,
     register_cron,
 )
@@ -266,9 +271,22 @@ class TestClientBoundaryValidationNoDbWork:
         ]
 
         for method in (client.create_schedule, client.converge_schedule):
-            for (actor, expr), kwargs, match in invalid_calls:
+            for (actor_name, expr), kwargs, match in invalid_calls:
                 with pytest.raises(ValueError, match=match):
-                    await method(actor, expr, **kwargs)
+                    await method(actor_name, expr, **kwargs)
+
+            with pytest.raises(PayloadValidationError, match="_cron_convergence_payload_actor"):
+                await method(
+                    _cron_convergence_payload_actor,
+                    "0 * * * *",
+                    static_payload=_WrongConvergedPayload(),  # pyright: ignore[reportCallIssue]  # Why: runtime validation must reject the mismatch before the seed-clock read.
+                )
+            with pytest.raises(ValueError, match="lambda"):
+                await method(
+                    _cron_convergence_payload_actor,
+                    "0 * * * *",
+                    payload_factory=lambda: _ConvergedAmount(amount=Decimal("1")),
+                )
 
         assert backend.worker_pool.acquire_calls == 0
 
@@ -653,6 +671,91 @@ class TestConvergenceParity:
         )
         assert third.created is False
         assert third.schedule.next_fire_at == recomputed_fire
+
+
+class _ConvergedAmount(BaseModel):
+    amount: Decimal
+
+
+class _WrongConvergedPayload(BaseModel):
+    other: str = ""
+
+
+@actor(name="_cron_convergence_payload_actor")
+async def _cron_convergence_payload_actor(payload: _ConvergedAmount) -> None:
+    pass
+
+
+def _converged_amount_factory() -> _ConvergedAmount:
+    return _ConvergedAmount(amount=Decimal("3"))
+
+
+class TestConvergeSchedulePayloadParity:
+    """``converge_schedule``'s typed payload and factory doors on both backends."""
+
+    @staticmethod
+    def _client(backend: Backend) -> JobsClient:
+        clock = backend._clock if isinstance(backend, InMemoryBackend) else None
+        return JobsClient(backend, clock=clock)
+
+    async def test_converge_stores_a_typed_payload_in_json_mode(
+        self, parity_backend: Backend
+    ) -> None:
+        """A model payload is validated against the declared actor and stored JSON-safe."""
+        client = self._client(parity_backend)
+
+        first = await client.converge_schedule(
+            _cron_convergence_payload_actor,
+            "0 * * * *",
+            static_payload=_ConvergedAmount(amount=Decimal("1.25")),
+            name="typed",
+        )
+        assert first.created is True
+        assert first.schedule.actor == "_cron_convergence_payload_actor"
+        assert first.schedule.metadata["static_payload"] == {"amount": "1.25"}
+
+        second = await client.converge_schedule(
+            _cron_convergence_payload_actor,
+            "0 * * * *",
+            static_payload=_ConvergedAmount(amount=Decimal("2.50")),
+            name="typed",
+        )
+        assert second.created is False
+        assert second.schedule.id == first.schedule.id
+        assert second.schedule.metadata["static_payload"] == {"amount": "2.50"}
+
+    async def test_converge_stores_a_callable_factory_as_its_dotted_path(
+        self, parity_backend: Backend
+    ) -> None:
+        """The callable itself is never stored; the importable path is."""
+        client = self._client(parity_backend)
+
+        result = await client.converge_schedule(
+            _cron_convergence_payload_actor,
+            "0 * * * *",
+            payload_factory=_converged_amount_factory,
+            name="factory",
+        )
+
+        assert result.created is True
+        assert result.schedule.payload_factory == f"{__name__}._converged_amount_factory"
+        assert "static_payload" not in result.schedule.metadata
+
+    async def test_converge_rejects_another_actors_payload_before_storage(
+        self, parity_backend: Backend
+    ) -> None:
+        """A mismatched model fails closed and leaves no row behind."""
+        client = self._client(parity_backend)
+
+        with pytest.raises(PayloadValidationError, match="_cron_convergence_payload_actor"):
+            await client.converge_schedule(
+                _cron_convergence_payload_actor,
+                "0 * * * *",
+                static_payload=_WrongConvergedPayload(),  # pyright: ignore[reportCallIssue]  # Why: the test's point is the static mismatch the overload rejects and the runtime validation catches.
+                name="wrong",
+            )
+
+        assert await client.list_schedules(actor="_cron_convergence_payload_actor") == []
 
 
 class TestScheduleByKeyParity:

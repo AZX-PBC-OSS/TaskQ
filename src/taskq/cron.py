@@ -14,13 +14,15 @@ from collections.abc import Awaitable, Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
-from typing import Any, Final, Literal, cast, get_args
+from typing import Any, Final, Literal, cast, get_args, overload
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
 from pydantic import BaseModel
 
-from taskq._json import loads
+from taskq._json import check_no_nul_str, loads
+from taskq._validation import validate_actor_payload
+from taskq.actor import ActorRef
 from taskq.backend._protocol import (
     DST_STRATEGIES,
     Backend,
@@ -43,6 +45,7 @@ __all__ = [
     "CronScheduleOwner",
     "CronScheduleSpec",
     "DstStrategy",
+    "PayloadFactoryCallable",
     "ScheduleConvergenceResult",
     "ScheduleHandle",
     "ScheduleRecord",
@@ -52,6 +55,17 @@ __all__ = [
 ]
 
 type CronDefinitionOwner = Literal["operator", "code"]
+
+type PayloadFactoryCallable = Callable[
+    [], BaseModel | dict[str, Any] | Awaitable[BaseModel | dict[str, Any]]
+]
+"""A zero-argument payload factory passed inline instead of as a dotted path.
+
+Only a module-level function can be serialised into the schedule's
+``payload_factory`` column, and the worker re-imports it by that path: the
+callable itself is never stored. The factory may return a payload directly
+or an awaitable of one, mirroring :func:`resolve_payload`'s two phases.
+"""
 
 _CRON_DEFINITION_OWNERS: Final[frozenset[str]] = frozenset(get_args(CronDefinitionOwner.__value__))
 
@@ -79,6 +93,65 @@ def _resolve_factory(dotted_path: str) -> Callable[[], Any]:
     factory = getattr(module, attr)
     _factory_cache[dotted_path] = factory
     return factory
+
+
+def _resolve_payload_factory_path(
+    payload_factory: str | Callable[..., Any] | None,
+) -> str | None:
+    """Resolve a payload-factory declaration to the dotted path a schedule stores.
+
+    A string is already that path, checked for NULs because PostgreSQL
+    cannot store them in a ``text`` column. A callable is only accepted
+    when the worker can import it back by name from its module, so a
+    lambda, a closure, a bound method, or a callable instance is rejected
+    rather than stored as a path that fails to import at fire time. The
+    module attribute is compared for identity without calling the factory,
+    so a slow or coroutine factory body never runs at declaration time.
+
+    Raises:
+        ValueError: the callable is not a module-level function, or the
+            module attribute with that name is a different object.
+        ImportError: the callable's module cannot be imported.
+    """
+    if payload_factory is None:
+        return None
+    if isinstance(payload_factory, str):
+        check_no_nul_str(payload_factory, what="payload_factory")
+        return payload_factory
+    if inspect.ismethod(payload_factory):
+        raise ValueError(
+            f"payload_factory {payload_factory.__qualname__!r} is a bound method; "
+            "pass a module-level function or its dotted path so the worker can "
+            "import it by name"
+        )
+    if not inspect.isfunction(payload_factory):
+        raise ValueError(
+            "payload_factory must be a dotted path string or a module-level "
+            f"function, got {type(payload_factory).__name__}; callable instances "
+            "cannot be imported by name"
+        )
+    name = payload_factory.__name__
+    if name == "<lambda>":
+        raise ValueError(
+            "payload_factory is a lambda; define a named module-level function "
+            "or pass its dotted path so the worker can import it by name"
+        )
+    if payload_factory.__qualname__ != name:
+        raise ValueError(
+            f"payload_factory {payload_factory.__qualname__!r} is not a module-level "
+            "function; a nested function, closure, or class member cannot be "
+            "imported by name"
+        )
+    module = importlib.import_module(payload_factory.__module__)
+    if getattr(module, name, None) is not payload_factory:
+        raise ValueError(
+            f"payload_factory {payload_factory.__module__}.{name} is not a "
+            "module-level function under that name; define it there or pass "
+            "its dotted path string"
+        )
+    path = f"{payload_factory.__module__}.{name}"
+    check_no_nul_str(path, what="payload_factory")
+    return path
 
 
 _FACTORY_POOL_SIZE: Final = 4
@@ -275,11 +348,15 @@ async def resolve_payload(
     ``wait_for``, so a sync factory that blocks is cut at the deadline
     instead of freezing every timer on the loop (this bound and the
     caller's whole-tick deadline alike) while the tick holds the cron
-    advisory lock.  A factory that RETURNS a coroutine keeps loop
-    affinity: the coroutine is awaited back on the loop under the same
+    advisory lock.  A factory that RETURNS an awaitable keeps loop
+    affinity: the awaitable is awaited back on the loop under the same
     ``wait_for``.  ``BaseModel`` results are converted via
-    ``.model_dump()``; ``dict`` results are returned as-is.  Raises
-    ``TypeError`` for unexpected return types.
+    ``.model_dump(mode="json")``, the same JSON-safe projection
+    :meth:`~taskq.client.JobsClient.enqueue` stores, so a ``Decimal``, an
+    enum, or a custom serialiser round-trips through the job payload
+    identically whether a cron fire or a direct enqueue produced it;
+    ``dict`` results are returned as-is.  Raises ``TypeError`` for
+    unexpected return types.
 
     Thread-safety contract: a sync payload factory runs on a worker
     thread, it must be thread-safe and must not require the event loop;
@@ -291,7 +368,7 @@ async def resolve_payload(
     Raises:
         TypeError: factory returned an unexpected type (not dict or
             BaseModel).
-        TimeoutError: the factory call, or the coroutine it returned,
+        TimeoutError: the factory call, or the awaitable it returned,
             outlived the 5 s per-factory deadline; the message names the
             factory.
         ImportError / AttributeError: propagated from :func:`_resolve_factory`.
@@ -337,15 +414,15 @@ async def resolve_payload(
                         call.abandoned = True
                         pool.abandoned += 1
                 raise
-        if inspect.iscoroutine(result):
-            # A coroutine-returning factory keeps loop affinity: its body
+        if inspect.isawaitable(result):
+            # An awaitable-returning factory keeps loop affinity: its body
             # runs here, on the loop, under the same deadline.
             try:
                 result = await _await_factory_bounded(payload_factory, result, timeout_s=timeout_s)
             except SystemExit as exc:
                 raise SystemExitCarrierError(exc, source="cron payload factory") from exc
         if isinstance(result, BaseModel):
-            return result.model_dump()
+            return result.model_dump(mode="json")
         if isinstance(result, dict):
             return cast(dict[str, object], result)
         raise TypeError(
@@ -792,12 +869,110 @@ class ScheduleHandle:
         await self._backend.delete_schedule(self.schedule_id)
 
 
+def _resolve_actor_name(actor: str | ActorRef[Any, Any]) -> str:
+    """The stored actor name for a typed ref or a plain name string."""
+    return actor.name if isinstance(actor, ActorRef) else actor
+
+
+def _serialize_static_payload(
+    static_payload: BaseModel | dict[str, object] | None,
+    *,
+    actor: str | ActorRef[Any, Any] | None = None,
+) -> dict[str, object] | None:
+    """The JSON-safe static payload a schedule row stores.
+
+    With a typed ``ActorRef`` the payload is validated against that
+    actor's payload model (``PayloadValidationError`` on a wrong model or
+    an invalid field) and serialised from the validated model, so defaults
+    and coercions match the payload the actor receives at fire time. JSON
+    mode keeps ``Decimal``, enums, dates, and custom serialisers identical
+    to ``JobsClient.enqueue``. Without an actor model to validate against
+    (a string actor name, or ``update_schedule``, which is keyed by schedule
+    id and passes no actor) a ``BaseModel`` is still serialised in JSON mode
+    and a ``dict`` is stored unchanged. ``None`` stays ``None`` without
+    running any validator, so a schedule created now for a later payload
+    never invokes user model validators at declaration time.
+    """
+    if static_payload is None:
+        return None
+    if isinstance(actor, ActorRef):
+        validated = validate_actor_payload(actor.payload_type, static_payload, actor.name)
+        return validated.model_dump(mode="json")
+    if isinstance(static_payload, BaseModel):
+        return static_payload.model_dump(mode="json")
+    return static_payload
+
+
+@overload
+def cron[P: BaseModel](
+    expression: str,
+    actor: ActorRef[P, Any],
+    *,
+    static_payload: P,
+    payload_factory: None = None,
+    name: str = "",
+    identity_key: IdentityKey | None = None,
+    timezone: str = "UTC",
+    dst_strategy: DstStrategy = "skip",
+    enabled: bool = True,
+    definition_owner: CronDefinitionOwner = "operator",
+) -> CronScheduleSpec: ...
+
+
+@overload
+def cron[P: BaseModel](
+    expression: str,
+    actor: ActorRef[P, Any],
+    *,
+    payload_factory: str | Callable[[], P | Awaitable[P]],
+    static_payload: None = None,
+    name: str = "",
+    identity_key: IdentityKey | None = None,
+    timezone: str = "UTC",
+    dst_strategy: DstStrategy = "skip",
+    enabled: bool = True,
+    definition_owner: CronDefinitionOwner = "operator",
+) -> CronScheduleSpec: ...
+
+
+@overload
+def cron[P: BaseModel](
+    expression: str,
+    actor: ActorRef[P, Any],
+    *,
+    payload_factory: None = None,
+    static_payload: None = None,
+    name: str = "",
+    identity_key: IdentityKey | None = None,
+    timezone: str = "UTC",
+    dst_strategy: DstStrategy = "skip",
+    enabled: bool = True,
+    definition_owner: CronDefinitionOwner = "operator",
+) -> CronScheduleSpec: ...
+
+
+@overload
 def cron(
     expression: str,
     actor: str,
     *,
-    payload_factory: str | None = None,
-    static_payload: dict[str, object] | None = None,
+    payload_factory: str | PayloadFactoryCallable | None = None,
+    static_payload: BaseModel | dict[str, object] | None = None,
+    name: str = "",
+    identity_key: IdentityKey | None = None,
+    timezone: str = "UTC",
+    dst_strategy: DstStrategy = "skip",
+    enabled: bool = True,
+    definition_owner: CronDefinitionOwner = "operator",
+) -> CronScheduleSpec: ...
+
+
+def cron(
+    expression: str,
+    actor: str | ActorRef[Any, Any],
+    *,
+    payload_factory: str | PayloadFactoryCallable | None = None,
+    static_payload: BaseModel | dict[str, object] | None = None,
     name: str = "",
     identity_key: IdentityKey | None = None,
     timezone: str = "UTC",
@@ -814,6 +989,19 @@ def cron(
     :class:`ValueError` if both *payload_factory* and *static_payload*
     are provided, or if *timezone*, *dst_strategy*, or *definition_owner*
     is invalid.
+
+    *actor* is either an :class:`~taskq.actor.ActorRef` symbol or the
+    actor's registered name. With a typed ref, *static_payload* must be
+    that actor's payload model and a *payload_factory* callable must return
+    that model or an awaitable of it; both are checked statically. A payload
+    that does not validate against the actor's model raises
+    :class:`~taskq.exceptions.PayloadValidationError` at declaration time.
+
+    *payload_factory* is either a dotted path string or a module-level
+    callable that returns the payload (or an awaitable of it). Only the
+    resolved dotted path is stored, so a lambda, closure, bound method, or
+    callable instance is rejected with :class:`ValueError`: the worker
+    could not import it.
 
     The returned :class:`CronScheduleSpec` is registered via
     :func:`~taskq.scheduler.register_cron` at decoration time so
@@ -845,12 +1033,12 @@ def cron(
             "provide one or the other, not both"
         )
     spec = CronScheduleSpec(
-        actor=actor,
+        actor=_resolve_actor_name(actor),
         cron_expr=expression,
         timezone=timezone,
         dst_strategy=dst_strategy,
-        payload_factory=payload_factory,
-        static_payload=static_payload,
+        payload_factory=_resolve_payload_factory_path(payload_factory),
+        static_payload=_serialize_static_payload(static_payload, actor=actor),
         name=name,
         identity_key=identity_key,
         enabled=enabled,

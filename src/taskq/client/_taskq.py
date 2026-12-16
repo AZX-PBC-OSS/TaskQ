@@ -58,7 +58,7 @@ from collections.abc import (
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Final, Literal, overload
 from uuid import UUID
 
 import structlog
@@ -153,7 +153,7 @@ from taskq.constants import (
     progress_channel,
     wake_channel,
 )
-from taskq.cron import CronScheduleSpec, ScheduleHandle
+from taskq.cron import CronScheduleSpec, PayloadFactoryCallable, ScheduleHandle
 from taskq.dlq import (
     DeadLetterEntry,
     DeadLetterFilter,
@@ -3064,9 +3064,58 @@ class TaskQ:
 
     # ── Schedule operations ─────────────────────────────────────────────────
 
+    @overload
     async def create_schedule[P: BaseModel, R: BaseModel | None](
         self,
-        actor: str | ActorRef[P, R],
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: None = None,
+        static_payload: P | dict[str, object],
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleHandle: ...
+
+    @overload
+    async def create_schedule[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | Callable[[], P | Awaitable[P]],
+        static_payload: None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleHandle: ...
+
+    @overload
+    async def create_schedule[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: None = None,
+        static_payload: None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleHandle: ...
+
+    @overload
+    async def create_schedule(
+        self,
+        actor: str | ActorRef[Any, Any],
         cron_expr: str,
         *,
         timezone: str = "UTC",
@@ -3077,14 +3126,47 @@ class TaskQ:
         identity_key: IdentityKey | None = None,
         enabled: bool = True,
         owner: CronScheduleOwner = "operator",
+    ) -> ScheduleHandle: ...
+
+    @overload
+    async def create_schedule(
+        self,
+        actor: str,
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | PayloadFactoryCallable | None = None,
+        static_payload: BaseModel | dict[str, object] | None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleHandle: ...
+
+    async def create_schedule(
+        self,
+        actor: str | ActorRef[Any, Any],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | PayloadFactoryCallable | None = None,
+        static_payload: BaseModel | dict[str, object] | None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
     ) -> ScheduleHandle:
         """Create a cron schedule.  Delegates to :meth:`JobsClient.create_schedule`.
 
-        ``dst_strategy`` controls how DST gaps/overlaps are handled and
-        ``owner`` declares lifecycle ownership; see
-        :meth:`JobsClient.create_schedule` for the full semantics.
+        ``ActorRef`` symbols, typed ``BaseModel`` static payloads, and
+        module-level ``payload_factory`` callables are accepted exactly as on
+        :meth:`JobsClient.create_schedule`; ``dst_strategy`` controls how DST
+        gaps/overlaps are handled and ``owner`` declares lifecycle ownership.
+        See that method for the full semantics.
         """
-        return await self._require_open().create_schedule(
+        return await self._require_open()._create_schedule(  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ's overloads forward their widened arguments to the unoverloaded body; calling the overloaded public method with a union cannot satisfy an overload set.
             actor,
             cron_expr,
             timezone=timezone,
@@ -3097,15 +3179,95 @@ class TaskQ:
             owner=owner,
         )
 
+    @overload
     async def converge_schedule[P: BaseModel, R: BaseModel | None](
         self,
-        actor: str | ActorRef[P, R],
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: None = None,
+        static_payload: P | dict[str, object],
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult: ...
+
+    @overload
+    async def converge_schedule[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | Callable[[], P | Awaitable[P]],
+        static_payload: None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult: ...
+
+    @overload
+    async def converge_schedule[P: BaseModel, R: BaseModel | None](
+        self,
+        actor: ActorRef[P, R],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: None = None,
+        static_payload: None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult: ...
+
+    @overload
+    async def converge_schedule(
+        self,
+        actor: str | ActorRef[Any, Any],
         cron_expr: str,
         *,
         timezone: str = "UTC",
         dst_strategy: DstStrategy = "skip",
         payload_factory: str | None = None,
         static_payload: dict[str, object] | None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult: ...
+
+    @overload
+    async def converge_schedule(
+        self,
+        actor: str,
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | PayloadFactoryCallable | None = None,
+        static_payload: BaseModel | dict[str, object] | None = None,
+        name: str = "",
+        identity_key: IdentityKey | None = None,
+        enabled: bool = True,
+        owner: CronScheduleOwner = "operator",
+    ) -> ScheduleConvergenceResult: ...
+
+    async def converge_schedule(
+        self,
+        actor: str | ActorRef[Any, Any],
+        cron_expr: str,
+        *,
+        timezone: str = "UTC",
+        dst_strategy: DstStrategy = "skip",
+        payload_factory: str | PayloadFactoryCallable | None = None,
+        static_payload: BaseModel | dict[str, object] | None = None,
         name: str = "",
         identity_key: IdentityKey | None = None,
         enabled: bool = True,
@@ -3118,9 +3280,11 @@ class TaskQ:
         ``owner="operator"`` (default) records ``disabled_by='operator'`` while
         ``owner="code"`` inserts an unowned disabled row (``disabled_by=None``)
         that requires an explicit ``update_schedule(..., enabled=True)`` to
-        enable. Delegates to :meth:`JobsClient.converge_schedule`.
+        enable. Accepts the same ``ActorRef``, typed payload, and callable
+        factory arguments as :meth:`create_schedule`. Delegates to
+        :meth:`JobsClient.converge_schedule`.
         """
-        return await self._require_open().converge_schedule(
+        return await self._require_open()._converge_schedule(  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ's overloads forward their widened arguments to the unoverloaded body; calling the overloaded public method with a union cannot satisfy an overload set.
             actor,
             cron_expr,
             timezone=timezone,
@@ -3136,7 +3300,7 @@ class TaskQ:
     async def list_schedules(
         self,
         *,
-        actor: str | None = None,
+        actor: str | ActorRef[Any, Any] | None = None,
         enabled: bool | None = None,
     ) -> "list[ScheduleRecord]":
         """List cron schedules.  Delegates to :meth:`JobsClient.list_schedules`."""
@@ -3163,11 +3327,15 @@ class TaskQ:
         timezone: str | None = None,
         dst_strategy: DstStrategy | None = None,
         enabled: bool | None = None,
-        payload_factory: str | None = None,
-        static_payload: dict[str, object] | None = None,
+        payload_factory: str | PayloadFactoryCallable | None = None,
+        static_payload: BaseModel | dict[str, object] | None = None,
         clear_payload_factory: bool = False,
     ) -> ScheduleRecord:
-        """Update a cron schedule.  Delegates to :meth:`JobsClient.update_schedule`."""
+        """Update a cron schedule.  Delegates to :meth:`JobsClient.update_schedule`.
+
+        ``payload_factory`` accepts a dotted path or a module-level callable;
+        ``static_payload`` accepts a ``BaseModel`` or a plain dict.
+        """
         return await self._require_open().update_schedule(
             schedule_id,
             cron_expr=cron_expr,

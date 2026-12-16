@@ -17,7 +17,8 @@ Covers:
 - Singleton actor + custom metadata preserves user keys.
 - Singleton actor + caller-supplied singleton=False is overridden.
 - Non-mutation regression: caller metadata dict is not mutated.
-- Schedule CRUD: create_schedule, list_schedules, update_schedule, delete_schedule.
+- Schedule CRUD: create_schedule, list_schedules, update_schedule, delete_schedule,
+  including typed ActorRef payloads, callable payload factories, and ref filters.
 - Schedule by key: get_schedule_by_name / delete_schedule_by_name, including
   actor-ref keys and boundary validation that never reaches the backend.
 - JobsClient.redis_configured: the zero-I/O configuration predicate.
@@ -30,14 +31,15 @@ Integration tests live in ``test_jobs_client_integration.py``.
 
 import asyncio
 from datetime import UTC, datetime, timedelta
-from typing import Any, cast
+from decimal import Decimal
+from typing import Any, Self, cast
 from unittest.mock import AsyncMock
 from uuid import UUID
 
 import asyncpg
 import pytest
 import structlog.testing
-from pydantic import BaseModel, TypeAdapter
+from pydantic import BaseModel, TypeAdapter, model_validator
 
 from taskq._ids import new_job_id
 from taskq.actor import actor
@@ -1368,6 +1370,45 @@ class TestBatchStreamingEventName:
 # ── Schedule crud ──────────────────────────────────────────────────────
 
 
+class _ScheduledAmount(BaseModel):
+    amount: Decimal
+
+
+@actor(name="_schedule_payload_actor")
+async def _schedule_payload_actor(payload: _ScheduledAmount) -> None:
+    pass
+
+
+class _OtherScheduledAmount(BaseModel):
+    other: str = ""
+
+
+class _NeverValidatedScheduledPayload(BaseModel):
+    value: int = 0
+
+    @model_validator(mode="after")
+    def _refuse_validation(self) -> Self:
+        raise ValueError("a payload-less schedule must not validate the actor's model")
+
+
+@actor(name="_never_validated_schedule_actor")
+async def _never_validated_schedule_actor(payload: _NeverValidatedScheduledPayload) -> None:
+    pass
+
+
+def _scheduled_amount_factory() -> _ScheduledAmount:
+    return _ScheduledAmount(amount=Decimal("9"))
+
+
+async def _async_scheduled_amount_factory() -> _ScheduledAmount:
+    return _ScheduledAmount(amount=Decimal("10"))
+
+
+class _ScheduledAmountFactoryOwner:
+    def build(self) -> _ScheduledAmount:
+        return _ScheduledAmount(amount=Decimal("11"))
+
+
 class TestCreateSchedule:
     """JobsClient.create_schedule validation and creation."""
 
@@ -1536,6 +1577,132 @@ class TestCreateSchedule:
         assert handle.next_fire_at.hour == 3
         assert handle.next_fire_at.minute == 0
 
+    async def test_create_with_actor_ref_stores_model_payload_in_json_mode(self) -> None:
+        """A typed actor's payload is stored JSON-safe, as enqueue stores a job payload."""
+        _backend, client = self._make_client()
+
+        await client.create_schedule(
+            _schedule_payload_actor,
+            "0 * * * *",
+            static_payload=_ScheduledAmount(amount=Decimal("1.50")),
+        )
+
+        records = await client.list_schedules(actor=_schedule_payload_actor)
+        assert records[0].actor == "_schedule_payload_actor"
+        assert records[0].metadata["static_payload"] == {"amount": "1.50"}
+
+    async def test_create_with_string_actor_stores_model_payload_in_json_mode(self) -> None:
+        """The legacy string actor accepts a model payload and gets the same JSON form."""
+        _backend, client = self._make_client()
+
+        await client.create_schedule(
+            "_schedule_payload_actor",
+            "0 * * * *",
+            static_payload=_ScheduledAmount(amount=Decimal("1.50")),
+        )
+
+        records = await client.list_schedules(actor="_schedule_payload_actor")
+        assert records[0].metadata["static_payload"] == {"amount": "1.50"}
+
+    async def test_create_with_actor_ref_rejects_another_actors_payload(self) -> None:
+        """A payload model the actor does not declare fails before the backend is touched."""
+        backend, client = self._make_client()
+        reached: list[bool] = [False]
+
+        async def fail_create(_args: object) -> None:
+            reached[0] = True
+            raise RuntimeError("backend should not be reached")
+
+        object.__setattr__(backend, "create_schedule", fail_create)
+
+        with pytest.raises(PayloadValidationError, match="_schedule_payload_actor"):
+            await client.create_schedule(
+                _schedule_payload_actor,
+                "0 * * * *",
+                static_payload=_OtherScheduledAmount(),  # pyright: ignore[reportCallIssue]  # Why: the test's point is the static mismatch the overload rejects and the runtime validation catches.
+            )
+        assert not reached[0], "backend was reached before payload validation fired"
+
+    async def test_create_with_actor_ref_name_matches_the_string_door(self) -> None:
+        """Passing the ref and passing its name store the same actor name."""
+        _backend, client = self._make_client()
+
+        by_ref = await client.create_schedule(_schedule_payload_actor, "0 * * * *", name="by-ref")
+        by_name = await client.create_schedule(
+            "_schedule_payload_actor", "0 * * * *", name="by-name"
+        )
+
+        assert by_ref.actor == by_name.actor == "_schedule_payload_actor"
+
+    async def test_create_with_module_level_factory_stores_the_dotted_path(self) -> None:
+        """A callable factory is stored as the importable path the worker resolves."""
+        _backend, client = self._make_client()
+
+        await client.create_schedule(
+            _schedule_payload_actor,
+            "0 * * * *",
+            payload_factory=_scheduled_amount_factory,
+        )
+
+        records = await client.list_schedules(actor=_schedule_payload_actor)
+        assert records[0].payload_factory == f"{__name__}._scheduled_amount_factory"
+        assert "static_payload" not in records[0].metadata
+
+    async def test_create_with_async_module_level_factory_stores_the_dotted_path(self) -> None:
+        """An async factory keeps its coroutine nature: only the path is stored."""
+        _backend, client = self._make_client()
+
+        await client.create_schedule(
+            _schedule_payload_actor,
+            "0 * * * *",
+            payload_factory=_async_scheduled_amount_factory,
+        )
+
+        records = await client.list_schedules(actor=_schedule_payload_actor)
+        assert records[0].payload_factory == f"{__name__}._async_scheduled_amount_factory"
+
+    async def test_create_rejects_a_factory_the_worker_cannot_import(self) -> None:
+        """A lambda would store a path that fails to import at fire time."""
+        _backend, client = self._make_client()
+
+        with pytest.raises(ValueError, match="lambda"):
+            await client.create_schedule(
+                _schedule_payload_actor,
+                "0 * * * *",
+                payload_factory=lambda: _ScheduledAmount(amount=Decimal("1")),
+            )
+
+    async def test_create_keeps_a_legacy_actor_ref_dict_payload(self) -> None:
+        """A legacy dict is validated as the model, which drops keys the model ignores."""
+        _backend, client = self._make_client()
+
+        await client.create_schedule(
+            _schedule_payload_actor,
+            "0 * * * *",
+            static_payload={"amount": "4.25", "ignored": "not stored"},
+        )
+
+        records = await client.list_schedules(actor=_schedule_payload_actor)
+        assert records[0].metadata["static_payload"] == {"amount": "4.25"}
+
+    async def test_payload_less_create_and_converge_never_validate_the_model(self) -> None:
+        """Omitting both payload sources must not execute the actor's model validators."""
+        _backend, client = self._make_client()
+
+        created = await client.create_schedule(
+            _never_validated_schedule_actor,
+            "0 * * * *",
+            name="create",
+        )
+        converged = await client.converge_schedule(
+            _never_validated_schedule_actor,
+            "0 * * * *",
+            name="converge",
+        )
+
+        assert created.actor == "_never_validated_schedule_actor"
+        assert converged.schedule.metadata == {}
+
 
 class TestListSchedules:
     """JobsClient.list_schedules filtering."""
@@ -1589,6 +1756,19 @@ class TestListSchedules:
         assert isinstance(records[0], ScheduleRecord)
         assert records[0].consecutive_failures == 0
         assert records[0].last_fired_at is None
+
+    async def test_list_filters_by_an_actor_ref_like_its_name(self) -> None:
+        """An ActorRef filter selects exactly the schedules its name selects."""
+        _backend, client = self._make_client()
+
+        await client.create_schedule(_schedule_payload_actor, "0 * * * *")
+        await client.create_schedule("actor_b", "0 */2 * * *")
+
+        by_ref = await client.list_schedules(actor=_schedule_payload_actor)
+        by_name = await client.list_schedules(actor=_schedule_payload_actor.name)
+
+        assert [record.id for record in by_ref] == [record.id for record in by_name]
+        assert [record.actor for record in by_ref] == ["_schedule_payload_actor"]
 
 
 class TestUpdateSchedule:
@@ -1677,6 +1857,44 @@ class TestUpdateSchedule:
         updated = await client.update_schedule(handle.schedule_id, clear_payload_factory=True)
 
         assert updated.payload_factory is None
+
+    async def test_update_with_model_payload_stores_json_mode(self) -> None:
+        """A model static payload is stored JSON-safe, matching enqueue's projection."""
+        _backend, client = self._make_client()
+
+        handle = await client.create_schedule("my_actor", "0 * * * *")
+
+        updated = await client.update_schedule(
+            handle.schedule_id,
+            static_payload=_ScheduledAmount(amount=Decimal("6.75")),
+        )
+
+        assert updated.metadata["static_payload"] == {"amount": "6.75"}
+
+    async def test_update_with_module_level_factory_stores_the_dotted_path(self) -> None:
+        """A callable factory is stored as the importable path, never invoked."""
+        _backend, client = self._make_client()
+
+        handle = await client.create_schedule("my_actor", "0 * * * *")
+
+        updated = await client.update_schedule(
+            handle.schedule_id,
+            payload_factory=_scheduled_amount_factory,
+        )
+
+        assert updated.payload_factory == f"{__name__}._scheduled_amount_factory"
+
+    async def test_update_rejects_a_factory_the_worker_cannot_import(self) -> None:
+        """A bound method cannot be stored as an importable path."""
+        _backend, client = self._make_client()
+
+        handle = await client.create_schedule("my_actor", "0 * * * *")
+
+        with pytest.raises(ValueError, match="bound method"):
+            await client.update_schedule(
+                handle.schedule_id,
+                payload_factory=_ScheduledAmountFactoryOwner().build,
+            )
 
     async def test_update_returns_schedule_record(self) -> None:
         """update_schedule returns the updated ScheduleRecord."""
