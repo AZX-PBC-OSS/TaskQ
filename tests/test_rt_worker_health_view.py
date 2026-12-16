@@ -43,6 +43,7 @@ def _patch_caches(
     monkeypatch: pytest.MonkeyPatch,
     success: dict[str, float],
     batch: dict[str, int],
+    configured: dict[str, int],
 ) -> None:
     # Replace, never mutate: the real dicts are process-wide singletons.
     # The success dict stamps the monotonic ledger (maintenance_health is
@@ -50,6 +51,7 @@ def _patch_caches(
     # gauge, see tests/test_attack_clock_back_sweep_health.py).
     monkeypatch.setattr(_otel, "_sweep_success_monotonic_cache", success)
     monkeypatch.setattr(_otel, "_sweep_batch_size_cache", batch)
+    monkeypatch.setattr(_otel, "_sweep_batch_size_configured_cache", configured)
 
 
 # ── The staleness boundary: three whole intervals, strictly greater ──────
@@ -68,7 +70,7 @@ def test_staleness_just_under_three_intervals_stays_healthy(
 
     settings = _settings(TASKQ_SWEEP_INTERVAL="100")
     lagging = time.monotonic() - 2.9 * settings.sweep_interval
-    _patch_caches(monkeypatch, {"scheduled_to_pending": lagging}, {})
+    _patch_caches(monkeypatch, {"scheduled_to_pending": lagging}, {}, {})
 
     view = maintenance_health(settings)
 
@@ -85,7 +87,7 @@ def test_staleness_just_over_three_intervals_degrades(
 
     settings = _settings(TASKQ_SWEEP_INTERVAL="100")
     stalled = time.monotonic() - 3.1 * settings.sweep_interval
-    _patch_caches(monkeypatch, {"scheduled_to_pending": stalled}, {})
+    _patch_caches(monkeypatch, {"scheduled_to_pending": stalled}, {}, {})
 
     view = maintenance_health(settings)
 
@@ -98,13 +100,15 @@ def test_staleness_just_over_three_intervals_degrades(
 # ── The reduced-tier threshold reads the passed settings ─────────────────
 
 
-def test_reduced_tier_threshold_follows_the_configured_batch_size(
+def test_reduced_tier_falls_back_to_event_writer_batch_size_without_configured_stamp(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An operator who raises ``event_writer_batch_size`` to 250 moves the
-    reduced-tier threshold WITH it: a sweep reporting 249 is the reduced
-    tier (249 < 250). A hardcoded threshold (the default 100) would call
-    249 healthy - exactly the misreport this view exists to prevent."""
+    """With no per-sweep configured stamp recorded yet, the reduced-tier
+    threshold falls back to ``event_writer_batch_size`` (the backend
+    sweeps' configured tier): an operator who raises it to 250 moves the
+    threshold WITH it, so a sweep reporting 249 is the reduced tier
+    (249 < 250). A hardcoded threshold (the default 100) would call 249
+    healthy - exactly the misreport this view exists to prevent."""
     import time
 
     settings = _settings(TASKQ_EVENT_WRITER_BATCH_SIZE="250")
@@ -113,6 +117,7 @@ def test_reduced_tier_threshold_follows_the_configured_batch_size(
         monkeypatch,
         {"scheduled_to_pending": time.monotonic()},
         {"scheduled_to_pending": 249},
+        {},
     )
 
     view = maintenance_health(settings)
@@ -136,12 +141,63 @@ def test_batch_size_equal_to_configured_is_not_degraded(
         monkeypatch,
         {"scheduled_to_pending": time.monotonic()},
         {"scheduled_to_pending": 250},
+        {},
     )
 
     view = maintenance_health(settings)
 
     assert view["degraded"] is False
     assert view["reasons"] == []
+
+
+# ── The reduced-tier threshold reads each sweep's own configured size ────
+
+
+def test_active_size_at_own_configured_tier_is_not_degraded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An arm configured at 50 while ``event_writer_batch_size`` is 100
+    runs at its full 50 on every ordinary pass: the per-arm configured
+    size, not the global setting, is this arm's threshold - a global
+    threshold would flag the arm degraded on every pass (50 < 100)."""
+    import time
+
+    settings = _settings(TASKQ_EVENT_WRITER_BATCH_SIZE="100")
+    _patch_caches(
+        monkeypatch,
+        {"prune": time.monotonic()},
+        {"prune": 50},
+        {"prune": 50},
+    )
+
+    view = maintenance_health(settings)
+
+    assert view["degraded"] is False, (
+        "active 50 against a configured 50 is the full tier - a per-arm "
+        "configured size, not event_writer_batch_size, is the threshold"
+    )
+    assert view["reasons"] == []
+
+
+def test_active_size_below_own_configured_tier_is_degraded(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same arm one row under its own configured 50 is the reduced
+    tier, named in the reason at the size it latched to."""
+    import time
+
+    settings = _settings(TASKQ_EVENT_WRITER_BATCH_SIZE="100")
+    _patch_caches(
+        monkeypatch,
+        {"prune": time.monotonic()},
+        {"prune": 49},
+        {"prune": 50},
+    )
+
+    view = maintenance_health(settings)
+
+    assert view["degraded"] is True
+    assert "sweep=prune batch size degraded to 49" in view["reasons"]
 
 
 # ── Emitter↔reader pairing: the latest stamp must reach the reader ──────
@@ -200,6 +256,7 @@ async def test_demotion_clears_sweep_health_stamps() -> None:
     _otel._sweep_success_monotonic_cache["scheduled_to_pending"] = time.monotonic() - 9999.0  # pyright: ignore[reportPrivateUsage]  # Why: the monotonic ledger maintenance_health reads must clear with it.
     _otel._sweep_cadence_cache["scheduled_to_pending"] = 3600.0  # pyright: ignore[reportPrivateUsage]  # Why: the cadence ledger is leader-owned state too.
     _otel._sweep_batch_size_cache["scheduled_to_pending"] = 25  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+    _otel._sweep_batch_size_configured_cache["scheduled_to_pending"] = 100  # pyright: ignore[reportPrivateUsage]  # Why: the configured tier is leader-sampled state too, and maintenance_health's reduced-tier threshold reads it.
     update_queue_depth_cache({"default": 3})
     try:
         deps = WorkerDeps(
@@ -233,11 +290,16 @@ async def test_demotion_clears_sweep_health_stamps() -> None:
         )
         assert _otel._sweep_cadence_cache == {}  # pyright: ignore[reportPrivateUsage]  # Why: a stale cadence would bend the next term's stall bound.
         assert _otel._sweep_batch_size_cache == {}  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+        assert _otel._sweep_batch_size_configured_cache == {}, (  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+            "a demoted process keeps a frozen configured-tier stamp - the "
+            "reduced-tier threshold maintenance_health reads per sweep"
+        )
     finally:
         _otel._sweep_success_cache.clear()  # pyright: ignore[reportPrivateUsage]  # Why: restoring the process singleton this test populated.
         _otel._sweep_success_monotonic_cache.clear()  # pyright: ignore[reportPrivateUsage]  # Why: see above.
         _otel._sweep_cadence_cache.clear()  # pyright: ignore[reportPrivateUsage]  # Why: see above.
         _otel._sweep_batch_size_cache.clear()  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+        _otel._sweep_batch_size_configured_cache.clear()  # pyright: ignore[reportPrivateUsage]  # Why: see above.
         update_queue_depth_cache({})
 
 
@@ -294,7 +356,7 @@ def test_stalled_leader_process_is_degraded(
 
     settings = _settings(TASKQ_SWEEP_INTERVAL="1")
     stalled = time.monotonic() - 5 * settings.sweep_interval
-    _patch_caches(monkeypatch, {"scheduled_to_pending": stalled}, {})
+    _patch_caches(monkeypatch, {"scheduled_to_pending": stalled}, {}, {})
 
     view = maintenance_health(settings)
 

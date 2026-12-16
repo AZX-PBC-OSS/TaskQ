@@ -127,8 +127,10 @@ margin.
 
 Three consecutive aborted batches within `TASKQ_SWEEP_BREAKER_WINDOW_SECS`
 (600 s) latch the sweep to a reduced batch size:
-`max(1, event_writer_batch_size / TASKQ_EVENT_WRITER_REDUCED_BATCH_DIVISOR)`.
-The default divisor is 4.
+`max(1, <configured batch size> // TASKQ_EVENT_WRITER_REDUCED_BATCH_DIVISOR)`,
+where the configured batch size is each sweep arm's own (`prune_batch_size`
+for the prune family, `event_retention_batch_size` for the retention sweep,
+`event_writer_batch_size` for the rest). The default divisor is 4.
 
 A success between failures resets the count. A latched breaker never unlatches
 for the rest of the process lifetime. A timeout from a brief lock pile-up is
@@ -178,9 +180,11 @@ instead of stretching it.
 - A timed-out batch records duration but no row sample, because no rows
   committed. Read row counts beside the timeout counter.
 
-A process that has never completed a sweep reports `degraded: false` with
-"no sweep has completed yet". On demotion, the outgoing leader clears its
-sweep-health stamps so a follower does not inherit a frozen view.
+A fresh process with no sweep samples reports `degraded: false` with "no
+sweep has completed yet". If aborted batches latch the reduced tier before the
+first success, the batch-size reason still reports `degraded: true`. On
+demotion, the outgoing leader clears its sweep-health stamps so a follower does
+not inherit a frozen view.
 
 ## Multiple schemas in one database
 

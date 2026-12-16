@@ -1328,21 +1328,26 @@ def maintenance_health(settings: WorkerSettings) -> MaintenanceHealth:
     module-level singletons in this process and there is no second source of
     truth to reconcile against.
 
-    An empty success cache (a fresh process that has never completed a sweep)
-    reports ``degraded=False`` with the informational reason ``"no sweep has
+    Empty success and batch-size caches (a fresh process with no sweep samples)
+    report ``degraded=False`` with the informational reason ``"no sweep has
     completed yet"``: a worker that just started has not stalled anything, but
     a body that silently omits the gap is exactly the "no samples" shape the
     original backlog incident hid behind, the string keeps the gap visible
-    without paging anyone.
+    without paging anyone. Batch sizes without a success can instead be the
+    state after repeated aborted batches, so they still reach the reduced-tier
+    check beside that informational reason.
     """
     reasons: list[str] = []
     degraded = False
 
     success_stamps: dict[str, float] = _otel._sweep_success_monotonic_cache  # pyright: ignore[reportPrivateUsage]  # Why: in-process singleton cache; the docstring above is the rationale for reading it directly.
     batch_sizes: dict[str, int] = _otel._sweep_batch_size_cache  # pyright: ignore[reportPrivateUsage]  # Why: same singleton-cache rationale as above.
+    configured_sizes: dict[str, int] = _otel._sweep_batch_size_configured_cache  # pyright: ignore[reportPrivateUsage]  # Why: same singleton-cache rationale as above.
 
     if not success_stamps:
-        return MaintenanceHealth(degraded=False, reasons=["no sweep has completed yet"])
+        reasons.append("no sweep has completed yet")
+        if not batch_sizes:
+            return MaintenanceHealth(degraded=False, reasons=reasons)
 
     # Elapsed-time question, monotonic domain: staleness measured on the
     # wall clock is a bound a backward step defeats (ntp correction, vm
@@ -1372,9 +1377,15 @@ def maintenance_health(settings: WorkerSettings) -> MaintenanceHealth:
             reasons.append(f"sweep={sweep_name} stalled {int(staleness)}s")
 
     for sweep_name, size in batch_sizes.items():
-        # Below the configured batch size is the reduced tier: the worker
-        # itself has judged the database unable to finish full batches.
-        if size < settings.event_writer_batch_size:
+        # Below the sweep's own configured full-tier batch size is the
+        # reduced tier: the worker itself has judged the database unable
+        # to finish full batches. Each arm records its configured size
+        # beside the used one (the prune family and the retention sweep
+        # carry sizer defaults of their own); the event_writer_batch_size
+        # fallback covers a sweep recorded before its configured stamp
+        # landed, which is the backend sweeps' configured tier.
+        configured = configured_sizes.get(sweep_name, settings.event_writer_batch_size)
+        if size < configured:
             degraded = True
             reasons.append(f"sweep={sweep_name} batch size degraded to {size}")
 
