@@ -386,6 +386,12 @@ class HypertableReport:
     the ``timescale-tsl`` mode (everything registered) and on every
     no-op run."""
 
+    archive_foreign_key_restored: bool = False
+    """True when :func:`disable_hypertables` added or validated the vanilla
+    ``job_attempts_archive -> jobs_archive`` foreign key during this run.
+    False on :func:`enable_hypertables` runs and on disable re-runs where
+    the validated foreign key was already in place."""
+
 
 async def probe_timescale_capability(conn: asyncpg.Connection) -> TimescaleCapability:
     """Probe the connected server for TimescaleDB support.
@@ -1372,6 +1378,11 @@ async def _remove_registered_policies(
 #: table whose only copy is about to be destroyed.
 _TRASH_SUFFIX = "__hypertable_trash"
 
+#: The restore-heap suffix the swap stages its verified row copy under before
+#: renaming the hypertable aside. Shared by the swap, crash convergence, and
+#: archive orphan census so the relation set cannot drift.
+_RESTORE_SUFFIX = "__restore"
+
 #: The per-table natural key deciding whether an orphan copy's rows are
 #: all accounted for in the live table (aliased ``o`` = orphan, ``l`` =
 #: live). A full twin match is the only license the disable path has to
@@ -1391,12 +1402,12 @@ _TWIN_MATCH: dict[str, str] = {
 _ARCHIVE_PARENT_RELATIONS: tuple[str, ...] = (
     "jobs_archive",
     f"jobs_archive{_TRASH_SUFFIX}",
-    "jobs_archive__restore",
+    f"jobs_archive{_RESTORE_SUFFIX}",
 )
 _ARCHIVE_ATTEMPT_RELATIONS: tuple[str, ...] = (
     "job_attempts_archive",
     f"job_attempts_archive{_TRASH_SUFFIX}",
-    "job_attempts_archive__restore",
+    f"job_attempts_archive{_RESTORE_SUFFIX}",
 )
 
 #: The bare live tables: the population the restored foreign key must hold
@@ -1461,9 +1472,9 @@ class _CrashConvergence:
     """What :func:`_converge_crashed_swaps` found and finished.
 
     ``converged`` is the report's reading (tables a stranded state was
-    finished for). ``debris_absorbed`` names the tables whose live
-    relation took rows from a trash or restore copy, which is what
-    licenses the disable's post-convergence census.
+    finished for). ``debris_absorbed`` names the tables for which a trash
+    or restore crash copy was present and absorbed into the live relation,
+    which is what licenses the disable's post-convergence census.
     """
 
     converged: tuple[str, ...] = ()
@@ -1509,7 +1520,13 @@ def _archive_orphan_census_sql(
 ) -> str:
     """One query over the UNION ALL of the extant parent ids and attempt
     keys: the distinct parentless ``(job_id, attempt)`` count plus the
-    attempt relations holding them."""
+    attempt relations holding them.
+
+    The full scan is deliberate: this is an operator-run correctness census
+    that must count every distinct parentless key and name every relation
+    holding one in the remediation SQL, so a ``LIMIT`` would silently miss
+    relations or under-report orphans.
+    """
     attempt_keys = " UNION ALL ".join(
         # Why noqa S608: schema is _IDENT_RE-validated; relation names are module-owned constants.
         f'SELECT \'{name}\' AS relation, job_id, attempt FROM "{schema}"."{name}"'  # noqa: S608
@@ -1532,11 +1549,23 @@ async def _archive_orphan_census(
     *,
     parents: tuple[str, ...],
     attempts: tuple[str, ...],
+    stage: str,
 ) -> _ArchiveOrphanCensus:
     """Count the parentless attempt keys across the extant *parents* and
-    *attempts* relations: one query, one snapshot."""
+    *attempts* relations: one query, one snapshot.
+
+    Emits a structured start event before the full-archive anti-join so a
+    long scan on a large archive stays observable in logs.
+    """
     if not attempts:
         return _ArchiveOrphanCensus(0, ())
+    logger.info(
+        "hypertable-disable-archive-census-started",
+        schema=schema,
+        stage=stage,
+        parent_relations=list(parents),
+        attempt_relations=list(attempts),
+    )
     row = await conn.fetchrow(_archive_orphan_census_sql(schema, parents, attempts))
     # An aggregate over one implicit group always returns exactly one row.
     assert row is not None
@@ -1588,7 +1617,7 @@ async def _archive_attempts_foreign_key_validation(
     return None if value is None else bool(value)
 
 
-async def _live_archive_orphan_count(conn: asyncpg.Connection, schema: str) -> int:
+async def _live_archive_orphan_count(conn: asyncpg.Connection, schema: str, *, stage: str) -> int:
     """The parentless attempt keys in the LIVE archive tables only, the
     population the restored foreign key must hold on."""
     return (
@@ -1597,6 +1626,7 @@ async def _live_archive_orphan_count(conn: asyncpg.Connection, schema: str) -> i
             schema,
             parents=await _extant_relations(conn, schema, _LIVE_ARCHIVE_PARENTS),
             attempts=await _extant_relations(conn, schema, _LIVE_ARCHIVE_ATTEMPTS),
+            stage=stage,
         )
     ).logical_orphans
 
@@ -1646,7 +1676,7 @@ async def _refuse_effective_archive_orphans(conn: asyncpg.Connection, schema: st
     if not debris and await _archive_attempts_foreign_key_validation(conn, schema) is True:
         return
     census = await _archive_orphan_census(
-        conn, schema, parents=extant_parents, attempts=extant_attempts
+        conn, schema, parents=extant_parents, attempts=extant_attempts, stage="preflight"
     )
     if not census.logical_orphans:
         return
@@ -1678,15 +1708,18 @@ async def _refuse_effective_archive_orphans(conn: asyncpg.Connection, schema: st
     )
 
 
-async def _restore_archive_attempts_foreign_key(conn: asyncpg.Connection, schema: str) -> None:
-    """Phase C: the vanilla ``job_attempts_archive -> jobs_archive``
-    foreign key, created or validated under a lock that keeps concurrent
-    archive writers out of the census-to-constraint window.
+async def _restore_archive_attempts_foreign_key(conn: asyncpg.Connection, schema: str) -> bool:
+    """Restore or validate the vanilla ``job_attempts_archive -> jobs_archive``
+    foreign key under a lock that keeps concurrent archive writers out of the
+    locked final census to constraint window.
+
+    Returns True when this call added or validated the foreign key, and False
+    when a validated constraint was already in place.
 
     ``SHARE ROW EXCLUSIVE`` is the lock ``ALTER TABLE ... ADD FOREIGN KEY``
     takes for itself and it conflicts with the ``ROW EXCLUSIVE`` every
-    INSERT/UPDATE/DELETE takes, so holding it across the census, the
-    constraint statement and the commit means no archive write can commit
+    INSERT/UPDATE/DELETE takes, so holding it across the locked final census,
+    the constraint statement and the commit means no archive write can commit
     a parentless attempt once the final count has been read. The census
     re-runs under the lock because every earlier census ran outside it (the
     deploy connection is statement-per-transaction), and the typed refusal
@@ -1701,13 +1734,14 @@ async def _restore_archive_attempts_foreign_key(conn: asyncpg.Connection, schema
     if validation is True:
         # The vanilla schema is already in place: nothing to restore, and no
         # reason to lock the archive twice on an idempotent re-run.
-        return
+        return False
+    action = "validated" if validation is False else "created"
     async with conn.transaction():
         await conn.execute(
             f'LOCK TABLE "{schema}"."jobs_archive", "{schema}"."job_attempts_archive" '
             "IN SHARE ROW EXCLUSIVE MODE"
         )
-        orphan_count = await _live_archive_orphan_count(conn, schema)
+        orphan_count = await _live_archive_orphan_count(conn, schema, stage="final-locked")
         if orphan_count:
             raise TimescaleDBUnavailableError(
                 _live_archive_orphan_refusal(
@@ -1725,44 +1759,54 @@ async def _restore_archive_attempts_foreign_key(conn: asyncpg.Connection, schema
                 f'ALTER TABLE "{schema}"."job_attempts_archive" '
                 f"VALIDATE CONSTRAINT {_ARCHIVE_ATTEMPTS_FOREIGN_KEY}"
             )
-            return
-        await conn.execute(
-            _add_foreign_key_sql(
-                schema,
-                "job_attempts_archive",
-                _ARCHIVE_ATTEMPTS_FOREIGN_KEY,
-                "job_id",
-                "jobs_archive",
-                "id",
+        else:
+            await conn.execute(
+                _add_foreign_key_sql(
+                    schema,
+                    "job_attempts_archive",
+                    _ARCHIVE_ATTEMPTS_FOREIGN_KEY,
+                    "job_id",
+                    "jobs_archive",
+                    "id",
+                )
             )
-        )
+    logger.info(
+        "hypertable-archive-foreign-key-restored",
+        schema=schema,
+        constraint=_ARCHIVE_ATTEMPTS_FOREIGN_KEY,
+        action=action,
+    )
+    return True
 
 
-async def _restore_vanilla_behaviors(conn: asyncpg.Connection, schema: str) -> None:
+async def _restore_vanilla_behaviors(conn: asyncpg.Connection, schema: str) -> bool:
     """The pieces the swap's moved-in table cannot carry by itself: the
     ``status`` enum re-pointed at THIS schema's ``job_status`` (the moved
     table arrives typing it with the staging schema's twin), the event id
     sequence re-anchored past the restored maximum (the moved-in sequence
-    is the staging one — fresh, never incremented), and the two foreign
+    is the staging one - fresh, never incremented), and the two foreign
     keys (LIKE/move machinery and the drop both leave them off; nothing
     may reference the staging schema that is about to be dropped). The
     ``job_events`` key is a plain idempotent add; the archive attempts key
-    goes through :func:`_restore_archive_attempts_foreign_key`, whose census
-    and locks are what keep a late orphan from breaking the restore."""
+    goes through :func:`_restore_archive_attempts_foreign_key`, whose locked
+    final census and lock keep a late orphan from breaking the restore.
+
+    Returns whether the archive attempts foreign key was added or validated
+    by this run."""
     # jobs_archive.status: the moved table's type must be this schema's
     # enum (identical labels, created from the same migration), or the
     # staging drop would take the column's type with it.
     await _retype_archive_status_if_needed(conn, schema)
-    # job_events.id: re-anchor past the restored maximum — forward-only,
+    # job_events.id: re-anchor past the restored maximum -- forward-only,
     # so a healthy production sequence never regresses. One honest limit
     # (pinned in _anchor_event_id_sequence): on an empty restored table
     # the anchor re-issues the anchor value itself, and a production
-    # sequence can sit past the restored max(id) — ids below it that
+    # sequence can sit past the restored max(id) -- ids below it that
     # retention already deleted. The next issued id can reuse one
     # ``pruned_through_id`` already claims gone: a caught-up
     # ``watch_reclaims`` consumer (cursor at or above the watermark) will
     # not see that one event; a consumer below the watermark fails
-    # visibly as designed. One id, once, at the boundary — the price of
+    # visibly as designed. One id, once, at the boundary -- the price of
     # anchoring forward-only against a table that cannot say which ids
     # below the sequence's own position were already issued and reaped.
     await _anchor_event_id_sequence(conn, schema, floor_table="job_events")
@@ -1772,7 +1816,7 @@ async def _restore_vanilla_behaviors(conn: asyncpg.Connection, schema: str) -> N
     await conn.execute(
         _add_foreign_key_sql(schema, "job_events", "job_events_job_id_fkey", "job_id", "jobs", "id")
     )
-    await _restore_archive_attempts_foreign_key(conn, schema)
+    return await _restore_archive_attempts_foreign_key(conn, schema)
 
 
 async def _retype_archive_status_if_needed(conn: asyncpg.Connection, schema: str) -> None:
@@ -1922,7 +1966,7 @@ async def _absorb_orphan_rows(
     async with conn.transaction():
         await conn.execute(
             # Why noqa S608: schema is _IDENT_RE-validated; the orphan name
-            # is module-owned (_TRASH_SUFFIX / __restore), never input.
+            # is module-owned (_TRASH_SUFFIX / _RESTORE_SUFFIX), never input.
             f'LOCK TABLE "{schema}"."{orphan}" IN EXCLUSIVE MODE'
         )
         if await conn.fetchval(missing_sql):
@@ -1968,9 +2012,10 @@ async def _converge_crashed_swaps(
     Every branch is count/twin-verified; nothing holding a row whose live
     twin is missing is ever dropped. ``converged`` names the tables a
     stranded state was found (and finished) for; ``debris_absorbed`` names
-    the tables whose live relation actually took rows from a trash or
-    restore copy, which is what licenses the disable's post-convergence
-    census (a rename-back or move-in without a heap is not an absorption).
+    the tables for which a trash or restore crash copy was present and
+    absorbed into the live relation, which is what licenses the disable's
+    post-convergence census (a rename-back or move-in without a heap is not
+    an absorption).
     """
     # First, always: sever the staging enum dependency a crash between the
     # move-in and the retype leaves on the live jobs_archive (the reason
@@ -1980,7 +2025,7 @@ async def _converge_crashed_swaps(
     absorbed: list[str] = []
     for table in ("jobs_archive", "job_attempts_archive", "job_events"):
         trash = f"{table}{_TRASH_SUFFIX}"
-        heap = f"{table}__restore"
+        heap = f"{table}{_RESTORE_SUFFIX}"
         if await _table_exists(conn, schema, table):
             if await _is_hypertable(conn, schema, table):
                 for orphan in (trash, heap):
@@ -2153,7 +2198,7 @@ async def _restore_vanilla_table(
     if not await _is_hypertable(conn, schema, table):
         return False
     trash = f"{table}{_TRASH_SUFFIX}"
-    restore_heap = f"{table}__restore"
+    restore_heap = f"{table}{_RESTORE_SUFFIX}"
     source_count = await conn.fetchval(
         # Why noqa S608: schema is _IDENT_RE-validated; the table and copy
         # names are module-owned constants, never input.
@@ -2258,8 +2303,11 @@ async def disable_hypertables(
     ``retention_policies`` the ``table:interval`` strings of the
     retention policies REMOVED (intervals read from the registered jobs'
     own configs before removal), ``compression_policies`` the tables
-    whose compression policies were removed, and
-    ``decompression_guc_warning`` is always None (nothing was adopted).
+    whose compression policies were removed,
+    ``archive_foreign_key_restored`` is True when this run added or
+    validated ``job_attempts_archive_job_id_fkey`` (including on
+    already-plain tables), and ``decompression_guc_warning`` is always
+    None (nothing was adopted).
 
     The archive orphan preflight runs first, before any policy is removed
     and before any table is renamed: a parentless ``job_attempts_archive``
@@ -2290,15 +2338,16 @@ async def disable_hypertables(
             "Restore the preload (and restart) before disabling."
         )
 
-    # Phase A: refuse before any policy removal, staging build or swap, so a
-    # refusal leaves the converted (or half-restored) schema byte-identical.
+    # Preflight census: refuse before any policy removal, staging build or
+    # swap, so a refusal leaves the converted (or half-restored) schema
+    # byte-identical.
     await _refuse_effective_archive_orphans(conn, schema)
     retention_removed, compression_removed = await _remove_registered_policies(
         conn, schema, mode=await _classify_storage_mode(conn, capability)
     )
 
     staging = _vanilla_staging_schema(schema)
-    # Crash convergence first — before any drop SCHEMA CASCADE (the one
+    # Crash convergence first - before any DROP SCHEMA CASCADE (the one
     # statement that could destroy a dependency a crash left dangling, the
     # staging enum type a half-moved jobs_archive still types its status
     # with) and before the migrations rebuild the staging schema: every
@@ -2308,17 +2357,19 @@ async def disable_hypertables(
     if any(
         table in convergence.debris_absorbed for table in ("jobs_archive", "job_attempts_archive")
     ):
-        # Phase B: the convergence moved crash-copy rows into the live
-        # archive tables, so census the live population again before a
-        # fresh staging swap starts. Conditional on an actual absorption:
-        # an unconditional scan would read the whole archive on every
-        # clean disable for a state that cannot exist then.
-        live_orphans = await _live_archive_orphan_count(conn, schema)
+        # Post-convergence census: crash convergence absorbed crash copies
+        # into the live archive tables, so census the live population again
+        # before a fresh staging swap starts. Conditional on an actual
+        # absorption: an unconditional scan would read the whole archive on
+        # every clean disable for a state that cannot exist then.
+        live_orphans = await _live_archive_orphan_count(conn, schema, stage="post-convergence")
         if live_orphans:
             raise TimescaleDBUnavailableError(
                 _live_archive_orphan_refusal(
                     schema,
                     live_orphans,
+                    "Registered TimescaleDB policies were already removed before "
+                    "crash convergence (row-level retention sweeps continue to run). "
                     "The crash-recovery copies this run absorbed are part of the "
                     "live tables now, and the disable stops here before starting "
                     "a fresh swap.",
@@ -2367,13 +2418,14 @@ async def disable_hypertables(
         if await _restore_vanilla_table(conn, schema, staging, table, post_move):
             restored.append(table)
     # Unconditional and idempotent: converges a crashed mid-swap run too.
-    await _restore_vanilla_behaviors(conn, schema)
+    archive_fk_restored = await _restore_vanilla_behaviors(conn, schema)
     await conn.execute(f'DROP SCHEMA IF EXISTS "{staging}" CASCADE')
 
     report = HypertableReport(
         converted=tuple(dict.fromkeys((*restored, *convergence.converged))),
         retention_policies=retention_removed,
         compression_policies=compression_removed,
+        archive_foreign_key_restored=archive_fk_restored,
     )
     if restored or convergence.converged:
         logger.info(
@@ -2383,5 +2435,6 @@ async def disable_hypertables(
             crash_recovered=list(convergence.converged),
             retention_policies=list(retention_removed),
             compression_policies=list(compression_removed),
+            archive_foreign_key_restored=archive_fk_restored,
         )
     return report

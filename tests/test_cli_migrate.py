@@ -1113,8 +1113,8 @@ def test_migrate_disable_hypertables_prints_the_archive_refusal_and_exits_one(
     monkeypatch: Any,
 ) -> None:
     """A parentless archived attempt is an operator-action refusal, not a
-    crashed command: the CLI prints the message that names the orphan count
-    and the remediation to stderr and exits 1, with no traceback."""
+    crashed command: the CLI prints the refusal message verbatim to stderr
+    and exits 1, with no generic migration-failure report or traceback."""
     from taskq.timescale import TimescaleDBUnavailableError
 
     _patch_connect(monkeypatch)
@@ -1131,8 +1131,33 @@ def test_migrate_disable_hypertables_prints_the_archive_refusal_and_exits_one(
 
     assert result.exit_code == 1
     printed = plain_cli_output(result.stderr)
-    assert "1 archived job attempt key(s)" in printed
+    assert printed.strip() == refusal
     assert "Traceback" not in printed
+
+
+def test_migrate_disable_hypertables_reports_archive_foreign_key_repair_on_plain_tables(
+    monkeypatch: Any,
+) -> None:
+    """When tables are already plain and the re-run restores or validates the
+    archive foreign key, the CLI confirms that repair instead of claiming
+    nothing happened."""
+    from taskq.timescale import HypertableReport
+
+    _patch_connect(monkeypatch)
+    monkeypatch.setenv("TASKQ_TIMESCALEDB_HYPERTABLES", "false")
+    monkeypatch.setattr(
+        cli_mod,
+        "disable_hypertables",
+        AsyncMock(return_value=HypertableReport(archive_foreign_key_restored=True)),
+    )
+
+    result = runner.invoke(app, ["migrate", "disable-hypertables"])
+
+    assert result.exit_code == 0, f"stdout: {result.stdout!r}\nstderr: {result.stderr!r}"
+    stdout = plain_cli_output(result.stdout)
+    assert "already plain" in stdout
+    assert "job_attempts_archive_job_id_fkey" in stdout
+    assert "no hypertables to disable" not in stdout
 
 
 @pytest.mark.integration

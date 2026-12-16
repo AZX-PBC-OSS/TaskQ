@@ -263,20 +263,36 @@ the same count and twin verification.
 ### Parentless archive attempts
 
 A converted schema has no `job_attempts_archive` to `jobs_archive` foreign key,
-because no table may reference a hypertable. Chunk-retention policies were
-supposed to replace the cascade, and they do for rows that age out on the
-`finished_at` clock. Three shapes still leave a parentless attempt behind:
+because no table may reference a hypertable. Three shapes can leave a
+parentless attempt behind:
 
-- **The archive expiry sweep.** It deletes expired rows from `jobs_archive`
-  only, honoring each row's own `expire_at`. A row whose `expire_at` passes
-  while its chunk is still present is deleted by the sweep, and its attempts
-  stay. This is the ordinary case in TSL mode and the only case in Apache mode.
-- **Apache mode.** The Apache license registers no chunk-drop policy at all, so
-  the row-level sweeps are the only retention and only `jobs_archive` rows are
-  ever deleted.
-- **A retention change.** Lowering `TASKQ_ARCHIVE_RETENTION_PERIOD` makes aged
-  chunks drop on the next policy run while attempts in a younger chunk that
-  reference them survive until their own chunk ages out.
+- **Apache mode or policy-less row-exact expiry.** Under `timescale-apache`
+  (which registers no chunk-drop policy), when no scheduled retention policy is
+  active, or when the policy-floor probe fails open, the row-level
+  `archive_expiry_sweep` owns retention. It deletes expired rows from
+  `jobs_archive` by each row's `expire_at` and does not delete from
+  `job_attempts_archive`, so those attempts stay behind.
+- **Inter-policy transient in TSL mode (self-healing).** Under `timescale-tsl`,
+  `jobs_archive` (partitioned on `finished_at`) and `job_attempts_archive`
+  (partitioned on `started_at`) derive the same chunk interval and retention
+  horizon from `TASKQ_ARCHIVE_RETENTION_PERIOD`. Because an attempt never
+  starts after its job finishes, its chunk becomes drop-eligible no later than
+  the parent's. The two retention policies run on independent background
+  schedules, however, so `jobs_archive`'s policy can drop an aged chunk before
+  `job_attempts_archive`'s next run drops its matching chunk. Waiting for both
+  policies to run clears that transient without manual deletes.
+- **Mismatch between row `expire_at` stamps and the policy's `drop_after`
+  horizon (non-self-healing).** With an armed TSL retention policy,
+  `archive_expiry_sweep` restricts itself to rows at or above the policy's
+  `now - drop_after` floor, while new archive rows receive
+  `expire_at = clock_timestamp() + archive_retention_period`. If row
+  `expire_at` values fall earlier than the registered policy's horizon (for
+  example, after lowering `TASKQ_ARCHIVE_RETENTION_PERIOD` on workers before
+  re-running `taskq migrate up` to update the policy, or writing earlier custom
+  `expire_at` timestamps), the sweep deletes those `jobs_archive` rows above
+  the policy floor and leaves their attempts behind. Reconcile the retention
+  settings and registered policies in addition to cleaning up the existing
+  parentless rows so the sweep does not recreate them.
 
 Restoring the foreign key over such rows would fail after the tables had
 already been swapped back to plain, which leaves a vanilla schema with no
@@ -322,15 +338,29 @@ sweep cannot delete a parent between the census and the restore, so an
 orphan-free archive stays orphan-free and the refusal is guaranteed to happen
 before any change or not at all.
 
+Each archive census scans the full archive population (`jobs_archive` and
+`job_attempts_archive`, plus any crash-recovery copies during preflight): a
+normal converted disable runs the preflight census before mutation and a
+live-only census under the final lock (plus a post-convergence census if crash
+copies were absorbed). Each census logs a
+`hypertable-disable-archive-census-started` info event with the stage and
+scanned relation names so long scans stay visible in operator logs.
+
 With an active archive writer outside a window, a parent can be deleted after
 the preflight passed. The disable then stops at the next live census, which is
 the post-convergence one when it absorbed crash debris and otherwise the final
 one under the archive lock, and refuses with the same typed error and the same
 remediation. That is a late refusal, not a corrupt state: remove the rows,
-then re-run the command, and it converges. The lock is `SHARE ROW EXCLUSIVE`
-on both archive tables, the level `ADD FOREIGN KEY` takes for itself, so a
-writer either commits before the lock is granted (the census sees its row) or
-waits until the constraint it would violate exists.
+then re-run the command, and it converges. The final lock is
+`SHARE ROW EXCLUSIVE` on both archive tables, the level `ADD FOREIGN KEY`
+takes for itself, so a writer either commits before the lock is granted (the
+census sees its row) or waits across the full live census and the foreign-key
+validation scan (`ADD CONSTRAINT` or `VALIDATE CONSTRAINT`) until the
+constraint exists. Because migration DDL widens session timeouts to unlimited,
+that writer wait on a large archive can exceed bounded archive writers'
+per-batch statement budgets (for example, bounded archive sweeps default to a
+4-second `statement_timeout`), causing sweep batches to time out and degrade
+their batch sizer or circuit breaker if run outside a maintenance window.
 
 A refusal that happens after the policy step leaves the registered policies
 removed. If the archive tables are still hypertables at that point, they stay

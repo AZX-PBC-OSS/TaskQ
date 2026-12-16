@@ -1266,11 +1266,14 @@ def migrate_disable_hypertables(
     The disable mirror of the ``migrate up`` deploy step's conversion: every
     registered retention/compression policy is removed, and per hypertable the
     rows return into a table whose shape is the bundled migrations' own output
-    (count- and twin-verified at every hand-off — see
+    (count- and twin-verified at every hand-off; see
     ``docs/guides/timescaledb.md``). Flip ``TASKQ_TIMESCALEDB_HYPERTABLES``
     off first: with the flag still true this refuses loudly (the library-level
     gate is a zero-statement no-op; the CLI does not let a mistyped invocation
-    look like a completed disable). A crashed run converges on the re-run.
+    look like a completed disable). Refuses with exit code 1 and prints cleanup
+    SQL before changing the schema if parentless archived job attempts exist
+    (see ``docs/guides/timescaledb.md``). A crashed run converges on the
+    re-run.
     """
     settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     if settings.timescaledb_hypertables:
@@ -1343,6 +1346,12 @@ async def _disable_hypertables(
             await _report_up_failure(conn, settings.schema_name, exc)
             raise typer.Exit(code=1) from None
     if not report.converted:
+        if report.archive_foreign_key_restored:
+            typer.echo(
+                "retention tables were already plain; restored and validated archive foreign key: "
+                "job_attempts_archive_job_id_fkey"
+            )
+            return
         typer.echo("no hypertables to disable: the retention tables are already plain")
         return
     typer.echo(f"disabled hypertables on {len(report.converted)} table(s):")
@@ -1352,6 +1361,8 @@ async def _disable_hypertables(
         typer.echo(f"  removed retention policy: {entry}")
     for table in report.compression_policies:
         typer.echo(f"  removed compression policy: {table}")
+    if report.archive_foreign_key_restored:
+        typer.echo("  restored archive foreign key: job_attempts_archive_job_id_fkey")
 
 
 def _print_actor_config_row(row: ActorConfigRow) -> None:
