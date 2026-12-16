@@ -19,6 +19,8 @@ W1 timeout warning and the delivery runtime all read it.
 
 from __future__ import annotations
 
+import contextlib
+import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
@@ -90,17 +92,21 @@ def workflow_symbol_name(symbol: WorkflowSymbol[Any]) -> str | None:
 
 
 def compile_workflow_symbol(symbol: WorkflowSymbol[Any]) -> CompiledWorkflow:
-    """Compile and register the workflow *symbol* declares, through the app
-    that declared it (the same registration door as ``owner.get(symbol)``), so
-    ``run``, ``FlowRunner`` and ``ctx.spawn_flow`` resolve the symbol to the
-    graph its owning app registered."""
+    """Resolve the compiled workflow *symbol* declares through its owning app.
+
+    First resolution runs the full registration door (``owner.get(symbol)``)
+    and memoizes the compiled graph per app so repeated ``ctx.spawn_flow``
+    and runner calls reuse it by identity without recompiling on the event
+    loop. If the global compile registry was cleared or replaced (for example
+    between tests), resolution re-runs ``owner.get(symbol)`` cleanly.
+    """
     owner = getattr(symbol, "__wf_app__", None)
     if not isinstance(owner, WorkflowApp):
         raise TypeError(
             "expected a CompiledWorkflow or a builder decorated with "
             f"@app.workflow, got {type(symbol).__module__}.{type(symbol).__qualname__}"
         )
-    return owner.get(symbol)
+    return owner._resolve_symbol(symbol)  # pyright: ignore[reportPrivateUsage]  # Why: module-internal helper keeping the per-app symbol cache encapsulated on WorkflowApp.
 
 
 #: The workflow actor's decorator defaults for the retry terms. They
@@ -428,6 +434,13 @@ class WorkflowApp:
         # today's behavior byte-identically.
         self.queues_strict = queues_strict
         self._workflows: dict[str, WorkflowSymbol[Any]] = {}
+        #: Per-app memo for symbol resolution (``compile_workflow_symbol``),
+        #: keyed weakly by builder function so repeated ``spawn_flow(symbol)``
+        #: calls reuse the compiled graph in O(1) while ``app.get(name)`` keeps
+        #: its deliberate fresh compile semantics.
+        self._compiled_symbols: weakref.WeakKeyDictionary[WorkflowSymbol[Any], CompiledWorkflow] = (
+            weakref.WeakKeyDictionary()
+        )
         #: The app's declared queue universe (the workflow actors'
         #: queues — validate's W2 rule reads the compiled projection;
         #: the fail-fast's fix).
@@ -554,7 +567,9 @@ class WorkflowApp:
                 capacity_owner=capacity_owner,
                 start_to_close=start_to_close,
             )
-            self._actor_queues.add(queue)
+            if queue not in self._actor_queues:
+                self._actor_queues.add(queue)
+                self._compiled_symbols.clear()
             return handle
 
         if fn is not None:
@@ -847,6 +862,21 @@ class WorkflowApp:
                 declared_name if declared_name is not None else build_fn.__name__
             )
             declared_run_reservations = validate_declaration(workflow_name)
+            existing_owner = getattr(build_fn, "__wf_app__", None)
+            if isinstance(existing_owner, WorkflowApp):
+                existing_name = getattr(build_fn, "__wf_name__", None)
+                name_suffix = f" as {existing_name!r}" if isinstance(existing_name, str) else ""
+                if existing_owner is self:
+                    raise ValueError(
+                        f"workflow builder {build_fn.__name__!r} is already declared on this app"
+                        f"{name_suffix}: a workflow symbol can carry only one registered name; "
+                        "define a separate builder function for each workflow"
+                    )
+                raise ValueError(
+                    f"workflow builder {build_fn.__name__!r} is already declared on another "
+                    f"WorkflowApp{name_suffix}: a workflow symbol resolves to one owning app; "
+                    "define a separate builder function for each app"
+                )
 
             self._workflows[workflow_name] = build_fn
             # The symbol's identity stamps: the name it registered under and
@@ -924,7 +954,27 @@ class WorkflowApp:
         from taskq.workflows._worker_execution import record_compiled
 
         record_compiled(name, compiled)
+        build_fn = self._workflows.get(name)
+        if build_fn is not None:
+            with contextlib.suppress(TypeError):
+                self._compiled_symbols[build_fn] = compiled
         return compiled
+
+    def _resolve_symbol(self, symbol: WorkflowSymbol[Any]) -> CompiledWorkflow:
+        """Return the memoized compile for *symbol* when still active in the
+        global compile registry, otherwise compile and register via :meth:`get`."""
+        cached: CompiledWorkflow | None = None
+        with contextlib.suppress(TypeError):
+            cached = self._compiled_symbols.get(symbol)
+        if cached is not None:
+            from taskq.workflows._worker_execution import get_compiled_workflow
+
+            try:
+                if get_compiled_workflow(cached.name) is cached:
+                    return cached
+            except KeyError:
+                pass
+        return self.get(symbol)
 
     def _declared_name(self, workflow: str | WorkflowSymbol[Any]) -> str:
         """The name this app declared *workflow* under. A name passes

@@ -832,8 +832,16 @@ class CtxSpawnOps(_SpawnHost):
                     "app.get(name); the definitions must be imported in THIS process)"
                 ) from None
         else:
-            from taskq.workflows.api._app import compile_workflow_symbol
+            from taskq.workflows.api._app import WorkflowApp, compile_workflow_symbol
 
+            owner = getattr(name, "__wf_app__", None)
+            if not isinstance(owner, WorkflowApp) or not owner.has(name):
+                raise SpawnTargetNotAWorkflowError(
+                    f"ctx.spawn_flow({_display_spawn_name(workflow_name)}): the given value "
+                    "is not a registered workflow symbol on its declaring app; decorate the "
+                    "child's builder with @app.workflow, or pass the child's registered "
+                    "workflow name"
+                )
             # A symbol compiles through its own app by exact identity. Looking
             # up only its stamped name could spawn another app's same-named graph.
             compiled_obj = compile_workflow_symbol(name)

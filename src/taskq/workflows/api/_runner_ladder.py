@@ -135,10 +135,11 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         WorkflowResultDetailUnavailableError,
         _RouteForkMissingError,  # pyright: ignore[reportPrivateUsage]  # Why: the fail-closed guard's own refusal is deterministic by construction; its home is the runner's error module.
     )
+    from taskq.workflows.api._validate import WorkflowValidationError
     from taskq.workflows.chain import (
         _EngineRouterNotTotal,  # pyright: ignore[reportPrivateUsage]  # Why: only the engine's own route throws are deterministic; the public class stays caller-classified.
     )
-    from taskq.workflows.definitions import FanInBoundExceededError
+    from taskq.workflows.definitions import DuplicateWorkflowError, FanInBoundExceededError
 
     return (
         ProgressRefusedError,
@@ -148,6 +149,8 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         MapIndexExhaustedError,
         MapIndexSchemaError,
         FanInBoundExceededError,
+        DuplicateWorkflowError,  # compile-time conflict (e.g. symbol spawn against a same-named graph): retrying in-process cannot resolve it.
+        WorkflowValidationError,  # invalid child graph on symbol spawn: retrying in-process cannot repair authoring validation errors.
         _EngineRouterNotTotal,
         _RouteForkMissingError,
         ReservedTimerNamespaceError,

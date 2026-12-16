@@ -312,10 +312,43 @@ def test_a_symbol_cannot_spawn_another_apps_same_named_graph() -> None:
     def second_child() -> Promise[object]:
         return build(step(_shared_leaf_body, key="leaf"))
 
-    with pytest.raises(DuplicateWorkflowError, match="different producer policy"):
+    with pytest.raises(DuplicateWorkflowError, match="different producer policy") as exc_info:
         asyncio.run(
             CtxSpawnOps.spawn_flow(cast("Any", StubSpawnHost()), second_child, result=_LeafOut)
         )
+    assert is_deterministic_authoring_failure(exc_info.value), (
+        "a conflicting symbol registration cannot be fixed by retrying in the "
+        "same process and must fail deterministically without burning retries"
+    )
+    assert is_deterministic_authoring_failure(ExceptionGroup("fanout", [exc_info.value]))
+
+
+def test_a_symbol_with_a_validation_error_fails_deterministically_on_spawn() -> None:
+    """An invalid child workflow symbol fails deterministically on spawn.
+
+    Passing a decorated symbol compiles and validates the child on first
+    resolution. A ``WorkflowValidationError`` cannot heal on retry within the
+    same process, so the failure classifier must treat it as deterministic
+    while keeping unregistered string names retryable.
+    """
+    from taskq.workflows.api._validate import WorkflowValidationError
+
+    app = WorkflowApp()
+    bucket = f"overlap-lock-{new_uuid().hex[:12]}"
+
+    @app.workflow(f"invalid_symbol_child_{new_uuid().hex[:12]}", run_reservations=(bucket,))
+    def invalid_child() -> Promise[object]:
+        return build(step(_shared_leaf_body, key="bad_step", reservations=(bucket,)))
+
+    with pytest.raises(WorkflowValidationError) as exc_info:
+        asyncio.run(
+            CtxSpawnOps.spawn_flow(cast("Any", StubSpawnHost()), invalid_child, result=_LeafOut)
+        )
+    assert is_deterministic_authoring_failure(exc_info.value), (
+        "a compile-time WorkflowValidationError on symbol spawn must not burn "
+        "the parent step's retry budget"
+    )
+    assert is_deterministic_authoring_failure(ExceptionGroup("fanout", [exc_info.value]))
 
 
 # ── the persisted message window ───────────────────────────────────────

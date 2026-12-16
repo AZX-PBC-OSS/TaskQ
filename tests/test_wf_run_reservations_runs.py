@@ -17,6 +17,7 @@ Three faces of one claim:
 from __future__ import annotations
 
 import json
+from collections.abc import Sequence
 from datetime import timedelta
 from typing import Any, cast
 
@@ -58,6 +59,7 @@ from taskq.workflows._capability import (
     WF_RUN_RESERVATION_LINEAGE_KEY,
     WorkflowWorkerCapabilityError,
 )
+from taskq.workflows._policy import PolicyReservation
 
 pytestmark = pytest.mark.integration
 
@@ -181,10 +183,12 @@ async def _terminal_effect(ctx: StepContext, event: ExhaustionEvent) -> None:
     return None
 
 
-def _leaf_app(name: str, *, run_reservations: tuple[object, ...] | None = None) -> WorkflowApp:
+def _leaf_app(
+    name: str, *, run_reservations: Sequence[PolicyReservation] | None = None
+) -> WorkflowApp:
     app = WorkflowApp()
 
-    @app.workflow(name, run_reservations=run_reservations)  # pyright: ignore[reportArgumentType]  # Why: the tuple is a real declaration here; the ignore only silences the object-typed test helper.
+    @app.workflow(name, run_reservations=run_reservations)
     def flow() -> Promise[object]:
         return build(step(_plain_leaf, key="leaf"))
 
@@ -195,7 +199,7 @@ def _child_app(
     name: str,
     *,
     node_reservations: tuple[object, ...] = (),
-    run_reservations: tuple[object, ...] | None = None,
+    run_reservations: Sequence[PolicyReservation] | None = None,
 ) -> WorkflowApp:
     app = WorkflowApp()
 
@@ -203,7 +207,7 @@ def _child_app(
     async def leaf(ctx: StepContext) -> _LeafOut:
         return _LeafOut()
 
-    @app.workflow(name, run_reservations=run_reservations)  # pyright: ignore[reportArgumentType]  # Why: see _leaf_app.
+    @app.workflow(name, run_reservations=run_reservations)
     def flow() -> Promise[object]:
         return build(step(leaf, key="leaf", reservations=node_reservations))
 
@@ -262,7 +266,7 @@ def _spawner_app(
     name: str,
     child_name: str,
     *,
-    run_reservations: tuple[object, ...] | None = None,
+    run_reservations: Sequence[PolicyReservation] | None = None,
     on_terminal: TerminalEffect | None = None,
     key: str | None = None,
     max_depth: int | None = None,
@@ -288,7 +292,7 @@ def _spawner_app(
             )
         return _LeafOut()
 
-    @app.workflow(name, run_reservations=run_reservations, on_terminal=on_terminal)  # pyright: ignore[reportArgumentType]  # Why: see _leaf_app.
+    @app.workflow(name, run_reservations=run_reservations, on_terminal=on_terminal)
     def flow() -> Promise[object]:
         return build(step(spawner, key="spawn"))
 
@@ -659,7 +663,7 @@ async def test_spawn_compares_input_resolved_child_buckets(
     suffix = _suffix()
     base = f"run-keyed-{suffix}"
     bucket = f"{base}:{ancestor_key}"
-    declaration: object = _tenant_ref(base)
+    declaration: PolicyReservation = _tenant_ref(base)
     if declaration_kind.endswith("cohort"):
         declaration = FiniteReservationCohort(ref=_tenant_ref(base), keys=("acme", "globex"))
     child_name = f"run_reservations_resolved_child_{suffix}"

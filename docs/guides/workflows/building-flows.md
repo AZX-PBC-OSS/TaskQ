@@ -569,12 +569,19 @@ spending the ladder.
 **Target contract.** The child's workflow must be registered in the process
 doing the spawn (`ChildWorkflowUnknownError`), must have a terminal node
 (`ChildWorkflowNoTerminalError`), and when passed as a callable must have been
-decorated with `@app.workflow` (`SpawnTargetNotAWorkflowError`). Both
-`ChildWorkflowNoTerminalError` and `SpawnTargetNotAWorkflowError` subclass
-`ChildWorkflowUnknownError` and are deterministic authoring failures that spend
-no retry budget and write no child flow row, spawn cursor, or receipt. Alert
-queries match `error_class` strings, which record the concrete subclass name,
-so match all three names.
+decorated with `@app.workflow` (`SpawnTargetNotAWorkflowError`). Passing a
+decorated symbol compiles and validates the child through its owning app on
+first resolution and reuses the compiled graph on subsequent spawns; if that
+compile hits a conflicting registration under the same name
+(`DuplicateWorkflowError`) or an invalid child graph
+(`WorkflowValidationError`), those refusals are also deterministic authoring
+failures that spend no retry budget. Both `ChildWorkflowNoTerminalError` and
+`SpawnTargetNotAWorkflowError` subclass `ChildWorkflowUnknownError` and are
+deterministic authoring failures that spend no retry budget and write no child
+flow row, spawn cursor, or receipt; an unregistered string name keeps
+`ChildWorkflowUnknownError`'s rolling-deploy retry tolerance. Alert queries
+match `error_class` strings, which record the concrete class name, so match
+all relevant refusal names.
 
 **Retention.** Do not purge a child's rows while its parent is live: a
 dangling pointer raises `ChildFlowLostError` and fails the parent, rather than

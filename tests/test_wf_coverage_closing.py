@@ -8,7 +8,7 @@ drives the REAL surfaces — no mocks (a mocked step pins the mock)."""
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, Literal
 
 import pytest
 from pydantic import BaseModel
@@ -128,7 +128,11 @@ async def test_capture_policies_none_and_errors_only(
     """The declared capture policy decides the failing node's capture
     jsonb: none → no capture; errors-only → the error text, never the
     input."""
-    for policy, want_capture in (("none", False), ("errors-only", True)):
+    policies: tuple[tuple[Literal["none", "errors-only"], bool], ...] = (
+        ("none", False),
+        ("errors-only", True),
+    )
+    for policy, want_capture in policies:
         app = WorkflowApp()
 
         async def fails(ctx: Any, params: Ingest) -> str:

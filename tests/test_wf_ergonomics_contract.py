@@ -367,3 +367,72 @@ def test_a_symbol_resolves_only_on_the_app_that_declared_it() -> None:
     assert not first.has(never_decorated)
     with pytest.raises(KeyError, match="not declared on this app"):
         first.get(never_decorated)
+
+
+def test_a_builder_cannot_be_redeclared_on_another_app_or_under_a_second_name() -> None:
+    """A workflow symbol owns one app and one registered name.
+
+    Re-decorating the same builder function on another ``WorkflowApp`` (or on
+    the same app under a different name) must fail closed at declaration time
+    without overwriting the first app's symbol identity.
+    """
+    first = WorkflowApp()
+    second = WorkflowApp()
+
+    @first.workflow("first_owned_flow")
+    def shared_builder() -> Promise[Report]:
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    with pytest.raises(ValueError, match="already declared on another WorkflowApp"):
+        second.workflow("second_owned_flow")(shared_builder)
+
+    with pytest.raises(ValueError, match="already declared on this app"):
+        first.workflow("alias_name")(shared_builder)
+
+    assert first.has(shared_builder)
+    assert first.get(shared_builder).name == "first_owned_flow"
+    assert not second.has(shared_builder)
+    assert not second.has("second_owned_flow")
+    assert not first.has("alias_name")
+
+
+def test_symbol_resolution_reuses_the_compiled_graph_by_identity() -> None:
+    """Repeated symbol resolutions reuse one compiled graph without recompiling.
+
+    ``app.get(name)`` keeps its fresh-compile semantics, while
+    ``compile_workflow_symbol`` (used by ``ctx.spawn_flow`` and ``FlowRunner``)
+    reuses the active compiled graph by identity and refreshes cleanly if the
+    global compile registry is reset.
+    """
+    from taskq.workflows._worker_execution import reset_app_registry_for_tests
+    from taskq.workflows.api._app import compile_workflow_symbol
+
+    app = WorkflowApp()
+    build_calls = 0
+
+    @app.workflow
+    def memoized_symbol_flow() -> Promise[Report]:
+        nonlocal build_calls
+        build_calls += 1
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    first_compiled = compile_workflow_symbol(memoized_symbol_flow)
+    second_compiled = compile_workflow_symbol(memoized_symbol_flow)
+
+    assert first_compiled is second_compiled
+    assert build_calls == 1
+
+    # Direct app.get() continues to re-derive fresh compiles when asked.
+    recompiled = app.get("memoized_symbol_flow")
+    assert recompiled is not first_compiled
+    assert build_calls == 2
+    assert compile_workflow_symbol(memoized_symbol_flow) is recompiled
+    assert build_calls == 2
+
+    # Clearing the global compile registry forces a clean re-compile/re-register.
+    reset_app_registry_for_tests()
+    refreshed = compile_workflow_symbol(memoized_symbol_flow)
+    assert refreshed is not recompiled
+    assert build_calls == 3
+    assert compile_workflow_symbol(memoized_symbol_flow) is refreshed
+    assert build_calls == 3

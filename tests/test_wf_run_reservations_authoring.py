@@ -101,7 +101,7 @@ def _single_step_app(
 ) -> WorkflowApp:
     app = WorkflowApp()
 
-    @app.workflow(name, run_reservations=run_reservations)  # pyright: ignore[reportArgumentType]  # Why: the negative pins pass shapes the declaration door is supposed to refuse.
+    @app.workflow(name, run_reservations=run_reservations)  # pyright: ignore[reportCallIssue, reportUntypedFunctionDecorator]  # Why: the negative pins pass shapes the declaration door is supposed to refuse.
     def flow() -> Promise[object]:
         return build(step(_produce, key="produce", reservations=node_reservations))
 
@@ -150,10 +150,10 @@ def test_a_second_app_cannot_change_registered_run_reservations() -> None:
     name = f"run_reservation_registry_shadow_{suffix}"
     bucket = f"run-shadow-{suffix}"
 
-    def declaring_app(declarations: tuple[object, ...]) -> WorkflowApp:
+    def declaring_app(declarations: tuple[str, ...]) -> WorkflowApp:
         app = WorkflowApp()
 
-        @app.workflow(name, run_reservations=declarations)  # pyright: ignore[reportArgumentType]  # Why: the object-typed helper carries real declarations at both call sites.
+        @app.workflow(name, run_reservations=declarations)
         def flow() -> Promise[object]:
             return build(step(_produce, key="produce"))
 
