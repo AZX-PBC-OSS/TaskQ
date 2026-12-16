@@ -3302,7 +3302,7 @@ class TaskQ:
         *,
         actor: str | ActorRef[Any, Any] | None = None,
         enabled: bool | None = None,
-    ) -> "list[ScheduleRecord]":
+    ) -> builtins.list[ScheduleRecord]:
         """List cron schedules.  Delegates to :meth:`JobsClient.list_schedules`."""
         return await self._require_open().list_schedules(actor=actor, enabled=enabled)
 

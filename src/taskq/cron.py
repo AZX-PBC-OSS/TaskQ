@@ -146,14 +146,21 @@ def _resolve_payload_factory_path(
             "function; a nested function, closure, or class member cannot be "
             "imported by name"
         )
-    module = importlib.import_module(payload_factory.__module__)
+    module_name = payload_factory.__module__
+    if not module_name or module_name == "__main__":
+        raise ValueError(
+            f"payload_factory {name!r} is defined in {module_name!r}; "
+            "define it in an importable module (not '__main__') or pass its "
+            "dotted path so the worker can import it by name"
+        )
+    module = importlib.import_module(module_name)
     if getattr(module, name, None) is not payload_factory:
         raise ValueError(
-            f"payload_factory {payload_factory.__module__}.{name} is not a "
+            f"payload_factory {module_name}.{name} is not a "
             "module-level function under that name; define it there or pass "
             "its dotted path string"
         )
-    path = f"{payload_factory.__module__}.{name}"
+    path = f"{module_name}.{name}"
     check_no_nul_str(path, what="payload_factory")
     return path
 
@@ -207,6 +214,16 @@ threads and the submit path fails loudly instead of spawning generation
 after generation. A hung factory that eventually returns releases its
 slot, so a transient burst of hangs heals on its own.
 """
+
+
+class CronFactoryPoolRefusedError(RuntimeError):
+    """Raised when the payload-factory pool refused a call without running it.
+
+    Subclasses ``RuntimeError`` so callers catching ``RuntimeError`` keep
+    working, while the cron tick can route shared pool saturation or queue-full
+    refusals through its no-strike deferral path without catching factory-raised
+    ``RuntimeError`` instances.
+    """
 
 
 type _WorkItem = tuple[Future[Any], Callable[[], Any]]
@@ -271,7 +288,7 @@ class _DaemonFactoryExecutor(Executor):
         item: _WorkItem = (future, functools.partial(fn, *args, **kwargs))
         with self._lock:
             if self._closed:
-                raise RuntimeError(
+                raise CronFactoryPoolRefusedError(
                     "the payload factory pool generation is retired: its threads "
                     "were stranded on calls their waiters abandoned, so a newer "
                     "generation owns all further work"
@@ -283,7 +300,7 @@ class _DaemonFactoryExecutor(Executor):
             try:
                 self._work_queue.put_nowait(item)
             except queue.Full as exc:
-                raise RuntimeError(
+                raise CronFactoryPoolRefusedError(
                     "the payload factory pool queue is full: "
                     f"{self._pending_limit} calls already wait for a thread the "
                     "factories ahead of them have not returned"
@@ -545,7 +562,7 @@ def _submit_factory_call(
             # because their waiters can abandon them after this swap.
             potential = _potential_factory_thread_count() + 1
             if potential > _FACTORY_POOL_RESIDUE_LIMIT:
-                raise RuntimeError(
+                raise CronFactoryPoolRefusedError(
                     f"cron payload factory {name!r} was not started: "
                     f"{potential - 1} of the {_FACTORY_POOL_RESIDUE_LIMIT} "
                     "factory-thread slots are already occupied or reserved by "
@@ -561,7 +578,7 @@ def _submit_factory_call(
             retired.shutdown(wait=False)
         potential = _potential_factory_thread_count(pool)
         if potential > _FACTORY_POOL_RESIDUE_LIMIT:
-            raise RuntimeError(
+            raise CronFactoryPoolRefusedError(
                 f"cron payload factory {name!r} was not started: admitting it "
                 f"would reserve {potential} of the {_FACTORY_POOL_RESIDUE_LIMIT} "
                 "factory threads this process may abandon, so the pool residue "
@@ -759,15 +776,18 @@ async def resolve_payload(
             abandoned calls exceed the process-wide residue ceiling.
     """
     if payload_factory is not None:
-        factory = _resolve_factory(payload_factory)
-        # ONE deadline for the whole factory, captured before either phase
-        # runs: the call phase and, for a factory that returns one, the
-        # awaitable's await spend the same budget, so the pair cannot hold
-        # 2 x timeout_s. _resolve_factory stays outside it, importing a
-        # module is a one-time cached cost of the dotted path, not part of
-        # the factory's declared budget.
+        # ONE deadline for the whole factory, captured before module resolution
+        # and either execution phase runs: a slow cold import, the call phase,
+        # and the awaitable it returns all spend the same budget so none of
+        # them can push past the tick's funded instant into its write reserve.
         budget_s = _FACTORY_TIMEOUT_S if timeout_s is None else timeout_s
         deadline_at = _loop_clock() + budget_s
+        factory = _resolve_factory(payload_factory)
+        if deadline_at - _loop_clock() <= 0:
+            raise TimeoutError(
+                f"cron payload factory {payload_factory!r} timed out after {budget_s:g}s: "
+                "its whole budget was spent before the factory could run"
+            )
         result: object
         if inspect.iscoroutinefunction(factory):
             # Calling a coroutine function builds a coroutine object and

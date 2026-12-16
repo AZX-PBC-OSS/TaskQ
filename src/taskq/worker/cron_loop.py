@@ -43,6 +43,7 @@ from taskq.constants import (
 )
 from taskq.cron import (
     DST_STRATEGIES,
+    CronFactoryPoolRefusedError,
     compute_next_fire_after,
     repeated_range_bounds,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical bounds of a repeated wall range; redefining them here would let the tick's delivery hop and compute_next_fire_after drift on what "the repeated range" is.
 )
@@ -178,16 +179,32 @@ class _TickBudgetExhaustedError(TimeoutError):
     message names the budget, not a hang: the factory never ran, so a
     "timed out" claim against it would be a lie.
 
-    A deferral advances only one cadence, so any overdue slots remain owed.
-    ``slots_behind`` carries their observed depth to the non-cumulative gauge;
-    the skipped-slot counter advances only when a later actual fire drops them.
+    ``skipped_slots`` rides along when the deferral happened after the
+    catch-up skip branch already walked an overdue schedule: the
+    suppression UPDATE advances ``next_fire_at`` to
+    ``server_now + _TICK_BUDGET_RETRY_DELAY``, which moves the row out of
+    the beyond-window overdue state so the retry fires as a normal slot.
+    Those historical occurrences are therefore dropped on commit and must
+    reach :func:`taskq.obs.record_cron_skipped_slots`, the depth gauge,
+    and the warning/deferral logs.  Zero for a punctual schedule's deferral.
     """
 
-    slots_behind: int = 0
+    skipped_slots: int = 0
+    skipped_slots_partial: bool = False
+    deferral_reason: str | None = None
 
-    def __init__(self, message: str, *, slots_behind: int = 0) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        skipped_slots: int = 0,
+        skipped_slots_partial: bool = False,
+        deferral_reason: str | None = None,
+    ) -> None:
         super().__init__(message)
-        self.slots_behind = slots_behind
+        self.skipped_slots = skipped_slots
+        self.skipped_slots_partial = skipped_slots_partial
+        self.deferral_reason = deferral_reason
 
 
 _SKIP_WALK_BUDGET_FRACTION: Final = 0.1
@@ -840,10 +857,14 @@ class _SuppressedFire:
     blocking_job_id: UUID | None
     current_count: int | None
     max_pending: int | None
-    # Policy suppression advances past these slots; budget deferral keeps them
-    # owed. The gauge reports either depth, but only policy suppression counts
-    # them as skipped.
-    slots_behind: int = 0
+    # Skips the catch-up branch walked before this suppression or deferral
+    # decided the fire: the suppression UPDATE durably advances next_fire_at
+    # past the beyond-window overdue state (to the next cron slot for policy
+    # suppression, or to server_now + _TICK_BUDGET_RETRY_DELAY for budget/pool
+    # deferral), so the committed update must count these dropped slots.
+    skipped_slots: int = 0
+    skipped_slots_partial: bool = False
+    deferral_reason: str | None = None
 
 
 async def resolve_payload(
@@ -1092,7 +1113,8 @@ def _singleton_suppressed(plan: _FireSuccess, blocking_job_id: UUID) -> _Suppres
         blocking_job_id=blocking_job_id,
         current_count=None,
         max_pending=None,
-        slots_behind=plan.skipped_slots,
+        skipped_slots=plan.skipped_slots,
+        skipped_slots_partial=plan.skipped_slots_partial,
     )
 
 
@@ -1106,7 +1128,8 @@ def _max_pending_suppressed(plan: _FireSuccess, current_count: int, cap: int) ->
         blocking_job_id=None,
         current_count=current_count,
         max_pending=cap,
-        slots_behind=plan.skipped_slots,
+        skipped_slots=plan.skipped_slots,
+        skipped_slots_partial=plan.skipped_slots_partial,
     )
 
 
@@ -1602,7 +1625,9 @@ async def tick_cron(
                         blocking_job_id=None,
                         current_count=None,
                         max_pending=None,
-                        slots_behind=budget_exc.slots_behind,
+                        skipped_slots=budget_exc.skipped_slots,
+                        skipped_slots_partial=budget_exc.skipped_slots_partial,
+                        deferral_reason=budget_exc.deferral_reason,
                     )
                 )
             except Exception as exc:
@@ -1940,14 +1965,15 @@ async def tick_cron(
             update_failure_disabled_schedules_count(disabled_counts_after.failure_disabled)
 
         for entry in suppressed:
-            if entry.slots_behind:
-                # The gauge can show an owed backlog during budget deferral.
-                # Only a policy suppression actually advances past the slots,
-                # so only that path increments the cumulative skip counter.
-                if entry.reason != "tick_budget":
-                    record_cron_skipped_slots(entry.actor, entry.slots_behind)
-                if entry.slots_behind > slots_behind.get(entry.actor, 0):
-                    slots_behind[entry.actor] = entry.slots_behind
+            if entry.skipped_slots:
+                # A committed suppression or deferral of an overdue schedule
+                # durably advances next_fire_at past the beyond-window state,
+                # so the later retry never re-walks those historical slots.
+                # Count them on the same series as any other skip so nothing
+                # vanishes silently from the metrics plane.
+                record_cron_skipped_slots(entry.actor, entry.skipped_slots)
+                if entry.skipped_slots > slots_behind.get(entry.actor, 0):
+                    slots_behind[entry.actor] = entry.skipped_slots
             if entry.reason == "singleton_collision":
                 # Mirrors the enqueue path's own event shape (log only, the
                 # enqueue path does not count singleton collisions), with the
@@ -1972,6 +1998,15 @@ async def tick_cron(
                 # counter below exists to expose: a sustained deferral
                 # rate is the operator-visible starvation signal, and
                 # the log line carries the per-schedule trail.
+                if entry.skipped_slots or entry.skipped_slots_partial:
+                    log.warning(
+                        "cron missed slots skipped",
+                        kind="cron_fire",
+                        actor=entry.actor,
+                        schedule_id=str(entry.schedule_id),
+                        skipped_slots=entry.skipped_slots,
+                        skipped_slots_partial=entry.skipped_slots_partial,
+                    )
                 committed_sup = committed_suppressed_fire.get(entry.schedule_id)
                 if committed_sup is not None:
                     sup_next_dt, sup_advanced = committed_sup
@@ -1986,6 +2021,11 @@ async def tick_cron(
                 else:
                     sup_next_iso = None
                     sup_preserved_fields = {}
+                deferral_reason_fields: dict[str, object] = (
+                    {"deferral_reason": entry.deferral_reason}
+                    if entry.deferral_reason is not None
+                    else {}
+                )
                 log.info(
                     "cron-fire-budget-deferred",
                     kind="cron_fire",
@@ -1993,6 +2033,9 @@ async def tick_cron(
                     schedule_id=str(entry.schedule_id),
                     worker_id=str(worker_id),
                     next_fire_at=sup_next_iso,
+                    skipped_slots=entry.skipped_slots,
+                    skipped_slots_partial=entry.skipped_slots_partial,
+                    **deferral_reason_fields,
                     **sup_preserved_fields,
                 )
                 record_cron_budget_deferral(entry.actor)
@@ -2307,12 +2350,25 @@ async def _plan_fire(
         raise _TickBudgetExhaustedError(
             "cron tick budget exhausted before payload factory "
             f"{row['payload_factory']!r} could run",
-            slots_behind=skipped_slots,
+            skipped_slots=skipped_slots,
+            skipped_slots_partial=skipped_slots_partial,
         )
-    payload = await resolve_payload(row, timeout_s=payload_budget)
+    try:
+        payload = await resolve_payload(row, timeout_s=payload_budget)
+    except CronFactoryPoolRefusedError as exc:
+        # Shared pool saturation or queue-full refusal: this schedule's factory
+        # never ran, so defer without a strike rather than marching healthy
+        # schedules toward auto-disable on shared residue.
+        raise _TickBudgetExhaustedError(
+            str(exc),
+            skipped_slots=skipped_slots,
+            skipped_slots_partial=skipped_slots_partial,
+            deferral_reason="factory_pool_refused",
+        ) from exc
     if catching_up:
-        # A factory failure or budget deferral keeps the slots owed. Log the
-        # skip only once this plan has survived those outcomes.
+        # A factory failure leaves next_fire_at unchanged (those slots remain
+        # owed and will be re-walked on the next tick). Committed deferrals
+        # emit the same warning from _emit() post-commit.
         log.warning(
             "cron missed slots skipped",
             kind="cron_fire",

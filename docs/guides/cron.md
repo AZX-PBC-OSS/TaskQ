@@ -41,8 +41,7 @@ class ReportRequest(BaseModel):
 
 
 @actor(name="daily_report")
-async def daily_report(payload: ReportRequest) -> None:
-    ...
+async def daily_report(payload: ReportRequest) -> None: ...
 
 
 # Typed: the actor symbol binds the payload model statically and the payload
@@ -67,7 +66,7 @@ cron("* * * * * */30", "ticker")
 |---|---|---|---|
 | `expression` | `str` | required | Standard 5-field cron (`minute hour day month day_of_week`), validated with `croniter.is_valid()`. An optional 6th field is appended after the standard 5 as a seconds field, so `"* * * * * */30"` fires every 30 seconds. This is croniter's non-standard extension, not a leading seconds field: `*/30` in the first field fires every second during minutes 0 and 30. Calendar rules are croniter's: day-of-month and day-of-week combine with OR, `L` in day-of-month means the last day of the month, and a day that does not exist in a month (the 31st in April) is skipped, never clamped. |
 | `actor` | `ActorRef` or `str` | required | The actor to enqueue: an `ActorRef` symbol (the payload model is checked statically) or its registered name. |
-| `payload_factory` | `str \| Callable \| None` | `None` | Dotted path to a callable returning a `dict` or `BaseModel`, or a module-level callable itself (stored as its dotted path). A lambda, closure, bound method, or callable instance raises `ValueError` because the worker cannot import it by name. Bounded by `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` (default 5 s). |
+| `payload_factory` | `str \| PayloadFactoryCallable \| None` | `None` | Dotted path to a callable returning a `dict` or `BaseModel`, or a module-level callable matching `PayloadFactoryCallable` (importable from `taskq`, stored as its dotted path). A lambda, closure, bound method, callable instance, or `__main__` function raises `ValueError` because the worker cannot import it by name. Bounded by `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` (default 5 s). |
 | `static_payload` | `BaseModel \| dict[str, object] \| None` | `None` | Fixed payload for every fire. With an `ActorRef` actor the payload must be that actor's model and is validated at declaration time; it is stored in JSON mode, the same projection `enqueue()` uses for `Decimal`, enums, and custom serialisers. Mutually exclusive with `payload_factory`. |
 | `name` | `str` | `""` | Schedule discriminator. Multiple schedules for one actor need distinct names; `(actor, name)` is the unique key. `""` is the single legacy schedule for that actor. |
 | `identity_key` | `str \| None` | `None` | Opaque key passed to `enqueue()` on every fire, enabling an on-demand `enqueue()` with the same key to dedup against a recent fire through the actor's `unique_for`. |
@@ -106,29 +105,35 @@ cron(
 ### Payload factory
 
 Pass `payload_factory="module.path.to_callable"` for dynamic payloads, or pass the
-module-level function itself: only its dotted path is stored, and a lambda, closure,
-bound method, or callable instance is rejected with `ValueError` because the worker must
-be able to import it by name. The path is resolved with `importlib` and cached. A
-coroutine factory is awaited on the event loop; any other callable runs on an executor
-reserved for payload factories, never the pool sync actor bodies run on, so a busy fleet
-cannot stall a schedule tick and a hung factory cannot consume actor capacity. A sync
-factory must therefore be thread-safe and must not need the event loop.
+module-level function itself (`from taskq import PayloadFactoryCallable`, aliased as
+`Callable[[], BaseModel | dict[str, Any] | Awaitable[BaseModel | dict[str, Any]]]`).
+Only its dotted path is stored, and a lambda, closure, bound method, callable instance,
+or `__main__` function is rejected with `ValueError` because the worker must be able to
+import it by name. The path is resolved with `importlib` and cached. A coroutine factory
+is awaited on the event loop; any other callable runs on an executor reserved for payload
+factories, never the pool sync actor bodies run on, so a busy fleet cannot stall a
+schedule tick and a hung factory cannot consume actor capacity. A sync factory must
+therefore be thread-safe and must not need the event loop.
 
 That executor's threads are daemons: a factory that blocks forever is abandoned at
 interpreter shutdown instead of hanging process exit, and with it a worker's SIGTERM
 shutdown. Waiting calls and permanently hung threads are both bounded per process, so a
-pathological factory fails loudly (a per-schedule failure naming the pool) rather than
-accumulating threads for the life of the process. A single hung factory that returns
-releases its slot and needs no restart.
+saturated pool refuses new calls immediately rather than accumulating threads for the
+life of the process. In the cron tick, a pool admission refusal defers the schedule with
+no strike (because its factory never ran) through the same one-tick retry path used for
+tick-budget deferrals. A single hung factory that returns releases its slot and needs no
+restart.
 
-Both phases share one `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` budget (default 5 s): a sync
-factory that spends part of it in the call and then returns a coroutine gets only the
-remainder for the await, so the pair can never hold twice the configured deadline. That
-budget is clamped to stay inside what remains of the tick's own deadline, counted from
-the instant the leader's iteration started rather than from the tick's own entry, so
-time the leader spent before the tick (for example, repairing a connection) shrinks the
-grant instead of pushing it past the deadline that will cancel the tick. A hung factory
-therefore takes a named per-schedule failure rather than cancelling the whole tick.
+Module resolution and both execution phases share one
+`TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` budget (default 5 s): a cold import or sync factory
+call that spends part of the grant leaves only the remainder for the factory or returned
+awaitable, so the call can never hold twice the configured deadline or overshoot into the
+tick's write reserve. That budget is clamped to stay inside what remains of the tick's
+own deadline, counted from the instant the leader's iteration started rather than from
+the tick's own entry, so time the leader spent before the tick (for example, repairing a
+connection) shrinks the grant instead of pushing it past the deadline that will cancel
+the tick. A hung factory therefore takes a named per-schedule failure rather than
+cancelling the whole tick.
 
 ```python no-exec - not executed: fragment, names bound by an earlier fence
 # myapp/payloads.py
@@ -178,9 +183,15 @@ remaining budget, so hung batches still cannot overrun the tick; the floor only 
 the set of granted waits. Under a `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` below a quarter of
 the funded budget, the rule reads "call a factory only with its full declared budget".
 
-A deferred schedule advances `next_fire_at` by one leader tick (about 1 second): a
-retry rather than a skip to the next cron slot, because the owed slot is still landable and only
-its funding was missing. How long the retry lasts depends on the blocker:
+A deferred schedule advances `next_fire_at` by one leader tick (`server_now + 1s`): for a
+punctual schedule this retries on the next tick instead of skipping to the next cron
+slot, because the owed slot is still landable and only its funding (or a free pool slot)
+was missing. When a schedule was already overdue past `TASKQ_CRON_CATCH_UP_WINDOW`,
+advancing `next_fire_at` to `server_now + 1s` moves it out of the beyond-window state, so
+those historical missed occurrences are dropped on commit: the committed deferral counts
+them once on `taskq.cron.skipped_slots`, updates `taskq.cron.slots_behind`, emits the
+`cron missed slots skipped` warning, and records `skipped_slots` on
+`cron-fire-budget-deferred`. How long a deferral lasts depends on the blocker:
 
 - a **failing** blocker (its factory hangs or raises) strikes every tick, stays first in
   `next_fire_at` order, and auto-disables after `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` ticks
@@ -190,10 +201,11 @@ its funding was missing. How long the retry lasts depends on the blocker:
   re-consumes the budget, so its peers defer indefinitely: delayed, never struck, never
   disabled, and not self-rescuing.
 
-Every deferral emits `cron-fire-budget-deferred` (INFO, with `schedule_id`) and counts
-`taskq.cron.budget_deferrals` under the schedule's actor. A deferral or two is catch-up
-draining; a sustained rate means one schedule is monopolizing the tick. Resolve it with
-a knob rather than a restart:
+Every deferral emits `cron-fire-budget-deferred` (INFO, with `schedule_id`,
+`skipped_slots`, and `deferral_reason="factory_pool_refused"` when caused by pool
+saturation) and counts `taskq.cron.budget_deferrals` under the schedule's actor. A
+deferral or two is catch-up draining; a sustained rate means one schedule is monopolizing
+the tick or saturating the factory pool. Resolve it with a knob rather than a restart:
 
 1. **Tighten `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` below the monopolizer's real
    duration.** It then outruns its grant, takes the strike it earned, and auto-disables,
@@ -586,10 +598,12 @@ A successful prune emits `cron-orphan-schedules-pruned` (INFO) with `deleted_cou
 
 When a schedule's payload factory raises (import error, `TypeError`, or a timeout on its
 granted deadline, meaning it ran), the cron loop increments `consecutive_failures`,
-records `last_fire_error` with the class and message, computes `next_fire_at` as usual,
-and continues. A factory the tick could not fund never ran, so it is deferred rather
-than failed: no strike, no error text, and one leader tick of retry. The failure path
-stays reserved for genuine defects.
+records `last_fire_error` with the class and message, leaves `next_fire_at` unchanged
+(so the schedule stays due and retries on the next leader tick until it succeeds or
+auto-disables), and continues. A factory the tick could not fund, or that the saturated
+payload-factory pool refused to admit, never ran, so it is deferred rather than failed:
+no strike, no error text, and one leader tick of retry. The failure path stays reserved
+for genuine defects.
 
 After a configurable number of consecutive failures the schedule auto-disables.
 `taskq.cron.consecutive_failures` reports the outstanding count per actor: schedules on

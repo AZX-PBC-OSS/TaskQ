@@ -21,8 +21,9 @@ from taskq.di import ProviderRegistry, Scope
 `taskq.cron` is both a submodule (`src/taskq/cron.py`) and, through `from
 taskq.cron import cron`, the name of a re-exported function on the `taskq`
 package. Because mkdocstrings resolves `taskq.cron` to the submodule, the
-function does not render under the package-level directive above. The explicit
-directive below documents the function. The [Cron scheduling
+function does not render under the package-level directive above. The explicit directive below documents the function; the type alias
+`PayloadFactoryCallable` used by `payload_factory=` is re-exported on `taskq`
+(`from taskq import PayloadFactoryCallable`). The [Cron scheduling
 guide](../guides/cron.md) covers usage.
 
 ::: taskq.cron.cron

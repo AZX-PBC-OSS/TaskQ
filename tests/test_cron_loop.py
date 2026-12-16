@@ -41,7 +41,7 @@ from taskq._ids import new_uuid
 from taskq.actor import actor as actor_decorator
 from taskq.backend._protocol import EnqueueArgs, JobFilter, JobRow
 from taskq.constants import cron_commit_gate_channel
-from taskq.cron import _factory_cache, cron
+from taskq.cron import CronFactoryPoolRefusedError, _factory_cache, cron
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.clock import FakeClock
@@ -158,6 +158,17 @@ class _FakeCronConn(FakeConn):
             return _FakeCronRecord({"totals": "{}"})
         raise AssertionError(f"unexpected fetchrow: {sql}")
 
+    def _apply_next_fire_updates(self, updates: dict[object, object]) -> None:
+        """Apply ``next_fire_at`` mutations to stored rows.
+
+        Subclasses modelling a commit gate override this to stage updates until
+        commit delivery so rolled-back ticks leave ``schedule_rows`` untouched.
+        """
+        for row in self.schedule_rows:
+            sid = row["id"]
+            if sid in updates:
+                row.data["next_fire_at"] = updates[sid]
+
     async def fetch(self, sql: str, *args: object) -> list[_FakeCronRecord]:
         self.fetch_calls.append((sql, args))
         if "actor_config" in sql:
@@ -178,6 +189,8 @@ class _FakeCronConn(FakeConn):
             ids = args[0]
             next_fires = args[1]
             assert isinstance(ids, list) and isinstance(next_fires, list)
+            applied = dict(zip(ids, next_fires, strict=True))
+            self._apply_next_fire_updates(applied)
             return [
                 _FakeCronRecord({"id": sid, "next_fire_at": nfa, "next_fire_advanced": True})
                 for sid, nfa in zip(ids, next_fires, strict=True)
@@ -214,6 +227,8 @@ class _FakeCronConn(FakeConn):
             return [
                 _FakeCronRecord({**row.data, "server_now": planning_clock})
                 for row in self.schedule_rows
+                if isinstance((next_fire := row["next_fire_at"]), datetime)
+                and next_fire <= planning_clock
             ]
         if '"taskq".jobs' in sql:
             # The policy preflights (singleton blockers, max_pending counts)
@@ -348,9 +363,6 @@ def _success_updates(
     return [
         (sql, args) for sql, args in conn.fetch_calls if "last_fired_at = clock_timestamp()" in sql
     ]
-
-
-pytestmark = [pytest.mark.asyncio]
 
 
 # ── consecutive_failures increments on factory error ────────────────
@@ -3661,3 +3673,77 @@ async def test_a_slow_repair_before_the_tick_commits_peer_outcomes_and_defers_wi
     assert await backend.list_jobs(JobFilter(actor="repaired_late_actor")) == [], (
         "a deferred schedule must not enqueue a job"
     )
+
+
+async def test_factory_pool_refusal_defers_without_striking_while_factory_runtime_error_strikes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Pool admission refusals defer without striking; factory RuntimeErrors still strike.
+
+    A saturated factory pool refuses calls without running user code, so the
+    victim schedule must defer one cadence without incrementing
+    ``consecutive_failures``. A plain ``RuntimeError`` raised inside a factory
+    body is a real defect and must still take a strike.
+    """
+    refused_id = new_uuid()
+    buggy_id = new_uuid()
+    conn = _FakeCronConn(
+        schedule_rows=[
+            _make_schedule_row(
+                actor="pool_refused_actor",
+                cron_expr="0 * * * *",
+                payload_factory="tests.test_cron_loop._fast_unit_factory",
+                next_fire_at=_NOW - timedelta(seconds=10),
+                schedule_id=refused_id,
+            ),
+            _make_schedule_row(
+                actor="factory_bug_actor",
+                cron_expr="0 * * * *",
+                payload_factory="tests.test_cron_loop._fast_unit_factory",
+                next_fire_at=_NOW - timedelta(seconds=5),
+                schedule_id=buggy_id,
+            ),
+        ],
+        actor_config_rows=[
+            _make_actor_config_row(actor="pool_refused_actor"),
+            _make_actor_config_row(actor="factory_bug_actor"),
+        ],
+    )
+    settings = _cron_settings()
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    reader = setup_meter(monkeypatch)
+
+    async def _mixed_resolver(row: Any, *, timeout_s: float | None = None) -> dict[str, object]:
+        if row["actor"] == "pool_refused_actor":
+            raise CronFactoryPoolRefusedError(
+                "cron payload factory was not started: pool residue ceiling refused the call"
+            )
+        raise RuntimeError("factory body raised RuntimeError")
+
+    monkeypatch.setattr(cron_loop, "resolve_payload", _mixed_resolver)
+
+    with structlog.testing.capture_logs() as captured:
+        fired = await _tick(conn, settings, backend)
+
+    assert fired == 0
+    suppression_updates = _suppression_updates(conn)
+    assert len(suppression_updates) == 1
+    assert suppression_updates[0][1][0] == [refused_id]
+    assert suppression_updates[0][1][1] == [_NOW + timedelta(seconds=1.0)]
+
+    failure_updates = _failure_updates(conn)
+    assert len(failure_updates) == 1
+    assert failure_updates[0][1][0] == [buggy_id]
+    assert "factory body raised RuntimeError" in str(failure_updates[0][1][1])
+
+    deferred_logs = [
+        e
+        for e in captured
+        if e["event"] == "cron-fire-budget-deferred" and e.get("schedule_id") == str(refused_id)
+    ]
+    assert len(deferred_logs) == 1
+    assert deferred_logs[0]["deferral_reason"] == "factory_pool_refused"
+    deferral_points = counter_data_points(reader, "taskq.cron.budget_deferrals")
+    assert [(p.value, dict(p.attributes or {})) for p in deferral_points] == [
+        (1, {"actor": "pool_refused_actor"})
+    ]

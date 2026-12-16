@@ -52,6 +52,7 @@ _NEW_EXPORTS = [
     "JobStatus",
     "NotFinished",
     "OIDCSettings",
+    "PayloadFactoryCallable",
     "ProgressTreeTooLargeError",
     "QueueDepthSummary",
     "QueueSummary",

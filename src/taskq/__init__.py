@@ -103,6 +103,7 @@ from taskq.cron import (
     CronDefinitionOwner,
     CronScheduleOwner,
     CronScheduleSpec,
+    PayloadFactoryCallable,
     ScheduleHandle,
     cron,
 )
@@ -303,6 +304,7 @@ __all__ = [
     "OnCancel",
     "OnSuccess",
     "PartialBatchError",
+    "PayloadFactoryCallable",
     "PayloadValidationError",
     "PgCredential",
     "PgCredentialProvider",

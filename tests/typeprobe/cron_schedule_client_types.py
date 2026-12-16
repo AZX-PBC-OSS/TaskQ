@@ -19,7 +19,16 @@ from typing import assert_type
 
 from pydantic import BaseModel
 
-from taskq import ActorConfigRow, DeregisterResult, JobsClient, TaskQ, TaskQClient, actor, cron
+from taskq import (
+    ActorConfigRow,
+    DeregisterResult,
+    JobsClient,
+    PayloadFactoryCallable,
+    TaskQ,
+    TaskQClient,
+    actor,
+    cron,
+)
 from taskq._ids import new_uuid
 from taskq.actor import ActorRef
 from taskq.client._actors import ActorsClient
@@ -140,12 +149,25 @@ async def jobs_client_accepts_typed_updates_and_actor_filters(client: JobsClient
     _ = await client.update_schedule(new_uuid(), static_payload={"value": 1})
 
     schedules = await client.list_schedules(actor=produce, enabled=True)
-    # Why: under ty, ``JobsClient``'s own ``list[ScheduleRecord]`` annotation
-    # resolves against the class-scope ``list`` method; the protocol face below
-    # asserts the element type and the signature-parity test pins both faces to
-    # the same annotation, so this probe only has to prove the call is accepted.
-    assert_type(len(schedules), int)
+    assert_type(schedules, list[ScheduleRecord])
     _ = await client.list_schedules(actor=produce.name)
+
+
+def _accept_factory(factory: PayloadFactoryCallable) -> PayloadFactoryCallable:
+    return factory
+
+
+def payload_factory_alias_is_importable_from_taskq(
+    factory: PayloadFactoryCallable,
+) -> PayloadFactoryCallable:
+    """Green face: ``PayloadFactoryCallable`` is public on ``taskq`` and accepts all factory shapes."""
+    assert_type(_accept_factory(build_payload), PayloadFactoryCallable)
+    assert_type(_accept_factory(build_payload_async), PayloadFactoryCallable)
+    assert_type(_accept_factory(build_dict_payload), PayloadFactoryCallable)
+    assert_type(_accept_factory(build_dict_payload_async), PayloadFactoryCallable)
+    assert_type(factory, PayloadFactoryCallable)
+    _ = cron("0 * * * *", "produce", payload_factory=factory)
+    return factory
 
 
 async def taskq_protocol_and_facade_accept_the_same_shapes(
@@ -155,13 +177,15 @@ async def taskq_protocol_and_facade_accept_the_same_shapes(
     from_protocol = await client.create_schedule(produce, "0 * * * *", static_payload=Payload())
     assert_type(from_protocol, ScheduleHandle)
     _ = await client.converge_schedule(produce, "0 * * * *", payload_factory=build_payload)
-    _ = await client.list_schedules(actor=produce)
+    protocol_schedules = await client.list_schedules(actor=produce)
+    assert_type(protocol_schedules, list[ScheduleRecord])
 
     from_facade = await facade.create_schedule(produce, "0 * * * *", payload_factory=build_payload)
     assert_type(from_facade, ScheduleHandle)
     _ = await facade.converge_schedule(produce, "0 * * * *", static_payload=Payload())
     _ = await facade.update_schedule(new_uuid(), static_payload=Payload())
-    _ = await facade.list_schedules(actor=produce)
+    facade_schedules = await facade.list_schedules(actor=produce)
+    assert_type(facade_schedules, list[ScheduleRecord])
 
 
 async def actors_client_accepts_actor_symbols(actors: ActorsClient) -> None:

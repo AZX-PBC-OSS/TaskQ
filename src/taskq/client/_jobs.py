@@ -2731,7 +2731,7 @@ class JobsClient:
         *,
         actor: str | ActorRef[Any, Any] | None = None,
         enabled: bool | None = None,
-    ) -> "list[ScheduleRecord]":
+    ) -> "builtins.list[ScheduleRecord]":
         """List cron schedules, optionally filtered by actor or enabled status."""
         actor_name = None if actor is None else _resolve_actor_name(actor)
         return await self._backend.list_schedules(actor=actor_name, enabled=enabled)

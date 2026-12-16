@@ -354,6 +354,7 @@ async def test_the_slots_behind_gauge_reads_the_latest_observed_depth(
             )
         ],
         actor_config_rows=[_make_actor_config_row(actor="runaway_actor")],
+        server_now=_NOW + timedelta(minutes=5),
     )
     await _tick(clean_conn, settings, backend)
 
@@ -449,15 +450,17 @@ async def test_runaway_fan_out_shape_fires_survive_and_are_counted(
     assert not _suppression_updates(conn)
 
 
-async def test_a_budget_deferred_overdue_schedule_keeps_its_skips_uncounted(
+async def test_a_budget_deferred_overdue_schedule_still_counts_its_skips(
     metric_reader: InMemoryMetricReader,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A one-cadence deferral does not drop the overdue slots it keeps owed.
+    """An overdue schedule deferred for tick budget counts its dropped slots.
 
-    The budget consumer fires and counts its own drops. The deferred schedule
-    must produce neither a skip count nor a missed-slot warning until a later
-    fire actually advances past those slots.
+    The suppression UPDATE advances ``next_fire_at`` to ``server_now + 1s``,
+    moving the row out of the beyond-window overdue state so the retry fires as
+    a normal slot. The committed deferral must therefore count the dropped
+    slots on the counter, publish the depth on the gauge, and emit the skip
+    depth on both the warning and deferral log events.
     """
     consumer_id, deferred_id = new_uuid(), new_uuid()
     conn = _FakeCronConn(
@@ -504,20 +507,31 @@ async def test_a_budget_deferred_overdue_schedule_keeps_its_skips_uncounted(
     assert fired == 1, "the consumer fires; the deferred schedule does not"
     points = counter_data_points(metric_reader, _SKIP_COUNTER)
     by_actor = {dict(p.attributes or {})["actor"]: p.value for p in points}
-    # The consumer dropped two hourly occurrences. The deferred schedule's
-    # three historical occurrences remain owed under its one-cadence retry.
+    # consumer_actor dropped two hourly occurrences; deferred_runaway_actor
+    # dropped three */5 occurrences when its suppression UPDATE advanced
+    # next_fire_at to server_now + 1s.
     assert by_actor.get("consumer_actor") == 2
-    assert "deferred_runaway_actor" not in by_actor
+    assert by_actor.get("deferred_runaway_actor") == 3
     assert _gauge_depths(metric_reader) == {
         "consumer_actor": 2,
         "deferred_runaway_actor": 3,
-    }, "the gauge reports owed depth without charging it to the skip counter"
-    assert [
+    }
+    deferred_warnings = [
         entry
         for entry in captured
         if entry["event"] == "cron missed slots skipped"
         and entry["actor"] == "deferred_runaway_actor"
-    ] == [], "a deferral must not claim to have skipped slots it will retry"
+    ]
+    assert len(deferred_warnings) == 1
+    assert deferred_warnings[0]["skipped_slots"] == 3
+    deferred_events = [
+        entry
+        for entry in captured
+        if entry["event"] == "cron-fire-budget-deferred"
+        and entry["actor"] == "deferred_runaway_actor"
+    ]
+    assert len(deferred_events) == 1
+    assert deferred_events[0]["skipped_slots"] == 3
 
 
 async def test_the_gauge_publishes_from_the_committed_emission(
