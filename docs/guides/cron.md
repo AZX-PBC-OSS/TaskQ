@@ -66,8 +66,8 @@ cron("* * * * * */30", "ticker")
 |---|---|---|---|
 | `expression` | `str` | required | Standard 5-field cron (`minute hour day month day_of_week`), validated with `croniter.is_valid()`. An optional 6th field is appended after the standard 5 as a seconds field, so `"* * * * * */30"` fires every 30 seconds. This is croniter's non-standard extension, not a leading seconds field: `*/30` in the first field fires every second during minutes 0 and 30. Calendar rules are croniter's: day-of-month and day-of-week combine with OR, `L` in day-of-month means the last day of the month, and a day that does not exist in a month (the 31st in April) is skipped, never clamped. |
 | `actor` | `ActorRef` or `str` | required | The actor to enqueue: an `ActorRef` symbol (the payload model is checked statically) or its registered name. |
-| `payload_factory` | `str \| PayloadFactoryCallable \| None` | `None` | Dotted path to a callable returning a `dict` or `BaseModel`, or a module-level callable matching `PayloadFactoryCallable` (importable from `taskq`, stored as its dotted path). A lambda, closure, bound method, callable instance, or `__main__` function raises `ValueError` because the worker cannot import it by name. Bounded by `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` (default 5 s). |
-| `static_payload` | `BaseModel \| dict[str, object] \| None` | `None` | Fixed payload for every fire. With an `ActorRef` actor the payload must be that actor's model and is validated at declaration time; it is stored in JSON mode, the same projection `enqueue()` uses for `Decimal`, enums, and custom serialisers. Mutually exclusive with `payload_factory`. |
+| `payload_factory` | `str \| PayloadFactoryCallable \| None` | `None` | Dotted path to a callable returning a `dict` or `BaseModel`, or a module-level callable matching `PayloadFactoryCallable` (importable from `taskq`, stored as its dotted path; typed `ActorRef` schedules check against `Callable[[], P \| Awaitable[P]]`). A lambda, closure, bound method, callable instance, or `__main__` function raises `ValueError` because the worker cannot import it by name. Bounded by `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` (default 5 s). |
+| `static_payload` | `BaseModel \| dict[str, object] \| None` | `None` | Fixed payload for every fire. With an `ActorRef` actor static typing checks the payload against that actor's model, and at runtime a raw dict validating against that model is also accepted; both are validated at declaration time and stored in JSON mode, the same projection `enqueue()` uses for `Decimal`, enums, and custom serialisers. Mutually exclusive with `payload_factory`. |
 | `name` | `str` | `""` | Schedule discriminator. Multiple schedules for one actor need distinct names; `(actor, name)` is the unique key. `""` is the single legacy schedule for that actor. |
 | `identity_key` | `str \| None` | `None` | Opaque key passed to `enqueue()` on every fire, enabling an on-demand `enqueue()` with the same key to dedup against a recent fire through the actor's `unique_for`. |
 | `timezone` | `str` | `"UTC"` | IANA timezone controlling when the expression fires. |
@@ -107,6 +107,9 @@ cron(
 Pass `payload_factory="module.path.to_callable"` for dynamic payloads, or pass the
 module-level function itself (`from taskq import PayloadFactoryCallable`, aliased as
 `Callable[[], BaseModel | dict[str, Any] | Awaitable[BaseModel | dict[str, Any]]]`).
+`PayloadFactoryCallable` is the erased alias for string-actor schedules; with a typed
+`ActorRef[P, ...]` door, annotate factories with the concrete payload model `P`
+(`Callable[[], P | Awaitable[P]]`) so static checking verifies the return type directly.
 Only its dotted path is stored, and a lambda, closure, bound method, callable instance,
 or `__main__` function is rejected with `ValueError` because the worker must be able to
 import it by name. The path is resolved with `importlib` and cached. A coroutine factory
@@ -117,12 +120,15 @@ therefore be thread-safe and must not need the event loop.
 
 That executor's threads are daemons: a factory that blocks forever is abandoned at
 interpreter shutdown instead of hanging process exit, and with it a worker's SIGTERM
-shutdown. Waiting calls and permanently hung threads are both bounded per process, so a
-saturated pool refuses new calls immediately rather than accumulating threads for the
-life of the process. In the cron tick, a pool admission refusal defers the schedule with
-no strike (because its factory never ran) through the same one-tick retry path used for
-tick-budget deferrals. A single hung factory that returns releases its slot and needs no
-restart.
+shutdown. Waiting calls and permanently hung threads are both bounded per process
+(4 workers per generation, retiring with `cron-factory-pool-saturated-retired` when all
+4 are abandoned, up to a 16-thread process-wide residue ceiling), so a saturated pool
+refuses new calls immediately rather than accumulating threads for the life of the
+process. In the cron tick, a pool admission refusal defers the schedule with no strike
+(because its factory never ran) through the same one-tick retry path used for
+tick-budget deferrals (`deferral_reason="factory_pool_refused"`). A transient hang that
+returns releases its slot and self-heals; permanently parked threads require disabling or
+fixing the hanging factory and restarting the worker.
 
 Module resolution and both execution phases share one
 `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` budget (default 5 s): a cold import or sync factory
@@ -202,10 +208,13 @@ them once on `taskq.cron.skipped_slots`, updates `taskq.cron.slots_behind`, emit
   disabled, and not self-rescuing.
 
 Every deferral emits `cron-fire-budget-deferred` (INFO, with `schedule_id`,
-`skipped_slots`, and `deferral_reason="factory_pool_refused"` when caused by pool
-saturation) and counts `taskq.cron.budget_deferrals` under the schedule's actor. A
-deferral or two is catch-up draining; a sustained rate means one schedule is monopolizing
-the tick or saturating the factory pool. Resolve it with a knob rather than a restart:
+`skipped_slots`, and `deferral_reason` set to either `"tick_budget"` or
+`"factory_pool_refused"`) and counts `taskq.cron.budget_deferrals` under the
+schedule's actor. A deferral or two is catch-up draining; a sustained rate means
+either tick-budget monopolization or factory-pool refusal, and the remediation
+depends on `deferral_reason`:
+
+For `deferral_reason="tick_budget"` (resolve with knobs rather than a restart):
 
 1. **Tighten `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` below the monopolizer's real
    duration.** It then outruns its grant, takes the strike it earned, and auto-disables,
@@ -215,6 +224,16 @@ the tick or saturating the factory pool. Resolve it with a knob rather than a re
 3. **Fix the factory.** Payload factories run inside the leader's tick holding the cron
    advisory lock; work slower than a fraction of a tick belongs in the job the schedule
    enqueues.
+
+For `deferral_reason="factory_pool_refused"` (full pool queue, failed worker start, or
+the 16-thread process-wide residue ceiling reached after saturated generations retired
+with `cron-factory-pool-saturated-retired`):
+
+1. **Transient hangs self-heal** when blocked factories return and release their slots.
+2. **Permanently hung factories require a worker restart.** Tuning timeout knobs will
+   not unblock already-parked threads, and auto-disabling a schedule stops new fires
+   without interrupting Python threads stuck in user code. Disable or fix the hanging
+   factory, then restart the worker process to reclaim the parked daemon threads.
 
 A sparse expression whose catch-up window lapses re-anchors to the next real occurrence
 and consumes it as the immediate fire, so a monthly schedule's phase can shift:

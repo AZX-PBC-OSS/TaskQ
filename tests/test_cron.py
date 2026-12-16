@@ -918,10 +918,10 @@ async def test_a_cold_factory_import_spends_the_same_budget_as_the_factory_call(
 
     A slow first-use ``importlib.import_module`` inside ``_resolve_factory``
     must spend from the same absolute deadline as the factory execution itself:
-    when the import spends 0.85s of a 1.0s budget, a coroutine factory waiting
-    0.5s hits the factory-named inner ``TimeoutError`` at ~0.15s instead of
-    getting a fresh 1.0s and tripping an outer tick timeout. And when the cold
-    import already spends the entire budget, the factory body never runs.
+    when the import spends 4.85s of a 5.0s budget, a blocked coroutine factory
+    hits the factory-named inner ``TimeoutError`` at ~0.15s instead of getting
+    a fresh 5.0s and tripping an outer tick timeout. And when the cold import
+    already spends the entire budget, the factory body never runs.
     """
     clock = _SteppableClock(100.0)
     cron_module = importlib.import_module("taskq.cron")
@@ -930,36 +930,37 @@ async def test_a_cold_factory_import_spends_the_same_budget_as_the_factory_call(
 
     async def _slow_coro_factory() -> dict[str, object]:
         body_calls.append("started")
-        await asyncio.sleep(0.5)
+        await asyncio.Event().wait()
         body_calls.append("finished")
         return {"ok": True}
 
     def _slow_import_resolver(dotted_path: str) -> Callable[[], Any]:
-        clock.advance(0.85)
+        clock.advance(4.85)
         return _slow_coro_factory
 
     monkeypatch.setattr(cron_module, "_resolve_factory", _slow_import_resolver)
 
-    # Outer timeout at 0.35s simulates the leader's tick deadline: the inner
-    # factory timeout must fire at ~0.15s (the remaining budget) rather than
-    # re-dating a fresh 1.0s and letting the outer deadline cancel the tick.
-    async with asyncio.timeout(0.35):
+    # Outer timeout at 2.5s simulates the leader's tick deadline while leaving
+    # generous scheduling headroom above the ~0.15s remaining factory budget:
+    # the inner factory timeout must fire first rather than granting a fresh
+    # 5.0s budget and letting the outer deadline cancel the tick.
+    async with asyncio.timeout(2.5):
         with pytest.raises(TimeoutError, match=r"cold\.mod\.factory") as exc_info:
-            await resolve_payload("cold.mod.factory", {}, timeout_s=1.0)
-    assert "timed out after 1s" in str(exc_info.value)
+            await resolve_payload("cold.mod.factory", {}, timeout_s=5.0)
+    assert "timed out after 5s" in str(exc_info.value)
     assert body_calls == ["started"]
 
     # If the cold import consumes the whole budget, the factory is never called.
     body_calls.clear()
 
     def _exhausting_import_resolver(dotted_path: str) -> Callable[[], Any]:
-        clock.advance(1.2)
+        clock.advance(5.2)
         return _slow_coro_factory
 
     monkeypatch.setattr(cron_module, "_resolve_factory", _exhausting_import_resolver)
 
     with pytest.raises(TimeoutError, match="whole budget was spent"):
-        await resolve_payload("cold.mod.exhausted_factory", {}, timeout_s=1.0)
+        await resolve_payload("cold.mod.exhausted_factory", {}, timeout_s=5.0)
     assert body_calls == []
 
 

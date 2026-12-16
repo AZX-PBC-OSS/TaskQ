@@ -1023,3 +1023,126 @@ async def test_mutation_pin_re_queueing_dropped_history_stays_red(
         "added jobs above"
     )
     assert _gauge_depths(metric_reader) == {"runaway_actor": 3}
+
+
+# ── commit-gated skipped-slots warning across outcomes ─────────────────
+
+
+async def test_missed_slots_warning_is_silent_on_rollback_and_emits_once_on_commit(
+    metric_reader: InMemoryMetricReader,
+    gate_maps: None,
+) -> None:
+    """``cron missed slots skipped`` is commit-gated: a rolled-back tick must
+    not warn that slots were dropped, and the committed retry warns once."""
+    conn = _gated_overdue_conn(schedule_id=new_uuid(), pid=2**30 + 31)
+    settings = _runaway_settings()
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+
+    with structlog.testing.capture_logs() as rolled_back_logs:
+        async with conn.transaction():
+            await _tick(conn, settings, backend)
+
+    assert not [e for e in rolled_back_logs if e["event"] == "cron missed slots skipped"], (
+        "a rolled-back tick left next_fire_at unadvanced and must not emit "
+        "'cron missed slots skipped' before COMMIT"
+    )
+
+    with structlog.testing.capture_logs() as committed_logs:
+        async with conn.transaction():
+            await _tick(conn, settings, backend)
+        assert not [e for e in committed_logs if e["event"] == "cron missed slots skipped"]
+        conn.deliver_commit_notify()
+
+    warnings = [e for e in committed_logs if e["event"] == "cron missed slots skipped"]
+    assert len(warnings) == 1
+    assert warnings[0]["skipped_slots"] == 3
+    assert warnings[0]["skipped_slots_partial"] is False
+    assert counter_value(metric_reader, _SKIP_COUNTER) == 3
+
+
+async def test_missed_slots_warning_is_silent_when_enqueue_write_fails(
+    metric_reader: InMemoryMetricReader,
+    gate_maps: None,
+) -> None:
+    """A write failure during enqueue converts the plan into a strike without
+    advancing ``next_fire_at``; the slots remain owed so no skip warning may
+    fire even after the failure UPDATE commits."""
+    conn = _gated_overdue_conn(schedule_id=new_uuid(), pid=2**30 + 32)
+    settings = _runaway_settings()
+
+    class _FailingEnqueueBackend(InMemoryBackend):
+        async def enqueue_batch(self, args_list: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("check constraint failed")
+
+    backend = _FailingEnqueueBackend(clock=FakeClock(_NOW))
+
+    with structlog.testing.capture_logs() as logs:
+        async with conn.transaction():
+            fired = await _tick(conn, settings, backend)
+        conn.deliver_commit_notify()
+
+    assert fired == 0
+    assert not [e for e in logs if e["event"] == "cron missed slots skipped"], (
+        "a write-failed fire did not advance next_fire_at and must not claim "
+        "missed slots were skipped"
+    )
+    assert counter_value(metric_reader, _SKIP_COUNTER) == 0
+
+
+@pytest.mark.parametrize("suppression_kind", ["singleton_collision", "max_pending"])
+async def test_missed_slots_warning_is_commit_gated_for_policy_suppressions(
+    suppression_kind: str,
+    metric_reader: InMemoryMetricReader,
+    gate_maps: None,
+) -> None:
+    """Overdue fires suppressed by ``singleton_collision`` or ``max_pending``
+    advance ``next_fire_at`` on commit, so their ``cron missed slots skipped``
+    warning must stay silent until commit and carry ``skipped_slots`` after."""
+    from taskq._fire_policy import ActorFirePolicy
+
+    actor = f"suppressed_{suppression_kind}_actor"
+    schedule_id = new_uuid()
+    blocker_id = new_uuid()
+
+    class _PolicyPreflightGatedConn(_GatedCronConn):
+        async def fetch(self, sql: str, *args: object) -> list[Any]:
+            if '"taskq".jobs' in sql and "blocking_job_id" in sql:
+                return [
+                    cron_loop_tests._FakeCronRecord(
+                        {"actor": actor, "active_count": 1, "blocking_job_id": blocker_id}
+                    )
+                ]
+            if '"taskq".jobs' in sql and "pending_count" in sql:
+                return [cron_loop_tests._FakeCronRecord({"actor": actor, "pending_count": 1})]
+            return await super().fetch(sql, *args)
+
+    conn = _PolicyPreflightGatedConn(
+        pid=2**30 + (33 if suppression_kind == "singleton_collision" else 34),
+        schedule_rows=[_overdue_row(actor=actor, schedule_id=schedule_id)],  # type: ignore[list-item]
+        actor_config_rows=[_make_actor_config_row(actor=actor)],  # type: ignore[list-item]
+    )
+    settings = _runaway_settings()
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    policy = (
+        ActorFirePolicy(singleton=True)
+        if suppression_kind == "singleton_collision"
+        else ActorFirePolicy(max_pending=1)
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        async with conn.transaction():
+            fired = await _tick(conn, settings, backend, actor_policies={actor: policy})
+        assert fired == 0
+        assert not [e for e in logs if e["event"] == "cron missed slots skipped"], (
+            "policy-suppressed skip warning must wait for COMMIT"
+        )
+        conn.deliver_commit_notify()
+
+    warnings = [e for e in logs if e["event"] == "cron missed slots skipped"]
+    assert len(warnings) == 1
+    assert warnings[0]["actor"] == actor
+    assert warnings[0]["schedule_id"] == str(schedule_id)
+    assert warnings[0]["skipped_slots"] == 3
+    assert warnings[0]["skipped_slots_partial"] is False
+    assert counter_value(metric_reader, _SKIP_COUNTER) == 3
+    assert _gauge_depths(metric_reader) == {actor: 3}

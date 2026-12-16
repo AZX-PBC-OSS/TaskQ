@@ -523,6 +523,7 @@ def register(router: APIRouter) -> None:
         base_path: str = Depends(get_base_path),
         backend: AdminMutationBackend | None = Depends(get_backend),
         principal: Any = Depends(get_principal),
+        settings: TaskQSettings = Depends(get_settings),
         fire_policies: Mapping[str, ActorFirePolicyLike] | None = Depends(get_actor_fire_policies),
     ) -> RedirectResponse:
         if backend is None:
@@ -580,7 +581,11 @@ def register(router: APIRouter) -> None:
 
             payload: dict[str, object]
             try:
-                payload = await resolve_payload(payload_factory, raw_metadata)
+                payload = await resolve_payload(
+                    payload_factory,
+                    raw_metadata,
+                    timeout_s=settings.cron_payload_factory_timeout,
+                )
             except TypeError:
                 return RedirectResponse(
                     url=f"{base_path}/schedules?error=factory+returned+unexpected+type",

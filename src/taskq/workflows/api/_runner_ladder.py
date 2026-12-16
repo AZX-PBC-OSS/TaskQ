@@ -139,7 +139,11 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
     from taskq.workflows.chain import (
         _EngineRouterNotTotal,  # pyright: ignore[reportPrivateUsage]  # Why: only the engine's own route throws are deterministic; the public class stays caller-classified.
     )
-    from taskq.workflows.definitions import DuplicateWorkflowError, FanInBoundExceededError
+    from taskq.workflows.definitions import (
+        DuplicateStepBodyError,
+        DuplicateWorkflowError,
+        FanInBoundExceededError,
+    )
 
     return (
         ProgressRefusedError,
@@ -149,6 +153,7 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         MapIndexExhaustedError,
         MapIndexSchemaError,
         FanInBoundExceededError,
+        DuplicateStepBodyError,  # compile-time body collision (e.g. symbol spawn registering conflicting loop escalations): retrying in-process cannot resolve it.
         DuplicateWorkflowError,  # compile-time conflict (e.g. symbol spawn against a same-named graph): retrying in-process cannot resolve it.
         WorkflowValidationError,  # invalid child graph on symbol spawn: retrying in-process cannot repair authoring validation errors.
         _EngineRouterNotTotal,

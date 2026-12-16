@@ -416,17 +416,17 @@ groups:
         labels:
           severity: warning
         annotations:
-          summary: "TaskQ cron ticks keep deferring schedule fires for lack of tick budget"
+          summary: "TaskQ cron ticks keep deferring schedule fires for tick budget or factory-pool refusal"
           description: >-
-            Cron fires are being deferred because the tick's funded factory
-            budget had no fundable grant left for them, sustained for 5
-            minutes. A brief burst is benign (catch-up backlogs drain in
-            tick-sized batches and each draining tick defers whatever its
-            factories' waits could not fit); a rate that persists for minutes
-            means one schedule's payload factory is monopolizing the tick
-            budget every tick: a slow-but-successful factory never strikes
-            and never auto-disables, so its peers defer on every tick
-            without ever being funded. Runbook:
+            Cron fires are being deferred without a strike, sustained for 5
+            minutes. Inspect deferral_reason on cron-fire-budget-deferred logs:
+            'tick_budget' means a slow-but-successful factory is monopolizing
+            the tick's funded budget every tick; 'factory_pool_refused' means
+            the bounded daemon factory pool refused admission (full queue,
+            worker-start failure, or the 16-thread residue ceiling after
+            cron-factory-pool-saturated-retired warnings; permanently parked
+            threads require disabling or fixing the hanging factory and
+            restarting the worker). Runbook:
             docs/guides/runbooks.md#taskqcronbudgetdeferrals.
 
       - alert: TaskQCronSkippedSlots

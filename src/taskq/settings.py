@@ -60,6 +60,7 @@ from taskq.constants import (
     DEFAULT_ADMIN_ACQUIRE_TIMEOUT,
     DEFAULT_ARCHIVE_RETENTION,
     DEFAULT_CLAIM_LEASE,
+    DEFAULT_CRON_PAYLOAD_FACTORY_TIMEOUT,
     DEFAULT_DISPATCHER_COMMAND_TIMEOUT,
     DEFAULT_EVENT_RETENTION_BATCH_SIZE,
     DEFAULT_EVENT_RETENTION_PERIOD,
@@ -401,6 +402,12 @@ def _finite_float(value: float, ctx: ValidatorContext) -> float:
     """
     if not math.isfinite(value):
         raise ValueError(f"{ctx.field_name} must be a finite number, got {value}")
+    return value
+
+
+def _positive_finite_float(value: float, ctx: ValidatorContext) -> float:
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{ctx.field_name} must be > 0 and finite, got {value}")
     return value
 
 
@@ -1129,6 +1136,37 @@ class TaskQSettings(DotEnvConfig):
         "running unchanged alongside the retention policies.",
     )
 
+    # -- Cron payload-factory budget --------------------------------------
+    # On TaskQSettings (inherited by WorkerSettings) because both the worker
+    # cron tick and the admin UI run-now path enforce this single budget.
+    cron_payload_factory_timeout: float = Field(
+        default=DEFAULT_CRON_PAYLOAD_FACTORY_TIMEOUT,
+        validator=_positive_finite_float,
+        description="TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT. Single budget "
+        "for a cron schedule's payload factory, shared by module resolution, "
+        "the off-loop call, and any coroutine it returns, on both scheduled "
+        "ticks and admin run-now fires. Default 5.0s. The tick clamps it "
+        "to stay strictly inside what is left of the leader's whole-tick "
+        "deadline (dispatcher_command_timeout), so a factory that runs and "
+        "outlives its granted deadline takes the named per-schedule failure "
+        "this setting exists to record, never the whole-tick cancellation; "
+        "a value at or above that deadline is therefore an upper bound, not "
+        "the effective one. A factory is called only when the leftover can "
+        "fund at least min(this value, a quarter of the tick's funded "
+        "budget), a smaller leftover funds no call and the schedule is "
+        "deferred (next_fire_at advances one tick cadence) rather than "
+        "struck: the factory never ran, so there is no evidence against the "
+        "schedule, only the schedule whose factory consumed the budget is "
+        "failing. That also makes this setting the fairness lever when one "
+        "slow-but-successful factory monopolizes the tick budget every tick "
+        "(its peers defer indefinitely, watch taskq.cron.budget_deferrals "
+        "and the cron-fire-budget-deferred log): set it BELOW the "
+        "monopolizing factory's real duration and that factory takes the "
+        "strike-and-auto-disable path instead, freeing its peers; raising "
+        "dispatcher_command_timeout widens the funded budget the same "
+        "resolution needs.",
+    )
+
     @classmethod
     def load_with_overrides(
         cls,
@@ -1616,12 +1654,6 @@ def _non_negative_timedelta(value: timedelta, ctx: ValidatorContext) -> timedelt
 def _positive_timedelta(value: timedelta, ctx: ValidatorContext) -> timedelta:
     if value <= timedelta(0):
         raise ValueError(f"{ctx.field_name} must be > 0, got {value}")
-    return value
-
-
-def _positive_finite_float(value: float, ctx: ValidatorContext) -> float:
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{ctx.field_name} must be > 0 and finite, got {value}")
     return value
 
 
@@ -3422,32 +3454,6 @@ class WorkerSettings(TaskQSettings):
         "Only the leader plans ticks, so this guardrail does not scale with "
         "the replica count: raise it when one tick's share of schedules "
         "genuinely exceeds it, or spread schedules off the second boundary.",
-    )
-    cron_payload_factory_timeout: float = Field(
-        default=5.0,
-        validator=_positive_finite_float,
-        description="TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT. Single budget "
-        "for a cron schedule's payload factory, shared by the off-loop call "
-        "and any coroutine it returns. Default 5.0s. The tick clamps it "
-        "to stay strictly inside what is left of the leader's whole-tick "
-        "deadline (dispatcher_command_timeout), so a factory that runs and "
-        "outlives its granted deadline takes the named per-schedule failure "
-        "this setting exists to record, never the whole-tick cancellation; "
-        "a value at or above that deadline is therefore an upper bound, not "
-        "the effective one. A factory is called only when the leftover can "
-        "fund at least min(this value, a quarter of the tick's funded "
-        "budget), a smaller leftover funds no call and the schedule is "
-        "deferred (next_fire_at advances one tick cadence) rather than "
-        "struck: the factory never ran, so there is no evidence against the "
-        "schedule, only the schedule whose factory consumed the budget is "
-        "failing. That also makes this setting the fairness lever when one "
-        "slow-but-successful factory monopolizes the tick budget every tick "
-        "(its peers defer indefinitely, watch taskq.cron.budget_deferrals "
-        "and the cron-fire-budget-deferred log): set it BELOW the "
-        "monopolizing factory's real duration and that factory takes the "
-        "strike-and-auto-disable path instead, freeing its peers; raising "
-        "dispatcher_command_timeout widens the funded budget the same "
-        "resolution needs.",
     )
 
     # ── Process-isolated sync actors (@actor(isolate=True)) ──────────────

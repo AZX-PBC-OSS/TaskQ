@@ -3315,37 +3315,41 @@ _cron_budget_deferrals = _module_counter(
     attr="_cron_budget_deferrals",
     unit="1",
     description=(
-        "Cron fires deferred because the tick's funded factory budget had no "
-        "fundable grant left for them: a schedule planned ahead consumed the "
-        "budget, or the leftover fell below the minimum fundable grant. A "
-        "brief burst is catch-up draining in tick-sized batches; a SUSTAINED "
-        "rate means one schedule's payload factory is monopolizing the tick "
-        "budget every tick, a slow-but-successful factory never strikes and "
-        "never auto-disables, so its peers retry every tick without ever "
-        "being funded (delayed, not lost: the deferral advances "
-        "next_fire_at one leader tick and the owed slot stays inside the "
-        "catch-up window). Resolve with the operator knobs, not a restart: "
-        "tighten TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT below the monopolizing "
-        "factory's duration (it then takes the strike-and-auto-disable path "
-        ", the intended consequence), or raise "
-        "TASKQ_DISPATCHER_COMMAND_TIMEOUT so the funded budget fits the "
-        "monopolizer plus a fundable grant for its peers. Per-schedule "
-        "attribution is on the cron-fire-budget-deferred log line, not on "
-        "this label; the actor label is capped like "
-        "taskq.cron.consecutive_failures (first 100 distinct names, "
-        "overflow collapses to '_other_')."
+        "Cron fires deferred without a strike because the factory could not be "
+        "started this tick: either the tick's funded factory budget had no "
+        "fundable grant left (deferral_reason='tick_budget' on "
+        "cron-fire-budget-deferred) or the bounded daemon factory pool refused "
+        "admission (deferral_reason='factory_pool_refused': full queue, failed "
+        "worker start, or the 16-thread process-wide residue ceiling reached "
+        "after saturated generations retired with "
+        "cron-factory-pool-saturated-retired). A brief burst is catch-up "
+        "draining in tick-sized batches; a SUSTAINED rate means either one "
+        "slow-but-successful factory is monopolizing the tick budget every tick "
+        "or abandoned hung factories have saturated the factory pool. For "
+        "tick-budget monopolization, tighten TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT "
+        "below the monopolizing factory's duration (so it strikes and "
+        "auto-disables) or raise TASKQ_DISPATCHER_COMMAND_TIMEOUT. For "
+        "factory-pool refusal, transient hangs self-heal when blocked factories "
+        "return, but permanently parked threads cannot be interrupted by tuning "
+        "knobs or auto-disabling the schedule: disable or fix the hanging "
+        "factory and restart the worker to reclaim them. Per-schedule "
+        "attribution and deferral_reason are on the cron-fire-budget-deferred "
+        "log line; the actor label is capped like "
+        "taskq.cron.consecutive_failures (first 100 distinct names, overflow "
+        "collapses to '_other_')."
     ),
 )
 
 
 def record_cron_budget_deferral(actor: str) -> None:
-    """Count one cron fire deferred by the tick's factory budget.
+    """Count one cron fire deferred without a strike (tick budget or pool refusal).
 
-    The alertable face of the budget-deferral path: the log event
-    (``cron-fire-budget-deferred``) is unconditional and carries the
-    per-schedule attribution; this counter is the series an operator
-    alerts on when deferrals stop being transient.  See the counter's
-    description for the sustained-rate diagnosis and the operator knobs.
+    The alertable face of the no-strike deferral path: the log event
+    (``cron-fire-budget-deferred``) is unconditional and carries per-schedule
+    attribution plus ``deferral_reason`` (``"tick_budget"`` or
+    ``"factory_pool_refused"``); this counter is the series an operator alerts
+    on when deferrals stop being transient. See the counter's description for
+    diagnosis and remediation of both causes.
     Labeled by ``actor``, admitted through the same cap as
     :func:`record_cron_failure` (schedule rows accept any string at
     creation time, so the label is bounded).

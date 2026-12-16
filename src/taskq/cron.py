@@ -40,6 +40,7 @@ from taskq.backend._protocol import (
     validate_cron_owner,
     validate_timezone,
 )
+from taskq.constants import DEFAULT_CRON_PAYLOAD_FACTORY_TIMEOUT
 from taskq.exceptions import SystemExitCarrierError
 from taskq.obs import get_logger
 
@@ -69,6 +70,11 @@ Only a module-level function can be serialised into the schedule's
 ``payload_factory`` column, and the worker re-imports it by that path: the
 callable itself is never stored. The factory may return a payload directly
 or an awaitable of one, mirroring :func:`resolve_payload`'s two phases.
+
+This erased alias matches string-actor schedules. Typed ``ActorRef[P, ...]``
+overloads check the factory return type directly against ``P``
+(``Callable[[], P | Awaitable[P]]``), so annotate factories passed to typed
+actor refs with their concrete payload model rather than this alias.
 """
 
 _CRON_DEFINITION_OWNERS: Final[frozenset[str]] = frozenset(get_args(CronDefinitionOwner.__value__))
@@ -279,10 +285,10 @@ class _DaemonFactoryExecutor(Executor):
         """Queue ``fn(*args, **kwargs)`` for a worker thread.
 
         Raises:
-            RuntimeError: this generation is retired, *pending_limit* calls
-                already wait for a thread, or a worker cannot be started. The
-                refusal is reported to the caller instead of blocking it, and
-                the call never ran.
+            CronFactoryPoolRefusedError: this generation is retired,
+                *pending_limit* calls already wait for a thread, or a worker
+                cannot be started. The refusal is reported to the caller
+                instead of blocking it, and the call never ran.
         """
         future: Future[T] = Future()
         item: _WorkItem = (future, functools.partial(fn, *args, **kwargs))
@@ -349,7 +355,12 @@ class _DaemonFactoryExecutor(Executor):
             name=f"{self._thread_name_prefix}-{len(self._threads)}",
             daemon=True,
         )
-        thread.start()
+        try:
+            thread.start()
+        except (RuntimeError, OSError) as exc:
+            raise CronFactoryPoolRefusedError(
+                f"the payload factory pool could not start a worker thread: {exc}"
+            ) from exc
         self._threads.append(thread)
 
     def _worker(self) -> None:
@@ -541,10 +552,10 @@ def _submit_factory_call(
             refusal recorded against the schedule.
 
     Raises:
-        RuntimeError: the live generation's queue is full, or admitting the
-            call could let live and abandoned calls exceed
-            :data:`_FACTORY_POOL_RESIDUE_LIMIT` factory threads. Either way the
-            factory never ran.
+        CronFactoryPoolRefusedError: the live generation's queue is full, a
+            worker thread could not be started, or admitting the call could let
+            live and abandoned calls exceed :data:`_FACTORY_POOL_RESIDUE_LIMIT`
+            factory threads. Either way the factory never ran.
     """
     retired: _DaemonFactoryExecutor | None = None
     retired_occupied = 0
@@ -587,6 +598,10 @@ def _submit_factory_call(
         call = _FactoryCall(pool)
         future = pool.submit(_run_factory_call, call, factory)
         _live_factory_calls.add(call)
+        # Lock invariant: _finish_factory_call reacquires _factory_pool_lock, so
+        # registering it under the lock is only deadlock-free because
+        # _run_factory_call must acquire this same lock before settling the
+        # future and no external caller holds the future yet to cancel it.
         future.add_done_callback(functools.partial(_finish_factory_call, call))
     if retired is not None:
         _log.warning(
@@ -597,13 +612,6 @@ def _submit_factory_call(
             abandoned=retired_abandoned,
         )
     return call, future
-
-
-_FACTORY_TIMEOUT_S: Final = 5.0
-"""The per-factory budget ``resolve_payload`` enforces on a factory as a
-whole: the call itself (run off the event loop) and, for a factory that
-returns a coroutine, the await of that coroutine back on the loop share
-this one budget rather than getting one each."""
 
 
 def _loop_clock() -> float:
@@ -767,20 +775,22 @@ async def resolve_payload(
     Raises:
         TypeError: factory returned an unexpected type (not dict or
             BaseModel).
-        TimeoutError: the factory's whole budget (5 s at the default, or
-            *timeout_s*) elapsed across its call and the awaitable it
-            returned; the message names the factory and the budget.
+        TimeoutError: the factory's whole budget (default
+            :data:`~taskq.constants.DEFAULT_CRON_PAYLOAD_FACTORY_TIMEOUT`, or
+            *timeout_s*) elapsed across module resolution, its call, and the
+            awaitable it returned; the message names the factory and the budget.
         ImportError / AttributeError: propagated from :func:`_resolve_factory`.
-        RuntimeError: the factory pool refused the call without running it:
-            its queue is full, or admitting the call would let live and
-            abandoned calls exceed the process-wide residue ceiling.
+        CronFactoryPoolRefusedError: the factory pool refused the call without
+            running it: its queue is full, a worker thread could not be
+            started, or admitting the call would let live and abandoned calls
+            exceed the process-wide residue ceiling.
     """
     if payload_factory is not None:
         # ONE deadline for the whole factory, captured before module resolution
         # and either execution phase runs: a slow cold import, the call phase,
         # and the awaitable it returns all spend the same budget so none of
         # them can push past the tick's funded instant into its write reserve.
-        budget_s = _FACTORY_TIMEOUT_S if timeout_s is None else timeout_s
+        budget_s = DEFAULT_CRON_PAYLOAD_FACTORY_TIMEOUT if timeout_s is None else timeout_s
         deadline_at = _loop_clock() + budget_s
         factory = _resolve_factory(payload_factory)
         if deadline_at - _loop_clock() <= 0:
@@ -1415,11 +1425,13 @@ def cron(
     is invalid.
 
     *actor* is either an :class:`~taskq.actor.ActorRef` symbol or the
-    actor's registered name. With a typed ref, *static_payload* must be
-    that actor's payload model and a *payload_factory* callable must return
-    that model or an awaitable of it; both are checked statically. A payload
-    that does not validate against the actor's model raises
-    :class:`~taskq.exceptions.PayloadValidationError` at declaration time.
+    actor's registered name. With a typed ref, static typing checks
+    *static_payload* against that actor's payload model and a *payload_factory*
+    callable against returning that model (or an awaitable of it); at runtime
+    *static_payload* also accepts a raw ``dict`` that validates against the
+    actor's model. A payload that does not validate against the actor's model
+    raises :class:`~taskq.exceptions.PayloadValidationError` at declaration
+    time.
 
     *payload_factory* is either a dotted path string or a module-level
     callable that returns the payload (or an awaitable of it). Only the

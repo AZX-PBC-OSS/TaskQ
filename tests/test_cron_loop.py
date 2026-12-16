@@ -68,9 +68,9 @@ def _restore_factory_cache() -> Iterator[None]:  # pyright: ignore[reportUnusedF
 
     Tests that exercise ``_resolve_factory`` (via ``tick_cron`` with
     a ``payload_factory``) may populate the module-level cache; this
-    fixture ensures every test starts clean. File-scope autouse is
-    justified because the majority of tests in this file drive ticks
-    that may invoke ``_resolve_factory``.
+    fixture ensures every test starts clean. Function-scoped autouse across
+    this module is justified because the majority of tests in this file drive
+    ticks that may invoke ``_resolve_factory``.
     """
     original_cache = dict(_factory_cache)
     try:
@@ -3747,3 +3747,120 @@ async def test_factory_pool_refusal_defers_without_striking_while_factory_runtim
     assert [(p.value, dict(p.attributes or {})) for p in deferral_points] == [
         (1, {"actor": "pool_refused_actor"})
     ]
+
+
+async def test_worker_start_failure_defers_without_strike_in_tick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker-thread start failure during ``tick_cron`` defers without striking.
+
+    ``Thread.start()`` can raise plain ``RuntimeError`` or ``OSError`` under
+    process-wide resource pressure. The executor wraps that failure into
+    ``CronFactoryPoolRefusedError`` so the tick defers the healthy schedule
+    with ``deferral_reason="factory_pool_refused"`` instead of striking it.
+    """
+    import importlib
+    import threading
+
+    cron_mod = importlib.import_module("taskq.cron")
+
+    schedule_id = new_uuid()
+    conn = _FakeCronConn(
+        schedule_rows=[
+            _make_schedule_row(
+                actor="worker_start_actor",
+                cron_expr="0 * * * *",
+                payload_factory=f"{__name__}._fast_unit_factory",
+                next_fire_at=_NOW - timedelta(seconds=5),
+                schedule_id=schedule_id,
+            )
+        ],
+        actor_config_rows=[_make_actor_config_row(actor="worker_start_actor")],
+    )
+    settings = _cron_settings()
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    reader = setup_meter(monkeypatch)
+
+    # Clear the process-global pool so the tick must start a fresh worker
+    # thread inside the real resolve_payload -> _DaemonFactoryExecutor path.
+    monkeypatch.setattr(cron_mod, "_factory_pool", None)
+
+    def _fail_thread_start(self: threading.Thread) -> None:
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(threading.Thread, "start", _fail_thread_start)
+
+    with structlog.testing.capture_logs() as captured:
+        fired = await _tick(conn, settings, backend)
+
+    assert fired == 0
+    assert _failure_updates(conn) == [], (
+        "a worker-start failure never ran user code and must not strike the schedule"
+    )
+    suppression_updates = _suppression_updates(conn)
+    assert len(suppression_updates) == 1
+    assert suppression_updates[0][1][0] == [schedule_id]
+    assert suppression_updates[0][1][1] == [_NOW + timedelta(seconds=1.0)]
+
+    deferred_logs = [
+        e
+        for e in captured
+        if e["event"] == "cron-fire-budget-deferred" and e.get("schedule_id") == str(schedule_id)
+    ]
+    assert len(deferred_logs) == 1
+    assert deferred_logs[0]["deferral_reason"] == "factory_pool_refused"
+    deferral_points = counter_data_points(reader, "taskq.cron.budget_deferrals")
+    assert [(p.value, dict(p.attributes or {})) for p in deferral_points] == [
+        (1, {"actor": "worker_start_actor"})
+    ]
+
+
+async def test_tick_budget_exhaustion_sets_tick_budget_deferral_reason(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Ordinary tick-budget exhaustion populates ``deferral_reason="tick_budget"``."""
+    consumer_id, deferred_id = new_uuid(), new_uuid()
+    conn = _FakeCronConn(
+        schedule_rows=[
+            _make_schedule_row(
+                actor="budget_consumer_actor",
+                cron_expr="0 * * * *",
+                payload_factory=f"{__name__}._fast_unit_factory",
+                next_fire_at=_NOW - timedelta(seconds=10),
+                schedule_id=consumer_id,
+            ),
+            _make_schedule_row(
+                actor="budget_deferred_actor",
+                cron_expr="0 * * * *",
+                payload_factory=f"{__name__}._fast_unit_factory",
+                next_fire_at=_NOW - timedelta(seconds=5),
+                schedule_id=deferred_id,
+            ),
+        ],
+        actor_config_rows=[
+            _make_actor_config_row(actor="budget_consumer_actor"),
+            _make_actor_config_row(actor="budget_deferred_actor"),
+        ],
+    )
+    settings = _cron_settings()
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    clock = _SteppableClock(100.0)
+
+    async def _consuming_resolver(row: Any, *, timeout_s: float | None = None) -> dict[str, object]:
+        clock.advance(timeout_s or 0.0)
+        return {}
+
+    monkeypatch.setattr(cron_loop, "resolve_payload", _consuming_resolver)
+    monkeypatch.setattr(cron_loop, "_loop_clock", clock)
+
+    with structlog.testing.capture_logs() as captured:
+        fired = await _tick(conn, settings, backend)
+
+    assert fired == 1
+    deferred_logs = [
+        e
+        for e in captured
+        if e["event"] == "cron-fire-budget-deferred" and e.get("schedule_id") == str(deferred_id)
+    ]
+    assert len(deferred_logs) == 1
+    assert deferred_logs[0]["deferral_reason"] == "tick_budget"

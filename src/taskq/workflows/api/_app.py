@@ -858,43 +858,72 @@ class WorkflowApp:
             validate_declaration(_require_workflow_name(declared_name))
 
         def decorate(build_fn: Callable[[], Promise[R]]) -> Callable[[], Promise[R]]:
-            workflow_name = _require_workflow_name(
-                declared_name if declared_name is not None else build_fn.__name__
+            raw_name = (
+                declared_name if declared_name is not None else getattr(build_fn, "__name__", None)
             )
+            if not isinstance(raw_name, str):
+                raise TypeError(
+                    f"workflow builder {build_fn!r} ({type(build_fn).__name__}) has no __name__ "
+                    "attribute; pass an explicit workflow name or declare a plain Python function"
+                )
+            workflow_name = _require_workflow_name(raw_name)
             declared_run_reservations = validate_declaration(workflow_name)
             existing_owner = getattr(build_fn, "__wf_app__", None)
             if isinstance(existing_owner, WorkflowApp):
+                builder_label = getattr(build_fn, "__name__", repr(build_fn))
                 existing_name = getattr(build_fn, "__wf_name__", None)
                 name_suffix = f" as {existing_name!r}" if isinstance(existing_name, str) else ""
                 if existing_owner is self:
                     raise ValueError(
-                        f"workflow builder {build_fn.__name__!r} is already declared on this app"
+                        f"workflow builder {builder_label!r} is already declared on this app"
                         f"{name_suffix}: a workflow symbol can carry only one registered name; "
                         "define a separate builder function for each workflow"
                     )
                 raise ValueError(
-                    f"workflow builder {build_fn.__name__!r} is already declared on another "
+                    f"workflow builder {builder_label!r} is already declared on another "
                     f"WorkflowApp{name_suffix}: a workflow symbol resolves to one owning app; "
                     "define a separate builder function for each app"
                 )
 
+            # Stamp all symbol metadata before publishing into self._workflows so
+            # a callable that rejects custom attributes (bound methods, builtins,
+            # __slots__ callables) fails cleanly without leaving an unresolvable
+            # half-registered entry behind.
+            stamps: tuple[tuple[str, object], ...] = (
+                ("__wf_name__", workflow_name),
+                ("__wf_app__", self),
+                ("__wf_capture__", resolved_capture),
+                ("__wf_redact__", redact),
+                ("__wf_max_in_flight__", max_in_flight),
+                ("__wf_actor__", actor),
+                ("__wf_queue__", queue),
+                ("__wf_run_reservations__", declared_run_reservations),
+                ("__wf_max_active_runs__", max_active_runs),
+                ("__wf_unique_for__", unique_for),
+                ("__wf_unique_states__", unique_states),
+                ("__wf_on_terminal__", on_terminal),
+            )
+            stamped: list[tuple[str, bool, object]] = []
+            try:
+                for attr, value in stamps:
+                    had_attr = hasattr(build_fn, attr)
+                    prev_value = getattr(build_fn, attr, None) if had_attr else None
+                    setattr(build_fn, attr, value)
+                    stamped.append((attr, had_attr, prev_value))
+            except (AttributeError, TypeError) as exc:
+                for attr, had_attr, prev_value in reversed(stamped):
+                    with contextlib.suppress(AttributeError, TypeError):
+                        if had_attr:
+                            setattr(build_fn, attr, prev_value)
+                        else:
+                            delattr(build_fn, attr)
+                raise TypeError(
+                    f"workflow builder {build_fn!r} ({type(build_fn).__name__}) cannot carry "
+                    "workflow symbol metadata (bound methods, builtins, and __slots__ callables "
+                    "do not support custom attributes); declare a plain Python function instead"
+                ) from exc
+
             self._workflows[workflow_name] = build_fn
-            # The symbol's identity stamps: the name it registered under and
-            # the app that registered it. ``get``/``has`` and the symbol-
-            # accepting run doors resolve by these (identity, never a
-            # same-named function another app declared).
-            build_fn.__wf_name__ = workflow_name  # type: ignore[attr-defined]  # Why: the registration's own metadata rides the function; the function object IS the workflow symbol.
-            build_fn.__wf_app__ = self  # type: ignore[attr-defined]  # Why: as above, the owning app is the symbol's resolution door.
-            build_fn.__wf_capture__ = resolved_capture  # type: ignore[attr-defined]  # Why: the definition's capture policy rides the build fn as data — the function-attribute face is this decorator's own contract.
-            build_fn.__wf_redact__ = redact  # type: ignore[attr-defined]
-            build_fn.__wf_max_in_flight__ = max_in_flight  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
-            build_fn.__wf_actor__ = actor  # type: ignore[attr-defined]
-            build_fn.__wf_queue__ = queue  # type: ignore[attr-defined]
-            build_fn.__wf_run_reservations__ = declared_run_reservations  # type: ignore[attr-defined]  # Why: the declaration rides the build fn as data, like every other policy face — the compile reads it.
-            build_fn.__wf_max_active_runs__ = max_active_runs  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
-            build_fn.__wf_unique_for__ = unique_for  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
-            build_fn.__wf_unique_states__ = unique_states  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
-            build_fn.__wf_on_terminal__ = on_terminal  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
             return build_fn
 
         return decorate(build_fn) if build_fn is not None else decorate

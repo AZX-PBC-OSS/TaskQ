@@ -436,3 +436,48 @@ def test_symbol_resolution_reuses_the_compiled_graph_by_identity() -> None:
     assert build_calls == 3
     assert compile_workflow_symbol(memoized_symbol_flow) is refreshed
     assert build_calls == 3
+
+
+def test_unstampable_workflow_builders_fail_atomically_without_leaving_registry_entries() -> None:
+    """Callables that cannot carry symbol metadata (bound methods, __slots__
+    callables) raise an actionable TypeError and leave zero partial entry in
+    the app registry.
+    """
+    app = WorkflowApp()
+
+    class _Holder:
+        def bound_flow(self) -> Promise[Report]:
+            return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    class _SlotsCallable:
+        __slots__ = ()
+
+        def __call__(self) -> Promise[Report]:
+            return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    holder = _Holder()
+    bound_method = holder.bound_flow
+
+    with pytest.raises(TypeError, match="workflow symbol metadata"):
+        app.workflow("bound_method_declaration")(bound_method)
+
+    assert app.has("bound_method_declaration") is False
+    assert app.has(bound_method) is False
+    assert "bound_method_declaration" not in app.workflow_names()
+
+    slots_callable = _SlotsCallable()
+    with pytest.raises(TypeError, match="workflow symbol metadata"):
+        app.workflow("slots_callable_declaration")(slots_callable)
+
+    assert app.has("slots_callable_declaration") is False
+    assert app.has(slots_callable) is False
+    assert "slots_callable_declaration" not in app.workflow_names()
+
+    # The rejected name remains free for a valid plain-function declaration.
+    @app.workflow("bound_method_declaration")
+    def valid_replacement() -> Promise[Report]:
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    assert app.has("bound_method_declaration") is True
+    assert app.has(valid_replacement) is True
+    assert app.get(valid_replacement).name == "bound_method_declaration"

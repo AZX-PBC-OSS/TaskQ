@@ -195,7 +195,8 @@ async def test_workflows_run_defaults_prefer_sql_true_and_honors_explicit_false(
     seen: list[bool] = []
 
     class _FakeRunner:
-        def __init__(self, _flow: object, _pool: object, _schema: str, **kwargs: Any) -> None:
+        def __init__(self, flow: object, _pool: object, _schema: str, **kwargs: Any) -> None:
+            self.compiled = flow
             seen.append(bool(kwargs["prefer_sql"]))
 
         async def __aenter__(self) -> _FakeRunner:
@@ -205,13 +206,13 @@ async def test_workflows_run_defaults_prefer_sql_true_and_honors_explicit_false(
             return None
 
         async def create_flow(self, **_kwargs: Any) -> Any:
-            return SimpleNamespace(flow_id="f1", created=True)
+            return SimpleNamespace(flow_id="f1", kind="created")
 
-        async def drive(self, *_args: Any, **_kwargs: Any) -> Any:
-            return SimpleNamespace(status="succeeded", result=None)
+        async def drive(self, *_args: Any, **_kwargs: Any) -> str:
+            return "terminal"
 
     monkeypatch.setattr(run_mod, "FlowRunner", _FakeRunner)
-    flow = SimpleNamespace(name="demo", deps=None, result_type=None)
+    flow = SimpleNamespace(name="demo", terminal=None, deps=None, result_type=None)
 
     await run_mod.run(cast("Any", flow), cast("Any", object()), "taskq")
     await run_mod.run(cast("Any", flow), cast("Any", object()), "taskq", prefer_sql=False)

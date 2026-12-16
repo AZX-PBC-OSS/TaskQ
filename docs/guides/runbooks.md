@@ -651,37 +651,62 @@ signals an operator checks first stay still.
 ## TaskQCronBudgetDeferrals
 
 **What fired.** A sustained rate of `taskq_cron_budget_deferrals_total`: one
-increment per cron fire the tick's funded factory budget could not fund. A
-brief burst is a catch-up drain. A rate lasting minutes means one schedule's
-payload factory is consuming the tick budget every tick. It is planned ahead of
-its peers (older `next_fire_at` or a catch-up crawl), succeeds, never strikes,
-and never frees the budget. Its peers defer every tick: delayed, never struck,
-never disabled. The monopolizer looks healthy (`cron fired` lines,
-`consecutive_failures = 0`).
+increment per cron fire deferred without a strike because its payload factory
+could not be started this tick. Two distinct causes share this counter, and the
+`deferral_reason` field on `cron-fire-budget-deferred` tells them apart:
+
+1. **Tick-budget monopolization (`deferral_reason="tick_budget"`).** A brief
+   burst is a catch-up drain. A rate lasting minutes means one schedule's
+   payload factory is consuming the tick budget every tick. It is planned ahead
+   of its peers (older `next_fire_at` or a catch-up crawl), succeeds, never
+   strikes, and never frees the budget. Its peers defer every tick: delayed,
+   never struck, never disabled. The monopolizer looks healthy (`cron fired`
+   lines, `consecutive_failures = 0`).
+2. **Factory-pool refusal (`deferral_reason="factory_pool_refused"`).** The
+   dedicated daemon factory pool refused admission before running user code
+   because its queue is full, a worker thread failed to start, or abandoned
+   hung factories filled the 16-thread process-wide residue ceiling (preceded by
+   `cron-factory-pool-saturated-retired` warnings as 4-thread generations
+   retired). Once 16 threads are parked in factories that never return, every
+   factory-backed schedule defers indefinitely; auto-disabling the hanging
+   schedule stops future fires but cannot interrupt already-parked Python
+   threads.
 
 **How to confirm.**
 
 - `rate(taskq_cron_budget_deferrals_total[5m])` non-zero and flat, not
   decaying. The `actor` label names the starving schedule's actor.
-- Logs: `cron-fire-budget-deferred` events with the same `schedule_id` every
-  second, while a neighbour schedule's `cron fired` lines keep appearing. The
-  neighbour beside the deferrals is the monopolizer; its factory duration is
-  the gap between consecutive fires.
-- The order the tick plans in:
+- Logs: inspect `deferral_reason` on `cron-fire-budget-deferred` events and
+  search for `cron-factory-pool-saturated-retired` warnings:
+  - `deferral_reason="tick_budget"` repeating for the same `schedule_id` while
+    a neighbour schedule's `cron fired` lines keep appearing points to a
+    slow-but-successful monopolizer (its factory duration is the gap between
+    consecutive fires).
+  - `deferral_reason="factory_pool_refused"` (especially after
+    `cron-factory-pool-saturated-retired` warnings) points to pool saturation,
+    a worker-start failure, or the 16-thread residue ceiling.
+- The order the tick plans in (and any schedules recently failing or
+  auto-disabled on factory timeouts):
 
   ```sql
-  SELECT id, actor, name, payload_factory, next_fire_at,
-         now() - next_fire_at AS overdue_by, consecutive_failures
+  SELECT id, actor, name, payload_factory, enabled, disabled_by,
+         next_fire_at, now() - next_fire_at AS overdue_by,
+         consecutive_failures, last_fire_error
   FROM taskq.cron_schedules
-  WHERE enabled AND next_fire_at <= now()
-  ORDER BY next_fire_at
-  LIMIT 10;
+  WHERE payload_factory IS NOT NULL
+    AND ((enabled AND next_fire_at <= now()) OR last_fire_error IS NOT NULL)
+  ORDER BY enabled DESC, next_fire_at
+  LIMIT 20;
   ```
 
-  The monopolizer is the due row with a `payload_factory` and the oldest
-  `next_fire_at`.
+  For `tick_budget`, the monopolizer is the enabled due row with the oldest
+  `next_fire_at`. For `factory_pool_refused`, look for rows whose
+  `last_fire_error` records factory timeouts (including rows already
+  auto-disabled whose earlier threads remain parked).
 
 **How to remediate.**
+
+For `deferral_reason="tick_budget"`:
 
 1. Tighten `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` below the monopolizing
    factory's real duration. It then takes the strike it earned and
@@ -692,9 +717,23 @@ never disabled. The monopolizer looks healthy (`cron fired` lines,
 3. Move slow work out of the factory. Factories run inside the leader's tick
    while it holds the cron lock; work slower than a fraction of a tick belongs
    in the job the schedule enqueues.
-4. Confirm recovery: deferrals stop, the deferring schedules' `cron fired`
-   lines resume, and their owed slots fire. Deferred slots are retried, not
-   skipped.
+
+For `deferral_reason="factory_pool_refused"`:
+
+1. Do not expect timeout knobs alone to clear permanently parked threads, and
+   note that auto-disabling a schedule stops new fires without interrupting
+   threads already blocked in user code.
+2. If the hang is transient (for example, a downstream outage with finite
+   socket timeouts), parked threads release their slots when the factories
+   return and the pool recovers on its own.
+3. If threads are permanently parked at the 16-thread residue ceiling (no
+   timeout in the hanging factory), disable or fix the hanging schedule's
+   payload factory and restart the worker process to reclaim the parked daemon
+   threads. If refusals came from worker-start errors under OS thread limits,
+   investigate process thread exhaustion or `ulimit` / container pids limits.
+
+Confirm recovery: deferrals stop, the deferring schedules' `cron fired` lines
+resume, and their owed slots fire. Deferred slots are retried, not skipped.
 
 ## TaskQCronSkippedSlots
 

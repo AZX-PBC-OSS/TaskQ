@@ -873,11 +873,12 @@ async def resolve_payload(
     """Resolve payload from ``payload_factory`` or ``static_payload``.
 
     Delegates to :func:`~taskq.cron.resolve_payload`, passing the
-    caller's per-factory deadline through.  All exceptions (including
-    ``TypeError`` from a factory returning an unexpected type)
-    propagate to the caller so the per-schedule failure handling inside
-    :func:`tick_cron` increments ``consecutive_failures`` and triggers
-    auto-disable.
+    caller's per-factory deadline through. :class:`CronFactoryPoolRefusedError`
+    (pool refusal before user code ran) is converted by :func:`_plan_fire` into
+    a no-strike deferral; all other exceptions (including ``TypeError`` from a
+    factory returning an unexpected type) propagate to the caller so the
+    per-schedule failure handling inside :func:`tick_cron` increments
+    ``consecutive_failures`` and triggers auto-disable.
     """
     pf: str | None = row["payload_factory"]
     return await resolve_cron_payload(pf, row["metadata"], timeout_s=timeout_s)
@@ -1840,6 +1841,15 @@ async def tick_cron(
                 if committed is not None and not committed[1]
                 else {}
             )
+            if plan.skipped_slots or plan.skipped_slots_partial:
+                log.warning(
+                    "cron missed slots skipped",
+                    kind="cron_fire",
+                    actor=plan.actor,
+                    schedule_id=str(plan.schedule_id),
+                    skipped_slots=plan.skipped_slots,
+                    skipped_slots_partial=plan.skipped_slots_partial,
+                )
             log.info(
                 "cron fired",
                 kind="cron_fire",
@@ -1974,6 +1984,15 @@ async def tick_cron(
                 record_cron_skipped_slots(entry.actor, entry.skipped_slots)
                 if entry.skipped_slots > slots_behind.get(entry.actor, 0):
                     slots_behind[entry.actor] = entry.skipped_slots
+            if entry.skipped_slots or entry.skipped_slots_partial:
+                log.warning(
+                    "cron missed slots skipped",
+                    kind="cron_fire",
+                    actor=entry.actor,
+                    schedule_id=str(entry.schedule_id),
+                    skipped_slots=entry.skipped_slots,
+                    skipped_slots_partial=entry.skipped_slots_partial,
+                )
             if entry.reason == "singleton_collision":
                 # Mirrors the enqueue path's own event shape (log only, the
                 # enqueue path does not count singleton collisions), with the
@@ -1998,15 +2017,6 @@ async def tick_cron(
                 # counter below exists to expose: a sustained deferral
                 # rate is the operator-visible starvation signal, and
                 # the log line carries the per-schedule trail.
-                if entry.skipped_slots or entry.skipped_slots_partial:
-                    log.warning(
-                        "cron missed slots skipped",
-                        kind="cron_fire",
-                        actor=entry.actor,
-                        schedule_id=str(entry.schedule_id),
-                        skipped_slots=entry.skipped_slots,
-                        skipped_slots_partial=entry.skipped_slots_partial,
-                    )
                 committed_sup = committed_suppressed_fire.get(entry.schedule_id)
                 if committed_sup is not None:
                     sup_next_dt, sup_advanced = committed_sup
@@ -2352,6 +2362,7 @@ async def _plan_fire(
             f"{row['payload_factory']!r} could run",
             skipped_slots=skipped_slots,
             skipped_slots_partial=skipped_slots_partial,
+            deferral_reason="tick_budget",
         )
     try:
         payload = await resolve_payload(row, timeout_s=payload_budget)
@@ -2365,18 +2376,6 @@ async def _plan_fire(
             skipped_slots_partial=skipped_slots_partial,
             deferral_reason="factory_pool_refused",
         ) from exc
-    if catching_up:
-        # A factory failure leaves next_fire_at unchanged (those slots remain
-        # owed and will be re-walked on the next tick). Committed deferrals
-        # emit the same warning from _emit() post-commit.
-        log.warning(
-            "cron missed slots skipped",
-            kind="cron_fire",
-            actor=row["actor"],
-            schedule_id=str(row["id"]),
-            skipped_slots=skipped_slots,
-            skipped_slots_partial=skipped_slots_partial,
-        )
 
     # The tick's provenance stamp: the twin-coverage walk scopes delivered
     # instants to the schedule that enqueued them, identity_key cannot serve

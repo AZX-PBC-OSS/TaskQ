@@ -351,6 +351,56 @@ def test_a_symbol_with_a_validation_error_fails_deterministically_on_spawn() -> 
     assert is_deterministic_authoring_failure(ExceptionGroup("fanout", [exc_info.value]))
 
 
+def test_a_symbol_with_a_duplicate_step_body_fails_deterministically_on_spawn() -> None:
+    """Two loops declaring distinct escalation bodies fail deterministically on symbol spawn.
+
+    ``WorkflowApp._register_bodies`` refuses the compile with
+    ``DuplicateStepBodyError`` when two loops shadow the same escalation step
+    key with different bodies. Spawning that child by symbol reaches this
+    registration door from a parent step, so the refusal must classify as
+    deterministic both directly and inside an ``ExceptionGroup``.
+    """
+    from taskq.workflows import loop
+    from taskq.workflows.definitions import DuplicateStepBodyError
+
+    async def _escalation_a(ctx: StepContext, escalation: dict[str, object]) -> dict[str, object]:
+        return escalation
+
+    async def _escalation_b(ctx: StepContext, escalation: dict[str, object]) -> dict[str, object]:
+        return escalation
+
+    app = WorkflowApp()
+
+    @app.workflow(f"duplicate_step_body_child_{new_uuid().hex[:12]}")
+    def two_escalations() -> Promise[object]:
+        return build(
+            loop(
+                "l1",
+                _shared_leaf_body,
+                max_iterations=1,
+                on_exhausted="escalate",
+                escalates_to=_escalation_a,
+            ),
+            loop(
+                "l2",
+                _shared_leaf_body,
+                max_iterations=1,
+                on_exhausted="escalate",
+                escalates_to=_escalation_b,
+            ),
+        )
+
+    with pytest.raises(DuplicateStepBodyError) as exc_info:
+        asyncio.run(
+            CtxSpawnOps.spawn_flow(cast("Any", StubSpawnHost()), two_escalations, result=_LeafOut)
+        )
+    assert is_deterministic_authoring_failure(exc_info.value), (
+        "a compile-time DuplicateStepBodyError on symbol spawn must not burn "
+        "the parent step's retry budget"
+    )
+    assert is_deterministic_authoring_failure(ExceptionGroup("fanout", [exc_info.value]))
+
+
 # ── the persisted message window ───────────────────────────────────────
 
 

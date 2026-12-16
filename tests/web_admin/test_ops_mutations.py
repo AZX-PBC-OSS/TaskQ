@@ -475,6 +475,106 @@ def test_schedule_run_now_prune_keeps_live_cooldown_entries(
     assert stale_sid not in ops_mod._last_schedule_run
 
 
+async def _slow_admin_coro_factory() -> dict[str, object]:
+    import asyncio
+
+    await asyncio.sleep(0.15)
+    return {"from_factory": True}
+
+
+def test_schedule_run_now_honors_configured_payload_factory_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admin run-now enforces ``TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT`` from settings."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    factory_path = f"{_slow_admin_coro_factory.__module__}.{_slow_admin_coro_factory.__qualname__}"
+
+    # First verify the exact configured budget is forwarded to resolve_payload.
+    seen_timeouts: list[float | None] = []
+
+    async def _recording_resolve(
+        payload_factory: str | None, raw_metadata: object, *, timeout_s: float | None = None
+    ) -> dict[str, object]:
+        seen_timeouts.append(timeout_s)
+        return {"recorded": True}
+
+    with monkeypatch.context() as patch:
+        patch.setattr("taskq.web.admin.ops.resolve_payload", _recording_resolve)
+        schedule_row = StubRecord(
+            actor="cleanup", payload_factory=factory_path, enabled=True, metadata={}
+        )
+        actor_config_row = StubRecord(
+            queue="default",
+            max_attempts=3,
+            retry_kind="transient",
+            retry_base=None,
+            retry_cap=None,
+            retry_backoff=None,
+            retry_jitter=None,
+            max_pending=None,
+            result_ttl=None,
+        )
+        conn = _ScriptedConnection(fetchrow_results=[schedule_row, actor_config_row])
+        backend = StubBackend(job_row=_stub_job_row(new_uuid()))
+        client = _make_app(
+            _ScriptedPool(conn),
+            backend=backend,
+            settings={"cron_payload_factory_timeout": "12.5"},
+        )
+        token = _get_csrf_token(client)
+        resp = client.post(
+            f"/schedules/{new_uuid()}/run", data={"csrf_token": token}, follow_redirects=False
+        )
+        assert resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+        assert seen_timeouts == [12.5]
+        assert len(backend.enqueue_calls) == 1
+
+    # Now drive the real resolve_payload through TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT:
+    # a tight 0.03s budget rejects a 0.15s factory instead of waiting out a
+    # hardcoded 5s fallback, while a 2.0s budget succeeds and enqueues the job.
+    monkeypatch.setenv("TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT", "0.03")
+    tight_row = StubRecord(actor="cleanup", payload_factory=factory_path, enabled=True, metadata={})
+    tight_backend = StubBackend(job_row=_stub_job_row(new_uuid()))
+    tight_client = _make_app(
+        _ScriptedPool(_ScriptedConnection(fetchrow_results=[tight_row])),
+        backend=tight_backend,
+    )
+    tight_token = _get_csrf_token(tight_client)
+    tight_resp = tight_client.post(
+        f"/schedules/{new_uuid()}/run", data={"csrf_token": tight_token}, follow_redirects=False
+    )
+    assert tight_resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+    assert "payload+factory+error" in tight_resp.headers["location"]  # pyright: ignore[reportUnknownMemberType]
+    assert len(tight_backend.enqueue_calls) == 0
+
+    monkeypatch.setenv("TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT", "2.0")
+    roomy_row = StubRecord(actor="cleanup", payload_factory=factory_path, enabled=True, metadata={})
+    roomy_ac = StubRecord(
+        queue="default",
+        max_attempts=3,
+        retry_kind="transient",
+        retry_base=None,
+        retry_cap=None,
+        retry_backoff=None,
+        retry_jitter=None,
+        max_pending=None,
+        result_ttl=None,
+    )
+    roomy_backend = StubBackend(job_row=_stub_job_row(new_uuid()))
+    roomy_client = _make_app(
+        _ScriptedPool(_ScriptedConnection(fetchrow_results=[roomy_row, roomy_ac])),
+        backend=roomy_backend,
+    )
+    roomy_token = _get_csrf_token(roomy_client)
+    roomy_resp = roomy_client.post(
+        f"/schedules/{new_uuid()}/run", data={"csrf_token": roomy_token}, follow_redirects=False
+    )
+    assert roomy_resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+    assert roomy_resp.headers["location"].endswith("/schedules")  # pyright: ignore[reportUnknownMemberType]
+    assert len(roomy_backend.enqueue_calls) == 1
+    assert roomy_backend.enqueue_calls[0].payload == {"from_factory": True}
+
+
 # ── Rate-limit reset ─────────────────────────────────────────────────────
 
 

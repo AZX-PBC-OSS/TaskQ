@@ -89,29 +89,23 @@ async def _release_hung_factories() -> None:
 
 
 @pytest.mark.asyncio
-async def testresolve_payload_hung_factories_never_strand_actor_pool_threads() -> None:
-    """Threads stranded by hung payload factories must not be the loop's
-    default-executor threads.
+async def test_resolve_payload_hung_factories_never_strand_actor_pool_threads() -> None:
+    """Threads stranded by hung payload factories must belong to cron's own pool.
 
     The per-factory deadline bounds how long a tick waits, not how long the
     factory runs: each cut-off call leaves its thread parked inside the
     factory until the factory itself returns, which a truly hung one never
     does. Cron ticks indefinitely, so one permanently hung schedule strands
     a thread per tick. If those calls run on the loop's default thread pool
-    - the one sync actor bodies run on - the hung schedule steadily
-    consumes the worker's own execution capacity until sync actors have no
-    thread left, with nothing in the cron telemetry to explain it. Cron
-    must strand only threads from a pool of its own.
+    (where sync actor bodies run), the hung schedule steadily consumes the
+    worker's own execution capacity until sync actors have no thread left,
+    with nothing in the cron telemetry to explain it. Cron must run sync
+    factories only on its dedicated ``taskq-cron-factory-*`` threads, distinct
+    from threads served by the loop's default executor.
     """
     _HUNG_FACTORY_RELEASE.clear()
     _HUNG_PARKED_THREADS.clear()
     loop = asyncio.get_running_loop()
-
-    # Materialize the loop's default executor and note its threads, so a
-    # parked factory thread can be attributed to that pool or not. It is
-    # created lazily, exactly as asyncio.to_thread would create it.
-    await loop.run_in_executor(None, lambda: None)
-    default_executor = loop._default_executor  # type: ignore[attr-defined]  # Why: no public accessor; this is exactly what to_thread submits to.
 
     dotted = f"{_hung_sync_factory.__module__}.{_hung_sync_factory.__qualname__}"
     probes = [asyncio.create_task(resolve_payload(dotted, {}, timeout_s=30.0)) for _ in range(3)]
@@ -124,14 +118,16 @@ async def testresolve_payload_hung_factories_never_strand_actor_pool_threads() -
             lambda: len(_HUNG_PARKED_THREADS) == 3,
             description="every hung factory to reach a thread before the pool is judged",
         )
-        default_threads = set(default_executor._threads)  # type: ignore[attr-defined]  # Why: no public accessor for a pool's worker threads.
-        stranded_from_actor_pool = [t for t in _HUNG_PARKED_THREADS if t in default_threads]
-        assert stranded_from_actor_pool == [], (
-            f"{len(stranded_from_actor_pool)} of 3 hung payload factories are "
-            "parked on the loop's default executor - the same pool sync actor "
-            "bodies run on. Each hung fire permanently removes one thread from "
-            "actor execution capacity, so a single stuck schedule degrades "
-            "unrelated work until the pool is exhausted"
+        default_thread = await loop.run_in_executor(None, threading.current_thread)
+        assert not default_thread.name.startswith("taskq-cron-factory-")
+        assert all(t.name.startswith("taskq-cron-factory-") for t in _HUNG_PARKED_THREADS), (
+            "expected every hung payload factory to run on a dedicated "
+            "taskq-cron-factory-* worker thread; got "
+            f"{[t.name for t in _HUNG_PARKED_THREADS]!r}"
+        )
+        assert default_thread not in _HUNG_PARKED_THREADS, (
+            "a hung payload factory ran on the loop's default executor thread "
+            f"{default_thread.name!r} shared with sync actor bodies"
         )
     finally:
         for probe in probes:
@@ -141,7 +137,7 @@ async def testresolve_payload_hung_factories_never_strand_actor_pool_threads() -
 
 
 @pytest.mark.asyncio
-async def testresolve_payload_healthy_factory_survives_a_saturated_cron_pool() -> None:
+async def test_resolve_payload_healthy_factory_survives_a_saturated_cron_pool() -> None:
     """A pool whose every thread is stranded on abandoned work must be
     retired, not queue new work behind it forever.
 
@@ -238,17 +234,33 @@ def _slow_sync_factory() -> dict[str, object]:
 
 
 @pytest.mark.asyncio
-async def testresolve_payload_busy_but_alive_cron_pool_is_not_retired() -> None:
+async def test_resolve_payload_busy_but_alive_cron_pool_is_not_retired(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Retirement is for ABANDONED residue, not busyness: a pool whose
     threads are all occupied by slow-but-alive factories their waiters
     still await must serve a queued call as soon as a thread frees, and
     must not be retired out from under live work.
     """
+    import importlib
+
+    cron_mod = importlib.import_module("taskq.cron")
+
     pool_size = _FACTORY_POOL_SIZE
     dotted_slow = f"{_slow_sync_factory.__module__}.{_slow_sync_factory.__qualname__}"
     dotted_trivial = f"{_trivial_sync_factory.__module__}.{_trivial_sync_factory.__qualname__}"
     _SLOW_FACTORY_RELEASE.clear()
     _SLOW_FACTORY_STARTED.clear()
+    admitted: list[str] = []
+    real_submit = cron_mod._submit_factory_call
+
+    def _recording_submit(factory: Callable[[], object], *, name: str) -> tuple[object, object]:
+        result = real_submit(factory, name=name)
+        admitted.append(name)
+        return result
+
+    monkeypatch.setattr(cron_mod, "_submit_factory_call", _recording_submit)
+
     slow = [
         asyncio.create_task(resolve_payload(dotted_slow, {}, timeout_s=5.0))
         for _ in range(pool_size)
@@ -263,9 +275,10 @@ async def testresolve_payload_busy_but_alive_cron_pool_is_not_retired() -> None:
             # Queue a healthy call behind live work: it resolves as soon as
             # the release below frees the first slow call's thread.
             healthy = asyncio.create_task(resolve_payload(dotted_trivial, {}, timeout_s=5.0))
-            # One loop turn lets the healthy task submit behind the occupied
-            # workers before the slow factories are released.
-            await asyncio.sleep(0)
+            await wait_for_condition(
+                lambda: dotted_trivial in admitted,
+                description="healthy call to be admitted behind the occupied workers",
+            )
             _SLOW_FACTORY_RELEASE.set()
             results = await asyncio.wait_for(asyncio.gather(*slow, healthy), timeout=10.0)
     finally:
@@ -463,12 +476,23 @@ def test_executor_never_runs_a_call_whose_worker_failed_to_start(
 
     with monkeypatch.context() as patch:
 
-        def fail_start(self: threading.Thread) -> None:
+        def fail_start_runtime(self: threading.Thread) -> None:
             raise RuntimeError("cannot start worker")
 
-        patch.setattr(threading.Thread, "start", fail_start)
-        with pytest.raises(RuntimeError, match="cannot start worker"):
+        patch.setattr(threading.Thread, "start", fail_start_runtime)
+        with pytest.raises(CronFactoryPoolRefusedError, match="cannot start worker") as exc_info:
             executor.submit(refused_factory)
+        assert isinstance(exc_info.value.__cause__, RuntimeError)
+
+        def fail_start_oserror(self: threading.Thread) -> None:
+            raise OSError("resource temporarily unavailable")
+
+        patch.setattr(threading.Thread, "start", fail_start_oserror)
+        with pytest.raises(
+            CronFactoryPoolRefusedError, match="resource temporarily unavailable"
+        ) as os_exc_info:
+            executor.submit(refused_factory)
+        assert isinstance(os_exc_info.value.__cause__, OSError)
 
     try:
         assert executor.submit(admitted_factory).result(timeout=5) == {}
