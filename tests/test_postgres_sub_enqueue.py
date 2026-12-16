@@ -94,6 +94,7 @@ def _child_actor_ref(
     queue: str = "default",
     retry: RetryPolicy | None = None,
     max_pending: int | None = None,
+    unique_for: timedelta | None = None,
     fn: Callable[[_ChildPayload], Awaitable[_Result]] | None = None,
 ) -> ActorRef[_ChildPayload, _Result]:
     async def _succeeding_handler(payload: _ChildPayload) -> _Result:
@@ -110,7 +111,7 @@ def _child_actor_ref(
         retry=retry if retry is not None else RetryPolicy(),
         result_ttl=None,
         singleton=False,
-        unique_for=None,
+        unique_for=unique_for,
         max_pending=max_pending,
     )
 
@@ -642,6 +643,95 @@ async def test_rollback_replays_interleaved_scalars_and_a_managed_batch_in_call_
     )
     assert max(batch_writes) < by_id[after[0]]["created_at"], (
         "the managed batch was replayed after the scalar the actor enqueued after it"
+    )
+
+
+@pytest.mark.parametrize(
+    "signal",
+    [Snooze, RetryAfter],
+    ids=["snooze", "retry_after"],
+)
+async def test_rollback_replays_a_plain_batch_as_one_bulk_write_in_call_order(
+    jobs_app: JobsApp,
+    signal: type[Snooze] | type[RetryAfter],
+) -> None:
+    """A plain sub-batch replays through one bulk insert after the savepoint
+    rollback, between the scalars around it, and every member lands once.
+
+    The bulk write is what keeps the replay identical to the call the actor
+    made inside the transaction: a member-by-member replay through scalar
+    enqueues would re-decide ``unique_for`` and ordering per item. The two
+    members share an identity inside that window, so scalar replay would
+    collapse them onto one row instead of restoring both writes.
+    """
+    backend = jobs_app.backend
+    schema = jobs_app.deps.settings.schema_name
+    batch_id = new_uuid()
+    windowed_ref = _child_actor_ref(unique_for=timedelta(minutes=15))
+    before: list[UUID] = []
+    after: list[UUID] = []
+    members: list[UUID] = []
+
+    async def run_actor(_job: JobRow, ctx: JobContext[BaseModel]) -> object:
+        before.append((await ctx.jobs.enqueue(_CHILD_REF, _ChildPayload())).job_id)
+        batch = await ctx.jobs.enqueue_batch(
+            [
+                EnqueueItem(
+                    actor_ref=windowed_ref,
+                    payload=_ChildPayload(),
+                    identity_key="shared-child-identity",
+                ),
+                EnqueueItem(
+                    actor_ref=windowed_ref,
+                    payload=_ChildPayload(),
+                    identity_key="shared-child-identity",
+                ),
+            ],
+            batch_id=batch_id,
+        )
+        members.extend(handle.job_id for handle in batch.item_handles)
+        after.append((await ctx.jobs.enqueue(_CHILD_REF, _ChildPayload())).job_id)
+        raise _sub_signal(signal)
+
+    attempt = await _run_parent_attempt(jobs_app, run_actor)
+
+    async with jobs_app.deps.worker_pool.acquire() as check_conn:
+        parent_row = await check_conn.fetchrow(
+            f'SELECT status, error_class FROM "{schema}".jobs WHERE id = $1',  # noqa: S608 # Why: test-only; schema validated by WorkerSettings
+            attempt.job_id,
+        )
+        replayed = await check_conn.fetch(
+            f'SELECT id, created_at, parent_id FROM "{schema}".jobs WHERE id = ANY($1::uuid[])',  # noqa: S608 # Why: test-only; schema validated by WorkerSettings
+            [*before, *members, *after],
+        )
+        child_count = await _count_jobs(check_conn, schema, actor="child_actor")
+
+    # The replay succeeded: a replay failure would have routed the attempt to
+    # the failure handler and stamped error_class instead of re-scheduling it.
+    assert parent_row is not None
+    assert parent_row["status"] == "scheduled"
+    assert parent_row["error_class"] is None
+    assert child_count == 4, (
+        f"expected the two scalars and two members once each, found {child_count}"
+    )
+
+    by_id = {row["id"]: row for row in replayed}
+    assert set(by_id) == {*before, *members, *after}
+    for row in replayed:
+        assert row["parent_id"] == attempt.job_id
+    for member_id in members:
+        stored = await backend.get(member_id)
+        assert stored is not None
+        assert stored.metadata.get("batch_id") == str(batch_id)
+
+    # Call order, observed on the rows' server-side transaction timestamps:
+    # the batch's writes sit between the scalars around it.
+    member_writes = [by_id[job_id]["created_at"] for job_id in members]
+    assert by_id[before[0]]["created_at"] < min(member_writes), (
+        "the plain batch was replayed before the scalar the actor enqueued before it"
+    )
+    assert max(member_writes) < by_id[after[0]]["created_at"], (
+        "the plain batch was replayed after the scalar the actor enqueued after it"
     )
 
 

@@ -325,6 +325,14 @@ __all__ = [
 #     O(1) by-key read and delete. A pre-v3 implementation lacks both and
 #     raises AttributeError when called (loud, not silent), so they fold into
 #     the same unreleased v3 contract.
+#     BatchMaxPendingExceededError gained the additive ``admitted_rows``
+#     field, the rows the admitted items resolved to in admitted-item order.
+#     ``enqueue_batch`` must populate it. The COPY path (which returns a row
+#     count) and the chunked streaming remap leave it empty because neither
+#     returns per-item handles to reconcile. A v2-era implementation leaves
+#     it empty too, which a deferred replay reads as a backend contract
+#     violation and fails loudly rather than reconciling handles against
+#     stale synthetic ids.
 BACKEND_PROTOCOL_VERSION: Final[int] = 3
 
 # ── Type aliases (PEP 695) ─────────────────────────────────────────────
@@ -2928,7 +2936,9 @@ class Backend(Protocol):
         order.  For idempotency-key collisions the existing row is
         returned; its ``id`` will differ from the requested ``args.id``.
         On a cap refusal no rows are returned, the typed error carries
-        the refused item indices and the admitted count instead.
+        the refused item indices, the admitted count and the
+        ``admitted_rows`` those admitted items resolved to (in
+        admitted-item order) instead.
         """
         ...
 

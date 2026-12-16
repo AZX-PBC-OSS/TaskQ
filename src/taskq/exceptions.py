@@ -625,6 +625,13 @@ class BatchMaxPendingExceededError(BackpressureError):
       refusing chunk: items after it were never attempted.
     - ``admitted_count``, how many items were admitted and inserted by
       the raising call.
+    - ``admitted_rows``, the rows those admitted items resolved to, in
+      admitted-item order (a deduplicated item resolves to its stored
+      holder). This is what lets a caller reconcile the handles it
+      already holds for a partially admitted batch instead of leaving
+      them pointing at ids no row carries. Empty on the paths that return
+      no handles at all, the COPY fast path and the chunked streaming
+      remap, where there is nothing to reconcile.
 
     Durability of the admitted items depends on the path: committed when
     the call owned its transaction (no caller-supplied connection, one
@@ -660,10 +667,12 @@ class BatchMaxPendingExceededError(BackpressureError):
         refusals: list[MaxPendingExceededError],
         refused_indices: dict[str, list[int]],
         admitted_count: int,
+        admitted_rows: "tuple[JobRow, ...]" = (),
     ) -> None:
         self.refusals = refusals
         self.refused_indices = refused_indices
         self.admitted_count = admitted_count
+        self.admitted_rows = admitted_rows
         # Why attribute mirrors of the first refusal: BackpressureError
         # consumers (metrics, generic handlers) read .actor/.pending/
         # .max_pending; multi-actor callers should read .refusals.
@@ -1724,12 +1733,14 @@ class ConcurrentConnectionError(TaskQError):
 
 
 class SubEnqueueError(TaskQError):
-    """Raised by flush_buffer() when one or more buffered sub-jobs or managed batches fail to enqueue after parent commit.
+    """Raised by flush_buffer() when one or more buffered sub-jobs fail to enqueue after parent commit.
 
     ``failed_items`` carries each failed ``EnqueueArgs`` and the exception
-    that caused the enqueue to fail (a failed managed batch reports each of
-    its members and its finalizer). The parent job has already been marked
-    succeeded; this exception signals that child jobs were lost.
+    that caused the enqueue to fail. A failed managed batch reports each of
+    its members and its finalizer; a partially admitted plain sub-batch
+    reports only the members the backend refused, because the admitted ones
+    landed. The parent job has already been marked succeeded; this exception
+    signals that child jobs were lost.
     """
 
     def __init__(

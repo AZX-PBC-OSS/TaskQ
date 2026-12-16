@@ -17,7 +17,7 @@ from pydantic import BaseModel, TypeAdapter
 
 from taskq._ids import new_uuid
 from taskq.actor import ActorRef, actor
-from taskq.backend._protocol import BatchRow, JobId, JobRow
+from taskq.backend._protocol import BatchRow, EnqueueArgs, JobId, JobRow
 from taskq.batch import BatchHandle, EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client._enqueuer import (
@@ -30,6 +30,7 @@ from taskq.client._handle import JobHandle
 from taskq.constants import ROOT_JOB_ID_METADATA_KEY
 from taskq.context import JobContext
 from taskq.exceptions import (
+    BatchMaxPendingExceededError,
     MaxPendingExceededError,
     PartialBatchError,
     PayloadValidationError,
@@ -1307,9 +1308,307 @@ async def test_re_enqueue_replay_writes_what_a_rolled_back_savepoint_discarded()
     assert enqueuer.drain_for_re_enqueue() == []
 
 
-async def test_pending_views_flatten_scalars_and_managed_batches_in_call_order() -> None:
-    """``pending_count`` and ``pending_items`` expose every buffered job,
-    scalars and a managed batch's members and finalizer alike."""
+# ── Plain sub-batches keep the bulk write on both transactional arms ────
+
+
+def _record_bulk_writes(backend: InMemoryBackend) -> list[list[EnqueueArgs]]:
+    """Record every bulk write's members while the real write still runs."""
+    writes: list[list[EnqueueArgs]] = []
+    original = backend.enqueue_batch
+
+    async def _recording_enqueue_batch(
+        args_list: list[EnqueueArgs],
+        *,
+        connection: object = None,
+        enforce_max_pending: bool = True,
+    ) -> list[JobRow]:
+        writes.append(list(args_list))
+        return await original(
+            args_list, connection=connection, enforce_max_pending=enforce_max_pending
+        )
+
+    backend.enqueue_batch = _recording_enqueue_batch  # type: ignore[method-assign]  # Why: the test observes the real write through the same method the production path calls.
+    return writes
+
+
+async def test_simulated_plain_batch_flushes_as_one_bulk_write_without_unique_for() -> None:
+    """A buffered plain sub-batch flushes through one ``enqueue_batch`` call.
+
+    ``unique_for`` is a scalar-enqueue preflight, so the bulk write leaves it
+    unapplied: two members sharing an ``(actor, identity_key)`` inside the
+    window both insert, exactly as the actor's call writes them inside a real
+    transaction. Replaying the members one at a time through ``enqueue`` would
+    have collapsed them onto a single row that the real call never produced.
+    """
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    ref = _make_actor_ref(unique_for=timedelta(minutes=15))
+    batch = await enqueuer.enqueue_batch(
+        [
+            EnqueueItem(actor_ref=ref, payload=_Payload(value="a"), identity_key="acct_1"),
+            EnqueueItem(actor_ref=ref, payload=_Payload(value="b"), identity_key="acct_1"),
+        ]
+    )
+    writes = _record_bulk_writes(backend)
+
+    await enqueuer.flush_buffer()
+
+    assert [len(members) for members in writes] == [2]
+    assert [args.id for args in writes[0]] == [handle.job_id for handle in batch.item_handles]
+    assert len(backend._jobs) == 2
+    assert all(handle.was_existing is False for handle in batch.item_handles)
+
+
+async def test_rolled_back_plain_batch_replays_as_one_bulk_write_in_call_order() -> None:
+    """After a savepoint rollback the plain sub-batch replays as the one bulk
+    write the actor made, between the scalars it was called between."""
+    backend = _RealTransactionBackend(clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)))
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    ref = _make_actor_ref()
+
+    first = await enqueuer.enqueue(ref, _Payload(value="first"))
+    batch = await enqueuer.enqueue_batch([_item(ref, "a"), _item(ref, "b")])
+    last = await enqueuer.enqueue(ref, _Payload(value="last"))
+    member_ids = [handle.job_id for handle in batch.item_handles]
+
+    # The savepoint rollback discards the attempt's writes; the mirror has no
+    # transactions to roll back, so the test discards them itself.
+    backend._jobs.clear()
+    writes = _record_bulk_writes(backend)
+
+    assert await replay_pending_operations(backend, enqueuer.drain_for_re_enqueue()) == []
+
+    assert [len(members) for members in writes] == [2]
+    # Insertion order is write order: the batch members landed between the
+    # scalars the actor enqueued before and after it.
+    assert list(backend._jobs) == [first.job_id, *member_ids, last.job_id]
+
+
+async def test_flush_reports_every_plain_batch_member_when_the_bulk_write_fails() -> None:
+    """A failed bulk write loses every member, but not the operations around it.
+
+    The parent has already committed, so the flush must finish the remaining
+    writes and report each lost batch member through ``SubEnqueueError`` rather
+    than propagating the database error or discarding the whole buffer silently.
+    """
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    ref = _make_actor_ref()
+    before = await enqueuer.enqueue(ref, _Payload(value="before"))
+    batch = await enqueuer.enqueue_batch([_item(ref, "a"), _item(ref, "b")])
+    after = await enqueuer.enqueue(ref, _Payload(value="after"))
+
+    async def _failing_bulk_write(args_list: list[EnqueueArgs]) -> list[JobRow]:
+        raise RuntimeError("database unavailable")
+
+    backend.enqueue_batch = _failing_bulk_write  # type: ignore[method-assign]  # Why: exercise the bulk-write failure at the backend boundary.
+
+    with pytest.raises(SubEnqueueError) as exc_info:
+        await enqueuer.flush_buffer()
+
+    assert [args.id for args, _ in exc_info.value.failed_items] == [
+        handle.job_id for handle in batch.item_handles
+    ]
+    assert all(
+        isinstance(exc, RuntimeError) and str(exc) == "database unavailable"
+        for _, exc in exc_info.value.failed_items
+    )
+    assert set(backend._jobs) == {before.job_id, after.job_id}
+
+
+async def test_flush_reports_only_refused_members_and_reconciles_admitted_handles() -> None:
+    """A partially admitted plain sub-batch reports just the refused members.
+
+    The admitted members resolved onto holders a concurrent producer committed
+    after the actor buffered them, so their handles must move to those rows, in
+    admitted-member order. The refused members' handles stay synthetic, because
+    no row carries them.
+    """
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    autonomous = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    healthy = _make_actor_ref(name="plain_flush_healthy")
+    capped = _make_actor_ref(name="plain_flush_capped", max_pending=1)
+    capped_other = _make_actor_ref(name="plain_flush_capped_other", max_pending=1)
+    batch = await enqueuer.enqueue_batch(
+        [
+            EnqueueItem(actor_ref=healthy, payload=_Payload(value="a"), idempotency_key="first"),
+            _item(capped, "refused"),
+            EnqueueItem(actor_ref=healthy, payload=_Payload(value="b"), idempotency_key="second"),
+            _item(capped_other, "refused too"),
+        ]
+    )
+    buffered_ids = [handle.job_id for handle in batch.item_handles]
+    # A concurrent producer commits the holders the admitted members deduplicate
+    # onto and fills each capped actor's only slot, all before the flush.
+    first_holder = await autonomous.enqueue(
+        healthy, _Payload(value="holder"), idempotency_key="first"
+    )
+    second_holder = await autonomous.enqueue(
+        healthy, _Payload(value="holder"), idempotency_key="second"
+    )
+    await autonomous.enqueue(capped, _Payload(value="filler"))
+    await autonomous.enqueue(capped_other, _Payload(value="filler"))
+
+    with pytest.raises(SubEnqueueError) as exc_info:
+        await enqueuer.flush_buffer()
+
+    failed_items = exc_info.value.failed_items
+    assert [args.id for args, _ in failed_items] == [buffered_ids[1], buffered_ids[3]]
+    assert all(isinstance(exc, MaxPendingExceededError) for _, exc in failed_items)
+    assert [exc.actor for _, exc in failed_items] == [capped.name, capped_other.name]  # type: ignore[attr-defined]  # Why: asserted as MaxPendingExceededError above.
+    assert batch.item_handles[0].job_id == first_holder.job_id
+    assert batch.item_handles[0].was_existing is True
+    assert batch.item_handles[2].job_id == second_holder.job_id
+    assert batch.item_handles[2].was_existing is True
+    assert batch.item_handles[1].job_id == buffered_ids[1]
+    assert batch.item_handles[3].job_id == buffered_ids[3]
+
+
+class _UnreportedAdmissionBackend(_RealTransactionBackend):
+    """A bulk backend that admits rows but does not report them.
+
+    Models a backend implementation whose ``enqueue_batch`` partitions
+    admission but leaves ``admitted_rows`` empty.
+    """
+
+    async def enqueue_batch(
+        self,
+        args_list: list[EnqueueArgs],
+        *,
+        connection: object = None,
+        enforce_max_pending: bool = True,
+    ) -> list[JobRow]:
+        raise BatchMaxPendingExceededError(
+            refusals=[
+                MaxPendingExceededError(actor=args_list[1].actor, current_count=1, max_pending=1)
+            ],
+            refused_indices={args_list[1].actor: [1]},
+            admitted_count=1,
+        )
+
+
+async def test_replay_fails_loudly_when_a_bulk_backend_omits_the_admitted_rows() -> None:
+    """A backend that admits rows without reporting them cannot be reconciled.
+
+    Pointing the admitted members' handles at an empty result would leave them
+    naming ids no row carries, so the replay refuses the contract violation
+    loudly instead.
+    """
+    backend = _RealTransactionBackend(clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)))
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    ref = _make_actor_ref()
+    await enqueuer.enqueue_batch([_item(ref, "a"), _item(ref, "b")])
+    operations = enqueuer.drain_for_re_enqueue()
+
+    with pytest.raises(RuntimeError, match="admitted_rows"):
+        await replay_pending_operations(
+            _UnreportedAdmissionBackend(FakeClock(datetime(2025, 1, 1, tzinfo=UTC))), operations
+        )
+
+
+async def test_real_connection_cap_refusal_records_only_the_admitted_subset() -> None:
+    """Inside a real transaction the cap refusal leaves only the admitted
+    members to replay, and they replay as one bulk write: the refused members
+    were never inserted on that connection."""
+    backend = _RealTransactionBackend(clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)))
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    healthy = _make_actor_ref(name="plain_replay_healthy")
+    capped = _make_actor_ref(name="plain_replay_capped", max_pending=1)
+    # Fill the capped actor's one-job budget so its items cannot be admitted.
+    await backend.enqueue(make_enqueue_args(actor=capped.name, queue=capped.queue))
+
+    with pytest.raises(PartialBatchError) as exc_info:
+        await enqueuer.enqueue_batch(
+            [_item(healthy, "a"), _item(capped, "refused"), _item(healthy, "b")]
+        )
+
+    assert [index for index, _ in exc_info.value.failed_items] == [1]
+    assert exc_info.value.succeeded_count == 2
+    operations = enqueuer.drain_for_re_enqueue()
+    assert len(operations) == 1
+    # The savepoint rollback discards this attempt's writes; the replay must
+    # rewrite only the admitted members, as the bulk write they were inserted
+    # by.
+    backend._jobs.clear()
+    writes = _record_bulk_writes(backend)
+
+    assert await replay_pending_operations(backend, operations) == []
+
+    assert [len(members) for members in writes] == [2]
+    assert [args.payload["value"] for args in writes[0]] == ["a", "b"]
+    assert {row.actor for row in backend._jobs.values()} == {healthy.name}
+    assert len(backend._jobs) == 2
+
+
+async def test_real_connection_all_refused_cap_replay_is_a_no_op() -> None:
+    """An all-refused batch leaves an empty admitted subset to replay.
+
+    The rollback log preserves that subset exactly, but replaying it must not
+    call the bulk backend with an empty list, which violates its non-empty
+    input contract. There are no jobs to write or failures to report.
+    """
+    backend = _RealTransactionBackend(clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)))
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
+    )
+    capped = _make_actor_ref(name="plain_replay_all_refused", max_pending=1)
+    await backend.enqueue(make_enqueue_args(actor=capped.name, queue=capped.queue))
+
+    with pytest.raises(PartialBatchError) as exc_info:
+        await enqueuer.enqueue_batch([_item(capped, "a"), _item(capped, "b")])
+
+    assert exc_info.value.succeeded_count == 0
+    assert [index for index, _ in exc_info.value.failed_items] == [0, 1]
+    operations = enqueuer.drain_for_re_enqueue()
+    assert len(operations) == 1
+    backend._jobs.clear()
+    writes = _record_bulk_writes(backend)
+
+    assert await replay_pending_operations(backend, operations) == []
+
+    assert writes == []
+    assert backend._jobs == {}
+
+
+async def test_plain_batch_autonomous_arm_still_evaluates_unique_for() -> None:
+    """The autonomous arm writes member by member and keeps the per-identity
+    ``unique_for`` preflight, so two members inside the window collapse onto
+    the stored holder. The bulk arms deliberately do not."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref(unique_for=timedelta(minutes=15))
+
+    batch = await enqueuer.enqueue_batch(
+        [
+            EnqueueItem(actor_ref=ref, payload=_Payload(value="a"), identity_key="acct_1"),
+            EnqueueItem(actor_ref=ref, payload=_Payload(value="b"), identity_key="acct_1"),
+        ]
+    )
+
+    rows = list(backend._jobs.values())
+    assert len(rows) == 1
+    assert batch.item_handles[0].job_id == rows[0].id
+    assert batch.item_handles[1].job_id == rows[0].id
+    assert batch.item_handles[1].was_existing is True
+
+
+async def test_pending_views_flatten_every_operation_kind_in_call_order() -> None:
+    """``pending_count`` and ``pending_items`` expose every buffered job in
+    call order: scalars, a plain sub-batch's members, and a managed batch's
+    members followed by its finalizer."""
     backend = _make_backend()
     enqueuer = _make_enqueuer(
         loop_scope_resolved={asyncpg.Connection: _StubConn()}, backend=backend
@@ -1317,17 +1616,19 @@ async def test_pending_views_flatten_scalars_and_managed_batches_in_call_order()
     ref = _make_actor_ref()
 
     scalar = await enqueuer.enqueue(ref, _Payload(value="scalar"))
+    plain = await enqueuer.enqueue_batch([_item(ref, "a"), _item(ref, "b")])
     batch = await enqueuer.enqueue_batch(
-        [_item(ref, "a"), _item(ref, "b")],
+        [_item(ref, "c"), _item(ref, "d")],
         failure_policy=AbortBatchAfter(2),
         finalizer=_finalizer_item(),
     )
     last = await enqueuer.enqueue(ref, _Payload(value="last"))
     assert batch.finalizer_handle is not None
 
-    assert enqueuer.pending_count == 5
+    assert enqueuer.pending_count == 7
     assert [args.id for args in enqueuer.pending_items] == [
         scalar.job_id,
+        *(handle.job_id for handle in plain.item_handles),
         *(handle.job_id for handle in batch.item_handles),
         batch.finalizer_handle.job_id,
         last.job_id,

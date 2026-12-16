@@ -77,6 +77,16 @@ async def _capped_b_ref(_payload: _Payload) -> None:
     pass
 
 
+@actor(name="cap_partition_admitted_rows_capped", max_pending=1)
+async def _admitted_rows_capped_ref(_payload: _Payload) -> None:
+    """Dedicated actors for the admitted-rows test, so its rows cannot disturb
+    the exact per-actor counts other PostgreSQL tests in this module assert."""
+
+
+@actor(name="cap_partition_admitted_rows_healthy")
+async def _admitted_rows_healthy_ref(_payload: _Payload) -> None: ...
+
+
 def _make_backend() -> InMemoryBackend:
     return InMemoryBackend(clock=FakeClock(start=_START))
 
@@ -128,6 +138,15 @@ async def test_backend_enqueue_batch_partitions_admission_per_actor() -> None:
     assert err.refusals[0].max_pending == 1
     assert err.refused_indices == {_capped_ref.name: [1, 3]}
     assert err.admitted_count == 3
+    # The admitted rows ride the refusal in admitted-item order, so a caller
+    # reconciling the handles it built for the batch can point them at the
+    # rows that were actually written.
+    assert [row.id for row in err.admitted_rows] == [
+        args_list[0].id,
+        args_list[2].id,
+        args_list[4].id,
+    ]
+    assert [row.actor for row in err.admitted_rows] == [_healthy_ref.name] * 3
     # The healthy actor's items were admitted despite the sibling refusal.
     assert _stored_count(backend, _healthy_ref.name) == 3
     # The capped actor admitted nothing past its single stored slot.
@@ -145,6 +164,7 @@ async def test_backend_enqueue_batch_all_refused_admits_nothing() -> None:
         await backend.enqueue_batch([_args(_capped_ref, 0), _args(_capped_ref, 1)])
 
     assert exc_info.value.admitted_count == 0
+    assert exc_info.value.admitted_rows == ()
     assert exc_info.value.refused_indices == {_capped_ref.name: [0, 1]}
     assert _stored_count(backend, _capped_ref.name) == 1
 
@@ -300,6 +320,9 @@ async def test_backend_enqueue_batch_fast_partitions_admission_per_actor() -> No
 
     assert exc_info.value.refused_indices == {_capped_ref.name: [1]}
     assert exc_info.value.admitted_count == 2
+    # The COPY tier reports a row count rather than rows, so it cannot name
+    # the admitted rows; the field stays empty here by contract.
+    assert exc_info.value.admitted_rows == ()
     assert _stored_count(backend, _healthy_ref.name) == 2
     assert _stored_count(backend, _capped_ref.name) == 1
 
@@ -433,6 +456,7 @@ async def test_pg_enqueue_batch_inserts_admitted_items_only() -> None:
     err = exc_info.value
     assert err.refused_indices == {args_list[1].actor: [1]}
     assert err.admitted_count == 2
+    assert [row.id for row in err.admitted_rows] == admitted_ids
     # One aggregated count query for the whole (mixed-actor) batch - the
     # per-actor admission never degrades to one count per actor (the
     # unit-tier pin for the aggregation TI7's integration test
@@ -601,3 +625,38 @@ async def test_pg_caller_txn_admitted_items_follow_commit_and_rollback(
 
     assert await count_jobs(clean_pg_conn, schema, _healthy_ref.name) == 2
     assert await count_jobs(clean_pg_conn, schema, _capped_ref.name) == 1
+
+
+@pytest.mark.integration
+async def test_pg_enqueue_batch_reports_the_admitted_rows(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """The PostgreSQL bulk tier names the rows it admitted on a cap refusal.
+
+    A partially admitted batch returns nothing, so the only way a caller can
+    reconcile the handles it built is for the refusal to carry the admitted
+    rows. They arrive in admitted-item order, which is what a deferred replay
+    pairs its members against.
+    """
+    from .test_rt_cron_harness import cron_settings, pool_backend
+
+    backend = pool_backend(cron_settings(module_pg_schema.schema_name), module_pg_pool)
+    await _seed_one_pending(backend, _admitted_rows_capped_ref)
+    args_list = [
+        _args(_admitted_rows_healthy_ref, 0),
+        _args(_admitted_rows_capped_ref, 1),
+        _args(_admitted_rows_healthy_ref, 2),
+    ]
+
+    with pytest.raises(BatchMaxPendingExceededError) as exc_info:
+        await backend.enqueue_batch(args_list)
+
+    err = exc_info.value
+    assert err.refused_indices == {_admitted_rows_capped_ref.name: [1]}
+    assert [row.id for row in err.admitted_rows] == [args_list[0].id, args_list[2].id]
+    assert [row.actor for row in err.admitted_rows] == [
+        _admitted_rows_healthy_ref.name,
+        _admitted_rows_healthy_ref.name,
+    ]
+    assert err.admitted_count == len(err.admitted_rows) == 2

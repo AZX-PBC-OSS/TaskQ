@@ -802,19 +802,30 @@ dedup hit returns the existing handle without reaching the singleton check. If
 the window has elapsed and a new row is being inserted, the singleton check
 fires and may raise `SingletonCollisionError`.
 
-### `unique_for` applies to single enqueue only
+### `unique_for` applies to single enqueue and one sub-job batch arm
 
 `unique_for` is a single-enqueue contract. It applies to `TaskQ.enqueue()`,
 `JobsClient.enqueue()`, and `SubJobEnqueuer.enqueue()`, which also accepts a
-per-call override. It does **not** apply to `enqueue_batch()`,
-`enqueue_batch_fast()`, or `enqueue_batch_streaming()`.
+per-call override.
 
-The batch paths write every item without a per-identity preflight, because those
-round trips are exactly what bulk throughput exists to avoid. Two batch items
-with the same `(actor, identity_key)` therefore both insert, and the dispatch
-identity filter only ensures one runs at a time. Deduplicate batch items with
-per-item `idempotency_key`s, which every batch path does honour. Items from an
-actor with `unique_for` are also counted in full toward `max_pending`. See
+Inside an actor body it applies to exactly one batch shape:
+`SubJobEnqueuer.enqueue_batch()` with no connection to write on falls back to
+writing each item on its own, and that fallback evaluates `unique_for` per item.
+Two items sharing an `(actor, identity_key)` inside the window therefore
+collapse onto the first stored job, the same result two `ctx.jobs.enqueue()`
+calls would give.
+
+It does **not** apply to `enqueue_batch()`, `enqueue_batch_fast()`, or
+`enqueue_batch_streaming()`, nor to a `SubJobEnqueuer.enqueue_batch()` call that
+has a connection (the worker's transaction, a pooled connection, or a
+`connection=` handed in; plain, or managed with `failure_policy` /
+`finalizer`). Those paths write every item through bulk inserts, without a
+per-identity preflight, because those round trips are exactly what bulk
+throughput exists to avoid. Two batch items with the same
+`(actor, identity_key)` therefore both insert, and the dispatch identity filter
+only ensures one runs at a time. Deduplicate batch items with per-item
+`idempotency_key`s, which every batch path does honour. Items from an actor with
+`unique_for` are also counted in full toward `max_pending`. See
 [Batches](jobs/batches.md).
 
 ### `was_existing`
@@ -1771,7 +1782,7 @@ from taskq.exceptions import (
 | `MaxPendingExceededError` | `enqueue()` ran with `pending + scheduled` at or over `max_pending`. Fields: `actor`, `current_count`, `max_pending`. |
 | `MaxPendingLockTimeoutError` | `enqueue()` on a capped actor could not take the per-actor lock within its budget, default 5 s, so the cap check never ran. Causes: many producers racing one actor, or one long caller transaction holding the lock. Fields: `actor`, `timeout_ms`. |
 | `UniqueForLockTimeoutError` | `enqueue()` with `unique_for` and `identity_key` could not take the per-identity lock within its budget, default 5 s. Nothing was inserted. Fields: `actor`, `identity_key`, `timeout_ms`. |
-| `BatchMaxPendingExceededError` | A bulk enqueue partitioned admission per actor and refused some. The within-cap items were inserted first. Fields: `refusals`, `refused_indices`, `admitted_count`. |
+| `BatchMaxPendingExceededError` | A bulk enqueue partitioned admission per actor and refused some. The within-cap items were inserted first. Fields: `refusals`, `refused_indices`, `admitted_count`, `admitted_rows` (the stored rows the admitted items resolved to, in admitted order; empty on the COPY fast path and the chunked streaming remap, which return no per-item rows). |
 | `SingletonCollisionError` | `enqueue()` ran for a singleton actor that already has an active job. Fields: `actor`, `blocking_job_id`, `retry_after`. |
 | `PayloadValidationError` | Pydantic validation failed at enqueue or dispatch. Non-retryable. Fields: `actor`, `payload_schema_ver`, `validation_errors`, `item_index`. |
 | `JobFailed` | `wait()` or `poll_result()` observed a non-success terminal status. Field: `row`. |
