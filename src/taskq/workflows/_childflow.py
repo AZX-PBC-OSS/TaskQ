@@ -87,7 +87,7 @@ from __future__ import annotations
 import re
 import types
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Final, Protocol, cast, get_origin
+from typing import TYPE_CHECKING, Any, Final, Protocol, cast, get_origin
 
 from pydantic import BaseModel, ValidationError
 
@@ -115,7 +115,7 @@ if TYPE_CHECKING:
     import asyncpg
 
     from taskq.workflows._sql import WorkflowSql
-    from taskq.workflows.api._app import CompiledWorkflow
+    from taskq.workflows.api._app import CompiledWorkflow, WorkflowSymbol
 
 __all__ = [
     "DEFAULT_SPAWN_MAX_DEPTH",
@@ -131,6 +131,7 @@ __all__ = [
     "SpawnDepthExceededError",
     "SpawnKeyReservedError",
     "SpawnResultModelError",
+    "SpawnTargetNotAWorkflowError",
 ]
 
 from taskq.workflows.api._hitl import CHILD_JOIN_SIGNAL_PREFIX
@@ -149,10 +150,9 @@ class ChildWorkflowUnknownError(RuntimeError):
     the typed refusal (the registration door — ``app.get(name)`` — is
     the only body source, D1).
 
-    Raised directly for an unregistered NAME, and the base of
-    :class:`ChildWorkflowNoTerminalError`, whose child IS registered —
-    so ``except ChildWorkflowUnknownError:`` keeps matching both spawn
-    target refusals."""
+    Raised directly for an unregistered NAME, and the base of the more
+    specific target refusals, so ``except ChildWorkflowUnknownError:``
+    keeps matching every spawn target refusal."""
 
 
 class ChildWorkflowNoTerminalError(ChildWorkflowUnknownError):
@@ -176,6 +176,21 @@ class ChildWorkflowNoTerminalError(ChildWorkflowUnknownError):
     record a registered workflow as unregistered. The remedy: give the
     child workflow a terminal (return its step promise, or ``build(...)``
     it) rather than sinking it."""
+
+
+class SpawnTargetNotAWorkflowError(ChildWorkflowUnknownError):
+    """``ctx.spawn_flow`` was handed a callable that is not a workflow
+    symbol: it carries no registered name (its builder was never decorated
+    with ``@app.workflow``), so the spawn has nothing to resolve.
+
+    A DETERMINISTIC authoring failure (the ladder's own routing): no retry
+    can decorate the builder, so the refusal spends no retry budget and no
+    ``on_exhaustion`` effect fires. Distinct from its base
+    :class:`ChildWorkflowUnknownError`, whose unregistered-NAME face keeps
+    the rolling deploy's retry tolerance: a decorated target may simply not
+    be imported on this worker yet, a symbol-less callable never will be.
+    The remedy: decorate the child's builder with ``@app.workflow`` (or pass
+    the registered workflow name)."""
 
 
 class ChildFlowLostError(RuntimeError):
@@ -701,7 +716,7 @@ class CtxSpawnOps(_SpawnHost):
 
     async def spawn_flow[G: BaseModel](
         self,
-        name: str,
+        name: str | WorkflowSymbol[Any],
         *,
         input: object = None,
         result: type[G],
@@ -713,6 +728,13 @@ class CtxSpawnOps(_SpawnHost):
         own run rows; the create-seam's one-transaction law) and the
         spawn's run key is the TWO-CLAIMS LAW at the flow level: the
         retry ADOPTS the same child, never duplicates.
+
+        *name* is the child's registered workflow name OR the builder
+        ``child_app.workflow`` decorated (the typed spelling: a helper taking
+        a ``WorkflowSymbol`` cannot pass a same-named child by accident). A
+        decorated symbol resolves to the name it registered under; anything
+        else that is not a workflow symbol is refused as unregistered before
+        any row is read or written.
 
         ``result=`` is the child's typed result contract (type[BaseModel])
         — the join's hold schema is rendered from it and ``ChildOk.result``
@@ -759,6 +781,19 @@ class CtxSpawnOps(_SpawnHost):
         verdict. A CONCURRENT fan-out that must join STABLY across the
         resume passes ``key=`` (the slot's allocation order is the
         scheduler's, the author's identity is the caller's)."""
+        if isinstance(name, str):
+            workflow_name = name
+        else:
+            from taskq.workflows.api._app import workflow_symbol_name
+
+            declared = workflow_symbol_name(name)
+            if declared is None:
+                raise SpawnTargetNotAWorkflowError(
+                    "ctx.spawn_flow: the given value is not a workflow symbol; "
+                    "decorate the child's builder with @app.workflow, or pass the "
+                    "child's registered workflow name"
+                )
+            workflow_name = declared
         if not (isinstance(result, type) and issubclass(result, BaseModel)) or result is BaseModel:  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: the type[G] bound is checker-only; this is its runtime half.
             # an offending value is named by class: the message is persisted
             # through the redaction pipeline, but an arbitrary value's repr may
@@ -768,7 +803,7 @@ class CtxSpawnOps(_SpawnHost):
             # MESSAGE_TERMINAL_MAX chars (`_progress`), and the name is
             # bounded so the remedy lands there for any key.
             raise SpawnResultModelError(
-                f"ctx.spawn_flow({_display_spawn_name(name)}): result= must be a "
+                f"ctx.spawn_flow({_display_spawn_name(workflow_name)}): result= must be a "
                 "subclass of pydantic BaseModel (not BaseModel itself); pass that "
                 f"class; got {got}"
             )
@@ -780,29 +815,33 @@ class CtxSpawnOps(_SpawnHost):
             result.model_json_schema()
         except Exception as exc:  # Why: pydantic runs author types' schema hooks here; any failure means the hold cannot use the class.
             raise SpawnResultModelError(
-                f"ctx.spawn_flow({_display_spawn_name(name)}): result= must be a "
+                f"ctx.spawn_flow({_display_spawn_name(workflow_name)}): result= must be a "
                 "model class pydantic can schema; pass that class; "
                 f"{result.__name__} failed ({type(exc).__name__})"
             ) from exc
         from taskq.workflows._capability import RUN_RESERVATIONS_SCHEMA
         from taskq.workflows._worker_execution import get_compiled_workflow
 
-        try:
-            compiled_obj = get_compiled_workflow(name)
-        except KeyError:
-            raise ChildWorkflowUnknownError(
-                f"workflow {_display_spawn_name(name)} is not registered — the spawn "
-                "resolves the child from the compile registry (the registration door: "
-                "app.get(name); the definitions must be imported in THIS process)"
-            ) from None
-        from taskq.workflows.api._app import CompiledWorkflow
+        if isinstance(name, str):
+            try:
+                compiled_obj = get_compiled_workflow(workflow_name)
+            except KeyError:
+                raise ChildWorkflowUnknownError(
+                    f"workflow {_display_spawn_name(workflow_name)} is not registered — the spawn "
+                    "resolves the child from the compile registry (the registration door: "
+                    "app.get(name); the definitions must be imported in THIS process)"
+                ) from None
+        else:
+            from taskq.workflows.api._app import compile_workflow_symbol
 
-        assert isinstance(compiled_obj, CompiledWorkflow), type(compiled_obj)
+            # A symbol compiles through its own app by exact identity. Looking
+            # up only its stamped name could spawn another app's same-named graph.
+            compiled_obj = compile_workflow_symbol(name)
         if compiled_obj.terminal is None:
             # the rendered name is bounded so the diagnosis and the remedy stay
             # inside the persisted message window (`_progress`) for any key.
             raise ChildWorkflowNoTerminalError(
-                f"ctx.spawn_flow({_display_spawn_name(name)}): the named child "
+                f"ctx.spawn_flow({_display_spawn_name(workflow_name)}): the named child "
                 "workflow is registered but declares no terminal node — the join "
                 "could never read a result; return the child's step promise (or "
                 "build(...) it) instead of sink-ing it"
@@ -866,7 +905,7 @@ class CtxSpawnOps(_SpawnHost):
             if conflicting:
                 raise RunReservationAncestorConflictError(
                     flow_id=self.flow_id,
-                    child_workflow=name,
+                    child_workflow=workflow_name,
                     buckets=tuple(conflicting),
                 )
         # The capability fence propagates monotonically down the chain: the

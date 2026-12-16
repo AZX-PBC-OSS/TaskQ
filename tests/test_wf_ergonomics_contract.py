@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import inspect
 
+import pytest
 from pydantic import BaseModel
 
 from taskq.workflows import (
@@ -223,3 +224,146 @@ def test_promise_type_story() -> None:
         return build(fetched)
 
     app.get("promise_types")
+
+
+# ── the workflow symbol: five authoring forms, one declaration ───────────
+#
+# ``@app.workflow`` is the workflow's registration AND its typed identity: the
+# decorator hands back the original builder, stamped with the name it
+# registered under and the app that registered it. These pins hold the five
+# forms the authoring surface teaches, the identity the symbols resolve by, and
+# the defaulted name: the shapes every symbol-accepting door (`app.get`,
+# `app.has`, `run`, `FlowRunner`, `ctx.spawn_flow`) reads.
+
+
+def test_workflow_symbol_is_exported_from_both_public_packages() -> None:
+    """The symbol type is one public alias, available from either supported
+    import location rather than only from the decorator's private module."""
+    import taskq.workflows as workflows
+    import taskq.workflows.api as api
+
+    assert workflows.WorkflowSymbol is api.WorkflowSymbol
+    assert "WorkflowSymbol" in workflows.__all__
+    assert "WorkflowSymbol" in api.__all__
+
+
+def test_every_authoring_form_registers_the_original_builder() -> None:
+    """The five forms declare one workflow each, name it (defaulting to the
+    builder's own name), and return the builder itself: the function object
+    the app registered, so Go-to-Definition and a direct call reach the
+    author's code."""
+    app = WorkflowApp()
+
+    @app.workflow
+    def bare_form() -> Promise[Report]:
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    @app.workflow()
+    def called_form() -> Promise[Report]:
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    @app.workflow("legacy_positional_name")
+    def positional_builder() -> Promise[Report]:
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    @app.workflow(name="legacy_keyword_name")
+    def keyword_builder() -> Promise[Report]:
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    @app.workflow(max_active_runs=2)
+    def options_only_form() -> Promise[Report]:
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    for builder, name in (
+        # the named forms declare their OWN name, which outranks the builder's
+        (bare_form, "bare_form"),
+        (called_form, "called_form"),
+        (positional_builder, "legacy_positional_name"),
+        (keyword_builder, "legacy_keyword_name"),
+        (options_only_form, "options_only_form"),
+    ):
+        assert inspect.isfunction(builder), builder
+        assert builder.__wf_name__ == name, builder  # type: ignore[attr-defined]  # Why: the stamp IS the decorator's contract.
+        assert builder.__wf_app__ is app  # type: ignore[attr-defined]  # Why: as above, the owning app resolves the symbol.
+        # the symbol and the declared name are the same workflow
+        assert app.has(builder) and app.has(name), name
+        assert app.get(builder).name == name
+
+    # the keyword-only form's declaration rides the compile like any other
+    assert app.get(options_only_form).max_active_runs == 2
+
+
+def test_the_decorator_returns_the_builder_it_was_given() -> None:
+    """Identity, not equivalence: the builder object handed to the decorator
+    comes back (the bare form and the three call forms alike), so a direct
+    call runs the author's body and an IDE jump lands on it."""
+    app = WorkflowApp()
+
+    def first() -> Promise[Report]:
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    def second() -> Promise[Report]:
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    def third() -> Promise[Report]:
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    def fourth() -> Promise[Report]:
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    assert app.workflow(first) is first
+    assert app.workflow()(second) is second
+    assert app.workflow("third_identity")(third) is third
+    assert app.workflow(name="fourth_identity")(fourth) is fourth
+
+
+def test_a_name_is_declared_once_per_app() -> None:
+    """Two names that disagree, and a second declaration of one name, are the
+    same coding error: the name is ONE value, and one name is ONE graph."""
+    app = WorkflowApp()
+
+    with pytest.raises(ValueError, match="disagree"):
+        app.workflow("positional_name", name="keyword_name")
+
+    @app.workflow("declared_twice")
+    def declared_twice() -> Promise[Report]:
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    from taskq.workflows.definitions import DuplicateWorkflowError
+
+    with pytest.raises(DuplicateWorkflowError, match="already declared"):
+
+        @app.workflow
+        def declared_twice() -> Promise[Report]:
+            return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+
+def test_a_symbol_resolves_only_on_the_app_that_declared_it() -> None:
+    """``get``/``has`` resolve by IDENTITY: another app's same-named builder,
+    and a builder that was never decorated, are not this app's workflow, and
+    the foreign case says so instead of compiling this app's graph under the
+    other function's name."""
+    first = WorkflowApp()
+    second = WorkflowApp()
+
+    @first.workflow("shared_symbol_name")
+    def first_flow() -> Promise[Report]:
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    @second.workflow("shared_symbol_name")
+    def second_flow() -> Promise[Report]:
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    assert first.has(first_flow) and first.get(first_flow).name == "shared_symbol_name"
+    # the foreign app's same-named function is never this app's workflow
+    assert not first.has(second_flow)
+    assert not second.has(first_flow)
+    with pytest.raises(KeyError, match="not declared on this app"):
+        first.get(second_flow)
+
+    def never_decorated() -> Promise[Report]:
+        return build(step(_fetch, DocIngest(doc_id="d"), key="fetch"))
+
+    assert not first.has(never_decorated)
+    with pytest.raises(KeyError, match="not declared on this app"):
+        first.get(never_decorated)

@@ -141,7 +141,11 @@ from taskq.workflows._unique_for import (
     resolve_unique_states,
     validate_identity_key,
 )
-from taskq.workflows.api._app import CompiledWorkflow
+from taskq.workflows.api._app import (
+    CompiledWorkflow,
+    WorkflowSymbol,
+    compile_workflow_symbol,
+)
 from taskq.workflows.api._ctx import StepContext, build_step_context
 from taskq.workflows.api._ctx_cancel import CancelCarrier
 from taskq.workflows.api._ctx_wait import HoldMintFencedError, NodeHeldError
@@ -498,7 +502,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
 
     def __init__(
         self,
-        compiled: Any,
+        compiled: CompiledWorkflow | WorkflowSymbol[Any],
         pool: asyncpg.Pool,
         schema: str,
         *,
@@ -516,6 +520,12 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
     ) -> None:
         from taskq.workflows.api._deps_factory import DepsResolver, deps_factory_declaration
         from taskq.workflows.api._validate import validate_compiled
+
+        # A decorated SYMBOL compiles through the app that declared it (the
+        # registration door), so the runner carries one graph shape from here
+        # on; an undecorated callable is the loud refusal.
+        if not isinstance(compiled, CompiledWorkflow):
+            compiled = compile_workflow_symbol(compiled)
 
         # the runner binds ONE deps declaration — an explicit *deps* or
         # *deps_factory* override supersedes the compiled's binding (the
@@ -537,8 +547,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 "deps_factory=, deps_teardown= or deps_generation=, which declare "
                 "a binding this runner would own"
             )
-        compiled_deps = compiled.deps if isinstance(compiled, CompiledWorkflow) else None
-        compiled_factory = compiled.deps_factory if isinstance(compiled, CompiledWorkflow) else None
+        compiled_deps = compiled.deps
+        compiled_factory = compiled.deps_factory
         if deps_resolution is not None:
             # the worker-hosted door's shared resolution: its own binding is
             # what the bodies receive, so E12 validates against that rather
@@ -568,9 +578,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             else None
         )
         validation_view = compiled
-        if isinstance(compiled, CompiledWorkflow) and (
-            effective_deps is not compiled_deps or effective_factory is not compiled_factory
-        ):
+        if effective_deps is not compiled_deps or effective_factory is not compiled_factory:
             validation_view = replace(compiled, deps=effective_deps, deps_factory=effective_factory)
         validate_compiled(validation_view)  # a graph with errors does not run
         self.compiled = compiled
@@ -591,10 +599,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         #: per create against the run's input and stamped on the root, so every
         #: later reader (the fleet admission gate, the release seats) reads one
         #: canonical list rather than re-deriving it from the compile.
-        self._run_reservation_decls: tuple[PolicyReservation, ...] = cast(
-            "tuple[PolicyReservation, ...]",
-            tuple(getattr(compiled, "run_reservations", ()) or ()),
-        )
+        self._run_reservation_decls: tuple[PolicyReservation, ...] = compiled.run_reservations
         #: Whether a node terminal can leave this run with nothing live and owe
         #: the eager drain seat: its run_reservation seats, or its run-level
         #: terminal hook's intent. An undeclared workflow pays no query at all.
@@ -622,14 +627,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # emitted) has no compiled NodeDecl; its route resolves from here (the
         # compiled chain), its body from the registry (D1).
         self._chain_steps: dict[str, Chain] = {
-            step_key: chain for chain in getattr(compiled, "chains", ()) for step_key in chain.steps
+            step_key: chain for chain in compiled.chains for step_key in chain.steps
         }
         #: Whether this workflow declares an all-emitted chain barrier. The
         #: create stamps it on the run root, and the finalize's tx2 reads the
         #: stamp to decide whether to settle an armed barrier — a barrier-free
         #: run never runs the probe.
         self._declares_chain_barrier = any(
-            node.kind == "chain_barrier" for node in getattr(compiled, "nodes", {}).values()
+            node.kind == "chain_barrier" for node in compiled.nodes.values()
         )
         # the child flow's runner resolved once per drive (the root's stamped
         # workflow name → the compile registry).

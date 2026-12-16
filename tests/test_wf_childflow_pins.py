@@ -37,6 +37,7 @@ from taskq.workflows import (
     Promise,
     StepContext,
     WorkflowApp,
+    WorkflowSymbol,
     build,
     step,
 )
@@ -87,7 +88,10 @@ def _child_app(name: str = "childflow_child", *, fail: bool = False) -> Workflow
 
 
 def _parent_app(
-    child_name: str = "childflow_child", *, body: Any = None, name: str = "childflow_parent"
+    child_name: str | WorkflowSymbol[Any],
+    *,
+    body: Any = None,
+    name: str = "childflow_parent",
 ) -> WorkflowApp:
     """The PARENT workflow's app: one step spawning + joining the child.
     The body is the DEFAULT happy-path join (the full four-arm match —
@@ -191,6 +195,32 @@ class TestSpawnJoinHappyPath:
         assert outcome == "terminal"
         # The flow result is the jsonb-decoded value — re-hydrated
         # through the declared model (the house pattern).
+        result = ParentOut.model_validate(await runner.result(flow_id))
+        assert result.verdict == "ok"
+        assert result.findings == ["found:d1"]
+
+    async def test_the_spawn_accepts_the_childs_decorated_symbol(
+        self, wf_pool: asyncpg.Pool, wf_schema: str
+    ) -> None:
+        """The parent holds the child's DECORATED symbol, not a string: the
+        spawn resolves it to the name that app registered, so the child is a
+        real run and the join reads its typed result."""
+        child_app = WorkflowApp()
+
+        @child_app.actor(queue="cpu", max_attempts=1)
+        async def investigate(ctx: StepContext) -> SubReport:
+            spawn_input = SubProbe.model_validate(ctx.input)
+            return SubReport(findings=[f"found:{spawn_input.doc_id}"])
+
+        @child_app.workflow("childflow_symbol_child")
+        def childflow_symbol_child() -> Promise[object]:
+            return build(step(investigate, key="investigate"))
+
+        parent_app = _parent_app(childflow_symbol_child, name="childflow_symbol_parent")
+        flow_id, outcome, runner = await _run_parent_to_terminal(
+            parent_app, wf_pool, wf_schema, "childflow_symbol_parent"
+        )
+        assert outcome == "terminal"
         result = ParentOut.model_validate(await runner.result(flow_id))
         assert result.verdict == "ok"
         assert result.findings == ["found:d1"]

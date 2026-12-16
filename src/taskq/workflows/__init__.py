@@ -52,6 +52,7 @@ from taskq.workflows._childflow import (
     SpawnDepthExceededError,
     SpawnKeyReservedError,
     SpawnResultModelError,
+    SpawnTargetNotAWorkflowError,
 )
 from taskq.workflows._emit import EmitBackpressure, EmitReservationExceededError
 from taskq.workflows._policy import (
@@ -82,6 +83,7 @@ from taskq.workflows.api import (
     RouteArm,
     WorkflowApp,
     WorkflowBuildError,
+    WorkflowSymbol,
     build,
     chain_barrier,
     chain_source,
@@ -204,6 +206,7 @@ __all__ = [
     "SpawnDepthExceededError",
     "SpawnKeyReservedError",
     "SpawnResultModelError",
+    "SpawnTargetNotAWorkflowError",
     "Step",
     "StepContext",
     "TerminalEffect",
@@ -215,6 +218,7 @@ __all__ = [
     "WorkflowRunCancelledError",
     "WorkflowRunError",
     "WorkflowRunResult",
+    "WorkflowSymbol",
     "build",
     "cancel_workflow_run",
     "chain_barrier",

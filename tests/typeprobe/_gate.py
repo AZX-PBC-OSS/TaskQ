@@ -171,6 +171,12 @@ _CORPUS: tuple[str, ...] = (
     # actor's model, a factory returning the wrong model, and a payload plus
     # a factory red on both checkers.
     "cron_schedule_client_types.py",
+    # the workflow SYMBOL: every ``@app.workflow`` authoring form returns the
+    # builder typed ``WorkflowSymbol[R]``, and ``app.get``/``app.has``/``run``/
+    # ``FlowRunner``/``ctx.spawn_flow`` accept it (or the compiled graph) while
+    # refusing a plain callable; the bare and empty-call forms keep the typed
+    # builder door, and the spawn keeps ``result=`` mandatory and model-bounded.
+    "wf_symbol_ergonomics_types.py",
 )
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 

@@ -26,7 +26,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Literal, cast
+from typing import Any, Literal, cast
 
 import asyncpg
 from opentelemetry import trace
@@ -43,7 +43,7 @@ from taskq.workflows._obs import (
     run_span_name,
 )
 from taskq.workflows._unique_for import DEFAULT_UNIQUE_FOR_LOCK_TIMEOUT_MS
-from taskq.workflows.api._app import CompiledWorkflow
+from taskq.workflows.api._app import CompiledWorkflow, WorkflowSymbol
 from taskq.workflows.api._ctx_cancel import CancelCarrier
 from taskq.workflows.api._runner import FlowRunner, WorkflowRunError
 from taskq.workflows.ledger import RunClaim
@@ -75,7 +75,7 @@ class WorkflowRunResult:
 
 
 async def run(
-    flow: CompiledWorkflow,
+    flow: CompiledWorkflow | WorkflowSymbol[Any],
     pool: asyncpg.Pool,
     schema: str,
     *,
@@ -104,7 +104,9 @@ async def run(
     return the claim + the drive's outcome + the decoded result.
 
     *flow* is the COMPILED workflow (``app.get(name)`` — the compile is
-    deterministic and registers the bodies it carries). ``execute=True``
+    deterministic and registers the bodies it carries) OR the builder
+    ``@app.workflow`` decorated, which compiles through the app that declared
+    it (the same registration door). ``execute=True``
     (the default) runs the bodies in THIS process (the dev loop's
     driver); ``execute=False`` is the orchestration-only pass — the
     fleet's workers execute the rows through the queue.
@@ -192,6 +194,10 @@ async def run(
         cancel_state=cancel_state,
         prefer_sql=True if prefer_sql is None else prefer_sql,
     )
+    # The runner owns the resolved graph: a decorated symbol compiles through
+    # the app that declared it at its door, so the span, the create and the
+    # result read below all name the one compile this call drives.
+    compiled = runner.compiled
     # a root (``new_root=True``, the producer-link pattern — linked, never
     # parented, to the ambient trace), created at the flow's first claim — the
     # run-key claim below rides the span — and ended at the run's terminal (the
@@ -206,9 +212,9 @@ async def run(
     # path alike.
     async with runner:
         with safe_start_span(
-            run_span_name(flow.name),
+            run_span_name(compiled.name),
             kind=SpanKind.INTERNAL,
-            attributes=run_span_attributes(workflow=flow.name, run_key=key, priority=priority),
+            attributes=run_span_attributes(workflow=compiled.name, run_key=key, priority=priority),
             links=links,
             new_root=True,
         ) as run_span:
@@ -259,7 +265,7 @@ async def run(
                 record_run_terminal(run_span, terminal_state)
             run_span.set_attribute("taskq.outcome", outcome)
             result: object | None = None
-            if outcome == "terminal" and flow.terminal is not None:
+            if outcome == "terminal" and compiled.terminal is not None:
                 try:
                     result = await runner.result(claim.flow_id)
                 except WorkflowRunError as exc:

@@ -113,6 +113,7 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         SpawnDepthExceededError,
         SpawnKeyReservedError,
         SpawnResultModelError,
+        SpawnTargetNotAWorkflowError,
     )
     from taskq.workflows._emit import (
         EmitCapacityCorruptionError,
@@ -156,6 +157,7 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         SpawnResultModelError,  # never plain TypeError: every body TypeError would turn terminal.
         ChildResultContractError,  # the join's decode refusal (the declared result= model cannot read the child's row).
         ChildWorkflowNoTerminalError,  # never plain ChildWorkflowUnknownError: the unregistered-NAME refusal keeps its rolling-deploy retry tolerance.
+        SpawnTargetNotAWorkflowError,  # a symbol-less callable never becomes a workflow; same split from the base as above.
         ClaimEpochMissingError,
         VanishedNodeError,
         DuplicateSubstepError,

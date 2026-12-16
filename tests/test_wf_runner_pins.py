@@ -40,6 +40,7 @@ from taskq.workflows import (
     WorkflowApp,
     build,
     map_source,
+    run,
     step,
 )
 from tests._wf_fixtures import MEASUREMENTS, runtime_refusal_builder
@@ -152,6 +153,57 @@ async def test_join_user_body_cascades_downstream(
     assert await runner.drive(flow_id) == "terminal"
     # The cascade: tail saw the reducer's output (the decoded totals).
     assert await runner.result(flow_id) == {"total": 8}
+
+
+async def test_a_decorated_workflow_symbol_drives_like_the_compiled_graph(
+    wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """The decorated symbol IS the workflow: ``FlowRunner(my_flow, …)`` and
+    ``run(my_flow, …)`` compile through the app that declared it and drive the
+    same graph the ``CompiledWorkflow`` door drives, with no stringly name at
+    the call and no pre-compiled value to hold.
+    """
+    app = WorkflowApp()
+
+    @app.workflow
+    def symbol_flow() -> Promise[object]:
+        return build(step(_prepare, Ingest(doc_id="d1"), key="only"))
+
+    runner = FlowRunner(symbol_flow, wf_pool, wf_schema)
+    assert runner.compiled.name == "symbol_flow"
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+    symbol_result = await runner.result(flow_id)
+    assert symbol_result == {"ref": "d1"}
+
+    # The compiled door drives the identical graph: same decoded result, so the
+    # symbol form adds no behaviour of its own.
+    compiled = app.get("symbol_flow")
+    compiled_runner = FlowRunner(compiled, wf_pool, wf_schema)
+    compiled_flow_id = (await compiled_runner.create_flow()).flow_id
+    assert await compiled_runner.drive(compiled_flow_id) == "terminal"
+    assert await compiled_runner.result(compiled_flow_id) == symbol_result
+
+    # The packaged door resolves the same symbol (a distinct run key: the
+    # run-key arbiter would otherwise adopt a run above).
+    packaged = await run(symbol_flow, wf_pool, wf_schema, key="symbol_flow:packaged")
+    assert packaged.outcome == "terminal"
+    assert packaged.result == symbol_result
+
+
+async def test_the_runner_doors_refuse_an_undecorated_callable(
+    wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A plain callable is not a workflow: both runner doors refuse it by
+    name (@app.workflow) instead of failing later with a missing name."""
+
+    def not_a_workflow() -> object:
+        return object()
+
+    with pytest.raises(TypeError, match=r"@app\.workflow"):
+        FlowRunner(not_a_workflow, wf_pool, wf_schema)
+    with pytest.raises(TypeError, match=r"@app\.workflow"):
+        await run(not_a_workflow, wf_pool, wf_schema)
 
 
 async def test_sequenced_maps_depth3_one_flow(
