@@ -79,7 +79,17 @@ async def _exercise(pg_dsn: str, record_count: int) -> dict[str, object]:
                 schema=schema,
                 pods=("worker_a", "worker_b"),
                 actors=(("wf", "default"),),
-                settings_overrides={"log_level": "WARNING"},
+                settings_overrides={
+                    "log_level": "WARNING",
+                    # Each pod claims 500 rows per dispatch_batch against a growing
+                    # 200k-row table while co-tenant xdist workers share the CI
+                    # Postgres instance. Widen the per-claim command timeout inside
+                    # FLEET_LOCK_LEASE (30s) and raise watchdog_stale_floor to match
+                    # the load-time invariant (25 + 1 < 30) so a PG checkpoint burst
+                    # does not abort a 500-row claim at the 5s default.
+                    "dispatcher_command_timeout": "25.0",
+                    "watchdog_stale_floor": "30.0",
+                },
             )
         )
         pool = await asyncpg.create_pool(
