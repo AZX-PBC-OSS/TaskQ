@@ -35,12 +35,18 @@ from fastapi import FastAPI, HTTPException  # Why: importorskip guards the optio
 from fastapi.testclient import TestClient
 
 from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP
+from taskq.insights import INSIGHTS_WINDOWS
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web.admin import create_router, setup_admin_state
 from taskq.web.admin import fleet as fleet_mod
 from taskq.web.admin._factory import get_fleet_snapshot_memo
-from taskq.web.admin._fleet_memo import FLEET_SNAPSHOT_TTL_S, FleetSnapshotMemo
+from taskq.web.admin._fleet_memo import (
+    FLEET_SNAPSHOT_MAX_ENTRIES,
+    FLEET_SNAPSHOT_TTL_S,
+    FleetSnapshotMemo,
+    SnapshotSurface,
+)
 from taskq.web.admin._verdicts import (
     OVER_CAPACITY,
     PAUSED,
@@ -1154,12 +1160,16 @@ async def _snapshot(
     schema: str = _SCHEMA,
     window: str = "24h",
     worker_liveness_seconds: int = 30,
+    surface: SnapshotSurface = "fleet",
+    per_actor: bool = False,
 ) -> tuple[dict[str, Any], float]:
     return await memo.snapshot(
         pool,
+        surface=surface,
         schema=schema,
         window=window,
         worker_liveness_seconds=worker_liveness_seconds,
+        per_actor=per_actor,
         load=load,
     )
 
@@ -1215,6 +1225,88 @@ async def test_schema_and_worker_liveness_have_distinct_documents() -> None:
     assert (await _snapshot(memo, pool, load, schema="other"))[0] == other_schema
     assert (await _snapshot(memo, pool, load, worker_liveness_seconds=47))[0] == other_liveness
     assert loads == 3, "each fact set must reuse its own document"
+
+
+async def test_each_surface_and_wait_grouping_has_its_own_document() -> None:
+    """The insights page's document is never the fleet console's, and the two
+    wait groupings are different reads.
+
+    The two surfaces answer different documents from overlapping tables, and the
+    per-actor toggle changes the wait SQL, so a document read for one fact set
+    must never be served for another: a shared entry would render the fleet's
+    card data into the insights tables, or one grouping's rows under the other's
+    header.
+    """
+    memo = _memo(_ManualClock())
+    pool, _ = _two_pools()
+    loads = 0
+
+    async def load(_pool: BoundedPool) -> dict[str, Any]:
+        nonlocal loads
+        loads += 1
+        return {"read": loads}
+
+    fleet_document, _ = await _snapshot(memo, pool, load)
+    queue_grouped, _ = await _snapshot(memo, pool, load, surface="insights")
+    actor_grouped, _ = await _snapshot(memo, pool, load, surface="insights", per_actor=True)
+
+    assert (fleet_document, queue_grouped, actor_grouped) == (
+        {"read": 1},
+        {"read": 2},
+        {"read": 3},
+    )
+    assert loads == 3
+
+    assert (await _snapshot(memo, pool, load))[0] == fleet_document
+    assert (await _snapshot(memo, pool, load, surface="insights"))[0] == queue_grouped
+    assert (await _snapshot(memo, pool, load, surface="insights", per_actor=True))[0] == (
+        actor_grouped
+    )
+    assert loads == 3, "each surface and grouping must reuse only its own document"
+
+
+async def test_every_window_and_grouping_the_admin_offers_fits_the_entry_bound() -> None:
+    """The entry bound covers the whole key space both surfaces can ask for.
+
+    The fleet console asks for one document per window and the insights page for
+    one per window in each wait grouping. A viewer cycling all of them must be
+    served from cache on the second pass: an eviction here costs a fresh
+    six-read archive-union snapshot for a document another viewer is about to
+    ask for.
+    """
+    memo = FleetSnapshotMemo(clock=_ManualClock())
+    pool, _ = _two_pools()
+    loads = 0
+
+    async def load(_pool: BoundedPool) -> dict[str, Any]:
+        nonlocal loads
+        loads += 1
+        return {"read": loads}
+
+    key_space: list[tuple[SnapshotSurface, bool, str]] = [
+        *(("fleet", False, window) for window in INSIGHTS_WINDOWS),
+        *(
+            ("insights", per_actor, window)
+            for window in INSIGHTS_WINDOWS
+            for per_actor in (False, True)
+        ),
+    ]
+    assert len(key_space) <= FLEET_SNAPSHOT_MAX_ENTRIES, (
+        "the declared key space must fit the memo's bound"
+    )
+
+    for _pass in range(2):
+        for surface, per_actor, window in key_space:
+            await _snapshot(
+                memo,
+                pool,
+                load,
+                surface=surface,
+                per_actor=per_actor,
+                window=window,
+            )
+
+    assert loads == len(key_space), "the second pass must be served entirely from cache"
 
 
 async def test_a_document_expires_after_its_ttl() -> None:

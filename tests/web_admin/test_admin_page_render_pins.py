@@ -92,8 +92,14 @@ class _ClockConn:
     async def execute(self, query: str, *args: object) -> str:
         return ""
 
-    def transaction(self) -> object:  # pragma: no cover - never mutates
-        raise NotImplementedError
+    def transaction(self, *, readonly: bool = False) -> _AcqCtx:
+        # The admin reads open one READ ONLY transaction per statement; this
+        # double holds nothing to make atomic, so the read block is enterable and
+        # yields the same connection. A non-read-only block means the render tried
+        # to write, which this tier's pages never do.
+        if not readonly:
+            raise NotImplementedError("the scripted render tier only reads")
+        return _AcqCtx(self)
 
 
 class _ClockPool:  # pyright: ignore[reportUnusedClass]  # Why: the hostile-input suite imports it from here; pyright sees only this module's uses.

@@ -452,8 +452,11 @@ route and can replace the header; append rather than assign if you own one.
   `taskq_redis_health_cache`, `taskq_fleet_snapshot_memo`, and
   `taskq_listen_budget`.
 - **Cache isolation.** `taskq_db_clock_offset`, `taskq_redis_health_cache`, and
-  `taskq_fleet_snapshot_memo` are per-app caches. Two admin apps in one process
-  never share another app's clock offset, Redis verdict, or fleet snapshot.
+  `taskq_fleet_snapshot_memo` are per-app caches. `taskq_fleet_snapshot_memo`
+  holds the 5 s single-flight snapshots shared by the fleet console,
+  `/admin/api/fleet`, and `/admin/insights` (keyed separately per surface,
+  window, and wait grouping). Two admin apps in one process never share another
+  app's clock offset, Redis verdict, or snapshots.
 
 ## Related documentation
 

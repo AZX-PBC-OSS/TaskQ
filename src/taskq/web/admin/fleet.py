@@ -335,6 +335,7 @@ async def _snapshot(
     """
     return await memo.snapshot(
         pool,
+        surface="fleet",
         schema=schema,
         window=window,
         worker_liveness_seconds=settings.admin_worker_liveness_seconds,

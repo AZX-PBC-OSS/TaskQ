@@ -200,6 +200,22 @@ overprovisioning, and the cron fan-out ledger. It writes no SQL of its own.
 Parameters are `window` and `per_actor`. See [Insights](insights.md) for how to
 read each section.
 
+The six insights reads run sequentially on one connection checkout, each in its
+own `READ ONLY` transaction with a transaction-local `statement_timeout =
+'2000ms'` under a 6 s aggregate deadline (pool checkout acquisition stays
+governed by `TASKQ_ADMIN_ACQUIRE_TIMEOUT`). Because these are exact aggregates,
+a timeout aborts the whole page instead of returning a partial snapshot:
+statement and aggregate timeouts answer `503` with `Retry-After: 5`, ordinary
+SQL errors stay `500`, and failed snapshots are never cached. The body displays
+when the snapshot was read and its cache TTL so a cached poll tick is visibly
+dated rather than looking like a fresh read.
+
+Insights results are memoized per app for 5 seconds with single-flight sharing
+through the same per-app snapshot memo as `/admin/api/fleet`, keyed separately
+per surface, `window`, and `per_actor` grouping. Only the read data is cached;
+realtime mode, the mode label, and full-page versus fragment rendering are
+resolved per request, and teardown or a pool rotation clears the memo.
+
 `GET /admin/api/fleet` returns the fleet snapshot as JSON with explicit `null`
 for absent metrics. The read is all-or-nothing: six reads in read-only
 transactions with a 2 s statement timeout each and a 6 s aggregate deadline.

@@ -20,13 +20,16 @@ runaway schedule).
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 import asyncpg
 import httpx
 import pytest
+import structlog.types
 
 pytest.importorskip("fastapi", reason="requires taskq[fastapi]")
 pytest.importorskip("jinja2", reason="requires taskq[fastapi]")
@@ -42,6 +45,9 @@ from taskq.testing._shared_containers import (
     with_ephemeral_data,
 )
 from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin import insights as insights_route
+from taskq.web.admin._bounded_read import PAGE_READ_DEADLINE_S
+from taskq.web.admin._fleet_memo import FLEET_SNAPSHOT_TTL_S
 from tests.test_insights import (
     _seed_active_job,
     _seed_config,
@@ -355,18 +361,38 @@ async def matrix(request: pytest.FixtureRequest, lab: _Lab) -> tuple[_Mounted, _
 
 # ── HTTP helpers (the web_admin idiom: httpx ASGI transport) ────────────
 
+#: The freshness disclosure's machine-readable read instant (the `<time>`
+#: element's ``datetime`` attribute).
+_SNAPSHOT_READ_AT = re.compile(r'Snapshot read <time datetime="([^"]+)"')
 
-async def _get(mounted: _Mounted, path: str) -> httpx.Response:
+#: A browser navigation's Accept header: the admin error boundary renders a page
+#: for it rather than the machine JSON envelope.
+_NAVIGATION: dict[str, str] = {"accept": "text/html"}
+
+
+async def _get(
+    mounted: _Mounted, path: str, *, headers: dict[str, str] | None = None
+) -> httpx.Response:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=mounted.app), base_url="http://test"
     ) as client:
-        return await client.get(path)
+        return await client.get(path, headers=headers)
 
 
-async def _html(mounted: _Mounted, path: str = "/admin/insights") -> str:
-    resp = await _get(mounted, path)
+async def _html(mounted: _Mounted, path: str = "/admin/insights", *, htmx: bool = False) -> str:
+    # A navigation asks for HTML the way a browser does, so an error answers a
+    # page rather than the machine envelope an ``*/*`` caller gets.
+    headers = {"HX-Request": "true"} if htmx else {"accept": "text/html"}
+    resp = await _get(mounted, path, headers=headers)
     assert resp.status_code == 200, f"{path} -> {resp.status_code}: {resp.text[:400]}"
     return resp.text
+
+
+def _snapshot_read_at(html: str) -> datetime:
+    """The snapshot read instant the page disclosed."""
+    match = _SNAPSHOT_READ_AT.search(html)
+    assert match is not None, "the page must disclose the instant its snapshot was read"
+    return datetime.fromisoformat(match.group(1))
 
 
 def _rows_containing(html: str, needle: str) -> list[str]:
@@ -825,3 +851,216 @@ async def test_the_snapshot_statement_timeout_is_transaction_local(
         after = await conn.fetchval("SHOW statement_timeout")
         assert after == before, "SET LOCAL must not leak past the transaction"
         assert after != "2s", "the snapshot's 2000ms bound must not become the session default"
+
+
+# ── The snapshot: one bounded read shared by the page and its poll tick ──
+
+
+async def test_the_page_and_its_poll_tick_render_one_snapshot(
+    matrix: tuple[_Mounted, _Mounted],
+) -> None:
+    """A page render and the poll tick after it re-render the same snapshot.
+
+    The six reads are archive-UNION aggregates, so the poll that re-renders the
+    body must not re-run them while the TTL holds: both responses disclose the
+    same read instant, and that instant is the TTL window's own evidence. The
+    tick is the body fragment alone, a different wait grouping is a different
+    snapshot (a later instant), and an invalidated memo reads again.
+    """
+    mixed, _ = matrix
+    mixed.app.state.taskq_fleet_snapshot_memo.invalidate()
+
+    page = await _html(mixed, "/admin/insights?window=1h")
+    read_at = _snapshot_read_at(page)
+    ttl_label = f"cached up to {FLEET_SNAPSHOT_TTL_S:g}s"
+    assert ttl_label in page, "the page must disclose the TTL its snapshot is served under"
+    assert "<html" in page
+
+    tick = await _html(mixed, "/admin/insights?window=1h", htmx=True)
+
+    assert "<html" not in tick, "the tick renders the body fragment alone"
+    assert ttl_label in tick
+    assert _snapshot_read_at(tick) == read_at, (
+        "the poll tick must re-render the page's snapshot, not read the archive again"
+    )
+
+    grouped = await _html(mixed, "/admin/insights?window=1h&per_actor=true")
+
+    assert ">Actor</th>" in grouped, "the grouped snapshot must render the actor column"
+    assert _snapshot_read_at(grouped) > read_at, (
+        "the per-actor grouping is its own snapshot, never the queue-grouped one"
+    )
+
+    mixed.app.state.taskq_fleet_snapshot_memo.invalidate()
+    refreshed = await _html(mixed, "/admin/insights?window=1h")
+
+    assert _snapshot_read_at(refreshed) > read_at, "an invalidated memo must read again"
+
+
+# ── The bounded read: real statement and aggregate timeouts ─────────────
+
+
+@dataclass
+class _StallLab:
+    mounted: _Mounted
+    dsn: str
+
+
+@pytest.fixture(scope="module")
+async def stall_lab(plain_dsn: str) -> AsyncIterator[_StallLab]:
+    """One migrated plain-PostgreSQL schema behind a single-connection pool.
+
+    Exactly one connection, so the session state a cancelled read leaves behind
+    is read back off the same physical session that served the request.
+    """
+    mp = pytest.MonkeyPatch()
+    mp.setenv("TASKQ_ENVIRONMENT", "dev")
+    mp.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
+    schema = f"insdash_stall_{new_uuid().hex[:10]}"
+    pool: asyncpg.Pool | None = None
+    try:
+        setup_conn = await asyncpg.connect(plain_dsn)
+        try:
+            await _migrate(setup_conn, schema)
+        finally:
+            await setup_conn.close()
+        pool = await asyncpg.create_pool(plain_dsn, min_size=1, max_size=1)
+        yield _StallLab(mounted=_mount(pool, schema), dsn=plain_dsn)
+    finally:
+        if pool is not None:
+            await pool.close()
+        cleanup_conn = await asyncpg.connect(plain_dsn)
+        try:
+            await cleanup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup_conn.close()
+        mp.undo()
+
+
+async def test_a_stalled_read_times_out_without_caching_or_leaking_the_bound(
+    stall_lab: _StallLab,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """The per-statement 2 s bound really ends a stalled snapshot read.
+
+    A second session holds ``jobs`` under an ACCESS EXCLUSIVE lock, so the first
+    of the six reads cannot complete while the request is in flight: only its own
+    statement timeout can end it. The failure answers the branded 503 timeout
+    page with no partial snapshot, nothing is cached, the pooled session keeps no
+    bound of its own, and the next request reads and answers the untouched page.
+    """
+    mounted = stall_lab.mounted
+    pool = mounted.app.state.taskq_pg_pool
+    assert pool.get_max_size() == 1
+    async with pool.acquire() as conn:
+        session_bound = await conn.fetchval("SHOW statement_timeout")
+    mounted.app.state.taskq_fleet_snapshot_memo.invalidate()
+
+    locker = await asyncpg.connect(stall_lab.dsn)
+    try:
+        await locker.execute("BEGIN")
+        await locker.execute(f'LOCK TABLE "{mounted.schema}".jobs IN ACCESS EXCLUSIVE MODE')
+
+        response = await _get(mounted, "/admin/insights?window=1h", headers=_NAVIGATION)
+
+        assert response.status_code == 503, response.text[:400]
+        assert response.headers["retry-after"] == "5"
+        assert "text/html" in response.headers["content-type"]
+        assert "The database query timed out" in response.text
+        assert 'id="insights-body"' not in response.text, (
+            "a timed-out request must never render a partial snapshot"
+        )
+        assert (
+            await locker.fetchval(
+                "SELECT count(*) FROM pg_locks WHERE relation = $1::regclass "
+                "AND mode = 'AccessExclusiveLock' AND granted",
+                f'"{mounted.schema}".jobs',
+            )
+            == 1
+        ), "the response arrived while the read was still blocked"
+        timeout_events = [
+            event for event in structlog_capture if event.get("event") == "admin-postgres-timeout"
+        ]
+        assert [event["error_type"] for event in timeout_events] == ["QueryCanceledError"], (
+            "Postgres's statement bound, not the application's aggregate deadline, "
+            "must cancel the blocked read"
+        )
+        assert not [
+            event for event in structlog_capture if event.get("event") == "admin-read-timeout"
+        ]
+    finally:
+        await locker.execute("ROLLBACK")
+        await locker.close()
+
+    async with pool.acquire() as conn:
+        assert await conn.fetchval("SHOW statement_timeout") == session_bound, (
+            "SET LOCAL must end with its transaction, never become the session's bound"
+        )
+
+    recovered = await _get(mounted, "/admin/insights?window=1h")
+    assert recovered.status_code == 200, (
+        "a timed-out snapshot must not be cached: the next request reads fresh: "
+        + recovered.text[:400]
+    )
+    assert 'id="insights-body"' in recovered.text
+
+
+async def test_an_aggregate_deadline_times_out_and_caches_no_failure(
+    stall_lab: _StallLab,
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """Exceeding the aggregate deadline answers the same 503 boundary, logs the
+    deadline with the facts it was reading, and caches nothing, so the next
+    request reads a whole snapshot instead of the failure."""
+    mounted = stall_lab.mounted
+    mounted.app.state.taskq_fleet_snapshot_memo.invalidate()
+    monkeypatch.setattr(insights_route, "PAGE_READ_DEADLINE_S", 0.0)
+
+    response = await _get(mounted, "/admin/insights?window=1h", headers=_NAVIGATION)
+
+    assert response.status_code == 503, response.text[:400]
+    assert response.headers["retry-after"] == "5"
+    assert 'id="insights-body"' not in response.text
+    timeouts = [event for event in structlog_capture if event.get("event") == "admin-read-timeout"]
+    assert len(timeouts) == 1
+    assert timeouts[0]["operation"] == "insights-snapshot"
+    assert timeouts[0]["schema"] == mounted.schema
+    assert timeouts[0]["window"] == "1h"
+    assert timeouts[0]["per_actor"] is False
+
+    monkeypatch.setattr(insights_route, "PAGE_READ_DEADLINE_S", PAGE_READ_DEADLINE_S)
+    recovered = await _get(mounted, "/admin/insights?window=1h")
+
+    assert recovered.status_code == 200, recovered.text[:400]
+    assert 'id="insights-body"' in recovered.text
+
+
+async def test_a_poll_tick_that_times_out_answers_the_timeout_boundary(
+    stall_lab: _StallLab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An HX-Request tick whose read times out answers the branded 503, never a
+    200 fragment.
+
+    The shared chrome hook reacts to that 5xx by refusing the swap and showing a
+    visible notice above ``<main>``, so the last good snapshot stays on screen
+    labelled stale. The page loads that hook, so the degradation is wired on this
+    surface rather than assumed, and the 503 body carries no polled fragment to
+    swap in.
+    """
+    mounted = stall_lab.mounted
+    page = await _html(mounted)
+    assert "static/chrome.js" in page, "the page must load the shared poll-failure hook"
+
+    mounted.app.state.taskq_fleet_snapshot_memo.invalidate()
+    monkeypatch.setattr(insights_route, "PAGE_READ_DEADLINE_S", 0.0)
+
+    tick = await _get(mounted, "/admin/insights", headers={"HX-Request": "true"})
+
+    assert tick.status_code == 503, tick.text[:400]
+    assert tick.headers["retry-after"] == "5"
+    assert "text/html" in tick.headers["content-type"]
+    assert "The database query timed out" in tick.text
+    assert 'id="insights-body"' not in tick.text, (
+        "the 503 must not carry the polled fragment: htmx keeps the last good snapshot"
+    )
