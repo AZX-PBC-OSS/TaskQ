@@ -281,6 +281,49 @@ def _row_existed(rec: Any) -> bool:
     return bool(rec["existed"]) if "existed" in rec else False
 
 
+@dataclass(frozen=True, slots=True)
+class _ResolvedBatchMember:
+    """The row serving one admitted batch position.
+
+    ``is_fresh`` is true when that row is the position's own insert, false
+    when it is the stored holder of the position's idempotency pair.
+    """
+
+    rec: Any
+    is_fresh: bool
+
+
+def _resolve_batch_members(
+    admitted_args: list[EnqueueArgs],
+    fresh_by_id: dict[UUID, Any],
+    existing_by_idem: dict[tuple[str, str], Any],
+) -> list[_ResolvedBatchMember | None]:
+    """Answer each admitted batch position with the row that serves it.
+
+    A fresh RETURNING row answers the first occurrence of its id, consumed so
+    a repeated id with the same idempotency pair reads as the later
+    occurrence's conflict rather than a second fresh copy. A stored holder
+    answers every position carrying its pair. ``None`` means neither source
+    answered that position, which is either the PG 18 read-back pop race or a
+    shape neither source can explain; the caller tells the two apart.
+    """
+    remaining_fresh = dict(fresh_by_id)
+    resolved: list[_ResolvedBatchMember | None] = []
+    for args in admitted_args:
+        rec = remaining_fresh.pop(args.id, None)
+        if rec is not None:
+            resolved.append(_ResolvedBatchMember(rec=rec, is_fresh=True))
+            continue
+        if args.idempotency_key is None:
+            resolved.append(None)
+            continue
+        holder = existing_by_idem.get((args.idempotency_scope, str(args.idempotency_key)))
+        resolved.append(
+            None if holder is None else _ResolvedBatchMember(rec=holder, is_fresh=False)
+        )
+    return resolved
+
+
 _DEDUP_WARN_PER_HIT_LIMIT: Final[int] = 3
 """Per-call ceiling on per-hit terminal-target dedup WARNINGs before the
 aggregate summary takes over (``_DedupWarnBudget``). The bound the
@@ -1894,12 +1937,26 @@ async def _enqueue_batch(
             keep = [i for i, a in enumerate(args_list) if a.actor not in refused_names]
             insert_cols = [[col[i] for i in keep] for col in insert_cols]
 
-        async def _assemble(returning_recs: list[Any]) -> list[JobRow]:
+        # The get-or-create statement, resolved once because the assembly's
+        # pop-race recovery below re-issues it. The PG 19 DO SELECT render
+        # answers a conflict with the stored row inside the same statement, so
+        # the read-back below and its one-retry recovery are PG 18 (DO NOTHING)
+        # concerns only.
+        do_select = bundle.uses_on_conflict_do_select(conn)
+        batch_sql = bundle.enqueue_batch_do_select if do_select else bundle.enqueue_batch
+
+        async def _assemble(returning_recs: list[Any], *, _pop_retry: bool = False) -> list[JobRow]:
             """Resolve the batch's rows from the INSERT's RETURNING set and the
             existing rows its idempotency hits resolved to. Runs inside the
             savepoint scope so a cross-actor refusal rolls the INSERT back with
             it, nothing from the batch is admitted, as for a singleton
-            collision."""
+            collision.
+
+            ``_pop_retry`` marks the single re-assembly the pop-race recovery
+            performs: it stops the recovery from recursing again, and an
+            unresolved member then fails with the diagnostic that names the
+            holder instead of the generic shape-is-impossible error.
+            """
             # The INSERT returns the full rows (RETURNING *), so the new
             # rows need no re-read by id. asyncpg's uuid codec already
             # returns stdlib uuid.UUID, so the ids key directly.
@@ -1910,39 +1967,65 @@ async def _enqueue_batch(
             # just the second occurrence reporting the row the first wrote. The
             # PG 18 render returns no conflict rows at all, so the read-back
             # below fills that gap exactly as before.
-            new_recs_by_id: dict[UUID, object] = {
+            fresh_by_id: dict[UUID, Any] = {
                 rec["id"]: rec for rec in returning_recs if not _row_existed(rec)
             }
-            existing_by_idem: dict[tuple[str, str], object] = {
+            existing_by_idem: dict[tuple[str, str], Any] = {
                 (rec["idempotency_scope"], str(rec["idempotency_key"])): rec
                 for rec in returning_recs
                 if _row_existed(rec)
             }
+            resolved = _resolve_batch_members(admitted_args, fresh_by_id, existing_by_idem)
 
-            collision_pairs: list[tuple[str, str]] = []
-            fresh_ids = set(new_recs_by_id)
-            for args in admitted_args:
-                # One fresh row can answer only one occurrence of its id. A
-                # repeated id with the same idempotency pair is a conflict on
-                # the later occurrence, not another fresh copy of the first.
-                is_fresh = args.id in fresh_ids
-                fresh_ids.discard(args.id)
-                if args.idempotency_key is not None and not is_fresh:
-                    pair = (args.idempotency_scope, str(args.idempotency_key))
-                    if pair not in existing_by_idem:
-                        collision_pairs.append(pair)
-
-            if collision_pairs:
-                collision_scopes = [p[0] for p in collision_pairs]
-                collision_keys = [p[1] for p in collision_pairs]
+            # The pairs the RETURNING set left unanswered: every keyed member
+            # still without a row, asked of the table in one statement.
+            unanswered_pairs = {
+                (args.idempotency_scope, str(args.idempotency_key))
+                for args, member in zip(admitted_args, resolved, strict=True)
+                if member is None and args.idempotency_key is not None
+            }
+            if unanswered_pairs:
+                readback = list(unanswered_pairs)
                 recs = await conn.fetch(
                     sql.enqueue_batch_fetch_existing,
-                    collision_scopes,
-                    collision_keys,
+                    [scope for scope, _ in readback],
+                    [key for _, key in readback],
                 )
                 for rec in recs:
                     pair = (rec["idempotency_scope"], str(rec["idempotency_key"]))
                     existing_by_idem[pair] = rec
+                resolved = _resolve_batch_members(admitted_args, fresh_by_id, existing_by_idem)
+
+            # The PG 18 read-back pop race: the holder an idempotency member
+            # collided with was deleted (the prune's archive move, or an
+            # operator's delete) and committed between our INSERT and the
+            # read-back, so the pair is free again and the read-back found
+            # nothing for it. The dedup horizon ends at the prune, so the member
+            # must win the pair rather than fail: re-insert exactly the
+            # unresolved positions from the columns already admitted and
+            # assemble again, never re-inserting an answered member or a
+            # sibling. One retry is the convergent bound: the freed pair can be
+            # won once more (by this retry, or by a racer the second assembly's
+            # read-back resolves), and the row the retry writes is pending or
+            # scheduled, never terminal, so it cannot re-enter the prune window
+            # in this call.
+            retry_positions: list[int] = []
+            if not _pop_retry and not do_select:
+                retry_positions = [
+                    position
+                    for position, (args, member) in enumerate(
+                        zip(admitted_args, resolved, strict=True)
+                    )
+                    if member is None
+                    and args.idempotency_key is not None
+                    and (args.idempotency_scope, str(args.idempotency_key)) in unanswered_pairs
+                ]
+            if retry_positions:
+                retry_recs = await conn.fetch(
+                    batch_sql,
+                    *[[col[position] for position in retry_positions] for col in insert_cols],
+                )
+                return await _assemble([*returning_recs, *retry_recs], _pop_retry=True)
 
             # The per-call dedup warning budget: the loop below is the
             # only site this closure logs dedup hits, and exactly one of the
@@ -1956,21 +2039,23 @@ async def _enqueue_batch(
             dedup_budget_token = _dedup_warn_budget.set(dedup_budget)
             try:
                 result: list[JobRow] = []
-                for args in admitted_args:
-                    new_rec = new_recs_by_id.pop(args.id, None)
-                    if new_rec is not None:
-                        result.append(_job_row_from_record(new_rec))  # type: ignore[arg-type]  # Why: asyncpg Record is duck-typed; _job_row_from_record accepts asyncpg.Record at runtime
-                    elif (
-                        args.idempotency_key is not None
-                        and (args.idempotency_scope, str(args.idempotency_key)) in existing_by_idem
-                    ):
-                        rec = existing_by_idem[(args.idempotency_scope, str(args.idempotency_key))]
-                        row = _job_row_from_record(rec)  # type: ignore[arg-type]  # Why: asyncpg Record is duck-typed; _job_row_from_record accepts asyncpg.Record at runtime
-                        _refuse_cross_actor_idempotency_hit(
-                            args, existing_actor=row.actor, existing_job_id=row.id
-                        )
-                        _log_enqueue_dedup(row, dedup_reason="idempotency_key")
+                for args, member in zip(admitted_args, resolved, strict=True):
+                    if member is not None:
+                        row = _job_row_from_record(member.rec)
+                        if not member.is_fresh:
+                            _refuse_cross_actor_idempotency_hit(
+                                args, existing_actor=row.actor, existing_job_id=row.id
+                            )
+                            _log_enqueue_dedup(row, dedup_reason="idempotency_key")
                         result.append(row)
+                    elif _pop_retry and args.idempotency_key is not None:
+                        raise RuntimeError(
+                            "enqueue_batch: the idempotency holder for "
+                            f"args.id={args.id!r} "
+                            f"(idempotency_scope={args.idempotency_scope!r}, "
+                            f"idempotency_key={args.idempotency_key!r}) stayed "
+                            "unresolved after one re-insert; the batch is withdrawn"
+                        )
                     else:
                         raise RuntimeError(
                             f"enqueue_batch: no row found for args.id={args.id!r} "
@@ -2011,11 +2096,6 @@ async def _enqueue_batch(
                 conn,
                 enabled=singleton_batch or (keyed_batch and not owns_transaction),
             ):
-                batch_sql = (
-                    bundle.enqueue_batch_do_select
-                    if bundle.uses_on_conflict_do_select(conn)
-                    else bundle.enqueue_batch
-                )
                 returning_recs = await conn.fetch(batch_sql, *insert_cols)
                 result = await _assemble(returning_recs)
         except UniqueViolationError as exc:

@@ -2876,8 +2876,8 @@ class Backend(Protocol):
     writes if the actor raises.
 
     ``InMemoryBackend`` returns True, it has no real transaction
-    concept, so ``SubJobEnqueuer`` buffers scalar and managed-batch
-    operations, flushing on actor success / discarding on failure. A
+    concept, so ``SubJobEnqueuer`` buffers scalar and batch operations,
+    flushing on actor success / discarding on failure. A
     third-party ``Backend`` implementation that wants transactional
     simulation in tests can opt in by overriding this to True.
     """

@@ -831,9 +831,10 @@ if handle.was_existing:
     (the worker's transaction, or a `connection=` handed in; plain or managed
     with `failure_policy` / `finalizer`). Those paths write every item, so two
     items with the same `(actor, identity_key)` both insert; the dispatch
-    identity filter still ensures only one runs at a time. Deduplicate batch
-    items with per-item `idempotency_key`s, which every batch arm does honour.
-    Batch items from an actor with `unique_for` are also counted in full
+    identity filter still ensures only one runs at a time. Use per-item
+    `idempotency_key`s to deduplicate on the paths that resolve collisions;
+    `enqueue_batch_fast()` instead rejects a duplicate key and rolls back its
+    batch. Batch items from an actor with `unique_for` are also counted in full
     toward `max_pending`. See [Batches](jobs/batches.md).
 
 The `identity_key` is passed per enqueue; there is no per-call `unique_for`

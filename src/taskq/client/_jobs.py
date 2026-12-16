@@ -891,7 +891,7 @@ class JobsClient:
         failure_policy: BatchFailurePolicy | None = None,
         finalizer: EnqueueItem[Any] | None = None,
     ) -> BatchHandle[R]:
-        """Enqueue multiple jobs in a single batched INSERT and return a
+        """Enqueue multiple jobs as one batched operation and return a
         :class:`~taskq.batch.BatchHandle`.
 
         All ``items`` share a single ``batch_id`` UUID written into each

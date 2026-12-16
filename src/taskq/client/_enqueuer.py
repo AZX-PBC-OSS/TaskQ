@@ -342,7 +342,7 @@ class _PendingPlainBatch:
     The whole sub-batch replays through one ``backend.enqueue_batch`` call,
     exactly as the actor's original call executed on a real connection, so
     the replay cannot diverge from it: a bulk write never applies the
-    per-identity ``unique_for`` preflight, and one statement re-inserts the
+    per-identity ``unique_for`` preflight, and the bulk path re-inserts the
     members in their original order. Recording it as one operation is what
     keeps that parity; recording the members individually replayed them
     through scalar ``enqueue``, which does evaluate ``unique_for``.
@@ -934,8 +934,8 @@ class SubJobEnqueuer:
 
         Raises ``ValueError`` when ``items`` is empty or exceeds
         ``MAX_BATCH_SIZE`` — before any connection is resolved, so the
-        refusal costs nothing. The backend binds every item as 26
-        parallel array parameters to a single ``unnest`` INSERT in one
+        refusal costs nothing. The backend binds every item as 27
+        parallel array parameters to a bulk ``unnest`` INSERT in one
         transaction, so an uncapped batch enqueued from inside a job body
         is unbounded fan-out that bypasses the client-side guardrail.
 

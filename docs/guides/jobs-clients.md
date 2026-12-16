@@ -808,7 +808,7 @@ fires and may raise `SingletonCollisionError`.
 `JobsClient.enqueue()`, and `SubJobEnqueuer.enqueue()`, which also accepts a
 per-call override.
 
-Inside an actor body it applies to exactly one batch shape:
+Inside an actor body it applies to exactly one batch shape: a plain
 `SubJobEnqueuer.enqueue_batch()` with no connection to write on falls back to
 writing each item on its own, and that fallback evaluates `unique_for` per item.
 Two items sharing an `(actor, identity_key)` inside the window therefore
@@ -816,16 +816,17 @@ collapse onto the first stored job, the same result two `ctx.jobs.enqueue()`
 calls would give.
 
 It does **not** apply to `enqueue_batch()`, `enqueue_batch_fast()`, or
-`enqueue_batch_streaming()`, nor to a `SubJobEnqueuer.enqueue_batch()` call that
-has a connection (the worker's transaction, a pooled connection, or a
-`connection=` handed in; plain, or managed with `failure_policy` /
-`finalizer`). Those paths write every item through bulk inserts, without a
+`enqueue_batch_streaming()`, nor to a `SubJobEnqueuer.enqueue_batch()` call with
+`failure_policy` / `finalizer`, or one that has a connection (the worker's
+transaction, a pooled connection, or a `connection=` handed in). Those paths
+write every item through bulk inserts, without a
 per-identity preflight, because those round trips are exactly what bulk
 throughput exists to avoid. Two batch items with the same
 `(actor, identity_key)` therefore both insert, and the dispatch identity filter
-only ensures one runs at a time. Deduplicate batch items with per-item
-`idempotency_key`s, which every batch path does honour. Items from an actor with
-`unique_for` are also counted in full toward `max_pending`. See
+only ensures one runs at a time. Use per-item `idempotency_key`s to deduplicate
+on the paths that resolve collisions; `enqueue_batch_fast()` instead rejects a
+duplicate key and rolls back its batch. Items from an actor with `unique_for`
+are also counted in full toward `max_pending`. See
 [Batches](jobs/batches.md).
 
 ### `was_existing`

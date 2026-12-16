@@ -639,10 +639,10 @@ async def test_rollback_replays_interleaved_scalars_and_a_managed_batch_in_call_
     # (finalizer, row, members) sit between the scalars around it.
     batch_writes = [by_id[job_id]["created_at"] for job_id in (*members, *finalizers)]
     assert by_id[before[0]]["created_at"] < min(batch_writes), (
-        "the managed batch was replayed before the scalar the actor enqueued before it"
+        "the managed batch was replayed after the scalar the actor enqueued before it"
     )
     assert max(batch_writes) < by_id[after[0]]["created_at"], (
-        "the managed batch was replayed after the scalar the actor enqueued after it"
+        "the managed batch was replayed before the scalar the actor enqueued after it"
     )
 
 
@@ -728,10 +728,10 @@ async def test_rollback_replays_a_plain_batch_as_one_bulk_write_in_call_order(
     # the batch's writes sit between the scalars around it.
     member_writes = [by_id[job_id]["created_at"] for job_id in members]
     assert by_id[before[0]]["created_at"] < min(member_writes), (
-        "the plain batch was replayed before the scalar the actor enqueued before it"
+        "the plain batch was replayed after the scalar the actor enqueued before it"
     )
     assert max(member_writes) < by_id[after[0]]["created_at"], (
-        "the plain batch was replayed after the scalar the actor enqueued after it"
+        "the plain batch was replayed before the scalar the actor enqueued after it"
     )
 
 

@@ -147,8 +147,9 @@ round trips are what bulk throughput exists to avoid. Two items with the same
 only ensures one runs at a time. Items from an actor with `unique_for` are also
 counted in full toward `max_pending`.
 
-Deduplicate batch items with per-item `idempotency_key`s instead. That arbiter is
-applied on every batch path.
+Use per-item `idempotency_key`s to deduplicate on the paths that resolve
+collisions. `enqueue_batch_fast()` instead rejects a duplicate key and rolls back
+its batch.
 
 ### Deadline anchoring
 
