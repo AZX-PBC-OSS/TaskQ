@@ -28,30 +28,40 @@
 <div class="space-y-4">
     <div class="flex items-center justify-between">
         <h2 class="text-xl font-semibold tracking-tight">Job History</h2>
-        <span class="text-xs text-slate-500 dark:text-slate-400">Completed and archived jobs, newest first</span>
+        <span class="text-xs text-slate-500 dark:text-slate-400">Live and archived jobs in every status, newest first</span>
     </div>
 
-    {# Summary metrics #}
-    <div class="flex flex-wrap gap-3">
-        <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-4 py-2.5 min-w-[110px]">
-            <dt class="text-xs text-slate-500 dark:text-slate-400 uppercase tracking-wider">Total</dt>
-            <dd class="text-lg font-semibold tabular-nums">{{ total_display }}</dd>
-        </div>
-        {% if success_rate is not none %}
-        <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-4 py-2.5 min-w-[110px]">
-            <dt class="text-xs text-slate-500 dark:text-slate-400 uppercase tracking-wider">Success Rate</dt>
-            <dd class="text-lg font-semibold tabular-nums text-green-600 dark:text-green-400">{{ success_rate }}%</dd>
-        </div>
+    {# Summary metrics. Above the recent-window size these cards describe the
+       newest window of matches in the table's own order, not the whole result
+       set, so the scope is stated once for the whole group: a count that
+       silently dropped older matches would read as the fleet's total. The
+       verb is neutral because the page serves all eight statuses, non-terminal
+       rows included. #}
+    <section aria-label="Matching job metrics" class="space-y-2">
+        {% if summary_capped %}
+        <p class="text-xs text-slate-500 dark:text-slate-400">Latest {{ summary_window_label }} matching jobs (history order)</p>
         {% endif %}
-        {% for s in all_statuses %}
-        {% if summary.get(s, 0) > 0 %}
-        <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-4 py-2.5 min-w-[110px]">
-            <dt class="text-xs text-slate-500 dark:text-slate-400 uppercase tracking-wider capitalize">{{ s }}</dt>
-            <dd class="text-lg font-semibold tabular-nums">{{ summary[s] }}</dd>
-        </div>
-        {% endif %}
-        {% endfor %}
-    </div>
+        <dl class="flex flex-wrap gap-3">
+            <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-4 py-2.5 min-w-[110px]">
+                <dt class="text-xs text-slate-500 dark:text-slate-400 uppercase tracking-wider">Total</dt>
+                <dd class="text-lg font-semibold tabular-nums">{{ total_display }}</dd>
+            </div>
+            {% if success_rate is not none %}
+            <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-4 py-2.5 min-w-[110px]">
+                <dt class="text-xs text-slate-500 dark:text-slate-400 uppercase tracking-wider">{% if summary_capped %}Success rate (latest {{ summary_window_label }}){% else %}Success Rate{% endif %}</dt>
+                <dd class="text-lg font-semibold tabular-nums text-green-600 dark:text-green-400">{{ success_rate }}%</dd>
+            </div>
+            {% endif %}
+            {% for s in all_statuses %}
+            {% if summary.get(s, 0) > 0 %}
+            <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg px-4 py-2.5 min-w-[110px]">
+                <dt class="text-xs text-slate-500 dark:text-slate-400 uppercase tracking-wider capitalize">{{ s }}</dt>
+                <dd class="text-lg font-semibold tabular-nums">{{ summary[s] }}</dd>
+            </div>
+            {% endif %}
+            {% endfor %}
+        </dl>
+    </section>
 
     {# Filter bar #}
     <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-3">
@@ -182,7 +192,7 @@
     <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-12 text-center">
         <i data-lucide="inbox" class="w-10 h-10 text-slate-300 dark:text-slate-600 mx-auto mb-3"></i>
         <p class="text-slate-500 dark:text-slate-400 text-sm">
-            No completed jobs found matching the current filters.
+            No jobs found matching the current filters.
         </p>
         <a href="{{ base_path }}/history" class="inline-block mt-3 text-sm text-blue-600 dark:text-blue-400 hover:underline">Clear all filters</a>
     </div>

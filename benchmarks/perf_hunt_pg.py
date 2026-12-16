@@ -298,7 +298,7 @@ async def measure_admin(
         with contextlib.suppress(AttributeError):
             t0 = time.perf_counter()
             await pool.fetch(
-                admin_history._SUMMARY_SQL.format(schema=schema),  # pyright: ignore[reportPrivateUsage]
+                admin_history._history_summary_sql(schema),  # pyright: ignore[reportPrivateUsage]
                 statuses,
                 None,
                 None,

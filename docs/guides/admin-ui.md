@@ -201,10 +201,28 @@ A snooze refusal lands back on the job page with the reason named:
 Workflow rows show a panel naming the run and the command that owns the
 action instead of a cancel or retry form.
 
-`GET /admin/history` lists terminal rows from the live table and the archive.
-It pages 50 rows at a time and shows status counts and success rate for the
-filter set. `GET /admin/jobs/count` returns the same total the jobs page header
-shows.
+`GET /admin/history` lists jobs from both the live `jobs` table and
+`jobs_archive` (the five terminal statuses by default, or any of the eight when
+filtered). It pages 50 rows at a time in newest-first history order and shows a
+summary bar with total count, per-status counts, and success rate (`succeeded`
+over `succeeded`, `failed`, `crashed`, and `abandoned`, excluding `cancelled`).
+Above 1,000 matching rows, the summary counts the newest 1,000 rows in the same
+two-tier history order (reading one extra sentinel row to detect overflow),
+renders `1,000+` with the scope label `Latest 1,000 matching jobs (history
+order)`, and labels the rate card `Success rate (latest 1,000)`. At or below
+1,000 matches, every count and the success rate are exact.
+
+The history page's row read, recent-window summary, and optional error-class
+facet each run in their own `READ ONLY` transaction with a transaction-local
+`statement_timeout = '2000ms'` on one connection checkout under a 6 s aggregate
+deadline. A statement or aggregate overrun answers `503` with `Retry-After: 5`,
+ordinary SQL errors stay `500`, and a facet read that fails or times out
+degrades to no suggestions rather than failing the page. `GET
+/admin/api/history/stats` runs its exact aggregate in a `READ ONLY` transaction
+with `statement_timeout = '2000ms'` inside a 2.5 s deadline, answering `503
+{"detail": "postgres_timeout"}` with `Retry-After: 5` on timeout.
+
+`GET /admin/jobs/count` returns the same total the jobs page header shows.
 
 ### Insights
 

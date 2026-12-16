@@ -43,7 +43,7 @@ if TYPE_CHECKING:
     import asyncpg
     from asyncpg.pool import PoolConnectionProxy
 
-__all__ = ["PAGE_READ_DEADLINE_S", "BoundedReader", "bounded_reads"]
+__all__ = ["PAGE_READ_DEADLINE_S", "SINGLE_READ_DEADLINE_S", "BoundedReader", "bounded_reads"]
 
 logger = get_logger(__name__)
 
@@ -55,9 +55,14 @@ _STATEMENT_TIMEOUT: str = "2000ms"
 
 #: Aggregate deadline across one page's whole read sequence. Sized for several
 #: sequential statements at their individual 2 s bound, so a wedged connection
-#: cannot hold a pooled checkout indefinitely. A single-read endpoint passes its
-#: own tighter budget.
+#: cannot hold a pooled checkout indefinitely. An endpoint whose sequence is a
+#: single statement passes :data:`SINGLE_READ_DEADLINE_S` instead.
 PAGE_READ_DEADLINE_S: float = 6.0
+
+#: Aggregate deadline for an endpoint whose read sequence is a single statement.
+#: One statement is already capped at 2 s by its own bound, so this leaves
+#: headroom for cancellation and timeout reporting after it.
+SINGLE_READ_DEADLINE_S: float = 2.5
 
 _SET_STATEMENT_TIMEOUT: str = "SELECT set_config('statement_timeout', $1, true)"
 

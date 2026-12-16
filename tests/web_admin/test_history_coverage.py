@@ -6,14 +6,16 @@ the admin factory's auto-discovery path ``create_router`` already walks
 arrive with the router).
 
 A configurable stub pool/connection drives the cursor-pagination and summary
-branches that the default empty ``StubPool`` cannot reach, and the
-``error_class`` triage section seeds real PostgreSQL through the module's own
-fixtures so the exact filter, the metrics bar, the facet and the page turns are
-verified against the UNION of both tables and the real FastAPI router.
+branches that the default empty ``StubPool`` cannot reach, and the real-PostgreSQL
+sections seed through the module's own fixtures so the exact filter, the metrics
+bar, the facet, the page turns, the recent-window summary and the bounded reads
+are verified against the UNION of both tables and the real FastAPI router.
 """
 
 import json
 import re
+import time
+from collections import Counter
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -38,17 +40,20 @@ from fastapi.testclient import TestClient
 from taskq._ids import new_uuid
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin import history as history_module
 from taskq.web.admin._constants import (
+    _ALL_STATUSES,  # pyright: ignore[reportPrivateUsage]  # Why: the status cards are rendered from the shared closed set, so a count assertion reads the same set the page does.
     _PAGE_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the seed is one page over the production page size, so a page turn is exercised rather than asserted twice.
 )
 from taskq.web.admin.history import (
     _CURSOR_NULL_SENTINEL,
     _ERROR_CLASS_FACET_LIMIT,  # pyright: ignore[reportPrivateUsage]  # Why: the facet's documented bound is the contract the page must hold to.
+    _SUMMARY_WINDOW,  # pyright: ignore[reportPrivateUsage]  # Why: the boundary rows are built from the window the page counts.
     _compute_success_rate,
     _ErrorClassFacetMemo,  # pyright: ignore[reportPrivateUsage]  # Why: the memo's window, key and bound are the behaviours under test.
 )
 
-from . import ServedPage, StubRecord, _StubPool, bounded
+from . import ServedPage, StubRecord, StubTransaction, _StubPool, bounded
 from ._fixtures import admin_app, admin_client
 
 # ── Configurable stub pool/connection ───────────────────────────────────
@@ -58,10 +63,24 @@ pytestmark = [pytest.mark.fastapi]
 
 
 class _FetchConn:
-    """Connection returning preset ``fetch`` results in call order."""
+    """Connection returning preset ``fetch`` results in call order.
+
+    Reads arrive through the bounded-read contract, so every statement opens
+    its own ``READ ONLY`` transaction prefixed by a transaction-local
+    ``statement_timeout``. The double accepts that setup and records each
+    transaction's flags.
+    """
 
     def __init__(self, fetch_results: list[list[StubRecord]]) -> None:
         self._results: list[list[StubRecord]] = list(fetch_results)
+        self.transactions: list[StubTransaction] = []
+
+    def transaction(
+        self, *, readonly: bool = False, isolation: str | None = None
+    ) -> StubTransaction:
+        transaction = StubTransaction(readonly=readonly, isolation=isolation)
+        self.transactions.append(transaction)
+        return transaction
 
     async def fetch(self, query: str, *args: object) -> list[StubRecord]:
         if self._results:
@@ -132,6 +151,18 @@ def _history_job_row(
     )
 
 
+def _summary_window_rows(status: str, count: int) -> list[StubRecord]:
+    """*count* matching rows of one status, as the recent-window summary answers them.
+
+    The summary read returns the recent rows themselves (one per matching job,
+    in the page's own order), never per-status counts: that is what lets the
+    page count the same first 1,000 rows the table serves.
+    """
+    return [
+        StubRecord(status=status, finished_at=None, created_at=None, id=None) for _ in range(count)
+    ]
+
+
 # ── Route discovery ─────────────────────────────────────────────────────
 
 
@@ -157,7 +188,7 @@ def test_history_page_returns_html(
     response = client.get("/history")  # pyright: ignore[reportUnknownMemberType]
     assert response.status_code == 200  # pyright: ignore[reportUnknownMemberType]
     assert "text/html" in response.headers.get("content-type", "")  # pyright: ignore[reportUnknownMemberType]
-    assert "No completed jobs found" in response.text  # pyright: ignore[reportUnknownMemberType]
+    assert "No jobs found" in response.text  # pyright: ignore[reportUnknownMemberType]
 
 
 # ── GET /history: status filtering ──────────────────────────────────────
@@ -500,7 +531,7 @@ def test_history_pagination_has_next_when_over_page_size(
         )
         for i in range(_PAGE_SIZE + 1)
     ]
-    summary = [StubRecord(status="succeeded", cnt=_PAGE_SIZE + 1)]
+    summary = _summary_window_rows("succeeded", _PAGE_SIZE + 1)
     conn = _FetchConn(fetch_results=[rows, summary])
     client = _build_history_app(_FetchPool(conn), monkeypatch)
     response = client.get("/history?status=succeeded")  # pyright: ignore[reportUnknownMemberType]
@@ -516,7 +547,7 @@ def test_history_no_next_link_when_page_not_full(
 ) -> None:
     """Fewer rows than _PAGE_SIZE omits the next-page link."""
     rows = [_history_job_row() for _ in range(3)]
-    summary = [StubRecord(status="succeeded", cnt=3)]
+    summary = _summary_window_rows("succeeded", 3)
     conn = _FetchConn(fetch_results=[rows, summary])
     client = _build_history_app(_FetchPool(conn), monkeypatch)
     response = client.get("/history?status=succeeded")  # pyright: ignore[reportUnknownMemberType]
@@ -554,7 +585,7 @@ def test_history_next_cursor_uses_null_sentinel_for_null_finished_at(
             finished_at=datetime(2025, 1, 1, 11, 0, 0, tzinfo=UTC),
         )
     )
-    summary = [StubRecord(status="succeeded", cnt=_PAGE_SIZE + 1)]
+    summary = _summary_window_rows("succeeded", _PAGE_SIZE + 1)
     conn = _FetchConn(fetch_results=[rows, summary])
     client = _build_history_app(_FetchPool(conn), monkeypatch)
     response = client.get("/history?status=succeeded")  # pyright: ignore[reportUnknownMemberType]
@@ -564,37 +595,44 @@ def test_history_next_cursor_uses_null_sentinel_for_null_finished_at(
     assert _CURSOR_NULL_SENTINEL in text
 
 
-# ── GET /history: total_display formatting ──────────────────────────────
+# ── GET /history: the recent-window summary's cap ──────────────────────
 
 
-def test_history_total_display_shows_plus_when_over_cap(
+def test_history_summary_counts_the_window_and_says_so_when_it_is_cut(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Summary count >= _COUNT_CAP renders the '1000+' form."""
+    """1,001 matching rows render the capped total, the scope label, and the
+    status cards computed over the first 1,000 rows only."""
     from taskq.web.admin.history import (
-        _COUNT_CAP,  # pyright: ignore[reportPrivateUsage]  # Why: need cap value to build an over-cap summary.
+        _SUMMARY_LIMIT,  # pyright: ignore[reportPrivateUsage]  # Why: the sentinel row count is what the cap detects.
     )
 
-    summary = [StubRecord(status="succeeded", cnt=_COUNT_CAP)]
-    conn = _FetchConn(fetch_results=[[], summary])
-    client = _build_history_app(_FetchPool(conn), monkeypatch)
-    response = client.get("/history")  # pyright: ignore[reportUnknownMemberType]
-    assert response.status_code == 200  # pyright: ignore[reportUnknownMemberType]
-    assert "1,000+" in response.text  # pyright: ignore[reportUnknownMemberType]
-
-
-def test_history_total_display_plain_when_under_cap(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Summary count below _COUNT_CAP renders the plain comma form."""
-    summary = [StubRecord(status="succeeded", cnt=7), StubRecord(status="failed", cnt=3)]
+    summary = _summary_window_rows("succeeded", _SUMMARY_LIMIT)
     conn = _FetchConn(fetch_results=[[], summary])
     client = _build_history_app(_FetchPool(conn), monkeypatch)
     response = client.get("/history")  # pyright: ignore[reportUnknownMemberType]
     assert response.status_code == 200  # pyright: ignore[reportUnknownMemberType]
     text = response.text  # pyright: ignore[reportUnknownMemberType]
-    assert "10" in text  # total shown = 10
+    assert "1,000+" in text
+    assert "Latest 1,000 matching jobs (history order)" in text
+    assert "Success rate (latest 1,000)" in text
+    assert "finished jobs" not in text
+
+
+def test_history_summary_is_exact_when_nothing_was_cut(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A result set inside the window renders exact counts and no capped caveat."""
+    summary = [*_summary_window_rows("succeeded", 7), *_summary_window_rows("failed", 3)]
+    conn = _FetchConn(fetch_results=[[], summary])
+    client = _build_history_app(_FetchPool(conn), monkeypatch)
+    response = client.get("/history")  # pyright: ignore[reportUnknownMemberType]
+    assert response.status_code == 200  # pyright: ignore[reportUnknownMemberType]
+    text = response.text  # pyright: ignore[reportUnknownMemberType]
+    assert '<dd class="text-lg font-semibold tabular-nums">10</dd>' in text
     assert "1,000+" not in text
+    assert "Latest 1,000 matching jobs" not in text
+    assert "Success Rate" in text
 
 
 # ── GET /api/history/stats ──────────────────────────────────────────────
@@ -692,6 +730,10 @@ class TestComputeSuccessRate:
         # pending is not terminal, so only succeeded counts in the denominator.
         assert _compute_success_rate({"pending": 5, "succeeded": 5}) == 100.0
 
+    def test_excludes_cancelled_jobs_from_the_denominator(self) -> None:
+        assert _compute_success_rate({"succeeded": 5, "cancelled": 5}) == 100.0
+        assert _compute_success_rate({"cancelled": 5}) is None
+
     def test_includes_crashed_and_abandoned(self) -> None:
         result = _compute_success_rate({"succeeded": 5, "crashed": 2, "abandoned": 3})
         assert result == 50.0
@@ -717,7 +759,7 @@ def test_history_marks_max_attempts_inert_for_indefinite_retry(
             retry_kind="indefinite",
         )
     ]
-    summary = [StubRecord(status="failed", cnt=1)]
+    summary = _summary_window_rows("failed", 1)
     conn = _FetchConn(fetch_results=[rows, summary])
     client = _build_history_app(_FetchPool(conn), monkeypatch)
 
@@ -745,7 +787,7 @@ def test_history_renders_the_ceiling_for_bounded_kinds(
             retry_kind="transient",
         )
     ]
-    summary = [StubRecord(status="failed", cnt=1)]
+    summary = _summary_window_rows("failed", 1)
     conn = _FetchConn(fetch_results=[rows, summary])
     client = _build_history_app(_FetchPool(conn), monkeypatch)
 
@@ -902,6 +944,8 @@ class _SeededJob:
     error_class: str | None
     finished_at: datetime
     archived: bool
+    actor: str = "send_email"
+    queue: str = "default"
 
 
 def _history_seed_plan() -> list[_SeededJob]:
@@ -951,9 +995,19 @@ async def _seed_history_jobs(conn: asyncpg.Connection, schema: str, plan: list[_
                     id, actor, queue, payload, max_attempts, retry_kind, status,
                     attempt, metadata, created_at, scheduled_at, started_at,
                     finished_at, error_class)
-                VALUES ($1, 'send_email', 'default', '{{}}'::jsonb, 3, 'transient',
-                    $2, 1, '{{}}'::jsonb, $3, $3, $3, $3, $4)""",
-            [(job.job_id, job.status, job.finished_at, job.error_class) for job in live],
+                VALUES ($1, $2, $3, '{{}}'::jsonb, 3, 'transient',
+                    $4, 1, '{{}}'::jsonb, $5, $5, $5, $5, $6)""",
+            [
+                (
+                    job.job_id,
+                    job.actor,
+                    job.queue,
+                    job.status,
+                    job.finished_at,
+                    job.error_class,
+                )
+                for job in live
+            ],
         )
     if archived:
         await conn.executemany(
@@ -961,11 +1015,13 @@ async def _seed_history_jobs(conn: asyncpg.Connection, schema: str, plan: list[_
                     id, actor, queue, payload, max_attempts, retry_kind, status,
                     attempt, metadata, created_at, scheduled_at, started_at,
                     finished_at, archived_at, expire_at, error_class)
-                VALUES ($1, 'send_email', 'default', '{{}}'::jsonb, 3, 'transient',
-                    $2, 1, '{{}}'::jsonb, $3, $3, $3, $3, $4, $5, $6)""",
+                VALUES ($1, $2, $3, '{{}}'::jsonb, 3, 'transient',
+                    $4, 1, '{{}}'::jsonb, $5, $5, $5, $5, $6, $7, $8)""",
             [
                 (
                     job.job_id,
+                    job.actor,
+                    job.queue,
                     job.status,
                     job.finished_at,
                     job.finished_at + timedelta(days=1),
@@ -1329,7 +1385,7 @@ async def test_history_facet_is_read_once_per_cache_window(
     second = _read_history_page(await _get_history(app, "/history"))
 
     facet_reads = [sql for sql in recording.statements if "SELECT DISTINCT error_class" in sql]
-    list_reads = [sql for sql in recording.statements if sql.startswith("SELECT * FROM (")]
+    list_reads = [sql for sql in recording.statements if "SELECT id, actor, queue, status" in sql]
     assert len(facet_reads) == 1, f"the facet was re-read inside its window: {facet_reads}"
     assert len(list_reads) == 2, f"the page stopped reading its rows: {list_reads}"
     assert first.facet_options == second.facet_options == expected_classes
@@ -1364,6 +1420,10 @@ async def test_history_facet_cache_is_isolated_between_router_instances(
     [
         pytest.param(asyncpg.PostgresError("facet read failed"), id="sql-error"),
         pytest.param(asyncpg.InterfaceError("connection is closed"), id="connection-loss"),
+        pytest.param(
+            asyncpg.QueryCanceledError("canceling statement due to statement timeout"),
+            id="statement-timeout",
+        ),
     ],
 )
 async def test_history_facet_failure_degrades_without_poisoning_the_cache(
@@ -1376,8 +1436,9 @@ async def test_history_facet_failure_degrades_without_poisoning_the_cache(
     """A failed facet read leaves the operator a working page (the exact-class
     filter still filters) and is logged; a failure is never cached as an empty
     answer, so the next render retries instead of serving no suggestions for
-    the window. Connection loss on this optional third read must degrade the
-    same way as a SQL error, not turn the otherwise-readable page into a 503."""
+    the window. Connection loss and a statement-level timeout on this optional
+    third read must degrade the same way as a SQL error, not turn the
+    otherwise-readable page into a 503."""
     schema = module_pg_schema.schema_name
     await _seed_history_jobs(clean_pg_conn, schema, _history_seed_plan())
     failing = _FacetFailingPool(module_pg_pool, facet_failure)
@@ -1484,3 +1545,439 @@ class TestErrorClassFacetMemo:
         assert memo.fresh(bounded(first), "taskq") is None
         assert memo.fresh(bounded(second), "taskq") == ("B",)
         assert memo.fresh(bounded(third), "taskq") == ("C",)
+
+
+# ── The recent-window summary, on real PostgreSQL ───────────────────────
+#
+# The cards used to count a bare LIMIT 1001 over an unordered UNION ALL: past
+# 1,000 archived rows the limit filled from arbitrary archive pages, so the
+# newest live failures vanished from the cards and the success rate, and row
+# 1,001 was counted as though it were inside the window. These regressions seed
+# real rows and read the served page: the cards describe exactly the table's
+# first 1,000 matching rows in the walk's own order, row 1,001 only says the
+# window was cut, and both reads answer to the shared bounded-read contract.
+
+_WINDOW_BASE = datetime(2026, 9, 21, 9, 0, tzinfo=UTC)
+
+#: The per-statement bound the admin's bounded-read contract applies, so a
+#: lock-cancelled read can be told apart from an outer-deadline overrun.
+_STATEMENT_TIMEOUT_S = 2.0
+
+
+def _status_cards(page: _HistoryPage) -> dict[str, int]:
+    """The per-status cards the page rendered, as counts."""
+    return {
+        status: int(page.metrics[status])
+        for status in sorted(_ALL_STATUSES)
+        if status in page.metrics
+    }
+
+
+def _success_rate_label(*, capped: bool) -> str:
+    """The success-rate card's heading inside and beside the window."""
+    return "Success rate (latest 1,000)" if capped else "Success Rate"
+
+
+def _window_plan(count: int, *, oldest_status: str = "succeeded") -> list[_SeededJob]:
+    """*count* matching rows with distinct finish times, alternating tables.
+
+    Finish times grow with the index, so index 0 is the oldest row and the last
+    index the newest. Alternating the two tables leaves the outer merge, not
+    either tier's own limit, deciding the served order, and gives the oldest
+    row (the first to fall out of the window) an observable status of its own.
+    """
+    return [
+        _SeededJob(
+            new_uuid(),
+            oldest_status if index == 0 else "succeeded",
+            None,
+            _WINDOW_BASE + timedelta(seconds=index),
+            archived=index % 2 == 0,
+        )
+        for index in range(count)
+    ]
+
+
+async def _seed_unfinished_live_job(
+    conn: asyncpg.Connection, schema: str, job_id: UUID, *, created_at: datetime
+) -> None:
+    """One live, not-yet-terminal row: it has no ``finished_at`` to sort on."""
+    await conn.execute(
+        f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, max_attempts, retry_kind, status,
+                attempt, metadata, created_at, scheduled_at)
+            VALUES ($1, 'send_email', 'default', '{{}}'::jsonb, 3, 'transient',
+                'running', 1, '{{}}'::jsonb, $2, $2)""",
+        job_id,
+        created_at,
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("count", [999, 1_000, 1_001])
+async def test_history_summary_counts_the_exact_recent_window(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    count: int,
+) -> None:
+    """999 and 1,000 render exact totals; 1,001 caps the window and drops row
+    1,001 from every number the cards show.
+
+    The oldest row is the only failure, so a summary that counted row 1,001 (or
+    a different 1,000 than the table serves first) would show a failure card and
+    a success rate below 100% at the boundary.
+    """
+    schema = module_pg_schema.schema_name
+    await _seed_history_jobs(clean_pg_conn, schema, _window_plan(count, oldest_status="failed"))
+
+    html = await _get_history(admin_app(module_pg_pool, schema), "/history")
+    page = _read_history_page(html)
+
+    capped = count > _SUMMARY_WINDOW
+    window_size = min(count, _SUMMARY_WINDOW)
+    failed_in_window = 1 if count <= _SUMMARY_WINDOW else 0
+    succeeded_in_window = window_size - failed_in_window
+    expected_cards = {"succeeded": succeeded_in_window}
+    if failed_in_window:
+        expected_cards["failed"] = failed_in_window
+
+    assert page.metrics["Total"] == (f"{window_size:,}+" if capped else f"{window_size:,}")
+    assert _status_cards(page) == expected_cards, (
+        "the cards must count exactly the first 1,000 rows in history order"
+    )
+    assert page.metrics[_success_rate_label(capped=capped)] == (
+        f"{round(succeeded_in_window / window_size * 100, 1)}%"
+    )
+    if capped:
+        assert "Latest 1,000 matching jobs (history order)" in html
+    else:
+        assert "Latest 1,000 matching jobs" not in html, "an exact answer must not cry wolf"
+    assert "finished jobs" not in html
+
+
+@pytest.mark.integration
+async def test_history_summary_counts_newer_live_failures_over_a_large_archive(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Live failures newer than a >1,000-row archive lead the cards and the
+    success rate, exactly as they lead the table.
+
+    An unordered LIMIT over the union filled itself from the archive pages and
+    dropped these rows entirely: the page showed a 100% success rate while the
+    newest two jobs had failed. A status-filtered render over the same corpus
+    also proves the selective predicate runs before either tier's limit.
+    """
+    schema = module_pg_schema.schema_name
+    archive = [
+        _SeededJob(new_uuid(), "succeeded", None, _WINDOW_BASE + timedelta(seconds=index), True)
+        for index in range(1_050)
+    ]
+    live = [
+        _SeededJob(
+            new_uuid(), "failed", None, _WINDOW_BASE + timedelta(days=1, seconds=index), False
+        )
+        for index in range(2)
+    ]
+    await _seed_history_jobs(clean_pg_conn, schema, [*archive, *live])
+    app = admin_app(module_pg_pool, schema)
+
+    html = await _get_history(app, "/history")
+    page = _read_history_page(html)
+
+    assert page.row_ids[:2] == [str(job.job_id) for job in reversed(live)], (
+        "the two live failures are the newest rows, so the table serves them first"
+    )
+    assert page.metrics["Total"] == "1,000+"
+    assert _status_cards(page) == {"succeeded": 998, "failed": 2}
+    assert page.metrics["Success rate (latest 1,000)"] == "99.8%"
+    assert "Latest 1,000 matching jobs (history order)" in html
+
+    filtered = _read_history_page(await _get_history(app, "/history?status=failed"))
+    assert filtered.metrics["Total"] == "2"
+    assert _status_cards(filtered) == {"failed": 2}
+    assert filtered.metrics["Success Rate"] == "0.0%"
+
+
+@pytest.mark.integration
+async def test_history_summary_and_list_agree_on_ties_and_unfinished_rows(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Rows tied on ``finished_at``/``created_at`` are ordered (and counted) by
+    ``id DESC``, and a non-terminal row with no ``finished_at`` sorts to the top
+    of the walk's COALESCE ceiling, where the cards count it too."""
+    schema = module_pg_schema.schema_name
+    tied_time = _WINDOW_BASE
+    tied = [
+        _SeededJob(UUID(f"00000000-0000-0000-0000-{index:012d}"), "failed", None, tied_time, False)
+        for index in (1, 2, 3)
+    ]
+    running_id = UUID("00000000-0000-0000-0000-0000000000ff")
+    await _seed_history_jobs(clean_pg_conn, schema, tied)
+    await _seed_unfinished_live_job(clean_pg_conn, schema, running_id, created_at=tied_time)
+
+    html = await _get_history(
+        admin_app(module_pg_pool, schema), "/history?status=failed&status=running"
+    )
+    page = _read_history_page(html)
+
+    assert page.row_ids == [
+        str(running_id),
+        *(str(job.job_id) for job in reversed(tied)),
+    ], "a null finished_at leads the COALESCE order, and equal tuples fall back to id DESC"
+    assert page.metrics["Total"] == "4"
+    assert _status_cards(page) == {"failed": 3, "running": 1}
+
+
+def _filter_matrix_plan() -> list[_SeededJob]:
+    """A corpus where every filter cuts a different, overlapping population.
+
+    Classes, queues and actors overlap on purpose (``digest`` is a substring of
+    two actor names, one class spans both tables, one status spans both), so a
+    predicate that leaked between the summary and the list, or between the two
+    union branches, changes a count.
+    """
+    plan: list[_SeededJob] = []
+
+    def add(
+        count: int,
+        *,
+        status: str,
+        actor: str,
+        queue: str,
+        error_class: str | None,
+        archived: bool,
+    ) -> None:
+        for _ in range(count):
+            plan.append(
+                _SeededJob(
+                    new_uuid(),
+                    status,
+                    error_class,
+                    _WINDOW_BASE + timedelta(minutes=len(plan)),
+                    archived,
+                    actor=actor,
+                    queue=queue,
+                )
+            )
+
+    add(
+        4,
+        status="succeeded",
+        actor="send_email_digest",
+        queue="default",
+        error_class=None,
+        archived=True,
+    )
+    add(
+        3,
+        status="failed",
+        actor="send_alerts",
+        queue="digest",
+        error_class="ValueError",
+        archived=True,
+    )
+    add(
+        2,
+        status="failed",
+        actor="send_email_digest",
+        queue="default",
+        error_class="TimeoutError",
+        archived=False,
+    )
+    add(
+        1,
+        status="crashed",
+        actor="send_digests",
+        queue="digest",
+        error_class="ValueError",
+        archived=False,
+    )
+    add(
+        1,
+        status="cancelled",
+        actor="cleanup",
+        queue="default",
+        error_class=None,
+        archived=False,
+    )
+    return plan
+
+
+_FILTER_MATRIX_CASES: dict[str, tuple[str, Callable[[_SeededJob], bool]]] = {
+    "unfiltered": ("", lambda job: True),
+    "status": ("status=failed", lambda job: job.status == "failed"),
+    "queue": ("queue=digest", lambda job: job.queue == "digest"),
+    "error-class": ("error_class=ValueError", lambda job: job.error_class == "ValueError"),
+    "actor-substring": ("actor=digest", lambda job: "digest" in job.actor),
+}
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("query", "matches"),
+    list(_FILTER_MATRIX_CASES.values()),
+    ids=list(_FILTER_MATRIX_CASES),
+)
+async def test_history_summary_agrees_with_the_rows_every_filter_serves(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    query: str,
+    matches: Callable[[_SeededJob], bool],
+) -> None:
+    """For each filter the cards count exactly the rows the table lists: the
+    same predicates, on both union branches, for the rows and the metrics."""
+    schema = module_pg_schema.schema_name
+    plan = _filter_matrix_plan()
+    await _seed_history_jobs(clean_pg_conn, schema, plan)
+    matching = [job for job in plan if matches(job)]
+    expected = Counter(job.status for job in matching)
+
+    page = _read_history_page(
+        await _get_history(admin_app(module_pg_pool, schema), f"/history?{query}")
+    )
+
+    assert set(page.row_ids) == {str(job.job_id) for job in matching}
+    assert _status_cards(page) == dict(expected)
+    assert page.metrics["Total"] == f"{len(matching):,}"
+
+
+@pytest.mark.integration
+async def test_history_summary_of_a_no_match_filter_counts_nothing(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A filter that matches no row renders a zero total and the empty state,
+    never an unqualified count left over from the unfiltered page."""
+    html = await _get_history(
+        admin_app(module_pg_pool, module_pg_schema.schema_name), "/history?queue=absent"
+    )
+    page = _read_history_page(html)
+
+    assert page.metrics["Total"] == "0"
+    assert _status_cards(page) == {}
+    assert "No jobs found matching the current filters." in html
+
+
+# ── Bounded reads on /history and /api/history/stats ────────────────────
+
+
+@pytest.mark.integration
+async def test_a_lock_canceled_history_read_answers_the_timeout_surface(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+    structlog_capture: list[Any],
+) -> None:
+    """A read blocked past its transaction-local 2 s bound answers the timeout
+    surface on both routes, and the pooled connection keeps no session bound.
+
+    A second session holds ``jobs`` under an ACCESS EXCLUSIVE lock, so only the
+    per-statement ``statement_timeout`` can end either read. A leaked bound (a
+    session-wide ``SET`` instead of the transaction-local one) would then break
+    every later request on that connection.
+    """
+    schema = module_pg_schema.schema_name
+    await _seed_history_jobs(
+        clean_pg_conn, schema, [_SeededJob(new_uuid(), "failed", None, _WINDOW_BASE, False)]
+    )
+    # One physical session makes the post-timeout GUC check exact: a larger pool
+    # could answer it through a connection the request never used.
+    pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
+    try:
+        async with pool.acquire() as conn:
+            session_bound = await conn.fetchval("SHOW statement_timeout")
+
+        locker = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            await locker.execute("BEGIN")
+            await locker.execute(f'LOCK TABLE "{schema}".jobs IN ACCESS EXCLUSIVE MODE')
+
+            started = time.monotonic()
+            async with admin_client(admin_app(pool, schema)) as client:
+                page = await client.get(
+                    "/history", headers={"accept": "text/html,application/xhtml+xml"}
+                )
+                stats = await client.get("/api/history/stats")
+            elapsed = time.monotonic() - started
+
+            assert page.status_code == 503, (
+                f"a stalled read must answer the timeout 503, not render: {page.status_code}"
+            )
+            assert page.headers["retry-after"] == "5"
+            assert "The database query timed out" in page.text
+            assert stats.status_code == 503
+            assert stats.headers["retry-after"] == "5"
+            assert stats.json() == {"detail": "postgres_timeout"}
+            assert elapsed >= 2 * _STATEMENT_TIMEOUT_S, (
+                "each route must have been ended by its own statement bound "
+                f"(elapsed {elapsed:.1f}s)"
+            )
+            assert not [e for e in structlog_capture if e.get("event") == "admin-read-timeout"], (
+                "the statement bound, not the outer deadline, must end these reads"
+            )
+        finally:
+            await locker.execute("ROLLBACK")
+            await locker.close()
+
+        async with pool.acquire() as conn:
+            assert await conn.fetchval("SHOW statement_timeout") == session_bound, (
+                "SET LOCAL must end with its transaction, never become the session's bound"
+            )
+
+        async with admin_client(admin_app(pool, schema)) as client:
+            recovered = await client.get("/history")
+            recovered_stats = await client.get("/api/history/stats")
+        assert recovered.status_code == 200
+        assert recovered_stats.status_code == 200
+        assert recovered_stats.json()["actors"], "the next request must read the seeded job"
+    finally:
+        await pool.close()
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("path", ["/history", "/api/history/stats"])
+async def test_an_outer_deadline_overrun_answers_503_and_the_next_request_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    structlog_capture: list[Any],
+    path: str,
+) -> None:
+    """A zero aggregate deadline answers the timeout envelope on the page and
+    the machine route, and the next request (deadline restored) reads normally.
+
+    A deadline nothing can meet is cancelled at the first suspension point, so
+    the route must fail as a timeout rather than as a half-read document.
+    """
+    schema = module_pg_schema.schema_name
+    original_page_deadline = history_module.PAGE_READ_DEADLINE_S
+    original_single_deadline = history_module.SINGLE_READ_DEADLINE_S
+    monkeypatch.setattr(history_module, "PAGE_READ_DEADLINE_S", 0.0)
+    monkeypatch.setattr(history_module, "SINGLE_READ_DEADLINE_S", 0.0)
+
+    async with admin_client(admin_app(module_pg_pool, schema)) as client:
+        overrun = await client.get(path, headers={"accept": "text/html,application/xhtml+xml"})
+    assert overrun.status_code == 503, overrun.text[:400]
+    assert overrun.headers["retry-after"] == "5"
+    if path.startswith("/api/"):
+        assert overrun.json() == {"detail": "postgres_timeout"}
+    else:
+        assert "The database query timed out" in overrun.text
+
+    deadline_logs = [e for e in structlog_capture if e.get("event") == "admin-read-timeout"]
+    assert [entry["operation"] for entry in deadline_logs] == [
+        "history-stats" if path.startswith("/api/") else "history-page"
+    ]
+    assert deadline_logs[0]["deadline_s"] == 0.0
+    assert deadline_logs[0]["schema"] == schema
+
+    monkeypatch.setattr(history_module, "PAGE_READ_DEADLINE_S", original_page_deadline)
+    monkeypatch.setattr(history_module, "SINGLE_READ_DEADLINE_S", original_single_deadline)
+    async with admin_client(admin_app(module_pg_pool, schema)) as client:
+        recovered = await client.get(path)
+    assert recovered.status_code == 200, recovered.text[:400]

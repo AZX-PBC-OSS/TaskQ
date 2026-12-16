@@ -43,6 +43,7 @@ __all__ = [
     "StubRedisPipeline",
     "_stub_job_row",
     "bounded",
+    "is_bounded_read_setup",
     "revision_memo",
     "script_progress_state",
 ]
@@ -105,6 +106,22 @@ class ServedPage(HTMLParser):
         """One island's text, or a failure naming the island the page owes."""
         assert island_id in self.islands, f"the page must render the #{island_id} JSON island"
         return self.islands[island_id]
+
+
+def is_bounded_read_setup(query: str) -> bool:
+    """Whether *query* is the bounded-read contract's per-statement setup.
+
+    Every admin read opens its own transaction with a transaction-local
+    ``statement_timeout``. That statement is setup, not a mutation, so a double
+    that counts statements as mutations, or answers a scripted mutation result,
+    must not spend either on it. The statement is the contract's own, imported
+    rather than copied, so a change there cannot silently stop matching.
+    """
+    from taskq.web.admin._bounded_read import (
+        _SET_STATEMENT_TIMEOUT,  # pyright: ignore[reportPrivateUsage]  # Why: matching the contract's own statement keeps both ends in step; a copied literal would drift.
+    )
+
+    return query.strip() == _SET_STATEMENT_TIMEOUT
 
 
 def bounded(pool: Any) -> Any:
@@ -324,8 +341,9 @@ RENDER_ONLY_SCRIPTS: dict[str, object] = {
     "SELECT id, actor, queue, status, finished_at, created_at, started_at": [],
     # history page: the bounded error-class facet (the filter's suggestions)
     "SELECT DISTINCT error_class FROM": [],
-    # history page: the per-status summary (a row per status)
-    "SELECT status, count(*) AS cnt": [],
+    # history page: the per-status summary over the recent window (its narrow
+    # projection is the ordering tuple plus the status the cards count)
+    "SELECT status, finished_at, created_at, id": [],
     # batch detail: the member listing
     "SELECT id, queue, actor, status, scheduled_at, attempt, max_attempts": [],
     # reservations page: the slot listing

@@ -33,7 +33,7 @@ from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin._audit import ANONYMOUS_SUBJECT, principal_subject
 from taskq.web.admin.auth import IdentityClaims
 
-from . import StubBackend, StubConnection, StubRecord, _stub_job_row
+from . import StubBackend, StubConnection, StubRecord, _stub_job_row, is_bounded_read_setup
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -93,6 +93,11 @@ class _RecordingConnection(StubConnection):
         return super().transaction(**kwargs)
 
     async def execute(self, query: str, *args: object) -> str:
+        if is_bounded_read_setup(query):
+            # A page read's per-statement timeout is setup, never a mutation:
+            # counting it would make "the refused path wrote nothing" fail on
+            # the CSRF-minting page load that preceded the refusal.
+            return "SELECT 1"
         self.execute_calls.append((query, args))
         return "UPDATE 1"
 
