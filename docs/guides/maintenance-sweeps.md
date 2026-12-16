@@ -29,6 +29,7 @@ For alert response, see [Runbooks](runbooks.md). For the setting rows, see
 | idle keyed rows | deletes keyed reservation and rate-limit rows idle past `TASKQ_KEYED_ROW_RECLAIM_PERIOD` | every sweep interval; `0` disables | one 256-row batch per table per tick |
 | keyed and partition eviction | evicts each worker's own idle keyed entries and drains reservation reclaim sets | every sweep interval, on every worker | bounded by the keyed guardrails |
 | prune and archive expiry | moves terminal jobs to `jobs_archive`, then deletes old archive rows | daily by default (03:00 and 04:00 UTC) | `TASKQ_PRUNE_BATCH_SIZE` (10000) |
+| batch prune (`batch_prune`) | deletes completed batches past retention with no remaining member jobs | daily, right after job prune | 1000-row batches (`DEFAULT_CHUNK_SIZE`) |
 | dead-letter prune | deletes closed episodes past `TASKQ_DLQ_CLOSED_RETENTION_PERIOD` | every sweep interval; `0` disables | `TASKQ_PRUNE_BATCH_SIZE`, drained |
 | cron tick | fires due schedules | every 1 s | `TASKQ_CRON_TICK_LIMIT` schedules |
 | bulk cancel and force deregistration | on-demand client operations | on call | `event_writer_batch_size` per batch, drained |
@@ -127,8 +128,10 @@ margin.
 
 Three consecutive aborted batches within `TASKQ_SWEEP_BREAKER_WINDOW_SECS`
 (600 s) latch the sweep to a reduced batch size:
-`max(1, event_writer_batch_size / TASKQ_EVENT_WRITER_REDUCED_BATCH_DIVISOR)`.
-The default divisor is 4.
+`max(1, <configured batch size> // TASKQ_EVENT_WRITER_REDUCED_BATCH_DIVISOR)`,
+where the configured batch size is each sweep arm's own (`prune_batch_size`
+for the prune family, `event_retention_batch_size` for the retention sweep,
+`event_writer_batch_size` for the rest). The default divisor is 4.
 
 A success between failures resets the count. A latched breaker never unlatches
 for the rest of the process lifetime. A timeout from a brief lock pile-up is
@@ -175,12 +178,16 @@ instead of stretching it.
   reasons when a sweep has not succeeded within three of its intervals or is on
   the reduced tier. This does not turn readiness into `503`; it is an operator
   signal in the body.
-- A timed-out batch records duration but no row sample, because no rows
-  committed. Read row counts beside the timeout counter.
+- A timed-out batch records duration but no rows for that aborted batch. If a
+  multi-batch drain committed earlier batches, its row sample reports that
+  committed prefix; a failure before the first commit emits no row sample.
+  Read row counts beside the timeout counter.
 
-A process that has never completed a sweep reports `degraded: false` with
-"no sweep has completed yet". On demotion, the outgoing leader clears its
-sweep-health stamps so a follower does not inherit a frozen view.
+A fresh process with no sweep samples reports `degraded: false` with "no
+sweep has completed yet". If aborted batches latch the reduced tier before the
+first success, the batch-size reason still reports `degraded: true`. On
+demotion, the outgoing leader clears its sweep-health stamps so a follower does
+not inherit a frozen view.
 
 ## Multiple schemas in one database
 

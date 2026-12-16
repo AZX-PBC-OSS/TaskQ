@@ -25,6 +25,7 @@ Three pieces the review suites need and no other test provides:
 from __future__ import annotations
 
 import os
+import random
 import re
 import shutil
 import socket
@@ -51,38 +52,59 @@ PROBE_WORKFLOW = "probe_wf"
 _SCRUBBED_ENV_PREFIXES = ("OTEL_", "TASKQ_")
 
 
-#: The per-xdist-worker port partition: each worker's probes draw from
-#: its own 100-port band (gw0 -> 30000-30099, gw7 -> 30700-30799) —
-#: deterministic, collision-free by construction, clear of the ephemeral
-#: range and the well-known metrics ports.
+#: The per-process port partition: every probe of one pytest process
+#: draws from its own 100-port band (gw0 -> 30000-30099, gw7 ->
+#: 30700-30799, a process with no xdist worker name -> gw0's band) —
+#: clear of the OS ephemeral range (49152-65535, where every local
+#: outgoing connection draws) and of docker's randomly published
+#: container ports (32768-60999), so a reserved-but-not-yet-bound port
+#: cannot be stolen mid-window.
 _PROM_PORT_BASE = 30000
 _PROM_PORT_STRIDE = 100
 
+#: Slots this process has handed out and whose probe may still be
+#: waiting to bind them. Never re-handed: two of one process's
+#: reservations can be outstanding at once (the follower's port stays
+#: reserved for over a minute while the main worker's is already
+#: bound), and a re-handed slot would kill the later binder's exporter
+#: init with EADDRINUSE — a systematic 1/band flake per run.
+_RESERVED_PORTS: set[int] = set()
+
 
 def free_tcp_port() -> int:
-    """Reserve an ephemeral port by binding once and closing; the probe
-    subprocess re-binds it moments later. The old hard-coded 19464/19465
-    collided whenever pytest-xdist split the review module across two
-    workers - both workers' probes raced the same fixed port and the
-    loser died in OTEL exporter init (EADDRINUSE) - so every probe now
-    allocates its own port.
+    """Draw a bindable, unreserved probe port from this process's band.
 
-    The bind-and-close reservation is itself a race under heavy xdist
-    fan-out (two workers' bind-close windows can hand out the same
-    port; one probe's exporter binds it first, the other's boot dies
-    EADDRINUSE and its port fetches refuse). The deterministic
-    partition removes the race: each xdist worker's probes draw from
-    ITS own range (``gw<N>`` -> base + N * stride), so no two workers'
-    probes can collide regardless of timing; the bind-close still
-    dodges the host's unrelated listeners within the range."""
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        port = int(sock.getsockname()[1])
+    A bind-and-close reservation is a claim any other port consumer on
+    the box can steal while the port waits unbound for its subprocess:
+    the follower's port sits reserved for over a minute before the
+    follower binds it, and a draw from the OS ephemeral range is
+    exposed there to every local outgoing connection and to docker's
+    randomly published container ports — a stolen port kills the
+    follower's exporter bind (EADDRINUSE, a dead subprocess, a 45s
+    connection-refused poll). The band is clear of both ranges; each
+    drawn slot is verified bindable before it is handed out, so a
+    static listener inside the band rotates the draw; and a slot this
+    process already reserved is never re-handed while its probe may
+    still be waiting to bind it."""
     worker = os.environ.get("PYTEST_XDIST_WORKER", "")
-    if worker.startswith("gw"):
-        offset = int(worker[2:])
-        port = (_PROM_PORT_BASE + offset * _PROM_PORT_STRIDE) + (port % _PROM_PORT_STRIDE)
-    return port
+    offset = int(worker[2:]) if worker.startswith("gw") else 0
+    band_start = _PROM_PORT_BASE + offset * _PROM_PORT_STRIDE
+    for _ in range(_PROM_PORT_STRIDE):
+        candidate = band_start + random.randrange(_PROM_PORT_STRIDE)  # noqa: S311  # Why: a uniformly chosen slot in the band; port placement has no cryptographic property.
+        if candidate in _RESERVED_PORTS:
+            continue
+        try:
+            with socket.socket() as claim:
+                claim.bind(("127.0.0.1", candidate))
+        except OSError:
+            continue  # a listener holds this slot: rotate to another
+        _RESERVED_PORTS.add(candidate)
+        return candidate
+    raise RuntimeError(
+        f"the probe port band {band_start}-{band_start + _PROM_PORT_STRIDE - 1} is"
+        " exhausted: every slot is already reserved by this process or held"
+        " by another listener"
+    )
 
 
 def probe_env(**extra: str) -> dict[str, str]:
@@ -209,6 +231,7 @@ import signal
 import sys
 import urllib.error
 import urllib.request
+from collections.abc import Callable
 from datetime import timedelta
 
 PROBE_DIR = os.environ["PROBE_DIR"]
@@ -332,6 +355,7 @@ async def probe_progress_actor(payload: P, ctx: JobContext[P]) -> None:
 
 @actor(name="probe_uncancellable_actor", queue="probe_queue")
 async def probe_uncancellable_actor(payload: P, ctx: JobContext[P]) -> None:
+    _abandon_started.set()
     # The abandonment pathology: an actor that swallows cancellation for
     # ~10s (shield + catch-and-continue), so the operator cancel's two
     # grace periods both lapse while the attempt still holds the slot -
@@ -382,6 +406,7 @@ ACTORS = {
 #: the worker starts and read by the shape coroutine once the worker has
 #: claimed the job.
 _abandon_handle: "object | None" = None
+_abandon_started = asyncio.Event()
 
 
 async def _scrape_bridge() -> str:
@@ -412,31 +437,46 @@ async def _scrape_port() -> str:
     return await _fetch_port(METRICS_PORT)
 
 
-async def _poll_fetch_port(port: int, *, deadline_s: float = 45.0) -> str:
+async def _poll_fetch_port(
+    port: int,
+    *,
+    deadline_s: float = 45.0,
+    alive: Callable[[], bool] | None = None,
+) -> str:
     """Poll, don't knock once: the worker's boot (interpreter start, PG
     connect, the first election attempt) can outrun any fixed wait under
     co-tenancy — the lone connect gets Errno 111 and the missing file
     fails otherwise-green tests as PROBE_TASK_FAILED. The port answers
-    under the poll or the boot genuinely died."""
+    under the poll or the boot genuinely died; *alive*, when given,
+    names the process behind the port, and its exit fails the poll at
+    once — a dead process can never serve its port, and waiting out the
+    deadline only hides why it died."""
     loop = asyncio.get_running_loop()
     deadline = loop.time() + deadline_s
     while True:
         try:
             return await _fetch_port(port)
         except (urllib.error.URLError, OSError):
+            if alive is not None and not alive():
+                raise RuntimeError(
+                    f"the process behind port {port} exited before serving it"
+                )
             if loop.time() >= deadline:
                 raise
             await asyncio.sleep(0.5)
 
 
-async def _dump(tag: str) -> None:
+async def _dump(tag: str, *, alive: Callable[[], bool] | None = None) -> None:
     if tag == "FOLLOWER":
         # The follower mounts no bridge router: its exposition is its
         # own TASKQ_METRICS_PORT pull listener (the port the parent
         # probe allocated for it). The follower is terminated only
-        # AFTER this dump returns, so the port answers under the poll
-        # or the boot genuinely died.
-        text = await _poll_fetch_port(int(os.environ["PROBE_FOLLOWER_METRICS_PORT"]))
+        # AFTER this dump returns; *alive* carries its liveness so a
+        # follower that dies before serving fails the poll at once
+        # instead of refusing connections for the whole deadline.
+        text = await _poll_fetch_port(
+            int(os.environ["PROBE_FOLLOWER_METRICS_PORT"]), alive=alive
+        )
         with open(f"{os.environ['PROBE_SCRAPE_PATH']}.{tag}.port", "w") as fh:
             fh.write(text)
         print(f"SCRAPED:{tag}:port={len(text)}", flush=True)
@@ -537,6 +577,12 @@ async def _run() -> None:
         follower_env = dict(os.environ)
         follower_env["PROBE_FOLLOWER"] = "1"
         follower_env["TASKQ_METRICS_PORT"] = os.environ["PROBE_FOLLOWER_METRICS_PORT"]
+        # The parent pins this variable so no code path can fall back to
+        # the SDK's well-known default; the follower must not inherit the
+        # parent's pin, which names the PARENT's port.
+        follower_env["OTEL_EXPORTER_PROMETHEUS_PORT"] = os.environ[
+            "PROBE_FOLLOWER_METRICS_PORT"
+        ]
         proc = await asyncio.create_subprocess_exec(
             sys.executable,
             str(PROBE_DIR + "/probe_worker.py"),
@@ -545,14 +591,39 @@ async def _run() -> None:
             stderr=asyncio.subprocess.STDOUT,
         )
         print("FOLLOWER_SPAWNED", flush=True)
-        await asyncio.sleep(10)
-        await _dump("FOLLOWER")
-        proc.terminate()
+        # Drain as it runs and surface the tail on every exit: a follower
+        # that dies before serving its port must leave its own traceback
+        # in THIS process's stdout, where the review's failure message
+        # reads it — and an undrained pipe's 64K kernel buffer would
+        # freeze a chatty follower mid-boot.
+        output: list[bytes] = []
+
+        async def _drain() -> None:
+            while True:
+                line = await proc.stdout.readline()
+                if not line:
+                    return
+                output.append(line)
+
+        drain = asyncio.create_task(_drain())
         try:
-            await asyncio.wait_for(proc.wait(), timeout=20)
-        except TimeoutError:
-            proc.kill()
-            await proc.wait()
+            await asyncio.sleep(10)
+            await _dump("FOLLOWER", alive=lambda: proc.returncode is None)
+        finally:
+            # Terminate on every path: a failed dump must not leak a
+            # live follower onto the box past the probe's own exit.
+            if proc.returncode is None:
+                proc.terminate()
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=20)
+                except TimeoutError:
+                    proc.kill()
+                    await proc.wait()
+            await drain
+            print(f"FOLLOWER_EXIT: {proc.returncode}", flush=True)
+            tail = b"".join(output)[-1500:].decode("utf-8", "replace")
+            if tail:
+                print(f"FOLLOWER_OUTPUT_TAIL: {tail}", flush=True)
 
     async def _no_actor_config_shape() -> None:
         # After boot (the worker re-registers every actor_config row at
@@ -563,7 +634,9 @@ async def _run() -> None:
         # the operator cancel outlasts both (1s) graces against the
         # swallowing actor - the real abandonment pathology.
         try:
-            await asyncio.sleep(3)
+            # A fixed delay can cancel the row while it is still pending on a
+            # slow boot, which skips every running-job cancellation phase.
+            await asyncio.wait_for(_abandon_started.wait(), timeout=30)
             async with TaskQ(dsn=PG_DSN, schema=_schema()) as tq:
                 await tq.cancel(_abandon_handle.job_id)  # type: ignore[union-attr]
             print("CANCEL_REQUESTED:OK", flush=True)

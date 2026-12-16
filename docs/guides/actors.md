@@ -813,18 +813,29 @@ if handle.was_existing:
     print("deduplicated, returning the existing job handle")
 ```
 
-!!! warning "`unique_for` does not apply to batch enqueue"
+!!! warning "`unique_for` does not apply to bulk batch enqueue"
     `unique_for` is a single-enqueue contract. It applies to
     `JobsClient.enqueue()` and `TaskQ.enqueue()`, and to
-    `SubJobEnqueuer.enqueue()`, which also accepts a per-call override. It does
-    **not** apply to `enqueue_batch()`, `enqueue_batch_fast()`, or
-    `enqueue_batch_streaming()`. Those paths write every item without a
-    per-identity preflight, so two items with the same
-    `(actor, identity_key)` both insert; the dispatch identity filter still
-    ensures only one runs at a time. Deduplicate batch items with per-item
-    `idempotency_key`s, which the batch paths do honour. Batch items from an
-    actor with `unique_for` are also counted in full toward `max_pending`. See
-    [Batches](jobs/batches.md).
+    `SubJobEnqueuer.enqueue()`, which also accepts a per-call override.
+
+    Inside an actor body it also applies to one batch arm only: a plain
+    `SubJobEnqueuer.enqueue_batch()` call with no connection to write on
+    falls back to writing each item on its own, and that fallback evaluates
+    `unique_for` per item, so two items sharing an `(actor, identity_key)`
+    inside the window collapse onto the first stored job.
+
+    Every other batch arm uses bulk writes and skips the preflight:
+    `enqueue_batch()`, `enqueue_batch_fast()`, and
+    `enqueue_batch_streaming()` on the client, plus a
+    `SubJobEnqueuer.enqueue_batch()` call that has a connection to write on
+    (the worker's transaction, or a `connection=` handed in; plain or managed
+    with `failure_policy` / `finalizer`). Those paths write every item, so two
+    items with the same `(actor, identity_key)` both insert; the dispatch
+    identity filter still ensures only one runs at a time. Use per-item
+    `idempotency_key`s to deduplicate on the paths that resolve collisions;
+    `enqueue_batch_fast()` instead rejects a duplicate key and rolls back its
+    batch. Batch items from an actor with `unique_for` are also counted in full
+    toward `max_pending`. See [Batches](jobs/batches.md).
 
 The `identity_key` is passed per enqueue; there is no per-call `unique_for`
 override on `JobsClient.enqueue()`, which always uses the actor-declared window.

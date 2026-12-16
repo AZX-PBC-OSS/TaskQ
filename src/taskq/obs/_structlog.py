@@ -93,9 +93,10 @@ Event (family)                         Class       Rationale / boundary case
                                                    state-changes are already
                                                    ledgered.
 ``prune-completed``, ``batches         HAPPY       Daily maintenance
-pruned``, ``archive-expiry-                         completions (the happy
-completed``, ``keepalive-                           path; failures of the
-applied``                                           same sweeps classify
+pruned``, ``archive-expiry-                         completions and graceful
+completed``, ``prune-drain-cut-                     shutdown cuts (the happy
+shutdown``, ``keepalive-applied``                   path; failures and
+                                                    demotion cuts classify
                                                     ANOMALY).
 lifecycle INFO lines                   HAPPY       Lifecycle/build-time, not per
 (``health-server-*``,                              job, but they are the
@@ -200,7 +201,11 @@ preserved``,
 ``sweep-*-failed``,                    ANOMALY     Sweep/infra failures.
 ``cleanup-stale-workers-failed``,
 ``stale-batches-sweep-failed``,
+``batch-prune-aborted``,
 ``batch-prune-failed``,
+``batch-prune-unavailable``,
+``prune-drain-cut-demotion``,
+``archive-expiry-drain-cut-demotion``,
 ``*-drain-error``, ``*-drain-timeout``,
 ``pool-drain-error``, ``client-teardown-close-error``,
 ``provider-teardown-close-error``,
@@ -417,14 +422,15 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "heartbeat-post-tx-deferred",
         "dispatch",
         # Sweep/prune/archive completions (their failures are anomaly,
-        # below). The names are the emitted ones — the prune family's
+        # below). The names are the emitted ones - the prune family's
         # completion lines are "prune-completed" and "batches pruned"
-        # (worker/_leader_sweeps.py), the archive-expiry family's is
-        # "archive-expiry-completed"; a table entry under a name no call
-        # site emits is a dead classification.
+        # (worker/_leader_sweeps.py, backend/_batch_sql.py), the
+        # archive-expiry family's is "archive-expiry-completed"; a table
+        # entry under a name no call site emits is a dead classification.
         "prune-completed",
         "batches pruned",
         "archive-expiry-completed",
+        "prune-drain-cut-shutdown",
         "keepalive-applied",
         # Lifecycle and credential-build info lines (the happy path).
         "health-server-started",
@@ -574,7 +580,11 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "sweep-drain-pending-reservation-reclaims-failed",
         "cleanup-stale-workers-failed",
         "stale-batches-sweep-failed",
+        "batch-prune-aborted",
         "batch-prune-failed",
+        "batch-prune-unavailable",
+        "prune-drain-cut-demotion",
+        "archive-expiry-drain-cut-demotion",
         "conn-drain-error",
         "conn-drain-timeout",
         "redis-drain-timeout",

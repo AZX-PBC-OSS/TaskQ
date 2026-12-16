@@ -13,6 +13,7 @@ formatting (defence-in-depth).
 """
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -54,11 +55,12 @@ from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     ERROR_CLASS_BATCH_ABORTED,
     require_schema,
     validate_positive,
 )
-from taskq.obs import get_logger
+from taskq.obs import get_logger, record_sweep_rows
 
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
@@ -371,11 +373,9 @@ WHERE 1=1"""
 # (worker/_leader_shared.py, same table family, same correlated NOT EXISTS
 # member-probe): LIMIT $2 caps one call's DELETE, and MATERIALIZED stops the
 # planner from inlining the LIMIT-ed CTE into the DELETE in a way that could
-# remove more rows than the LIMIT. No ORDER BY: batches cardinality grows
-# with batch usage, not job volume, so the window's scan is cheap however it
-# plans, the same rationale the stale-batch completion sweep documents. The
-# count comes from a COUNT over the DELETE's RETURNING set rather than
-# materialising ids the caller only counts.
+# remove more rows than the LIMIT. No ORDER BY: any qualifying completed batch
+# may be deleted in any order. The count comes from a COUNT over the DELETE's
+# RETURNING set rather than materialising ids the caller only counts.
 _PRUNE_OLD_BATCHES_SQL = """\
 WITH candidate AS MATERIALIZED (
     SELECT id
@@ -1029,6 +1029,8 @@ async def prune_old_batches(
     sql: BatchSql,
     cutoff: datetime,
     *,
+    drain_gate: Callable[[], bool] | None = None,
+    statement_timeout_ms: int | None = DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     batch_size: int = DEFAULT_CHUNK_SIZE,
 ) -> int:
     """Delete completed batches older than *cutoff* that have no remaining
@@ -1043,15 +1045,66 @@ async def prune_old_batches(
     keeps its progress and the next call resumes the remainder. The count
     comes from the statement itself (a COUNT over its RETURNING set), not
     from materialising ids only to count them.
+
+    *drain_gate* is called before every batch, the first included; a
+    ``False`` return stops the drain between batches (committed batches
+    stay committed) and returns the partial total. A stopped drain is
+    deliberately not an error: the caller owns whether the remainder is
+    retried.
+
+    *statement_timeout_ms* defaults to
+    :data:`~taskq.constants.DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS` and runs each
+    batch inside the shared :func:`taskq.backend._txn_gucs.bounded_batch_gucs`
+    scope (``statement_count=1``), so one committed batch cannot outlive the
+    server-side bound whatever the backlog behind it. Pass ``None`` explicitly
+    to opt out and run each batch autocommit without setting a statement
+    timeout.
+
+    The drain reports its committed row count and duration on every exit
+    path, a partial or aborted drain included: the operator sees how far a
+    stopped prune got, not only whether the final call succeeded.
     """
+    validate_positive("batch_size", batch_size)
+    if statement_timeout_ms is not None:
+        validate_positive("statement_timeout_ms", statement_timeout_ms)
+    started = time.monotonic()
     total = 0
-    while True:
-        count: int = await conn.fetchval(sql.prune_old_batches, cutoff, batch_size)
-        if count == 0:
-            break
-        total += count
-        if count < batch_size:
-            break
+    drained = False
+    failed = False
+    try:
+        while True:
+            if drain_gate is not None and not drain_gate():
+                break
+            if statement_timeout_ms is None:
+                count: int = await conn.fetchval(sql.prune_old_batches, cutoff, batch_size)
+            else:
+                async with bounded_batch_gucs(
+                    conn,
+                    statement_timeout_ms=statement_timeout_ms,
+                    statement_count=1,
+                ):
+                    count = await conn.fetchval(sql.prune_old_batches, cutoff, batch_size)
+            total += count
+            if count < batch_size:
+                drained = True
+                break
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        # A failed call with no commits emits no fabricated zero-row sample;
+        # committed partial progress is always countable on the metric plane.
+        if total > 0 or not failed:
+            record_sweep_rows("batch_prune", total)
+        # A failure summary is an anomaly, not a happy-path completion:
+        # its own event keeps the partial count visible in every event stream.
+        (logger.warning if failed else logger.info)(
+            "batch-prune-aborted" if failed else "batches pruned",
+            kind="batch",
+            rows=total,
+            drained=drained,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
     return total
 
 

@@ -334,10 +334,35 @@ class _PendingBatch:
     returned_handles: tuple[JobHandle[Any], ...] = ()
 
 
-# One entry in a per-job ordered operation log: a single sub-job write, or a
-# managed batch that writes as one atomic unit. Raw EnqueueArgs remain valid for
-# internal callers that append directly; public enqueue paths retain the handle.
-type _EnqueueOperation = EnqueueArgs | _PendingEnqueue | _PendingBatch
+@dataclass(frozen=True, slots=True)
+class _PendingPlainBatch:
+    """One plain sub-batch (no ``failure_policy``, no ``finalizer``) in the
+    per-job ordered operation log.
+
+    The whole sub-batch replays through one ``backend.enqueue_batch`` call,
+    exactly as the actor's original call executed on a real connection, so
+    the replay cannot diverge from it: a bulk write never applies the
+    per-identity ``unique_for`` preflight, and the bulk path re-inserts the
+    members in their original order. Recording it as one operation is what
+    keeps that parity; recording the members individually replayed them
+    through scalar ``enqueue``, which does evaluate ``unique_for``.
+
+    ``returned_handles`` are the handles the actor already holds, one per
+    member in member order, so a flush or replay can reconcile an
+    idempotency hit onto the stored holder instead of leaving a synthetic
+    id behind. They stay empty for the real-connection cap refusal, where
+    the call raised ``PartialBatchError`` and returned no handles at all.
+    """
+
+    members: tuple[EnqueueArgs, ...]
+    returned_handles: tuple[JobHandle[Any], ...] = ()
+
+
+# One entry in a per-job ordered operation log: a single sub-job write, a plain
+# sub-batch that writes as one bulk call, or a managed batch that writes as one
+# atomic unit. Raw EnqueueArgs remain valid for internal callers that append
+# directly; public enqueue paths retain the handle.
+type _EnqueueOperation = EnqueueArgs | _PendingEnqueue | _PendingBatch | _PendingPlainBatch
 
 
 async def replay_pending_operations(
@@ -346,8 +371,11 @@ async def replay_pending_operations(
     """Write deferred sub-jobs in the order the actor made them, returning
     the args that were lost.
 
-    A single job replays through ``backend.enqueue``; a managed batch
-    replays through one ``backend.enqueue_batch_atomic`` call, so its
+    A single job replays through ``backend.enqueue``; a plain sub-batch
+    replays through one ``backend.enqueue_batch`` call, so its members are
+    re-inserted in their original order by the same bulk path the actor's
+    call used (a bulk write does not evaluate ``unique_for``); a managed
+    batch replays through one ``backend.enqueue_batch_atomic`` call, so its
     members, batch row and finalizer land all-or-nothing exactly as they
     would have at call time. Replay order is the actor's own call order:
     a rolled-back attempt's sub-jobs must not overtake one another.
@@ -355,7 +383,10 @@ async def replay_pending_operations(
     Every failure is reported per lost job — a failed batch contributes
     each of its members and its finalizer, all paired with the batch's
     exception — so callers keep one error shape and one log event line
-    per lost job whether or not the job was part of a batch.
+    per lost job whether or not the job was part of a batch. A cap refusal
+    on a plain sub-batch is the narrow case where only the refused members
+    are lost: the admitted members' handles are reconciled onto the rows
+    the backend reported in ``admitted_rows``.
     """
     failures: list[tuple[EnqueueArgs, Exception]] = []
     for operation in operations:
@@ -379,9 +410,9 @@ async def replay_pending_operations(
                         rows,
                         strict=True,
                     ):
-                        handle._observe_deferred_write(  # pyright: ignore[reportPrivateUsage]  # Why: the deferred-write owner reconciles the handle's row and dedup state through its owning internal method.
-                            row, was_existing=row.id != args.id
-                        )
+                        _observe_deferred_write(handle, args, row)
+        elif isinstance(operation, _PendingPlainBatch):
+            failures.extend(await _replay_plain_batch(backend, operation))
         else:
             args = operation.args if isinstance(operation, _PendingEnqueue) else operation
             try:
@@ -390,10 +421,86 @@ async def replay_pending_operations(
                 failures.append((args, exc))
             else:
                 if isinstance(operation, _PendingEnqueue):
-                    operation.handle._observe_deferred_write(  # pyright: ignore[reportPrivateUsage]  # Why: the deferred-write owner reconciles the handle's row and dedup state through its owning internal method.
-                        row, was_existing=row.id != args.id
-                    )
+                    _observe_deferred_write(operation.handle, args, row)
     return failures
+
+
+def _observe_deferred_write(handle: JobHandle[Any], args: EnqueueArgs, row: JobRow) -> None:
+    """Reconcile one deferred handle with the row its flush or replay landed.
+
+    An idempotency hit can replace both the row identity and the dedup verdict
+    after the caller already holds the handle.
+    """
+    handle._observe_deferred_write(  # pyright: ignore[reportPrivateUsage]  # Why: the deferred-write owner reconciles the handle's row and dedup state through its owning internal method.
+        row, was_existing=row.id != args.id
+    )
+
+
+async def _replay_plain_batch(
+    backend: Backend, operation: _PendingPlainBatch
+) -> list[tuple[EnqueueArgs, Exception]]:
+    """Replay one plain sub-batch as the single bulk write the actor made.
+
+    Returns the members that were lost. A cap refusal loses only the refused
+    members; the admitted members' handles are reconciled onto the rows
+    ``admitted_rows`` reported, so the handles the actor holds keep naming
+    rows that exist.
+    """
+    if not operation.members:
+        # A real-transaction cap refusal can admit none of the batch. Its empty
+        # admitted subset is a no-op, not a call to the backend's non-empty API.
+        return []
+    try:
+        rows = await backend.enqueue_batch(list(operation.members))
+    except BatchMaxPendingExceededError as exc:
+        return _reconcile_partially_admitted_plain_batch(operation, exc)
+    except Exception as exc:
+        return [(args, exc) for args in operation.members]
+    if operation.returned_handles:
+        _reconcile_plain_batch_handles(operation, range(len(operation.members)), rows)
+    return []
+
+
+def _reconcile_partially_admitted_plain_batch(
+    operation: _PendingPlainBatch, exc: BatchMaxPendingExceededError
+) -> list[tuple[EnqueueArgs, Exception]]:
+    """Report only the refused members and reconcile the admitted handles."""
+    refusal_by_actor = {refusal.actor: refusal for refusal in exc.refusals}
+    refused_positions = {
+        position for indices in exc.refused_indices.values() for position in indices
+    }
+    admitted_positions = [
+        position for position in range(len(operation.members)) if position not in refused_positions
+    ]
+    if operation.returned_handles and exc.admitted_count > 0:
+        if len(exc.admitted_rows) != len(admitted_positions):
+            # Why fail loudly: the backend admitted rows but reported none (or
+            # a mismatched count), so the handles the actor holds cannot be
+            # pointed at the rows that exist. Reconciling against a guess would
+            # leave them naming ids that were never written.
+            raise RuntimeError(
+                f"enqueue_batch admitted {exc.admitted_count} items of a replayed "
+                f"sub-batch but reported {len(exc.admitted_rows)} admitted_rows for "
+                f"{len(admitted_positions)} admitted members; the backend must "
+                "populate BatchMaxPendingExceededError.admitted_rows so deferred "
+                "handles reconcile to the rows that were written"
+            )
+        _reconcile_plain_batch_handles(operation, admitted_positions, exc.admitted_rows)
+    return [
+        (operation.members[position], refusal_by_actor[operation.members[position].actor])
+        for position in sorted(refused_positions)
+    ]
+
+
+def _reconcile_plain_batch_handles(
+    operation: _PendingPlainBatch,
+    admitted_positions: Sequence[int],
+    rows: Sequence[JobRow],
+) -> None:
+    """Point the handles of admitted members at the rows their write landed."""
+    for position, row in zip(admitted_positions, rows, strict=True):
+        args = operation.members[position]
+        _observe_deferred_write(operation.returned_handles[position], args, row)
 
 
 def _lost_batch_args(operation: _PendingBatch) -> tuple[EnqueueArgs, ...]:
@@ -827,8 +934,8 @@ class SubJobEnqueuer:
 
         Raises ``ValueError`` when ``items`` is empty or exceeds
         ``MAX_BATCH_SIZE`` — before any connection is resolved, so the
-        refusal costs nothing. The backend binds every item as 26
-        parallel array parameters to a single ``unnest`` INSERT in one
+        refusal costs nothing. The backend binds every item as 27
+        parallel array parameters to a bulk ``unnest`` INSERT in one
         transaction, so an uncapped batch enqueued from inside a job body
         is unbounded fan-out that bypasses the client-side guardrail.
 
@@ -1019,7 +1126,18 @@ class SubJobEnqueuer:
         :class:`~taskq.exceptions.PartialBatchError` naming the items that
         failed, the connection arm inserts the partitioned bulk batch and
         converts a cap refusal to the same error, and the transactional
-        arms buffer (or track) the members for flush/replay.
+        arms record one :class:`_PendingPlainBatch` so the flush or replay
+        re-issues the same bulk write.
+
+        The arms deliberately differ on ``unique_for``. The autonomous arm
+        writes member by member through ``backend.enqueue``, which evaluates
+        the per-identity ``unique_for`` window, so two items sharing an
+        ``(actor, identity_key)`` inside the window collapse onto the stored
+        holder. Every other arm uses a bulk write, which does not run that
+        preflight, so those items both
+        insert. Preserving that split is the point: the transactional arms
+        must replay what the actor's real call did, not re-decide admission
+        through a scalar path the real call never used.
         """
         conn, in_transaction = self._resolve_connection(connection)
 
@@ -1041,9 +1159,11 @@ class SubJobEnqueuer:
                     [self._synthesize_row(args) for args in args_list],
                     resolved_batch_id,
                 )
-                self._pending_buffer.extend(
-                    _PendingEnqueue(args, handle)
-                    for args, handle in zip(args_list, batch_handle.job_handles, strict=True)
+                self._pending_buffer.append(
+                    _PendingPlainBatch(
+                        members=tuple(args_list),
+                        returned_handles=tuple(batch_handle.job_handles),
+                    )
                 )
                 return batch_handle
 
@@ -1073,10 +1193,13 @@ class SubJobEnqueuer:
                         # Track only the admitted items: the refused ones were
                         # never inserted on this connection, so a rollback
                         # re-enqueue (drain_for_re_enqueue) must not carry them
-                        # as if they had been.
-                        self._loop_enqueue_args.extend(
+                        # as if they had been. No handles are kept with the
+                        # operation because this call raises instead of
+                        # returning them.
+                        admitted_args = tuple(
                             a for a in args_list if a.actor not in refusal_by_actor
                         )
+                        self._loop_enqueue_args.append(_PendingPlainBatch(members=admitted_args))
                     raise PartialBatchError(
                         succeeded_count=exc.admitted_count,
                         failed_items=failed_items,
@@ -1084,9 +1207,11 @@ class SubJobEnqueuer:
                     ) from exc
             batch_handle = self._batch_handle_from_rows(items, args_list, rows, resolved_batch_id)
             if in_transaction:
-                self._loop_enqueue_args.extend(
-                    _PendingEnqueue(args, handle)
-                    for args, handle in zip(args_list, batch_handle.job_handles, strict=True)
+                self._loop_enqueue_args.append(
+                    _PendingPlainBatch(
+                        members=tuple(args_list),
+                        returned_handles=tuple(batch_handle.job_handles),
+                    )
                 )
             return batch_handle
 
@@ -1270,11 +1395,13 @@ class SubJobEnqueuer:
 
         Called by the consumer on actor success, after the LOOP-scope
         transaction has committed. Operations keep the order the actor
-        made them in, scalars and managed batches alike; per-job flush
-        failures are collected and re-raised as
+        made them in, scalars, plain sub-batches and managed batches
+        alike; per-job flush failures are collected and re-raised as
         :class:`~taskq.exceptions.SubEnqueueError` after the whole buffer
         has been attempted, so callers can detect lost sub-jobs. A failed
-        managed batch reports every member and its finalizer.
+        managed batch reports every member and its finalizer; a
+        partially admitted plain sub-batch reports only its refused
+        members.
 
         On a real database this is only the log clear: those writes
         already happened inside the parent's transaction, and replaying
@@ -1334,8 +1461,9 @@ class SubJobEnqueuer:
         """The buffered sub-jobs, flattened in call order.
 
         A buffered managed batch contributes its members followed by its
-        finalizer, matching the returned handle's order, so introspection
-        sees every job the flush will write.
+        finalizer, matching the returned handle's order, and a buffered plain
+        batch contributes its members in call order, so introspection sees
+        every job the flush will write.
         """
         flattened: list[EnqueueArgs] = []
         for operation in self._pending_buffer:
@@ -1343,6 +1471,8 @@ class SubJobEnqueuer:
                 flattened.extend(operation.members)
                 if operation.finalizer_args is not None:
                     flattened.append(operation.finalizer_args)
+            elif isinstance(operation, _PendingPlainBatch):
+                flattened.extend(operation.members)
             elif isinstance(operation, _PendingEnqueue):
                 flattened.append(operation.args)
             else:

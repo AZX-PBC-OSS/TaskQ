@@ -1,6 +1,6 @@
 """Terminal exception handlers for the consumer.
 
-The six exception-to-terminal-state routers (timeout, snooze, retry_after,
+The five exception-to-terminal-state routers (timeout, snooze, retry_after,
 reservation denied, generic exception) live here.  Each handler maps a
 raised exception to the appropriate backend terminal write, span event,
 and structured log entry.
@@ -644,12 +644,14 @@ async def _report_terminal_failure(
     updated_row: JobRow,
     exc: BaseException,
     error_info: ErrorInfo,
-    log_message: str,
-    log_traceback: str,
     cause: str,
-    retryable: bool,
     actor_config: ActorConfigLike,
     error_reporter: ErrorReporter | None,
+    log_message: str | None = None,
+    log_traceback: str | None = None,
+    bucket_name: str | None = None,
+    consume_budget: bool | None = None,
+    snooze_count: int | None = None,
 ) -> None:
     """Announce a failure the terminal write just made final, once, and
     the same way however the job got there.
@@ -657,10 +659,23 @@ async def _report_terminal_failure(
     The span event, the ``running -> failed`` state change, the
     ``job-failed`` ERROR line, the ``on_retry_exhausted`` hook and the
     :class:`ErrorReporter` are the whole set of terminal-failure signals;
-    both the decision's own Fail and a Retry the row's
-    ``schedule_to_close`` deadline refused at the write (``cause`` is
-    then ``DeadlineExceeded``) go through here, so no terminal failure is
-    silent to the alerting contract or to the reporter.
+    every terminal path (the decision's own Fail, a Retry the row's
+    ``schedule_to_close`` deadline refused at the write, a snooze,
+    reservation denial or RetryAfter the write terminalised) funnels
+    through here, so no terminal failure is silent to the alerting
+    contract or to the reporter.
+
+    The transition is terminal by definition, so the state change always
+    announces ``retryable=False``; there is no retry after a
+    ``running -> failed`` write to describe. ``cause`` is the terminal
+    classification (``Fail.error_class`` or the backend tri-state cause)
+    and is emitted on both the state change and ``job-failed``;
+    ``error_info.error_class`` stays the concrete exception class on
+    ``job-failed`` and on the span event whenever ``cause`` is not the
+    deadline class. The ``None`` optionals carry the path-specific
+    context (bucket, budget, snooze count, rendered error text); a
+    ``None`` is omitted from the event, not logged as null, so
+    synthesized-cause sites keep their exact field set.
     """
     span.add_event(
         "lifecycle.failed",
@@ -672,17 +687,30 @@ async def _report_terminal_failure(
             else error_info.error_class,
         },
     )
+    state_change_extra: dict[str, object] = {}
+    if bucket_name is not None:
+        state_change_extra["bucket_name"] = bucket_name
+    if consume_budget is not None:
+        state_change_extra["consume_budget"] = consume_budget
     log_state_change(
         log,
         from_state="running",
         to_state="failed",
-        # The row's own stamp, not the exception's type name: the two
-        # agree everywhere except a carrier/sentinel (the SystemExit
-        # carrier, the start_to_close marker), whose private names are
-        # never audit trail.
-        cause=error_info.error_class,
-        retryable=retryable,
+        # The terminal classification, not the exception's type name: the
+        # two agree everywhere except a carrier/sentinel (the SystemExit
+        # carrier, the start_to_close marker) and the write's own
+        # deadline refusal, whose private names are never audit trail.
+        cause=cause,
+        retryable=False,
+        **state_change_extra,
     )
+    job_failed_extra: dict[str, object] = {}
+    if bucket_name is not None:
+        job_failed_extra["bucket_name"] = bucket_name
+    if consume_budget is not None:
+        job_failed_extra["consume_budget"] = consume_budget
+    if snooze_count is not None:
+        job_failed_extra["snooze_count"] = snooze_count
     _log_job_failed(
         log,
         job,
@@ -690,6 +718,7 @@ async def _report_terminal_failure(
         error_class=error_info.error_class,
         error_message=log_message,
         error_traceback=log_traceback,
+        **job_failed_extra,
     )
     await invoke_on_retry_exhausted(
         actor_config.on_retry_exhausted,
@@ -850,7 +879,6 @@ async def _handle_timeout(
                 log_message=log_message,
                 log_traceback=log_traceback,
                 cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-                retryable=True,
                 actor_config=actor_config,
                 error_reporter=error_reporter,
             )
@@ -899,8 +927,13 @@ async def _handle_timeout(
             error_info=error_info,
             log_message=log_message,
             log_traceback=log_traceback,
-            cause=decision.error_class,
-            retryable=decision.retryable,
+            # The sentinel-normalized class is the terminal classification
+            # here: the decision names the exception's own type, which for
+            # the machinery's expiry is the private marker, and private
+            # names are never audit trail. Only TimeoutError shapes route
+            # to this handler, so for every other input the normalized
+            # class equals the decision's class.
+            cause=error_info.error_class,
             actor_config=actor_config,
             error_reporter=error_reporter,
         )
@@ -918,73 +951,37 @@ async def _report_snooze_deadline_exceeded(
     include_snooze_count: bool = False,
     bucket_name: str | None = None,
 ) -> None:
-    """Emit all terminal-failure signals when ``mark_snoozed`` lands ``"failed"``
-    (crossing ``schedule_to_close``)."""
+    """Report the terminal failure ``mark_snoozed`` landed by returning
+    ``"failed"`` (the row's ``schedule_to_close`` passed before the
+    deferral could).
+
+    The failure is synthesized, not raised by actor code: the terminal
+    classification is the deadline class on every signal, with no error
+    text, and the hook row is re-read post-write so the
+    ``on_retry_exhausted`` hook and the :class:`ErrorReporter` see the
+    row as it now stands. The deferral counter rides ``job-failed`` only
+    when asked for, the denying bucket rides both log events, and the
+    metric stays in this adapter ahead of the shared report.
+    """
     record_job_timeout(job.actor, kind="schedule_to_close")
-    span.add_event(
-        "lifecycle.failed",
-        attributes={
-            "from_state": "running",
-            "to_state": "failed",
-            "error_class": ERROR_CLASS_DEADLINE_EXCEEDED,
-        },
-    )
     hook_row = await _post_write_row(backend, job)
-    if bucket_name is not None:
-        _log_job_failed(
-            log,
-            job,
-            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-            error_class=ERROR_CLASS_DEADLINE_EXCEEDED,
-            bucket_name=bucket_name,
-        )
-        log_state_change(
-            log,
-            from_state="running",
-            to_state="failed",
-            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-            bucket_name=bucket_name,
-        )
-    elif include_snooze_count:
-        _log_job_failed(
-            log,
-            job,
-            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-            error_class=ERROR_CLASS_DEADLINE_EXCEEDED,
-            snooze_count=hook_row.snooze_count,
-        )
-        log_state_change(
-            log,
-            from_state="running",
-            to_state="failed",
-            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-        )
-    else:
-        _log_job_failed(
-            log,
-            job,
-            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-            error_class=ERROR_CLASS_DEADLINE_EXCEEDED,
-        )
-        log_state_change(
-            log,
-            from_state="running",
-            to_state="failed",
-            cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-        )
     deadline_exc = TimeoutError(ERROR_CLASS_DEADLINE_EXCEEDED)
-    await invoke_on_retry_exhausted(
-        actor_config.on_retry_exhausted,
-        hook_row,
-        deadline_exc,
-        actor_config.on_retry_exhausted_timeout,
+    await _report_terminal_failure(
+        span=span,
         log=log,
-    )
-    await invoke_error_reporter(
-        error_reporter,
-        hook_row,
-        deadline_exc,
-        log=log,
+        job=job,
+        updated_row=hook_row,
+        exc=deadline_exc,
+        error_info=ErrorInfo(
+            error_class=ERROR_CLASS_DEADLINE_EXCEEDED,
+            error_message="",
+            error_traceback=None,
+        ),
+        cause=ERROR_CLASS_DEADLINE_EXCEEDED,
+        actor_config=actor_config,
+        error_reporter=error_reporter,
+        bucket_name=bucket_name,
+        snooze_count=hook_row.snooze_count if include_snooze_count else None,
     )
 
 
@@ -1110,45 +1107,31 @@ async def _handle_retry_after(
         )
         return "scheduled"
     elif tri in ("failed:DeadlineExceeded", "failed:MaxAttemptsExceeded"):
-        cause = tri.split(":")[1]
+        cause = tri.split(":", maxsplit=1)[1]
         if cause == ERROR_CLASS_DEADLINE_EXCEEDED:
             record_job_timeout(job.actor, kind="schedule_to_close")
-        span.add_event(
-            "lifecycle.failed",
-            attributes={
-                "from_state": "running",
-                "to_state": "failed",
-                "error_class": cause,
-            },
-        )
         hook_row = await _post_write_row(backend, job)
-        _log_job_failed(
-            log,
-            job,
-            cause=cause,
-            error_class=cause,
-            consume_budget=r.consume_budget,
-        )
-        log_state_change(
-            log,
-            from_state="running",
-            to_state="failed",
-            cause=cause,
-            consume_budget=r.consume_budget,
-        )
-        exc = (
+        failure_exc = (
             TimeoutError(ERROR_CLASS_DEADLINE_EXCEEDED)
             if cause == ERROR_CLASS_DEADLINE_EXCEEDED
             else RuntimeError(ERROR_CLASS_MAX_ATTEMPTS_EXCEEDED)
         )
-        await invoke_on_retry_exhausted(
-            actor_config.on_retry_exhausted,
-            hook_row,
-            exc,
-            actor_config.on_retry_exhausted_timeout,
+        await _report_terminal_failure(
+            span=span,
             log=log,
+            job=job,
+            updated_row=hook_row,
+            exc=failure_exc,
+            error_info=ErrorInfo(
+                error_class=cause,
+                error_message="",
+                error_traceback=None,
+            ),
+            cause=cause,
+            actor_config=actor_config,
+            error_reporter=error_reporter,
+            consume_budget=r.consume_budget,
         )
-        await invoke_error_reporter(error_reporter, hook_row, exc, log=log)
         return "failed"
     else:
         log.debug(
@@ -1364,7 +1347,6 @@ async def _handle_generic_exception(
                 log_message=log_message,
                 log_traceback=log_traceback,
                 cause=ERROR_CLASS_DEADLINE_EXCEEDED,
-                retryable=True,
                 actor_config=actor_config,
                 error_reporter=error_reporter,
             )
@@ -1414,7 +1396,6 @@ async def _handle_generic_exception(
             log_message=log_message,
             log_traceback=log_traceback,
             cause=decision.error_class,
-            retryable=decision.retryable,
             actor_config=actor_config,
             error_reporter=error_reporter,
         )

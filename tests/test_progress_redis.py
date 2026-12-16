@@ -48,6 +48,7 @@ from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.client._handle import JobHandle
 from taskq.constants import ROOT_JOB_ID_METADATA_KEY, progress_channel, progress_root_channel
 from taskq.context import JobContext
+from taskq.progress import ProgressEvent
 from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
 from taskq.testing.actor import StubActorConfig
@@ -376,18 +377,29 @@ async def test_ti3_event_ordering_progress_then_succeeded(
         try:
             pubsub = redis_client.pubsub()
             await pubsub.subscribe(channel)
-            await asyncio.sleep(0.05)
+
+            # Hold the actor open until the subscriber observes the live
+            # progress event: ctx.progress() schedules its Redis publish on a
+            # background task, so an actor that returns immediately can publish
+            # its terminal state_change ahead of the coalesced progress task.
+            progress_observed = asyncio.Event()
+
+            async def _gated_progress_actor(payload: _Empty, ctx: JobContext[_Empty]) -> None:
+                await ctx.progress(step=1, percent=50.0, detail="one-shot")
+                await progress_observed.wait()
 
             async def _collect_until_terminal() -> None:
                 async for msg in pubsub.listen():
                     if msg.get("type") == "message":
                         data = json.loads(msg["data"])
                         ordered_events.append(data)
+                        if data.get("kind") == "progress":
+                            progress_observed.set()
                         if data.get("kind") == "state_change" and data.get("terminal") is True:
                             return
 
             consume_task = asyncio.create_task(
-                _consume(deps, backend, job_row, _progress_single_actor.fn, wid)
+                _consume(deps, backend, job_row, _gated_progress_actor, wid)
             )
             collect_task = asyncio.create_task(_collect_until_terminal())
 
@@ -748,12 +760,23 @@ async def test_root_tree_stream_receives_live_descendant_and_closes_at_rest(
 
                     # The opening event proves both subscriptions and the opening
                     # root read have completed, so no child event can race ahead of
-                    # the subscriber.
+                    # the subscriber. Keep the child running until the subscriber
+                    # receives its live progress event so the fire-and-forget
+                    # progress publish cannot trail the inline terminal publish
+                    # and close the stream before progress arrives.
+                    progress_observed = asyncio.Event()
+
+                    async def _child_actor(payload: _Empty, ctx: JobContext[_Empty]) -> None:
+                        await ctx.progress(step=1, percent=50.0, detail="one-shot")
+                        await progress_observed.wait()
+
+                    events: list[ProgressEvent] = []
                     async with asyncio.TaskGroup() as tasks:
-                        tasks.create_task(
-                            _consume(deps, backend, child_row, _progress_single_actor.fn, wid)
-                        )
-                        events = [event async for event in feed]
+                        tasks.create_task(_consume(deps, backend, child_row, _child_actor, wid))
+                        async for event in feed:
+                            events.append(event)
+                            if event.job_id == child_id and event.kind == "progress":
+                                progress_observed.set()
         finally:
             await jobs_client.close()
 

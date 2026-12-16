@@ -126,6 +126,7 @@ from taskq.constants import (
     DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_MAX_RETRY_BACKOFF,
+    DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     DEFAULT_RECLAIM_POLL_LIMIT,
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     MAX_IDEMPOTENCY_KEY_BYTES,
@@ -2045,5 +2046,17 @@ class InMemoryBackend:
     async def prune_old_batches(
         self,
         cutoff: datetime,
+        *,
+        drain_gate: Callable[[], bool] | None = None,
+        acquire_timeout: float | None = None,
+        statement_timeout_ms: int | None = DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
+        batch_size: int = DEFAULT_CHUNK_SIZE,
     ) -> int:
-        return _prune_old_batches(self, cutoff)
+        validate_positive("batch_size", batch_size)
+        if statement_timeout_ms is not None:
+            validate_positive("statement_timeout_ms", statement_timeout_ms)
+        # The timeout and batch-size arguments bound PostgreSQL work this
+        # backend performs in one step already, so they are validated for
+        # protocol parity and otherwise unused; the drain gate is honoured
+        # because it models a caller's decision, not a database bound.
+        return _prune_old_batches(self, cutoff, drain_gate)

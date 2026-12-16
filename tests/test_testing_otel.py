@@ -85,8 +85,8 @@ def _record_value(instrument: Counter | Histogram | UpDownCounter, value: int) -
 def test_registry_covers_every_module_level_instrument() -> None:
     """The registry and the module's live instrument attributes describe each other."""
     assert KindCounter(spec.kind for spec in _REGISTRY.values()) == {
-        "counter": 34,
-        "histogram": 6,
+        "counter": 35,
+        "histogram": 7,
         "up_down_counter": 1,
         "observable_gauge": 53,
     }

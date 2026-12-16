@@ -23,6 +23,7 @@ from taskq._ids import new_job_id, new_uuid
 from taskq.auth import PgCredential, ReloadSchedule, make_dedicated_conn_factory, with_lease_slot
 from taskq.backend._protocol import CancelPhase, JobId, JobRow
 from taskq.backend._sweeps import SweepBatchSizer
+from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.cron import CronScheduleSpec
 from taskq.settings import LibpqPostgresDsn, WorkerSettings
 from taskq.testing.assertions import (
@@ -1343,26 +1344,20 @@ async def test_prune_loop_runs_on_schedule(monkeypatch: Any) -> None:  # type: i
 # ── OTel metrics emitted ────────────────────────────────────────────
 
 
-async def test_otel_metrics_emitted(monkeypatch: Any) -> None:  # type: ignore[reportUnknownParameterType]
+async def test_otel_metrics_emitted(monkeypatch: pytest.MonkeyPatch) -> None:
     """OTel metrics: elections counter records win, sweep rows counters
     record sweep_name labels."""
+    import taskq.obs._otel as otel_mod
+    from taskq.testing.otel import counter_data_points, setup_meter
+
+    reader = setup_meter(monkeypatch)
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+
     leader_conn = FakeConn(fetchval_result=True)
     leader, deps, backend, _, _, shutdown = await _make_leader(
         leader_conn=leader_conn,
         is_leader=False,
         monkeypatch=monkeypatch,
-    )
-
-    sweep_rows_calls: list[tuple[int, dict[str, object]]] = []
-    election_calls: list[tuple[int, dict[str, object]]] = []
-    import taskq.obs._otel as otel_mod
-    import taskq.worker._leader_sweeps as _leader_sweeps_mod
-
-    _leader_sweeps_mod._sweep_rows_counter.add = lambda amount, attrs: sweep_rows_calls.append(  # type: ignore[method-assign]
-        (int(amount), _as_dict(attrs or {}))
-    )
-    otel_mod._leader_election_attempts.add = lambda amount, attrs=None: election_calls.append(  # type: ignore[method-assign]
-        (int(amount), _as_dict(attrs or {}))
     )
 
     # Run election
@@ -1371,7 +1366,10 @@ async def test_otel_metrics_emitted(monkeypatch: Any) -> None:  # type: ignore[r
     shutdown.set()
     await task
 
-    assert election_calls == [(1, {})]
+    election_points = counter_data_points(reader, "taskq.leader.election_attempts")
+    assert len(election_points) == 1
+    assert election_points[0].value == 1
+    assert dict(election_points[0].attributes or {}) == {}
 
     # Populate backend with expired jobs, run sweep
     _now = leader._clock.now()  # type: ignore[reportPrivateUsage]  # Why: test reads injected clock to align job timestamps with sweep time.
@@ -1394,27 +1392,23 @@ async def test_otel_metrics_emitted(monkeypatch: Any) -> None:  # type: ignore[r
         now=_now,
     )
 
-    sweep_rows_calls.clear()
+    def _sweep_rows_for(name: str) -> int:
+        return sum(
+            int(dp.value)
+            for dp in counter_data_points(reader, "taskq.maintenance_leader.sweep_rows")
+            if dp.attributes == {"sweep_name": name}
+        )
+
     shutdown_2 = asyncio.Event()
     task_2 = asyncio.create_task(leader._sweep_loop(shutdown_2))
-    # Bounded poll for both sweeps' non-empty row counters - the wake of
-    # the completion asserts, never a fixed 0.05s hoping the tick ran.
     await wait_for_condition(
-        lambda: (
-            any(c[0] > 0 and c[1].get("sweep_name") == "expired_locks" for c in sweep_rows_calls)
-            and any(
-                c[0] > 0 and c[1].get("sweep_name") == "deadline_exceeded" for c in sweep_rows_calls
-            )
-        ),
+        lambda: _sweep_rows_for("expired_locks") > 0 and _sweep_rows_for("deadline_exceeded") > 0,
         description="the sweep loop must run the expired-locks and deadline sweeps",
     )
     await _stop_after_tick(task_2, shutdown_2, delay=0.0)
 
-    names_seen = {call[1].get("sweep_name") for call in sweep_rows_calls}
-    assert "expired_locks" in names_seen
-    assert "deadline_exceeded" in names_seen
-    assert any(c[0] > 0 for c in sweep_rows_calls if c[1].get("sweep_name") == "expired_locks")
-    assert any(c[0] > 0 for c in sweep_rows_calls if c[1].get("sweep_name") == "deadline_exceeded")
+    assert _sweep_rows_for("expired_locks") > 0
+    assert _sweep_rows_for("deadline_exceeded") > 0
 
 
 # ── kind='leadership_lost' log on watchdog error ────────────────────
@@ -2380,6 +2374,506 @@ async def test_prune_loop_demotion_cut_arms_ladder_instead_of_stamping_the_day(
         shutdown.set()
         with contextlib.suppress(asyncio.CancelledError):
             await task
+
+
+def _immediate_fire_daily_schedule_croniter() -> type:
+    """A croniter double that fires immediately but reports a DAILY
+    schedule to ``_sub_daily``, which asks the same module for two
+    consecutive slots of a fresh instance.
+
+    The first slot an instance answers is 0.05 s out (the loop's own fire),
+    every later slot on that instance is a day past the previous one, so
+    the schedule reads daily and the day latch stays in charge.
+    """
+
+    class _Croniter:
+        def __init__(self, expr: str, start_time: object) -> None:
+            self._previous: datetime | None = None
+
+        def get_next(self, dt_type: type[datetime]) -> datetime:
+            if self._previous is None:
+                self._previous = datetime.now(UTC) + timedelta(seconds=0.05)
+            else:
+                self._previous += timedelta(days=1)
+            return self._previous
+
+    return _Croniter
+
+
+async def test_prune_loop_batch_gate_refusal_stays_unfinished_across_reelection(
+    monkeypatch: Any,  # type: ignore[reportUnknownParameterType]
+) -> None:
+    """A batch-drain refusal remains an unfinished attempt even if the pod
+    regains leadership before the backend returns."""
+    import croniter as croniter_mod
+
+    import taskq.worker._leader_sweeps as _leader_sweeps_mod
+
+    monkeypatch.setattr(_leader_sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    monkeypatch.setattr(_leader_sweeps_mod, "_PRUNE_RETRY_BACKOFF_CAP_SECS", 0.2)
+    monkeypatch.setattr(croniter_mod, "croniter", _soon_then_far_croniter())
+
+    leader_conn = _FakeConnForPrune(
+        batch_rows=[[_full_batch_record(3)] for _ in range(2 * len(TERMINAL_STATUSES))],
+        fetchval_result=True,
+    )
+    leader, deps, backend, _, _, shutdown = await _make_leader(
+        leader_conn=leader_conn,
+        dispatcher_pool=_PoolWithFixedConn(leader_conn),
+        is_leader=True,
+        monkeypatch=monkeypatch,
+    )
+    attempts: list[object] = []
+
+    async def cut_then_reelect(cutoff: object, **bounds: object) -> int:
+        attempts.append(cutoff)
+        if len(attempts) == 1:
+            deps.stop_leading()
+            gate = bounds["drain_gate"]
+            assert callable(gate)
+            assert not gate(), "the first batch drain must be refused on demotion"
+            # A pooled backend can release its connection here. If leadership
+            # returns during that await, the refusal must still govern the attempt.
+            await asyncio.sleep(0)
+            deps.is_leader.set()
+        return 0
+
+    backend.prune_old_batches = cut_then_reelect  # type: ignore[method-assign]  # Why: per-test override of the backend call the loop awaits.
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader._prune_loop(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(
+                    event.get("event") in {"prune-completed", "prune-drain-cut-demotion"}
+                    for event in captured
+                ),
+                description="the first batch drain must reach a cut or completion outcome",
+                timeout=3.0,
+            )
+            if any(event.get("event") == "prune-drain-cut-demotion" for event in captured):
+                await wait_for_condition(
+                    lambda: any(event.get("event") == "prune-completed" for event in captured),
+                    description="the retry after a demotion-cut batch drain must finish the day",
+                    timeout=3.0,
+                )
+        finally:
+            shutdown.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    events = [event.get("event") for event in captured]
+    assert len(attempts) >= 2, (
+        "a refused batch drain must be retried after leadership returns; "
+        f"captured events were {events!r}"
+    )
+    assert "prune-drain-cut-demotion" in events, (
+        f"re-election must not erase the batch drain's refusal; captured events were {events!r}"
+    )
+    assert events.index("prune-drain-cut-demotion") < events.index("prune-completed"), (
+        "the cut attempt must not announce completion before the retry drains the remainder"
+    )
+
+
+@pytest.mark.parametrize(
+    "fail_with",
+    [TimeoutError, asyncpg.QueryCanceledError, asyncpg.TransactionTimeoutError],
+    ids=["client-deadline", "server-side-cancel", "cumulative-transaction-deadline"],
+)
+async def test_prune_loop_batch_prune_deadline_leaves_the_day_unfinished(
+    monkeypatch: Any,  # type: ignore[reportUnknownParameterType]
+    fail_with: type[BaseException],
+) -> None:
+    """A deadline abort while deleting batch rows is an unfinished day: it is
+    counted once on the sweep-timeout metric, the ladder re-attempts within
+    the day, and the day is announced complete only after a batch prune
+    finishes."""
+    import croniter as croniter_mod
+
+    import taskq.worker._leader_sweeps as _leader_sweeps_mod
+
+    monkeypatch.setattr(_leader_sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    monkeypatch.setattr(_leader_sweeps_mod, "_PRUNE_RETRY_BACKOFF_CAP_SECS", 0.2)
+    monkeypatch.setattr(croniter_mod, "croniter", _soon_then_far_croniter())
+    recorded_timeouts: list[str] = []
+    monkeypatch.setattr(_leader_sweeps_mod, "record_sweep_timeout", recorded_timeouts.append)
+
+    # Two attempts' worth of terminal-prune batches: every terminal status
+    # answers one short batch per attempt, so each attempt deletes rows and
+    # reports a completion line.
+    leader_conn = _FakeConnForPrune(
+        batch_rows=[[_full_batch_record(3)] for _ in range(2 * len(TERMINAL_STATUSES))],
+        fetchval_result=True,
+    )
+    leader, _deps, backend, _, _, shutdown = await _make_leader(
+        leader_conn=leader_conn,
+        dispatcher_pool=_PoolWithFixedConn(leader_conn),
+        is_leader=True,
+        monkeypatch=monkeypatch,
+    )
+    attempts: list[object] = []
+    failures: list[BaseException] = [fail_with("aborted mid-drain")]
+
+    async def flaky_batch_prune(cutoff: object, **_bounds: object) -> int:
+        attempts.append(cutoff)
+        if failures:
+            raise failures.pop()
+        return 0
+
+    backend.prune_old_batches = flaky_batch_prune  # type: ignore[method-assign]  # Why: per-test override of the backend call the loop awaits.
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader._prune_loop(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == "prune-completed" for event in captured),
+                description="the retry after a deadline abort must finish its terminal "
+                "prune so the day is announced complete only after the batch prune",
+                timeout=3.0,
+            )
+        finally:
+            shutdown.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    assert len(attempts) >= 2, (
+        "a deadline abort during the batch prune must leave the day unstamped, "
+        f"so the ladder retries it within the day; the batch prune ran {len(attempts)} times"
+    )
+    assert recorded_timeouts == ["batch_prune"], (
+        "the deadline abort is counted once on the sweep-timeout metric under "
+        f"batch_prune, not once per layer; got {recorded_timeouts!r}"
+    )
+    events = [event.get("event") for event in captured]
+    failed_events = [event for event in captured if event.get("event") == "batch-prune-failed"]
+    assert failed_events, f"the abort must be reported; got {events!r}"
+    assert failed_events[0].get("worker_id") == str(leader._worker_id)
+    assert "loop-unexpected-error" not in events, (
+        "every deadline family member must use the transient arm, not the "
+        f"unexpected-error guard; got {events!r}"
+    )
+    assert events.index("prune-completed") > events.index("batch-prune-failed"), (
+        f"the day was announced complete before the failed batch prune; event order was {events!r}"
+    )
+
+
+@pytest.mark.parametrize(
+    "fail_with",
+    [OSError, asyncpg.exceptions.DeadlockDetectedError],
+    ids=["os-error", "deadlock-detected"],
+)
+async def test_prune_loop_batch_prune_non_deadline_transient_records_unexpected_error(
+    monkeypatch: pytest.MonkeyPatch,
+    fail_with: type[BaseException],
+) -> None:
+    """A non-deadline transient error during batch prune increments
+    sweep_unexpected_errors for batch_prune (not sweep_timeouts), logs
+    worker_id, and leaves the day unstamped so the retry completes it."""
+    import croniter as croniter_mod
+
+    import taskq.obs._otel as otel_mod
+    import taskq.worker._leader_sweeps as _leader_sweeps_mod
+    from taskq.testing.otel import counter_data_points, setup_meter
+
+    reader = setup_meter(monkeypatch)
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+    monkeypatch.setattr(_leader_sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    monkeypatch.setattr(_leader_sweeps_mod, "_PRUNE_RETRY_BACKOFF_CAP_SECS", 0.2)
+    monkeypatch.setattr(croniter_mod, "croniter", _soon_then_far_croniter())
+
+    leader_conn = _FakeConnForPrune(
+        batch_rows=[[_full_batch_record(2)] for _ in range(2 * len(TERMINAL_STATUSES))],
+        fetchval_result=True,
+    )
+    leader, _deps, backend, _, _, shutdown = await _make_leader(
+        leader_conn=leader_conn,
+        dispatcher_pool=_PoolWithFixedConn(leader_conn),
+        is_leader=True,
+        monkeypatch=monkeypatch,
+    )
+    attempts: list[object] = []
+    failures: list[BaseException] = [fail_with("transient non-deadline fault")]
+
+    async def flaky_batch_prune(cutoff: object, **_bounds: object) -> int:
+        attempts.append(cutoff)
+        if failures:
+            raise failures.pop()
+        return 0
+
+    backend.prune_old_batches = flaky_batch_prune  # type: ignore[method-assign]  # Why: per-test override of the backend call the loop awaits.
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader._prune_loop(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == "prune-completed" for event in captured),
+                description="the retry after a non-deadline transient batch-prune failure must "
+                "complete the day",
+                timeout=3.0,
+            )
+        finally:
+            shutdown.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    assert len(attempts) >= 2, (
+        "a non-deadline transient batch-prune failure must leave the day unstamped so the "
+        f"retry ladder runs again; ran {len(attempts)} times"
+    )
+    unexpected_points = [
+        dp
+        for dp in counter_data_points(reader, "taskq.maintenance_leader.sweep_unexpected_errors")
+        if dp.attributes == {"sweep_name": "batch_prune"}
+    ]
+    assert sum(int(dp.value) for dp in unexpected_points) == 1, (
+        f"expected one unexpected-error count for batch_prune, got {unexpected_points!r}"
+    )
+    timeout_points = [
+        dp
+        for dp in counter_data_points(reader, "taskq.maintenance_leader.sweep_timeouts")
+        if dp.attributes == {"sweep_name": "batch_prune"}
+    ]
+    assert timeout_points == [], (
+        f"a non-deadline error must not increment sweep_timeouts; got {timeout_points!r}"
+    )
+    failed_events = [e for e in captured if e.get("event") == "batch-prune-failed"]
+    assert len(failed_events) == 1
+    assert failed_events[0].get("worker_id") == str(leader._worker_id)
+    events = [event.get("event") for event in captured]
+    assert events.index("prune-completed") > events.index("batch-prune-failed")
+
+
+@pytest.mark.parametrize(
+    "fail_with",
+    [NotImplementedError, asyncpg.exceptions.UndefinedTableError],
+    ids=["backend-without-the-batch-lane", "schema-without-batch-tables"],
+)
+async def test_prune_loop_batch_prune_optional_capability_completes_the_day(
+    monkeypatch: Any,  # type: ignore[reportUnknownParameterType]
+    fail_with: type[BaseException],
+) -> None:
+    """A permanent optional-capability gap does not enter the transient
+    ladder: it is warned loudly and the completed terminal prune still
+    stamps the day, so the next fire defers to the latch."""
+    import croniter as croniter_mod
+
+    monkeypatch.setattr(croniter_mod, "croniter", _immediate_fire_daily_schedule_croniter())
+
+    leader_conn = _FakeConnForPrune(batch_rows=[], fetchval_result=True)
+    leader, _deps, backend, _, _, shutdown = await _make_leader(
+        leader_conn=leader_conn,
+        dispatcher_pool=_PoolWithFixedConn(leader_conn),
+        is_leader=True,
+        monkeypatch=monkeypatch,
+    )
+    attempts: list[object] = []
+
+    async def unavailable_batch_prune(cutoff: object, **_bounds: object) -> int:
+        attempts.append(cutoff)
+        raise fail_with("the batch lane is not available")
+
+    backend.prune_old_batches = unavailable_batch_prune  # type: ignore[method-assign]  # Why: per-test override of the backend call the loop awaits.
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader._prune_loop(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == "prune-skipped-day-latch" for event in captured),
+                description="a permanent batch-prune gap must complete the day: the "
+                "next fire is deferred by the day latch",
+                timeout=3.0,
+            )
+        finally:
+            shutdown.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    events = [event.get("event") for event in captured]
+    assert len(attempts) == 1, (
+        "a permanent capability gap must not spin on the transient ladder; "
+        f"the batch prune ran {len(attempts)} times"
+    )
+    assert "batch-prune-unavailable" in events, "the gap must be named loudly"
+    assert "batch-prune-failed" not in events, "a permanent gap is not a transient failure"
+    assert "prune-skipped-day-latch" in events, (
+        "the terminal prune's day must be complete, so the next fire defers to the latch"
+    )
+
+
+async def test_prune_loop_batch_prune_unexpected_error_is_fatal_at_the_guard_cap(
+    monkeypatch: Any,  # type: ignore[reportUnknownParameterType]
+) -> None:
+    """An unrecognised batch-prune error reaches the loop's backstop once
+    per attempt, advances one retry rung, and is deliberately fatal at the
+    configured cap instead of being retried forever."""
+    import croniter as croniter_mod
+
+    import taskq.worker._leader_sweeps as _leader_sweeps_mod
+    import taskq.worker._transient as transient_mod
+
+    monkeypatch.setattr(croniter_mod, "croniter", _soon_then_far_croniter())
+    monkeypatch.setattr(transient_mod, "DEFAULT_MAX_CONSECUTIVE_UNEXPECTED", 2)
+    monkeypatch.setattr(_leader_sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    monkeypatch.setattr(_leader_sweeps_mod, "_PRUNE_RETRY_BACKOFF_CAP_SECS", 0.2)
+    retry_delays: list[float] = []
+
+    async def immediate_attempt(
+        _shutdown: asyncio.Event,
+        _next_fire: datetime,
+        retry_backoff: float | None,
+        *,
+        tick_period_secs: float | None = None,
+    ) -> bool:
+        if retry_backoff is not None:
+            retry_delays.append(retry_backoff)
+        return retry_backoff is not None
+
+    monkeypatch.setattr(_leader_sweeps_mod, "_sleep_until_next_attempt", immediate_attempt)
+
+    leader_conn = _FakeConnForPrune(batch_rows=[], fetchval_result=True)
+    leader, _deps, backend, _, _, shutdown = await _make_leader(
+        leader_conn=leader_conn,
+        dispatcher_pool=_PoolWithFixedConn(leader_conn),
+        is_leader=True,
+        monkeypatch=monkeypatch,
+    )
+
+    async def broken_batch_prune(cutoff: object, **_bounds: object) -> int:
+        raise ValueError("unmapped batch-prune failure")
+
+    backend.prune_old_batches = broken_batch_prune  # type: ignore[method-assign]  # Why: per-test override of the backend call the loop awaits.
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader._prune_loop(shutdown))
+        try:
+            with pytest.raises(ValueError, match="unmapped batch-prune failure"):
+                await asyncio.wait_for(task, timeout=5.0)
+        finally:
+            shutdown.set()
+            with contextlib.suppress(asyncio.CancelledError, ValueError):
+                await task
+
+    unexpected = [
+        event
+        for event in captured
+        if event.get("event") == "loop-unexpected-error" and event.get("loop") == "leader.prune"
+    ]
+    assert len(unexpected) == 2, (
+        "the unmapped error must reach guard.unexpected on each attempt, so the "
+        f"configured fatal cap governs it; captured {[e.get('event') for e in captured]!r}"
+    )
+    assert retry_delays == [0.02], (
+        "one failed attempt must advance the retry ladder exactly one rung; "
+        f"the first retry was scheduled with {retry_delays!r}"
+    )
+
+
+async def test_prune_loop_skips_batch_prune_when_shutdown_cuts_the_drain(
+    monkeypatch: Any,  # type: ignore[reportUnknownParameterType]
+) -> None:
+    """A shutdown mid-drain is an unfinished day: no batch prune starts after
+    the cut, the day latch stays unstamped, and the cut is recorded."""
+    import croniter as croniter_mod
+
+    monkeypatch.setattr(croniter_mod, "croniter", _immediate_fire_daily_schedule_croniter())
+
+    shutdown = asyncio.Event()
+    batches_seen: list[int] = []
+
+    def on_batch() -> None:
+        batches_seen.append(1)
+        if len(batches_seen) == 2:
+            shutdown.set()
+
+    leader_conn = _HookedPruneBatchConn(batch_size=10, on_batch=on_batch)
+    leader, deps, backend, _, _, _ = await _make_leader(
+        leader_conn=leader_conn,
+        dispatcher_pool=_PoolWithFixedConn(leader_conn),
+        is_leader=True,
+        monkeypatch=monkeypatch,
+    )
+    deps.settings.prune_cron_expr = "* * * * *"
+    deps.settings.prune_batch_size = 10
+    batch_prune_calls: list[object] = []
+
+    async def recording_batch_prune(cutoff: object, **_bounds: object) -> int:
+        batch_prune_calls.append(cutoff)
+        return 0
+
+    backend.prune_old_batches = recording_batch_prune  # type: ignore[method-assign]  # Why: per-test override of the backend call the loop awaits.
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader._prune_loop(shutdown))
+        await asyncio.wait_for(task, timeout=5.0)
+
+    events = [event.get("event") for event in captured]
+    assert batch_prune_calls == [], (
+        f"no batch prune may start once shutdown cut the terminal drain; got {batch_prune_calls!r}"
+    )
+    assert "prune-drain-cut-shutdown" in events, (
+        f"a shutdown cut is an unfinished day and must be recorded; got {events!r}"
+    )
+    cut_event = next(e for e in captured if e.get("event") == "prune-drain-cut-shutdown")
+    assert "batches_pruned" not in cut_event, (
+        "batches_pruned must be omitted when batch_prune never ran"
+    )
+    assert "prune-drain-cut-demotion" not in events, "a shutdown is not a demotion"
+    assert "prune-completed" not in events, (
+        "a cut is not a completed day, so no completion line may be emitted"
+    )
+
+
+async def test_prune_loop_threads_the_drain_gate_and_bounds_into_the_batch_prune(
+    monkeypatch: Any,  # type: ignore[reportUnknownParameterType]
+) -> None:
+    """The loop hands the batch drain the same gate that stopped the terminal
+    drain, its own pool-checkout bound, and the derived statement bound."""
+    import croniter as croniter_mod
+
+    from taskq.worker._leader_sweeps import (
+        _prune_statement_timeout_ms,  # pyright: ignore[reportPrivateUsage]  # Why: the loop's own derivation, read from its single source rather than restated.
+    )
+
+    monkeypatch.setattr(croniter_mod, "croniter", _immediate_fire_daily_schedule_croniter())
+
+    leader_conn = _FakeConnForPrune(batch_rows=[], fetchval_result=True)
+    leader, deps, backend, _, _, shutdown = await _make_leader(
+        leader_conn=leader_conn,
+        dispatcher_pool=_PoolWithFixedConn(leader_conn),
+        is_leader=True,
+        monkeypatch=monkeypatch,
+    )
+    bounds_seen: list[dict[str, object]] = []
+
+    async def recording_batch_prune(cutoff: object, **bounds: object) -> int:
+        bounds_seen.append(dict(bounds))
+        return 0
+
+    backend.prune_old_batches = recording_batch_prune  # type: ignore[method-assign]  # Why: per-test override of the backend call the loop awaits.
+
+    task = asyncio.create_task(leader._prune_loop(shutdown))
+    try:
+        await wait_for_condition(
+            lambda: bool(bounds_seen),
+            description="the prune loop must reach its batch-cleanup call",
+            timeout=3.0,
+        )
+    finally:
+        shutdown.set()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    bounds = bounds_seen[0]
+    assert callable(bounds["drain_gate"]), (
+        "the batch drain must receive the live drain gate so a shutdown or "
+        "demotion cuts it between batches"
+    )
+    assert bounds["acquire_timeout"] == deps.settings.dispatcher_command_timeout, (
+        "the batch drain's checkout is bounded by the dispatcher command timeout"
+    )
+    assert bounds["statement_timeout_ms"] == _prune_statement_timeout_ms(
+        deps.settings.dispatcher_command_timeout
+    ), "each batch carries the derived server-side statement bound"
 
 
 async def test_archive_expiry_loop_retries_failed_attempt_with_backoff(

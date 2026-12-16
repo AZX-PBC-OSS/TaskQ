@@ -151,7 +151,7 @@ class _FakeDeps:
 
 
 class _FakeBackend:
-    async def prune_old_batches(self, cutoff: object) -> int:
+    async def prune_old_batches(self, cutoff: object, **_bounds: object) -> int:
         return 0
 
 

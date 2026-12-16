@@ -891,7 +891,7 @@ class JobsClient:
         failure_policy: BatchFailurePolicy | None = None,
         finalizer: EnqueueItem[Any] | None = None,
     ) -> BatchHandle[R]:
-        """Enqueue multiple jobs in a single batched INSERT and return a
+        """Enqueue multiple jobs as one batched operation and return a
         :class:`~taskq.batch.BatchHandle`.
 
         All ``items`` share a single ``batch_id`` UUID written into each
@@ -971,8 +971,8 @@ class JobsClient:
         :class:`~taskq.exceptions.MaxPendingExceededError` raises with
         nothing committed. The partial-admission
         :class:`~taskq.exceptions.BatchMaxPendingExceededError` (with its
-        ``refusals`` / ``refused_indices`` / ``admitted_count`` fields)
-        is now only the plain-batch contract.
+        ``refusals`` / ``refused_indices`` / ``admitted_count`` /
+        ``admitted_rows`` fields) is only the plain-batch contract.
 
         On a caller-supplied connection with an open transaction, the
         caller controls the durability of the whole unit: it commits or
@@ -2004,7 +2004,7 @@ class JobsClient:
         *,
         allow_empty_filter: bool = False,
     ) -> BulkCancelResult:
-        """Cancel all jobs matching *filter* in a single set-based operation.
+        """Target every eligible job matching *filter* in bounded committed batches.
 
         Pending/scheduled jobs are moved straight to terminal 'cancelled'
         (no running actor to cooperate with). Running jobs get
@@ -2012,8 +2012,14 @@ class JobsClient:
         heartbeat-driven cancel controller observes the phase change and
         sets the in-process ``cancel_event``.
 
+        Convergence is a bounded fixpoint (currently at most three rounds),
+        not absolute: sustained concurrent re-pends can leave a residual
+        after a normal return. Re-run the call when full convergence is
+        required; see :meth:`taskq.backend.Backend.cancel_where` for the
+        residual and re-probe contract.
+
         **Guardrail:** a filter with no predicates (no queue, status,
-        actor, identity_key, batch_id, tags, active, or created_before)
+        actor, identity_key, batch_id, tags, unfinished, or created_before)
         is rejected with :class:`EmptyFilterError` unless
         ``allow_empty_filter=True`` is passed.
 
@@ -2025,9 +2031,9 @@ class JobsClient:
         are ordinary matches.
 
         **Filter fields used:** ``queue``, ``status``, ``actor``,
-        ``identity_key``, ``batch_id``, ``tags``, ``active``,
-        ``created_before``. The ``limit``, ``cursor``, and ``order_by``
-        fields are ignored.
+        ``identity_key``, ``batch_id``, ``tags``, ``unfinished`` (or its
+        deprecated alias ``active``), and ``created_before``. The ``limit``,
+        ``cursor``, and ``order_by`` fields are ignored.
 
         Returns a :class:`BulkCancelResult` with counts and affected IDs.
         """

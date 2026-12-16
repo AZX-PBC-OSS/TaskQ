@@ -516,6 +516,52 @@ class TestPostgresPruneOldBatches:
         row = await backend.get_batch(bid)
         assert row is not None
 
+    async def test_prune_stops_the_batch_drain_on_a_refused_gate(self, jobs_app: JobsApp) -> None:
+        """The gate is consulted between committed batches: a refusal keeps the
+        remainder for the next attempt and returns the committed partial count."""
+        backend = jobs_app.backend
+        for _ in range(3):
+            bid = new_uuid()
+            await backend.create_batch(bid, "default", 1, 1, None, None)
+            await backend.complete_batch(bid)
+
+        cutoff = datetime.now(UTC) + timedelta(seconds=1)
+        answers = iter([True, False])
+        gate_calls: list[int] = []
+
+        def gate() -> bool:
+            gate_calls.append(1)
+            return next(answers, False)
+
+        pruned = await backend.prune_old_batches(cutoff, drain_gate=gate, batch_size=1)
+
+        assert pruned == 1, "only the batch committed before the refusal is reported"
+        assert len(gate_calls) == 2, "one gate check per batch, the refusing one included"
+        remaining = await backend.list_batches(BatchFilter(active=False))
+        assert len(remaining) == 2, f"the refused remainder must survive; got {remaining!r}"
+
+    async def test_prune_runs_each_batch_under_the_statement_timeout(
+        self, jobs_app: JobsApp
+    ) -> None:
+        """A statement bound and a checkout bound run each self-committing batch
+        inside its own bounded transaction on a pooled connection."""
+        backend = jobs_app.backend
+        for _ in range(2):
+            bid = new_uuid()
+            await backend.create_batch(bid, "default", 1, 1, None, None)
+            await backend.complete_batch(bid)
+
+        cutoff = datetime.now(UTC) + timedelta(seconds=1)
+        pruned = await backend.prune_old_batches(
+            cutoff,
+            acquire_timeout=5.0,
+            statement_timeout_ms=4321,
+            batch_size=1,
+        )
+
+        assert pruned == 2
+        assert await backend.list_batches(BatchFilter(active=False)) == []
+
 
 # ── enqueue_batch_atomic on a caller connection ──────────────────
 

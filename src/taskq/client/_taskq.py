@@ -2917,7 +2917,7 @@ class TaskQ:
         *,
         allow_empty_filter: bool = False,
     ) -> BulkCancelResult:
-        """Cancel all jobs matching *filter*. See :meth:`JobsClient.cancel_where`."""
+        """Cancel eligible jobs matching *filter* in bounded committed batches. See :meth:`JobsClient.cancel_where`."""
         return await self._require_open().cancel_where(
             filter, reason, allow_empty_filter=allow_empty_filter
         )

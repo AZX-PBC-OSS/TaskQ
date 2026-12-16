@@ -4827,10 +4827,12 @@ def job_cancel_where(
     ] = False,
     pg_credential_provider: PgCredentialProviderOption = None,
 ) -> None:
-    """Bulk cancel every job matching the given filters.
+    """Bulk cancel eligible jobs matching the given filters in bounded committed batches.
 
-    Refuses to run with no filter at all: a naked full-table cancel is
-    the one mistake this command cannot walk back.
+    Under concurrent churn a residual may remain after a normal return;
+    re-running converges once churn subsides. Refuses to run with no filter at
+    all: a naked full-table cancel is the one mistake this command cannot walk
+    back.
     """
     settings = load_cli_settings(TaskQSettings, pg_provider_ref=pg_credential_provider)
     asyncio.run(

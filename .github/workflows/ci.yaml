@@ -981,6 +981,11 @@ jobs:
           for module in "${modules[@]}"; do
             uv run --no-sync pytest "${module}" --fail-on-skip -rs
           done
+          # The batch collision module is not PG 19 exclusive: its pop-race
+          # cases describe the DO NOTHING render and skip here. Only the
+          # DO SELECT case runs in this lane, and it must not skip.
+          uv run --no-sync pytest tests/test_postgres_enqueue_batch_collision.py \
+            -k TestDoSelectBatchInsert --fail-on-skip -rs
 
   pg18-6-regression:
     # PostgreSQL 18.6 is the patch level the managed clouds are on (AWS

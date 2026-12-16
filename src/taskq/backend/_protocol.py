@@ -14,7 +14,7 @@ import asyncio
 import math
 import re
 import warnings
-from collections.abc import Collection, Container, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager as AsyncContextManager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -54,6 +54,7 @@ from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_EVENT_VISIBILITY_DELAY,
+    DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     DEFAULT_RECLAIM_POLL_LIMIT,
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     MIN_DEFERRAL_INTERVAL,
@@ -325,6 +326,20 @@ __all__ = [
 #     O(1) by-key read and delete. A pre-v3 implementation lacks both and
 #     raises AttributeError when called (loud, not silent), so they fold into
 #     the same unreleased v3 contract.
+#     prune_old_batches gained the keyword-only ``drain_gate``,
+#     ``acquire_timeout``, ``statement_timeout_ms``, and ``batch_size``
+#     arguments, the bounded-drain contract the prune loop now relies on.
+#     A v2-era implementation rejects the keywords with a TypeError (loud,
+#     not silent), so this additive expansion folds into the unreleased v3
+#     contract.
+#     BatchMaxPendingExceededError gained the additive ``admitted_rows``
+#     field, the rows the admitted items resolved to in admitted-item order.
+#     ``enqueue_batch`` must populate it. The COPY path (which returns a row
+#     count) and the chunked streaming remap leave it empty because neither
+#     returns per-item handles to reconcile. A v2-era implementation leaves
+#     it empty too, which a deferred replay reads as a backend contract
+#     violation and fails loudly rather than reconciling handles against
+#     stale synthetic ids.
 BACKEND_PROTOCOL_VERSION: Final[int] = 3
 
 # ── Type aliases (PEP 695) ─────────────────────────────────────────────
@@ -1757,11 +1772,17 @@ class JobFilter:
 
     For ``cancel_where``, the ``limit``, ``cursor``, and ``order_by``
     fields are ignored, a bulk cancel is not paginated. It is still not
-    paginated in outcome, every matching row is cancelled, but the
-    write executes as internally bounded committed batches, so a
+    paginated in outcome: the write targets every eligible matching row,
+    but executes as internally bounded committed batches, so a
     mid-operation failure leaves partial progress rather than rolling
     back everything (re-running continues; already-cancelled rows are
-    skipped). Use :meth:`has_predicates` to check whether the filter has
+    skipped). Convergence across those batches is a bounded fixpoint:
+    the drain re-scans the match set for a bounded number of rounds
+    (currently at most three) to catch rows a concurrent re-pend moved
+    behind the scan cursor. Under sustained re-pends a residual may
+    remain after a normal return; re-probe or re-run when no eligible
+    matching row may remain (see :meth:`Backend.cancel_where`). Use
+    :meth:`has_predicates` to check whether the filter has
     at least one predicate before passing it to ``cancel_where``.
 
     Heads-up: ``unfinished=True`` means 'not yet finished', a superset of
@@ -2868,8 +2889,8 @@ class Backend(Protocol):
     writes if the actor raises.
 
     ``InMemoryBackend`` returns True, it has no real transaction
-    concept, so ``SubJobEnqueuer`` buffers scalar and managed-batch
-    operations, flushing on actor success / discarding on failure. A
+    concept, so ``SubJobEnqueuer`` buffers scalar and batch operations,
+    flushing on actor success / discarding on failure. A
     third-party ``Backend`` implementation that wants transactional
     simulation in tests can opt in by overriding this to True.
     """
@@ -2928,7 +2949,9 @@ class Backend(Protocol):
         order.  For idempotency-key collisions the existing row is
         returned; its ``id`` will differ from the requested ``args.id``.
         On a cap refusal no rows are returned, the typed error carries
-        the refused item indices and the admitted count instead.
+        the refused item indices, the admitted count and the
+        ``admitted_rows`` those admitted items resolved to (in
+        admitted-item order) instead.
         """
         ...
 
@@ -3564,7 +3587,7 @@ class Backend(Protocol):
         *,
         max_affected: int | None = None,
     ) -> BulkCancelResult:
-        """Cancel all jobs matching *filter* in a set-based operation.
+        """Cancel eligible jobs matching *filter* in bounded committed batches.
 
         Pending/scheduled jobs → terminal 'cancelled'.
         Running jobs → cancel_phase=1 (cooperative cancel + NOTIFY).
@@ -3575,11 +3598,28 @@ class Backend(Protocol):
 
         The filter's ``limit``, ``cursor``, and ``order_by`` fields are
         ignored, this is a bulk write, not a paginated read. The write is
-        still not paginated in outcome, every cancellable matching row is
-        cancelled, but it executes as internally bounded committed batches,
+        still not paginated in outcome: it targets every cancellable matching
+        row, but executes as internally bounded committed batches,
         so a mid-operation failure leaves partial progress rather than
         rolling back everything (re-running continues; already-cancelled
         rows are skipped).
+
+        Convergence across those batches is a bounded fixpoint, not
+        absolute. The drain re-walks the match set for a bounded number
+        of rounds (currently at most three) so a matching row re-pended
+        mid-drain behind the scan cursor, by a snooze denial, a shutdown
+        interrupt, or a reclaim, is still picked up by a later round's
+        fresh scan. Under sustained concurrent re-pends the rounds can
+        end with a residual still matching the filter after a normal
+        return: the result counts what this call wrote, not what still
+        matches. To confirm that no eligible matching row remains,
+        re-probe it (for example with :meth:`list_cancel_candidates`).
+        To drain a residual, re-run this call until it reports nothing
+        affected; each re-run skips rows earlier calls already cancelled
+        or requested, so repeated calls converge once concurrent churn
+        subsides. A zero-affected result does not prove that the original
+        filter is empty: terminal rows, running rows with a cancel already
+        requested, and workflow-owned rows are outside the write set.
 
         *max_affected* caps the WRITE: at most that many rows are written by
         this call, and :attr:`BulkCancelResult.cap_reached` says whether the
@@ -4463,4 +4503,24 @@ class Backend(Protocol):
     async def prune_old_batches(
         self,
         cutoff: datetime,
-    ) -> int: ...
+        *,
+        drain_gate: Callable[[], bool] | None = None,
+        acquire_timeout: float | None = None,
+        statement_timeout_ms: int | None = DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
+        batch_size: int = DEFAULT_CHUNK_SIZE,
+    ) -> int:
+        """Delete completed batches older than *cutoff* whose members are
+        gone, one bounded batch at a time, and return the total deleted.
+
+        *drain_gate* is called before every batch; a ``False`` return stops
+        the drain, leaves the committed batches committed, and returns the
+        partial total. *acquire_timeout* bounds the pool checkout that
+        carries the drain. *statement_timeout_ms* defaults to
+        :data:`~taskq.constants.DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS` and arms
+        the server-side statement bound on each self-committing batch; pass
+        ``None`` explicitly to opt out. *batch_size* is the largest number of
+        rows one committed batch may delete. An in-memory implementation,
+        which has no pool and no server-side statement bound, validates the
+        bound arguments, honours the gate, and executes in memory for parity.
+        """
+        ...

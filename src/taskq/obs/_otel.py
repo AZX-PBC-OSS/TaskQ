@@ -3803,6 +3803,48 @@ _cron_slots_behind_gauge = _module_observable_gauge(
 # iterator over a frozen object.
 
 
+def record_sweep_duration(sweep_name: str, duration_ms: float) -> None:
+    """Record one maintenance call's wall-clock duration on every exit path."""
+    _sweep_duration_ms.record(duration_ms, {"sweep_name": sweep_name})
+
+
+_sweep_duration_ms = _module_histogram(
+    "taskq.maintenance_leader.sweep_duration_ms",
+    attr="_sweep_duration_ms",
+    description="Per-sweep-tick wall-clock duration in milliseconds.",
+    unit="ms",
+    boundaries=(
+        0.0,
+        5.0,
+        10.0,
+        25.0,
+        50.0,
+        75.0,
+        100.0,
+        250.0,
+        500.0,
+        750.0,
+        1000.0,
+        2500.0,
+        5000.0,
+        7500.0,
+        10000.0,
+    ),
+)
+
+
+def record_sweep_rows(sweep_name: str, rows: int) -> None:
+    """Record rows committed by a maintenance call, including partial drains."""
+    _sweep_rows.add(rows, {"sweep_name": sweep_name})
+
+
+_sweep_rows = _module_counter(
+    "taskq.maintenance_leader.sweep_rows",
+    attr="_sweep_rows",
+    description="Rows affected per sweep tick, with sweep_name label.",
+)
+
+
 def record_sweep_timeout(sweep_name: str) -> None:
     """Count a sweep or sampler read that did not complete.
 
@@ -3907,11 +3949,12 @@ def record_sweep_success(sweep_name: str, *, cadence_s: float | None = None) -> 
     sweep still making progress?" independently of row counts, so a
     sweep that finds zero eligible rows every tick (healthy) is
     distinguishable from one that never completes (stalled). The
-    row-count counter and the duration histogram share this call site
-    but not this sample population: a timed-out sweep records duration
-    and a timeout but no row sample, so rows and duration must be read
-    as different populations, which the sweep_timeouts counter
-    reconciles.
+    row-count counter and the duration histogram have a broader sample
+    population than this success stamp: a timed-out sweep records duration
+    and a timeout but no success stamp. Its row counter reports only
+    committed work, so a failure before the first commit emits no row
+    sample while a partial drain reports its committed prefix. The
+    sweep_timeouts counter reconciles these different populations.
 
     *cadence_s* registers the sweep's own repeat interval when its setting
     names one (a cadence-gated arm); ``None`` leaves the leader's
@@ -3993,22 +4036,27 @@ _sweep_batch_size_configured_cache: dict[str, int] = {}
 
 
 def record_sweep_batch_size_configured(sweep_name: str, configured_size: int) -> None:
-    """Record the batch size this worker is CONFIGURED to use for *sweep_name*.
+    """Record the full-tier batch size *sweep_name* is configured to use.
 
-    Emitted at the same call site as :func:`record_sweep_batch_size` so
-    the two gauges carry the same ``sweep_name`` label set and a
-    gauge-to-gauge comparison is always label-matched. The alert pair
-    (used vs configured) is what makes the sweep-degraded signal track
-    per-worker ``event_writer_batch_size``: a literal threshold is blind
-    on every deployment whose configured size is not the default.
-    Respects ``_otel_enabled``, no-op when False (its only consumer is
-    the OTel gauge, unlike :func:`record_sweep_batch_size`).
+    Per sweep arm: the backend sweeps configure themselves from
+    ``event_writer_batch_size`` while the prune family and the retention
+    sweep carry their own sizer defaults, so the configured tier is a
+    per-``sweep_name`` value, not one global setting. Emitted at the
+    same call site as :func:`record_sweep_batch_size` so the two gauges
+    carry the same ``sweep_name`` label set and a gauge-to-gauge
+    comparison is always label-matched. The alert pair (used vs
+    configured) is what makes the sweep-degraded signal track each
+    sweep's own configuration: a literal threshold is blind on every
+    deployment whose configured size is not the default.
+
+    Not gated on ``_otel_enabled``: ``maintenance_health`` reads this
+    cache directly as the reduced-tier threshold for each sweep, so the
+    health body needs it exactly when :func:`record_sweep_batch_size`
+    does, OTel export on or off.
 
     Rebind, never write in place, same cross-thread reader discipline as
     :func:`record_sweep_success`.
     """
-    if not _otel_enabled:
-        return
     global _sweep_batch_size_configured_cache
     _sweep_batch_size_configured_cache = {
         **_sweep_batch_size_configured_cache,
@@ -4024,8 +4072,8 @@ def _observe_sweep_batch_size_configured(options: CallbackOptions) -> Iterable[O
 _module_observable_gauge(
     "taskq.maintenance_leader.sweep_batch_size_configured",
     description=(
-        "Rows per committed batch this worker's event_writer_batch_size "
-        "configures for each sweep; compare against "
+        "Rows per committed batch each sweep is configured to use at the "
+        "full tier; compare against "
         "taskq_maintenance_leader_sweep_batch_size to detect the reduced tier."
     ),
     unit="1",
@@ -4051,10 +4099,12 @@ def clear_sweep_health_caches() -> None:
     """
     global _sweep_success_cache, _sweep_batch_size_cache
     global _sweep_success_monotonic_cache, _sweep_cadence_cache
+    global _sweep_batch_size_configured_cache
     _sweep_success_cache = {}
     _sweep_success_monotonic_cache = {}
     _sweep_cadence_cache = {}
     _sweep_batch_size_cache = {}
+    _sweep_batch_size_configured_cache = {}
 
 
 _leader_lease_expires_in_seconds_cache: float | None = None

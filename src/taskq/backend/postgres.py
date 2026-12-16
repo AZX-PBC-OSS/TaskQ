@@ -17,6 +17,7 @@ signals, NOTIFY, and schedule CRUD wiring.
 """
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager as AsyncContextManager
 from dataclasses import replace
@@ -281,6 +282,7 @@ from taskq.obs import (
     log_state_change,
     record_sweep_batch_size,
     record_sweep_batch_size_configured,
+    record_sweep_duration,
 )
 from taskq.queue_capacity import (
     BudgetedDispatchState,
@@ -2742,6 +2744,31 @@ class PostgresBackend:
         async with _bounded_checkout(self._worker_pool, "count_batch_non_terminal") as conn:
             return await _count_batch_non_terminal(conn, self._batch_sql, batch_id)
 
-    async def prune_old_batches(self, cutoff: datetime) -> int:
-        async with _bounded_checkout(self._worker_pool, "prune_old_batches") as conn:
-            return await _prune_old_batches(conn, self._batch_sql, cutoff)
+    async def prune_old_batches(
+        self,
+        cutoff: datetime,
+        *,
+        drain_gate: Callable[[], bool] | None = None,
+        acquire_timeout: float | None = None,
+        statement_timeout_ms: int | None = DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
+        batch_size: int = DEFAULT_CHUNK_SIZE,
+    ) -> int:
+        started = time.monotonic()
+        try:
+            async with _bounded_checkout(
+                self._worker_pool,
+                "prune_old_batches",
+                acquire_timeout=acquire_timeout,
+            ) as conn:
+                return await _prune_old_batches(
+                    conn,
+                    self._batch_sql,
+                    cutoff,
+                    drain_gate=drain_gate,
+                    statement_timeout_ms=statement_timeout_ms,
+                    batch_size=batch_size,
+                )
+        finally:
+            # Checkout failures never reach the batch helper, so the public
+            # boundary owns the duration sample for every outcome.
+            record_sweep_duration("batch_prune", (time.monotonic() - started) * 1000.0)

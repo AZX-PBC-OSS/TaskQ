@@ -123,25 +123,33 @@ EnqueueItem(
 | `fairness_key` | `str \| None` | `None` | Fairness grouping key; only affects a `round_robin` queue |
 | `idempotency_key` | `IdempotencyKey \| str \| None` | `None` | Per-item idempotency token |
 | `idempotency_scope` | `str \| None` | `None` | Per-item scope; `None` or `""` is the global scope |
-| `identity_key` | `IdentityKey \| None` | `None` | Identity string, used by fairness scheduling |
+| `identity_key` | `IdentityKey \| None` | `None` | Identity string, used by fairness scheduling. A bulk batch does not evaluate `unique_for` with it; a single scalar enqueue does. See [`unique_for` does not apply to bulk batch enqueue](#unique_for-does-not-apply-to-bulk-batch-enqueue). |
 | `metadata` | `dict[str, object]` | `{}` | Per-job metadata. Do not set `batch_id`; the library overwrites it. |
 | `tags` | `list[str] \| None` | `None` | Per-job tags. See [Tags](../jobs-clients.md#tags). |
 | `start_to_close` | `timedelta \| None` | `None` | Per-item per-attempt timeout, with the same meaning as `enqueue()`'s |
 
-### `unique_for` does not apply to batch enqueue
+### `unique_for` does not apply to bulk batch enqueue
 
 `unique_for` is a single-enqueue contract. It applies to `enqueue()` and to
 `ctx.jobs.enqueue()`, and to neither `enqueue_batch()`, `enqueue_batch_fast()`,
 nor `enqueue_batch_streaming()`.
 
-The batch paths write every item without a per-identity preflight, because those
+Inside an actor body there is one exception on the sub-job side: a plain
+`ctx.jobs.enqueue_batch()` call with no connection to write on falls back to
+writing each item on its own, and that fallback does evaluate `unique_for` per
+item, so items sharing an `(actor, identity_key)` inside the window collapse
+onto the first stored job. A sub-job batch that has a connection, and every
+client batch method, uses bulk writes instead.
+
+The bulk paths write every item without a per-identity preflight, because those
 round trips are what bulk throughput exists to avoid. Two items with the same
 `(actor, identity_key)` therefore both insert, and the dispatch identity filter
 only ensures one runs at a time. Items from an actor with `unique_for` are also
 counted in full toward `max_pending`.
 
-Deduplicate batch items with per-item `idempotency_key`s instead. That arbiter is
-applied on every batch path.
+Use per-item `idempotency_key`s to deduplicate on the paths that resolve
+collisions. `enqueue_batch_fast()` instead rejects a duplicate key and rolls back
+its batch.
 
 ### Deadline anchoring
 

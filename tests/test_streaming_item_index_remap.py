@@ -214,8 +214,11 @@ async def test_cap_refusal_on_later_chunk_names_stream_global_indices() -> None:
     # stream, not its chunk-local position (0) in the failing chunk.
     assert err.refused_indices == {_cap_capped.name: [2]}
     # The committed prefix folded in: chunk 1's two healthy items plus
-    # the failing chunk's one healthy item.
+    # the failing chunk's one healthy item. The remap returns no per-item
+    # handles, so it must not expose the failing chunk's rows as a partial
+    # admitted_rows sequence that cannot cover the committed prefix.
     assert err.admitted_count == 3
+    assert err.admitted_rows == ()
     assert _stored_for(backend, _cap_healthy.name) == 3
     assert _stored_for(backend, _cap_capped.name) == 1
 

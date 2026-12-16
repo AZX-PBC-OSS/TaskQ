@@ -637,6 +637,7 @@ async def _enqueue_batch(
             refusals=refusals,
             refused_indices=refused_indices,
             admitted_count=len(rows),
+            admitted_rows=tuple(rows),
         )
     return rows
 

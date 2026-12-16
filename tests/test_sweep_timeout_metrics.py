@@ -26,6 +26,7 @@ from taskq.testing.otel import (
     counter_data_points,
     counter_value,
     histogram_points,
+    setup_meter,
 )
 
 _DURATION_METRIC = "taskq.maintenance_leader.sweep_duration_ms"
@@ -35,43 +36,10 @@ _TIMEOUTS_METRIC = "taskq.maintenance_leader.sweep_timeouts"
 
 @pytest.fixture
 def sweep_metric_reader(monkeypatch: pytest.MonkeyPatch) -> InMemoryMetricReader:
-    """Per-test OTel meter isolation for the leader sweep instruments.
-
-    Replaces the module-level instruments the leader loops call through -
-    ``taskq.worker._leader_shared``'s duration histogram and rows counter,
-    plus the obs-level sweep-timeouts counter - with fresh SDK instruments
-    backed by ``InMemoryMetricReader``. ``_otel_enabled`` is forced on
-    because ``record_sweep_timeout`` is a no-op while it is off.
-    monkeypatch auto-restores everything, including a fresh success-stamp
-    cache so a prior test's stamp cannot satisfy this one's assertion.
-    """
-    from opentelemetry.sdk.metrics import MeterProvider
-
-    import taskq.obs as obs_mod
+    """Per-test OTel meter isolation for the leader sweep instruments."""
     import taskq.obs._otel as otel_mod
-    import taskq.worker._leader_shared as shared_mod
 
-    reader = InMemoryMetricReader()
-    meter = MeterProvider(metric_readers=[reader]).get_meter(
-        obs_mod.INSTRUMENTATION_NAME,
-        otel_mod._version(),  # pyright: ignore[reportPrivateUsage]  # Why: same private-helper access as tests/test_obs_sweep_counters.py's metric_reader fixture.
-    )
-
-    monkeypatch.setattr(
-        shared_mod,
-        "_sweep_duration_hist",
-        meter.create_histogram(_DURATION_METRIC, unit="ms"),
-    )
-    monkeypatch.setattr(
-        shared_mod,
-        "_sweep_rows_counter",
-        meter.create_counter(_ROWS_METRIC, unit="1"),
-    )
-    monkeypatch.setattr(
-        otel_mod,
-        "_sweep_timeouts",
-        meter.create_counter(_TIMEOUTS_METRIC, unit="1"),
-    )
+    reader = setup_meter(monkeypatch)
     monkeypatch.setattr(otel_mod, "_otel_enabled", True)
     monkeypatch.setattr(otel_mod, "_sweep_success_cache", {})  # pyright: ignore[reportPrivateUsage]  # Why: fresh cache for the success-stamp assertion; monkeypatch restores the module's dict afterwards.
     return reader

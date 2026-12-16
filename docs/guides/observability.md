@@ -356,6 +356,9 @@ Every line carries the job and worker context when it applies (`job_id`,
 | `queue-cap-refresh-applied` | info | a queue cap change reached the worker |
 | `queue-partition-denied` | info | a tenant partition was at its cap |
 | `prune-failed` / `archive-expiry-failed` | error | a prune-family batch aborted |
+| `batch-prune-aborted` | warning | the batch cleanup aborted; `rows` and `duration_ms` record its committed partial progress |
+| `batch-prune-failed` | warning | a transient batch-cleanup failure left the day unfinished; bounded retry is armed |
+| `batch-prune-unavailable` | warning | the batch cleanup is not available in this deployment (no batch lane, or the batch tables are not migrated yet); the day's job prune still completed |
 | `workflow-cancel-terminal-failed` | warning | the engine could not finish a cancelled node |
 | `ratelimit-rollback-failure` | error | a limiter handle could not be released |
 | `ratelimit-cancel-inflight-error` | warning | a cancelled acquire ended with a store error |
