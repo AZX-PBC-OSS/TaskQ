@@ -211,6 +211,15 @@ preserved``,
 ``not-reinvocable``                                 owner reports (or cannot
                                                    re-invoke the host's
                                                    resolver mid-stream).
+``sse-session-verifier-error``                      A host session verifier
+                                                   raised on an SSE stream's
+                                                   re-check: the stream ends
+                                                   fail-closed, and the
+                                                   crash is reported as
+                                                   itself, never as a
+                                                   revoked session. One
+                                                   event name across every
+                                                   SSE surface.
 ``dev-worker-exit``,
 ``dev-import-failed``,
 ``*-handler-unavailable``,
@@ -569,6 +578,10 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         # site deliberate rather than silently suppressed.
         "sse-redis-unavailable",
         "sse-redis-resubscribe-failed",
+        # A host session verifier raised during an SSE stream's re-check. The
+        # stream fails closed and reports the crash under this one event name
+        # on every surface, so it is never mistaken for a revoked session.
+        "sse-session-verifier-error",
         "progress-stream-resolver-not-reinvocable",
         "pool-release-failed",
         "pool-conn-dead-on-acquire",

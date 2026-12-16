@@ -1070,8 +1070,9 @@ async def _stream_generator(
     _session_still_valid = session_gate(
         session_verifier,
         logger,
+        revoked_warning="wf-run-sse-session-revoked",
         timeout_warning="wf-run-sse-session-recheck-timeout",
-        timeout_fields={"run_id": str(run_id)},
+        log_fields={"run_id": str(run_id)},
     )
 
     while True:
@@ -1079,11 +1080,6 @@ async def _stream_generator(
         # every frame it would yield — the revoked session's stream
         # terminates at the next tick, never keeps receiving frames).
         if not await _session_still_valid():
-            logger.warning(
-                "wf-run-sse-session-revoked",
-                run_id=str(run_id),
-                stream_phase="streaming",
-            )
             return
         try:
             current = resolve()

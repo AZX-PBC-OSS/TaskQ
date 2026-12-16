@@ -132,27 +132,23 @@ async def _sse_generator(
     auth : it runs before the first frame and once per loop iteration --
     before every yielded event and at every keepalive tick -- and a failure
     ends the stream, the finally releasing the topic's semaphore slot. Any
-    exception out of the verifier is treated as revocation (fail closed), and
-    so is a check that outlives ``SESSION_RECHECK_TIMEOUT_SECS``: a hung
+    exception out of the verifier is treated as revocation (fail closed),
+    and so is a check that outlives ``SESSION_RECHECK_TIMEOUT_SECS``: a hung
     host verifier must not freeze the generator inside its own keepalive
-    path.
+    path. The gate logs the one outcome line: the revoked warning, the
+    timeout warning, or ``sse-session-verifier-error`` with its cause.
     """
 
     _session_still_valid = session_gate(
         session_verifier,
         logger,
+        revoked_warning="admin-sse-session-revoked",
         timeout_warning="admin-sse-session-recheck-timeout",
-        timeout_fields={"topic": topic, "schema": schema},
+        log_fields={"topic": topic, "schema": schema},
     )
 
     try:
         if not await _session_still_valid():
-            logger.warning(
-                "admin-sse-session-revoked",
-                topic=topic,
-                schema=schema,
-                stream_phase="initial",
-            )
             return
 
         yield 'event: status\ndata: {"status":"awaiting_progress_backend"}\n\n'
@@ -207,12 +203,6 @@ async def _sse_generator(
                     # Once per iteration: bounds post-revocation staleness at one
                     # keepalive interval (payload None) and gates every event.
                     if not await _session_still_valid():
-                        logger.warning(
-                            "admin-sse-session-revoked",
-                            topic=topic,
-                            schema=schema,
-                            stream_phase="streaming",
-                        )
                         return
                     if payload is None:
                         yield ": keepalive\n\n"
@@ -285,12 +275,6 @@ async def _sse_generator(
                 if _admin_unavailable(admin_ready, topic=topic, schema=schema):
                     return
                 if not await _session_still_valid():
-                    logger.warning(
-                        "admin-sse-session-revoked",
-                        topic=topic,
-                        schema=schema,
-                        stream_phase="streaming",
-                    )
                     return
                 await asyncio.sleep(_KEEPALIVE_INTERVAL)
                 yield ": keepalive\n\n"
@@ -334,17 +318,12 @@ async def _holds_generator(
     _session_still_valid = session_gate(
         session_verifier,
         logger,
+        revoked_warning="admin-sse-session-revoked",
         timeout_warning="admin-sse-session-recheck-timeout",
-        timeout_fields={"topic": topic, "schema": schema},
+        log_fields={"topic": topic, "schema": schema},
     )
     try:
         if not await _session_still_valid():
-            logger.warning(
-                "admin-sse-session-revoked",
-                topic=topic,
-                schema=schema,
-                stream_phase="initial",
-            )
             return
         try:
             pool = resolve_pool()
@@ -367,12 +346,6 @@ async def _holds_generator(
                 if _admin_unavailable(admin_ready, topic=topic, schema=schema):
                     return
                 if not await _session_still_valid():
-                    logger.warning(
-                        "admin-sse-session-revoked",
-                        topic=topic,
-                        schema=schema,
-                        stream_phase="streaming",
-                    )
                     return
                 await asyncio.sleep(_KEEPALIVE_INTERVAL)
                 yield ": keepalive\n\n"
@@ -407,12 +380,6 @@ async def _holds_generator(
                 if _admin_unavailable(admin_ready, topic=topic, schema=schema):
                     return
                 if not await _session_still_valid():
-                    logger.warning(
-                        "admin-sse-session-revoked",
-                        topic=topic,
-                        schema=schema,
-                        stream_phase="streaming",
-                    )
                     return
                 if frame is None:
                     yield ": keepalive\n\n"

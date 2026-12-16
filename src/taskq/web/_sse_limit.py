@@ -28,7 +28,11 @@ consume each other's permits.
 
 The module also owns the SSE session re-check (``session_gate``): the
 mid-stream verifier bound every streaming generator shares, beside the
-``SESSION_RECHECK_TIMEOUT_SECS`` constant that bounds it.
+``SESSION_RECHECK_TIMEOUT_SECS`` constant that bounds it. The gate is the
+single owner of how a denied check is reported too: an ordinary revocation,
+TaskQ's own timeout expiry, and an unexpected verifier exception each emit
+exactly one surface-specific warning, so one incident never produces two
+contradictory events and a verifier crash is never misreported as a logout.
 """
 
 import asyncio
@@ -361,23 +365,46 @@ def session_gate(
     session_verifier: Callable[[], Awaitable[bool]] | None,
     log: structlog.stdlib.BoundLogger,
     *,
+    revoked_warning: str,
     timeout_warning: str,
-    timeout_fields: Mapping[str, object],
+    log_fields: Mapping[str, object],
+    error_warning: str = "sse-session-verifier-error",
 ) -> Callable[[], Awaitable[bool]]:
     """The mid-stream session re-check, built once per stream: runs
     before the first frame and once per streaming loop iteration, gating
     the frame, frame batch, or keepalive that iteration emits. A failure
-    ends the stream (fail closed); a verifier exception is revocation; a check
-    that outlives :data:`SESSION_RECHECK_TIMEOUT_SECS` is unknown
-    state, also revocation (a hung host verifier must not freeze the
-    stream inside its own keepalive path).
+    ends the stream (fail closed); a check that outlives
+    :data:`SESSION_RECHECK_TIMEOUT_SECS` is unknown state, also revocation
+    (a hung host verifier must not freeze the stream inside its own
+    keepalive path).
 
-    Every SSE generator that re-checks a session rides this one gate;
-    *log*, *timeout_warning* and *timeout_fields* carry the generator's
-    own surface — its logger and the timeout incident's event name and
-    static fields (the job id, the channel, the topic, the run id), so
-    each stream's timeout reads under its own vocabulary. The bound and
-    the stream phase ride every timeout event the helper logs.
+    Every SSE generator that re-checks a session rides this one gate, and
+    the gate is the only place a denied check is logged: exactly one warning
+    per outcome, so a caller never has to guess which of several lines
+    describes the incident.
+
+    *log*, *revoked_warning*, *timeout_warning*, *error_warning* and
+    *log_fields* carry the generator's own surface: its logger, the event
+    name each outcome is reported under, and the static low-cardinality
+    fields (the job id, the channel, the topic, the run id) those events
+    carry. *error_warning* is shared across surfaces on purpose: one event
+    name for a verifier crash, whatever stream it ended.
+
+    The three outcomes and what each logs:
+
+    - ordinary ``False``: *revoked_warning* alone;
+    - TaskQ's own timeout expiry: *timeout_warning* alone, with the bound
+      and the stream phase;
+    - unexpected ``Exception`` (a host-raised ``TimeoutError`` included):
+      *error_warning* alone, with the stream phase, ``error_type`` and the
+      exception as ``exc_info`` so the scrubbers render a diagnostic
+      traceback while keeping credentials and row values out of both
+      TaskQ's output and any foreign root handler.
+
+    The timeout is distinguished from a host-raised ``TimeoutError`` with
+    :meth:`asyncio.Timeout.expired` (the same pattern
+    :func:`taskq.web.progress._evaluate_job_authorization` uses), so a
+    broken verifier never falsely claims a re-check timeout.
     """
     recheck_count = {"n": 0}
 
@@ -385,31 +412,41 @@ def session_gate(
         if session_verifier is None:
             return True
         first_check = recheck_count["n"] == 0
+        recheck_count["n"] += 1
+        surface: dict[str, object] = {
+            **log_fields,
+            "stream_phase": "initial" if first_check else "streaming",
+        }
+        timeout_cm = asyncio.timeout(SESSION_RECHECK_TIMEOUT_SECS)
         try:
-            recheck_count["n"] += 1
-            return bool(
-                await asyncio.wait_for(
-                    session_verifier(),
-                    timeout=SESSION_RECHECK_TIMEOUT_SECS,
+            async with timeout_cm:
+                still_valid = bool(await session_verifier())
+        except Exception as exc:
+            # Fail closed: an unknown session state must not keep a privileged
+            # stream open. ``expired()`` separates our own bound expiring (a
+            # hung verifier, its own incident) from a host-raised
+            # ``TimeoutError``, which is the verifier failing and must not be
+            # reported as a re-check timeout.
+            if isinstance(exc, TimeoutError) and timeout_cm.expired():
+                log.warning(
+                    timeout_warning,
+                    **surface,
+                    timeout_secs=SESSION_RECHECK_TIMEOUT_SECS,
                 )
-            )
-        except TimeoutError:
-            # A verifier that outlives its bound is an unknown session
-            # state, not a pass: fail closed, and say why -- a hung
-            # verifier (wedged IdP introspection call) wedging the
-            # stream is a different incident from a revoked session.
-            log.warning(
-                timeout_warning,
-                **timeout_fields,
-                timeout_secs=SESSION_RECHECK_TIMEOUT_SECS,
-                stream_phase="initial" if first_check else "streaming",
-            )
+            else:
+                # The traceback is the operator's cause here -- this is the
+                # only line that reports it.
+                log.warning(
+                    error_warning,
+                    **surface,
+                    error_type=type(exc).__name__,
+                    exc_info=exc,
+                )
             return False
-        except Exception:
-            # Fail closed: an unknown session state must not keep a
-            # privileged stream open. The generator names the
-            # revocation on its own surface.
-            return False
+        if still_valid:
+            return True
+        log.warning(revoked_warning, **surface)
+        return False
 
     return _session_still_valid
 

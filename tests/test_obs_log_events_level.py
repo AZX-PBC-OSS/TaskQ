@@ -106,6 +106,10 @@ _ANOMALY_REPRESENTATIVES = (
     "sse-redis-unavailable",
     "sse-redis-resubscribe-failed",
     "progress-stream-resolver-not-reinvocable",
+    # One event name for a host session verifier that raised on any SSE
+    # stream's re-check, so an operator reads the crash itself rather than a
+    # contradictory revocation line.
+    "sse-session-verifier-error",
     "migration-concurrent-index-failed",
     "migrate-status-invalid-index-check-failed",
     "isolate-pool-unavailable-release",
@@ -300,6 +304,27 @@ def test_filter_at_warning_keeps_anomalies(events_level: object) -> None:
     classification is by event NAME, not stdlib level."""
     captured = _capture_with_filter("warning", _ANOMALY_REPRESENTATIVES)
     assert _captured_names(captured) == set(_ANOMALY_REPRESENTATIVES)
+
+
+def test_session_verifier_error_is_classified_so_it_survives_warning_and_off(
+    events_level: object,
+) -> None:
+    """A verifier crash on an SSE stream must stay visible at every level.
+
+    The production call site emits it at WARNING, which survives ``off`` by
+    level alone. The INFO arm is what proves the classification is doing the
+    work: at ``off`` an INFO-method emission is dropped, so the event is not
+    merely passing through the fail-open path.
+    """
+    name = "sse-session-verifier-error"
+    assert name in obs_structlog._ANOMALY_EVENTS
+
+    assert _capture_with_filter("warning", (name,)) == [
+        {"event": name, "methods": ["info", "warning", "error"]}
+    ]
+    assert _capture_with_filter("off", (name,)) == [
+        {"event": name, "methods": ["warning", "error"]}
+    ]
 
 
 def test_queue_partition_events_follow_the_events_level(events_level: object) -> None:

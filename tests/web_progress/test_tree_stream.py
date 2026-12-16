@@ -1287,25 +1287,78 @@ async def test_tree_stream_ends_when_the_heartbeat_bounded_authorizer_revokes(
 
 
 @pytest.mark.asyncio
-async def test_tree_stream_ends_when_the_session_is_revoked_mid_stream() -> None:
-    """A session revoked after the stream opened ends it before the next frame."""
+@pytest.mark.parametrize("failure", ["revoked", "verifier-error"])
+async def test_tree_stream_ends_when_the_session_check_fails_mid_stream(
+    failure: str,
+) -> None:
+    """A failed session check after the snapshot ends the tree before its next frame."""
     pool = _TreePool({_ROOT: _row(status="running", seq=0)})
     checks: list[str] = []
 
     async def _verify(request: Any) -> bool:
         checks.append("checked")
+        if len(checks) > 1 and failure == "verifier-error":
+            raise RuntimeError("the session store is unreachable")
         return len(checks) == 1
 
     pubsub = _ScriptedPubSub([_published(job_id=_CHILD, seq=1, root_job_id=_ROOT)])
 
-    frames = await _frames(
-        await _open_tree(_endpoint(pool, pubsub, session_verifier=_verify)), limit=5
-    )
+    with structlog.testing.capture_logs() as logs:
+        frames = await _frames(
+            await _open_tree(_endpoint(pool, pubsub, session_verifier=_verify)), limit=5
+        )
 
     assert [frame.event for frame in frames] == ["progress"]
     assert len(checks) == 2
     assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
     assert pubsub.closed is True
+    expected_event = (
+        "sse-session-verifier-error" if failure == "verifier-error" else "sse-session-revoked"
+    )
+    denials = [
+        entry
+        for entry in logs
+        if entry["event"]
+        in ("sse-session-verifier-error", "sse-session-revoked", "sse-session-recheck-timeout")
+    ]
+    assert [(entry["event"], entry["stream_phase"]) for entry in denials] == [
+        (expected_event, "streaming")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_tree_stream_reports_a_raising_session_verifier_once_as_a_verifier_error() -> None:
+    """A tree watcher whose verifier raises fails closed before any frame and
+    names the crash on the tree surface: one ``sse-session-verifier-error``
+    carrying the root id, the channels, the phase and the cause, with no
+    revocation warning beside it, and both subscriptions released."""
+    pool = _TreePool({_ROOT: _row(status="running", seq=0)})
+
+    async def _broken(request: Any) -> bool:
+        raise RuntimeError("the session store is unreachable")
+
+    pubsub = _ScriptedPubSub([])
+    with structlog.testing.capture_logs() as logs:
+        frames = await _frames(
+            await _open_tree(_endpoint(pool, pubsub, session_verifier=_broken)), limit=5
+        )
+
+    assert frames == [], f"a verifier crash must deliver no frame, got {frames!r}"
+    assert pubsub.unsubscribed == [_root_topic(), _tree_topic()]
+    assert pubsub.closed is True
+    denials = [
+        entry
+        for entry in logs
+        if entry["event"]
+        in ("sse-session-verifier-error", "sse-session-revoked", "sse-session-recheck-timeout")
+    ]
+    assert [entry["event"] for entry in denials] == ["sse-session-verifier-error"], (
+        f"a verifier crash is one incident, not a crash plus a revocation: {denials!r}"
+    )
+    assert denials[0]["stream_phase"] == "initial"
+    assert denials[0]["error_type"] == "RuntimeError"
+    assert denials[0]["root_job_id"] == str(_ROOT)
+    assert denials[0]["channels"] == [_root_topic(), _tree_topic()]
 
 
 @pytest.mark.asyncio

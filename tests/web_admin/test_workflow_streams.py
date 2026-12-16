@@ -312,6 +312,40 @@ def _assert_flow_stream_permits_released(app: Any) -> None:
     )
 
 
+_SESSION_DENIAL_EVENTS = (
+    "flow-progress-session-revoked",
+    "flow-progress-session-recheck-timeout",
+    "wf-run-sse-session-revoked",
+    "wf-run-sse-session-recheck-timeout",
+    "sse-session-verifier-error",
+)
+
+
+def _assert_one_session_denial(
+    logs: list[dict[str, Any]],
+    *,
+    expected_event: str,
+    stream_phase: str,
+    surface_field: str = "flow_id",
+) -> None:
+    """Exactly one verifier-denial line, of the outcome's own kind.
+
+    The gate owns denial logging, so a revocation, a re-check timeout, and a
+    verifier crash are mutually exclusive events: two of them for one denial
+    is the contradictory double-report this test module guards against.
+    """
+    denials = [entry for entry in logs if entry["event"] in _SESSION_DENIAL_EVENTS]
+    assert [entry["event"] for entry in denials] == [expected_event], (
+        f"one denial must be named once, as {expected_event!r}, got {denials!r}"
+    )
+    assert denials[0]["stream_phase"] == stream_phase
+    assert denials[0][surface_field], f"the denial must name the stream it ended: {denials[0]!r}"
+    if expected_event == "sse-session-verifier-error":
+        assert denials[0]["error_type"] == "RuntimeError", (
+            f"the crash must keep its cause, got {denials[0]!r}"
+        )
+
+
 # ── Flow progress stream: LISTEN degradation, leases, and poll fallback ──
 
 
@@ -1189,16 +1223,15 @@ async def test_flow_progress_stream_refuses_a_revoked_session_before_opening(
     assert degradations == [], (
         f"the refused stream kept its LISTEN permit; the next stream degraded: {degradations}"
     )
-    revoked = [entry for entry in logs if entry["event"] == "flow-progress-session-revoked"]
-    assert [entry["stream_phase"] for entry in revoked] == ["initial"], (
-        f"the refusal must be named once at the door, got {revoked!r}"
+    _assert_one_session_denial(
+        logs,
+        expected_event={
+            "denied": "flow-progress-session-revoked",
+            "unverifiable": "sse-session-verifier-error",
+            "timeout": "flow-progress-session-recheck-timeout",
+        }[denial],
+        stream_phase="initial",
     )
-    timeouts = [
-        entry for entry in logs if entry["event"] == "flow-progress-session-recheck-timeout"
-    ]
-    assert [entry["stream_phase"] for entry in timeouts] == (
-        ["initial"] if denial == "timeout" else []
-    ), f"the flow stream must name its own verifier timeout, got {timeouts!r}"
 
 
 @pytest.mark.parametrize(
@@ -1297,16 +1330,15 @@ async def test_flow_progress_stream_ends_when_the_session_is_revoked_mid_stream(
         f"the revoked stream's LISTEN consumer was not stopped deterministically: {lifecycle}"
     )
     _assert_flow_stream_permits_released(app)
-    revoked = [entry for entry in logs if entry["event"] == "flow-progress-session-revoked"]
-    assert [entry["stream_phase"] for entry in revoked] == ["streaming"], (
-        f"the mid-stream revocation must be named once, got {revoked!r}"
+    _assert_one_session_denial(
+        logs,
+        expected_event={
+            "": "flow-progress-session-revoked",
+            "error": "sse-session-verifier-error",
+            "timeout": "flow-progress-session-recheck-timeout",
+        }[failure],
+        stream_phase="streaming",
     )
-    timeouts = [
-        entry for entry in logs if entry["event"] == "flow-progress-session-recheck-timeout"
-    ]
-    assert [entry["stream_phase"] for entry in timeouts] == (
-        ["streaming"] if failure == "timeout" else []
-    ), f"the active stream must name its own verifier timeout, got {timeouts!r}"
 
 
 async def test_flow_progress_stream_enforces_revocation_on_an_idle_flow(
@@ -1367,9 +1399,8 @@ async def test_flow_progress_stream_enforces_revocation_on_an_idle_flow(
         f"the idle stream's LISTEN consumer was not stopped: {lifecycle}"
     )
     _assert_flow_stream_permits_released(app)
-    revoked = [entry for entry in logs if entry["event"] == "flow-progress-session-revoked"]
-    assert [entry["stream_phase"] for entry in revoked] == ["streaming"], (
-        f"the idle revocation must be named once, got {revoked!r}"
+    _assert_one_session_denial(
+        logs, expected_event="flow-progress-session-revoked", stream_phase="streaming"
     )
 
 
@@ -1475,6 +1506,114 @@ async def test_the_run_stream_propagates_a_sql_error(
                 memo=memo,
             ):
                 pass
+
+
+@pytest.mark.parametrize(
+    "failure",
+    ["", "error", "timeout"],
+    ids=["revoked", "verifier-error", "verifier-timeout"],
+)
+async def test_the_run_stream_reports_each_session_denial_once(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A run generator refused by its session gate emits no frame, starts no
+    poll, and names the one outcome it reached: a revocation, a re-check
+    timeout, or a verifier crash, never two of them for one incident."""
+    import structlog.testing
+
+    import taskq.web.admin._wf_actions as wf_actions
+    from taskq._ids import new_uuid
+
+    monkeypatch.setattr(wf_actions, "_STREAM_POLL_S", 0.005)
+    if failure == "timeout":
+        monkeypatch.setattr(_sse_limit_mod, "SESSION_RECHECK_TIMEOUT_SECS", 0.01)
+
+    async def _verifier() -> bool:
+        if failure == "error":
+            raise RuntimeError("the session store is unreachable")
+        if failure == "timeout":
+            await asyncio.Event().wait()
+        return False
+
+    pool = _FailingPool(RuntimeError("the refused stream must not poll"))
+    memo = wf_actions._RevisionMemo(ttl=0.0, clock=lambda: 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: a zero TTL disables memo sharing so any read reaches the pool.
+
+    frames: list[str] = []
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(5.0):
+            async for frame in wf_actions._stream_generator(  # pyright: ignore[reportPrivateUsage]  # Why: direct generator test exercises the production stream machine.
+                pool,  # pyright: ignore[reportArgumentType]  # Why: test duck-type bounded pool.
+                "taskq",
+                new_uuid(),
+                0,
+                _verifier,
+                memo=memo,
+            ):
+                frames.append(frame)
+
+    assert frames == [], f"a denied session must receive no frame, got {frames!r}"
+    assert pool.calls == 0, "a denied session caused a PostgreSQL poll"
+    _assert_one_session_denial(
+        logs,
+        expected_event={
+            "": "wf-run-sse-session-revoked",
+            "error": "sse-session-verifier-error",
+            "timeout": "wf-run-sse-session-recheck-timeout",
+        }[failure],
+        # The first check runs before any frame, so the stream is still at its door.
+        stream_phase="initial",
+        surface_field="run_id",
+    )
+
+
+async def test_the_run_stream_verifier_error_after_a_frame_stops_before_the_next_poll(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A verifier crash after a delivered run frame ends the stream before another read."""
+    import structlog.testing
+
+    import taskq.web.admin._wf_actions as wf_actions
+    from taskq._ids import new_uuid
+
+    monkeypatch.setattr(wf_actions, "_STREAM_POLL_S", 0.005)
+    checks = 0
+
+    async def _verifier() -> bool:
+        nonlocal checks
+        checks += 1
+        if checks > 1:
+            raise RuntimeError("the session store is unreachable")
+        return True
+
+    pool = _QuietRunPool()
+    memo = wf_actions._RevisionMemo(ttl=0.0, clock=lambda: 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: a zero TTL disables memo sharing so any read reaches the pool.
+    frames: list[str] = []
+    reads_after_first_frame: int | None = None
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(5.0):
+            async for frame in wf_actions._stream_generator(  # pyright: ignore[reportPrivateUsage]  # Why: direct generator test exercises the production stream machine.
+                pool,  # pyright: ignore[reportArgumentType]  # Why: test duck-type bounded pool.
+                "taskq",
+                new_uuid(),
+                0,
+                _verifier,
+                memo=memo,
+            ):
+                frames.append(frame)
+                if len(frames) == 1:
+                    reads_after_first_frame = pool.acquire_calls
+
+    assert len(frames) == 1 and '"status":"unknown"' in frames[0]
+    assert reads_after_first_frame is not None
+    assert pool.acquire_calls == reads_after_first_frame, (
+        "the failed re-check was followed by another PostgreSQL read"
+    )
+    _assert_one_session_denial(
+        logs,
+        expected_event="sse-session-verifier-error",
+        stream_phase="streaming",
+        surface_field="run_id",
+    )
 
 
 async def test_the_run_stream_ends_cleanly_when_no_pool_is_live() -> None:

@@ -67,6 +67,9 @@ Design notes
   configures ``sse_heartbeat_interval`` (the clamp is logged at startup).
   The re-check itself is bounded too (``SESSION_RECHECK_TIMEOUT_SECS``): a
   verifier that hangs is fail-closed revocation, never a frozen generator.
+  The shared gate owns the reporting of every denial: a revoked session, a
+  re-check that outlived its bound, and a verifier that raised each emit
+  exactly one warning, so one incident never reads as two contradictions.
   The check is cookie-only -- no session store, no DB round trip -- so
   server-side revocation of a still-validly-signed cookie is impossible by
   construction (docs/guides/sso.md states the same limits).
@@ -778,17 +781,20 @@ async def _admit_streaming_phase(
     session_valid: Callable[[], Awaitable[bool]],
     job_authorized: Callable[[Literal["initial", "streaming"]], Awaitable[bool]],
     pool_ready: Callable[[], bool],
-    log_fields: Mapping[str, object],
 ) -> bool:
     """The per-iteration gates that run after every broker read.
 
     Order matters and is the contract: session first (the cheap cookie/token
     re-check), then per-job authorization, then owner readiness immediately
-    before frame admission. The asynchronous checks can yield while the owner
-    closes, so the earlier pre-read readiness check cannot speak for this one.
+    before frame admission. The asynchronous checks can yield while the
+    owner closes, so the earlier pre-read readiness check cannot speak for
+    this one.
+
+    Each gate reports its own denial on its own surface (``session_gate`` for
+    the session, the authorization gate and the readiness gate for the other
+    two); this helper only orders them.
     """
     if not await session_valid():
-        logger.warning("sse-session-revoked", **log_fields, stream_phase="streaming")
         return False
     if not await job_authorized("streaming"):
         return False
@@ -842,8 +848,10 @@ async def _event_generator(
     once per streaming-loop iteration -- before every yielded event and at
     every keepalive tick -- and a failure ends the stream: the finally below
     releases the SSE slot and unsubscribes/closes the Redis subscription. Any
-    exception out of the verifier is treated as revocation (fail closed); the
-    browser's EventSource reconnects and is refused at the door.
+    exception out of the verifier is treated as revocation (fail closed) and
+    reported under ``sse-session-verifier-error`` with its cause, never as a
+    revoked session; the browser's EventSource reconnects and is refused at
+    the door.
 
     ``pool_readiness`` is the host admin's cheap live-primary-pool check. It
     runs at the same cadence so closing the client ends even a stream whose
@@ -866,8 +874,9 @@ async def _event_generator(
     _session_still_valid = session_gate(
         session_verifier,
         logger,
+        revoked_warning="sse-session-revoked",
         timeout_warning="sse-session-recheck-timeout",
-        timeout_fields=log_fields,
+        log_fields=log_fields,
     )
     _job_still_authorized = _job_authorization_gate(
         job_authorizer,
@@ -884,7 +893,6 @@ async def _event_generator(
             session_valid=_session_still_valid,
             job_authorized=_job_still_authorized,
             pool_ready=_pool_still_ready,
-            log_fields=log_fields,
         )
 
     # Normalised once at entry. Production hands the route's broker (one owner
@@ -906,11 +914,6 @@ async def _event_generator(
 
     try:
         if not await _session_still_valid():
-            logger.warning(
-                "sse-session-revoked",
-                **log_fields,
-                stream_phase="initial",
-            )
             return
 
         if not await _job_still_authorized("initial"):
@@ -966,7 +969,6 @@ async def _event_generator(
                 session_valid=_session_still_valid,
                 job_authorized=_job_still_authorized,
                 pool_ready=_pool_still_ready,
-                log_fields=log_fields,
             ):
                 return
 
@@ -1247,8 +1249,9 @@ async def _tree_event_generator(
     _session_still_valid = session_gate(
         session_verifier,
         logger,
+        revoked_warning="sse-session-revoked",
         timeout_warning="sse-session-recheck-timeout",
-        timeout_fields=log_fields,
+        log_fields=log_fields,
     )
     _job_still_authorized = _job_authorization_gate(
         job_authorizer,
@@ -1265,7 +1268,6 @@ async def _tree_event_generator(
             session_valid=_session_still_valid,
             job_authorized=_job_still_authorized,
             pool_ready=_pool_still_ready,
-            log_fields=log_fields,
         )
 
     async def _reconcile() -> _TreeTick:
@@ -1402,7 +1404,6 @@ async def _tree_event_generator(
 
     try:
         if not await _session_still_valid():
-            logger.warning("sse-session-revoked", **log_fields, stream_phase="initial")
             return
         if not await _job_still_authorized("initial"):
             return
@@ -1430,7 +1431,6 @@ async def _tree_event_generator(
                 session_valid=_session_still_valid,
                 job_authorized=_job_still_authorized,
                 pool_ready=_pool_still_ready,
-                log_fields=log_fields,
             ):
                 return
 
@@ -1442,7 +1442,6 @@ async def _tree_event_generator(
                     session_valid=_session_still_valid,
                     job_authorized=_job_still_authorized,
                     pool_ready=_pool_still_ready,
-                    log_fields=log_fields,
                 ):
                     return
                 if tick.frame is not None:
@@ -1494,7 +1493,6 @@ async def _tree_event_generator(
                 session_valid=_session_still_valid,
                 job_authorized=_job_still_authorized,
                 pool_ready=_pool_still_ready,
-                log_fields=log_fields,
             ):
                 return
             if raw_msg is None:
@@ -1707,6 +1705,10 @@ def create_router(
         ``SESSION_RECHECK_TIMEOUT_SECS`` (5 s): a verifier that hangs or
         outlives the bound is treated as failure -- fail closed -- so a wedged
         host verifier cannot freeze the generator inside its keepalive path.
+        A verifier that raises is fail-closed too, and is reported once as
+        ``sse-session-verifier-error`` with the exception's type and scrubbed
+        traceback, never as a revoked session, so a broken session store is
+        not misread as an operator logging out.
         When omitted, the router derives it from the ``session_verifier``
         attribute the taskq auth dependencies (``create_auth_dependency``,
         ``token_auth``) attach to the callable they return. A host supplying
