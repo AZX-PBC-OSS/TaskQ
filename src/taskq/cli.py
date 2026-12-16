@@ -1321,8 +1321,8 @@ async def _disable_hypertables(
                     _pg_capabilities=capabilities,
                 )
         except TimescaleDBUnavailableError as exc:
-            # A capability refusal, not a schema failure: the error already
-            # names the setting and what the server is missing.
+            # The refusal already carries its operator-facing cause and
+            # remediation, whether it is a capability gap or an archive census.
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=1) from None
         except migrate_mod._CapabilityProbeTimeoutError as exc:  # pyright: ignore[reportPrivateUsage]  # Why: same pre-lock probe failure as migrate up; later timeouts keep the ordinary diagnostics path.

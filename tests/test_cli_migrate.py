@@ -1109,6 +1109,32 @@ def test_migrate_disable_hypertables_runs_under_migration_advisory_lock(
     )
 
 
+def test_migrate_disable_hypertables_prints_the_archive_refusal_and_exits_one(
+    monkeypatch: Any,
+) -> None:
+    """A parentless archived attempt is an operator-action refusal, not a
+    crashed command: the CLI prints the message that names the orphan count
+    and the remediation to stderr and exits 1, with no traceback."""
+    from taskq.timescale import TimescaleDBUnavailableError
+
+    _patch_connect(monkeypatch)
+    monkeypatch.setenv("TASKQ_TIMESCALEDB_HYPERTABLES", "false")
+    refusal = (
+        "taskq migrate disable-hypertables refuses to run: the archive holds 1 archived "
+        "job attempt key(s) whose job has no row in any archive parent table"
+    )
+    monkeypatch.setattr(
+        cli_mod, "disable_hypertables", AsyncMock(side_effect=TimescaleDBUnavailableError(refusal))
+    )
+
+    result = runner.invoke(app, ["migrate", "disable-hypertables"])
+
+    assert result.exit_code == 1
+    printed = plain_cli_output(result.stderr)
+    assert "1 archived job attempt key(s)" in printed
+    assert "Traceback" not in printed
+
+
 @pytest.mark.integration
 def test_migrate_up_checksum_drift_flag_end_to_end(pg_dsn: str, monkeypatch: Any) -> None:
     """The tampered-ledger scenario against a real PG, the full operator path
@@ -1377,7 +1403,16 @@ async def test_timescale_disable_hypertables_uses_role_reaches_pooler_for_scratc
     monkeypatch.setattr(
         timescale_mod, "_remove_registered_policies", AsyncMock(return_value=((), ()))
     )
-    monkeypatch.setattr(timescale_mod, "_converge_crashed_swaps", AsyncMock(return_value=()))
+    monkeypatch.setattr(
+        timescale_mod,
+        "_refuse_effective_archive_orphans",
+        AsyncMock(return_value=None),
+    )
+    monkeypatch.setattr(
+        timescale_mod,
+        "_converge_crashed_swaps",
+        AsyncMock(return_value=timescale_mod._CrashConvergence()),
+    )
     monkeypatch.setattr(timescale_mod, "apply_pending", _fake_apply)
     monkeypatch.setattr(timescale_mod, "_restore_vanilla_table", AsyncMock(return_value=False))
     monkeypatch.setattr(timescale_mod, "_restore_vanilla_behaviors", AsyncMock(return_value=None))

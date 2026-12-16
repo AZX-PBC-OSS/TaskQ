@@ -236,6 +236,20 @@ def _ts_settings(dsn: str, schema: str) -> WorkerSettings:
     )
 
 
+def _disable_settings(dsn: str, schema: str) -> WorkerSettings:
+    """The flag flipped off first: disable with it still true is a
+    zero-statement no-op, so a disable leg that used ``_ts_settings`` would
+    assert against the hypertable it meant to convert back."""
+    return WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": dsn,
+            "TASKQ_SCHEMA_NAME": schema,
+            "TASKQ_TIMESCALEDB_HYPERTABLES": "false",
+        },
+        validate=False,
+    )
+
+
 async def _seed_archive_rows(
     conn: asyncpg.Connection, schema: str, fins: list[datetime | None]
 ) -> None:
@@ -420,8 +434,17 @@ async def test_hypertable_conversion_carries_the_page_index(timescale_dsn: str) 
         await _walk_and_reference(conn, schema)
 
         # The disable mirror rebuilds the vanilla shape from the bundled
-        # migrations — the page index must be in that rebuild.
-        await disable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        # migrations: the flag is flipped off, so this is a real disable and
+        # the page index must be in that rebuild.
+        await disable_hypertables(
+            conn, schema=schema, settings=_disable_settings(timescale_dsn, schema)
+        )
+        still_hypertable = await conn.fetchval(
+            "SELECT count(*) FROM timescaledb_information.hypertables "
+            "WHERE hypertable_schema = $1 AND hypertable_name = 'jobs_archive'",
+            schema,
+        )
+        assert still_hypertable == 0, "the disable leg must actually convert the archive back"
         vanilla = await _index_defs(conn, schema, "jobs_archive")
         assert any(
             name == _INDEX and "(finished_at DESC NULLS LAST, id DESC)" in d and valid
