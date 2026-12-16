@@ -5,10 +5,10 @@ is every job's progress state still exactly-once and whole?
 
 The surface is PR 478's diff (reverted): the client recovery skip plus the
 stream's reconnect catch-up. The question is conservation - a balancing
-counter per scenario: every sequence the durable row carried above a
-recovery cursor is delivered to the subscriber EXACTLY once (no duplicate
-delivery, no rewind, no blackhole), and a skip leaves no committed side
-effect.
+counter per scenario: the latest durable state above a recovery cursor is
+delivered to the subscriber EXACTLY once (no duplicate delivery, no rewind,
+no blackhole), a delayed older publish cannot supersede it, and a skip
+leaves no committed side effect.
 
 The scenarios run against real Postgres, real Dragonfly, and a real
 uvicorn socket (in-process ASGI transports buffer the body, so no
@@ -18,11 +18,10 @@ there; a real socket is the honest transport for this class):
 1. reconnect double-delivery: the catch-up snapshot, live deltas, and a
    replayed frame on one stream - the delivered multiset must have no
    duplicate sequence;
-2. a paused (all-commands-blocked) Dragonfly DURING the stream: the read
-   deadline ends the stream fail-visible on its own clock, the publish
-   inside the pause drops (bounded), the flush lands after the lift, and
-   the reconnect delivers every durable sequence above the cursor exactly
-   once;
+2. a paused (all-commands-blocked) Dragonfly DURING the stream: keepalive
+   reconciliation delivers the latest durable state before the broker
+   releases an older queued publish, the stale publish is filtered, and
+   the reconnect restores that same durable state exactly once;
 3. the terminal-trailing recovery: the durable row sits BELOW the client's
    cursor (the deltas were seen on the wire but never flushed, the attempt
    died, the reclaim wrote its own seq) - the recovery must deliver
@@ -34,6 +33,7 @@ there; a real socket is the honest transport for this class):
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
@@ -293,20 +293,18 @@ async def test_reconnect_delivers_every_sequence_exactly_once(
 
 
 @pytest.mark.asyncio
-async def test_paused_broker_drops_the_fanout_and_recovery_restores_exactly_once(
+async def test_paused_broker_reconciles_latest_state_and_recovery_restores_it(
     pool: asyncpg.Pool, redis_client: aioredis.Redis, private_redis_url: str, server: str
 ) -> None:
-    """Dragonfly paused mid-stream: the fanout drops, recovery heals exactly.
+    """Durable reconciliation supersedes a publish delayed by a broker pause.
 
-    On this broker a CLIENT PAUSE ALL starves the WRITE side - every
-    publish inside the window blocks past its bound and drops - while the
-    subscribed connection's read keeps its keepalive cadence, so the
-    stream survives. The conservation question is then: what does the
-    survivor miss, and does the recovery restore it exactly once? The
-    deltas whose publishes dropped exist only in PG (the flush is a PG
-    write); the reconnect at the pre-pause cursor must deliver the
-    durable state exactly once, and the surviving connection must never
-    deliver a sequence twice.
+    On this broker a CLIENT PAUSE ALL holds the WRITE side while the
+    subscribed connection's read keeps its keepalive cadence. The keepalive
+    can therefore read a newer durable row before the broker releases an
+    older queued publish. Once that newer snapshot is delivered, the delayed
+    publish is stale and must not rewind the survivor with an older frame.
+    The reconnect at the pre-pause cursor must restore the same durable state
+    exactly once.
 
     The broker here is the test's PRIVATE Dragonfly (``private_redis_url``):
     a ``CLIENT PAUSE`` is broker-global and must never target the shared
@@ -369,7 +367,7 @@ async def test_paused_broker_drops_the_fanout_and_recovery_restores_exactly_once
             _stream_frames(
                 server,
                 f"/jobs/api/job/{job_id}/progress/stream",
-                until=lambda fs: _delivered_seq_multiset(fs).total() >= 4,
+                until=lambda fs: _delivered_seq_multiset(fs)[8] == 1,
                 overall_timeout=15.0,
                 on_connected=lambda: subscription_live.set(),
                 on_frame=_on_frame,
@@ -390,20 +388,26 @@ async def test_paused_broker_drops_the_fanout_and_recovery_restores_exactly_once
         # wire. The publish rides out the pause window: pause holds
         # commands and executes them the moment the pause lifts, so this
         # bounded publish is both the expiry clock and the post-pause
-        # fanout - it lands after the delayed seq-5 command the broker
-        # queued, keeping the wire order 5-then-7 that the survivor's
-        # exactly-once counter pins. The bound (pause 6 s + grace) only
-        # detects a broker that never lifts.
+        # fanout. By then the keepalive has already delivered the durable
+        # seq-7 snapshot, so this live duplicate must be filtered too.
+        # The bound (pause 6 s + grace) only detects a broker that never lifts.
         await _update_progress(pool, job_id, progress_seq=7, progress_state={"step": 7})
         async with asyncio.timeout(8.0):
             await redis_client.publish(channel, _pub(job_id, 7, step=7))
+        # A later sentinel proves the survivor processed the queue past the
+        # delayed 5 and the live 7. It must not deliver either stale frame.
+        await redis_client.publish(channel, _pub(job_id, 8, step=8))
 
         frames, _elapsed, _failure = await reader
 
-        # The pause delayed the fanout but lost nothing: the survivor
-        # delivered every published sequence - 3, 4, the delayed 5, the
-        # post-pause 7 - each exactly once, never a duplicate.
-        assert _delivered_seq_multiset(frames) == Counter({3: 1, 4: 1, 5: 1, 7: 1}), frames
+        # Keepalive reconciliation reads seq 7 from PG while seq 5 is still
+        # queued. The delayed 5 and the duplicate live 7 are then stale and
+        # filtered; the live 8 proves the stream continued past both.
+        assert _delivered_seq_multiset(frames) == Counter({3: 1, 4: 1, 7: 1, 8: 1}), frames
+        durable7 = next(frame for frame in frames if frame.get("id") == "7")
+        assert json.loads(durable7["data"]) == {"step": 7}, (
+            "seq 7 must be the durable row snapshot, not the later live envelope"
+        )
 
         reconnect, _elapsed, _failure = await _stream_frames(
             server,

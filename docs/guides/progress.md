@@ -620,7 +620,8 @@ es.addEventListener("progress", (e) => {
 
 es.addEventListener("terminal", (e) => {
   const event = JSON.parse(e.data);
-  console.log("job finished:", event.status);
+  // Live envelopes carry status; durable row snapshots carry progress state only.
+  console.log("job finished:", event.status ?? event);
   es.close();
 });
 

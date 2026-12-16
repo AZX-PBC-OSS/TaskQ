@@ -1,13 +1,22 @@
-"""Pins for the seq total-order contract over a job's whole event stream.
+"""Pins for the seq ordering contract over a job's event stream.
 
-The job row's ``progress_seq`` and the wire ``seq`` on every published
-event are a STRICT TOTAL ORDER over the job's whole event stream:
-progress events and state-change events (running, retried, snoozed,
-succeeded, failed, cancelled, interrupted) each consume the next seq
-value, so every event on the wire carries a seq strictly greater than
-every event before it. A consumer deduping or resuming by seq alone
-(EventSource ``Last-Event-ID`` discipline) can therefore never mistake
-a state-change event for a duplicate of the progress event before it.
+The publisher side is a total order within a worker's lifetime: progress
+events and state-change events (running, retried, snoozed, succeeded,
+failed, cancelled, interrupted) each consume the next seq value, so
+every published seq strictly increases, the retry-attempt boundary
+included, and the durable ``progress_seq`` ends exactly at the terminal
+event's consumed value.
+
+The stream a subscriber receives is not a total order. The terminal
+write's durable seq expression is ``greatest(progress_seq,
+$buffer_seq)``, so the status can flip terminal while the cursor the
+stream already emitted stands still, and a reconnect can be handed an
+older ``state_change`` after a newer ``progress``. A consumer deduping
+every frame by seq alone (EventSource ``Last-Event-ID`` discipline)
+would discard exactly that terminal frame, so the SSE generator dedups
+``progress`` envelopes only, delivers a terminal ``state_change`` at or
+behind the cursor, and advances the cursor with ``max`` so an admitted
+older ``state_change`` never rewinds the high-water mark.
 """
 
 import asyncio

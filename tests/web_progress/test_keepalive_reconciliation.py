@@ -92,6 +92,7 @@ class _ScriptedPool:
         self.archived = list(archived or [])
         self.reads: list[str] = []
         self.on_read: Callable[[], None] | None = None
+        self.read_started: asyncio.Event | None = None
         self.hang: asyncio.Event | None = None
         self._last: dict[str, dict[str, Any] | None] = {"jobs": None, "jobs_archive": None}
         self._error: BaseException | None = None
@@ -145,6 +146,8 @@ class _ScriptedConn:
         assert "progress_seq" in query, (
             f"the stream reads the job progress projection only; got {query[:120]!r}"
         )
+        if self._pool.read_started is not None:
+            self._pool.read_started.set()
         if self._pool.hang is not None:
             await self._pool.hang.wait()
         return self._pool.next_row("jobs_archive" if "jobs_archive" in query else "jobs")
@@ -725,5 +728,38 @@ async def test_reconcile_read_is_bounded_by_the_stream_deadline(
         entry for entry in logs if entry["event"] == "sse-progress-reconcile-unavailable"
     ]
     assert [entry["error_type"] for entry in unavailable] == ["TimeoutError"]
+
+    await _assert_replacement_stream_is_admitted(endpoint, pool)
+
+
+@pytest.mark.asyncio
+async def test_cancellation_during_the_reconcile_read_propagates_and_releases_resources() -> None:
+    """Client cancellation wins over the durable wait and is not an outage.
+
+    The PostgreSQL read is a new suspension point in the stream. Cancelling
+    there must propagate unchanged, release the subscription and SSE permit,
+    and avoid misreporting the disconnect as a reconciliation failure.
+    """
+    pool = _ScriptedPool(
+        live=[
+            _pg_row(status="running", progress_seq=5),
+            _pg_row(status="succeeded", progress_seq=5),
+        ]
+    )
+    pubsub = _StubPubSub([None])
+    endpoint = _stream_endpoint(pool, pubsub)
+
+    with structlog.testing.capture_logs() as logs:
+        response = await _open_stream(endpoint)
+        pool.read_started = asyncio.Event()
+        reader = asyncio.create_task(_read_frames(response, on_first_frame=pool.wedge))
+        await asyncio.wait_for(pool.read_started.wait(), timeout=1.0)
+        reader.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await reader
+
+    assert pubsub.closed is True
+    assert pubsub.unsubscribed is True
+    assert _reconcile_logs(logs) == []
 
     await _assert_replacement_stream_is_admitted(endpoint, pool)

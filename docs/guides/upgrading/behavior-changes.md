@@ -28,6 +28,31 @@ age from the Prometheus metrics (`taskq_queue_depth` and
 `taskq_jobs_oldest_pending_age_seconds`) instead of scraping the admin UI's
 filtered count route.
 
+### SSE terminal frames can arrive at or behind the last emitted `seq`
+
+Silent for consumers that dedupe `progress` events only; breaking for
+third-party SSE consumers that dedupe every frame by `seq`.
+
+The single-job progress stream used to drop any frame whose `seq` was at
+or below the last emitted one, whatever its kind. It now delivers
+terminal frames there: a terminal write's durable `seq` expression is
+`GREATEST(progress_seq, ...)`, so the status can flip terminal while the
+`seq` stands still, and the stream emits the `event: terminal` frame at
+the `id:` the consumer already saw. A terminal recovered from Postgres
+on a keepalive tick, after a dropped Redis publish, lands the same way.
+A replayed older `state_change` can also arrive after a newer `progress`
+as a `progress` frame below the cursor; the stream's own cursor never
+rewinds.
+
+A consumer that dedupes across every event kind discards the terminal
+snapshot and can keep stale final progress even after the following
+`done` frame closes the stream. Dedupe `progress` frames only, and
+deliver a terminal frame whatever its `id:` carries. TaskQ's bundled
+consumers (the admin UI and the Python client) already dedupe
+`progress` only. The publisher-side rule is unchanged: every published
+event still consumes the next `seq`, as [State-change events consume the progress
+`seq`](#state-change-events-consume-the-progress-seq) records.
+
 ## Job lifecycle changes
 
 ### Terminal outcome writes raise on drift
