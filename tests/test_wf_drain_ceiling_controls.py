@@ -191,14 +191,21 @@ class _JournalConn:
 
 
 class _JournalAcquire:
-    def __init__(self, pool: asyncpg.Pool, journal: _Journal, sql_names: dict[str, str]) -> None:
+    def __init__(
+        self,
+        pool: asyncpg.Pool,
+        journal: _Journal,
+        sql_names: dict[str, str],
+        acquire_timeout: float | None,
+    ) -> None:
         self._pool = pool
         self._j = journal
         self._names = sql_names
+        self._acquire_timeout = acquire_timeout
         self._held: list[asyncpg.Connection] = []
 
     async def __aenter__(self) -> _JournalConn:
-        conn = await self._pool.acquire()
+        conn = await self._pool.acquire(timeout=self._acquire_timeout)
         self._held.append(conn)
         return _JournalConn(conn, self._j, self._names)
 
@@ -215,8 +222,9 @@ class _JournalPool:
         self._j = journal
         self._names = sql_names
 
-    def acquire(self) -> _JournalAcquire:
-        return _JournalAcquire(self._real, self._j, self._names)
+    # Why: mirrors asyncpg.Pool.acquire, whose keyword is the checkout bound the drain supplies.
+    def acquire(self, *, timeout: float | None = None) -> _JournalAcquire:
+        return _JournalAcquire(self._real, self._j, self._names, timeout)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._real, name)

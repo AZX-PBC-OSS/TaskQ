@@ -22,14 +22,16 @@ retention.
 from __future__ import annotations
 
 import json as _json
-from typing import Any
+from typing import Any, cast
 
 import asyncpg
 import pytest
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
+from taskq.testing.fixtures import ModulePgSchema
 from taskq.workflows._sql import WorkflowSql
+from tests._wf_fixtures import SingleCheckoutTimeoutPool
 
 pytestmark = pytest.mark.integration
 
@@ -154,6 +156,28 @@ async def test_marker_sweep_quarantines_a_poison_marker_and_repairs_the_rest(
     capacity = await wf_conn.fetchval(f'SELECT count(*) FROM "{wf_schema}".wf_emit_capacity')
     assert int(capacity) == 99, capacity
     _SWEEP_CURSORS.pop(wf_schema, None)
+
+
+async def test_marker_sweep_repair_checkout_timeout_escapes_to_the_sweep_arm(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A saturated repair checkout is not a healthy zero-repair sweep."""
+    from taskq.workflows._emit import _SWEEP_CURSORS, sweep_emit_markers
+
+    schema = module_pg_schema.schema_name
+    wsql = _wsql(schema)
+    async with module_pg_pool.acquire() as conn:
+        await _seed_marked_flow(conn, schema)
+    pool = SingleCheckoutTimeoutPool(module_pg_pool, fail_on=2)
+    _SWEEP_CURSORS.pop(schema, None)
+    try:
+        with pytest.raises(TimeoutError, match="simulated pool exhaustion"):
+            await sweep_emit_markers(cast("asyncpg.Pool", pool), wsql, acquire_timeout=2.5)
+    finally:
+        _SWEEP_CURSORS.pop(schema, None)
+
+    assert pool.timeouts == [2.5, 2.5]
 
 
 async def test_capacity_record_retires_with_its_run_and_never_before(

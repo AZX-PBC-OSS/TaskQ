@@ -1165,7 +1165,9 @@ async def _child_join_refusal(conn: ConnLike, schema: str, hold_id: JobId) -> st
     )
 
 
-async def sweep_expired_signals(pool: asyncpg.Pool, *, schema: str, batch_size: int = 100) -> int:
+async def sweep_expired_signals(
+    pool: asyncpg.Pool, *, schema: str, batch_size: int = 100, acquire_timeout: float | None = None
+) -> int:
     """The SIGNAL SWEEP's expiry arm (the only live timer on a held row):
     the deadline is DB-CLOCK compared; the expired hold → the DEFINED
     ``abandoned`` state (never a silent orphan) and the node's resume
@@ -1178,7 +1180,7 @@ async def sweep_expired_signals(pool: asyncpg.Pool, *, schema: str, batch_size: 
     landmine doc, landmine 4). The arm's deadline comes from the WAIT
     SITE's ``timeout_s`` (the precedence law — the gate declaration is
     the compile-visible face, never a second runtime clock)."""
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         rows = await conn.fetch(_render(_EXPIRY_SWEEP_SQL, schema), batch_size)
         for row in rows:
             # The held node's marker clears → the node re-pends; the
@@ -1276,6 +1278,7 @@ async def sweep_due_timers(
     batch_size: int = 100,
     drain: bool = False,
     max_batches: int = 1000,
+    acquire_timeout: float | None = None,
 ) -> int:
     """SWEEP'S TIMER ARM — the expiry arm's inverted twin
     every DUE timer hold (the reserved ``__timer__`` prefix, the DB
@@ -1320,7 +1323,7 @@ async def sweep_due_timers(
     Returns the fired count (the drained total)."""
     total = 0
     first_node: str | None = None
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         batches = 0
         while True:
             rows = await conn.fetch(_render(_TIMER_FIRE_SQL, schema), batch_size)
@@ -1425,7 +1428,13 @@ RETURNING s.id, s.workflow_id, s.node_key, s.signal_name, d.child_id, d.child_st
 """
 
 
-async def sweep_child_joins(pool: asyncpg.Pool, wsql: WorkflowSql, *, batch_size: int = 100) -> int:
+async def sweep_child_joins(
+    pool: asyncpg.Pool,
+    wsql: WorkflowSql,
+    *,
+    batch_size: int = 100,
+    acquire_timeout: float | None = None,
+) -> int:
     """the CHILD-JOIN WAKE ARM (the sweep's resolver half + its
     reaper half): every held join whose child flow is TERMINAL (or whose
     child's root row is GONE — the fail-close face) is CAS-delivered,
@@ -1442,7 +1451,7 @@ async def sweep_child_joins(pool: asyncpg.Pool, wsql: WorkflowSql, *, batch_size
     A lost resume (the crash between the CAS and the resume statement) is the
     hold-stamp reconcile arm's own belt — the delivered hold's stamp is
     cleared and the row re-claims."""
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         rows = await conn.fetch(
             _render(_CHILD_WAKE_DELIVER_SQL, wsql.schema),
             batch_size,

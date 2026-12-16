@@ -741,6 +741,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             ctx.deps.dispatcher_pool,
             wsql,
             batch_size=ctx.deps.settings.event_writer_batch_size,
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
         return (
             summary.blocked
@@ -779,6 +780,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             ctx.deps.dispatcher_pool,
             render_workflow_sql(ctx.deps.settings.schema_name),
             batch_size=ctx.deps.settings.event_writer_batch_size,
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
 
     async def wf_child_join_wake_call() -> int:
@@ -791,6 +793,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         return await sweep_child_joins(
             ctx.deps.dispatcher_pool,
             render_workflow_sql(ctx.deps.settings.schema_name),
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
 
     async def wf_signal_sweep_call() -> int:
@@ -805,6 +808,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         expired = await sweep_expired_signals(
             ctx.deps.dispatcher_pool,
             schema=ctx.deps.settings.schema_name,
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
         fired = await sweep_due_timers(
             ctx.deps.dispatcher_pool,
@@ -813,6 +817,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             # iteration) — the one-batch-per-pass face measured a ~50-minute
             # worst-case tail at 10k due timers.
             drain=True,
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
         return expired + fired
 
@@ -843,6 +848,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             ctx.deps.dispatcher_pool,
             render_workflow_sql(ctx.deps.settings.schema_name),
             batch_size=ctx.deps.settings.event_writer_batch_size,
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
 
     # Bounded emit recovery arms: pending-intent selection (global rotation
@@ -867,12 +873,14 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     render_workflow_sql(ctx.deps.settings.schema_name),
                     # The maintenance-interval selection (the M family's own read).
                     trigger="interval",
+                    acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
                 )
         return await drain_pending_emit_intents(
             ctx.deps.dispatcher_pool,
             render_workflow_sql(ctx.deps.settings.schema_name),
             # The maintenance-interval selection (the M family's own read).
             trigger="interval",
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
 
     async def wf_emit_marker_sweep_call() -> int:
@@ -888,6 +896,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                 # runner-owned create and emit paths.
                 prefer_sql=role_reaches_pooler(ctx.deps.settings, direct_role=True),
             ),
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
 
     async def wf_outbox_retention_call() -> int:
@@ -909,6 +918,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             render_workflow_sql(ctx.deps.settings.schema_name),
             retention=ctx.deps.settings.workflow_outbox_retention_period,
             batch_size=ctx.deps.settings.prune_batch_size,
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
 
     async def wf_step_cache_retention_call() -> int:
@@ -932,6 +942,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             ctx.deps.dispatcher_pool,
             render_workflow_sql(ctx.deps.settings.schema_name),
             batch_size=ctx.deps.settings.prune_batch_size,
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
 
         # one per arm, the coarser cadence the orphan class rides (every Nth arm
@@ -974,12 +985,14 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             render_workflow_sql(ctx.deps.settings.schema_name),
             retention=ctx.deps.settings.workflow_edge_retention_period,
             batch_size=ctx.deps.settings.prune_batch_size,
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
         if edge_rootless_gate():
             deleted += await prune_wf_edge_rootless(
                 ctx.deps.dispatcher_pool,
                 render_workflow_sql(ctx.deps.settings.schema_name),
                 batch_size=ctx.deps.settings.prune_batch_size,
+                acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
             )
         return deleted
 
@@ -996,6 +1009,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             render_workflow_sql(ctx.deps.settings.schema_name),
             retention=ctx.deps.settings.workflow_join_fire_retention_period,
             batch_size=ctx.deps.settings.prune_batch_size,
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
         if join_fire_rootless_gate():
             deleted += await prune_wf_join_fire_rootless(
@@ -1003,6 +1017,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                 render_workflow_sql(ctx.deps.settings.schema_name),
                 retention=ctx.deps.settings.workflow_join_fire_retention_period,
                 batch_size=ctx.deps.settings.prune_batch_size,
+                acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
             )
         return deleted
 
@@ -1018,6 +1033,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             render_workflow_sql(ctx.deps.settings.schema_name),
             retention=ctx.deps.settings.workflow_step_ledger_retention_period,
             batch_size=ctx.deps.settings.prune_batch_size,
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
         if step_ledger_rootless_gate():
             deleted += await prune_wf_step_ledger_rootless(
@@ -1025,6 +1041,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                 render_workflow_sql(ctx.deps.settings.schema_name),
                 retention=ctx.deps.settings.workflow_step_ledger_retention_period,
                 batch_size=ctx.deps.settings.prune_batch_size,
+                acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
             )
         return deleted
 
@@ -1041,6 +1058,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             render_workflow_sql(ctx.deps.settings.schema_name),
             retention=ctx.deps.settings.workflow_signals_retention_period,
             batch_size=ctx.deps.settings.prune_batch_size,
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
         if signals_rootless_gate():
             deleted += await prune_wf_signals_rootless(
@@ -1048,6 +1066,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                 render_workflow_sql(ctx.deps.settings.schema_name),
                 retention=ctx.deps.settings.workflow_signals_retention_period,
                 batch_size=ctx.deps.settings.prune_batch_size,
+                acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
             )
         return deleted
 
@@ -1076,6 +1095,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             render_workflow_sql(ctx.deps.settings.schema_name),
             retention=ctx.deps.settings.workflow_node_progress_retention_period,
             batch_size=ctx.deps.settings.prune_batch_size,
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
         if node_progress_rootless_gate():
             deleted += await prune_wf_node_progress_rootless(
@@ -1083,6 +1103,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                 render_workflow_sql(ctx.deps.settings.schema_name),
                 retention=ctx.deps.settings.workflow_node_progress_retention_period,
                 batch_size=ctx.deps.settings.prune_batch_size,
+                acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
             )
         return deleted
 
@@ -1097,6 +1118,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         return await sweep_loop_budget(
             ctx.deps.dispatcher_pool,
             render_workflow_sql(ctx.deps.settings.schema_name),
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
 
     async def wf_phantom_reap_call() -> int:
@@ -1106,6 +1128,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         return await reap_phantom_ledger(
             ctx.deps.dispatcher_pool,
             render_workflow_sql(ctx.deps.settings.schema_name),
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
 
     async def wf_cancelled_claims_call() -> int:
@@ -1161,6 +1184,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         return await reap_nodeless_roots(
             ctx.deps.dispatcher_pool,
             render_workflow_sql(ctx.deps.settings.schema_name),
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
 
     async def wf_progress_ring_prune_call() -> int:
@@ -1174,6 +1198,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         return await sweep_progress_ring_prune(
             ctx.deps.dispatcher_pool,
             render_workflow_sql(ctx.deps.settings.schema_name),
+            acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
         )
 
     def _dbg_tick(event: str) -> Callable[[int, float], None]:

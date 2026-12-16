@@ -7337,6 +7337,54 @@ def _deliver_capacity_notification(backend: InMemoryBackend) -> None:
         subscriber.set()
 
 
+async def test_capacity_drain_once_hands_the_intent_drain_the_command_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The capacity loop's drain pass carries the dispatcher's command timeout.
+
+    The pass runs inside the loop's lock on the leader's shared dispatcher
+    pool; without the bound a saturated pool parks the loop that both the
+    notification arm and the sweep fallback depend on.
+    """
+    import taskq.workflows._emit as emit_module
+
+    leader, deps, _backend, _conn, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
+    deps.settings.dispatcher_command_timeout = 2.5
+    calls: list[float | None] = []
+
+    async def _record(
+        *_args: object, acquire_timeout: float | None = None, **_kwargs: object
+    ) -> int:
+        calls.append(acquire_timeout)
+        return 0
+
+    monkeypatch.setattr(emit_module, "drain_pending_emit_intents", _record)
+    await leader._wf_emit_capacity_drain_once()  # pyright: ignore[reportPrivateUsage]  # Why: the drain pass is the arm under test.
+
+    assert calls == [2.5]
+
+
+async def test_capacity_drain_attempt_reports_an_expired_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A checkout that expires at the wired bound is one reported attempt: the
+    subscription and the loop stay up for the next notification."""
+    import taskq.workflows._emit as emit_module
+
+    leader, _deps, _backend, _conn, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
+
+    async def _expired(*_args: object, **_kwargs: object) -> int:
+        raise TimeoutError("the drain's checkout expired")
+
+    monkeypatch.setattr(emit_module, "drain_pending_emit_intents", _expired)
+    with structlog.testing.capture_logs() as logs:
+        await leader._wf_emit_capacity_drain_attempt()  # pyright: ignore[reportPrivateUsage]  # Why: the attempt is the arm under test.
+
+    entry = next(e for e in logs if e.get("event") == "wf-emit-capacity-drain-failed")
+    assert entry["kind"] == "wf_emit_capacity_drain_failed"
+    assert entry["error_class"] == "TimeoutError"
+
+
 async def test_capacity_drain_loop_is_silent_on_a_follower(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

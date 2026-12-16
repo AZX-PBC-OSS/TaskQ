@@ -26,7 +26,7 @@ raise control.
 from __future__ import annotations
 
 import json as _json
-from typing import Any
+from typing import Any, cast
 
 import asyncpg
 import pytest
@@ -35,6 +35,7 @@ from taskq.backend._protocol import JobId
 from taskq.constants import WORKFLOW_NOT_DRAINING_CLASS
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.workflows._sql import WorkflowSql
+from tests._wf_fixtures import SingleCheckoutTimeoutPool
 
 pytestmark = pytest.mark.integration
 
@@ -232,6 +233,33 @@ class TestDrainFlowFailureDiagnostics:
         assert record["error_class"] == "EmitCapacityCorruptionError", record
         assert "no live root row" in record["error"], record
         assert len(record["error"]) <= 300, record
+
+    async def test_per_flow_checkout_timeout_escapes_to_the_sweep_arm(
+        self,
+        module_pg_schema: ModulePgSchema,
+        module_pg_pool: asyncpg.Pool,
+    ) -> None:
+        """A saturated wake checkout fails the arm instead of becoming a success.
+
+        The rotation read and pending-flow selection succeed first. Expiring only
+        the wake's checkout distinguishes it from the later rotation write.
+        """
+        from taskq.workflows._emit import drain_pending_emit_intents
+        from taskq.workflows.engine import render_workflow_sql
+
+        schema = module_pg_schema.schema_name
+        wsql = render_workflow_sql(schema)
+        await module_pg_pool.execute(
+            f'INSERT INTO "{schema}".wf_emit_capacity (flow_id, bound, '
+            "wake_generation, handled_generation) "
+            "VALUES (gen_random_uuid(), 2, 3, 2)"
+        )
+        pool = SingleCheckoutTimeoutPool(module_pg_pool, fail_on=3)
+
+        with pytest.raises(TimeoutError, match="simulated pool exhaustion"):
+            await drain_pending_emit_intents(cast("asyncpg.Pool", pool), wsql, acquire_timeout=2.5)
+
+        assert pool.timeouts == [2.5, 2.5, 2.5]
 
 
 class TestParkLedgerCorruptionIsTyped:

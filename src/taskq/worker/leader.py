@@ -2723,10 +2723,12 @@ class MaintenanceLeader:
         from taskq.workflows._emit import drain_pending_emit_intents
         from taskq.workflows.engine import render_workflow_sql
 
+        settings = self._sweep_ctx.deps.settings
         async with self._wf_emit_drain_lock:
             await drain_pending_emit_intents(
                 self._sweep_ctx.deps.dispatcher_pool,
-                render_workflow_sql(self._sweep_ctx.deps.settings.schema_name),
+                render_workflow_sql(settings.schema_name),
+                acquire_timeout=settings.dispatcher_command_timeout,
             )
 
     async def _wf_emit_capacity_drain_attempt(self) -> None:

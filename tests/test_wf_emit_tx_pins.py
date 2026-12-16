@@ -30,7 +30,7 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import asyncpg
 import pytest
@@ -202,6 +202,18 @@ async def reclaim_until_claim(
         await asyncio.sleep(0.1)
 
 
+class _RecordingAcquirePool:
+    """Delegate real checkouts and record the bound each one receives."""
+
+    def __init__(self, inner: asyncpg.Pool) -> None:
+        self._inner = inner
+        self.timeouts: list[float | None] = []
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        self.timeouts.append(timeout)
+        return self._inner.acquire(timeout=timeout)
+
+
 async def kill_backend_at(window: int, dsn: str) -> WindowHook:
     """The hook that turns emit's *window*-th statement boundary into a
     REAL server-side kill (``pg_terminate_backend`` — the spike's storm
@@ -221,6 +233,38 @@ async def kill_backend_at(window: int, dsn: str) -> WindowHook:
 
 
 # ── the kill storm: a kill at every statement window ────────────────────
+
+
+@pytest.mark.integration
+async def test_emit_batch_bounds_every_admission_checkout(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    module_pg_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+) -> None:
+    """The caller's bound reaches the admission reads and the write checkout."""
+    flow_id = await seed_flow(wf_conn, wf_schema)
+    source_id = await make_source(wf_conn, wf_schema, flow_id, wf_sql)
+    worker, attempt, epoch = await claim_source(wf_conn, wf_schema, source_id)
+    pool = _RecordingAcquirePool(module_pg_pool)
+
+    emitted = await emit_batch(
+        cast("asyncpg.Pool", pool),
+        wf_sql,
+        flow_id=flow_id,
+        source_id=source_id,
+        worker_id=worker,
+        attempt=attempt,
+        claim_epoch=epoch,
+        children=page_children([0], flow_id),
+        cursor={"page": 0},
+        max_in_flight=2,
+        acquire_timeout=2.5,
+    )
+
+    assert len(emitted) == 1
+    assert pool.timeouts and set(pool.timeouts) == {2.5}
+    assert await committed_children(wf_conn, wf_schema, source_id) == 1
 
 
 @pytest.mark.integration

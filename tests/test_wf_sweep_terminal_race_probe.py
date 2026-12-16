@@ -366,10 +366,14 @@ class _RootLockDeferralPool:
         self._first_maintained = asyncio.Event()
 
     @asynccontextmanager
-    async def acquire(self) -> AsyncGenerator[Any, None]:
+    async def acquire(
+        self,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire, whose keyword is the sweep arm's checkout bound.
+    ) -> AsyncGenerator[Any, None]:
         pass_index = self._next_pass
         self._next_pass += 1
-        async with self._pool.acquire() as conn:
+        async with self._pool.acquire(timeout=timeout) as conn:
             if pass_index < 2:
                 yield _RootLockDeferralConn(
                     conn,

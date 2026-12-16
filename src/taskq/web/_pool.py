@@ -31,13 +31,13 @@ __all__ = ["BoundedPool"]
 class BoundedPool:
     """*pool* with every checkout bounded by *acquire_timeout*.
 
-    :meth:`acquire` waits at most ``acquire_timeout`` seconds (the
-    ``TASKQ_ADMIN_ACQUIRE_TIMEOUT`` setting) and answers a checkout that
-    does not arrive in time with 503 and ``Retry-After``, logged as
-    ``pool-acquire-timeout`` with the pool's occupancy so the operator can
-    tell exhaustion from a dead database. The raw pool stays reachable as
-    :attr:`pool` for library calls that manage their own checkouts.
-    *role* names the router in the log line.
+    :meth:`acquire` waits at most ``acquire_timeout`` seconds, the router's
+    ``TASKQ_ADMIN_ACQUIRE_TIMEOUT`` setting unless the caller passes its own
+    ``timeout``, and answers a checkout that does not arrive in time with 503
+    and ``Retry-After``, logged as ``pool-acquire-timeout`` with the pool's
+    occupancy so the operator can tell exhaustion from a dead database. The
+    raw pool stays reachable as :attr:`pool` for library calls that manage
+    their own checkouts. *role* names the router in the log line.
     """
 
     __slots__ = ("acquire_timeout", "pool", "role")
@@ -48,13 +48,28 @@ class BoundedPool:
         self.role = role
 
     @asynccontextmanager
-    async def acquire(self) -> AsyncGenerator["PoolConnectionProxy"]:
+    async def acquire(
+        self,
+        *,
+        # Why: this mirrors asyncpg.Pool.acquire, whose own keyword IS the checkout bound (asyncpg arms and raises it); an enclosing asyncio.timeout would add a second, differently-shaped wait instead of bounding the pool queue.
+        timeout: float | None = None,  # noqa: ASYNC109
+    ) -> AsyncGenerator["PoolConnectionProxy"]:
+        """Hand out one checkout bounded by *timeout*, or the configured bound.
+
+        *timeout* is the caller's own deadline (a workflow sweep threads the
+        dispatcher's command timeout here); ``None`` keeps the router's
+        configured ``acquire_timeout``.
+        """
+        effective_timeout = self.acquire_timeout if timeout is None else timeout
+        bound_name = (
+            "TASKQ_ADMIN_ACQUIRE_TIMEOUT" if timeout is None else "the caller's checkout bound"
+        )
         acquired = False
         try:
             async with _bounded_checkout(
                 self.pool,
                 f"{self.role}.checkout",
-                acquire_timeout=self.acquire_timeout,
+                acquire_timeout=effective_timeout,
             ) as conn:
                 acquired = True
                 yield conn
@@ -67,7 +82,7 @@ class BoundedPool:
             logger.warning(
                 "pool-acquire-timeout",
                 role=self.role,
-                acquire_timeout=self.acquire_timeout,
+                acquire_timeout=effective_timeout,
                 pool_size=self.pool.get_size(),
                 pool_idle=self.pool.get_idle_size(),
             )
@@ -75,7 +90,7 @@ class BoundedPool:
                 status_code=503,
                 detail=(
                     f"no database connection became available within "
-                    f"{self.acquire_timeout:g}s (TASKQ_ADMIN_ACQUIRE_TIMEOUT); the pool "
+                    f"{effective_timeout:g}s ({bound_name}); the pool "
                     "is exhausted or Postgres is not answering"
                 ),
                 headers={"Retry-After": "2"},

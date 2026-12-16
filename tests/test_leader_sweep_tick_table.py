@@ -15,22 +15,54 @@ cron loops — stays in ``test_leader_sweeps_coverage.py``.
 import asyncio
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 
 import asyncpg
 import pytest
 
 from taskq._ids import new_uuid
 from taskq.backend.postgres import PostgresBackend
+from taskq.connections import CheckoutPool
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.clock import FakeClock
 from taskq.worker import _leader_sweeps
 from taskq.worker._leader_shared import SweepContext
 from taskq.worker.deps import LeaderTerm, WorkerDeps
+from taskq.workflows._effects import deliver_settled_terminal_intents
+from taskq.workflows._emit import (
+    drain_pending_emit_intents,
+    sweep_emit_markers,
+    wake_emit_backpressure,
+)
+from taskq.workflows._sweep import (
+    drain_outbox,
+    prune_delivered_outbox,
+    prune_expired_step_cache,
+    prune_wf_edge,
+    prune_wf_edge_rootless,
+    prune_wf_join_fire,
+    prune_wf_join_fire_rootless,
+    prune_wf_node_progress,
+    prune_wf_node_progress_rootless,
+    prune_wf_signals,
+    prune_wf_signals_rootless,
+    prune_wf_step_ledger,
+    prune_wf_step_ledger_rootless,
+    reap_nodeless_roots,
+    reap_phantom_ledger,
+    sweep_hold_stamps,
+    sweep_join_rederive,
+    sweep_loop_budget,
+    sweep_progress_ring_prune,
+)
+from taskq.workflows.api._hitl import sweep_child_joins, sweep_due_timers, sweep_expired_signals
+from taskq.workflows.engine import render_workflow_sql
 from tests._leader_sweep_fixtures import (
+    FakeConn,
+    FakePool,
     _make_deps,
     _mem_backend,
     _stop_loop,
@@ -1608,3 +1640,379 @@ async def test_open_worker_deps_skips_leader_conn_when_leader_disabled() -> None
 
     assert leader_factory_calls == 0
     assert provider.closed == 1
+
+
+# ── The workflow arms' bounded pool checkouts ────────────────────────────
+#
+# Every helper a workflow sweep arm calls takes the caller's acquire bound and
+# hands it to its pool checkout, and the leader's table passes each arm the
+# dispatcher's command timeout. A saturated pool then expires one arm on
+# ``TimeoutError`` - duration sampled, timeout stamped, warning logged, no
+# false row or success sample - leaving the rest of the tick running.
+
+#: The bound the arms under test are wired with.
+_LEADER_ACQUIRE_TIMEOUT: float = 2.5
+
+#: A schema render the helpers can build. Nothing here reaches a database:
+#: every checkout the sweeps below drive expires before yielding a connection.
+_SWEEP_TEST_SQL = render_workflow_sql("taskq")
+
+_SWEEP_TEST_RETENTION = timedelta(days=30)
+
+
+class _ExpiredCheckout:
+    """The checkout a saturated pool refuses, without a clock."""
+
+    def __init__(self, timeout: float | None) -> None:
+        self._timeout = timeout
+
+    async def __aenter__(self) -> object:
+        if self._timeout is None:
+            raise AssertionError(
+                "the checkout carried no bound: a saturated pool would park the caller forever"
+            )
+        raise TimeoutError
+
+    async def __aexit__(self, *_exc: object) -> None:
+        return None
+
+
+class _ExpiringCheckoutPool:
+    """A pool whose every checkout expires; each requested bound is recorded."""
+
+    def __init__(self) -> None:
+        self.timeouts: list[float | None] = []
+
+    def acquire(self, *, timeout: float | None = None) -> _ExpiredCheckout:
+        self.timeouts.append(timeout)
+        return _ExpiredCheckout(timeout)
+
+
+#: Every workflow sweep helper's first checkout, with the arguments its arm
+#: passes it. Later checkouts have focused coverage below and in the emit
+#: integration suites.
+_WORKFLOW_SWEEP_CHECKOUTS: tuple[
+    tuple[str, Callable[..., Awaitable[object]], tuple[object, ...], Mapping[str, object]], ...
+] = (
+    ("sweep_join_rederive", sweep_join_rederive, (_SWEEP_TEST_SQL,), {}),
+    ("drain_outbox", drain_outbox, (_SWEEP_TEST_SQL,), {}),
+    ("sweep_progress_ring_prune", sweep_progress_ring_prune, (_SWEEP_TEST_SQL,), {}),
+    ("reap_nodeless_roots", reap_nodeless_roots, (_SWEEP_TEST_SQL,), {}),
+    ("reap_phantom_ledger", reap_phantom_ledger, (_SWEEP_TEST_SQL,), {}),
+    ("sweep_hold_stamps", sweep_hold_stamps, (_SWEEP_TEST_SQL,), {}),
+    ("sweep_loop_budget", sweep_loop_budget, (_SWEEP_TEST_SQL,), {}),
+    (
+        "prune_delivered_outbox",
+        prune_delivered_outbox,
+        (_SWEEP_TEST_SQL,),
+        {"retention": _SWEEP_TEST_RETENTION},
+    ),
+    ("prune_expired_step_cache", prune_expired_step_cache, (_SWEEP_TEST_SQL,), {}),
+    ("prune_wf_edge", prune_wf_edge, (_SWEEP_TEST_SQL,), {"retention": _SWEEP_TEST_RETENTION}),
+    ("prune_wf_edge_rootless", prune_wf_edge_rootless, (_SWEEP_TEST_SQL,), {}),
+    (
+        "prune_wf_join_fire",
+        prune_wf_join_fire,
+        (_SWEEP_TEST_SQL,),
+        {"retention": _SWEEP_TEST_RETENTION},
+    ),
+    (
+        "prune_wf_join_fire_rootless",
+        prune_wf_join_fire_rootless,
+        (_SWEEP_TEST_SQL,),
+        {"retention": _SWEEP_TEST_RETENTION},
+    ),
+    (
+        "prune_wf_step_ledger",
+        prune_wf_step_ledger,
+        (_SWEEP_TEST_SQL,),
+        {"retention": _SWEEP_TEST_RETENTION},
+    ),
+    (
+        "prune_wf_step_ledger_rootless",
+        prune_wf_step_ledger_rootless,
+        (_SWEEP_TEST_SQL,),
+        {"retention": _SWEEP_TEST_RETENTION},
+    ),
+    (
+        "prune_wf_signals",
+        prune_wf_signals,
+        (_SWEEP_TEST_SQL,),
+        {"retention": _SWEEP_TEST_RETENTION},
+    ),
+    (
+        "prune_wf_signals_rootless",
+        prune_wf_signals_rootless,
+        (_SWEEP_TEST_SQL,),
+        {"retention": _SWEEP_TEST_RETENTION},
+    ),
+    (
+        "prune_wf_node_progress",
+        prune_wf_node_progress,
+        (_SWEEP_TEST_SQL,),
+        {"retention": _SWEEP_TEST_RETENTION},
+    ),
+    (
+        "prune_wf_node_progress_rootless",
+        prune_wf_node_progress_rootless,
+        (_SWEEP_TEST_SQL,),
+        {"retention": _SWEEP_TEST_RETENTION},
+    ),
+    ("wake_emit_backpressure", wake_emit_backpressure, (_SWEEP_TEST_SQL,), {"flow_id": new_uuid()}),
+    ("drain_pending_emit_intents", drain_pending_emit_intents, (_SWEEP_TEST_SQL,), {}),
+    ("sweep_emit_markers", sweep_emit_markers, (_SWEEP_TEST_SQL,), {}),
+    ("sweep_expired_signals", sweep_expired_signals, (), {"schema": "taskq"}),
+    ("sweep_due_timers", sweep_due_timers, (), {"schema": "taskq"}),
+    ("sweep_child_joins", sweep_child_joins, (_SWEEP_TEST_SQL,), {}),
+)
+
+
+@pytest.mark.parametrize(
+    ("helper", "call", "args", "kwargs"),
+    _WORKFLOW_SWEEP_CHECKOUTS,
+    ids=[helper for helper, *_rest in _WORKFLOW_SWEEP_CHECKOUTS],
+)
+async def test_every_workflow_sweep_helper_bounds_its_checkout(
+    helper: str,
+    call: Callable[..., Awaitable[object]],
+    args: tuple[object, ...],
+    kwargs: Mapping[str, object],
+) -> None:
+    """Each helper hands the caller's bound to its pool checkout.
+
+    A bound the helper drops (or never accepts) leaves that arm parked on a
+    saturated pool for as long as the pool stays empty, and nothing in the
+    leader's sample discipline can report a call that never returned. The
+    helper's own number of checkouts is not asserted: what must hold is that
+    every checkout it makes carries the caller's bound.
+    """
+    pool = _ExpiringCheckoutPool()
+    with pytest.raises(TimeoutError):
+        await call(
+            cast("asyncpg.Pool", pool), *args, acquire_timeout=_LEADER_ACQUIRE_TIMEOUT, **kwargs
+        )
+    assert pool.timeouts, f"{helper} reached no pool checkout at all"
+    assert set(pool.timeouts) == {_LEADER_ACQUIRE_TIMEOUT}, (
+        f"{helper} did not bound every pool checkout with the caller's acquire_timeout: "
+        f"{pool.timeouts}"
+    )
+
+
+async def test_the_post_commit_terminal_delivery_bounds_its_drain_checkout() -> None:
+    """The delivery's own deadline is the drain's acquire bound, and a
+    saturated pool costs the delivery (reported) rather than the caller."""
+    import structlog.testing
+
+    pool = _ExpiringCheckoutPool()
+    with structlog.testing.capture_logs() as logs:
+        await deliver_settled_terminal_intents(
+            cast("CheckoutPool", pool), _SWEEP_TEST_SQL, timeout=_LEADER_ACQUIRE_TIMEOUT
+        )
+
+    assert pool.timeouts == [_LEADER_ACQUIRE_TIMEOUT]
+    assert any(entry.get("event") == "wf-terminal-hook-delivery-failed" for entry in logs)
+
+
+async def test_the_nodeless_root_reap_hands_its_bound_to_the_post_commit_delivery(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reap's committed hook settlement is delivered under the arm's own
+    bound: the delivery runs after the arm's transaction, on its own checkout."""
+    import taskq.workflows._effects as effects
+
+    reaped_flow = new_uuid()
+    pool = FakePool(FakeConn(fetchrow_result={"reaped": 1, "reaped_ids": [reaped_flow]}))
+    deliveries: list[float | None] = []
+
+    async def _settled(*_args: object, **_kwargs: object) -> int:
+        return 1
+
+    async def _delivered(
+        _pool: object,
+        _wsql: object,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: the double mirrors the delivery's own deadline parameter.
+    ) -> None:
+        deliveries.append(timeout)
+
+    monkeypatch.setattr(effects, "settle_terminal_hooks_of", _settled)
+    monkeypatch.setattr(effects, "deliver_settled_terminal_intents", _delivered)
+
+    assert (
+        await reap_nodeless_roots(
+            cast("asyncpg.Pool", pool), _SWEEP_TEST_SQL, acquire_timeout=_LEADER_ACQUIRE_TIMEOUT
+        )
+        == 1
+    )
+    assert pool.acquire_timeouts == [_LEADER_ACQUIRE_TIMEOUT]
+    assert deliveries == [_LEADER_ACQUIRE_TIMEOUT]
+
+
+# The default-on arms the saturated tick drives, with the transient-failure
+# warning each one files.
+_SATURATED_TICK_ARMS: tuple[tuple[str, str], ...] = (
+    ("wf_join_rederive", "sweep-wf-join-rederive-failed"),
+    ("wf_outbox_drain", "sweep-wf-outbox-drain-failed"),
+    ("wf_signal_sweep", "sweep-wf-signal-sweep-failed"),
+    ("wf_emit_intent_drain", "sweep-wf-emit-intent-drain-failed"),
+)
+
+
+async def test_a_saturated_pool_expires_workflow_arms_without_stalling_the_tick(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A blocked checkout is one arm's timeout, never the tick's stall.
+
+    Each arm's checkout expires at the wired bound, the runner stamps the
+    arm's timeout and logs its warning with no false row or success sample,
+    and the arms after it still run in the same pass.
+    """
+    import structlog.testing
+
+    import taskq.workflows.api._hitl as hitl
+
+    async def _no_expired_signals(*_args: object, **_kwargs: object) -> int:
+        # The expiry arm's own checkout would fail first; scripting it empty
+        # lets the tick reach the timer arm (the second checkout of one arm).
+        return 0
+
+    monkeypatch.setattr(hitl, "sweep_expired_signals", _no_expired_signals)
+    _isolate_specs(
+        monkeypatch, *(name for name, _warn in _SATURATED_TICK_ARMS), "wf_progress_ring_prune"
+    )
+    events = _record_sweep_stream(monkeypatch)
+    pool = _ExpiringCheckoutPool()
+    deps = _make_deps(is_leader=True, sweep_interval=60.0)
+    # Why: the expiring double stands in for asyncpg.Pool; every isolated arm
+    # meets it, and none of them gets past the checkout.
+    deps.dispatcher_pool = cast("asyncpg.Pool", pool)
+    deps.settings.dispatcher_command_timeout = _LEADER_ACQUIRE_TIMEOUT
+    ctx = _sweep_context(deps, _WorkflowCapableBackend())
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as logs:
+        task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+        try:
+            await wait_for_condition(
+                lambda: ("metric_duration", "wf_progress_ring_prune") in events,
+                description="the arm after the failing ones must still run in the tick",
+            )
+        finally:
+            await _stop_loop(task, shutdown, delay=0.0)
+
+    for arm, warn_event in _SATURATED_TICK_ARMS:
+        assert ("timeout", arm) in events, f"{arm} did not record its checkout timeout"
+        assert ("success", arm) not in events, f"{arm} reported success for a checkout that expired"
+        assert not [e for e in events if e[0] == "metric_rows" and e[1] == arm], (
+            f"{arm} sampled rows for a statement that never committed"
+        )
+        assert any(entry.get("event") == warn_event for entry in logs), (
+            f"{arm} did not log its transient-failure warning"
+        )
+        assert events.index(("timeout", arm)) < events.index(
+            ("metric_duration", "wf_progress_ring_prune")
+        ), f"the tick did not continue past {arm}'s expired checkout"
+
+    assert pool.timeouts, "no workflow arm reached the pool at all"
+    assert set(pool.timeouts) == {_LEADER_ACQUIRE_TIMEOUT}, (
+        f"an arm's checkout was unbounded or used another bound: {pool.timeouts}"
+    )
+
+
+async def test_every_workflow_arm_hands_its_helper_the_dispatchers_command_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The leader's table wires the dispatcher's command timeout into every
+    workflow arm.
+
+    Each arm's closure imports its helpers lazily, so patching the module
+    attribute is the same seam production resolves through. The rootless
+    retention passes ride their own cadence, so the tick is driven until they
+    fire too: an arm left without the bound would park on a saturated pool for
+    as long as the pool stayed empty.
+    """
+    from types import ModuleType
+
+    import structlog.testing
+
+    from taskq.workflows import _effects, _emit, _run_reservations, _sweep
+    from taskq.workflows._sweep import SweepResult
+    from taskq.workflows.api import _hitl
+
+    # Every arm of the leader's workflow block with each helper its closure
+    # calls, in table order.
+    arm_helpers: tuple[tuple[ModuleType, str, object], ...] = (
+        (_sweep, "sweep_join_rederive", SweepResult(blocked=0, reconciled=0, firable=0)),
+        (_effects, "settle_terminal_hooks", 0),
+        (_sweep, "drain_outbox", 0),
+        (_hitl, "sweep_expired_signals", 0),
+        (_hitl, "sweep_due_timers", 0),
+        (_hitl, "sweep_child_joins", 0),
+        (_sweep, "sweep_hold_stamps", 0),
+        (_emit, "drain_pending_emit_intents", 0),
+        (_emit, "sweep_emit_markers", 0),
+        (_sweep, "prune_delivered_outbox", 0),
+        (_sweep, "sweep_loop_budget", 0),
+        (_sweep, "reap_phantom_ledger", 0),
+        (_sweep, "reclaim_cancelled_claims", 0),
+        (_run_reservations, "reclaim_dead_run_slots", 0),
+        (_sweep, "reap_nodeless_roots", 0),
+        (_sweep, "sweep_progress_ring_prune", 0),
+        (_sweep, "prune_expired_step_cache", 0),
+        (_sweep, "prune_wf_edge", 0),
+        (_sweep, "prune_wf_edge_rootless", 0),
+        (_sweep, "prune_wf_join_fire", 0),
+        (_sweep, "prune_wf_join_fire_rootless", 0),
+        (_sweep, "prune_wf_step_ledger", 0),
+        (_sweep, "prune_wf_step_ledger_rootless", 0),
+        (_sweep, "prune_wf_signals", 0),
+        (_sweep, "prune_wf_signals_rootless", 0),
+        (_sweep, "prune_wf_node_progress", 0),
+        (_sweep, "prune_wf_node_progress_rootless", 0),
+    )
+    arm_names: tuple[str, ...] = (*_WORKFLOW_SWEEP_ARMS, *_FLOW_HISTORY_RETENTION_ARMS)
+    calls: list[tuple[str, float | None]] = []
+    for module, helper, result in arm_helpers:
+        # The defaults freeze this row's names: every arm resolves its helper
+        # off the module attribute at call time, so the patch is the seam.
+        async def _record(
+            *_args: object,
+            _helper: str = helper,
+            _result: object = result,
+            acquire_timeout: float | None = None,
+            **_kwargs: object,
+        ) -> object:
+            calls.append((_helper, acquire_timeout))
+            return _result
+
+        monkeypatch.setattr(module, helper, _record)
+
+    _isolate_specs(monkeypatch, *arm_names)
+    deps = _make_deps(is_leader=True, sweep_interval=0.01)
+    deps.settings.dispatcher_command_timeout = _LEADER_ACQUIRE_TIMEOUT
+    # The flow-history arms are period-gated off at their zero defaults.
+    deps.settings.workflow_edge_retention_period = _SWEEP_TEST_RETENTION
+    deps.settings.workflow_join_fire_retention_period = _SWEEP_TEST_RETENTION
+    deps.settings.workflow_step_ledger_retention_period = _SWEEP_TEST_RETENTION
+    deps.settings.workflow_signals_retention_period = _SWEEP_TEST_RETENTION
+    deps.settings.workflow_node_progress_retention_period = _SWEEP_TEST_RETENTION
+    ctx = _sweep_context(deps, _WorkflowCapableBackend())
+    expected = {helper for _module, helper, _result in arm_helpers}
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as logs:
+        task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
+        try:
+            await wait_for_condition(
+                lambda: expected <= {name for name, _timeout in calls},
+                description="every workflow arm, the rootless passes included, must run",
+                timeout=10.0,
+            )
+        finally:
+            await _stop_loop(task, shutdown, delay=0.0)
+
+    assert {name for name, _timeout in calls} == expected, (
+        "an arm ran a helper this table does not cover: add it to the table"
+    )
+    unexpected = [entry for entry in logs if entry.get("event") == "loop-unexpected-error"]
+    assert unexpected == [], f"an arm raised past its tolerance: {unexpected}"
+    unbounded = [call for call in calls if call[1] != _LEADER_ACQUIRE_TIMEOUT]
+    assert unbounded == [], f"these helpers were wired with no bound or another one: {unbounded}"

@@ -1032,9 +1032,16 @@ class CheckoutPool(Protocol):
     and release discipline. Narrow on purpose: a read seam typed against this
     protocol accepts either, so the standalone admin pages can read through a
     bounded pool without claiming a full pool's write/sweep machinery.
+
+    ``timeout`` mirrors ``asyncpg.Pool.acquire``: a caller that holds its own
+    deadline (a sweep arm, a post-commit delivery) passes it here, and an
+    adapter that already owns a configured bound falls back to that bound
+    when the caller supplies none.
     """
 
-    def acquire(self) -> AbstractAsyncContextManager[asyncpg.pool.PoolConnectionProxy]: ...
+    def acquire(
+        self, *, timeout: float | None = None
+    ) -> AbstractAsyncContextManager[asyncpg.pool.PoolConnectionProxy]: ...
 
 
 async def _bounded_release(
@@ -1108,9 +1115,9 @@ async def _bounded_checkout(
        WARNING, the operator's one observable trace of the swallowed
        failure.
     """
-    # Only a raw asyncpg.Pool provides a caller-supplied acquire bound and the
-    # release half below; an adapter such as BoundedPool owns both itself, so
-    # passing one here with a bound would silently drop the bound.
+    # Only a raw asyncpg.Pool provides the awaitable acquire and the release
+    # half below; an adapter such as BoundedPool owns both itself, so it takes
+    # the context-manager branch and the bound passes straight through to it.
     raw_pool = cast("asyncpg.Pool", pool)
     acquired: object
     if acquire_timeout is None:

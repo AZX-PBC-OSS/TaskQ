@@ -93,6 +93,21 @@ class StubSpawnHost:
         self._map_index = None
 
 
+class SingleCheckoutTimeoutPool:
+    """Expire one selected checkout while delegating every other to PostgreSQL."""
+
+    def __init__(self, inner: asyncpg.Pool, *, fail_on: int) -> None:
+        self._inner = inner
+        self._fail_on = fail_on
+        self.timeouts: list[float | None] = []
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        self.timeouts.append(timeout)
+        if len(self.timeouts) == self._fail_on:
+            raise TimeoutError("simulated pool exhaustion")
+        return self._inner.acquire(timeout=timeout)
+
+
 def runtime_refusal_builder(fn: Callable[[], object]) -> Callable[[], Promise[object]]:
     """The negative probe's named seam (the typed door's runtime face):
     the ``@app.workflow`` decorator takes ``Callable[[], Promise[R]]`` —
