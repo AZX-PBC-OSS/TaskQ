@@ -23,6 +23,7 @@ Tiers, matching the suite's conventions:
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import uuid
@@ -1931,14 +1932,6 @@ async def test_orphan_archive_attempt_accepted_and_danger_pinned(
         f"both archive policies must drop on the SAME clock, got {drop_after}"
     )
 
-    # And the danger stays documented: the module contract names the FK
-    # drop as the one deliberate structural loss.
-    from taskq import timescale as timescale_module
-
-    assert "may reference a hypertable" in (timescale_module.__doc__ or ""), (
-        "the FK-drop danger must remain documented in the module contract"
-    )
-
 
 # ── The mirror: disable_hypertables ───────────────────────────────────────
 
@@ -2607,9 +2600,9 @@ async def test_disable_crash_at_every_swap_stage_converges(
     RENAMES to ``{table}__hypertable_trash``, the migration-built table
     moves into the freed name, the rows return from the trash twin-
     verified, and only then is the trash dropped), so after the rename the
-    rows exist in TWO places and no order of death loses them. The re-run's
-    first act — before any ``DROP SCHEMA CASCADE`` — finishes every crashed
-    table's move under the same count/twin verification. Pinned here at
+    rows exist in TWO places and no order of death loses them. Before any
+    ``DROP SCHEMA CASCADE``, the re-run finishes every crashed table's move
+    under the same count/twin verification. Pinned here at
     every stage, on the last table of the swap order (job_events, so the
     earlier tables' completions ride along) and on the first (jobs_archive,
     whose retype dependency is the one the old ordering's CASCADE could
@@ -2728,6 +2721,1089 @@ async def test_disable_refuses_vanilla_key_collisions_loudly(timescale_dsn: str)
         assert await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive') == 2
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+# ── The archive orphan preflight ───────────────────────────────────────
+
+#: The crash copies a disable's swap stages, in the order the census reads
+#: them: the trash holds the hypertable after its rename, the restore heap
+#: holds the verified row copy.
+_ARCHIVE_CRASH_COPIES = (
+    "jobs_archive__hypertable_trash",
+    "jobs_archive__restore",
+    "job_attempts_archive__hypertable_trash",
+    "job_attempts_archive__restore",
+    "job_events__hypertable_trash",
+    "job_events__restore",
+)
+
+
+async def _relation_exists(conn: asyncpg.Connection, schema: str, name: str) -> bool:
+    return bool(await conn.fetchval("SELECT to_regclass($1) IS NOT NULL", f'"{schema}"."{name}"'))
+
+
+async def _archive_attempts_fk_validated(conn: asyncpg.Connection, schema: str) -> bool:
+    """Whether this schema's ``job_attempts_archive -> jobs_archive``
+    foreign key exists and PostgreSQL has validated it."""
+    return bool(
+        await conn.fetchval(
+            """
+            SELECT c.convalidated
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE c.conname = 'job_attempts_archive_job_id_fkey'
+              AND n.nspname = $1 AND t.relname = 'job_attempts_archive'
+            """,
+            schema,
+        )
+    )
+
+
+async def _registered_policies(conn: asyncpg.Connection, schema: str) -> set[str]:
+    """Every TimescaleDB policy job registered against this schema, as
+    ``table:procedure`` so a removal or a swap changes the set."""
+    rows = await conn.fetch(
+        "SELECT hypertable_name, proc_name FROM timescaledb_information.jobs "
+        "WHERE hypertable_schema = $1",
+        schema,
+    )
+    return {f"{row['hypertable_name']}:{row['proc_name']}" for row in rows}
+
+
+async def _seed_archived_parent_with_attempt(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    finished_at: datetime,
+    expire_at: datetime,
+) -> Any:
+    """One archived parent and its first attempt, the archive family's
+    production shape once the conversion has dropped the foreign key.
+    Returns the job id."""
+    job_id = new_uuid()
+    await conn.execute(
+        f"""INSERT INTO {schema}.jobs_archive (
+            id, actor, queue, payload, max_attempts, retry_kind, status,
+            scheduled_at, schedule_to_close, finished_at, archived_at, expire_at)
+        VALUES ($1, 'test_actor', 'default', '{{"v":1}}'::jsonb, 3, 'transient',
+            'succeeded', $2, $3, $4, $2, $5)""",
+        job_id,
+        finished_at,
+        finished_at + timedelta(hours=1),
+        finished_at,
+        expire_at,
+    )
+    await conn.execute(
+        f"""INSERT INTO {schema}.job_attempts_archive
+            (job_id, attempt, started_at, finished_at, outcome)
+        VALUES ($1, 1, $2, $3, 'succeeded')""",
+        job_id,
+        finished_at,
+        finished_at + timedelta(minutes=1),
+    )
+    return job_id
+
+
+async def _crash_copy(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    source: str,
+    copy: str,
+    where: str = "true",
+    args: tuple[Any, ...] = (),
+) -> None:
+    """Hand-build one crash copy: the rows *source* holds that match
+    *where*, under the table name the swap stages for it."""
+    await conn.execute(
+        f'CREATE TABLE "{schema}"."{copy}" AS SELECT * FROM "{schema}"."{source}" WHERE {where}',
+        *args,
+    )
+
+
+async def _assert_no_staging_schema(conn: asyncpg.Connection, schema: str) -> None:
+    """The disable never reached the staging build, so no scratch schema
+    exists for it."""
+    assert not await conn.fetchval(
+        "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
+        f"{schema}__vanilla",
+    ), "a refused disable must not build the staging schema"
+
+
+async def _assert_no_disable_debris(conn: asyncpg.Connection, schema: str) -> None:
+    """A refused disable leaves the schema byte-identical: no crash copy of
+    any kind and no staging schema."""
+    for copy in _ARCHIVE_CRASH_COPIES:
+        assert not await _relation_exists(conn, schema, copy), (
+            f"a refused disable must not create or leave {copy}"
+        )
+    await _assert_no_staging_schema(conn, schema)
+
+
+async def test_disable_refuses_the_orphan_the_archive_expiry_sweep_leaves_behind(
+    timescale_dsn: str,
+) -> None:
+    """The real producer path, end to end: the archive expiry sweep deletes
+    an expired parent from ``jobs_archive`` and leaves the attempt behind,
+    because the conversion dropped the foreign key that would have cascaded.
+
+    The disable must refuse with the exact count and the remediation before
+    it removes a policy or renames a table, so the converted schema is
+    byte-identical afterwards. Once the orphan is gone the same command
+    converges to vanilla with the validated foreign key.
+    """
+    schema = "tsorph_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        await enable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+        now = datetime.now(UTC)
+        expired = await _seed_archived_parent_with_attempt(
+            conn, schema, finished_at=now, expire_at=now - timedelta(hours=1)
+        )
+        kept = await _seed_archived_parent_with_attempt(
+            conn, schema, finished_at=now, expire_at=now + timedelta(days=365)
+        )
+        policies_before = await _registered_policies(conn, schema)
+        assert policies_before, "the conversion must register policies worth preserving"
+
+        swept = await archive_expiry_sweep(conn, schema=schema, batch_size=100)
+        assert swept.total_deleted == 1, "the expired parent is the sweep's only work"
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs_archive WHERE id = $1', expired
+            )
+            == 0
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1',
+                expired,
+            )
+            == 1
+        ), "the sweep deletes parents only, so the attempt is now parentless"
+
+        settings = _vanilla_settings(timescale_dsn, schema)
+        with pytest.raises(TimescaleDBUnavailableError) as refusal:
+            await disable_hypertables(conn, schema=schema, settings=settings)
+        message = str(refusal.value)
+        assert "1 archived job attempt key(s)" in message, message
+        assert f'"{schema}".job_attempts_archive' in message
+        assert f'DELETE FROM "{schema}"."job_attempts_archive"' in message, (
+            "the refusal must carry the live-table remediation"
+        )
+
+        # Zero mutation: every hypertable, every policy, the rows as the
+        # sweep left them, and no staging or crash-copy relation.
+        assert await _hypertable_names(conn, schema) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        assert await _registered_policies(conn, schema) == policies_before
+        assert await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive') == 1
+        assert await conn.fetchval(f'SELECT count(*) FROM "{schema}".job_attempts_archive') == 2
+        await _assert_no_disable_debris(conn, schema)
+
+        # The documented remedy, then the same command converges.
+        await conn.execute(
+            f'DELETE FROM "{schema}".job_attempts_archive WHERE job_id = $1', expired
+        )
+        report = await disable_hypertables(conn, schema=schema, settings=settings)
+        assert set(report.converted) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        assert await _hypertable_names(conn, schema) == set()
+        assert await _archive_attempts_fk_validated(conn, schema), (
+            "the restored archive foreign key must be validated, never NOT VALID"
+        )
+        assert (
+            await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive WHERE id = $1', kept)
+            == 1
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1', kept
+            )
+            == 1
+        )
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_disable_accepts_a_crash_state_whose_parent_survives_in_the_trash(
+    timescale_dsn: str,
+) -> None:
+    """Crash copies hold a split parent-attempt pair: the attempt sits only in
+    ``job_attempts_archive__restore`` while its only parent sits in
+    ``jobs_archive__hypertable_trash``.
+
+    An asymmetric census that scans attempt crash copies against only the live
+    ``jobs_archive`` table would call that attempt parentless and refuse a
+    state the same run resolves, so the preflight counts every extant parent
+    and attempt copy as one population. The disable then converges with both
+    rows live and the foreign key validated.
+    """
+    schema = "tssplit_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        await enable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+        now = datetime.now(UTC)
+        moved = await _seed_archived_parent_with_attempt(
+            conn, schema, finished_at=now, expire_at=now + timedelta(days=365)
+        )
+        live = await _seed_archived_parent_with_attempt(
+            conn, schema, finished_at=now, expire_at=now + timedelta(days=365)
+        )
+        await _crash_copy(
+            conn,
+            schema,
+            source="job_attempts_archive",
+            copy="job_attempts_archive__restore",
+            where="job_id = $1",
+            args=(moved,),
+        )
+        await conn.execute(f'DELETE FROM "{schema}".job_attempts_archive WHERE job_id = $1', moved)
+        await _crash_copy(
+            conn,
+            schema,
+            source="jobs_archive",
+            copy="jobs_archive__hypertable_trash",
+            where="id = $1",
+            args=(moved,),
+        )
+        await conn.execute(f'DELETE FROM "{schema}".jobs_archive WHERE id = $1', moved)
+
+        report = await disable_hypertables(
+            conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+        )
+
+        assert set(report.converted) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        assert await _hypertable_names(conn, schema) == set()
+        assert await _archive_attempts_fk_validated(conn, schema)
+        for parent in (moved, live):
+            assert (
+                await conn.fetchval(
+                    f'SELECT count(*) FROM "{schema}".jobs_archive WHERE id = $1', parent
+                )
+                == 1
+            ), "every parent row must survive the absorb and the swaps"
+            assert (
+                await conn.fetchval(
+                    f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1',
+                    parent,
+                )
+                == 1
+            ), "every attempt row must survive the absorb and the swaps"
+        for copy in _ARCHIVE_CRASH_COPIES:
+            assert not await _relation_exists(conn, schema, copy), f"{copy} must be gone"
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_disable_preserves_a_parent_found_only_in_the_pre_rename_restore_copy(
+    timescale_dsn: str,
+) -> None:
+    """A post-copy parent delete followed by a crash must not lose the copy.
+
+    The expiry sweep can delete a parent after the restore heap is copied but
+    before the hypertable is renamed. A crash after that rename leaves no live
+    parent table, a trash copy without the parent, and a restore heap with the
+    only parent row. The effective-population census correctly accepts this
+    state, so convergence must preserve that parent through the fresh swap.
+    """
+    schema = "tsheap_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        await enable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+        now = datetime.now(UTC)
+        parent = await _seed_archived_parent_with_attempt(
+            conn, schema, finished_at=now, expire_at=now + timedelta(days=365)
+        )
+        await _crash_copy(
+            conn,
+            schema,
+            source="jobs_archive",
+            copy="jobs_archive__restore",
+        )
+        await conn.execute(f'DELETE FROM "{schema}".jobs_archive WHERE id = $1', parent)
+        await conn.execute(
+            f'ALTER TABLE "{schema}".jobs_archive RENAME TO "jobs_archive__hypertable_trash"'
+        )
+
+        report = await disable_hypertables(
+            conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+        )
+
+        assert set(report.converted) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        assert await _hypertable_names(conn, schema) == set()
+        assert await _archive_attempts_fk_validated(conn, schema)
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs_archive WHERE id = $1', parent
+            )
+            == 1
+        ), "the only surviving parent copy must reach the restored vanilla table"
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1',
+                parent,
+            )
+            == 1
+        )
+        assert not await _relation_exists(conn, schema, "jobs_archive__restore")
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+@pytest.mark.parametrize(
+    "copies",
+    [
+        ("job_attempts_archive__restore",),
+        ("job_attempts_archive__hypertable_trash", "job_attempts_archive__restore"),
+    ],
+    ids=["restore-copy", "same-key-in-two-copies"],
+)
+async def test_disable_refuses_a_parentless_attempt_that_only_survives_in_crash_debris(
+    timescale_dsn: str, copies: tuple[str, ...]
+) -> None:
+    """An orphan that lives only in a crash copy is still an orphan: its
+    job exists in no parent relation, so absorbing the copy would hand the
+    foreign key a parentless row.
+
+    The census counts logical keys, so the same ``(job_id, attempt)`` in
+    two copies counts once, and the refusal names every copy holding it and
+    the delete against those copies. A live-only delete would be the wrong
+    advice here: the live table may not hold the row at all.
+    """
+    schema = "tsdebris_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        await enable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+        now = datetime.now(UTC)
+        orphan = await _seed_archived_parent_with_attempt(
+            conn, schema, finished_at=now, expire_at=now + timedelta(days=365)
+        )
+        policies_before = await _registered_policies(conn, schema)
+        for copy in copies:
+            await _crash_copy(
+                conn,
+                schema,
+                source="job_attempts_archive",
+                copy=copy,
+                where="job_id = $1",
+                args=(orphan,),
+            )
+        await conn.execute(f'DELETE FROM "{schema}".job_attempts_archive WHERE job_id = $1', orphan)
+        # No parent anywhere: the live parent row is gone too.
+        await conn.execute(f'DELETE FROM "{schema}".jobs_archive WHERE id = $1', orphan)
+
+        with pytest.raises(TimescaleDBUnavailableError) as refusal:
+            await disable_hypertables(
+                conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+            )
+        message = str(refusal.value)
+        assert "1 archived job attempt key(s)" in message, message
+        for copy in copies:
+            assert f'"{schema}".{copy}' in message
+            assert f'DELETE FROM "{schema}"."{copy}"' in message, (
+                "the remediation must delete from the copy that holds the row"
+            )
+        assert "crashed earlier disable" in message, (
+            "the guidance must say the copies are part of the population"
+        )
+
+        # Refused before any mutation, with the copies left for the operator.
+        assert await _hypertable_names(conn, schema) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        assert await _registered_policies(conn, schema) == policies_before
+        for copy in copies:
+            assert await _relation_exists(conn, schema, copy)
+            assert await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{copy}"') == 1, (
+                f"{copy} must keep the parentless row for the operator to decide on"
+            )
+        await _assert_no_staging_schema(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+@pytest.mark.parametrize("fk_state", ["absent", "not-valid"])
+async def test_disable_plain_tables_with_an_orphan_refuse_then_restore_a_validated_fk(
+    timescale_dsn: str, fk_state: str
+) -> None:
+    """The stranded state an earlier failed disable produced: all three
+    tables are already plain, the archive foreign key is absent or left
+    ``NOT VALID``, and one attempt has no parent.
+
+    Neither name-only shape can be trusted: a ``NOT VALID`` constraint
+    looks present but has not scanned the table, and an absent one makes
+    the ``ADD CONSTRAINT`` raise ForeignKeyViolationError. The preflight
+    refuses first, and after the operator removes the row the re-run
+    leaves the constraint present and validated, enforcing it against new
+    writes.
+    """
+    schema = "tsplain_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        now = datetime.now(UTC)
+        kept = await _seed_archived_parent_with_attempt(
+            conn, schema, finished_at=now, expire_at=now + timedelta(days=365)
+        )
+        await conn.execute(
+            f'ALTER TABLE "{schema}".job_attempts_archive '
+            "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+        )
+        orphan = new_uuid()
+        await conn.execute(
+            f'INSERT INTO "{schema}".job_attempts_archive (job_id, attempt, started_at) '
+            "VALUES ($1, 1, $2)",
+            orphan,
+            now,
+        )
+        if fk_state == "not-valid":
+            # A NOT VALID constraint still enforces new writes, so the
+            # parentless row has to be in place before it is added.
+            await conn.execute(
+                f'ALTER TABLE "{schema}".job_attempts_archive ADD CONSTRAINT '
+                "job_attempts_archive_job_id_fkey FOREIGN KEY (job_id) "
+                f'REFERENCES "{schema}".jobs_archive (id) ON DELETE CASCADE NOT VALID'
+            )
+
+        settings = _vanilla_settings(timescale_dsn, schema)
+        with pytest.raises(TimescaleDBUnavailableError) as refusal:
+            await disable_hypertables(conn, schema=schema, settings=settings)
+        message = str(refusal.value)
+        assert "1 archived job attempt key(s)" in message, message
+        assert f'DELETE FROM "{schema}"."job_attempts_archive"' in message
+        assert not await _archive_attempts_fk_validated(conn, schema), (
+            "the refusal must not claim the unvalidated key is restored"
+        )
+        await _assert_no_disable_debris(conn, schema)
+
+        await conn.execute(f'DELETE FROM "{schema}".job_attempts_archive WHERE job_id = $1', orphan)
+        import structlog.testing
+
+        with structlog.testing.capture_logs() as captured:
+            report = await disable_hypertables(conn, schema=schema, settings=settings)
+        assert report.converted == (), "an already-plain schema restores no table"
+        assert report.archive_foreign_key_restored is True, (
+            "restoring or validating the archive foreign key must be reported"
+        )
+        expected_action = "validated" if fk_state == "not-valid" else "created"
+        fk_events = [
+            e for e in captured if e.get("event") == "hypertable-archive-foreign-key-restored"
+        ]
+        assert len(fk_events) == 1, captured
+        assert fk_events[0]["schema"] == schema
+        assert fk_events[0]["constraint"] == "job_attempts_archive_job_id_fkey"
+        assert fk_events[0]["action"] == expected_action
+        census_stages = [
+            e.get("stage")
+            for e in captured
+            if e.get("event") == "hypertable-disable-archive-census-started"
+        ]
+        assert census_stages == ["preflight", "final-locked"], captured
+        assert await _archive_attempts_fk_validated(conn, schema)
+        with structlog.testing.capture_logs() as rerun_captured:
+            rerun_report = await disable_hypertables(conn, schema=schema, settings=settings)
+        assert rerun_report.converted == ()
+        assert rerun_report.archive_foreign_key_restored is False
+        assert not any(
+            e.get("event") == "hypertable-archive-foreign-key-restored" for e in rerun_captured
+        ), rerun_captured
+        with pytest.raises(asyncpg.ForeignKeyViolationError):
+            await conn.execute(
+                f'INSERT INTO "{schema}".job_attempts_archive (job_id, attempt, started_at) '
+                "VALUES ($1, 1, $2)",
+                new_uuid(),
+                now,
+            )
+        assert (
+            await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive WHERE id = $1', kept)
+            == 1
+        )
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_disable_does_not_skip_the_census_while_an_archive_crash_copy_exists(
+    timescale_dsn: str,
+) -> None:
+    """A validated foreign key on the live table is not enough to fast-path
+    past the preflight while an archive crash copy exists: the next run
+    absorbs the copy into the live table, so its rows are part of the
+    population the constraint will govern.
+
+    Hand-built on an already-plain schema: ``job_attempts_archive`` carries
+    the validated key, and one row in ``job_attempts_archive__hypertable_trash``
+    has no parent anywhere. The disable must refuse, not skip.
+    """
+    schema = "tsfast_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        now = datetime.now(UTC)
+        kept = await _seed_archived_parent_with_attempt(
+            conn, schema, finished_at=now, expire_at=now + timedelta(days=365)
+        )
+        assert await _archive_attempts_fk_validated(conn, schema)
+        await _crash_copy(
+            conn,
+            schema,
+            source="job_attempts_archive",
+            copy="job_attempts_archive__hypertable_trash",
+        )
+        orphan = new_uuid()
+        await conn.execute(
+            f'INSERT INTO "{schema}".job_attempts_archive__hypertable_trash '
+            "(job_id, attempt, started_at) VALUES ($1, 1, $2)",
+            orphan,
+            now,
+        )
+
+        with pytest.raises(TimescaleDBUnavailableError) as refusal:
+            await disable_hypertables(
+                conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+            )
+        message = str(refusal.value)
+        assert "1 archived job attempt key(s)" in message, message
+        assert f'"{schema}".job_attempts_archive__hypertable_trash' in message
+        assert f'DELETE FROM "{schema}"."job_attempts_archive__hypertable_trash"' in message
+
+        # Nothing mutated, and the live key the fast path would have trusted
+        # is untouched.
+        assert await _archive_attempts_fk_validated(conn, schema)
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts_archive__hypertable_trash'
+            )
+            == 2
+        )
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1', kept
+            )
+            == 1
+        )
+        await _assert_no_staging_schema(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+class _AwaitedArchiveWriteConn:
+    """A forwarding proxy that lands one awaited archive write from a
+    second connection at the statement a census window needs it at.
+
+    *when* names that statement:
+
+    * ``after-archive-swap``: the ``job_attempts_archive`` trash RENAME.
+      ``jobs_archive`` is already swapped back to plain and populated, so a
+      DELETE of one parent row (the archive expiry sweep's own statement)
+      creates a parentless attempt past every earlier census; the next one
+      is the locked final census.
+    * ``during-convergence``: the restore heap's ``LOCK TABLE``. Crash
+      convergence is absorbing attempt debris into the live table here, and
+      the delete lands after the preflight census passed, so the
+      post-convergence census is the one that must see the orphan.
+
+    The write is awaited, so it is committed before the disable continues:
+    no sleep and no timing luck decides the outcome.
+    """
+
+    _WHENS = ("after-archive-swap", "during-convergence")
+
+    def __init__(
+        self,
+        when: str,
+        inner: asyncpg.Connection,
+        writer: asyncpg.Connection,
+        write_sql: str,
+        write_args: tuple[Any, ...],
+    ) -> None:
+        assert when in self._WHENS
+        self._when = when
+        self._inner = inner
+        self._writer = writer
+        self._write_sql = write_sql
+        self._write_args = write_args
+        self._fired = False
+
+    def _hits(self, statement: str) -> bool:
+        if self._when == "after-archive-swap":
+            return (
+                statement.startswith("ALTER TABLE")
+                and "RENAME TO" in statement
+                and '"job_attempts_archive"' in statement
+            )
+        return (
+            statement.startswith("LOCK TABLE")
+            and '"job_attempts_archive__restore"' in statement
+            and "IN EXCLUSIVE MODE" in statement
+        )
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        statement = sql.strip()
+        if not self._fired and self._hits(statement):
+            self._fired = True
+            await self._writer.execute(self._write_sql, *self._write_args)
+        return await self._inner.execute(sql, *args)
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        return await self._inner.fetchval(sql, *args)
+
+    async def fetch(self, sql: str, *args: Any) -> list[Any]:
+        return await self._inner.fetch(sql, *args)
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        return await self._inner.fetchrow(sql, *args)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+async def test_disable_refuses_a_late_orphan_with_the_typed_error(
+    timescale_dsn: str,
+) -> None:
+    """An orphan introduced after the preflight but before the final census
+    still gets the typed refusal, not the raw ForeignKeyViolationError the
+    old ordering raised after the swaps had committed.
+
+    The proxy deletes one parent row from ``jobs_archive`` (already swapped
+    back to plain) exactly when the attempt table's trash rename arrives,
+    and awaits the commit before the swap continues. The locked final census
+    runs under its lock and must see the row, report the exact count and the
+    live remediation, and leave the schema without a foreign key rather
+    than half-restored.
+    """
+    schema = "tslate_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        await enable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+        now = datetime.now(UTC)
+        parent = await _seed_archived_parent_with_attempt(
+            conn, schema, finished_at=now, expire_at=now + timedelta(days=365)
+        )
+
+        proxy = _AwaitedArchiveWriteConn(
+            "after-archive-swap",
+            conn,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+            writer_conn,
+            f'DELETE FROM "{schema}".jobs_archive WHERE id = $1',
+            (parent,),
+        )
+        with pytest.raises(TimescaleDBUnavailableError) as refusal:
+            await disable_hypertables(
+                proxy, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+            )
+        assert proxy._fired, "the late write must have fired inside the swap"
+        message = str(refusal.value)
+        assert "1 archived job attempt key(s)" in message, message
+        assert f'DELETE FROM "{schema}"."job_attempts_archive"' in message
+        assert "plain at this point" in message, (
+            "the refusal must say the tables were already restored"
+        )
+
+        # The swaps finished, the final census refused, and the constraint
+        # was never created over the orphan.
+        assert await _hypertable_names(conn, schema) == set()
+        assert not await _archive_attempts_fk_validated(conn, schema)
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1',
+                parent,
+            )
+            == 1
+        ), "the parentless attempt is the row the refusal is about"
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+        await writer_conn.close()
+
+
+async def test_disable_refuses_a_live_orphan_created_while_crash_debris_is_absorbed(
+    timescale_dsn: str,
+) -> None:
+    """The post-convergence census: crash convergence pulls a crash copy's
+    rows into the live archive tables, so the live population the foreign
+    key will govern is read again before a fresh swap starts.
+
+    The proxy deletes one expired parent (the archive expiry sweep's own
+    statement) from a second connection while the attempt debris is being
+    absorbed, which is after the preflight census passed. The disable must
+    refuse with the typed error, the exact count, and the live remediation,
+    and it must do so before it builds the staging schema or moves a table
+    name.
+    """
+    schema = "tspostconv_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        await enable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+        now = datetime.now(UTC)
+        parent = await _seed_archived_parent_with_attempt(
+            conn, schema, finished_at=now, expire_at=now + timedelta(days=365)
+        )
+        await _crash_copy(
+            conn,
+            schema,
+            source="job_attempts_archive",
+            copy="job_attempts_archive__restore",
+        )
+
+        proxy = _AwaitedArchiveWriteConn(
+            "during-convergence",
+            conn,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+            writer_conn,
+            f'DELETE FROM "{schema}".jobs_archive WHERE id = $1',
+            (parent,),
+        )
+        with pytest.raises(TimescaleDBUnavailableError) as refusal:
+            await disable_hypertables(
+                proxy, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+            )
+        assert proxy._fired, "the write must have landed during crash convergence"
+        message = str(refusal.value)
+        assert "1 archived job attempt key(s)" in message, message
+        assert f'DELETE FROM "{schema}"."job_attempts_archive"' in message
+        assert "live tables now" in message, (
+            "the refusal must say the absorbed copies are part of the live tables"
+        )
+        assert "policies were already removed" in message, (
+            "the post-convergence refusal must note that registered policies were already removed"
+        )
+
+        # Refused before the staging build and before any swap: the tables
+        # are still hypertables and the absorbed copy is gone.
+        assert await _hypertable_names(conn, schema) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        await _assert_no_staging_schema(conn, schema)
+        assert not await _relation_exists(conn, schema, "job_attempts_archive__restore")
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1',
+                parent,
+            )
+            == 1
+        )
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+        await writer_conn.close()
+
+
+#: Shared SQL alias identifying an archive orphan census query on test proxies.
+_ARCHIVE_CENSUS_MARKER = "AS logical_orphans"
+
+
+class _FinalCensusLockConn:
+    """A forwarding proxy that inspects and races the final census's lock.
+
+    The foreign-key restoration's ``LOCK TABLE`` is forwarded first, so the
+    transaction holds it when the proxy looks: an observer connection then
+    reads ``pg_locks`` for this backend and records which archive relations
+    are held in ``ShareRowExclusiveLock``. That is the lock mode ``ALTER
+    TABLE ... ADD FOREIGN KEY`` takes for itself, and it conflicts with the
+    ``ROW EXCLUSIVE`` every archive write takes.
+
+    ``fetchrow`` also records the transaction state and ``locked_relations``
+    seen by every archive orphan census query, so the test proves
+    deterministically that the locked final census executes after both locks
+    are held rather than hoisted before the transaction.
+
+    With the lock confirmed held, the proxy fires a REAL parentless-attempt
+    INSERT from a second connection. The write can only proceed once the
+    disable's transaction ends, and by then the foreign key that rejects it
+    is in place, so no orphan can land between the census and the
+    constraint.
+    """
+
+    _ARCHIVE_TABLES: tuple[str, ...] = ("jobs_archive", "job_attempts_archive")
+
+    def __init__(
+        self,
+        inner: asyncpg.Connection,
+        writer: asyncpg.Connection,
+        observer: asyncpg.Connection,
+        schema: str,
+        insert_sql: str,
+        insert_args: tuple[Any, ...],
+    ) -> None:
+        self._inner = inner
+        self._writer = writer
+        self._observer = observer
+        self._schema = schema
+        self._insert_sql = insert_sql
+        self._insert_args = insert_args
+        self._fired = False
+        self.locked_relations: list[str] = []
+        self.census_observations: list[tuple[bool, list[str]]] = []
+        self.writer_task: asyncio.Task[str] | None = None
+
+    async def _fire_writer(self) -> str:
+        try:
+            await self._writer.execute(self._insert_sql, *self._insert_args)
+            return "committed"
+        except asyncpg.ForeignKeyViolationError:
+            return "foreign-key-violation"
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        statement = sql.strip()
+        result = await self._inner.execute(sql, *args)
+        if (
+            not self._fired
+            and statement.startswith("LOCK TABLE")
+            and "SHARE ROW EXCLUSIVE MODE" in statement
+        ):
+            self._fired = True
+            pid = await self._inner.fetchval("SELECT pg_backend_pid()")
+            rows = await self._observer.fetch(
+                """
+                SELECT c.relname
+                FROM pg_locks l
+                JOIN pg_class c ON c.oid = l.relation
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE l.pid = $1 AND n.nspname = $2
+                  AND l.mode = 'ShareRowExclusiveLock'
+                  AND c.relname = ANY($3::text[])
+                """,
+                pid,
+                self._schema,
+                self._ARCHIVE_TABLES,
+            )
+            self.locked_relations = sorted(row["relname"] for row in rows)
+            self.writer_task = asyncio.create_task(self._fire_writer())
+        return result
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        return await self._inner.fetchval(sql, *args)
+
+    async def fetch(self, sql: str, *args: Any) -> list[Any]:
+        return await self._inner.fetch(sql, *args)
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        if _ARCHIVE_CENSUS_MARKER in sql:
+            self.census_observations.append(
+                (self._inner.is_in_transaction(), list(self.locked_relations))
+            )
+        return await self._inner.fetchrow(sql, *args)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+async def test_disable_holds_both_archive_tables_locked_against_a_concurrent_writer(
+    timescale_dsn: str,
+) -> None:
+    """Foreign-key restoration locks both archive tables in
+    ``SHARE ROW EXCLUSIVE MODE`` across its locked final census and the
+    foreign key it creates, so a concurrent archive writer cannot commit a
+    parentless attempt in between.
+
+    The proxy inspects ``pg_locks`` while the lock is held, records the lock
+    state observed by each archive census, and fires a real
+    parentless-attempt INSERT from a second connection. The write queues
+    behind the lock and wakes to the restored foreign key rejecting it: the
+    constraint was in place before the row could land, and the archive ends
+    with a validated key and no parentless row.
+    """
+    schema = "tslockfk_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    observer_conn = await asyncpg.connect(timescale_dsn)
+    proxy: _FinalCensusLockConn | None = None
+    try:
+        await _migrate(conn, schema)
+        await enable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+        await _seed_archived_parent_with_attempt(
+            conn,
+            schema,
+            finished_at=datetime.now(UTC),
+            expire_at=datetime.now(UTC) + timedelta(days=365),
+        )
+        orphan = new_uuid()
+        proxy = _FinalCensusLockConn(
+            conn,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+            writer_conn,
+            observer_conn,
+            schema,
+            f'INSERT INTO "{schema}".job_attempts_archive (job_id, attempt, started_at) '
+            "VALUES ($1, 1, clock_timestamp())",
+            (orphan,),
+        )
+
+        await disable_hypertables(
+            proxy, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+        )
+
+        assert proxy._fired, "the foreign-key restoration archive lock must have been reached"
+        assert proxy.locked_relations == ["job_attempts_archive", "jobs_archive"], (
+            "both archive tables must be held in SHARE ROW EXCLUSIVE MODE across "
+            f"the final census and the constraint, got {proxy.locked_relations}"
+        )
+        assert proxy.census_observations == [
+            (False, []),
+            (True, ["job_attempts_archive", "jobs_archive"]),
+        ], (
+            "the preflight census runs unlocked and the locked final census must run "
+            "inside the transaction after both archive tables are locked, "
+            f"got {proxy.census_observations}"
+        )
+        assert proxy.writer_task is not None
+        outcome = await asyncio.wait_for(proxy.writer_task, 30)
+        assert outcome == "foreign-key-violation", (
+            "the writer's INSERT must wait out the lock and be rejected by the "
+            f"foreign key created inside it, got: {outcome}"
+        )
+        assert await _archive_attempts_fk_validated(conn, schema)
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1',
+                orphan,
+            )
+            == 0
+        ), "the rejected write must not have left a parentless row behind"
+        assert await _hypertable_names(conn, schema) == set()
+    finally:
+        if proxy is not None and proxy.writer_task is not None and not proxy.writer_task.done():
+            proxy.writer_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await proxy.writer_task
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+        await writer_conn.close()
+        await observer_conn.close()
+
+
+class _CensusCountingConn:
+    """A forwarding proxy that counts the archive orphan census queries the
+    disable sends, so the cost of the post-convergence check is observable.
+
+    A query is a census when it carries the ``AS logical_orphans`` alias. A
+    rename in production stops the count matching and the comparison below
+    fails loudly, so the marker cannot rot silently.
+    """
+
+    def __init__(self, inner: asyncpg.Connection) -> None:
+        self._inner = inner
+        self.censuses = 0
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        if _ARCHIVE_CENSUS_MARKER in sql:
+            self.censuses += 1
+        return await self._inner.fetchrow(sql, *args)
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        return await self._inner.execute(sql, *args)
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        return await self._inner.fetchval(sql, *args)
+
+    async def fetch(self, sql: str, *args: Any) -> list[Any]:
+        return await self._inner.fetch(sql, *args)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+async def _count_disable_archive_censuses(
+    conn: asyncpg.Connection,
+    dsn: str,
+    schema: str,
+    *,
+    with_attempt_debris: bool,
+) -> int:
+    """Enable, seed two archived pairs (optionally staged into a crash copy
+    for absorption), disable through the counting proxy, and return how many
+    archive censuses that disable sent."""
+    await _migrate(conn, schema)
+    await enable_hypertables(conn, schema=schema, settings=_ts_settings(dsn, schema))
+    await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+    now = datetime.now(UTC)
+    for _ in range(2):
+        await _seed_archived_parent_with_attempt(
+            conn, schema, finished_at=now, expire_at=now + timedelta(days=365)
+        )
+    if with_attempt_debris:
+        await _crash_copy(
+            conn,
+            schema,
+            source="job_attempts_archive",
+            copy="job_attempts_archive__restore",
+        )
+    proxy = _CensusCountingConn(conn)
+    await disable_hypertables(
+        proxy,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+        schema=schema,
+        settings=_vanilla_settings(dsn, schema),
+    )
+    return proxy.censuses
+
+
+async def test_disable_census_runs_again_only_when_crash_debris_was_absorbed(
+    timescale_dsn: str,
+) -> None:
+    """The post-convergence census is conditional on an actual absorption.
+
+    Two identical disables, one clean and one whose
+    ``job_attempts_archive__restore`` copy is absorbed first. Only the
+    debris run may send an extra archive census; an unconditional one would
+    read both archive tables on every clean disable.
+    """
+    clean_schema = "tscensus_" + new_uuid().hex[:12]
+    debris_schema = "tscensusd_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        clean = await _count_disable_archive_censuses(
+            conn, timescale_dsn, clean_schema, with_attempt_debris=False
+        )
+        debris = await _count_disable_archive_censuses(
+            conn, timescale_dsn, debris_schema, with_attempt_debris=True
+        )
+        assert (clean, debris) == (2, 3), (
+            "a clean disable runs only preflight and locked final censuses (2); "
+            f"absorbing crash debris adds the post-convergence census (3), got clean={clean}, debris={debris}"
+        )
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{clean_schema}" CASCADE')
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{debris_schema}" CASCADE')
         await conn.close()
 
 

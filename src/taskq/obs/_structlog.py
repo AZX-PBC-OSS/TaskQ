@@ -456,6 +456,9 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "isolated-pool-closed",
         "isolated-worker-recycling",
         "workgroup-isolated-pool-sizing",
+        # TimescaleDB hypertable disable lifecycle.
+        "hypertable-disable-archive-census-started",
+        "hypertable-archive-foreign-key-restored",
     }
 )
 

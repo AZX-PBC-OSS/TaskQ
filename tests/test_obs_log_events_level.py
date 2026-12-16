@@ -73,6 +73,8 @@ _HAPPY_REPRESENTATIVES = (
     "isolated-pool-opened",
     "workgroup-isolated-pool-sizing",
     "pg-credential-dsn-username-preserved",
+    "hypertable-disable-archive-census-started",
+    "hypertable-archive-foreign-key-restored",
 )
 _ANOMALY_REPRESENTATIVES = (
     "job-failed",
@@ -598,6 +600,8 @@ def test_classification_table_pins() -> None:
         "workgroup-health-live-recovered",
         "migration-concurrent-index-completed",
         "pg-credential-dsn-username-preserved",
+        "hypertable-disable-archive-census-started",
+        "hypertable-archive-foreign-key-restored",
     ):
         assert name in obs_structlog._HAPPY_PATH_EVENTS
     assert "migration-concurrent-index-started" not in obs_structlog._HAPPY_PATH_EVENTS

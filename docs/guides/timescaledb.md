@@ -235,28 +235,144 @@ the remedy, because the library-level gate would otherwise be a silent no-op.
 
 The disable path:
 
-1. Removes every registered policy, idempotently and refusing to swap tables
+1. Counts archived job attempts whose job has no row in any archive parent
+   table, live or left behind by a crashed earlier run, and refuses before it
+   changes anything if it finds one (see below).
+2. Removes every registered policy, idempotently and refusing to swap tables
    under a live policy.
-2. Copies rows into a restore table and verifies the count, exercising the read
+3. Copies rows into a restore table and verifies the count, exercising the read
    path and decompressing compressed chunks before any name changes.
-3. Renames the hypertable to `{table}__hypertable_trash`, which is instant and
+4. Renames the hypertable to `{table}__hypertable_trash`, which is instant and
    leaves rows in both places.
-4. Moves a vanilla table built by the bundled migrations into the freed name,
+5. Moves a vanilla table built by the bundled migrations into the freed name,
    so primary keys, indexes, foreign keys, column order, and defaults match a
    schema that never converted.
-5. Restores the rows from the trash and verifies both copies before dropping
+6. Restores the rows from the trash and verifies both copies before dropping
    the trash.
+7. Restores the `job_attempts_archive` foreign key. When the key is missing or
+   was left `NOT VALID`, a live-only census runs once more inside the
+   transaction that creates or validates it, with both archive tables locked
+   against archive writers. A key that is already validated needs neither the
+   lock nor the census.
 
-A crash at any stage leaves every row in at least two places. The next run's
-first act finishes the swap under the same count and twin verification.
+No copy is dropped while any of its rows lacks a live twin, so a crash leaves
+every row in a live table or a recoverable copy. Before rebuilding the staging
+schema or starting a fresh swap, the next run finishes the crashed swap under
+the same count and twin verification.
 
-Two windows to know:
+### Parentless archive attempts
+
+A converted schema has no `job_attempts_archive` to `jobs_archive` foreign key,
+because no table may reference a hypertable. Three shapes can leave a
+parentless attempt behind:
+
+- **Apache mode or policy-less row-exact expiry.** Under `timescale-apache`
+  (which registers no chunk-drop policy), when no scheduled retention policy is
+  active, or when the policy-floor probe fails open, the row-level
+  `archive_expiry_sweep` owns retention. It deletes expired rows from
+  `jobs_archive` by each row's `expire_at` and does not delete from
+  `job_attempts_archive`, so those attempts stay behind.
+- **Inter-policy transient in TSL mode (self-healing).** Under `timescale-tsl`,
+  `jobs_archive` (partitioned on `finished_at`) and `job_attempts_archive`
+  (partitioned on `started_at`) derive the same chunk interval and retention
+  horizon from `TASKQ_ARCHIVE_RETENTION_PERIOD`. Because an attempt never
+  starts after its job finishes, its chunk becomes drop-eligible no later than
+  the parent's. The two retention policies run on independent background
+  schedules, however, so `jobs_archive`'s policy can drop an aged chunk before
+  `job_attempts_archive`'s next run drops its matching chunk. Waiting for both
+  policies to run clears that transient without manual deletes.
+- **Mismatch between row `expire_at` stamps and the policy's `drop_after`
+  horizon (non-self-healing).** With an armed TSL retention policy,
+  `archive_expiry_sweep` restricts itself to rows at or above the policy's
+  `now - drop_after` floor, while new archive rows receive
+  `expire_at = clock_timestamp() + archive_retention_period`. If row
+  `expire_at` values fall earlier than the registered policy's horizon (for
+  example, after lowering `TASKQ_ARCHIVE_RETENTION_PERIOD` on workers before
+  re-running `taskq migrate up` to update the policy, or writing earlier custom
+  `expire_at` timestamps), the sweep deletes those `jobs_archive` rows above
+  the policy floor and leaves their attempts behind. Reconcile the retention
+  settings and registered policies in addition to cleaning up the existing
+  parentless rows so the sweep does not recreate them.
+
+Restoring the foreign key over such rows would fail after the tables had
+already been swapped back to plain, which leaves a vanilla schema with no
+foreign key and makes every re-run fail at the same statement. The disable
+refuses first instead, before it removes a policy or moves a table name, so a
+refused run leaves the converted schema exactly as it was:
+
+```text
+taskq migrate disable-hypertables refuses to run: the archive holds 1 archived
+job attempt key(s) whose job has no row in any archive parent table, and the
+vanilla job_attempts_archive -> jobs_archive foreign key cannot be validated
+while they exist.
+```
+
+The count is of distinct `(job_id, attempt)` keys, so one attempt present in
+two crash copies counts once. The message names every relation that holds a
+parentless key and prints a cleanup statement for each of them.
+
+If the earlier run crashed, `job_attempts_archive__hypertable_trash`,
+`job_attempts_archive__restore`, `jobs_archive__hypertable_trash`, or
+`jobs_archive__restore` can be present. Those copies are part of the
+population: the next run absorbs them into the live tables, so an attempt that
+survives only in a copy is still an attempt the foreign key has to accept, and
+a parent that survives only in a copy still counts as its parent. The refusal
+never tells you to delete from the live table alone when copies are present.
+The printed statements delete from every relation that holds a parentless key,
+against the union of every parent relation that exists at that moment.
+
+Export the rows you want to keep first, then run every printed statement and
+re-run the command. The refusal never deletes anything itself. With no crash
+copies, the cleanup looks like this:
+
+```sql
+DELETE FROM "taskq".job_attempts_archive t
+WHERE NOT EXISTS (SELECT 1 FROM "taskq".jobs_archive p WHERE p.id = t.job_id);
+```
+
+### Why a maintenance window matters here
+
+The preflight census is a point-in-time read, and the swap copies rows over
+several statements. Run the disable while no worker can archive, and the
+sweep cannot delete a parent between the census and the restore, so an
+orphan-free archive stays orphan-free and the refusal is guaranteed to happen
+before any change or not at all.
+
+Each archive census scans the full archive population (`jobs_archive` and
+`job_attempts_archive`, plus any crash-recovery copies during preflight): a
+normal converted disable runs the preflight census before mutation and a
+live-only census under the final lock (plus a post-convergence census if crash
+copies were absorbed). Each census logs a
+`hypertable-disable-archive-census-started` info event with the stage and
+scanned relation names so long scans stay visible in operator logs.
+
+With an active archive writer outside a window, a parent can be deleted after
+the preflight passed. The disable then stops at the next live census, which is
+the post-convergence one when it absorbed crash debris and otherwise the final
+one under the archive lock, and refuses with the same typed error and the same
+remediation. That is a late refusal, not a corrupt state: remove the rows,
+then re-run the command, and it converges. The final lock is
+`SHARE ROW EXCLUSIVE` on both archive tables, the level `ADD FOREIGN KEY`
+takes for itself, so a writer either commits before the lock is granted (the
+census sees its row) or waits across the full live census and the foreign-key
+validation scan (`ADD CONSTRAINT` or `VALIDATE CONSTRAINT`) until the
+constraint exists. Because migration DDL widens session timeouts to unlimited,
+that writer wait on a large archive can exceed bounded archive writers'
+per-batch statement budgets (for example, bounded archive sweeps default to a
+4-second `statement_timeout`), causing sweep batches to time out and degrade
+their batch sizer or circuit breaker if run outside a maintenance window.
+
+A refusal that happens after the policy step leaves the registered policies
+removed. If the archive tables are still hypertables at that point, they stay
+without a chunk-drop policy until the command is re-run, so old chunks keep
+their rows and nothing is lost; the row-level sweeps continue to run.
+
+Two more details to know:
 
 - **The copy window.** Workers keep running; the migration lock serializes
   migrators only. A row committed between the count check and the rename lands
-  in the trash and comes back. Run the disable in a maintenance window when no
-  worker archives. The swap refuses loudly if a hypertable's widened uniqueness
-  admits rows the vanilla primary key cannot hold.
+  in the trash and comes back. The swap refuses loudly if a hypertable's
+  widened uniqueness admits rows the vanilla primary key cannot hold.
 - **The event id sequence.** The restored sequence is anchored forward to the
   greater of its own position and the restored maximum id. On an empty restored
   table, the next event id can reuse one id the prune watermark already claims
