@@ -93,9 +93,10 @@ Event (family)                         Class       Rationale / boundary case
                                                    state-changes are already
                                                    ledgered.
 ``prune-completed``, ``batches         HAPPY       Daily maintenance
-pruned``, ``archive-expiry-                         completions (the happy
-completed``, ``keepalive-                           path; failures of the
-applied``                                           same sweeps classify
+pruned``, ``archive-expiry-                         completions and graceful
+completed``, ``prune-drain-cut-                     shutdown cuts (the happy
+shutdown``, ``keepalive-applied``                   path; failures and
+                                                    demotion cuts classify
                                                     ANOMALY).
 lifecycle INFO lines                   HAPPY       Lifecycle/build-time, not per
 (``health-server-*``,                              job, but they are the
@@ -203,6 +204,8 @@ preserved``,
 ``batch-prune-aborted``,
 ``batch-prune-failed``,
 ``batch-prune-unavailable``,
+``prune-drain-cut-demotion``,
+``archive-expiry-drain-cut-demotion``,
 ``*-drain-error``, ``*-drain-timeout``,
 ``pool-drain-error``, ``client-teardown-close-error``,
 ``provider-teardown-close-error``,
@@ -427,6 +430,7 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "prune-completed",
         "batches pruned",
         "archive-expiry-completed",
+        "prune-drain-cut-shutdown",
         "keepalive-applied",
         # Lifecycle and credential-build info lines (the happy path).
         "health-server-started",
@@ -579,6 +583,8 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "batch-prune-aborted",
         "batch-prune-failed",
         "batch-prune-unavailable",
+        "prune-drain-cut-demotion",
+        "archive-expiry-drain-cut-demotion",
         "conn-drain-error",
         "conn-drain-timeout",
         "redis-drain-timeout",

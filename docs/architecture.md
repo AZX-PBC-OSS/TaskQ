@@ -196,17 +196,19 @@ Behavior worth knowing at this layer:
 
 `PostgresBackend` sets this to `False`, because atomicity comes from real
 transactions. The sub-job enqueuer writes each operation immediately inside the
-caller's transaction, scalar sub-jobs directly and a managed batch as one atomic
-unit through `enqueue_batch_atomic` in a nested savepoint, and records both forms
-in call order in an ordered replay log. The parent's commit clears the log
-without replaying it. A `Snooze` or `RetryAfter` savepoint rollback drains the
-log and replays every entry in the same relative order, so nothing is written
-twice and nothing is lost.
+caller's transaction, scalar sub-jobs directly, plain batch entries through
+`enqueue_batch`, and a managed batch as one atomic unit through
+`enqueue_batch_atomic` in a nested savepoint, and records all three forms in
+call order in an ordered replay log. The parent's commit clears the log without
+replaying it. A `Snooze` or `RetryAfter` savepoint rollback drains the log and
+replays every entry in the same relative order, so nothing is written twice and
+nothing is lost.
 
 `InMemoryBackend` sets this to `True`, because it has no transaction concept.
-`SubJobEnqueuer` buffers scalar entries and managed batch entries, flushes them
-in call order on actor success, discards them on failure, and drains them for the
-same replay on `Snooze` or `RetryAfter` to simulate rollback.
+`SubJobEnqueuer` buffers scalar entries, plain batch entries, and managed batch
+entries, flushes them in call order on actor success, discards them on failure,
+and drains them for the same replay on `Snooze` or `RetryAfter` to simulate
+rollback.
 
 ### When the protocol version bumps
 
@@ -252,6 +254,19 @@ Version 3 folds in every protocol change since the last shipped release:
   that matters most where the tempting failure is silent: a fabricated empty
   snapshot would read as "no backlog" and "no workers" while both populations
   were non-empty.
+- `prune_old_batches` gained the keyword-only `drain_gate`, `acquire_timeout`,
+  `statement_timeout_ms` (defaulting to `DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS`,
+  with explicit `None` to opt out), and `batch_size` arguments for the bounded
+  drain contract. The maintenance leader passes these keywords, so an older
+  backend rejects them loudly with `TypeError` instead of running an unbounded
+  delete.
+- `BatchMaxPendingExceededError.admitted_rows` was added so `enqueue_batch`
+  returns the `JobRow`s resolved for admitted items in admitted-item order on a
+  partial cap refusal. The COPY path (which returns only a row count) and the
+  chunked streaming remap leave `admitted_rows` empty because neither returns
+  per-item handles to reconcile. A pre-v3 backend that omits `admitted_rows`
+  fails loudly with `RuntimeError` during deferred sub-batch replay rather than
+  reconciling handles against stale synthetic ids.
 
 Third-party backends should declare the version they implement and assert it
 against the canonical constant at import time, the same pattern both bundled

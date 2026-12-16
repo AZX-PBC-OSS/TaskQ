@@ -859,6 +859,90 @@ class TestReadBackPopRace:
             f"re-inserted row, no usurper row; found {live} rows"
         )
 
+    async def test_first_read_back_holder_survives_pop_race_retry(
+        self, clean_jobs_app: JobsApp
+    ) -> None:
+        """A holder resolved by the first read-back stays resolved across the
+        pop-race retry even if that holder is deleted before any second
+        read-back could run."""
+        app = clean_jobs_app
+        backend = app.backend
+        schema = _schema_of(app)
+        templates = render(schema)
+
+        stored_stable, stored_popped = await backend.enqueue_batch(
+            [
+                _make_args(
+                    actor="test_actor", idempotency_key=_IDEMP_KEY_3, payload={"stable": True}
+                ),
+                _make_args(
+                    actor="test_actor", idempotency_key=_IDEMP_KEY_1, payload={"popped": True}
+                ),
+            ]
+        )
+        stable_hit = _make_args(actor="test_actor", idempotency_key=_IDEMP_KEY_3)
+        popped = _make_args(actor="test_actor", idempotency_key=_IDEMP_KEY_1)
+
+        # Delete the popped holder before the first read-back, then delete the
+        # stable holder (already resolved by that read-back) right before the
+        # retry INSERT runs.
+        async with _hooked_connection(
+            app,
+            {
+                (templates.enqueue_batch_fetch_existing, 0): lambda: _delete_job(
+                    app, stored_popped.id
+                ),
+                (templates.enqueue_batch, 1): lambda: _delete_job(app, stored_stable.id),
+            },
+        ) as conn:
+            rows = await backend.enqueue_batch([stable_hit, popped], connection=conn)
+
+        assert [row.id for row in rows] == [stored_stable.id, popped.id], (
+            "the pair the first read-back resolved stays resolved across the "
+            f"retry; got {[row.id for row in rows]}"
+        )
+        assert len(conn.calls_of(templates.enqueue_batch_fetch_existing)) == 1, (
+            "the retry must not re-read pairs the first read-back already answered"
+        )
+        async with app.deps.worker_pool.acquire() as check:
+            live: int = await check.fetchval(f'SELECT count(*) FROM "{schema}".jobs')  # noqa: S608  # Why: fixture schema identifier.
+        assert live == 1, f"the batch registers its one recoverable member; found {live}"
+
+    async def test_pop_race_retry_does_not_re_read_holders_answered_in_first_pass(
+        self, clean_jobs_app: JobsApp
+    ) -> None:
+        """With no further deletion, the retry must not issue a second
+        read-back for a pair the first read-back already answered."""
+        app = clean_jobs_app
+        backend = app.backend
+        templates = render(_schema_of(app))
+
+        stored_stable, stored_popped = await backend.enqueue_batch(
+            [
+                _make_args(actor="test_actor", idempotency_key=_IDEMP_KEY_3),
+                _make_args(actor="test_actor", idempotency_key=_IDEMP_KEY_1),
+            ]
+        )
+        stable_hit = _make_args(actor="test_actor", idempotency_key=_IDEMP_KEY_3)
+        popped = _make_args(actor="test_actor", idempotency_key=_IDEMP_KEY_1)
+
+        async with _hooked_connection(
+            app,
+            {
+                (templates.enqueue_batch_fetch_existing, 0): lambda: _delete_job(
+                    app, stored_popped.id
+                )
+            },
+        ) as conn:
+            rows = await backend.enqueue_batch([stable_hit, popped], connection=conn)
+
+        assert [row.id for row in rows] == [stored_stable.id, popped.id]
+        reads = conn.calls_of(templates.enqueue_batch_fetch_existing)
+        assert len(reads) == 1, (
+            "the pair the first read-back resolved must not be re-read by the "
+            f"retry; {len(reads)} read-back statements ran: {reads!r}"
+        )
+
 
 class TestDoSelectBatchInsert:
     """Where the batch INSERT answers a conflict with the stored row itself,

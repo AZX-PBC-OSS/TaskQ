@@ -54,6 +54,7 @@ from taskq.obs import (
     record_sweep_batch_size_configured,
     record_sweep_success,
     record_sweep_timeout,
+    record_sweep_unexpected_error,
     update_actor_backlog_cache,
     update_actor_oldest_pending_age_cache,
     update_actor_oldest_running_age_cache,
@@ -115,8 +116,6 @@ from taskq.worker._leader_shared import (
     _metric_duration,
     _metric_rows,
     _schedule_utc_to_cron,
-    _sweep_duration_hist,
-    _sweep_rows_counter,
     archive_expiry_sweep,
     cleanup_stale_workers,
     complete_stale_batches,
@@ -136,9 +135,7 @@ __all__ = [
     "_ratelimit_buckets_loop",
     "_reservation_slots_loop",
     "_stranded_jobs_loop",
-    "_sweep_duration_hist",
     "_sweep_loop",
-    "_sweep_rows_counter",
 ]
 
 log: structlog.stdlib.BoundLogger = get_logger(__name__)
@@ -2298,9 +2295,14 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                             log.warning(
                                 "batch-prune-unavailable",
                                 kind="batch",
+                                worker_id=str(ctx.worker_id),
                                 error=repr(exc),
                             )
                         except Exception as exc:
+                            if _is_deadline_family(exc):
+                                record_sweep_timeout("batch_prune")
+                            else:
+                                record_sweep_unexpected_error("batch_prune")
                             if not isinstance(exc, TRANSIENT_PG_ERRORS) and not _is_deadline_family(
                                 exc
                             ):
@@ -2310,17 +2312,17 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                                 raise
                             # A PG moment or a deadline abort: the day is not
                             # done. The committed batches stay committed and the
-                            # retry resumes the remainder; a deadline abort is
-                            # counted on the sweep-timeout metric here, once per
-                            # attempt, rather than also inside the batch drain.
-                            # The predicate also covers a raw transaction_timeout,
-                            # which is not a member of TRANSIENT_PG_ERRORS.
+                            # retry resumes the remainder; deadline aborts land
+                            # on sweep_timeouts and non-deadline errors land on
+                            # sweep_unexpected_errors under batch_prune, once
+                            # per attempt. The predicate also covers a raw
+                            # transaction_timeout, which is not a member of
+                            # TRANSIENT_PG_ERRORS.
                             retry_backoff = _next_retry_backoff(retry_backoff)
-                            if _is_deadline_family(exc):
-                                record_sweep_timeout("prune")
                             log.warning(
                                 "batch-prune-failed",
                                 kind="batch",
+                                worker_id=str(ctx.worker_id),
                                 error=repr(exc),
                                 retry_in_secs=retry_backoff,
                             )
@@ -2345,22 +2347,20 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                         # once, and the retry finds nothing left and stamps
                         # the day. The committed batches stay committed, and
                         # no further leader-only work runs past the boundary.
+                        cut_fields: dict[str, object] = {
+                            "kind": "prune",
+                            "worker_id": str(ctx.worker_id),
+                            "deleted_so_far": result.total_deleted,
+                        }
+                        if batch_count is not None:
+                            cut_fields["batches_pruned"] = batch_count
                         if shutdown.is_set():
-                            log.info(
-                                "prune-drain-cut-shutdown",
-                                kind="prune",
-                                worker_id=str(ctx.worker_id),
-                                deleted_so_far=result.total_deleted,
-                                batches_pruned=batch_count,
-                            )
+                            log.info("prune-drain-cut-shutdown", **cut_fields)
                         else:
                             retry_backoff = _next_retry_backoff(retry_backoff)
                             log.warning(
                                 "prune-drain-cut-demotion",
-                                kind="prune",
-                                worker_id=str(ctx.worker_id),
-                                deleted_so_far=result.total_deleted,
-                                batches_pruned=batch_count,
+                                **cut_fields,
                                 retry_in_secs=retry_backoff,
                             )
                         continue

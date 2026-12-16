@@ -29,6 +29,7 @@ For alert response, see [Runbooks](runbooks.md). For the setting rows, see
 | idle keyed rows | deletes keyed reservation and rate-limit rows idle past `TASKQ_KEYED_ROW_RECLAIM_PERIOD` | every sweep interval; `0` disables | one 256-row batch per table per tick |
 | keyed and partition eviction | evicts each worker's own idle keyed entries and drains reservation reclaim sets | every sweep interval, on every worker | bounded by the keyed guardrails |
 | prune and archive expiry | moves terminal jobs to `jobs_archive`, then deletes old archive rows | daily by default (03:00 and 04:00 UTC) | `TASKQ_PRUNE_BATCH_SIZE` (10000) |
+| batch prune (`batch_prune`) | deletes completed batches past retention with no remaining member jobs | daily, right after job prune | 1000-row batches (`DEFAULT_CHUNK_SIZE`) |
 | dead-letter prune | deletes closed episodes past `TASKQ_DLQ_CLOSED_RETENTION_PERIOD` | every sweep interval; `0` disables | `TASKQ_PRUNE_BATCH_SIZE`, drained |
 | cron tick | fires due schedules | every 1 s | `TASKQ_CRON_TICK_LIMIT` schedules |
 | bulk cancel and force deregistration | on-demand client operations | on call | `event_writer_batch_size` per batch, drained |

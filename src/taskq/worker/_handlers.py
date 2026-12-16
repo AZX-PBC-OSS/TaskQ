@@ -1,6 +1,6 @@
 """Terminal exception handlers for the consumer.
 
-The six exception-to-terminal-state routers (timeout, snooze, retry_after,
+The five exception-to-terminal-state routers (timeout, snooze, retry_after,
 reservation denied, generic exception) live here.  Each handler maps a
 raised exception to the appropriate backend terminal write, span event,
 and structured log entry.

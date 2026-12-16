@@ -1344,26 +1344,20 @@ async def test_prune_loop_runs_on_schedule(monkeypatch: Any) -> None:  # type: i
 # ── OTel metrics emitted ────────────────────────────────────────────
 
 
-async def test_otel_metrics_emitted(monkeypatch: Any) -> None:  # type: ignore[reportUnknownParameterType]
+async def test_otel_metrics_emitted(monkeypatch: pytest.MonkeyPatch) -> None:
     """OTel metrics: elections counter records win, sweep rows counters
     record sweep_name labels."""
+    import taskq.obs._otel as otel_mod
+    from taskq.testing.otel import counter_data_points, setup_meter
+
+    reader = setup_meter(monkeypatch)
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+
     leader_conn = FakeConn(fetchval_result=True)
     leader, deps, backend, _, _, shutdown = await _make_leader(
         leader_conn=leader_conn,
         is_leader=False,
         monkeypatch=monkeypatch,
-    )
-
-    sweep_rows_calls: list[tuple[int, dict[str, object]]] = []
-    election_calls: list[tuple[int, dict[str, object]]] = []
-    import taskq.obs._otel as otel_mod
-    import taskq.worker._leader_sweeps as _leader_sweeps_mod
-
-    _leader_sweeps_mod._sweep_rows_counter.add = lambda amount, attrs: sweep_rows_calls.append(  # type: ignore[method-assign]
-        (int(amount), _as_dict(attrs or {}))
-    )
-    otel_mod._leader_election_attempts.add = lambda amount, attrs=None: election_calls.append(  # type: ignore[method-assign]
-        (int(amount), _as_dict(attrs or {}))
     )
 
     # Run election
@@ -1372,7 +1366,10 @@ async def test_otel_metrics_emitted(monkeypatch: Any) -> None:  # type: ignore[r
     shutdown.set()
     await task
 
-    assert election_calls == [(1, {})]
+    election_points = counter_data_points(reader, "taskq.leader.election_attempts")
+    assert len(election_points) == 1
+    assert election_points[0].value == 1
+    assert dict(election_points[0].attributes or {}) == {}
 
     # Populate backend with expired jobs, run sweep
     _now = leader._clock.now()  # type: ignore[reportPrivateUsage]  # Why: test reads injected clock to align job timestamps with sweep time.
@@ -1395,27 +1392,23 @@ async def test_otel_metrics_emitted(monkeypatch: Any) -> None:  # type: ignore[r
         now=_now,
     )
 
-    sweep_rows_calls.clear()
+    def _sweep_rows_for(name: str) -> int:
+        return sum(
+            int(dp.value)
+            for dp in counter_data_points(reader, "taskq.maintenance_leader.sweep_rows")
+            if dp.attributes == {"sweep_name": name}
+        )
+
     shutdown_2 = asyncio.Event()
     task_2 = asyncio.create_task(leader._sweep_loop(shutdown_2))
-    # Bounded poll for both sweeps' non-empty row counters - the wake of
-    # the completion asserts, never a fixed 0.05s hoping the tick ran.
     await wait_for_condition(
-        lambda: (
-            any(c[0] > 0 and c[1].get("sweep_name") == "expired_locks" for c in sweep_rows_calls)
-            and any(
-                c[0] > 0 and c[1].get("sweep_name") == "deadline_exceeded" for c in sweep_rows_calls
-            )
-        ),
+        lambda: _sweep_rows_for("expired_locks") > 0 and _sweep_rows_for("deadline_exceeded") > 0,
         description="the sweep loop must run the expired-locks and deadline sweeps",
     )
     await _stop_after_tick(task_2, shutdown_2, delay=0.0)
 
-    names_seen = {call[1].get("sweep_name") for call in sweep_rows_calls}
-    assert "expired_locks" in names_seen
-    assert "deadline_exceeded" in names_seen
-    assert any(c[0] > 0 for c in sweep_rows_calls if c[1].get("sweep_name") == "expired_locks")
-    assert any(c[0] > 0 for c in sweep_rows_calls if c[1].get("sweep_name") == "deadline_exceeded")
+    assert _sweep_rows_for("expired_locks") > 0
+    assert _sweep_rows_for("deadline_exceeded") > 0
 
 
 # ── kind='leadership_lost' log on watchdog error ────────────────────
@@ -2547,12 +2540,14 @@ async def test_prune_loop_batch_prune_deadline_leaves_the_day_unfinished(
         "a deadline abort during the batch prune must leave the day unstamped, "
         f"so the ladder retries it within the day; the batch prune ran {len(attempts)} times"
     )
-    assert recorded_timeouts == ["prune"], (
-        "the deadline abort is counted once on the sweep-timeout metric, "
-        f"not once per layer; got {recorded_timeouts!r}"
+    assert recorded_timeouts == ["batch_prune"], (
+        "the deadline abort is counted once on the sweep-timeout metric under "
+        f"batch_prune, not once per layer; got {recorded_timeouts!r}"
     )
     events = [event.get("event") for event in captured]
-    assert "batch-prune-failed" in events, f"the abort must be reported; got {events!r}"
+    failed_events = [event for event in captured if event.get("event") == "batch-prune-failed"]
+    assert failed_events, f"the abort must be reported; got {events!r}"
+    assert failed_events[0].get("worker_id") == str(leader._worker_id)
     assert "loop-unexpected-error" not in events, (
         "every deadline family member must use the transient arm, not the "
         f"unexpected-error guard; got {events!r}"
@@ -2560,6 +2555,92 @@ async def test_prune_loop_batch_prune_deadline_leaves_the_day_unfinished(
     assert events.index("prune-completed") > events.index("batch-prune-failed"), (
         f"the day was announced complete before the failed batch prune; event order was {events!r}"
     )
+
+
+@pytest.mark.parametrize(
+    "fail_with",
+    [OSError, asyncpg.exceptions.DeadlockDetectedError],
+    ids=["os-error", "deadlock-detected"],
+)
+async def test_prune_loop_batch_prune_non_deadline_transient_records_unexpected_error(
+    monkeypatch: pytest.MonkeyPatch,
+    fail_with: type[BaseException],
+) -> None:
+    """A non-deadline transient error during batch prune increments
+    sweep_unexpected_errors for batch_prune (not sweep_timeouts), logs
+    worker_id, and leaves the day unstamped so the retry completes it."""
+    import croniter as croniter_mod
+
+    import taskq.obs._otel as otel_mod
+    import taskq.worker._leader_sweeps as _leader_sweeps_mod
+    from taskq.testing.otel import counter_data_points, setup_meter
+
+    reader = setup_meter(monkeypatch)
+    monkeypatch.setattr(otel_mod, "_otel_enabled", True)
+    monkeypatch.setattr(_leader_sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    monkeypatch.setattr(_leader_sweeps_mod, "_PRUNE_RETRY_BACKOFF_CAP_SECS", 0.2)
+    monkeypatch.setattr(croniter_mod, "croniter", _soon_then_far_croniter())
+
+    leader_conn = _FakeConnForPrune(
+        batch_rows=[[_full_batch_record(2)] for _ in range(2 * len(TERMINAL_STATUSES))],
+        fetchval_result=True,
+    )
+    leader, _deps, backend, _, _, shutdown = await _make_leader(
+        leader_conn=leader_conn,
+        dispatcher_pool=_PoolWithFixedConn(leader_conn),
+        is_leader=True,
+        monkeypatch=monkeypatch,
+    )
+    attempts: list[object] = []
+    failures: list[BaseException] = [fail_with("transient non-deadline fault")]
+
+    async def flaky_batch_prune(cutoff: object, **_bounds: object) -> int:
+        attempts.append(cutoff)
+        if failures:
+            raise failures.pop()
+        return 0
+
+    backend.prune_old_batches = flaky_batch_prune  # type: ignore[method-assign]  # Why: per-test override of the backend call the loop awaits.
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader._prune_loop(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == "prune-completed" for event in captured),
+                description="the retry after a non-deadline transient batch-prune failure must "
+                "complete the day",
+                timeout=3.0,
+            )
+        finally:
+            shutdown.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    assert len(attempts) >= 2, (
+        "a non-deadline transient batch-prune failure must leave the day unstamped so the "
+        f"retry ladder runs again; ran {len(attempts)} times"
+    )
+    unexpected_points = [
+        dp
+        for dp in counter_data_points(reader, "taskq.maintenance_leader.sweep_unexpected_errors")
+        if dp.attributes == {"sweep_name": "batch_prune"}
+    ]
+    assert sum(int(dp.value) for dp in unexpected_points) == 1, (
+        f"expected one unexpected-error count for batch_prune, got {unexpected_points!r}"
+    )
+    timeout_points = [
+        dp
+        for dp in counter_data_points(reader, "taskq.maintenance_leader.sweep_timeouts")
+        if dp.attributes == {"sweep_name": "batch_prune"}
+    ]
+    assert timeout_points == [], (
+        f"a non-deadline error must not increment sweep_timeouts; got {timeout_points!r}"
+    )
+    failed_events = [e for e in captured if e.get("event") == "batch-prune-failed"]
+    assert len(failed_events) == 1
+    assert failed_events[0].get("worker_id") == str(leader._worker_id)
+    events = [event.get("event") for event in captured]
+    assert events.index("prune-completed") > events.index("batch-prune-failed")
 
 
 @pytest.mark.parametrize(
@@ -2731,6 +2812,10 @@ async def test_prune_loop_skips_batch_prune_when_shutdown_cuts_the_drain(
     )
     assert "prune-drain-cut-shutdown" in events, (
         f"a shutdown cut is an unfinished day and must be recorded; got {events!r}"
+    )
+    cut_event = next(e for e in captured if e.get("event") == "prune-drain-cut-shutdown")
+    assert "batches_pruned" not in cut_event, (
+        "batches_pruned must be omitted when batch_prune never ran"
     )
     assert "prune-drain-cut-demotion" not in events, "a shutdown is not a demotion"
     assert "prune-completed" not in events, (

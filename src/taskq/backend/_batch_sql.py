@@ -55,6 +55,7 @@ from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_EVENT_WRITER_BATCH_SIZE,
     DEFAULT_EVENT_WRITER_STATEMENT_TIMEOUT_MS,
+    DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     ERROR_CLASS_BATCH_ABORTED,
     require_schema,
     validate_positive,
@@ -372,11 +373,9 @@ WHERE 1=1"""
 # (worker/_leader_shared.py, same table family, same correlated NOT EXISTS
 # member-probe): LIMIT $2 caps one call's DELETE, and MATERIALIZED stops the
 # planner from inlining the LIMIT-ed CTE into the DELETE in a way that could
-# remove more rows than the LIMIT. No ORDER BY: batches cardinality grows
-# with batch usage, not job volume, so the window's scan is cheap however it
-# plans, the same rationale the stale-batch completion sweep documents. The
-# count comes from a COUNT over the DELETE's RETURNING set rather than
-# materialising ids the caller only counts.
+# remove more rows than the LIMIT. No ORDER BY: any qualifying completed batch
+# may be deleted in any order. The count comes from a COUNT over the DELETE's
+# RETURNING set rather than materialising ids the caller only counts.
 _PRUNE_OLD_BATCHES_SQL = """\
 WITH candidate AS MATERIALIZED (
     SELECT id
@@ -1031,7 +1030,7 @@ async def prune_old_batches(
     cutoff: datetime,
     *,
     drain_gate: Callable[[], bool] | None = None,
-    statement_timeout_ms: int | None = None,
+    statement_timeout_ms: int | None = DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     batch_size: int = DEFAULT_CHUNK_SIZE,
 ) -> int:
     """Delete completed batches older than *cutoff* that have no remaining
@@ -1053,10 +1052,13 @@ async def prune_old_batches(
     deliberately not an error: the caller owns whether the remainder is
     retried.
 
-    *statement_timeout_ms*, when given, runs each batch inside the shared
-    :func:`taskq.backend._txn_gucs.bounded_batch_gucs` scope
-    (``statement_count=1``), so one committed batch can never outlive the
-    server-side bound whatever the backlog behind it.
+    *statement_timeout_ms* defaults to
+    :data:`~taskq.constants.DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS` and runs each
+    batch inside the shared :func:`taskq.backend._txn_gucs.bounded_batch_gucs`
+    scope (``statement_count=1``), so one committed batch cannot outlive the
+    server-side bound whatever the backlog behind it. Pass ``None`` explicitly
+    to opt out and run each batch autocommit without setting a statement
+    timeout.
 
     The drain reports its committed row count and duration on every exit
     path, a partial or aborted drain included: the operator sees how far a
@@ -1093,7 +1095,7 @@ async def prune_old_batches(
         # A failed call with no commits emits no fabricated zero-row sample;
         # committed partial progress is always countable on the metric plane.
         if total > 0 or not failed:
-            record_sweep_rows("prune", total)
+            record_sweep_rows("batch_prune", total)
         # A failure summary is an anomaly, not a happy-path completion:
         # its own event keeps the partial count visible in every event stream.
         (logger.warning if failed else logger.info)(

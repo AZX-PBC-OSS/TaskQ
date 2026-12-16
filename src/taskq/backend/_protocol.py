@@ -54,6 +54,7 @@ from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_EVENT_VISIBILITY_DELAY,
+    DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
     DEFAULT_RECLAIM_POLL_LIMIT,
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     MIN_DEFERRAL_INTERVAL,
@@ -3586,7 +3587,7 @@ class Backend(Protocol):
         *,
         max_affected: int | None = None,
     ) -> BulkCancelResult:
-        """Cancel all jobs matching *filter* in a set-based operation.
+        """Cancel eligible jobs matching *filter* in bounded committed batches.
 
         Pending/scheduled jobs → terminal 'cancelled'.
         Running jobs → cancel_phase=1 (cooperative cancel + NOTIFY).
@@ -4505,7 +4506,7 @@ class Backend(Protocol):
         *,
         drain_gate: Callable[[], bool] | None = None,
         acquire_timeout: float | None = None,
-        statement_timeout_ms: int | None = None,
+        statement_timeout_ms: int | None = DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
         batch_size: int = DEFAULT_CHUNK_SIZE,
     ) -> int:
         """Delete completed batches older than *cutoff* whose members are
@@ -4514,11 +4515,12 @@ class Backend(Protocol):
         *drain_gate* is called before every batch; a ``False`` return stops
         the drain, leaves the committed batches committed, and returns the
         partial total. *acquire_timeout* bounds the pool checkout that
-        carries the drain. *statement_timeout_ms*, when given, arms the
-        server-side statement bound on each self-committing batch.
-        *batch_size* is the largest number of rows one committed batch may
-        delete. An in-memory implementation, which has no pool and no
-        server-side statement bound, honours the gate and accepts the bound
-        arguments for parity.
+        carries the drain. *statement_timeout_ms* defaults to
+        :data:`~taskq.constants.DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS` and arms
+        the server-side statement bound on each self-committing batch; pass
+        ``None`` explicitly to opt out. *batch_size* is the largest number of
+        rows one committed batch may delete. An in-memory implementation,
+        which has no pool and no server-side statement bound, validates the
+        bound arguments, honours the gate, and executes in memory for parity.
         """
         ...

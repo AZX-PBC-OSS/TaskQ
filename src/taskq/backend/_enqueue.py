@@ -1945,17 +1945,16 @@ async def _enqueue_batch(
         do_select = bundle.uses_on_conflict_do_select(conn)
         batch_sql = bundle.enqueue_batch_do_select if do_select else bundle.enqueue_batch
 
-        async def _assemble(returning_recs: list[Any], *, _pop_retry: bool = False) -> list[JobRow]:
+        async def _assemble(returning_recs: list[Any]) -> list[JobRow]:
             """Resolve the batch's rows from the INSERT's RETURNING set and the
             existing rows its idempotency hits resolved to. Runs inside the
             savepoint scope so a cross-actor refusal rolls the INSERT back with
             it, nothing from the batch is admitted, as for a singleton
             collision.
 
-            ``_pop_retry`` marks the single re-assembly the pop-race recovery
-            performs: it stops the recovery from recursing again, and an
-            unresolved member then fails with the diagnostic that names the
-            holder instead of the generic shape-is-impossible error.
+            On PostgreSQL 18 (``ON CONFLICT DO NOTHING``), performs at most one
+            bounded re-insert of positions left unanswered after the read-back,
+            preserving holders resolved in pass 1 across the retry.
             """
             # The INSERT returns the full rows (RETURNING *), so the new
             # rows need no re-read by id. asyncpg's uuid codec already
@@ -1966,66 +1965,72 @@ async def _enqueue_batch(
             # row and needs no second statement, and an in-batch duplicate is
             # just the second occurrence reporting the row the first wrote. The
             # PG 18 render returns no conflict rows at all, so the read-back
-            # below fills that gap exactly as before.
-            fresh_by_id: dict[UUID, Any] = {
-                rec["id"]: rec for rec in returning_recs if not _row_existed(rec)
-            }
-            existing_by_idem: dict[tuple[str, str], Any] = {
-                (rec["idempotency_scope"], str(rec["idempotency_key"])): rec
-                for rec in returning_recs
-                if _row_existed(rec)
-            }
-            resolved = _resolve_batch_members(admitted_args, fresh_by_id, existing_by_idem)
+            # below fills that gap. Both dicts persist across the single
+            # pop-race retry so holders already resolved in pass 1 are never
+            # dropped or re-read.
+            fresh_by_id: dict[UUID, Any] = {}
+            existing_by_idem: dict[tuple[str, str], Any] = {}
+            retried_positions: frozenset[int] = frozenset()
+            pending_recs = returning_recs
 
-            # The pairs the RETURNING set left unanswered: every keyed member
-            # still without a row, asked of the table in one statement.
-            unanswered_pairs = {
-                (args.idempotency_scope, str(args.idempotency_key))
-                for args, member in zip(admitted_args, resolved, strict=True)
-                if member is None and args.idempotency_key is not None
-            }
-            if unanswered_pairs:
-                readback = list(unanswered_pairs)
-                recs = await conn.fetch(
-                    sql.enqueue_batch_fetch_existing,
-                    [scope for scope, _ in readback],
-                    [key for _, key in readback],
-                )
-                for rec in recs:
-                    pair = (rec["idempotency_scope"], str(rec["idempotency_key"]))
-                    existing_by_idem[pair] = rec
+            while True:
+                for rec in pending_recs:
+                    if _row_existed(rec):
+                        pair = (rec["idempotency_scope"], str(rec["idempotency_key"]))
+                        existing_by_idem[pair] = rec
+                    else:
+                        fresh_by_id[rec["id"]] = rec
                 resolved = _resolve_batch_members(admitted_args, fresh_by_id, existing_by_idem)
 
-            # The PG 18 read-back pop race: the holder an idempotency member
-            # collided with was deleted (the prune's archive move, or an
-            # operator's delete) and committed between our INSERT and the
-            # read-back, so the pair is free again and the read-back found
-            # nothing for it. The dedup horizon ends at the prune, so the member
-            # must win the pair rather than fail: re-insert exactly the
-            # unresolved positions from the columns already admitted and
-            # assemble again, never re-inserting an answered member or a
-            # sibling. One retry is the convergent bound: the freed pair can be
-            # won once more (by this retry, or by a racer the second assembly's
-            # read-back resolves), and the row the retry writes is pending or
-            # scheduled, never terminal, so it cannot re-enter the prune window
-            # in this call.
-            retry_positions: list[int] = []
-            if not _pop_retry and not do_select:
+                # The pairs the RETURNING set left unanswered: every keyed member
+                # still without a row, asked of the table in one statement.
+                unanswered_pairs = {
+                    (args.idempotency_scope, str(args.idempotency_key))
+                    for args, member in zip(admitted_args, resolved, strict=True)
+                    if member is None and args.idempotency_key is not None
+                }
+                if unanswered_pairs:
+                    readback = list(unanswered_pairs)
+                    recs = await conn.fetch(
+                        sql.enqueue_batch_fetch_existing,
+                        [scope for scope, _ in readback],
+                        [key for _, key in readback],
+                    )
+                    for rec in recs:
+                        pair = (rec["idempotency_scope"], str(rec["idempotency_key"]))
+                        existing_by_idem[pair] = rec
+                    resolved = _resolve_batch_members(admitted_args, fresh_by_id, existing_by_idem)
+
+                # The PG 18 read-back pop race: the holder an idempotency member
+                # collided with was deleted (the prune's archive move, or an
+                # operator's delete) and committed between our INSERT and the
+                # read-back, so the pair is free again and the read-back found
+                # nothing for it. The dedup horizon ends at the prune, so the
+                # member must win the pair rather than fail: re-insert exactly
+                # the unresolved positions from the columns already admitted
+                # and fold the new RETURNING rows into the existing resolution
+                # maps without re-inserting or re-reading answered members. One
+                # retry is the convergent bound: the freed pair can be won once
+                # more (by this retry, or by a racer the retry read-back
+                # resolves), and the row the retry writes is pending or
+                # scheduled, never terminal, so it cannot re-enter the prune
+                # window in this call.
+                if retried_positions or do_select:
+                    break
                 retry_positions = [
                     position
                     for position, (args, member) in enumerate(
                         zip(admitted_args, resolved, strict=True)
                     )
-                    if member is None
-                    and args.idempotency_key is not None
-                    and (args.idempotency_scope, str(args.idempotency_key)) in unanswered_pairs
+                    if member is None and args.idempotency_key is not None
                 ]
-            if retry_positions:
-                retry_recs = await conn.fetch(
+                if not retry_positions:
+                    break
+                retried_positions = frozenset(retry_positions)
+                pending_recs = await conn.fetch(
                     batch_sql,
                     *[[col[position] for position in retry_positions] for col in insert_cols],
                 )
-                return await _assemble([*returning_recs, *retry_recs], _pop_retry=True)
 
             # The per-call dedup warning budget: the loop below is the
             # only site this closure logs dedup hits, and exactly one of the
@@ -2039,7 +2044,9 @@ async def _enqueue_batch(
             dedup_budget_token = _dedup_warn_budget.set(dedup_budget)
             try:
                 result: list[JobRow] = []
-                for args, member in zip(admitted_args, resolved, strict=True):
+                for position, (args, member) in enumerate(
+                    zip(admitted_args, resolved, strict=True)
+                ):
                     if member is not None:
                         row = _job_row_from_record(member.rec)
                         if not member.is_fresh:
@@ -2048,7 +2055,7 @@ async def _enqueue_batch(
                             )
                             _log_enqueue_dedup(row, dedup_reason="idempotency_key")
                         result.append(row)
-                    elif _pop_retry and args.idempotency_key is not None:
+                    elif position in retried_positions:
                         raise RuntimeError(
                             "enqueue_batch: the idempotency holder for "
                             f"args.id={args.id!r} "

@@ -32,6 +32,7 @@ from taskq.backend._sweeps import SweepBatchSizer
 from taskq.worker._leader_shared import (
     _run_prune_archive_batch,  # pyright: ignore[reportPrivateUsage]  # Why: the unit under test is the batch machinery; its callers are pinned end-to-end in tests/test_leader.py
     _run_prune_batch,  # pyright: ignore[reportPrivateUsage]
+    archive_expiry_sweep,
     cleanup_stale_workers,  # pyright: ignore[reportPrivateUsage]
     complete_stale_batches_sql,  # pyright: ignore[reportPrivateUsage]
     prune_terminal_jobs,
@@ -679,3 +680,154 @@ async def test_repeated_non_deadline_failures_land_the_drain_at_the_reduced_tier
         "the reduced-tier batch must actually complete: the tier is a "
         "ceiling the drain still drains under, not a stall"
     )
+
+
+async def test_prune_terminal_jobs_populates_configured_tier_cache_and_canonical_metrics(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Driving prune_terminal_jobs with a latched sizer and OTel disabled
+    populates both the used and configured batch-size caches so
+    maintenance_health reports degraded, and emits canonical duration and
+    committed-prefix row metrics under sweep_name='prune'."""
+    import taskq.obs._otel as otel_mod
+    from taskq.settings import WorkerSettings
+    from taskq.testing.otel import counter_data_points, histogram_points, setup_meter
+    from taskq.worker.health import maintenance_health
+
+    reader = setup_meter(monkeypatch)
+    monkeypatch.setattr(otel_mod, "_otel_enabled", False)
+    monkeypatch.setattr(otel_mod, "_sweep_success_cache", {})
+    monkeypatch.setattr(otel_mod, "_sweep_success_monotonic_cache", {})
+    monkeypatch.setattr(otel_mod, "_sweep_batch_size_cache", {})
+    monkeypatch.setattr(otel_mod, "_sweep_batch_size_configured_cache", {})
+
+    sizer = SweepBatchSizer(default_size=10000, divisor=4, failure_threshold=3, window_secs=600.0)
+    for _ in range(3):
+        sizer.on_timeout()
+    assert sizer.effective_size() == 2500
+
+    class _PartialAbortConn(_ScriptedConn):
+        """Commits one 2500-row batch, then aborts the follow-up batch."""
+
+        def __init__(self) -> None:
+            super().__init__(
+                candidate_windows={
+                    "succeeded": [
+                        [{"id": 1}],
+                        [{"id": 2}],
+                    ]
+                },
+                write_rows={
+                    "succeeded": [{"actor": "email", "status": "succeeded", "cnt": 2500}],
+                },
+            )
+            self._write_calls = 0
+
+        async def fetch(self, sql: str, *args: object) -> Sequence[dict[str, Any]]:
+            if "current_setting(" not in sql and "ORDER BY finished_at" not in sql:
+                self._write_calls += 1
+                if self._write_calls == 2:
+                    raise asyncpg.QueryCanceledError("statement timeout on second batch")
+            return await super().fetch(sql, *args)
+
+    conn = _PartialAbortConn()
+    with pytest.raises(asyncpg.QueryCanceledError):
+        await prune_terminal_jobs(
+            conn,  # type: ignore[arg-type]
+            retention_per_status={"succeeded": timedelta(days=1)},
+            archive_retention=timedelta(days=30),
+            schema="taskq",
+            sizer=sizer,
+        )
+
+    assert otel_mod._sweep_batch_size_cache["prune"] == 2500  # pyright: ignore[reportPrivateUsage]
+    assert otel_mod._sweep_batch_size_configured_cache["prune"] == 10000  # pyright: ignore[reportPrivateUsage]
+
+    settings = WorkerSettings.load_from_dict(
+        {"TASKQ_PG_DSN": "postgresql://taskq:taskq@127.0.0.1:1/taskq"},
+        validate=False,
+    )
+    health = maintenance_health(settings)
+    assert health["degraded"] is True, f"expected degraded health view, got {health!r}"
+    assert any("sweep=prune" in reason for reason in health["reasons"]), (
+        f"expected prune batch-size degradation reason, got {health['reasons']!r}"
+    )
+
+    durations = [
+        point
+        for point in histogram_points(reader, "taskq.maintenance_leader.sweep_duration_ms")
+        if point.attributes == {"sweep_name": "prune"}
+    ]
+    assert len(durations) == 1 and durations[0].count == 1
+    row_points = [
+        point
+        for point in counter_data_points(reader, "taskq.maintenance_leader.sweep_rows")
+        if point.attributes == {"sweep_name": "prune"}
+    ]
+    assert len(row_points) == 1 and row_points[0].value == 2500
+
+
+async def test_archive_expiry_sweep_emits_canonical_duration_and_committed_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """archive_expiry_sweep emits canonical sweep_duration_ms on every exit
+    and sweep_rows for committed rows (omitting a fabricated zero on
+    first-batch failure)."""
+    from taskq.testing.otel import counter_data_points, histogram_points, setup_meter
+
+    reader = setup_meter(monkeypatch)
+
+    class _ExpiryConn(_ScriptedConn):
+        def __init__(self, responses: list[Sequence[dict[str, Any]] | BaseException]) -> None:
+            super().__init__()
+            self._responses = list(responses)
+
+        async def fetch(self, sql: str, *args: object) -> Sequence[dict[str, Any]]:
+            if "current_setting(" in sql:
+                return await super().fetch(sql, *args)
+            if "DELETE FROM" not in sql:
+                return []
+            nxt = self._responses.pop(0)
+            if isinstance(nxt, BaseException):
+                raise nxt
+            return nxt
+
+    # Failure before first commit: duration recorded, no zero-row sample.
+    fail_conn = _ExpiryConn([asyncpg.QueryCanceledError("statement timeout")])
+    with pytest.raises(asyncpg.QueryCanceledError):
+        await archive_expiry_sweep(fail_conn, batch_size=10, schema="taskq")  # type: ignore[arg-type]
+
+    durations = [
+        point
+        for point in histogram_points(reader, "taskq.maintenance_leader.sweep_duration_ms")
+        if point.attributes == {"sweep_name": "archive_expiry"}
+    ]
+    assert len(durations) == 1 and durations[0].count == 1
+    assert [
+        point
+        for point in counter_data_points(reader, "taskq.maintenance_leader.sweep_rows")
+        if point.attributes == {"sweep_name": "archive_expiry"}
+    ] == []
+
+    # Partial drain that commits 10 rows then fails: records duration and 10 rows.
+    partial_conn = _ExpiryConn(
+        [
+            [{"status": "succeeded", "cnt": 10}],
+            asyncpg.QueryCanceledError("statement timeout"),
+        ]
+    )
+    with pytest.raises(asyncpg.QueryCanceledError):
+        await archive_expiry_sweep(partial_conn, batch_size=10, schema="taskq")  # type: ignore[arg-type]
+
+    durations_after = [
+        point
+        for point in histogram_points(reader, "taskq.maintenance_leader.sweep_duration_ms")
+        if point.attributes == {"sweep_name": "archive_expiry"}
+    ]
+    assert sum(int(p.count) for p in durations_after) == 2
+    row_points = [
+        point
+        for point in counter_data_points(reader, "taskq.maintenance_leader.sweep_rows")
+        if point.attributes == {"sweep_name": "archive_expiry"}
+    ]
+    assert sum(int(p.value) for p in row_points) == 10

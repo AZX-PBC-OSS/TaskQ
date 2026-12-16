@@ -2750,7 +2750,7 @@ class PostgresBackend:
         *,
         drain_gate: Callable[[], bool] | None = None,
         acquire_timeout: float | None = None,
-        statement_timeout_ms: int | None = None,
+        statement_timeout_ms: int | None = DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
         batch_size: int = DEFAULT_CHUNK_SIZE,
     ) -> int:
         started = time.monotonic()
@@ -2771,4 +2771,4 @@ class PostgresBackend:
         finally:
             # Checkout failures never reach the batch helper, so the public
             # boundary owns the duration sample for every outcome.
-            record_sweep_duration("prune", (time.monotonic() - started) * 1000.0)
+            record_sweep_duration("batch_prune", (time.monotonic() - started) * 1000.0)

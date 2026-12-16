@@ -27,6 +27,7 @@ from taskq.backend._batch_sql import (
 )
 from taskq.backend._protocol import BackendDeps, ConnLike
 from taskq.backend.postgres import PostgresBackend
+from taskq.constants import DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_job_row
@@ -156,16 +157,58 @@ class TestInMemoryPruneOldBatches:
 # ── Unit tests: Postgres prune_old_batches drain loop ────────────────
 
 
-class _FetchvalScriptConn:
-    """ConnLike stand-in answering ``prune_old_batches``' fetchval with a
-    scripted per-call deletion count, recording every statement."""
+class _RecordingTransaction:
+    """The transaction scope marker ``bounded_batch_gucs`` enters."""
+
+    def __init__(self, conn: _BoundedDrainConn) -> None:
+        self._conn = conn
+
+    async def start(self) -> None:
+        self._conn.transactions_opened += 1
+
+    async def commit(self) -> None:
+        return None
+
+    async def rollback(self) -> None:
+        return None
+
+
+class _BoundedDrainConn:
+    """ConnLike stand-in for the bounded drain: answers the batch GUC
+    capture probe, records every statement, and scripts the DELETE counts."""
 
     def __init__(self, counts: list[int]) -> None:
         self._counts = list(counts)
         self._index = 0
+        self.transactions_opened = 0
+        self.executed: list[tuple[str, tuple[object, ...]]] = []
         self.fetchval_calls: list[tuple[str, tuple[object, ...]]] = []
 
-    async def fetchval(self, sql: str, *args: object) -> object:
+    def is_in_transaction(self) -> bool:
+        return False
+
+    def is_closed(self) -> bool:
+        return False
+
+    def transaction(self) -> _RecordingTransaction:
+        return _RecordingTransaction(self)
+
+    async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
+        self.executed.append((sql, args))
+        return [
+            {
+                "prev_statement_timeout": "0",
+                "prev_transaction_timeout": "0",
+                "prev_transaction_timeout_ms": 0,
+                "applied_statement_timeout_ms": args[0],
+            }
+        ]
+
+    async def execute(self, sql: str, *args: object) -> str:
+        self.executed.append((sql, args))
+        return "OK"
+
+    async def fetchval(self, sql: str, *args: object) -> int:
         self.fetchval_calls.append((sql, args))
         count = self._counts[self._index] if self._index < len(self._counts) else 0
         self._index += 1
@@ -221,10 +264,10 @@ async def test_postgres_prune_forwards_the_checkout_and_statement_bounds() -> No
     assert applied == [4321]
 
 
-async def _prune_old_batches_pg(conn: _FetchvalScriptConn, *, cutoff: datetime) -> int:
+async def _prune_old_batches_pg(conn: _BoundedDrainConn, *, cutoff: datetime) -> int:
     """Invoke the module-level Postgres helper with a rendered BatchSql."""
     return await prune_old_batches(
-        cast(ConnLike, conn),  # pyright: ignore[reportArgumentType]  # Why: the stand-in satisfies the fetchval surface the helper uses.
+        cast(ConnLike, conn),
         render_batch_sql("taskq"),
         cutoff,
         batch_size=1000,
@@ -265,7 +308,7 @@ async def test_prune_old_batches_drains_in_bounded_batches() -> None:
     """A 2 500-row eligible set at ``batch_size=1 000`` drains in three
     bounded calls (full, full, short) and reports the total - windowed
     deletes with one committed statement per batch."""
-    conn = _FetchvalScriptConn(counts=[1000, 1000, 500])
+    conn = _BoundedDrainConn(counts=[1000, 1000, 500])
     total = await _prune_old_batches_pg(conn, cutoff=_START)
     assert total == 2500
     assert len(conn.fetchval_calls) == 3
@@ -277,7 +320,7 @@ async def test_prune_old_batches_drains_in_bounded_batches() -> None:
 
 async def test_prune_old_batches_stops_on_empty_window() -> None:
     """An empty first window is one call and zero - no extra round trips."""
-    conn = _FetchvalScriptConn(counts=[0])
+    conn = _BoundedDrainConn(counts=[0])
     total = await _prune_old_batches_pg(conn, cutoff=_START)
     assert total == 0
     assert len(conn.fetchval_calls) == 1
@@ -298,7 +341,7 @@ class _DrainGate:
 async def test_prune_old_batches_checks_the_gate_before_every_batch() -> None:
     """A refused gate stops the multi-batch drain between batches and
     returns the committed partial count."""
-    conn = _FetchvalScriptConn(counts=[1000, 1000, 500])
+    conn = _BoundedDrainConn(counts=[1000, 1000, 500])
     gate = _DrainGate([True, True, False])
     total = await prune_old_batches(
         cast(ConnLike, conn),
@@ -314,7 +357,7 @@ async def test_prune_old_batches_checks_the_gate_before_every_batch() -> None:
 
 async def test_prune_old_batches_checks_the_gate_before_the_first_batch() -> None:
     """A gate that is already refusing deletes nothing at all."""
-    conn = _FetchvalScriptConn(counts=[1000])
+    conn = _BoundedDrainConn(counts=[1000])
     gate = _DrainGate([False])
     total = await prune_old_batches(
         cast(ConnLike, conn),
@@ -327,73 +370,77 @@ async def test_prune_old_batches_checks_the_gate_before_the_first_batch() -> Non
     assert conn.fetchval_calls == [], "no DELETE may run after the gate refused"
 
 
-def test_prune_old_batches_signature_carries_the_bounded_drain_contract() -> None:
-    """The drain gate and the server-side bound are part of the callable's
-    contract, the same shape ``prune_terminal_jobs`` exposes."""
-    params = inspect.signature(prune_old_batches).parameters
-    for name in ("drain_gate", "statement_timeout_ms"):
-        assert name in params, (
-            f"prune_old_batches has no {name} parameter, so the drain cannot be "
-            f"cut between batches or bounded server side; signature is "
-            f"{inspect.signature(prune_old_batches)}"
+async def test_prune_old_batches_defaults_to_bounded_statement_timeout() -> None:
+    """Omitting statement_timeout_ms arms DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS
+    on both the SQL helper and PostgresBackend.prune_old_batches."""
+    helper_conn = _BoundedDrainConn(counts=[1000, 200])
+    total = await prune_old_batches(
+        cast(ConnLike, helper_conn),
+        render_batch_sql("taskq"),
+        _START,
+        batch_size=1000,
+    )
+    assert total == 1200
+    assert helper_conn.transactions_opened == 2
+    helper_applied = [
+        args[0] for sql, args in helper_conn.executed if "set_config('statement_timeout'" in sql
+    ]
+    assert helper_applied == [
+        DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
+        DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS,
+    ]
+
+    backend_conn = _BoundedDrainConn(counts=[0])
+    pool = _RecordingAcquirePool(backend_conn)
+    deps = SimpleNamespace(settings=SimpleNamespace(schema_name="taskq"), worker_pool=pool)
+    backend = PostgresBackend(
+        cast(BackendDeps, deps),
+        FakeClock(_START),
+        cancellation_grace_period=timedelta(0),
+        cleanup_grace_period=timedelta(0),
+    )
+    assert await backend.prune_old_batches(_START) == 0
+    assert backend_conn.transactions_opened == 1
+    backend_applied = [
+        args[0] for sql, args in backend_conn.executed if "set_config('statement_timeout'" in sql
+    ]
+    assert backend_applied == [DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS]
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "match"),
+    [
+        ({"batch_size": 0}, "batch_size"),
+        ({"batch_size": -5}, "batch_size"),
+        ({"statement_timeout_ms": 0}, "statement_timeout_ms"),
+        ({"statement_timeout_ms": -100}, "statement_timeout_ms"),
+    ],
+    ids=[
+        "batch_size_zero",
+        "batch_size_negative",
+        "statement_timeout_zero",
+        "statement_timeout_negative",
+    ],
+)
+async def test_prune_old_batches_rejects_non_positive_bounds_on_both_backends(
+    kwargs: dict[str, int],
+    match: str,
+) -> None:
+    """InMemoryBackend and the Postgres helper reject non-positive batch_size
+    and statement_timeout_ms identically."""
+    in_memory = _make_backend()
+    with pytest.raises(ValueError, match=match):
+        await in_memory.prune_old_batches(_START, **kwargs)  # type: ignore[arg-type]
+
+    pg_conn = _BoundedDrainConn(counts=[0])
+    with pytest.raises(ValueError, match=match):
+        await prune_old_batches(
+            cast(ConnLike, pg_conn),
+            render_batch_sql("taskq"),
+            _START,
+            **kwargs,  # type: ignore[arg-type]
         )
-        assert params[name].default is None, f"{name} must default to unbounded"
-
-
-class _RecordingTransaction:
-    """The transaction scope marker ``bounded_batch_gucs`` enters."""
-
-    def __init__(self, conn: _BoundedDrainConn) -> None:
-        self._conn = conn
-
-    async def start(self) -> None:
-        self._conn.transactions_opened += 1
-
-    async def commit(self) -> None:
-        return None
-
-    async def rollback(self) -> None:
-        return None
-
-
-class _BoundedDrainConn:
-    """ConnLike stand-in for the bounded drain: answers the batch GUC
-    capture probe, records every statement, and scripts the DELETE counts."""
-
-    def __init__(self, counts: list[int]) -> None:
-        self._counts = list(counts)
-        self._index = 0
-        self.transactions_opened = 0
-        self.executed: list[tuple[str, tuple[object, ...]]] = []
-
-    def is_in_transaction(self) -> bool:
-        return False
-
-    def is_closed(self) -> bool:
-        return False
-
-    def transaction(self) -> _RecordingTransaction:
-        return _RecordingTransaction(self)
-
-    async def fetch(self, sql: str, *args: object) -> list[dict[str, object]]:
-        self.executed.append((sql, args))
-        return [
-            {
-                "prev_statement_timeout": "0",
-                "prev_transaction_timeout": "0",
-                "prev_transaction_timeout_ms": 0,
-                "applied_statement_timeout_ms": args[0],
-            }
-        ]
-
-    async def execute(self, sql: str, *args: object) -> str:
-        self.executed.append((sql, args))
-        return "OK"
-
-    async def fetchval(self, sql: str, *args: object) -> int:
-        count = self._counts[self._index] if self._index < len(self._counts) else 0
-        self._index += 1
-        return count
+    assert pg_conn.fetchval_calls == []
 
 
 async def test_prune_old_batches_bounds_each_batch_server_side() -> None:
@@ -414,15 +461,19 @@ async def test_prune_old_batches_bounds_each_batch_server_side() -> None:
 
 
 async def test_prune_old_batches_without_a_statement_timeout_runs_autocommit() -> None:
-    """No server-side bound requested means no batch scope is opened: the
-    default call shape is unchanged."""
+    """Passing statement_timeout_ms=None explicitly opts out of the batch GUC
+    scope and runs each batch autocommit."""
     conn = _BoundedDrainConn(counts=[1000, 0])
     total = await prune_old_batches(
-        cast(ConnLike, conn), render_batch_sql("taskq"), _START, batch_size=1000
+        cast(ConnLike, conn),
+        render_batch_sql("taskq"),
+        _START,
+        statement_timeout_ms=None,
+        batch_size=1000,
     )
     assert total == 1000
     assert conn.transactions_opened == 0
-    assert conn.executed == [], "no GUC statement may run when no bound was asked for"
+    assert conn.executed == [], "no GUC statement may run when the caller opted out with None"
 
 
 class _TimeoutAcquirePool(_RecordingAcquirePool):
@@ -461,19 +512,19 @@ async def test_postgres_prune_records_duration_when_checkout_times_out(
     durations = [
         point
         for point in histogram_points(reader, "taskq.maintenance_leader.sweep_duration_ms")
-        if point.attributes == {"sweep_name": "prune"}
+        if point.attributes == {"sweep_name": "batch_prune"}
     ]
     assert len(durations) == 1 and durations[0].count == 1
     assert counter_data_points(reader, "taskq.maintenance_leader.sweep_rows") == []
 
 
-class _AbortingDrainConn(_FetchvalScriptConn):
+class _AbortingDrainConn(_BoundedDrainConn):
     """Answers the first batch, then raises the server-side cancel."""
 
     def __init__(self, first_count: int) -> None:
         super().__init__(counts=[first_count])
 
-    async def fetchval(self, sql: str, *args: object) -> object:
+    async def fetchval(self, sql: str, *args: object) -> int:
         if self.fetchval_calls:
             raise asyncpg.QueryCanceledError("canceling statement due to statement timeout")
         return await super().fetchval(sql, *args)
@@ -504,7 +555,7 @@ async def test_prune_old_batches_reports_committed_rows_on_the_failure_path(
     row_points = [
         point
         for point in counter_data_points(reader, "taskq.maintenance_leader.sweep_rows")
-        if point.attributes == {"sweep_name": "prune"}
+        if point.attributes == {"sweep_name": "batch_prune"}
     ]
     assert len(row_points) == 1 and row_points[0].value == 1000, (
         "the rows committed before the abort must reach the metric plane, "
@@ -513,7 +564,7 @@ async def test_prune_old_batches_reports_committed_rows_on_the_failure_path(
 
 
 async def test_prune_old_batches_reports_the_drained_total() -> None:
-    conn = _FetchvalScriptConn(counts=[1000, 1000, 500])
+    conn = _BoundedDrainConn(counts=[1000, 1000, 500])
     with structlog.testing.capture_logs() as captured:
         total = await _prune_old_batches_pg(conn, cutoff=_START)
     assert total == 2500

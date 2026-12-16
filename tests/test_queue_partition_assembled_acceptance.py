@@ -23,7 +23,6 @@ import structlog.testing
 
 import taskq.obs as obs_mod
 import taskq.obs._otel as otel_mod
-import taskq.worker._leader_shared as leader_shared
 from taskq._ids import new_base62, new_uuid
 from taskq.backend.clock import SystemClock
 from taskq.constants import normalize_fairness_key, queue_partition_bucket_name
@@ -520,13 +519,6 @@ async def test_a_batch_failure_publishes_nothing_and_clears_the_stale_sample(
     finished reading.
     """
     reader = setup_meter(monkeypatch)
-    monkeypatch.setattr(
-        leader_shared,
-        "_sweep_duration_hist",
-        otel_mod.get_meter().create_histogram(
-            "taskq.maintenance_leader.sweep_duration_ms", unit="ms"
-        ),
-    )
     schema = f"part_fail_{new_base62()}".lower()
     async with open_fleet(
         pg_dsn,

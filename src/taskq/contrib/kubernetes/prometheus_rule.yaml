@@ -332,11 +332,13 @@ spec:
             summary: "TaskQ sweep is running at the reduced batch tier"
             description: >-
               A sweep is reporting a batch size below its worker's configured
-              event_writer_batch_size (TASKQ_EVENT_WRITER_BATCH_SIZE) — the
-              reduced tier, meaning the worker itself is reporting an
-              unhealthy database. The comparison is per-worker configuration:
-              both series are emitted by the same worker under the same
-              sweep_name label. Runbook:
+              batch size for that sweep_name: TASKQ_PRUNE_BATCH_SIZE for prune
+              and archive_expiry, TASKQ_EVENT_RETENTION_BATCH_SIZE for
+              job_events_retention, and TASKQ_EVENT_WRITER_BATCH_SIZE for the
+              remaining sweeps. Running at the reduced tier means the worker
+              itself is reporting an unhealthy database. The comparison is
+              per-worker configuration: both series are emitted by the same
+              worker under the same sweep_name label. Runbook:
               docs/guides/runbooks.md#taskqsweepdegraded.
 
         - alert: TaskQSweepUnexpectedErrors

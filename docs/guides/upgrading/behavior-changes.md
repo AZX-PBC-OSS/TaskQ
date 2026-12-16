@@ -7,6 +7,33 @@ the recent additions.
 
 ## Unreleased
 
+### Plain sub-batch deferred replay runs as one bulk write
+
+Silent for callers that rely on per-item `idempotency_key` deduplication;
+observable for callers that previously relied on `unique_for` collapsing items
+during a deferred sub-batch replay.
+
+When an actor calls `enqueue_batch` without `failure_policy` or `finalizer` and
+the batch is replayed after a `Snooze` or `RetryAfter` rollback (or flushed on
+`InMemoryBackend`), TaskQ now replays the plain sub-batch through a single
+`enqueue_batch` bulk write instead of replaying each item as a singleton
+`enqueue`. Because `unique_for` is a single-enqueue contract, replay no longer
+collapses duplicate `(actor, identity_key)` items via `unique_for`, matching
+direct `enqueue_batch` behavior. Use per-item `idempotency_key` values when
+batch items must deduplicate.
+
+### Terminal `running -> failed` state-change logs emit `retryable=False` and normalized timeout causes
+
+Silent for consumers that read `to_state == "failed"`; observable for log
+parsers that matched `retryable=True` on terminal transitions or internal
+timeout sentinel class names in `cause`.
+
+Every `running -> failed` `state-change` event now unconditionally emits
+`retryable=False`, including when a retryable failure is turned terminal by a
+`schedule_to_close` deadline refusal. Timeout transitions also normalize
+internal start-to-close sentinel exceptions to the public timeout error class
+in `cause` instead of leaking private sentinel names.
+
 ### Admin `/jobs/count` caps at 1,000 and reports `"capped"`
 
 Silent for parsers that read `"count"` as an integer; breaking for thresholds or

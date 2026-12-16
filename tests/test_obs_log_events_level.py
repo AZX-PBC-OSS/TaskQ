@@ -62,6 +62,7 @@ _HAPPY_REPRESENTATIVES = (
     "prune-completed",
     "batches pruned",
     "archive-expiry-completed",
+    "prune-drain-cut-shutdown",
     "keepalive-applied",
     "health-server-started",
     "producer-loop-exit",
@@ -97,6 +98,8 @@ _ANOMALY_REPRESENTATIVES = (
     "sweep-expired-locks-failed",
     "batch-prune-aborted",
     "batch-prune-unavailable",
+    "prune-drain-cut-demotion",
+    "archive-expiry-drain-cut-demotion",
     # TaskQ's delegated credential-provider teardown failures: WARNING in
     # production, so an operator at `warning` or `off` still sees a provider
     # that failed or hung while the client closed.

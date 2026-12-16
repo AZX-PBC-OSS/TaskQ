@@ -972,7 +972,7 @@ class JobsClient:
         nothing committed. The partial-admission
         :class:`~taskq.exceptions.BatchMaxPendingExceededError` (with its
         ``refusals`` / ``refused_indices`` / ``admitted_count`` /
-        ``admitted_rows`` fields) is now only the plain-batch contract.
+        ``admitted_rows`` fields) is only the plain-batch contract.
 
         On a caller-supplied connection with an open transaction, the
         caller controls the durability of the whole unit: it commits or

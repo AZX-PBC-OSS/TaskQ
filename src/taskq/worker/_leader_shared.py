@@ -45,7 +45,6 @@ from taskq.constants import (
 from taskq.dlq import (
     _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE as _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE,  # pyright: ignore[reportPrivateUsage]  # Why: re-exported so the sweep's statement bundle stays in one place; the definition lives in the driver-free taskq.dlq so the backend read and taskq.insights execute the same text.
 )
-from taskq.obs import _otel as _sweep_metrics
 from taskq.obs import (
     get_logger,
     record_archived_jobs,
@@ -53,6 +52,8 @@ from taskq.obs import (
     record_pruned_jobs,
     record_sweep_batch_size,
     record_sweep_batch_size_configured,
+    record_sweep_duration,
+    record_sweep_rows,
 )
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.settings import WorkerSettings
@@ -77,23 +78,17 @@ _EK1 = "scheduled_wake_backend_unimplemented"
 _EK2 = "sweep_expired_locks_backend_unimplemented"
 _EK3 = "sweep_deadline_exceeded_backend_unimplemented"
 
-# The backend's multi-batch drains and the leader's per-tick calls publish to
-# the same instruments; these aliases preserve this module's emitter seam.
-_sweep_duration_hist = _sweep_metrics._sweep_duration_ms  # pyright: ignore[reportPrivateUsage]  # Why: one canonical instrument, shared across the backend and worker layers.
-_sweep_rows_counter = _sweep_metrics._sweep_rows  # pyright: ignore[reportPrivateUsage]  # Why: same canonical-instrument rationale as above.
-
-
 # Split so a timed-out sweep call can record its duration without a row
 # sample: the row count is bound by the awaited call the deadline aborted,
 # and a 0-row sample would be indistinguishable from a healthy empty sweep.
 
 
 def _metric_duration(name: str, start: float) -> None:  # pyright: ignore[reportUnusedFunction]  # Why: imported by leader.py and _leader_sweeps.py
-    _sweep_duration_hist.record((time.monotonic() - start) * 1000.0, {"sweep_name": name})
+    record_sweep_duration(name, (time.monotonic() - start) * 1000.0)
 
 
 def _metric_rows(name: str, count: int) -> None:  # pyright: ignore[reportUnusedFunction]  # Why: imported by leader.py and _leader_sweeps.py
-    _sweep_rows_counter.add(count, {"sweep_name": name})
+    record_sweep_rows(name, count)
 
 
 def _dbg(ev: str, ki: str, co: int, st: float) -> None:  # pyright: ignore[reportUnusedFunction]  # Why: imported by leader.py and _leader_sweeps.py
@@ -1290,180 +1285,169 @@ async def prune_terminal_jobs(
     by_status: dict[str, int] = {}
     cutoffs: dict[str, datetime] = {}
     archive_interval = archive_retention
+    failed = False
 
-    # Anchored to the database clock, not this process's: the archive
-    # predicate is server-side (statement_timestamp() - $2::interval in
-    # _ARCHIVE_CTE_SQL), and the caller derives `prune_old_batches`'
-    # DELETE cutoff from `max(cutoffs.values())`, so these are not
-    # display-only, and a Python `now` here would compare an app-clock
-    # instant against DB-written `completed_at` values, pruning batches
-    # early or late by the skew.
-    db_now: datetime = await conn.fetchval(_DB_NOW_SQL)
+    try:
+        # Anchored to the database clock, not this process's: the archive
+        # predicate is server-side (statement_timestamp() - $2::interval in
+        # _ARCHIVE_CTE_SQL), and the caller derives `prune_old_batches`'
+        # DELETE cutoff from `max(cutoffs.values())`, so these are not
+        # display-only, and a Python `now` here would compare an app-clock
+        # instant against DB-written `completed_at` values, pruning batches
+        # early or late by the skew.
+        db_now: datetime = await conn.fetchval(_DB_NOW_SQL)
 
-    for status in TERMINAL_STATUSES:
-        retention = retention_per_status.get(status, DEFAULT_PRUNE_RETENTION)
-        cutoffs[status] = db_now - retention
-        candidate_sql = (
-            _ARCHIVE_CANDIDATE_SQL.format(schema=schema)
-            if workflows_enabled
-            else _unguarded_candidate_sql(schema)
-        )
-        write_sql = (_ARCHIVE_CTE_SQL if workflows_enabled else _ARCHIVE_CTE_CORE_SQL).format(
-            schema=schema
-        )
-
-        while True:
-            if drain_gate is not None and not drain_gate():
-                break
-            size = _effective_prune_batch_size(batch_size, sizer)
-            _record_prune_batch_size("prune", size, sizer)
-            try:
-                rows = await _run_prune_archive_batch(
-                    conn,
-                    candidate_sql=candidate_sql,
-                    write_sql=write_sql,
-                    status=status,
-                    retention=retention,
-                    size=size,
-                    archive_interval=archive_interval,
-                    actor=None,
-                    statement_timeout_ms=statement_timeout_ms,
-                    sweep_name="prune",
-                    sizer=sizer,
-                )
-            except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
-                # a schema the 01.00.24 round has not landed on yet has no
-                # wf_edge table — the guard cannot resolve, and an untolerated
-                # miss is the prune's death (a non-transient error class fatal
-                # to the leader). The fallback is the unguarded predicate,
-                # semantically exact there (no workflow tables = no liveness to
-                # protect); logged once per process, never per batch. the
-                # fallback is per batch: the unguarded statement rides a local
-                # (the pre-rewrite shape reassigned ``candidate_sql``, leaving
-                # the rest of the drain unguarded after a migration landed
-                # mid-prune — the next batch re-tries the guarded statement and
-                # resumes guarded). the column half (the deploy matrix's
-                # battery finding): the budget round (01.00.27/31) added its
-                # trio to both mirror sides — a schema the budget round has not
-                # landed on raises UndefinedColumnError from the write (the
-                # mirror names columns the schema does not carry), the same
-                # fatal class at the same tolerance edge. The fallback's write
-                # is the pre-budget variant (the mirror's own law: name exactly
-                # the columns both sides carry) — the tolerance survives its
-                # own round's successors, not only its own round.
-                _log_workflow_guard_fallback_once()
-                rows = await _run_prune_archive_batch(
-                    conn,
-                    candidate_sql=_unguarded_candidate_sql(schema),
-                    write_sql=_ARCHIVE_CTE_PRE_BUDGET_SQL.format(schema=schema),
-                    status=status,
-                    retention=retention,
-                    size=size,
-                    archive_interval=archive_interval,
-                    actor=None,
-                    statement_timeout_ms=statement_timeout_ms,
-                    sweep_name="prune",
-                    sizer=sizer,
-                )
-            if not rows:
-                break
-            batch_total = 0
-            for row in rows:
-                actor_name: str = row["actor"]
-                row_status: str = row["status"]
-                cnt: int = row["cnt"]
-                batch_total += cnt
-                by_actor[actor_name] = by_actor.get(actor_name, 0) + cnt
-                by_status[row_status] = by_status.get(row_status, 0) + cnt
-                record_pruned_jobs(actor_name, row_status, cnt)
-                record_archived_jobs(row_status, cnt)
-            total_deleted += batch_total
-            total_archived += batch_total
-            if batch_total < size:
-                break
-
-    if actor_overrides:
-        for actor_name, actor_retention in actor_overrides.items():
+        for status in TERMINAL_STATUSES:
+            retention = retention_per_status.get(status, DEFAULT_PRUNE_RETENTION)
+            cutoffs[status] = db_now - retention
             candidate_sql = (
-                _ARCHIVE_CANDIDATE_ACTOR_SQL.format(schema=schema)
+                _ARCHIVE_CANDIDATE_SQL.format(schema=schema)
                 if workflows_enabled
-                else _unguarded_candidate_actor_sql(schema)
+                else _unguarded_candidate_sql(schema)
             )
             write_sql = (_ARCHIVE_CTE_SQL if workflows_enabled else _ARCHIVE_CTE_CORE_SQL).format(
                 schema=schema
             )
-            for status in TERMINAL_STATUSES:
-                if actor_retention >= retention_per_status.get(status, DEFAULT_PRUNE_RETENTION):
-                    continue
-                while True:
-                    if drain_gate is not None and not drain_gate():
-                        break
-                    size = _effective_prune_batch_size(batch_size, sizer)
-                    _record_prune_batch_size("prune", size, sizer)
-                    try:
-                        rows = await _run_prune_archive_batch(
-                            conn,
-                            candidate_sql=candidate_sql,
-                            write_sql=write_sql,
-                            status=status,
-                            retention=actor_retention,
-                            size=size,
-                            archive_interval=archive_interval,
-                            actor=actor_name,
-                            statement_timeout_ms=statement_timeout_ms,
-                            sweep_name="prune",
-                            sizer=sizer,
-                        )
-                    except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
-                        # the per-actor candidate composes the same
-                        # workflow-liveness guard (the pre-rewrite shape had no
-                        # tolerance here — a pre-workflow schema with
-                        # actor_overrides configured was the leader's death).
-                        # Same per-batch fallback, same log-once; the column
-                        # half rides too (the budget round's trio — the write's
-                        # mirror names columns a pre-budget schema does not
-                        # carry), the fallback's write is the pre-budget
-                        # variant.
-                        _log_workflow_guard_fallback_once()
-                        rows = await _run_prune_archive_batch(
-                            conn,
-                            candidate_sql=_unguarded_candidate_actor_sql(schema),
-                            write_sql=_ARCHIVE_CTE_PRE_BUDGET_SQL.format(schema=schema),
-                            status=status,
-                            retention=actor_retention,
-                            size=size,
-                            archive_interval=archive_interval,
-                            actor=actor_name,
-                            statement_timeout_ms=statement_timeout_ms,
-                            sweep_name="prune",
-                            sizer=sizer,
-                        )
-                    if not rows:
-                        break
-                    batch_total = 0
-                    for row in rows:
-                        a_name: str = row["actor"]
-                        r_status: str = row["status"]
-                        cnt: int = row["cnt"]
-                        batch_total += cnt
-                        by_actor[a_name] = by_actor.get(a_name, 0) + cnt
-                        by_status[r_status] = by_status.get(r_status, 0) + cnt
-                        record_pruned_jobs(a_name, r_status, cnt)
-                        record_archived_jobs(r_status, cnt)
-                    total_deleted += batch_total
-                    total_archived += batch_total
-                    if batch_total < size:
-                        break
 
-    duration_ms = int((time.monotonic() - start) * 1000)
-    return PruneResult(
-        total_deleted=total_deleted,
-        archived=total_archived,
-        by_actor=by_actor,
-        by_status=by_status,
-        cutoffs=cutoffs,
-        duration_ms=duration_ms,
-    )
+            while True:
+                if drain_gate is not None and not drain_gate():
+                    break
+                size = _effective_prune_batch_size(batch_size, sizer)
+                _record_prune_batch_size("prune", size, sizer)
+                try:
+                    rows = await _run_prune_archive_batch(
+                        conn,
+                        candidate_sql=candidate_sql,
+                        write_sql=write_sql,
+                        status=status,
+                        retention=retention,
+                        size=size,
+                        archive_interval=archive_interval,
+                        actor=None,
+                        statement_timeout_ms=statement_timeout_ms,
+                        sweep_name="prune",
+                        sizer=sizer,
+                    )
+                except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+                    # A schema without wf_edge cannot evaluate the workflow
+                    # liveness guard, and a pre-budget schema lacks the budget
+                    # columns on jobs/jobs_archive. Fall back per batch to the
+                    # unguarded candidate and pre-budget mirror write, logged
+                    # once per process so the next batch retries guarded if a
+                    # migration lands mid-prune.
+                    _log_workflow_guard_fallback_once()
+                    rows = await _run_prune_archive_batch(
+                        conn,
+                        candidate_sql=_unguarded_candidate_sql(schema),
+                        write_sql=_ARCHIVE_CTE_PRE_BUDGET_SQL.format(schema=schema),
+                        status=status,
+                        retention=retention,
+                        size=size,
+                        archive_interval=archive_interval,
+                        actor=None,
+                        statement_timeout_ms=statement_timeout_ms,
+                        sweep_name="prune",
+                        sizer=sizer,
+                    )
+                if not rows:
+                    break
+                batch_total = 0
+                for row in rows:
+                    actor_name: str = row["actor"]
+                    row_status: str = row["status"]
+                    cnt: int = row["cnt"]
+                    batch_total += cnt
+                    by_actor[actor_name] = by_actor.get(actor_name, 0) + cnt
+                    by_status[row_status] = by_status.get(row_status, 0) + cnt
+                    record_pruned_jobs(actor_name, row_status, cnt)
+                    record_archived_jobs(row_status, cnt)
+                total_deleted += batch_total
+                total_archived += batch_total
+                if batch_total < size:
+                    break
+
+        if actor_overrides:
+            for actor_name, actor_retention in actor_overrides.items():
+                candidate_sql = (
+                    _ARCHIVE_CANDIDATE_ACTOR_SQL.format(schema=schema)
+                    if workflows_enabled
+                    else _unguarded_candidate_actor_sql(schema)
+                )
+                write_sql = (
+                    _ARCHIVE_CTE_SQL if workflows_enabled else _ARCHIVE_CTE_CORE_SQL
+                ).format(schema=schema)
+                for status in TERMINAL_STATUSES:
+                    if actor_retention >= retention_per_status.get(status, DEFAULT_PRUNE_RETENTION):
+                        continue
+                    while True:
+                        if drain_gate is not None and not drain_gate():
+                            break
+                        size = _effective_prune_batch_size(batch_size, sizer)
+                        _record_prune_batch_size("prune", size, sizer)
+                        try:
+                            rows = await _run_prune_archive_batch(
+                                conn,
+                                candidate_sql=candidate_sql,
+                                write_sql=write_sql,
+                                status=status,
+                                retention=actor_retention,
+                                size=size,
+                                archive_interval=archive_interval,
+                                actor=actor_name,
+                                statement_timeout_ms=statement_timeout_ms,
+                                sweep_name="prune",
+                                sizer=sizer,
+                            )
+                        except (asyncpg.UndefinedTableError, asyncpg.UndefinedColumnError):
+                            # Same per-batch fallback for schemas missing
+                            # wf_edge or budget columns.
+                            _log_workflow_guard_fallback_once()
+                            rows = await _run_prune_archive_batch(
+                                conn,
+                                candidate_sql=_unguarded_candidate_actor_sql(schema),
+                                write_sql=_ARCHIVE_CTE_PRE_BUDGET_SQL.format(schema=schema),
+                                status=status,
+                                retention=actor_retention,
+                                size=size,
+                                archive_interval=archive_interval,
+                                actor=actor_name,
+                                statement_timeout_ms=statement_timeout_ms,
+                                sweep_name="prune",
+                                sizer=sizer,
+                            )
+                        if not rows:
+                            break
+                        batch_total = 0
+                        for row in rows:
+                            a_name: str = row["actor"]
+                            r_status: str = row["status"]
+                            cnt: int = row["cnt"]
+                            batch_total += cnt
+                            by_actor[a_name] = by_actor.get(a_name, 0) + cnt
+                            by_status[r_status] = by_status.get(r_status, 0) + cnt
+                            record_pruned_jobs(a_name, r_status, cnt)
+                            record_archived_jobs(r_status, cnt)
+                        total_deleted += batch_total
+                        total_archived += batch_total
+                        if batch_total < size:
+                            break
+
+        duration_ms = int((time.monotonic() - start) * 1000)
+        return PruneResult(
+            total_deleted=total_deleted,
+            archived=total_archived,
+            by_actor=by_actor,
+            by_status=by_status,
+            cutoffs=cutoffs,
+            duration_ms=duration_ms,
+        )
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        record_sweep_duration("prune", (time.monotonic() - start) * 1000.0)
+        if total_deleted > 0 or not failed:
+            record_sweep_rows("prune", total_deleted)
 
 
 async def archive_expiry_sweep(
@@ -1520,54 +1504,63 @@ async def archive_expiry_sweep(
     start = time.monotonic()
     total_deleted = 0
     by_status: dict[str, int] = {}
-    # Reported on the result for observability; the DELETE predicate itself
-    # is server-side (`expire_at < statement_timestamp()` in _EXPIRY_CTE_SQL).
-    # Read from the database anyway so the reported instant stays in the
-    # predicate's own clock domain, the sibling cutoffs above were
-    # documented as display-only and then quietly grew a second consumer.
-    expire_before: datetime = await conn.fetchval(_DB_NOW_SQL)
-    # one probe per sweep run, anchored to the clock domain the reported
-    # cutoff above already uses (the database's), never per batch.
-    floor = await retention_policy_floor(
-        conn, schema, "jobs_archive", "finished_at", now=expire_before
-    )
-    sql = _compose_expiry_sql(schema, floor)
-
-    while True:
-        if drain_gate is not None and not drain_gate():
-            break
-        size = _effective_prune_batch_size(batch_size, sizer)
-        _record_prune_batch_size("archive_expiry", size, sizer)
-        args: tuple[object, ...] = (size,) if floor is None else (size, floor)
-        rows = await _run_prune_batch(
-            conn,
-            sql,
-            *args,
-            statement_timeout_ms=statement_timeout_ms,
-            sweep_name="archive_expiry",
-            sizer=sizer,
-            force_custom_plan=floor is not None,
+    failed = False
+    try:
+        # Reported on the result for observability; the DELETE predicate itself
+        # is server-side (`expire_at < statement_timestamp()` in _EXPIRY_CTE_SQL).
+        # Read from the database anyway so the reported instant stays in the
+        # predicate's own clock domain, the sibling cutoffs above were
+        # documented as display-only and then quietly grew a second consumer.
+        expire_before: datetime = await conn.fetchval(_DB_NOW_SQL)
+        # One probe per sweep run, anchored to the clock domain the reported
+        # cutoff above already uses (the database's), never per batch.
+        floor = await retention_policy_floor(
+            conn, schema, "jobs_archive", "finished_at", now=expire_before
         )
-        if not rows:
-            break
-        batch_total = 0
-        for row in rows:
-            row_status: str = row["status"]
-            cnt: int = row["cnt"]
-            batch_total += cnt
-            by_status[row_status] = by_status.get(row_status, 0) + cnt
-            record_expired_archive_jobs(row_status, cnt)
-        total_deleted += batch_total
-        if batch_total < size:
-            break
+        sql = _compose_expiry_sql(schema, floor)
 
-    duration_ms = int((time.monotonic() - start) * 1000)
-    return ArchiveExpiryResult(
-        total_deleted=total_deleted,
-        by_status=by_status,
-        expire_before=expire_before,
-        duration_ms=duration_ms,
-    )
+        while True:
+            if drain_gate is not None and not drain_gate():
+                break
+            size = _effective_prune_batch_size(batch_size, sizer)
+            _record_prune_batch_size("archive_expiry", size, sizer)
+            args: tuple[object, ...] = (size,) if floor is None else (size, floor)
+            rows = await _run_prune_batch(
+                conn,
+                sql,
+                *args,
+                statement_timeout_ms=statement_timeout_ms,
+                sweep_name="archive_expiry",
+                sizer=sizer,
+                force_custom_plan=floor is not None,
+            )
+            if not rows:
+                break
+            batch_total = 0
+            for row in rows:
+                row_status: str = row["status"]
+                cnt: int = row["cnt"]
+                batch_total += cnt
+                by_status[row_status] = by_status.get(row_status, 0) + cnt
+                record_expired_archive_jobs(row_status, cnt)
+            total_deleted += batch_total
+            if batch_total < size:
+                break
+
+        duration_ms = int((time.monotonic() - start) * 1000)
+        return ArchiveExpiryResult(
+            total_deleted=total_deleted,
+            by_status=by_status,
+            expire_before=expire_before,
+            duration_ms=duration_ms,
+        )
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        record_sweep_duration("archive_expiry", (time.monotonic() - start) * 1000.0)
+        if total_deleted > 0 or not failed:
+            record_sweep_rows("archive_expiry", total_deleted)
 
 
 _COMPLETE_STALE_BATCHES_SQL = """\

@@ -222,11 +222,14 @@ label means closed episodes are accumulating.
 1. Clear a lock pile-up by finding and ending the blocking session
    (`pg_blocking_pids()`). For slowness, check bloat and indexes on
    `job_events` and `jobs`.
-2. If the database is genuinely slower than the batch budget, lower
-   `TASKQ_EVENT_WRITER_BATCH_SIZE` rather than raising
-   `TASKQ_EVENT_WRITER_STATEMENT_TIMEOUT_MS` past the
-   `reclaim_event_visibility_delay` margin. The margin keeps
-   out-of-order reclaim events from being missed.
+2. If the database is genuinely slower than the batch budget, lower the
+   batch-size setting for that `sweep_name`: `TASKQ_PRUNE_BATCH_SIZE` for
+   `prune` and `archive_expiry`, `TASKQ_EVENT_RETENTION_BATCH_SIZE` for
+   `job_events_retention`, or `TASKQ_EVENT_WRITER_BATCH_SIZE` for the
+   remaining sweeps. For event-writing sweeps, lower the batch size rather
+   than raising `TASKQ_EVENT_WRITER_STATEMENT_TIMEOUT_MS` past the
+   `reclaim_event_visibility_delay` margin, which keeps out-of-order reclaim
+   events from being missed.
 3. The reduced tier is a degradation ceiling, not a fix. If
    [TaskQSweepDegraded](#taskqsweepdegraded) also fires, the worker has
    latched to smaller batches and the database problem remains.
@@ -278,17 +281,18 @@ transaction deadline. Caller cancellation is excluded and logged with
 
 **What fired.**
 `rate(taskq_maintenance_leader_sweep_unexpected_errors_total[5m]) > 0` for
-5 minutes. Prune-family batches (`prune` and `archive_expiry`) are aborting
-with an error outside the deadline family: a constraint violation, a
-connection reset, or another fault that is not a statement cancel. A prune
+5 minutes. Prune-family batches (`prune`, `batch_prune`, and `archive_expiry`)
+are aborting with an error outside the deadline family: a constraint violation,
+a connection reset, or another fault that is not a statement cancel. A prune
 stopped by this class otherwise looks healthy, because success-path counters
 do not move on failure.
 
 **How to confirm.**
 
 - `taskq_maintenance_leader_sweep_unexpected_errors_total` rising, labeled by
-  `sweep_name` (`prune` or `archive_expiry`). The `prune-failed` and
-  `archive-expiry-failed` log lines carry the exception `repr`.
+  `sweep_name` (`prune`, `batch_prune`, or `archive_expiry`). The
+  `prune-failed`, `batch-prune-failed`, and `archive-expiry-failed` log lines
+  carry the exception `repr`.
 - The counter advances once per aborted batch, and the first abort ends the
   sweep attempt, so it advances on the retry ladder (60 s doubling to a
   1800 s cap), not per batch per second.
@@ -314,7 +318,10 @@ do not move on failure.
 with no `for:` delay. A sweep is running at the reduced batch tier. The
 batch-size breaker latches after repeated cancellations and does not unlatch
 until the process restarts. Both series carry the same `sweep_name`, so the
-comparison tracks that worker's own `TASKQ_EVENT_WRITER_BATCH_SIZE`.
+comparison tracks that worker's own configured batch size for that arm:
+`TASKQ_PRUNE_BATCH_SIZE` (`prune`, `archive_expiry`),
+`TASKQ_EVENT_RETENTION_BATCH_SIZE` (`job_events_retention`), or
+`TASKQ_EVENT_WRITER_BATCH_SIZE` (remaining sweeps).
 
 **How to confirm.**
 

@@ -26,6 +26,7 @@ from taskq._ids import new_uuid
 from taskq.backend._protocol import Backend
 from taskq.backend.clock import Clock
 from taskq.settings import WorkerSettings
+from taskq.testing.otel import setup_meter
 from taskq.worker._leader_shared import SweepContext
 from taskq.worker._leader_sweeps import _drain_bounded
 from taskq.worker.deps import WorkerDeps
@@ -76,28 +77,10 @@ class _ScriptedCall:
 
 @pytest.fixture
 def telemetry_reader(monkeypatch: pytest.MonkeyPatch) -> InMemoryMetricReader:
-    """Fresh SDK instruments for the drain's telemetry (same isolation
-    rationale as the sweep-telemetry attack file's fixture)."""
-    from opentelemetry.sdk.metrics import MeterProvider
-
-    import taskq.obs as obs_mod
+    """Fresh SDK instruments for the drain's telemetry."""
     import taskq.obs._otel as otel_mod
-    import taskq.worker._leader_shared as shared_mod
 
-    reader = InMemoryMetricReader()
-    meter = MeterProvider(metric_readers=[reader]).get_meter(
-        obs_mod.INSTRUMENTATION_NAME,
-        otel_mod._version(),  # pyright: ignore[reportPrivateUsage]  # Why: same private-helper access as the sweep-metrics fixture in tests/test_sweep_timeout_metrics.py.
-    )
-    monkeypatch.setattr(
-        shared_mod, "_sweep_duration_hist", meter.create_histogram(_DURATION_METRIC, unit="ms")
-    )
-    monkeypatch.setattr(
-        shared_mod, "_sweep_rows_counter", meter.create_counter(_ROWS_METRIC, unit="1")
-    )
-    monkeypatch.setattr(
-        otel_mod, "_sweep_timeouts", meter.create_counter(_TIMEOUTS_METRIC, unit="1")
-    )
+    reader = setup_meter(monkeypatch)
     monkeypatch.setattr(otel_mod, "_otel_enabled", True)
     return reader
 
