@@ -6,7 +6,7 @@ import signal
 import sys
 import textwrap
 import time
-from collections.abc import Coroutine
+from collections.abc import Callable, Coroutine
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -15,6 +15,7 @@ from uuid import UUID
 import asyncpg
 import pytest
 import structlog.testing
+from structlog.typing import EventDict
 
 from taskq.testing.assertions import wait_for_condition
 from taskq.worker.workgroup import (
@@ -28,6 +29,7 @@ from taskq.worker.workgroup import (
     _health_check_sql,
     _kill_child,
     _prune_burst,
+    _schedule_restart,
     _spawn_child,
     _stream_output,
     _validate_config,
@@ -956,6 +958,82 @@ def test_prune_burst_resets_after_window() -> None:
     assert result is True
     assert child.backoff == 0.5
     assert child.restart_count == 0
+
+
+# ── _schedule_restart ───────────────────────────────────────────────
+
+
+async def test_schedule_restart_skips_budget_while_respawn_task_active() -> None:
+    """An in-flight respawn task must not be re-budgeted per monitor tick.
+
+    The exit path clears the process slot before the replacement exists,
+    so while the respawn backs off, every 0.5 s liveness tick re-enters
+    ``_schedule_restart`` as ``spawn_failed``. The active-respawn guard
+    must return untouched: one crash costs one budget slot, not one per
+    tick, and backoff must not multiply on tick cadence.
+    """
+    scfg = SupervisorConfig(
+        backoff_initial=0.1,
+        backoff_max=1.0,
+        backoff_factor=2.0,
+        burst_limit=10,
+        burst_window=60.0,
+    )
+    child = _make_child()
+    child.backoff = 0.1
+    respawn = asyncio.create_task(asyncio.sleep(3600), name="test.respawn.active")
+    child.respawn_task = respawn
+    try:
+        with structlog.testing.capture_logs() as captured:
+            async with child.restart_lock:
+                delay = _schedule_restart(
+                    child, scfg, actors="a:r", wg_instance=UUID(int=1), reason="spawn_failed"
+                )
+    finally:
+        respawn.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await respawn
+
+    assert delay is None
+    assert child.restart_times == [], "an active respawn must not burn a burst token"
+    assert child.restart_count == 0
+    assert child.backoff == 0.1, "an active respawn must not multiply backoff"
+    assert child.gave_up is False
+    assert not any(
+        e["event"] in ("workgroup.restart_scheduled", "workgroup-burst-limit-exceeded")
+        for e in captured
+    )
+
+
+async def test_schedule_restart_budgets_again_after_respawn_task_done() -> None:
+    """A finished respawn task no longer blocks the restart budget.
+
+    A respawn that completes without a process (the spawn inside it
+    failed) is the genuine retry path: the monitor must be able to
+    schedule again under the ordinary burst/backoff budget.
+    """
+    scfg = SupervisorConfig(
+        backoff_initial=0.1,
+        backoff_max=1.0,
+        backoff_factor=2.0,
+        burst_limit=10,
+        burst_window=60.0,
+    )
+    child = _make_child()
+    child.backoff = 0.1
+    respawn = asyncio.create_task(asyncio.sleep(0), name="test.respawn.done")
+    await respawn
+    child.respawn_task = respawn
+
+    with structlog.testing.capture_logs():
+        async with child.restart_lock:
+            delay = _schedule_restart(
+                child, scfg, actors="a:r", wg_instance=UUID(int=1), reason="spawn_failed"
+            )
+
+    assert delay == 0.1
+    assert child.restart_count == 1
+    assert len(child.restart_times) == 1
 
 
 # ── _handle_child_exit edge cases ──────────────────────────────────
@@ -2619,6 +2697,132 @@ async def test_run_forever_liveness_restarts_crashed_child() -> None:
             await asyncio.wait_for(task, timeout=3.0)
         except TimeoutError:
             pytest.fail("run_forever did not complete graceful shutdown within 3.0s")
+
+
+# ── active respawn guard: one crash, one budget slot ───────────────────
+
+
+async def _wait_until(condition: Callable[[], bool], message: str) -> None:
+    """Bounded monotonic-deadline poll for observables with no event.
+
+    Local poll loop, not ``wait_for_condition``: this test's run_forever
+    harness patches ``asyncio.get_running_loop``, which would break the
+    helper's own loop-clock deadline.
+    """
+    deadline = time.monotonic() + 15.0
+    while not condition():
+        if time.monotonic() > deadline:
+            pytest.fail(message)
+        await asyncio.sleep(0.01)
+
+
+@pytest.mark.asyncio
+async def test_active_respawn_backoff_costs_one_budget_slot_per_crash() -> None:
+    """One crash costs one restart budget slot, not one per monitor tick.
+
+    After a child exits, its process slot stays ``None`` for the whole
+    backoff sleep, so every 0.5 s liveness tick re-enters the
+    spawn-failure arm while the respawn task is still in flight. Without
+    the active-respawn guard in ``_schedule_restart``, each of those
+    ticks burns a burst token, multiplies backoff, and logs a spurious
+    ``workgroup.restart_scheduled``, prematurely exhausting
+    ``burst_limit`` and latching ``gave_up`` during a single normal
+    restart backoff.
+    """
+    config = WorkgroupConfig(
+        actors="myapp.actors:registry",
+        # Backoff spanning several 0.5 s monitor ticks: the respawn task
+        # is provably active while the ticks re-enter the spawn-failure
+        # arm. burst_limit stays at its default of 10.
+        supervisor=SupervisorConfig(shutdown_grace=1.0, backoff_initial=1.5, backoff_max=1.5),
+        workers=[_make_spec(name="w1")],
+    )
+
+    procs: list[FakeProcess] = []
+
+    async def fake_exec(*args: Any, **kwargs: Any) -> FakeProcess:
+        proc = FakeProcess(returncode=None)
+        procs.append(proc)
+        return proc
+
+    config_path = Path("/tmp/fake_respawn_guard.toml")
+    signal_handlers: dict[int, Any] = {}
+    sigterm_registered = asyncio.Event()
+
+    def capture_handler(sig: int, handler: Any) -> None:
+        signal_handlers[sig] = handler
+        if sig == signal.SIGTERM:
+            sigterm_registered.set()
+
+    with (
+        patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
+        patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
+        patch("asyncio.get_running_loop") as mock_loop,
+        structlog.testing.capture_logs() as captured,
+    ):
+        mock_loop.return_value.add_signal_handler = capture_handler
+
+        from taskq.worker.workgroup import run_forever
+
+        def restart_events() -> list[EventDict]:
+            return [e for e in captured if e["event"] == "workgroup.restart_scheduled"]
+
+        def spawn_failures() -> list[EventDict]:
+            return [e for e in restart_events() if e.get("reason") == "spawn_failed"]
+
+        task = asyncio.create_task(run_forever(config_path))
+        try:
+            try:
+                await asyncio.wait_for(sigterm_registered.wait(), timeout=5.0)
+            except TimeoutError:
+                pytest.fail("run_forever did not spawn its child and register handlers within 5.0s")
+
+            # First real crash. Backoff holds the respawn task active for
+            # 1.5 s, so the monitor below ticks through it at least twice.
+            procs[0]._returncode = 1
+            await _wait_until(
+                lambda: len(restart_events()) == 1,
+                "the liveness monitor never scheduled the crashed child's restart",
+            )
+
+            # The replacement spawns once the backoff completes, and the
+            # ticks spent inside the backoff window stayed in the guard:
+            # one schedule, no synthetic spawn_failed, no burst critical.
+            await _wait_until(
+                lambda: len(procs) >= 2,
+                "the delayed replacement never spawned after backoff",
+            )
+            assert len(restart_events()) == 1, (
+                "one crash must emit exactly one workgroup.restart_scheduled"
+            )
+            assert not spawn_failures(), (
+                "monitor ticks during an active respawn must not schedule spawn_failed restarts"
+            )
+            assert not any(e["event"] == "workgroup-burst-limit-exceeded" for e in captured), (
+                "a single normal restart backoff must not exhaust the burst budget"
+            )
+
+            # A later real crash receives the next budgeted restart: the
+            # budget was not consumed and gave_up never latched (a
+            # given-up child is skipped by the monitor entirely).
+            procs[1]._returncode = 1
+            await _wait_until(
+                lambda: len(restart_events()) == 2,
+                "the second crash never received its budgeted restart",
+            )
+            await _wait_until(
+                lambda: len(procs) >= 3,
+                "the second crash's replacement never spawned",
+            )
+            assert all(e.get("reason") == "child_exit" for e in restart_events())
+        finally:
+            signal_handlers[signal.SIGTERM]()
+            try:
+                await asyncio.wait_for(task, timeout=3.0)
+            except TimeoutError:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
 
 
 # ── child-exit events carry the workgroup's identity ───────────────────
