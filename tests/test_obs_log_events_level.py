@@ -95,6 +95,8 @@ _ANOMALY_REPRESENTATIVES = (
     "worker-watchdog-trip",
     "cron-tick-failed",
     "sweep-expired-locks-failed",
+    "batch-prune-aborted",
+    "batch-prune-unavailable",
     # TaskQ's delegated credential-provider teardown failures: WARNING in
     # production, so an operator at `warning` or `off` still sees a provider
     # that failed or hung while the client closed.

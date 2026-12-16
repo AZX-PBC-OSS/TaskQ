@@ -14,7 +14,7 @@ import asyncio
 import math
 import re
 import warnings
-from collections.abc import Collection, Container, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Container, Iterable, Mapping, Sequence
 from contextlib import AbstractAsyncContextManager as AsyncContextManager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
@@ -325,6 +325,12 @@ __all__ = [
 #     O(1) by-key read and delete. A pre-v3 implementation lacks both and
 #     raises AttributeError when called (loud, not silent), so they fold into
 #     the same unreleased v3 contract.
+#     prune_old_batches gained the keyword-only ``drain_gate``,
+#     ``acquire_timeout``, ``statement_timeout_ms``, and ``batch_size``
+#     arguments, the bounded-drain contract the prune loop now relies on.
+#     A v2-era implementation rejects the keywords with a TypeError (loud,
+#     not silent), so this additive expansion folds into the unreleased v3
+#     contract.
 #     BatchMaxPendingExceededError gained the additive ``admitted_rows``
 #     field, the rows the admitted items resolved to in admitted-item order.
 #     ``enqueue_batch`` must populate it. The COPY path (which returns a row
@@ -4473,4 +4479,23 @@ class Backend(Protocol):
     async def prune_old_batches(
         self,
         cutoff: datetime,
-    ) -> int: ...
+        *,
+        drain_gate: Callable[[], bool] | None = None,
+        acquire_timeout: float | None = None,
+        statement_timeout_ms: int | None = None,
+        batch_size: int = DEFAULT_CHUNK_SIZE,
+    ) -> int:
+        """Delete completed batches older than *cutoff* whose members are
+        gone, one bounded batch at a time, and return the total deleted.
+
+        *drain_gate* is called before every batch; a ``False`` return stops
+        the drain, leaves the committed batches committed, and returns the
+        partial total. *acquire_timeout* bounds the pool checkout that
+        carries the drain. *statement_timeout_ms*, when given, arms the
+        server-side statement bound on each self-committing batch.
+        *batch_size* is the largest number of rows one committed batch may
+        delete. An in-memory implementation, which has no pool and no
+        server-side statement bound, honours the gate and accepts the bound
+        arguments for parity.
+        """
+        ...

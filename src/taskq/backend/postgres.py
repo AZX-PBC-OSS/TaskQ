@@ -2742,6 +2742,25 @@ class PostgresBackend:
         async with _bounded_checkout(self._worker_pool, "count_batch_non_terminal") as conn:
             return await _count_batch_non_terminal(conn, self._batch_sql, batch_id)
 
-    async def prune_old_batches(self, cutoff: datetime) -> int:
-        async with _bounded_checkout(self._worker_pool, "prune_old_batches") as conn:
-            return await _prune_old_batches(conn, self._batch_sql, cutoff)
+    async def prune_old_batches(
+        self,
+        cutoff: datetime,
+        *,
+        drain_gate: Callable[[], bool] | None = None,
+        acquire_timeout: float | None = None,
+        statement_timeout_ms: int | None = None,
+        batch_size: int = DEFAULT_CHUNK_SIZE,
+    ) -> int:
+        async with _bounded_checkout(
+            self._worker_pool,
+            "prune_old_batches",
+            acquire_timeout=acquire_timeout,
+        ) as conn:
+            return await _prune_old_batches(
+                conn,
+                self._batch_sql,
+                cutoff,
+                drain_gate=drain_gate,
+                statement_timeout_ms=statement_timeout_ms,
+                batch_size=batch_size,
+            )

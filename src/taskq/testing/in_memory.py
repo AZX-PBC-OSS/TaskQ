@@ -2045,5 +2045,14 @@ class InMemoryBackend:
     async def prune_old_batches(
         self,
         cutoff: datetime,
+        *,
+        drain_gate: Callable[[], bool] | None = None,
+        acquire_timeout: float | None = None,
+        statement_timeout_ms: int | None = None,
+        batch_size: int = DEFAULT_CHUNK_SIZE,
     ) -> int:
-        return _prune_old_batches(self, cutoff)
+        # The timeout and batch-size arguments bound PostgreSQL work this
+        # backend performs in one step already, so they are accepted for
+        # protocol parity and ignored; the drain gate is honoured because
+        # it models a caller's decision, not a database bound.
+        return _prune_old_batches(self, cutoff, drain_gate)

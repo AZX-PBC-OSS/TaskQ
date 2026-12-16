@@ -2106,12 +2106,22 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     own cron fire prunes sooner, and if THIS pod regains leadership its
     next ladder wake resumes the remainder at the (possibly latched)
     reduced tier - instead of the cut silently deferring it to the next
-    scheduled fire, up to 24h away. The cut check cannot race a
-    re-election: no await runs between the gate's last False and the
-    loop's ``leading()`` read, so leadership cannot flip in between; a
-    fully-drained attempt that demotes right after the last batch arms
-    the ladder once, and the retry finds nothing left and stamps the
-    day.
+    scheduled fire, up to 24h away. The attempt snapshots
+    ``LeaderFlag.demotion_count``: a demote-then-reelect gap remains a
+    cut even when the final ``leading()`` read is true. A fully-drained
+    attempt that demotes right after the last batch arms the ladder once,
+    and the retry finds nothing left and stamps the day.
+
+    The batch cleanup that follows the terminal prune obeys the same
+    once-a-day ordering: it receives the drain gate and the derived
+    statement bound, and only a finished attempt stamps the day. A
+    shutdown or demotion cut leaves the day unstamped and starts no
+    further cleanup; a deadline or transient PG abort leaves it
+    unstamped, counts the abort once on the sweep-timeout metric, and
+    arms the ladder; a permanent optional-capability gap (no batch lane,
+    no batch tables yet) is warned and still lets the terminal prune's
+    day complete; anything else re-raises into the loop's backstop, so a
+    real defect hits the guard's fatal cap instead of retrying forever.
     """
     guard = UnexpectedLoopErrorGuard("leader.prune")
     last_pruned_date: date | None = None
@@ -2223,102 +2233,160 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     continue
 
                 attempt_start = time.monotonic()
+                demotion_count = ctx.deps.is_leader.demotion_count
+                batch_count: int | None = None
                 try:
-                    retention_per_status = _build_retention_per_status(ctx.deps.settings)
-                    actor_overrides = await _load_actor_retention_overrides(
-                        conn, schema=ctx.deps.settings.schema_name
-                    )
-                    result = await prune_terminal_jobs(
-                        conn,
-                        retention_per_status=retention_per_status,
-                        archive_retention=ctx.deps.settings.archive_retention_period,
-                        schema=ctx.deps.settings.schema_name,
-                        actor_overrides=actor_overrides if actor_overrides else None,
-                        drain_gate=drain_gate,
-                        statement_timeout_ms=statement_timeout_ms,
-                        sizer=prune_sizer,
-                        workflows_enabled=ctx.deps.settings.workflows_enabled,
-                    )
-                    if not ctx.deps.leading():
-                        # The drain was cut, not exhausted: the gate
-                        # returned False on the demotion boundary (see
-                        # _batch_drain_gate) with prunable rows left. Not
-                        # a done day: the latch stays unstamped and the
-                        # ladder arms, so the remainder is not deferred
-                        # to the next cron fire (up to 24h) if this pod
-                        # regains leadership. No await ran between the
-                        # gate's last False and this read, so a
-                        # re-election cannot have flipped leadership in
-                        # between; a fully-drained attempt that demotes
-                        # right after arms the ladder once, and the
-                        # retry finds nothing left and stamps the day.
-                        # The committed batches stay committed, and no
-                        # further leader-only work runs past the boundary
-                        # (the batch-cleanup delete below is skipped with
-                        # the rest; the retry attempt re-derives it).
+                    try:
+                        retention_per_status = _build_retention_per_status(ctx.deps.settings)
+                        actor_overrides = await _load_actor_retention_overrides(
+                            conn, schema=ctx.deps.settings.schema_name
+                        )
+                        result = await prune_terminal_jobs(
+                            conn,
+                            retention_per_status=retention_per_status,
+                            archive_retention=ctx.deps.settings.archive_retention_period,
+                            schema=ctx.deps.settings.schema_name,
+                            actor_overrides=actor_overrides if actor_overrides else None,
+                            drain_gate=drain_gate,
+                            statement_timeout_ms=statement_timeout_ms,
+                            sizer=prune_sizer,
+                            workflows_enabled=ctx.deps.settings.workflows_enabled,
+                        )
+                    except Exception as exc:
+                        # The failure half of the once-a-day policy: this
+                        # attempt did not prune, so the day is not marked and
+                        # the loop retries on the backoff ladder instead of
+                        # sleeping to tomorrow's fire. Partially-drained
+                        # batches are already committed; the retry resumes the
+                        # remainder at the (possibly latched) reduced tier.
                         retry_backoff = _next_retry_backoff(retry_backoff)
-                        log.warning(
-                            "prune-drain-cut-demotion",
+                        if _is_deadline_family(exc):
+                            record_sweep_timeout("prune")
+                        log.error(
+                            "prune-failed",
                             kind="prune",
-                            worker_id=str(ctx.worker_id),
-                            deleted_so_far=result.total_deleted,
+                            error=repr(exc),
+                            duration_ms=int((time.monotonic() - attempt_start) * 1000),
                             retry_in_secs=retry_backoff,
                         )
-                    else:
-                        last_pruned_date = today_utc
-                        retry_backoff = None
-                        # A fully successful attempt is what resets the
-                        # backstop's streak (the reset-on-success contract,
-                        # worker/_transient.py): a skipped or failed day, even a
-                        # tolerated unexpected one, must not buy the fault more
-                        # time. The demotion-cut day above is such a
-                        # not-done day: the streak is left standing there.
-                        guard.ok()
-                        for status, count in result.by_status.items():
-                            log.info(
-                                "prune-completed",
-                                kind="prune",
-                                status=status,
-                                count=count,
-                                cutoff=result.cutoffs[status].isoformat(),
-                                duration_ms=result.duration_ms,
-                            )
-                        # `cutoffs` carries one entry per terminal status, each
-                        # anchored to the database clock inside
-                        # prune_terminal_jobs, so the widest (most recent) of
-                        # them is the batch cutoff: a batch is prunable once no
-                        # status could still be holding a job for it.
-                        max_cutoff = max(result.cutoffs.values())
+                        continue
+
+                    # `cutoffs` carries one entry per terminal status, each
+                    # anchored to the database clock inside
+                    # prune_terminal_jobs, so the widest (most recent) of
+                    # them is the batch cutoff: a batch is prunable once no
+                    # status could still be holding a job for it.
+                    max_cutoff = max(result.cutoffs.values())
+                    # Skip the batch drain once the terminal drain was cut (see
+                    # the cut handling below): nothing further starts under a
+                    # pod that no longer leads or a worker that is stopping.
+                    if not shutdown.is_set() and ctx.deps.leading():
                         try:
-                            batch_count = await ctx.backend.prune_old_batches(max_cutoff)
-                            if batch_count:
-                                log.info("batches pruned", kind="batch", count=batch_count)
-                        except (
-                            NotImplementedError,
-                            TimeoutError,
-                            asyncpg.PostgresConnectionError,
-                            asyncpg.InterfaceError,
-                            asyncpg.exceptions.UndefinedTableError,
-                            OSError,
-                        ) as exc:
-                            log.warning("batch-prune-failed", kind="batch", error=repr(exc))
-                except Exception as exc:
-                    # The failure half of the once-a-day policy: this
-                    # attempt did not prune, so the day is not marked and
-                    # the loop retries on the backoff ladder instead of
-                    # sleeping to tomorrow's fire. Partially-drained
-                    # batches are already committed; the retry resumes the
-                    # remainder at the (possibly latched) reduced tier.
-                    retry_backoff = _next_retry_backoff(retry_backoff)
-                    if _is_deadline_family(exc):
-                        record_sweep_timeout("prune")
-                    log.error(
-                        "prune-failed",
-                        kind="prune",
-                        error=repr(exc),
-                        duration_ms=int((time.monotonic() - attempt_start) * 1000),
-                        retry_in_secs=retry_backoff,
-                    )
+                            batch_count = await ctx.backend.prune_old_batches(
+                                max_cutoff,
+                                drain_gate=drain_gate,
+                                acquire_timeout=ctx.deps.settings.dispatcher_command_timeout,
+                                statement_timeout_ms=statement_timeout_ms,
+                            )
+                        except (NotImplementedError, asyncpg.exceptions.UndefinedTableError) as exc:
+                            # A capability this deployment does not carry (a
+                            # backend without the batch lane, a schema the
+                            # batch migration has not reached). Permanent, so a
+                            # transient ladder would re-fail identically: keep
+                            # the completed terminal prune's day and name the
+                            # gap loudly instead of spinning.
+                            log.warning(
+                                "batch-prune-unavailable",
+                                kind="batch",
+                                error=repr(exc),
+                            )
+                        except Exception as exc:
+                            if not isinstance(exc, TRANSIENT_PG_ERRORS) and not _is_deadline_family(
+                                exc
+                            ):
+                                # Outside the recognised PG and deadline sets:
+                                # the outer backstop owns the retry rung and the
+                                # consecutive-unexpected-failure budget.
+                                raise
+                            # A PG moment or a deadline abort: the day is not
+                            # done. The committed batches stay committed and the
+                            # retry resumes the remainder; a deadline abort is
+                            # counted on the sweep-timeout metric here, once per
+                            # attempt, rather than also inside the batch drain.
+                            # The predicate also covers a raw transaction_timeout,
+                            # which is not a member of TRANSIENT_PG_ERRORS.
+                            retry_backoff = _next_retry_backoff(retry_backoff)
+                            if _is_deadline_family(exc):
+                                record_sweep_timeout("prune")
+                            log.warning(
+                                "batch-prune-failed",
+                                kind="batch",
+                                error=repr(exc),
+                                retry_in_secs=retry_backoff,
+                            )
+                            continue
+
+                    if (
+                        ctx.deps.is_leader.demotion_count != demotion_count
+                        or shutdown.is_set()
+                        or not ctx.deps.leading()
+                    ):
+                        # The drain was cut, not exhausted: the gate returned
+                        # False on the shutdown or demotion boundary (see
+                        # _batch_drain_gate) with prunable rows left. Not a
+                        # done day: the latch stays unstamped, so a day that
+                        # stopped short is never recorded as complete. A
+                        # demotion also arms the ladder, so the remainder is
+                        # not deferred to the next cron fire (up to 24h) if
+                        # this pod regains leadership. The demotion-count
+                        # fence keeps a demote-then-reelect gap visible after
+                        # the backend's awaited pool release; a fully-drained
+                        # attempt that demotes right after arms the ladder
+                        # once, and the retry finds nothing left and stamps
+                        # the day. The committed batches stay committed, and
+                        # no further leader-only work runs past the boundary.
+                        if shutdown.is_set():
+                            log.info(
+                                "prune-drain-cut-shutdown",
+                                kind="prune",
+                                worker_id=str(ctx.worker_id),
+                                deleted_so_far=result.total_deleted,
+                                batches_pruned=batch_count,
+                            )
+                        else:
+                            retry_backoff = _next_retry_backoff(retry_backoff)
+                            log.warning(
+                                "prune-drain-cut-demotion",
+                                kind="prune",
+                                worker_id=str(ctx.worker_id),
+                                deleted_so_far=result.total_deleted,
+                                batches_pruned=batch_count,
+                                retry_in_secs=retry_backoff,
+                            )
+                        continue
+
+                    # Only a finished attempt stamps the day: every cut and
+                    # every failure above left the latch unstamped, so the
+                    # retry ladder (never tomorrow's cron fire) lands the
+                    # remainder.
+                    last_pruned_date = today_utc
+                    retry_backoff = None
+                    # A fully successful attempt is what resets the backstop's
+                    # streak (the reset-on-success contract,
+                    # worker/_transient.py): a skipped or failed day, even a
+                    # tolerated unexpected one, must not buy the fault more
+                    # time. A cut day above is such a not-done day: the streak
+                    # is left standing there.
+                    guard.ok()
+                    for status, count in result.by_status.items():
+                        log.info(
+                            "prune-completed",
+                            kind="prune",
+                            status=status,
+                            count=count,
+                            cutoff=result.cutoffs[status].isoformat(),
+                            duration_ms=result.duration_ms,
+                        )
                 finally:
                     # The drain's detector-2 registration is attempt-scoped
                     # (the gated-loop pattern, see _batch_drain_gate):

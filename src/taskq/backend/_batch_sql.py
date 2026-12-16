@@ -13,6 +13,7 @@ formatting (defence-in-depth).
 """
 
 import asyncio
+import time
 from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -1029,6 +1030,8 @@ async def prune_old_batches(
     sql: BatchSql,
     cutoff: datetime,
     *,
+    drain_gate: Callable[[], bool] | None = None,
+    statement_timeout_ms: int | None = None,
     batch_size: int = DEFAULT_CHUNK_SIZE,
 ) -> int:
     """Delete completed batches older than *cutoff* that have no remaining
@@ -1043,15 +1046,59 @@ async def prune_old_batches(
     keeps its progress and the next call resumes the remainder. The count
     comes from the statement itself (a COUNT over its RETURNING set), not
     from materialising ids only to count them.
+
+    *drain_gate* is called before every batch, the first included; a
+    ``False`` return stops the drain between batches (committed batches
+    stay committed) and returns the partial total. A stopped drain is
+    deliberately not an error: the caller owns whether the remainder is
+    retried.
+
+    *statement_timeout_ms*, when given, runs each batch inside the shared
+    :func:`taskq.backend._txn_gucs.bounded_batch_gucs` scope
+    (``statement_count=1``), so one committed batch can never outlive the
+    server-side bound whatever the backlog behind it.
+
+    The drain reports its committed row count and duration on every exit
+    path, a partial or aborted drain included: the operator sees how far a
+    stopped prune got, not only whether the final call succeeded.
     """
+    validate_positive("batch_size", batch_size)
+    if statement_timeout_ms is not None:
+        validate_positive("statement_timeout_ms", statement_timeout_ms)
+    started = time.monotonic()
     total = 0
-    while True:
-        count: int = await conn.fetchval(sql.prune_old_batches, cutoff, batch_size)
-        if count == 0:
-            break
-        total += count
-        if count < batch_size:
-            break
+    drained = False
+    failed = False
+    try:
+        while True:
+            if drain_gate is not None and not drain_gate():
+                break
+            if statement_timeout_ms is None:
+                count: int = await conn.fetchval(sql.prune_old_batches, cutoff, batch_size)
+            else:
+                async with bounded_batch_gucs(
+                    conn,
+                    statement_timeout_ms=statement_timeout_ms,
+                    statement_count=1,
+                ):
+                    count = await conn.fetchval(sql.prune_old_batches, cutoff, batch_size)
+            total += count
+            if count < batch_size:
+                drained = True
+                break
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        # A failure summary is an anomaly, not a happy-path completion:
+        # its own event keeps the partial count visible in every event stream.
+        (logger.warning if failed else logger.info)(
+            "batch-prune-aborted" if failed else "batches pruned",
+            kind="batch",
+            rows=total,
+            drained=drained,
+            duration_ms=int((time.monotonic() - started) * 1000),
+        )
     return total
 
 

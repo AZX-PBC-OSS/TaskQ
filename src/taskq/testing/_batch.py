@@ -5,7 +5,7 @@ All 10 batch protocol methods live here as module-level functions taking
 module pattern (``_enqueue.py``, ``_terminal.py``, etc.).
 """
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from dataclasses import replace
 from datetime import datetime
 from typing import TYPE_CHECKING, get_args
@@ -364,7 +364,16 @@ def _create_atomic_batch_row(
 def _prune_old_batches(
     backend: "InMemoryBackend",
     cutoff: datetime,
+    drain_gate: Callable[[], bool] | None = None,
 ) -> int:
+    """Delete completed batches past *cutoff* that have no member job left.
+
+    The in-memory twin of the PostgreSQL drain: *drain_gate* is evaluated
+    once before any deletion, the protocol parity a caller relies on, and a
+    ``False`` return leaves every batch in place.
+    """
+    if drain_gate is not None and not drain_gate():
+        return 0
     to_delete: list[UUID] = []
     batch_ids_with_jobs: set[str] = set()
 

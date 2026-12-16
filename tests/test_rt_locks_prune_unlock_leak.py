@@ -115,10 +115,9 @@ class _PoolAcquireCtx:
 
 
 class _StubBackend:
-    """SweepContext.backend stand-in: the prune loop only calls
-    prune_old_batches, best-effort inside its own except."""
+    """SweepContext.backend stand-in reporting no deleted batch rows."""
 
-    async def prune_old_batches(self, cutoff: object) -> int:
+    async def prune_old_batches(self, cutoff: object, **_bounds: object) -> int:
         return 0
 
 
