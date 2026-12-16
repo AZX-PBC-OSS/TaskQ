@@ -423,9 +423,9 @@ async def test_partition_materialization_bounds_pool_checkout_and_releases_strip
 async def test_partition_heal_bounds_pool_checkout_and_releases_stripe(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An exhausted pool during partition bucket heal must fail with a bounded
-    ``TimeoutError``, preserve the original ``ReservationUnavailable`` denial,
-    and release its reconcile stripe so a peer on the same stripe proceeds."""
+    """An exhausted pool during partition bucket heal must propagate its bounded
+    ``TimeoutError`` as a dependency failure and release its reconcile stripe so
+    a peer on the same stripe proceeds."""
     queue = "bookings"
     registry = RateLimitRegistry()
     _publish(registry, queue, 2)
@@ -529,9 +529,9 @@ async def test_partition_heal_bounds_pool_checkout_and_releases_stripe(
     )
 
     release_heal_timeout.set()
-    with pytest.raises(ReservationUnavailable) as denial:
+    with pytest.raises(TimeoutError) as exc_info:
         await asyncio.wait_for(task_a, timeout=2.0)
-    assert denial.value.bucket_name == bucket_a
+    assert isinstance(exc_info.value, _RATE_LIMIT_DEPENDENCY_EXCEPTIONS)
 
     handles_b = await asyncio.wait_for(task_b, timeout=2.0)
     assert len(handles_b) == 1

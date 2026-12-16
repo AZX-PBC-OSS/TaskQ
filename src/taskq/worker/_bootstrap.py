@@ -2307,7 +2307,10 @@ async def _sync_rate_limit_buckets(
     try:
         await asyncio.wait_for(
             ratelimit_api.sync_rate_limit_buckets(
-                rl_registry, deps.worker_pool, schema=settings.schema_name
+                rl_registry,
+                deps.worker_pool,
+                schema=settings.schema_name,
+                acquire_timeout=budget,
             ),
             timeout=budget,
         )

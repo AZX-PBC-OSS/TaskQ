@@ -212,7 +212,7 @@ class _RecordingPool:
     def __init__(self, conn: _RecordingPgConn) -> None:
         self._conn = conn
 
-    def acquire(self) -> _PoolAcquire:
+    def acquire(self, *, timeout: float | None = None) -> _PoolAcquire:
         return _PoolAcquire(self._conn)
 
 

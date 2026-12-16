@@ -129,7 +129,7 @@ class _DeadPgPool:
     def __init__(self, error: Exception) -> None:
         self._error = error
 
-    def acquire(self) -> _DeadPgAcquireCtx:
+    def acquire(self, *, timeout: float | None = None) -> _DeadPgAcquireCtx:
         return _DeadPgAcquireCtx(self._error)
 
 

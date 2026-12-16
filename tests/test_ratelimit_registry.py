@@ -434,12 +434,18 @@ class _FakeAcquireCtx:
 class _FakePool:
     """Pool double for the typed-boundary arm: the schema validation must
     raise before any statement reaches the connection, so this double
-    answers nothing and no SQL ever flows through it."""
+    answers nothing and no SQL ever flows through it.
+
+    It records the checkout bound so the sync entry point's forwarding is
+    observable without a database.
+    """
 
     def __init__(self) -> None:
         self.conn = _FakeConn()
+        self.acquire_timeouts: list[float | None] = []
 
-    def acquire(self) -> _FakeAcquireCtx:
+    def acquire(self, *, timeout: float | None = None) -> _FakeAcquireCtx:
+        self.acquire_timeouts.append(timeout)
         return _FakeAcquireCtx(self.conn)
 
 
@@ -451,6 +457,35 @@ async def test_sync_rate_limit_buckets_invalid_schema_raises() -> None:
 
     with pytest.raises(ValueError, match="invalid schema identifier"):
         await sync_rate_limit_buckets(reg, pool, schema="not valid; drop table")
+
+
+async def test_sync_rate_limit_buckets_forwards_the_checkout_bound() -> None:
+    """Every startup publish checkout carries the caller's budget, so a
+    saturated pool surfaces as a ``TimeoutError`` under the boot's
+    ``rate_limit_sync_failure_policy`` instead of parking startup."""
+    reg = RateLimitRegistry()
+    reg.register(
+        TokenBucket("bounded-sync", capacity=5.0, refill_per_second=1.0, backend="postgres")
+    )
+    pool = _FakePool()
+
+    await sync_rate_limit_buckets(reg, pool, schema="taskq_test", acquire_timeout=1.5)  # type: ignore[arg-type]  # Why: duck-typed pool stub
+
+    assert pool.acquire_timeouts == [1.5]
+
+
+async def test_sync_rate_limit_buckets_without_a_budget_stays_unbounded() -> None:
+    """The public helper preserves asyncpg's unbounded default when no
+    budget is supplied; only the production caller's settings bound it."""
+    reg = RateLimitRegistry()
+    reg.register(
+        TokenBucket("unbounded-sync", capacity=5.0, refill_per_second=1.0, backend="postgres")
+    )
+    pool = _FakePool()
+
+    await sync_rate_limit_buckets(reg, pool, schema="taskq_test")  # type: ignore[arg-type]  # Why: duck-typed pool stub
+
+    assert pool.acquire_timeouts == [None]
 
 
 def test_rate_limit_config_diff_reports_real_token_bucket_fields() -> None:

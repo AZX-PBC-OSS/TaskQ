@@ -148,11 +148,21 @@ async def test_publish_failure_row_created_by_acquire_is_still_reclaimed(
         real_upsert = registry_mod._upsert_rate_limit_bucket_row  # pyright: ignore[reportPrivateUsage]  # Why: reaching the module-level publish seam to inject one transient failure, the exact blip the best-effort guard exists for.
         publish_attempts = {"n": 0}
 
-        async def _failing_first(pool_: asyncpg.Pool, schema_: str, name_: str, kind_: str) -> None:
+        async def _failing_first(
+            pool_: asyncpg.Pool,
+            schema_: str,
+            name_: str,
+            kind_: str,
+            *,
+            keyed: bool = False,
+            acquire_timeout: float | None = None,
+        ) -> None:
             if publish_attempts["n"] == 0:
                 publish_attempts["n"] += 1
                 raise asyncpg.PostgresConnectionError("transient publish outage")
-            await real_upsert(pool_, schema_, name_, kind_)
+            await real_upsert(
+                pool_, schema_, name_, kind_, keyed=keyed, acquire_timeout=acquire_timeout
+            )
 
         monkeypatch.setattr(registry_mod, "_upsert_rate_limit_bucket_row", _failing_first)
 

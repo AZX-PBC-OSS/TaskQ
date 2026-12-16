@@ -130,6 +130,7 @@ from taskq.obs import (
     update_keyed_reclaim_pending,
 )
 from taskq.ratelimit._dependency_guards import is_rate_limit_dependency_exception
+from taskq.ratelimit._lock_budget import resolve_pool_checkout_timeout
 from taskq.ratelimit._redis_utils import ActiveAcquireBackend, active_acquire_backend
 from taskq.ratelimit.composition import (
     AcquiredResource,
@@ -286,11 +287,6 @@ cap and evictions are vetoed (the fail-closed bound) until the drain
 catches up. The lever for a faster drain is this batch size, not the
 sweep cadence.
 """
-
-
-def _default_acquire_timeout(settings: "WorkerSettings | None") -> float | None:
-    """Return the pool-checkout timeout for reservation admission and materialization."""
-    return settings.dispatcher_command_timeout if settings is not None else None
 
 
 def queue_concurrency_reservation_name(queue: str) -> str:
@@ -1736,6 +1732,7 @@ class RateLimitRegistry:
         *,
         settings: "WorkerSettings | None",
         pg_pool: "asyncpg.Pool | None" = None,
+        acquire_timeout: float | None = None,
     ) -> list[str]:
         """Materialize the workflow rows' fork-stamped keyed rate-limit
         names (``"base:key"``) against the declared refs, registering
@@ -1744,7 +1741,11 @@ class RateLimitRegistry:
         eviction the payload-derived path
         (:meth:`_resolve_rate_limit_name`) runs. Returns the names that
         resolve to no declared ref (or carry a malformed key) — the
-        caller's unknown-bucket arm owns them."""
+        caller's unknown-bucket arm owns them.
+
+        *acquire_timeout* bounds each best-effort metadata checkout, defaulting
+        to ``settings.dispatcher_command_timeout`` when settings are supplied.
+        """
         unresolved: list[str] = []
         for name in names:
             if self.has_rate_limit(name):
@@ -1758,7 +1759,7 @@ class RateLimitRegistry:
                 unresolved.append(name)
                 continue
             await self._materialize_keyed_rate_limit(
-                rl_ref, key, settings=settings, pg_pool=pg_pool
+                rl_ref, key, settings=settings, pg_pool=pg_pool, acquire_timeout=acquire_timeout
             )
         return unresolved
 
@@ -1774,7 +1775,9 @@ class RateLimitRegistry:
         the concrete reservation materializes with its ``ensure_slots``
         pass (the acquire precondition: a freshly registered
         reservation without slot rows denies every acquire forever)."""
-        timeout = _default_acquire_timeout(settings) if acquire_timeout is None else acquire_timeout
+        timeout = (
+            resolve_pool_checkout_timeout(settings) if acquire_timeout is None else acquire_timeout
+        )
         unresolved: list[str] = []
         for name in names:
             if self.has_reservation(name):
@@ -2282,6 +2285,7 @@ class RateLimitRegistry:
         *,
         settings: "WorkerSettings | None",
         pg_pool: "asyncpg.Pool | None" = None,
+        acquire_timeout: float | None = None,
     ) -> tuple[str, float]:
         """Resolve *ref* to its concrete registry name and per-job token cost.
 
@@ -2358,7 +2362,7 @@ class RateLimitRegistry:
         cost = ref.cost_for(model)
         key = self._key_for_model(ref, model)
         name = await self._materialize_keyed_rate_limit(
-            ref, key, settings=settings, pg_pool=pg_pool
+            ref, key, settings=settings, pg_pool=pg_pool, acquire_timeout=acquire_timeout
         )
         return name, cost
 
@@ -2369,6 +2373,7 @@ class RateLimitRegistry:
         *,
         settings: "WorkerSettings | None",
         pg_pool: "asyncpg.Pool | None" = None,
+        acquire_timeout: float | None = None,
     ) -> str:
         """The concrete registry name for *ref*.
 
@@ -2377,7 +2382,7 @@ class RateLimitRegistry:
         the per-job cost is evaluated once against the validated payload.
         """
         name, _cost = await self._resolve_rate_limit_charge(
-            ref, payload, settings=settings, pg_pool=pg_pool
+            ref, payload, settings=settings, pg_pool=pg_pool, acquire_timeout=acquire_timeout
         )
         return name
 
@@ -2388,6 +2393,7 @@ class RateLimitRegistry:
         *,
         settings: "WorkerSettings | None",
         pg_pool: "asyncpg.Pool | None" = None,
+        acquire_timeout: float | None = None,
     ) -> str:
         """The concrete token bucket's materialization arms — the
         payload-derived path's and the fork-stamped concrete-name path's
@@ -2396,6 +2402,9 @@ class RateLimitRegistry:
         the recency refresh on reuse. ``key`` arrives already
         validated."""
         concrete_name = f"{ref.base_name}:{key}"
+        timeout = (
+            resolve_pool_checkout_timeout(settings) if acquire_timeout is None else acquire_timeout
+        )
         # The cap bounds keyed-materialized growth. It must not fire when
         # the concrete name already exists, neither for a tracked keyed
         # entry (recency refresh grows nothing) nor for a statically
@@ -2457,6 +2466,7 @@ class RateLimitRegistry:
                         concrete_name,
                         "token_bucket",
                         keyed=new_bucket.keyed,
+                        acquire_timeout=timeout,
                     )
                 except Exception:
                     logger.warning(
@@ -2525,6 +2535,7 @@ class RateLimitRegistry:
                         concrete_name,
                         "token_bucket",
                         keyed=existing.keyed,
+                        acquire_timeout=timeout,
                     )
                 except Exception:
                     logger.warning(
@@ -2640,7 +2651,7 @@ class RateLimitRegistry:
         # lazily by a cancellation settlement or the rollback below, never
         # here, so successful acquisitions consume none of it.
         budget = _CleanupBudget(budget=_CANCELLATION_CLEANUP_TIMEOUT_SECS)
-        acquire_timeout = _default_acquire_timeout(settings)
+        acquire_timeout = resolve_pool_checkout_timeout(settings)
         try:
             for res_ref in res_seq:
                 res_name = await self._resolve_reservation_name(
@@ -2697,7 +2708,11 @@ class RateLimitRegistry:
 
             for rl_ref in rl_seq:
                 rl_name, cost = await self._resolve_rate_limit_charge(
-                    rl_ref, payload, settings=settings, pg_pool=pg_pool
+                    rl_ref,
+                    payload,
+                    settings=settings,
+                    pg_pool=pg_pool,
+                    acquire_timeout=acquire_timeout,
                 )
                 rl = self._rate_limits[rl_name]
                 if isinstance(rl, TokenBucket):
@@ -2839,7 +2854,8 @@ class RateLimitRegistry:
         outcome a budget cleared between dispatch's snapshot and this call has.
         Every other denial re-raises unchanged: static reservations never reach
         the probe, and the busy case (rows present, all held) is ordinary
-        contention.
+        contention. A pool-checkout ``TimeoutError`` from the probe or restore
+        propagates as the store dependency failure, not as that contention.
         """
         try:
             return await reservation.acquire(job_id, worker_id, pg_pool, timeout=acquire_timeout)
@@ -2866,11 +2882,12 @@ class RateLimitRegistry:
         retry the acquire once, ``RETIRED`` when a queue partition's stored
         budget is gone (so the bucket is drained where rows remain, dropped, and
         the job proceeds without it), and ``DENY`` when the denial stands. A
-        heal FAILURE never raises, it is recorded (its own failure counter, an
-        AVAILABILITY signal distinct from the drain's storage counter, plus a
-        window-gated warning) and the original ``ReservationUnavailable``
-        propagates from the caller; a cancellation (``BaseException``) is not a
-        heal outcome and propagates unchanged.
+        non-timeout heal FAILURE never raises, it is recorded (its own failure
+        counter, an AVAILABILITY signal distinct from the drain's storage
+        counter, plus a window-gated warning) and the original
+        ``ReservationUnavailable`` propagates from the caller. ``TimeoutError``
+        and cancellation are not heal outcomes: both propagate unchanged so the
+        caller's dependency-failure and cancellation policies retain control.
 
         ``DENY`` cases, in evaluation order:
 
@@ -2889,9 +2906,9 @@ class RateLimitRegistry:
           probe-per-denial stampede the window exists to prevent;
         - the probe found rows, ordinary contention; the window stamp
           STANDS (this is the cost the window exists to bound);
-        - the probe, the re-read, or the restore raised, the stamp is rolled
-          back so the next denial retries the heal, the failure is
-          counted (every attempt, metrics aggregate), and the denial
+        - the probe, the re-read, or the restore raised a non-timeout failure,
+          the stamp is rolled back so the next denial retries the heal, the
+          failure is counted (every attempt, metrics aggregate), and the denial
           propagates. The failure WARNING is gated to one per bucket per
           heal window by its own stamp: a busy bucket with a broken
           probe denies on every acquisition, and a warning line per
@@ -2936,6 +2953,9 @@ class RateLimitRegistry:
             else:
                 await reservation.ensure_slots(pg_pool, timeout=acquire_timeout)
                 verdict = _ReservationHeal.RETRY
+        except TimeoutError:
+            self._keyed_reservation_heal_attempted.pop(name, None)
+            raise
         except Exception as exc:
             self._keyed_reservation_heal_attempted.pop(name, None)
             record_reservation_reclaim_heal_failure(type(exc).__name__)
@@ -3973,6 +3993,7 @@ async def _upsert_rate_limit_bucket_row(
     kind: str,
     *,
     keyed: bool = False,
+    acquire_timeout: float | None = None,
 ) -> None:
     """Insert one ``rate_limit_buckets`` row (idempotent).
 
@@ -3990,6 +4011,11 @@ async def _upsert_rate_limit_bucket_row(
      horizon starts ticking at publish time), so a keyed bucket that is
      published but never acquired is still reclaimable after the horizon
     , the acquire path's own stamps take over from the first acquire.
+
+    *acquire_timeout* bounds the pool checkout, so a saturated pool
+    surfaces as ``TimeoutError`` to the existing caller policy (the keyed
+    path warns and continues, startup sync applies
+    ``rate_limit_sync_failure_policy``) instead of parking it.
     """
     require_schema(schema)
 
@@ -3998,7 +4024,7 @@ async def _upsert_rate_limit_bucket_row(
         f"VALUES ($1, $2, '{{}}'::jsonb, clock_timestamp(), $3, clock_timestamp()) "
         f"ON CONFLICT (bucket_name) DO NOTHING"
     )
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         await conn.execute(upsert_sql, name, kind, keyed)
 
 
@@ -4007,6 +4033,7 @@ async def sync_rate_limit_buckets(
     pool: "asyncpg.Pool",
     *,
     schema: str = "taskq",
+    acquire_timeout: float | None = None,
 ) -> None:
     """Publish every registered rate limit to ``rate_limit_buckets``.
 
@@ -4017,9 +4044,15 @@ async def sync_rate_limit_buckets(
     acquisition path, see
     :meth:`RateLimitRegistry._resolve_rate_limit_name`.
 
-    Uses ``ON CONFLICT DO NOTHING`` so concurrent workers and restarts
-    are idempotent.  Only PG-backed primitives are written; memory-only
-    and log-style sliding windows (which have no PG backend) are skipped.
+    Uses ``ON CONFLICT DO NOTHING`` so concurrent workers and restarts are
+    idempotent. Every token bucket and GCRA sliding window is published for
+    admin discovery, including Redis and memory backends. Log-style sliding
+    windows are skipped because their entries live in
+    ``rate_limit_window_entries`` rather than ``rate_limit_buckets``.
+
+    *acquire_timeout* bounds each pool checkout. ``None`` preserves asyncpg's
+    unbounded default for embedders that manage their own bound; worker startup
+    supplies ``settings.dispatcher_command_timeout``.
     """
     require_schema(schema)
 
@@ -4032,7 +4065,9 @@ async def sync_rate_limit_buckets(
             else:
                 continue
 
-        await _upsert_rate_limit_bucket_row(pool, schema, name, kind)
+        await _upsert_rate_limit_bucket_row(
+            pool, schema, name, kind, acquire_timeout=acquire_timeout
+        )
 
         logger.debug(
             "rl-bucket-synced",

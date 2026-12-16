@@ -146,6 +146,13 @@ from tests._loop_control import (
     _call_owner,  # pyright: ignore[reportPrivateUsage]  # Why: the ownership stamp the drain reads lives with the task factory that writes it.
 )
 
+# The rate-limit admission counters are module-level instruments; these
+# readers isolate one per test, shared by every suite that asserts them.
+from tests._ratelimit_metrics import (  # noqa: F401  # Why: fixture registration.
+    acquire_dependency_failures_reader,  # pyright: ignore[reportUnusedImport]
+    refund_failures_reader,  # pyright: ignore[reportUnusedImport]
+)
+
 # The template-database suites share one run-scoped harness plus the
 # disposable container their role tests administer; they register here so each
 # behaviour module asserts against the same harness instead of redefining it.

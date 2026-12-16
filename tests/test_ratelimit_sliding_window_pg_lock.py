@@ -189,7 +189,7 @@ class _FakePgPool:
     def __init__(self, conn: _ContendedFakeConn) -> None:
         self._conn = conn
 
-    def acquire(self) -> _FakeAcquireCtx:
+    def acquire(self, *, timeout: float | None = None) -> _FakeAcquireCtx:
         return _FakeAcquireCtx(self._conn)
 
 

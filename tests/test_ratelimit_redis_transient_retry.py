@@ -145,7 +145,7 @@ class _DuckPgConn:
 
 
 class _DuckPgPool:
-    def acquire(self) -> _DuckPgConn:
+    def acquire(self, *, timeout: float | None = None) -> _DuckPgConn:
         return _DuckPgConn()
 
 

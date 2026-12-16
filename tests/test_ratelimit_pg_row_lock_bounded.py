@@ -34,6 +34,11 @@ transaction committable, and the backstop outside both.
 The unit tests drive the acquires through fake pools that model the
 stuck row lock deterministically; the integration tests pin the same
 contract against real Postgres (row locks are server state).
+
+The checkout that PRECEDES the statement is bounded too
+(``dispatcher_command_timeout``): a saturated pool raises ``TimeoutError``
+into the caller's dependency-failure handler instead of parking the
+dispatch (``TestSlidingWindowPoolCheckoutIsBounded``).
 """
 
 import asyncio
@@ -46,7 +51,7 @@ import asyncpg
 import pytest
 import structlog.testing
 
-from taskq._ids import new_base62
+from taskq._ids import new_base62, new_uuid
 from taskq.connections import (
     ADMISSION_LOCK_BUDGET_FIELDS,
     lock_budget_command_timeout_secs,
@@ -60,11 +65,18 @@ from taskq.ratelimit._lock_budget import (
 from taskq.ratelimit._sliding_window_pg import (
     DEFAULT_SLIDING_WINDOW_LOCK_TIMEOUT_MS,
     _acquire_pg_gcra,
+    _acquire_pg_log,
 )
 from taskq.ratelimit.token_bucket import DEFAULT_TOKEN_BUCKET_LOCK_TIMEOUT_MS
 from taskq.settings import WorkerSettings
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.deps import open_worker_deps
+from tests._ratelimit_pool_doubles import (
+    LyingRedisClient,
+    RecordingCheckoutPool,
+    StarvableCheckoutPool,
+)
+from tests._virtual_clock import run_virtual
 
 
 def _fake_settings() -> WorkerSettings:
@@ -199,8 +211,10 @@ class _FakeAcquireCtx:
 class _FakePgPool:
     def __init__(self, conn: _RowLockFakeConn) -> None:
         self._conn = conn
+        self.acquire_timeouts: list[float | None] = []
 
-    def acquire(self) -> _FakeAcquireCtx:
+    def acquire(self, *, timeout: float | None = None) -> _FakeAcquireCtx:
+        self.acquire_timeouts.append(timeout)
         return _FakeAcquireCtx(self._conn)
 
 
@@ -576,6 +590,194 @@ class TestTokenBucketRefundRowLockBoundedWaitUnit:
         assert not any("UPDATE" in s for s in conn.executed_sql), (
             "a backstopped refund must not write state - it raised instead"
         )
+
+
+# ── Bounded pool checkout: the operator budget reaches the driver ───────
+#
+# The wait BEFORE the row lock is bounded too: a saturated pool must raise
+# ``TimeoutError`` into the caller's dependency-failure handler instead of
+# parking the dispatch. ``tests._ratelimit_pool_doubles`` models the driver's
+# contract and records the bound each caller passed.
+
+
+class _GrantConn:
+    """Conn double answering a granted sliding-window admission statement,
+    the shape whose fused statement lands (log) or whose upsert returns the
+    advanced TAT (GCRA)."""
+
+    def transaction(self) -> _NullSavepoint:
+        return _NullSavepoint(None)  # type: ignore[arg-type]  # Why: the stand-in ignores its conn argument
+
+    async def fetchval(self, sql: str, *params: object) -> object:
+        assert "pg_try_advisory_xact_lock" in sql, sql
+        return True
+
+    async def fetchrow(self, sql: str, *params: object) -> object:
+        if "WITH pruned AS" in sql:
+            return {"inserted": True, "count_in_window": 0, "oldest_ts": None, "server_now": None}
+        return {"new_tat": 1000.25, "now_s": 1000.0}
+
+    async def execute(self, sql: str, *params: object) -> str:
+        return "OK"
+
+
+class _NoRowConn:
+    """Conn double whose fused statement returns no row, so the caller's
+    no-row / kind follow-up read on a fresh checkout runs."""
+
+    def __init__(self, kind: str) -> None:
+        self._kind = kind
+
+    def transaction(self) -> _NullSavepoint:
+        return _NullSavepoint(None)  # type: ignore[arg-type]  # Why: the stand-in ignores its conn argument
+
+    async def fetchval(self, sql: str, *params: object) -> object:
+        assert "pg_try_advisory_xact_lock" in sql, sql
+        return True
+
+    async def fetchrow(self, sql: str, *params: object) -> object:
+        if "ON CONFLICT (bucket_name) DO UPDATE" in sql:
+            return None
+        if "tat" in sql:
+            return {"kind": self._kind, "tat": "1000.0", "now_s": 1000.0}
+        return {"kind": self._kind}
+
+    async def execute(self, sql: str, *params: object) -> str:
+        return "OK"
+
+
+def _budgeted_settings(budget: float) -> WorkerSettings:
+    """The fake settings at an explicit checkout budget.
+
+    The assignment skips the ``ge=1.0`` operator floor so the virtual-clock
+    scenario stays small; the acquire only reads the number, which is a valid
+    asyncpg budget at any positive value.
+    """
+    settings = _fake_settings()
+    settings.dispatcher_command_timeout = budget
+    return settings
+
+
+class TestSlidingWindowPoolCheckoutIsBounded:
+    """Every sliding-window admission checkout carries the operator budget.
+
+    The token-bucket twin lives with its primitive in
+    ``tests/test_ratelimit_token_bucket.py``.
+    """
+
+    async def test_log_acquire_bounds_its_pool_checkout(self) -> None:
+        """The log-style acquire's single checkout carries the operator's
+        ``dispatcher_command_timeout``."""
+        budget = _fake_settings().dispatcher_command_timeout
+        pool = RecordingCheckoutPool(_GrantConn())
+        sw = SlidingWindow(
+            name="checkout_log",
+            limit=5,
+            window=timedelta(seconds=60),
+            backend="postgres",
+            style="log",
+        )
+
+        decision = await _acquire_pg_log(sw, pool, _fake_settings(), new_uuid())  # type: ignore[arg-type]  # Why: duck-typed pool stand-in
+
+        assert decision.allowed is True
+        assert pool.acquire_timeouts == [budget]
+
+    async def test_gcra_acquire_bounds_grant_and_denial_checkouts(self) -> None:
+        """The GCRA acquire's grant checkout and its denial follow-up read
+        both carry the operator's ``dispatcher_command_timeout``."""
+        budget = _fake_settings().dispatcher_command_timeout
+        window = timedelta(seconds=60)
+
+        granted_pool = RecordingCheckoutPool(_GrantConn())
+        granted = await _acquire_pg_gcra(
+            SlidingWindow(
+                name="checkout_gcra", limit=5, window=window, backend="postgres", style="gcra"
+            ),
+            granted_pool,  # type: ignore[arg-type]  # Why: duck-typed pool stand-in
+            _fake_settings(),
+        )
+        assert granted.allowed is True
+        assert granted_pool.acquire_timeouts == [budget]
+
+        denied_pool = RecordingCheckoutPool(_NoRowConn("gcra"))
+        denied = await _acquire_pg_gcra(
+            SlidingWindow(
+                name="checkout_gcra_denied",
+                limit=5,
+                window=window,
+                backend="postgres",
+                style="gcra",
+            ),
+            denied_pool,  # type: ignore[arg-type]  # Why: duck-typed pool stand-in
+            _fake_settings(),
+        )
+        assert denied.allowed is False
+        assert denied_pool.acquire_timeouts == [budget, budget]
+
+    @pytest.mark.parametrize("style", ["log", "gcra"])
+    def test_starved_pool_checkout_is_bounded(self, style: str) -> None:
+        """A saturated pool raises ``TimeoutError`` at the configured budget
+        instead of parking the dispatch: the dependency signal the consumer
+        and the workflow gate already handle."""
+
+        async def scenario() -> None:
+            budget = 0.05
+            pool = StarvableCheckoutPool()
+            window = timedelta(seconds=60)
+            settings = _budgeted_settings(budget)
+
+            if style == "log":
+                sw = SlidingWindow(
+                    name="starved_log", limit=5, window=window, backend="postgres", style="log"
+                )
+                call = _acquire_pg_log(sw, pool, settings, new_uuid())  # type: ignore[arg-type]  # Why: duck-typed pool stand-in
+            else:
+                sw = SlidingWindow(
+                    name="starved_gcra", limit=5, window=window, backend="postgres", style="gcra"
+                )
+                call = _acquire_pg_gcra(sw, pool, settings)  # type: ignore[arg-type]  # Why: duck-typed pool stand-in
+
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+            with pytest.raises(TimeoutError):
+                await call
+
+            assert loop.time() - started == pytest.approx(budget)
+            assert pool.acquire_timeouts == [budget]
+
+        run_virtual(scenario)
+
+    @pytest.mark.parametrize("style", ["log", "gcra"])
+    def test_redis_fallback_pool_checkout_is_bounded(self, style: str) -> None:
+        """A Redis outage funnels admission to the PG fallback; that checkout
+        carries the same operator budget instead of hanging on a saturated
+        pool."""
+
+        async def scenario() -> None:
+            budget = 0.05
+            pool = StarvableCheckoutPool()
+            sw = SlidingWindow(
+                name=f"fallback_bounded_{style}",
+                limit=5,
+                window=timedelta(seconds=60),
+                backend="redis",
+                style=style,  # type: ignore[arg-type]  # Why: parametrized over the two real style literals
+            )
+            loop = asyncio.get_running_loop()
+            started = loop.time()
+
+            with pytest.raises(TimeoutError):
+                await sw.acquire(
+                    redis_client=LyingRedisClient(),  # type: ignore[arg-type]  # Why: duck-typed redis stand-in
+                    pg_pool=pool,  # type: ignore[arg-type]  # Why: duck-typed pool stand-in
+                    settings=_budgeted_settings(budget),
+                )
+
+            assert loop.time() - started == pytest.approx(budget)
+            assert pool.acquire_timeouts == [budget]
+
+        run_virtual(scenario)
 
 
 # ── Integration: real Postgres ──────────────────────────────────────────

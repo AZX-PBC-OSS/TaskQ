@@ -807,8 +807,10 @@ class _FakeAcquireCtx:
 class _FakePgPool:
     def __init__(self, fetchrow_returns: list[object]) -> None:
         self._conn = _FakeConn(fetchrow_returns)
+        self.acquire_timeouts: list[float | None] = []
 
-    def acquire(self) -> _FakeAcquireCtx:
+    def acquire(self, *, timeout: float | None = None) -> _FakeAcquireCtx:
+        self.acquire_timeouts.append(timeout)
         return _FakeAcquireCtx(self._conn)
 
 

@@ -6,10 +6,11 @@ keyed rate limits, ``evict_idle_keyed_rate_limits``, and hardening guards (bad
 ``key_fn`` outputs, key length/character validation, ``max_keyed_rate_limits`` cap).
 Mirrors the in-memory (``FakeClock``-backed ``TokenBucket``) conventions of
 ``tests/test_ratelimit_keyed_refs.py`` and ``tests/test_ratelimit_composition.py`` - no
-Redis or PG instance required, so every call passes ``redis_client=None`` and
-``pg_pool=None``. The Redis-backed concurrency atomicity test at the bottom is marked
-``integration``/``redis`` and uses the ``redis_url`` fixture from
-``tests/test_ratelimit_token_bucket_redis.py``.
+Redis or PG instance required, so acquisition calls pass ``redis_client=None`` and
+``pg_pool=None`` while the metadata-publish arms use the recording pool double
+from ``tests._ratelimit_pool_doubles``. The Redis-backed concurrency atomicity test
+at the bottom is marked ``integration``/``redis`` and uses the ``redis_url`` fixture
+from ``tests/test_ratelimit_token_bucket_redis.py``.
 """
 
 import asyncio
@@ -24,12 +25,14 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from taskq._ids import new_base62, new_uuid
 from taskq.backend.clock import SystemClock
+from taskq.constants import DEFAULT_DISPATCHER_COMMAND_TIMEOUT
 from taskq.exceptions import PayloadValidationError, ReservationUnavailable
 from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.token_bucket import TokenBucket
 from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
+from tests._ratelimit_pool_doubles import RecordingCheckoutPool
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 
@@ -506,7 +509,7 @@ async def test_resolve_keyed_ref_pg_publish_failure_is_best_effort() -> None:
     class _BoomPool:
         """asyncpg.Pool stub whose conn.execute always raises."""
 
-        def acquire(self) -> object:
+        def acquire(self, *, timeout: float | None = None) -> object:
             class _Ctx:
                 async def __aenter__(self) -> "_Ctx":
                     return self
@@ -535,6 +538,117 @@ async def test_resolve_keyed_ref_pg_publish_failure_is_best_effort() -> None:
     assert name in reg.rate_limits
     # …and the failure was logged as a warning, not swallowed silently.
     assert any(e.get("event") == "keyed-rate-limit-bucket-publish-failed" for e in captured)
+
+
+class _PublishConn:
+    """Connection double accepting the idempotent publish statement."""
+
+    async def execute(self, *args: object) -> str:
+        return "INSERT 0 0"
+
+
+async def test_keyed_publish_bounds_its_checkout_and_warns_without_failing_admission() -> None:
+    """The admin-UI metadata publish bounds its checkout at the operator's
+    ``dispatcher_command_timeout``; a lapsed checkout keeps the existing
+    warn-and-continue policy so a healthy keyed limit still admits."""
+    reg = RateLimitRegistry()
+    ref = KeyedRateLimitRef.typed(
+        _DefaultPayload,
+        base_name="bounded-publish",
+        key_fn=_default_key_fn,
+        capacity=10.0,
+        refill_per_second=1.0,
+        backend="memory",
+    )
+    settings = _hardening_settings()
+    settings.dispatcher_command_timeout = 1.25
+    pool = RecordingCheckoutPool(times_out=True)
+    clock = FakeClock(_START)
+
+    with structlog.testing.capture_logs() as captured:
+        acquired = await reg.acquire_for_actor(
+            rate_limits=[ref],
+            reservations=[],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            payload=_DefaultPayload(tenant_id="acme"),
+            settings=settings,
+            pg_pool=pool,  # type: ignore[arg-type]  # Why: duck-typed pool stub
+            clock=clock,
+        )
+
+    name = "bounded-publish:acme"
+    assert [handle.name for handle in acquired] == [name]
+    assert reg.has_rate_limit(name), "metadata publication must never fail admission"
+    assert (await reg.peek(name, clock=clock)).tokens_remaining == 9.0
+    assert pool.acquire_timeouts == [1.25]
+    warnings = [e for e in captured if e.get("event") == "keyed-rate-limit-bucket-publish-failed"]
+    assert len(warnings) == 1
+    assert warnings[0]["bucket_name"] == name
+    assert reg._keyed_rate_limit_row_schemas == {name: "taskq"}, (  # pyright: ignore[reportPrivateUsage]  # Why: the capture is the reclaim-drain contract under test
+        "the reclaim capture rides the resolution, not the publish's outcome"
+    )
+
+
+async def test_keyed_publish_on_first_pool_bearing_reuse_bounds_its_checkout() -> None:
+    """A bucket materialized without a pool publishes on its first pool-bearing
+    reuse; that distinct arm carries the same bound and stays best-effort."""
+    reg = RateLimitRegistry()
+    ref = _rate_limit_ref(base_name="bounded-reuse-publish")
+    settings = _hardening_settings()
+    settings.dispatcher_command_timeout = 0.75
+    name = await reg._resolve_rate_limit_name(  # pyright: ignore[reportPrivateUsage]
+        ref,
+        payload=_DefaultPayload(tenant_id="acme"),
+        settings=settings,
+        pg_pool=None,
+    )
+    pool = RecordingCheckoutPool(times_out=True)
+
+    with structlog.testing.capture_logs() as captured:
+        reused = await reg._resolve_rate_limit_name(  # pyright: ignore[reportPrivateUsage]
+            ref,
+            payload=_DefaultPayload(tenant_id="acme"),
+            settings=settings,
+            pg_pool=pool,  # type: ignore[arg-type]  # Why: duck-typed pool stub
+        )
+
+    assert reused == name
+    assert pool.acquire_timeouts == [0.75]
+    warnings = [e for e in captured if e.get("event") == "keyed-rate-limit-bucket-publish-failed"]
+    assert len(warnings) == 1
+    assert warnings[0]["bucket_name"] == name
+    assert reg._keyed_rate_limit_row_schemas == {name: "taskq"}  # pyright: ignore[reportPrivateUsage]  # Why: the capture is the reclaim-drain contract under test
+
+
+@pytest.mark.parametrize(
+    ("explicit_timeout", "expected_timeout"),
+    [
+        pytest.param(None, DEFAULT_DISPATCHER_COMMAND_TIMEOUT, id="settings-default"),
+        pytest.param(0.25, 0.25, id="explicit"),
+    ],
+)
+async def test_materialize_keyed_rate_limits_bounds_its_publish(
+    explicit_timeout: float | None, expected_timeout: float
+) -> None:
+    """``materialize_keyed_rate_limits`` (the workflow gate's entry point)
+    bounds the publish at the caller's budget, defaulting to the operator's
+    ``dispatcher_command_timeout``."""
+    reg = RateLimitRegistry()
+    ref = _rate_limit_ref(base_name=f"materialize-{new_base62()}")
+    reg.register_keyed_rate_limit_ref(ref)
+    pool = RecordingCheckoutPool(_PublishConn())
+
+    unresolved = await reg.materialize_keyed_rate_limits(
+        [f"{ref.base_name}:acme"],
+        settings=_hardening_settings(),
+        pg_pool=pool,  # type: ignore[arg-type]  # Why: duck-typed pool stub
+        acquire_timeout=explicit_timeout,
+    )
+
+    assert unresolved == []
+    assert reg.has_rate_limit(f"{ref.base_name}:acme")
+    assert pool.acquire_timeouts == [expected_timeout]
 
 
 async def test_resolve_keyed_ref_oversized_key_raises_value_error() -> None:

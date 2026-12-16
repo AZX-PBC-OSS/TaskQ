@@ -28,7 +28,10 @@ from taskq.backend._records import jsonb_to_dict
 from taskq.exceptions import RateLimitBucketKindConflictError, RateLimitStoreCorrupt
 from taskq.ratelimit._decision_log import log_decision
 from taskq.ratelimit._dependency_guards import _require_pg
-from taskq.ratelimit._lock_budget import resolve_sliding_window_lock_timeout_ms
+from taskq.ratelimit._lock_budget import (
+    resolve_pool_checkout_timeout,
+    resolve_sliding_window_lock_timeout_ms,
+)
 from taskq.ratelimit.decision import RateLimitDecision, RateLimitState
 from taskq.ratelimit.token_bucket import _retry_after
 
@@ -286,12 +289,19 @@ async def _acquire_pg_log(
     request_id: UUID | None,
     *,
     lock_timeout_ms: float | None = None,
+    acquire_timeout: float | None = None,
 ) -> RateLimitDecision:
     """Acquire log-style against PG.
 
      Every window predicate and the inserted ``ts`` are ``clock_timestamp()``
     , the PG server clock owns the shared window state, so nodes with
      divergent Python clocks all get measured against the same window.
+
+     The pool checkout itself is bounded by *acquire_timeout* (the
+     operator's ``dispatcher_command_timeout`` unless an explicit
+     override is supplied), so a saturated pool raises ``TimeoutError``
+     into the caller's dependency-failure handler instead of parking the
+     dispatch before ``active_jobs.register``.
 
      The per-bucket advisory lock is acquired with the two-tier bounded
      acquire (``acquire_advisory_xact_lock_bounded`` from
@@ -308,6 +318,9 @@ async def _acquire_pg_log(
         raise RuntimeError("request_id required for log-style PG acquire")
     lock_timeout_ms = resolve_sliding_window_lock_timeout_ms(
         lock_timeout_ms, settings, DEFAULT_SLIDING_WINDOW_LOCK_TIMEOUT_MS
+    )
+    acquire_timeout = (
+        resolve_pool_checkout_timeout(settings) if acquire_timeout is None else acquire_timeout
     )
 
     window_ms = int(self._window.total_seconds() * 1000)
@@ -418,7 +431,7 @@ async def _acquire_pg_log(
     # the honest earliest re-check is after another full one.
     lock_key = f"taskq:{schema}:sw:{self._name}"
 
-    async with pg_pool.acquire() as conn, conn.transaction():
+    async with pg_pool.acquire(timeout=acquire_timeout) as conn, conn.transaction():
         if not await acquire_advisory_xact_lock_bounded(conn, lock_key, timeout_ms=lock_timeout_ms):
             logger.warning(
                 "ratelimit-lock-timeout",
@@ -485,6 +498,7 @@ async def _acquire_pg_gcra(
     settings: "WorkerSettings | None",
     *,
     lock_timeout_ms: float | None = None,
+    acquire_timeout: float | None = None,
 ) -> RateLimitDecision:
     """Acquire GCRA-style against PG.
 
@@ -499,6 +513,12 @@ async def _acquire_pg_gcra(
     runs on ``statement_timestamp()`` in the same locked statement, so
     the stored TAT is server-domain by construction and a node with a
     skewed Python clock cannot move the shared admission boundary.
+
+    The pool checkout itself is bounded by *acquire_timeout* (the
+    operator's ``dispatcher_command_timeout`` unless an explicit
+    override is supplied), so a saturated pool raises ``TimeoutError``
+    into the caller's dependency-failure handler instead of parking the
+    dispatch before ``active_jobs.register``.
 
     The bucket row's lock WAIT is bounded by the operator's
     ``sliding_window_lock_timeout_ms`` budget (defaulting to
@@ -519,6 +539,9 @@ async def _acquire_pg_gcra(
     pg_pool, schema = _require_pg(pg_pool, settings, "postgres backend")
     lock_timeout_ms = resolve_sliding_window_lock_timeout_ms(
         lock_timeout_ms, settings, DEFAULT_SLIDING_WINDOW_LOCK_TIMEOUT_MS
+    )
+    acquire_timeout = (
+        resolve_pool_checkout_timeout(settings) if acquire_timeout is None else acquire_timeout
     )
 
     window_ms = int(self._window.total_seconds() * 1000)
@@ -601,7 +624,7 @@ async def _acquire_pg_gcra(
         # connection, where asyncpg is guaranteed present.
         from asyncpg.exceptions import LockNotAvailableError
 
-        async with pg_pool.acquire() as conn:
+        async with pg_pool.acquire(timeout=acquire_timeout) as conn:
             try:
                 async with conn.transaction():
                     await conn.execute(_LOCK_TIMEOUT_SET_SQL, f"{round(lock_timeout_ms)}ms")
@@ -638,7 +661,7 @@ async def _acquire_pg_gcra(
         # lock_timeout_ms <= 0: the indefinite mode, the GUC
         # convention's opt-out. One autocommit statement; the conflict
         # arm's row lock waits as long as the holder holds.
-        async with pg_pool.acquire() as conn:
+        async with pg_pool.acquire(timeout=acquire_timeout) as conn:
             row = await _fused_acquire(conn)
 
     if row is not None:
@@ -669,7 +692,7 @@ async def _acquire_pg_gcra(
         # the loud misconfiguration error the pre-fused SELECT raised.
         allowed = False
         remaining_estimate = 0.0
-        async with pg_pool.acquire() as conn:
+        async with pg_pool.acquire(timeout=acquire_timeout) as conn:
             deny_row = await conn.fetchrow(deny_read_sql, self._name)
         if deny_row is not None and deny_row["kind"] != "gcra":
             raise RateLimitBucketKindConflictError(
