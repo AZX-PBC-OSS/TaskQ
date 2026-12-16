@@ -539,14 +539,16 @@ def test_cron_conn_family_follows_events_level_at_off(events_level: object) -> N
         "sse-redis-unavailable",
         "sse-redis-resubscribe-failed",
         "progress-stream-resolver-not-reinvocable",
+        "sse-progress-reconcile-unavailable",
+        "sse-progress-reconcile-missing",
     ),
 )
 def test_progress_stream_anomalies_are_classified_not_merely_passing(
     events_level: object, event_name: str
 ) -> None:
-    """The progress stream's rotation and resolver lines are classified anomalies.
+    """The progress stream's rotation, resolver, and reconciliation lines are classified anomalies.
 
-    Production emits all three at WARNING, which survives ``off`` by level
+    Production emits all of them at WARNING, which survives ``off`` by level
     alone. The INFO arm proves the NAME is classified rather than passing
     vacuously through the fail-open path, so a re-levelled call site stays a
     deliberate choice instead of a silently suppressed one.

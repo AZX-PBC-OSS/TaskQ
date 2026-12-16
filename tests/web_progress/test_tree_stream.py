@@ -428,6 +428,17 @@ def _assert_no_resume_ids(frames: list[ServerSentEvent]) -> None:
     assert "id:" not in encoded
 
 
+def _events_in(sse_text: str) -> list[str]:
+    """The ``event`` names of one SSE body, in delivery order.
+
+    Comment frames are excluded. The route configures sse-starlette's own ping
+    as a fallback at twice the effective heartbeat, and that ping is a comment,
+    so a loaded runner can interleave one between the stream's events without
+    any change to what the stream emitted.
+    """
+    return [frame["event"] for frame in parse_sse_frames(sse_text.splitlines()) if "event" in frame]
+
+
 # ── Subscription and snapshot behaviour ───────────────────────────────────
 
 
@@ -1526,7 +1537,7 @@ async def test_tree_stream_reads_a_rotated_pool_through_the_client() -> None:
         response = await http.get(path)
 
     assert response.status_code == 200, response.text
-    assert [frame["event"] for frame in parse_sse_frames(response.text.splitlines())] == [
+    assert _events_in(response.text) == [
         "progress",
         "terminal",
         "done",
@@ -1558,9 +1569,7 @@ async def test_tree_client_close_during_reconciliation_suppresses_the_frame() ->
         response = await http.get(path)
 
     assert response.status_code == 200, response.text
-    assert [frame["event"] for frame in parse_sse_frames(response.text.splitlines())] == [
-        "progress"
-    ]
+    assert _events_in(response.text) == ["progress"]
 
 
 @pytest.mark.asyncio
@@ -1655,7 +1664,7 @@ async def test_tree_client_close_during_final_drain_suppresses_done(
         response = await http.get(path)
 
     assert response.status_code == 200, response.text
-    assert [frame["event"] for frame in parse_sse_frames(response.text.splitlines())] == [
+    assert _events_in(response.text) == [
         "progress",
         "terminal",
     ]

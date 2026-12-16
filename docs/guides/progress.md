@@ -48,21 +48,22 @@ the HTTP SSE routes.
 5. At completion or crash, the buffer flushes one final time before the terminal status
    is written.
 
-**`seq` is the stream's total order.** Every event on a job's stream carries a `seq`
-strictly greater than every earlier event, progress and state changes alike. A
-state-change event (the dispatch `running` transition, retries, snoozes, and the
-terminal exits) consumes the next `seq` rather than repeating the last progress event's.
-A consumer deduping or resuming by `seq` therefore sees each event once, and the
-terminal event always arrives after the last progress event it supersedes. The durable
-`jobs.progress_seq` follows the same order and ends at the terminal event's seq.
+**`seq` is the stream's progress cursor.** A state-change event (the dispatch `running`
+transition, retries, snoozes, and the terminal exits) normally consumes the next `seq`
+rather than repeating the last progress event's. A terminal write can nevertheless leave
+`seq` at the current cursor: its durable write uses `GREATEST(progress_seq, ...)`, which
+also covers a job with no progress buffer. Consumers therefore dedup `progress` events
+by cursor but still deliver a terminal `state_change` at that cursor. The terminal event
+always arrives after the last progress event it supersedes, and durable
+`jobs.progress_seq` ends at the terminal event's seq.
 
-The total order holds within a worker's lifetime, not across worker death. The reclaim
+This ordering holds within a worker's lifetime, not across worker death. The reclaim
 sweep does not touch `progress_seq`, so a job reclaimed after a worker dies re-publishes
 `running` at a seq the wire already carried (a terminal publish whose write failed does
-the same when the job retries). Deduping by `seq` is safe for events whose durable write
-landed, and the Postgres snapshot stays authoritative across the gap. During a rolling
+the same when the job retries). Deduping progress by `seq` is safe for events whose
+durable write landed, and the Postgres snapshot stays authoritative across the gap. During a rolling
 deploy, workers on the previous release repeat the head instead of consuming a new seq;
-a seq-cursor guard drops those as duplicates.
+the progress-only cursor guard drops repeated progress frames as duplicates.
 
 Redis publishes are coalesced: at most one publish per job is in flight, a call racing
 a running publish is latched onto the buffer, and the running task re-publishes the
@@ -73,7 +74,9 @@ snapshot from Postgres and then resumes the live stream.
 **The Redis publish is fire-and-forget.** It runs as a background task, so
 `ctx.progress()` never blocks the actor on the network, even in a tight loop. Publishes
 may complete out of order or be dropped on a transient error: consumers discard any
-event whose `seq` is not strictly greater than the last one seen, and the durable
+`progress` event whose `seq` is not strictly greater than the last one seen, while a
+`state_change` at the last seen `seq` is delivered (the terminal write's
+`greatest()` expression can leave the durable cursor standing still). The durable
 `progress_state` and `progress_seq` remain the source of truth. Publish failures are
 logged and counted, never raised to the caller.
 
@@ -146,7 +149,7 @@ chained as `__cause__`. See the
 | `root_job_id` | `UUID \| None` | Root ancestor of the fan-out tree; `None` for a standalone job, a root job, or a child whose root predates the lineage stamp. |
 | `actor` | `str` | Actor name. |
 | `ts` | `datetime` | Server-side timestamp. |
-| `seq` | `int` | Strictly monotone sequence over the job's whole event stream, state changes included. |
+| `seq` | `int` | Progress cursor. State changes normally advance it; a terminal state change can remain at the current cursor and is still delivered. |
 | `status` | `str` | Job status at publish time. |
 | `step` | `int \| None` | Step counter. |
 | `percent` | `float \| None` | Completion percentage. |
@@ -233,7 +236,7 @@ the liveness answer, which is what termination needs.
 
 | `event` | `id` present | Description |
 |---|---|---|
-| `progress` | Single job: yes (`seq`); tree: no | Incremental update. `data` is the row's `progress_state` when the frame comes from Postgres (opening frame, single-job catch-up, or a tree reconciliation tick) and a JSON `ProgressEvent` on live Redis frames. |
+| `progress` | Single job: yes (`seq`); tree: no | Incremental update. `data` is the row's `progress_state` when the frame comes from Postgres (opening frame, single-job catch-up, a single-job keepalive reconciliation, or a tree reconciliation tick) and a JSON `ProgressEvent` on live Redis frames. |
 | `terminal` | Single job: yes (`seq`); tree: no | A job reached a terminal state; same row-snapshot versus live rule. Close in single-job mode; in tree mode this marks one job finished and the tree closes on `done`. |
 | `error` | No | Tree mode only, failing closed: `{"error": "tree_too_large", "limit": 4096}`. Close. |
 | `done` | No | The stream is closing (single job terminal, or tree at rest). Close. |
@@ -253,8 +256,9 @@ the liveness answer, which is what termination needs.
 
 **Frame payloads.** A frame built from the job row carries `jobs.progress_state`
 itself (`step`, `percent`, `detail`, `data`), with the row's status choosing `progress`
-versus `terminal`. That covers the opening frame, the single-job catch-up frame, and a
-tree's reconciliation frame. A row snapshot is not a `ProgressEvent`: it has no `kind`,
+versus `terminal`. That covers the opening frame, the single-job catch-up frame, a
+single-job keepalive reconciliation frame, and a tree's reconciliation frame. A row
+snapshot is not a `ProgressEvent`: it has no `kind`,
 `job_id`, or `seq`, and its fields match the `progress_state` field of
 `GET /api/job/{job_id}/state`. Every live Redis frame is a JSON `ProgressEvent`;
 `done` and `error` are server-generated control frames. In tree mode the opening frame
@@ -267,9 +271,27 @@ endpoint subscribes to Redis before querying Postgres, so an event that arrived 
 disconnect and reconnect is still caught, and a catch-up snapshot is emitted when
 `progress_seq > last_event_id`. The header is validated first; if valid, the query
 parameter is never read. Both accept a non-negative integer `<= 2^31-1`, and a violation
-is a `400` naming the source rather than "no cursor". Because state-change events
-consume `seq`, a consumer reconnecting after the last progress event finds
-`progress_seq` one ahead and receives the terminal snapshot instead of hanging.
+is a `400` naming the source rather than "no cursor". A consumer reconnecting after the
+last progress event normally finds `progress_seq` one ahead and receives the terminal
+snapshot. If the terminal write left `progress_seq` at or behind the cursor, the stream
+instead closes with `done`; either way, it does not hang waiting for another publish.
+
+**Keepalive reconciliation.** Redis pub/sub is fire-and-forget, so a terminal write whose
+publish was dropped, or lost in a resubscribe gap, would otherwise leave a single-job
+stream open until the browser disconnects. Every keepalive tick therefore reads the job's
+own row under the same deadline as the opening read: `jobs` first, then `jobs_archive`
+when the job has been pruned to retention. A terminal row closes the stream with the
+durable `terminal` frame followed by `done`, even when `progress_seq` is at or behind the
+`seq` already sent after a lost flush; a live job whose `progress_seq` moved past the
+cursor sends the newer snapshot as `progress`; otherwise the tick is only the
+`: keepalive` comment and the cursor does not move. A tick Postgres cannot answer (no
+live pool, a checkout or read timeout, an outage) or a row present in neither table ends
+the stream without
+`event: done` and logs `sse-progress-reconcile-unavailable` or
+`sse-progress-reconcile-missing`, so a database outage is never hidden behind endless
+keepalives: the browser reconnects and gets a fresh snapshot. Live frames are
+deduplicated the way the Python transport dedups them, so a `progress` event at or behind
+the cursor is discarded while a `state_change` at the cursor is delivered.
 
 ### Streaming a root tree over SSE
 
@@ -410,9 +432,9 @@ and an active stream follows both:
   subscription is closed without `UNSUBSCRIBE` (redis-py would dial the pool the owner
   just retired) and the replacement is subscribed, preserving the dedup cursor,
   authorization, and SSE slot.
-- In tree mode the live Postgres pool is re-read before every reconciliation and
-  descendant liveness read, so a rotation between the root read and the liveness read is
-  followed by the next read.
+- The live Postgres pool is re-read before every reconciliation read: a single-job
+  keepalive tick, and in tree mode every root and descendant liveness read. A rotation
+  between the opening read and the next tick's read is followed by that read.
 
 A host resolver is re-invoked mid-stream only when its signature permits it: zero
 parameters, or exactly one `request: Request` parameter with no default and no
@@ -423,10 +445,9 @@ once per router per resource kind, and ends at its next broker or database error
 browser reconnects. An `app.dependency_overrides` entry is honored and participates in
 the check.
 
-A publish that lands while a stream is resubscribing is not replayed. A single-job
-stream shows the next published event, and a dropped terminal publish leaves it open
-until the browser disconnects, while `/state` still returns the durable terminal row.
-Tree mode narrows the gap through its heartbeat reconciliation.
+A publish that lands while a stream is resubscribing is not replayed: the next keepalive
+tick reconciles the job's durable row, so a dropped terminal publish still ends a
+single-job stream, and tree mode does the same through its reconciliation read.
 
 ### `create_router()` parameters
 
@@ -642,13 +663,15 @@ Poll at whatever interval suits your UI and use `progress_seq` to detect stalene
 
 - **The Redis publish is fire-and-forget.** `ctx.progress()` never blocks on the
   network, even in a tight loop; publishes may arrive out of order or be dropped.
-  Consumers discard any event whose `seq` does not exceed the last one seen, and the
-  coalesced `progress_state` and `progress_seq` stay the durable truth.
-- **`seq` is a total order; state changes consume it.** Deduping by `seq` alone is
-  correct for events whose durable write landed. Two windows put duplicate seqs back on
-  the wire: a worker dying mid-job re-publishes `running` or a terminal at a seq already
-  carried, and not-yet-upgraded workers during a rolling deploy repeat the head. Both
-  produce duplicates a seq-cursor guard already drops.
+  Consumers discard a `progress` event whose `seq` does not exceed the last one seen,
+  but still deliver a terminal `state_change` at or behind it. The coalesced
+  `progress_state` and `progress_seq` stay the durable truth.
+- **`seq` is a cursor; state changes normally advance it.** Deduping progress by `seq`
+  is correct for events whose durable write landed. Two windows put duplicate seqs back
+  on the wire: a worker dying mid-job re-publishes `running` or a terminal at a seq
+  already carried, and not-yet-upgraded workers during a rolling deploy repeat the head.
+  Ordinary progress duplicates are dropped; a terminal state change remains the delivery
+  even when its seq did not advance.
 - **Redis is optional.** Without it, progress still coalesces and flushes to Postgres,
   `progress_stream()` polls every 500 ms, and the SSE endpoint answers 503 while `/state`
   works. `include_children=True` is the exception and raises `NotImplementedError`.

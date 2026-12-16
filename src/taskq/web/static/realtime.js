@@ -163,29 +163,29 @@
     // performs zero DOM writes.
     // The exact decimal-sequence gate: the cursor advances only on a
     // strictly greater sequence, compared as BigInt over the exact
-    // digits (see the cursor declaration at the top). Non-decimal and
-    // zero cursors advance nothing, the same drop a malformed frame got
-    // under the Number-based gate.
-    function parseSeq(raw) {
+    // digits (see the cursor declaration at the top). Non-decimal cursors
+    // advance nothing, the same drop a malformed frame got under the
+    // Number-based gate. Zero is the empty initial cursor for ordinary
+    // progress, but a terminal row can legitimately still carry seq 0.
+    function parseSeq(raw, allowZero = false) {
         let text = typeof raw === "string" ? raw : String(raw ?? "");
         if (/^".*"$/.test(text)) text = text.slice(1, -1);
         if (!/^\d+$/.test(text)) return null;
         const normalized = text.replace(/^0+(?=\d)/, "");
-        return normalized === "0" ? null : normalized;
+        return normalized === "0" && !allowZero ? null : normalized;
     }
 
-    // One exemption, and only for a terminal body the poll observes: a
-    // durable terminal state is the delivery even when its seq trails
-    // the cursor. The lost-flush cut leaves the row behind what the wire
-    // already carried (the flushes lagged the fanout, the redispatched
-    // attempt re-seeded from the behind row and its terminal write
-    // landed a small seq), the job is durably over, and no later seq
-    // ever recovers the page - so the poll that observes a terminal
-    // body flags it, and the row renders whatever the cursor says. The
-    // cursor never rewinds: the exemption renders the row, it does not
-    // un-see the frames above it.
+    // A terminal body from either feed is the delivery even when its seq
+    // trails the cursor. SSE row snapshots carry no terminal payload flag, so
+    // their event name supplies that signal. The lost-flush cut leaves the row
+    // behind what the wire already carried (the flushes lagged the fanout, the
+    // redispatched attempt re-seeded from the behind row and its terminal write
+    // landed a small seq), the job is durably over, and no later seq ever
+    // recovers the page - so terminal observation flags it, and the row renders
+    // whatever the cursor says. The cursor never rewinds: the exemption
+    // renders the row; it does not un-see the frames above it.
     function acceptProgress(seqRaw, rawState, terminal) {
-        const seq = parseSeq(seqRaw);
+        const seq = parseSeq(seqRaw, terminal);
         if (seq === null) return;
         if (haveSeenSeq && BigInt(seq) <= BigInt(lastSeenSeq)) {
             if (!terminal) return;
@@ -477,7 +477,11 @@
             // already-rendered fingerprint writes nothing. The
             // Last-Event-ID string is the exact cursor source (no Number
             // precision loss).
-            acceptProgress(rawEvent.lastEventId, evt);
+            acceptProgress(
+                rawEvent.lastEventId,
+                evt,
+                rawEvent.type === "terminal" || evt.terminal === true,
+            );
             if (evt.terminal) {
                 es.close();
                 eventSource = null;

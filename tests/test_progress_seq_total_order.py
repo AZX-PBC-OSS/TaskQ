@@ -545,3 +545,48 @@ async def test_sse_live_stream_orders_the_terminal_after_the_last_progress_event
     assert ids == [3, 4], f"the terminal must follow the last progress event: {encoded}"
     assert any("event: terminal" in e for e in encoded)
     assert any("event: done" in e for e in encoded), "the stream must close"
+
+
+@pytest.mark.asyncio
+async def test_sse_live_stream_delivers_a_terminal_state_change_at_the_cursor() -> None:
+    """A terminal ``state_change`` whose seq stands still at the cursor closes the stream.
+
+    The terminal write's seq expression is ``greatest(progress_seq,
+    $buffer_seq)``, so the status can flip terminal while the cursor the stream
+    already emitted stands still. A filter that drops every envelope at the
+    cursor discards exactly that frame, and the browser is left on keepalives
+    for a job that is durably over: the same rule the Python client transport
+    applies, which dedupes ``progress`` envelopes only.
+    """
+    messages = [_event_json(seq=3, kind="state_change", status="succeeded", terminal=True)]
+    results = await _drive_sse(pg_seq=3, is_terminal=False, last_event_id=None, messages=messages)
+    encoded = [sse.encode().decode("utf-8") for sse in results]
+    terminal = [e for e in encoded if "event: terminal" in e]
+    assert len(terminal) == 1, f"the same-seq terminal must be delivered: {encoded}"
+    assert "id: 3" in terminal[0]
+    assert any("event: done" in e for e in encoded), "the stream must close"
+
+
+@pytest.mark.asyncio
+async def test_sse_older_state_change_is_admitted_without_rewinding_the_cursor() -> None:
+    """An older ``state_change`` never moves the high-water mark backwards.
+
+    A reconnect that replays from cursor 5 can still be handed the earlier
+    transition's ``state_change`` (seq 4). It is delivered, but the cursor
+    stays at 5, so the duplicate ``progress`` at 5 that follows is still
+    filtered. Setting the cursor to the admitted envelope's own seq would rewind
+    to 4 and re-deliver 5 as if it were new.
+    """
+    messages = [
+        _event_json(seq=4, kind="state_change", status="running", terminal=False),
+        _event_json(seq=5, kind="progress", status="running", terminal=False),
+        _event_json(seq=6, kind="state_change", status="succeeded", terminal=True),
+    ]
+    results = await _drive_sse(pg_seq=5, is_terminal=False, last_event_id=None, messages=messages)
+    encoded = [sse.encode().decode("utf-8") for sse in results]
+    ids = [int(e.split("id: ")[1].split("\n")[0]) for e in encoded if "id: " in e]
+    assert ids == [5, 4, 6], (
+        f"the cursor must stay at the high-water mark: an extra id: 5 would mean the "
+        f"older state_change rewound it: {encoded}"
+    )
+    assert any("event: done" in e for e in encoded), "the stream must close"

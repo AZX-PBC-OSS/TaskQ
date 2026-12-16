@@ -220,6 +220,17 @@ preserved``,
                                                    revoked session. One
                                                    event name across every
                                                    SSE surface.
+``sse-progress-reconcile-``                        A single-job progress
+``unavailable``,                                   stream's keepalive
+``sse-progress-reconcile-``                        reconciliation: the
+``missing``                                        durable row could not be
+                                                   read, or is in neither
+                                                   ``jobs`` nor
+                                                   ``jobs_archive``. The
+                                                   stream ends without
+                                                   ``done`` rather than
+                                                   serving keepalives
+                                                   through an outage.
 ``dev-worker-exit``,
 ``dev-import-failed``,
 ``*-handler-unavailable``,
@@ -582,6 +593,14 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         # stream fails closed and reports the crash under this one event name
         # on every surface, so it is never mistaken for a revoked session.
         "sse-session-verifier-error",
+        # A single-job progress stream's keepalive reconciliation could not
+        # prove the job's durable state: the read failed (outage, timeout, no
+        # live pool) or the row is in neither jobs nor jobs_archive. The stream
+        # ends without done rather than serving keepalives through an outage,
+        # so these two are what tell an operator a dropped or unreadable
+        # terminal left a browser reconnecting.
+        "sse-progress-reconcile-unavailable",
+        "sse-progress-reconcile-missing",
         "progress-stream-resolver-not-reinvocable",
         "pool-release-failed",
         "pool-conn-dead-on-acquire",
