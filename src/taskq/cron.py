@@ -7,11 +7,13 @@ downstream modules (schedule CRUD, cron loop, admin ops).
 """
 
 import asyncio
+import functools
 import importlib
 import inspect
+import queue
 import threading
 from collections.abc import Awaitable, Callable
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Executor, Future
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Literal, cast, get_args, overload
@@ -162,133 +164,378 @@ sync factory runs: a cut-off call stays parked on its thread until the
 factory itself returns, which a truly hung one never does.  Cron ticks
 forever, so a permanently hung schedule strands one thread per fire.
 A private, capped pool turns that unbounded leak into a bounded one and
-keeps it off the loop's default executor, where sync actor bodies run ,
+keeps it off the loop's default executor, where sync actor bodies run:
 sharing that pool would let one stuck schedule consume the worker's own
 execution capacity until unrelated actors have no thread left, and would
 let a busy fleet of sync actors starve an instantaneous factory past its
 deadline while the tick holds the cron advisory lock.
 
-The cap alone is not the whole defence: a stdlib pool cannot recall a
-parked thread, so enough concurrently-hung schedules (or one hung
-schedule whose ``cron_auto_disable_threshold`` an operator raised past
-the pool size) strand every worker and would starve healthy factories
-for the process's life. The submit path therefore retires a pool whose
+The cap alone is not the whole defence: a running thread cannot be
+recalled, so enough concurrently-hung schedules (or one hung schedule
+whose ``cron_auto_disable_threshold`` an operator raised past the pool
+size) strand every worker and would starve healthy factories for the
+process's life. The submit path therefore retires a generation whose
 every thread is stranded on work its waiter already abandoned, see
-:func:`_payload_factory_pool`, which is also why no upper-bound
-validation on the threshold is needed: saturation self-heals regardless
-of how it was reached.
+:func:`_submit_factory_call`, which is also why no upper-bound validation
+on the threshold is needed: saturation self-heals regardless of how it
+was reached, up to :data:`_FACTORY_POOL_RESIDUE_LIMIT`.
+"""
+
+_FACTORY_POOL_PENDING_LIMIT: Final = 64
+"""Calls that may wait for a payload-factory thread at once.
+
+Admission is bounded so a burst of slow factories cannot queue unbounded
+work behind threads that may never free: a call that finds the queue full
+fails immediately with a named error instead of waiting out its own
+deadline in a queue nobody drains. The real submitters are the cron tick,
+which resolves one schedule's factory at a time, and admin "run now"
+requests, so 64 concurrent waiters is far above any real load. It must
+stay at or above :data:`_FACTORY_POOL_SIZE`, because retirement wakes each
+idle worker with one sentinel on this bounded queue.
+"""
+
+_FACTORY_POOL_RESIDUE_LIMIT: Final = 16
+"""Process-wide ceiling on abandoned payload-factory calls.
+
+Each abandoned call is one thread parked in a factory that has not
+returned, the one resource a retired generation cannot reclaim. A new
+generation is created only while the process still has room for it to
+strand completely, so pathological repetition stops at this many parked
+threads and the submit path fails loudly instead of spawning generation
+after generation. A hung factory that eventually returns releases its
+slot, so a transient burst of hangs heals on its own.
 """
 
 
-class _FactoryCall:
-    """Lifecycle flags for one submitted factory call, shared between the
-    submitting loop and the pool thread (always under ``_factory_pool_lock``).
+type _WorkItem = tuple[Future[Any], Callable[[], Any]]
+"""One queued call: the future its waiter awaits, and the bound callable
+that runs it on a worker thread."""
 
-    ``on_thread`` is true while a pool thread is inside the call.
-    ``waiter_gone`` flips when the awaiting side stops waiting (deadline
-    cut, caller cancelled, factory raised), a call that is both
-    ``on_thread`` and ``waiter_gone`` is pool residue: a parked thread
-    nobody will ever collect.
+
+class _DaemonFactoryExecutor(Executor):
+    """Bounded payload-factory executor whose worker threads are daemons.
+
+    ``concurrent.futures.ThreadPoolExecutor`` cannot serve this: its workers
+    are non-daemon, and ``concurrent.futures.thread._python_exit`` joins every
+    one of them at interpreter shutdown. A factory blocked forever in user
+    code or in uninterruptible I/O therefore outlives the deadline that cut
+    its waiter and hangs process exit with it, which for a worker means its
+    SIGTERM shutdown overruns whatever budget the supervisor allowed. Daemon
+    workers are abandoned by the interpreter instead, the only honest outcome
+    for a thread parked in code nothing can interrupt.
+
+    Queue insertion is bounded (*pending_limit* queued calls) and non-blocking,
+    so a saturated pool refuses instead of parking the event loop on a put.
+    Retiring a generation
+    (``shutdown``) refuses new calls immediately, lets already-queued calls
+    run, and wakes every worker so it exits once the queue drains.
+
+    Queue admission and the retired flag share one lock, so a call is either
+    admitted to an open generation or refused: it can never land in a
+    generation that has already handed its workers their exit sentinels.
     """
 
-    __slots__ = ("abandoned", "on_thread", "waiter_gone")
+    def __init__(
+        self,
+        *,
+        max_workers: int,
+        pending_limit: int,
+        thread_name_prefix: str,
+    ) -> None:
+        if pending_limit < max_workers:
+            raise ValueError(
+                f"pending_limit ({pending_limit}) must be at least max_workers "
+                f"({max_workers}): retirement wakes each idle worker with one "
+                "sentinel on the bounded queue, so all of them must fit at once"
+            )
+        self._max_workers = max_workers
+        self._pending_limit = pending_limit
+        self._thread_name_prefix = thread_name_prefix
+        self._work_queue: queue.Queue[_WorkItem | None] = queue.Queue(maxsize=pending_limit)
+        self._lock = threading.Lock()
+        self._closed = False
+        self._threads: list[threading.Thread] = []
 
-    def __init__(self) -> None:
-        self.on_thread = False
-        self.waiter_gone = False
-        self.abandoned = False
+    def submit[T](self, fn: Callable[..., T], /, *args: Any, **kwargs: Any) -> Future[T]:
+        """Queue ``fn(*args, **kwargs)`` for a worker thread.
 
+        Raises:
+            RuntimeError: this generation is retired, *pending_limit* calls
+                already wait for a thread, or a worker cannot be started. The
+                refusal is reported to the caller instead of blocking it, and
+                the call never ran.
+        """
+        future: Future[T] = Future()
+        item: _WorkItem = (future, functools.partial(fn, *args, **kwargs))
+        with self._lock:
+            if self._closed:
+                raise RuntimeError(
+                    "the payload factory pool generation is retired: its threads "
+                    "were stranded on calls their waiters abandoned, so a newer "
+                    "generation owns all further work"
+                )
+            if len(self._threads) < self._max_workers:
+                # Start before admission: a failed start must not leave this
+                # call queued to run after its caller sees the error.
+                self._start_worker_locked()
+            try:
+                self._work_queue.put_nowait(item)
+            except queue.Full as exc:
+                raise RuntimeError(
+                    "the payload factory pool queue is full: "
+                    f"{self._pending_limit} calls already wait for a thread the "
+                    "factories ahead of them have not returned"
+                ) from exc
+        return future
 
-class _FactoryPoolState:
-    """One generation of the payload-factory executor plus its residue count.
+    def shutdown(self, wait: bool = True, *, cancel_futures: bool = False) -> None:
+        """Retire this generation: refuse new calls and let workers exit.
 
-    ``abandoned`` counts calls parked on a thread whose waiter has already
-    given up. When it reaches :data:`_FACTORY_POOL_SIZE`, every thread the
-    pool will ever have is stranded on work nobody waits for: a new call
-    submitted to this pool would queue behind the parked ones forever.
-    """
+        Queued calls are left to run; their waiters hold their own per-factory
+        deadlines, and cancelling them here would inject an exception shape a
+        cron tick does not otherwise handle. Hence *cancel_futures* is
+        unsupported rather than silently ignored.
 
-    __slots__ = ("abandoned", "executor", "occupied")
+        *wait* joins the workers. Retiring a stranded factory pool never
+        waits: the generation is retired precisely because a thread may be
+        parked in a factory that will not return, and waiting for that is the
+        hang this executor exists to avoid.
+        """
+        if cancel_futures:
+            raise NotImplementedError(
+                "retiring a factory pool drains queued calls instead of "
+                "cancelling them: their waiters hold per-factory deadlines"
+            )
+        with self._lock:
+            threads = list(self._threads)
+            self._closed = True
+            for _ in threads:
+                try:
+                    self._work_queue.put_nowait(None)
+                except queue.Full:
+                    # The queue is full of calls no worker has reached yet, so
+                    # every worker is busy or runnable with one of them and
+                    # exits through _next_work_item's closed check once the
+                    # queue drains. Only an idle worker needs a sentinel, and
+                    # an idle worker means the queue was empty here, where the
+                    # pending limit leaves room for one sentinel per worker.
+                    break
+        if wait:
+            for thread in threads:
+                thread.join()
 
-    def __init__(self) -> None:
-        self.executor: ThreadPoolExecutor = ThreadPoolExecutor(
-            max_workers=_FACTORY_POOL_SIZE,
-            thread_name_prefix="taskq-cron-factory",
+    def _start_worker_locked(self) -> None:
+        thread = threading.Thread(
+            target=self._worker,
+            name=f"{self._thread_name_prefix}-{len(self._threads)}",
+            daemon=True,
         )
-        self.occupied = 0
-        self.abandoned = 0
+        thread.start()
+        self._threads.append(thread)
+
+    def _worker(self) -> None:
+        """Serve queued calls until this generation is retired.
+
+        A factory's exception rides the future instead of escaping: an
+        escaping ``BaseException`` would kill this worker for the process's
+        life. ``resolve_payload`` is the seam that converts a factory's
+        ``SystemExit``; every other signal reaches its waiter unchanged.
+        """
+        while True:
+            item = self._next_work_item()
+            if item is None:
+                return
+            future, work = item
+            if not future.set_running_or_notify_cancel():
+                # The waiter gave up while this call was still queued (its
+                # deadline cut it, or it was cancelled). Run nothing: a call
+                # nobody waits for must never enter user code, and must never
+                # occupy a thread a waiting call could have had.
+                continue
+            try:
+                result = work()
+            except BaseException as exc:  # Why: attached to the future, never re-raised, so the worker survives a factory's SystemExit.
+                future.set_exception(exc)
+            else:
+                future.set_result(result)
+
+    def _next_work_item(self) -> _WorkItem | None:
+        """The next queued call, or None once this generation is retired.
+
+        The non-blocking check is what lets a retired worker exit even when
+        ``shutdown`` could not enqueue a sentinel: a full queue means every
+        worker is busy or runnable with one of those calls, so once they drain
+        it the check finds the generation closed and empty and returns.
+        """
+        try:
+            return self._work_queue.get_nowait()
+        except queue.Empty:
+            if self._is_closed():
+                return None
+            return self._work_queue.get()
+
+    def _is_closed(self) -> bool:
+        with self._lock:
+            return self._closed
 
 
-_factory_pool: _FactoryPoolState | None = None
+class _FactoryCall:
+    """One submitted payload-factory call and where it stands.
+
+    ``pool`` names the generation the call was admitted to, so residue can be
+    counted per generation and across the process. ``waiter_gone`` records
+    that the awaiting side stopped waiting: the waiter can leave in the
+    instant after the worker claims the call and before
+    :func:`_run_factory_call` publishes it as running, and a call that only
+    reaches a thread after its waiter gave up is residue from its first
+    instruction.
+    """
+
+    __slots__ = ("pool", "waiter_gone")
+
+    def __init__(self, pool: _DaemonFactoryExecutor) -> None:
+        self.pool = pool
+        self.waiter_gone = False
+
+
+_factory_pool: _DaemonFactoryExecutor | None = None
+_factory_pool_generations = 0
 _factory_pool_lock = threading.Lock()
+"""Guards the live generation, its replacement, and both call registries.
+
+The payload-factory pool is process-global: the cron tick and the admin
+"run now" action share it, so a hung factory can only ever hold one
+process's worth of threads. Every mutation of that shared state happens
+under this lock. The executor's own lock is a leaf taken only for its queue
+admission and never held while this one is acquired elsewhere, so the two
+cannot deadlock.
+"""
+
+_running_factory_calls: set[_FactoryCall] = set()
+"""Calls holding a factory thread right now, parked ones included."""
+
+_abandoned_factory_calls: set[_FactoryCall] = set()
+"""Calls parked on a factory thread whose waiter already gave up.
+
+These are the threads a retired generation can never reclaim: the process's
+residue, and what :data:`_FACTORY_POOL_RESIDUE_LIMIT` bounds.
+"""
 
 
-def _run_factory_call(
-    pool: _FactoryPoolState,
-    call: _FactoryCall,
-    factory: Callable[[], Any],
-) -> Any:
+def _new_factory_pool() -> _DaemonFactoryExecutor:
+    """A fresh payload-factory generation. Caller holds ``_factory_pool_lock``."""
+    global _factory_pool_generations
+    _factory_pool_generations += 1
+    return _DaemonFactoryExecutor(
+        max_workers=_FACTORY_POOL_SIZE,
+        pending_limit=_FACTORY_POOL_PENDING_LIMIT,
+        # The generation number in the thread name is what tells a stack dump
+        # of hung factories apart: the newest generation is the one still
+        # accepting work.
+        thread_name_prefix=f"taskq-cron-factory-{_factory_pool_generations}",
+    )
+
+
+def _running_call_count(pool: _DaemonFactoryExecutor) -> int:
+    """Calls holding a thread of *pool* right now. Caller holds the lock."""
+    return sum(1 for call in _running_factory_calls if call.pool is pool)
+
+
+def _abandoned_call_count(pool: _DaemonFactoryExecutor | None = None) -> int:
+    """Calls parked on an abandoned thread of *pool*, or of the whole process
+    when *pool* is None. Caller holds ``_factory_pool_lock``."""
+    return sum(1 for call in _abandoned_factory_calls if pool is None or call.pool is pool)
+
+
+def _run_factory_call(call: _FactoryCall, factory: Callable[[], Any]) -> Any:
     """Run *factory* on a pool thread, maintaining the residue accounting.
 
-    Runs inside the pool thread, so ``on_thread`` going true is the proof
-    the call holds a thread; a call that starts only after its waiter gave
-    up (queued behind parked threads, then released into one) is residue
-    from its first instruction and is counted then.
+    Runs inside the pool thread. The waiter's abandoned branch and this
+    start path are serialized by ``_factory_pool_lock``, so exactly one of
+    them counts a call as residue: this one when the call was a thread-less
+    queued item whose waiter left (``waiter_gone``), the waiter when the call
+    was already running.
     """
     with _factory_pool_lock:
-        pool.occupied += 1
-        call.on_thread = True
-        if call.waiter_gone and not call.abandoned:
-            call.abandoned = True
-            pool.abandoned += 1
+        _running_factory_calls.add(call)
+        if call.waiter_gone:
+            _abandoned_factory_calls.add(call)
     try:
         return factory()
     finally:
         with _factory_pool_lock:
-            call.on_thread = False
-            pool.occupied -= 1
-            if call.abandoned:
-                pool.abandoned -= 1
+            _running_factory_calls.discard(call)
+            _abandoned_factory_calls.discard(call)
 
 
-def _payload_factory_pool() -> _FactoryPoolState:
-    """The live payload-factory pool, retiring a fully-stranded one first.
+def _submit_factory_call(
+    factory: Callable[[], Any], *, name: str
+) -> tuple[_FactoryCall, Future[Any]]:
+    """Admit one sync factory call to the live payload-factory generation.
 
-    Lazy so a process that registers no factory-backed schedule, the
-    common case, never pays for the threads.
+    Lazy so a process that registers no factory-backed schedule, the common
+    case, never pays for the threads.
 
-    Retirement fires when every thread of the current pool is stranded on
-    a call its waiter abandoned: that pool can never serve new work, so
-    new work gets a fresh pool instead of queueing behind residue for the
-    rest of the process's life. The retired pool is shut down without
-    waiting, waiting is exactly what cannot be done, its threads are
-    parked in unkillable user code; they finish (and the pool drains its
-    queue) whenever the factories return. Queued calls are deliberately
-    not cancelled: their waiters hold their own per-factory deadlines and
-    time out on them, so retirement injects no new exception shape into a
-    tick.
+    Retirement fires when every thread of the live generation is parked on a
+    call its waiter abandoned: that generation can never serve new work, so
+    new work gets a fresh generation instead of queueing behind residue for
+    the rest of the process's life. The retired generation is closed in the
+    same critical section that swaps it, so a concurrent submit lands either
+    in the old generation before it closes or in the new one, never in a
+    generation that already handed its workers their exit sentinels. Its
+    parked threads cannot be waited for; they leave when their factories
+    return.
+
+    Args:
+        factory: the resolved zero-argument factory.
+        name: the factory's dotted path, included in the residue-ceiling
+            refusal recorded against the schedule.
+
+    Raises:
+        RuntimeError: the live generation's queue is full, or the process is
+            already at :data:`_FACTORY_POOL_RESIDUE_LIMIT` abandoned calls
+            and so cannot afford another generation. Either way the factory
+            never ran.
     """
+    retired: _DaemonFactoryExecutor | None = None
+    retired_occupied = 0
+    retired_abandoned = 0
     global _factory_pool
-    retired: _FactoryPoolState | None = None
+
     with _factory_pool_lock:
-        if _factory_pool is None:
-            _factory_pool = _FactoryPoolState()
-        elif _factory_pool.abandoned >= _FACTORY_POOL_SIZE:
-            retired = _factory_pool
-            _factory_pool = _FactoryPoolState()
-        state = _factory_pool
+        pool = _factory_pool
+        if pool is None:
+            pool = _factory_pool = _new_factory_pool()
+        elif _abandoned_call_count(pool) >= _FACTORY_POOL_SIZE:
+            # Every thread of the live generation is parked on work nobody
+            # waits for, so it can never serve new work.
+            abandoned_total = _abandoned_call_count()
+            if abandoned_total + _FACTORY_POOL_SIZE > _FACTORY_POOL_RESIDUE_LIMIT:
+                raise RuntimeError(
+                    f"cron payload factory {name!r} was not started: {abandoned_total} "
+                    f"of the {_FACTORY_POOL_RESIDUE_LIMIT} factory threads this "
+                    "process may abandon are parked in factories that never "
+                    "returned, so the pool residue ceiling refused a "
+                    "replacement generation"
+                )
+            retired = pool
+            retired_occupied = _running_call_count(pool)
+            retired_abandoned = _abandoned_call_count(pool)
+            pool = _factory_pool = _new_factory_pool()
+            # Non-blocking close, inside the swap: a parked factory thread
+            # cannot be joined, and the idle ones exit on the retire sentinels.
+            retired.shutdown(wait=False)
+        call = _FactoryCall(pool)
+        future = pool.submit(_run_factory_call, call, factory)
     if retired is not None:
-        # Outside the lock: the lock guards bookkeeping only, and even a
-        # non-blocking shutdown is no work to hold it across.
-        retired.executor.shutdown(wait=False)
         _log.warning(
             "cron-factory-pool-saturated-retired",
             kind="cron_factory_pool_saturated_retired",
             pool_size=_FACTORY_POOL_SIZE,
-            occupied=retired.occupied,
-            abandoned=retired.abandoned,
+            occupied=retired_occupied,
+            abandoned=retired_abandoned,
         )
-    return state
+    return call, future
 
 
 _FACTORY_TIMEOUT_S: Final = 5.0
@@ -342,11 +589,11 @@ async def resolve_payload(
     :func:`_resolve_factory` and calls it.  A coroutine FUNCTION is called
     directly on the loop: the call only constructs a coroutine object and
     cannot block, so routing it through a thread buys nothing.  Any other
-    callable may block, so the call runs on cron's own bounded executor
-    (:func:`_payload_factory_pool`), never the loop's default pool,
-    which sync actor bodies also check out of, bounded by the per-factory
-    ``wait_for``, so a sync factory that blocks is cut at the deadline
-    instead of freezing every timer on the loop (this bound and the
+    callable may block, so the call runs on cron's own bounded, daemon
+    worker executor (:func:`_submit_factory_call`), never the loop's default
+    pool, which sync actor bodies also check out of, bounded by the
+    per-factory ``wait_for``, so a sync factory that blocks is cut at the
+    deadline instead of freezing every timer on the loop (this bound and the
     caller's whole-tick deadline alike) while the tick holds the cron
     advisory lock.  A factory that RETURNS an awaitable keeps loop
     affinity: the awaitable is awaited back on the loop under the same
@@ -372,6 +619,10 @@ async def resolve_payload(
             outlived the 5 s per-factory deadline; the message names the
             factory.
         ImportError / AttributeError: propagated from :func:`_resolve_factory`.
+        RuntimeError: the factory pool refused the call without running it:
+            every thread is stranded on factories that never returned and
+            the process-wide residue ceiling is reached, or the pool's queue
+            is full.
     """
     if payload_factory is not None:
         factory = _resolve_factory(payload_factory)
@@ -387,12 +638,11 @@ async def resolve_payload(
             # whole-tick asyncio.timeout alike, so the tick would hold
             # the cron advisory lock for as long as the factory blocks.
             loop = asyncio.get_running_loop()
-            pool = _payload_factory_pool()
-            call = _FactoryCall()
+            call, future = _submit_factory_call(factory, name=payload_factory)
             try:
                 result = await _await_factory_bounded(
                     payload_factory,
-                    loop.run_in_executor(pool.executor, _run_factory_call, pool, call, factory),
+                    asyncio.wrap_future(future, loop=loop),
                     timeout_s=timeout_s,
                 )
             except SystemExit as exc:
@@ -400,19 +650,17 @@ async def resolve_payload(
             except (Exception, asyncio.CancelledError):
                 # The waiter is leaving (the per-factory deadline cut the
                 # call, the caller's own deadline cancelled it, or the
-                # factory raised). If the call is parked on its thread ,
-                # a factory that never returns, that thread is now pool
-                # residue the stdlib cannot recall: count it so the submit
-                # path recognizes a fully-stranded pool and retires it.
-                # ``waiter_gone`` also arms the start path in
-                # ``_run_factory_call`` for the queued-then-started race:
-                # a call that only reaches a thread after its waiter left
-                # is residue from its first instruction.
+                # factory raised). A call already parked on a thread, a
+                # factory that never returns, is now residue nothing can
+                # recall: count it so the submit path recognizes a
+                # fully-stranded generation and retires it, and so the
+                # process-wide ceiling sees it. ``waiter_gone`` closes the
+                # race with the worker, which may claim the call between
+                # here and the registry update in ``_run_factory_call``.
                 with _factory_pool_lock:
                     call.waiter_gone = True
-                    if call.on_thread and not call.abandoned:
-                        call.abandoned = True
-                        pool.abandoned += 1
+                    if call in _running_factory_calls:
+                        _abandoned_factory_calls.add(call)
                 raise
         if inspect.isawaitable(result):
             # An awaitable-returning factory keeps loop affinity: its body

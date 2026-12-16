@@ -114,6 +114,13 @@ reserved for payload factories, never the pool sync actor bodies run on, so a bu
 cannot stall a schedule tick and a hung factory cannot consume actor capacity. A sync
 factory must therefore be thread-safe and must not need the event loop.
 
+That executor's threads are daemons: a factory that blocks forever is abandoned at
+interpreter shutdown instead of hanging process exit, and with it a worker's SIGTERM
+shutdown. Waiting calls and permanently hung threads are both bounded per process, so a
+pathological factory fails loudly (a per-schedule failure naming the pool) rather than
+accumulating threads for the life of the process. A single hung factory that returns
+releases its slot and needs no restart.
+
 ```python no-exec - not executed: fragment, names bound by an earlier fence
 # myapp/payloads.py
 from pydantic import BaseModel
