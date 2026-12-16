@@ -354,10 +354,16 @@ WHERE idempotency_scope = $1 AND idempotency_key = $2
 #: post-scan filter. The DESC key with the ``id`` tiebreak matches the index's
 #: forward walk, so LIMIT 1 stops at the first entry. ``step_key = '__flow__'``
 #: is the partial index's own predicate: the planner can only prove the index
-#: applies when the query carries it. Hitting this statement means returning the
-#: existing run (``created=False``). The statement itself writes nothing and
-#: takes no advisory lock; the producer holds the identity's ``unique_for``
-#: serialization lock around this preflight and its subsequent create.
+#: applies when the query carries it. A committed ``pending`` root is excluded
+#: outright: it is the interrupted-create signature (a create whose node pass
+#: never committed), so window dedupe must never hand it back as a run, the
+#: same rule ``adopt_committed_run`` applies to explicit run keys. ``status``
+#: rides the index's INCLUDE list, so the exclusion is evaluated inside the
+#: index-only scan with no heap fetch.
+#: Hitting this statement means returning the existing run (``created=False``).
+#: The statement itself writes nothing and takes no advisory lock; the producer
+#: holds the identity's ``unique_for`` serialization lock around this preflight
+#: and its subsequent create.
 FLOW_UNIQUE_FOR_PREFLIGHT_SQL = """\
 SELECT id, status::text, required_worker_schema
 FROM {schema}.jobs
@@ -365,6 +371,7 @@ WHERE idempotency_scope = $1
   AND identity_key = $2
   AND step_key = '__flow__'
   AND status = ANY($3::"{schema}".job_status[])
+  AND status <> 'pending'
   AND created_at > statement_timestamp() - $4::interval
 ORDER BY created_at DESC, id
 LIMIT 1

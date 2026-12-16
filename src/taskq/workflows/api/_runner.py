@@ -827,6 +827,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
          advisory lock, re-checks an explicit run key, then asks for the newest
          run of that identity created inside the window in *unique_states*
          (default: the workflow's declaration, itself ``DEFAULT_UNIQUE_STATES``).
+         A committed ``pending`` root is never the window's answer, whatever the
+         match set contains: a pending workflow root is the interrupted-create
+         signature (its node pass never committed), so the window skips it and
+         the create proceeds, the same rule ``adopt_committed_run`` applies to
+         explicit run keys.
          A match returns that run as
          ``RunClaim(created=False, dedup_reason="unique_for")`` WITHOUT taking
          the capacity lock, so a dedupe hit is never refused by a full

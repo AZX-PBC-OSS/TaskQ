@@ -156,7 +156,10 @@ async def run(
     to :meth:`FlowRunner.create_flow` unchanged: a run of the same
     identity created inside the window is returned instead of being
     created twice, and ``claim.dedup_reason`` says which rule answered
-    (``"run_key"`` outranks ``"unique_for"``).
+    (``"run_key"`` outranks ``"unique_for"``). A committed ``pending``
+    workflow root is never the window's answer: it is the interrupted-create
+    signature (its node pass never committed), so the window skips it and the
+    create proceeds.
 
     *prefer_sql* declares whether *pool* reaches a transaction-mode pooler.
     ``None`` (default) keeps the PG 18 floor render safe behind a pooler;

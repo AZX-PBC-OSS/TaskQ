@@ -1578,6 +1578,13 @@ states in `unique_states` (default `pending`, `scheduled`, `running`,
 second one. A deduped create consumes no capacity, so it is never refused by a
 full `max_active_runs` window.
 
+**A `pending` workflow root is never a match.** A committed root still in
+`pending` is the interrupted-create signature: its create died between the
+root commit and the node rows, so it is an orphan, not a run. The window
+skips it whatever `unique_states` contains and the create proceeds, the
+same rule the explicit `run_key` replay applies (`run_key` adoption also
+refuses pending roots).
+
 **`run_key` wins.** An explicit `run_key` naming an existing run returns that
 run (`dedup_reason="run_key"`) even when another run of the same identity sits
 inside the window: the caller asked for one specific run, and replaying a
