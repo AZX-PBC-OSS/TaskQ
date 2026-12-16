@@ -132,10 +132,11 @@ policy or moving a table name. The census spans the live tables AND the
 behind, because those copies are part of the population the foreign key
 will govern once crash convergence absorbs them; a live-only census
 would refuse a recoverable crash state and miss an orphan sitting in a
-copy. The last census runs again inside the final transaction, under a
-``SHARE ROW EXCLUSIVE`` lock on both archive tables, so a concurrent
-archive writer cannot slip a parentless attempt in between that census
-and the constraint; the sweep's own orphan window is closed by running
+copy. When the key is missing or ``NOT VALID``, a final live-only census
+runs inside the restoration transaction, under a ``SHARE ROW EXCLUSIVE``
+lock on both archive tables, so a concurrent archive writer cannot slip a
+parentless attempt in between that census and the constraint; the sweep's
+own orphan window is closed by running
 the disable in a maintenance window (see ``docs/guides/timescaledb.md``).
 
 The NULL finished_at tail (the pre-flight refusal)
@@ -1670,7 +1671,7 @@ async def _refuse_effective_archive_orphans(conn: asyncpg.Connection, schema: st
         "jobs_archive foreign key cannot be validated while they exist. Nothing has "
         "been changed: no policy was removed and no table was renamed or swapped. "
         f"The parentless keys are in {relations}. {origin} Export the rows you want "
-        "to keep, then delete the rest (this statement covers every attempt "
+        "to keep, then delete the rest (these statements cover every attempt "
         "relation listed above against every parent table that exists now) and "
         "re-run `taskq migrate disable-hypertables`:\n  "
         + _archive_orphan_remediation_sql(schema, extant_parents, census.relations)
@@ -1952,8 +1953,8 @@ async def _converge_crashed_swaps(
       before the trash rename): the swap below re-copies from scratch; a
       leftover copy is absorbed twin-first.
     * **live missing, trash present** (crash between the trash rename and
-      the move-in): the trash renames BACK — the rename is metadata-only,
-      nothing was lost — and the normal swap below redoes the move.
+      the move-in): the trash renames BACK, any restore heap is absorbed
+      twin-first, and the normal swap below redoes the move.
     * **live present and plain, trash or restore heap present** (crash
       between the move-in and the trash drop): the stranded rows are
       absorbed twin-first; a live table already holding every row just
@@ -1969,7 +1970,7 @@ async def _converge_crashed_swaps(
     stranded state was found (and finished) for; ``debris_absorbed`` names
     the tables whose live relation actually took rows from a trash or
     restore copy, which is what licenses the disable's post-convergence
-    census (a rename-back or a move-in is not an absorption).
+    census (a rename-back or move-in without a heap is not an absorption).
     """
     # First, always: sever the staging enum dependency a crash between the
     # move-in and the retype leaves on the live jobs_archive (the reason
@@ -1999,10 +2000,14 @@ async def _converge_crashed_swaps(
             continue
         # The live table is missing: a crashed swap holds the rows.
         if await _table_exists(conn, schema, trash):
-            # Crash between the trash rename and the move-in: the rename
-            # is metadata-only, so renaming back restores the exact
-            # pre-rename state; the normal swap below redoes the move.
+            # Crash between the trash rename and the move-in: rename the
+            # trash back, then preserve any restore heap before the fresh
+            # swap replaces it. A concurrent delete after the heap copy can
+            # leave rows only in that heap, so the trash is not a superset.
             await conn.execute(f'ALTER TABLE "{schema}"."{trash}" RENAME TO "{table}"')
+            if await _table_exists(conn, schema, heap):
+                await _absorb_orphan_rows(conn, schema, table, heap)
+                absorbed.append(table)
             converged.append(table)
             continue
         if await _table_exists(conn, schema, heap):
@@ -2136,12 +2141,12 @@ async def _restore_vanilla_table(
        ``max(id)`` before the rows return (the moved-in sequence is the
        staging twin's — fresh, starting at 1, exactly where the trash's
        ids start; a worker's insert in the window would collide).
-    4. The rows return FROM the TRASH — the superset: a row committed
-       between the count-verify and the rename landed in the trash, and
-       the twin-guarded insert catches it too — twin-verified against the
-       trash and the heap (every row must have a live twin), and only
-       then are both copies dropped. No copy is dropped while any of its
-       rows lacks a live twin, and the next disable's crash convergence
+    4. The rows return from the trash first, then from the heap. A row
+       committed between the count-verify and the rename landed in the
+       trash, while a row deleted after the heap copy can survive only in
+       the heap. Both copies are twin-verified (every row must have a live
+       twin), and only then are they dropped. No copy is dropped while any
+       of its rows lacks a live twin, and the next disable's crash convergence
        (:func:`_converge_crashed_swaps`) finishes the
        move with the same guarantees.
     """

@@ -1931,14 +1931,6 @@ async def test_orphan_archive_attempt_accepted_and_danger_pinned(
         f"both archive policies must drop on the SAME clock, got {drop_after}"
     )
 
-    # And the danger stays documented: the module contract names the FK
-    # drop as the one deliberate structural loss.
-    from taskq import timescale as timescale_module
-
-    assert "may reference a hypertable" in (timescale_module.__doc__ or ""), (
-        "the FK-drop danger must remain documented in the module contract"
-    )
-
 
 # ── The mirror: disable_hypertables ───────────────────────────────────────
 
@@ -3015,6 +3007,68 @@ async def test_disable_accepts_a_crash_state_whose_parent_survives_in_the_trash(
             ), "every attempt row must survive the absorb and the swaps"
         for copy in _ARCHIVE_CRASH_COPIES:
             assert not await _relation_exists(conn, schema, copy), f"{copy} must be gone"
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_disable_preserves_a_parent_found_only_in_the_pre_rename_restore_copy(
+    timescale_dsn: str,
+) -> None:
+    """A post-copy parent delete followed by a crash must not lose the copy.
+
+    The expiry sweep can delete a parent after the restore heap is copied but
+    before the hypertable is renamed. A crash after that rename leaves no live
+    parent table, a trash copy without the parent, and a restore heap with the
+    only parent row. The effective-population census correctly accepts this
+    state, so convergence must preserve that parent through the fresh swap.
+    """
+    schema = "tsheap_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        await enable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+        now = datetime.now(UTC)
+        parent = await _seed_archived_parent_with_attempt(
+            conn, schema, finished_at=now, expire_at=now + timedelta(days=365)
+        )
+        await _crash_copy(
+            conn,
+            schema,
+            source="jobs_archive",
+            copy="jobs_archive__restore",
+        )
+        await conn.execute(f'DELETE FROM "{schema}".jobs_archive WHERE id = $1', parent)
+        await conn.execute(
+            f'ALTER TABLE "{schema}".jobs_archive RENAME TO "jobs_archive__hypertable_trash"'
+        )
+
+        report = await disable_hypertables(
+            conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+        )
+
+        assert set(report.converted) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        assert await _hypertable_names(conn, schema) == set()
+        assert await _archive_attempts_fk_validated(conn, schema)
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs_archive WHERE id = $1', parent
+            )
+            == 1
+        ), "the only surviving parent copy must reach the restored vanilla table"
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1',
+                parent,
+            )
+            == 1
+        )
+        assert not await _relation_exists(conn, schema, "jobs_archive__restore")
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()

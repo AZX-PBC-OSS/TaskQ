@@ -249,9 +249,11 @@ The disable path:
    schema that never converted.
 6. Restores the rows from the trash and verifies both copies before dropping
    the trash.
-7. Restores the `job_attempts_archive` foreign key. A live-only census runs
-   once more inside the transaction that creates or validates the constraint,
-   with both archive tables locked against archive writers.
+7. Restores the `job_attempts_archive` foreign key. When the key is missing or
+   was left `NOT VALID`, a live-only census runs once more inside the
+   transaction that creates or validates it, with both archive tables locked
+   against archive writers. A key that is already validated needs neither the
+   lock nor the census.
 
 No copy is dropped while any of its rows lacks a live twin, so a crash leaves
 every row in a live table or a recoverable copy. Before rebuilding the staging
@@ -291,7 +293,7 @@ while they exist.
 
 The count is of distinct `(job_id, attempt)` keys, so one attempt present in
 two crash copies counts once. The message names every relation that holds a
-parentless key and prints the statement that removes them.
+parentless key and prints a cleanup statement for each of them.
 
 If the earlier run crashed, `job_attempts_archive__hypertable_trash`,
 `job_attempts_archive__restore`, `jobs_archive__hypertable_trash`, or
@@ -300,11 +302,12 @@ population: the next run absorbs them into the live tables, so an attempt that
 survives only in a copy is still an attempt the foreign key has to accept, and
 a parent that survives only in a copy still counts as its parent. The refusal
 never tells you to delete from the live table alone when copies are present.
-The printed statement deletes from every relation that holds a parentless key,
+The printed statements delete from every relation that holds a parentless key,
 against the union of every parent relation that exists at that moment.
 
-Export the rows you want to keep first, then run the printed statement and
-re-run the command. The refusal never deletes anything itself:
+Export the rows you want to keep first, then run every printed statement and
+re-run the command. The refusal never deletes anything itself. With no crash
+copies, the cleanup looks like this:
 
 ```sql
 DELETE FROM "taskq".job_attempts_archive t
