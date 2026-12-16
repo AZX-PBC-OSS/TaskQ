@@ -18,25 +18,27 @@ driver's poll, and the run page's boot graph - and configures them from the
 JSON islands the server actually rendered, so producer and consumer are
 exercised together.
 
-Most scenarios use small DOM doubles. The Fleet poll scenarios use the existing
+Most scenarios use small DOM doubles. The htmx poll scenarios use the existing
 jsdom dependency to exercise htmx's real swap, focus and failure behaviour: the
 swap scenario boots htmx itself through the window's `eval`, so it runs without
-the no-codegen flag, while the failed-poll scenario (server and transport
-failures, then recovery) keeps the ban. Node is the repository's only JS runtime; the
-module skips on a developer machine without it and fails in CI, where the
-workflow installs it.
+the no-codegen flag, while the failed-poll scenarios (server and transport
+failures, then recovery, on the fleet, insights and queues pages) keep the ban.
+Node is the repository's only JS runtime; the module skips on a developer
+machine without it and fails in CI, where the workflow installs it.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
 from functools import cache
 from pathlib import Path
 from typing import Any
 
+import asyncpg
 import pytest
 
 pytest.importorskip("fastapi")
@@ -45,13 +47,23 @@ pytest.importorskip("jinja2")
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from . import ServedPage  # Why: importorskip guard must precede.
-from ._fixtures import STRICT_CSP_ROUTE_URLS
+from . import (  # Why: importorskip guard must precede.
+    RENDER_ONLY_SCRIPTS,
+    RedisProbe,
+    ServedPage,
+    StubPool,
+)
+from ._fixtures import (  # pyright: ignore[reportPrivateUsage]  # Why: the strict-CSP render tier's own script set; building on it keeps one home for those answers.
+    _CSP_SCRIPTS,
+    STRICT_CSP_ROUTE_URLS,
+)
 from .test_fleet_render import (  # pyright: ignore[reportPrivateUsage]  # Why: the populated Fleet fixture owns the scroll regions under test.
     _census_row,
+    _FailingReadPool,
     _fleet_pool,
     _Mounted,
     _seeded_console_pool,
+    _wait_row,
 )
 
 pytestmark = [pytest.mark.fastapi]
@@ -394,6 +406,72 @@ def test_the_jobs_capped_total_resolves_to_the_servers_lower_bound(
     assert result["page"]["rangeText"] == "1\u20131 of 1,000+"
 
 
+def test_a_timed_out_jobs_poll_surfaces_the_alert_and_recovers_under_the_ban(
+    strict_csp_admin_app: FastAPI,
+) -> None:
+    """The jobs page's own poll (admin.js's fetch loop) under the codegen ban.
+
+    Booted from the served page's config islands, the live poll's first tick
+    meets the 503 timeout page: the component raises the visible alert naming
+    the timeout and swaps nothing. The next tick meets the server's swapped
+    table fragment: the alert clears, the container is replaced by the
+    fragment, and the header's range re-reads that fragment's data-total.
+    """
+    page = _served_url(strict_csp_admin_app, "/jobs")
+    config = json.loads(page.island("taskq-job-config"))
+    config["totalRows"] = 1
+    config["totalCount"] = 1000
+    config["totalCountCapped"] = True
+
+    swapped = TestClient(strict_csp_admin_app).get("/jobs", headers={"HX-Request": "true"})
+    assert swapped.status_code == 200, swapped.text[:300]
+    container_match = re.search(
+        '<div id="job-table-container"[^>]*data-total="(\\d+)"'
+        '[^>]*data-total-capped="(true|false)"',
+        swapped.text,
+    )
+    assert container_match is not None, "the swapped fragment must carry the total attributes"
+
+    result = _report(
+        "jobs-poll-failure",
+        json.dumps(
+            {
+                "statusClasses": page.island("taskq-status-classes"),
+                "jobConfig": json.dumps(config),
+                "directives": _directive_payload(page),
+                "refreshed": swapped.text,
+                "fragmentAttrs": {
+                    "data-total": container_match.group(1),
+                    "data-total-capped": container_match.group(2),
+                },
+            }
+        ),
+    )["result"]
+
+    assert result["rangeBefore"] == "1\u20131 of 1,000+"
+    assert result["fetchedStatuses"] == [503, 200]
+
+    after_failure = result["afterFailure"]
+    assert after_failure["hasPollError"] is True
+    assert "503" in after_failure["pollError"]
+    assert "timed out" in after_failure["pollError"]
+    assert after_failure["rangeText"] == result["rangeBefore"], (
+        "a timed-out tick swaps nothing: the stale rows and range stay on screen"
+    )
+    assert after_failure["containerSwapped"] is False
+
+    after_recovery = result["afterRecovery"]
+    assert after_recovery["hasPollError"] is False, "a good tick clears the alert"
+    assert after_recovery["containerSwapped"] is True
+    fragment_total = int(container_match.group(1))
+    assert after_recovery["totalCount"] == fragment_total, (
+        "the recovered header re-reads the swapped fragment's own total"
+    )
+    assert after_recovery["totalCountCapped"] is (container_match.group(2) == "true")
+    expected_range = f"1\u20131 of {fragment_total:,}" if fragment_total else "0"
+    assert after_recovery["rangeText"] == expected_range
+
+
 def test_the_status_combobox_selection_works_under_the_no_codegen_ban(
     strict_csp_admin_app: FastAPI,
 ) -> None:
@@ -582,7 +660,12 @@ def test_a_timed_out_poll_degrades_visibly_and_recovers_on_the_next_tick() -> No
     refuses to swap. The page keeps the last good fleet and the chrome's alert
     reports the failure; the next successful tick removes it. Runs under the
     code-generation ban, so the notice is proven to need no dynamic code."""
-    healthy = _Mounted(_fleet_pool(census=[_census_row("queue_alpha")]))
+    # Realtime mode: the served page carries the hx-get poll the scenario
+    # drives, so the wiring under test is the page's own, never a harness
+    # default.
+    healthy = _Mounted(
+        _fleet_pool(census=[_census_row("queue_alpha")]), redis_client=RedisProbe(reachable=True)
+    )
     initial = healthy.page()
     assert initial.status_code == 200
     census = healthy.pool.scripts["AS draining_slots"]
@@ -593,17 +676,20 @@ def test_a_timed_out_poll_degrades_visibly_and_recovers_on_the_next_tick() -> No
     refreshed = healthy.client.get("/", headers={"HX-Request": "true"})
     assert refreshed.status_code == 200
 
-    timing_out = _Mounted(_fleet_pool(failing_fragment="AS draining_slots"))
+    timing_out = _Mounted(
+        _fleet_pool(failing_fragment="AS draining_slots"), redis_client=RedisProbe(reachable=True)
+    )
     failure = timing_out.client.get("/", headers={"HX-Request": "true", "accept": "text/html"})
     assert failure.status_code == 503, failure.text[:200]
 
     result = _report(
-        "fleet-poll-failure",
+        "htmx-poll-failure",
         json.dumps(
             {
                 "html": initial.text,
                 "refreshed": refreshed.text,
                 "timeoutPage": failure.text,
+                "watchedCellSelector": "#fleet-queue-scroll tbody tr td:nth-child(2)",
             }
         ),
     )["result"]
@@ -611,11 +697,11 @@ def test_a_timed_out_poll_degrades_visibly_and_recovers_on_the_next_tick() -> No
     assert result["before"] == {
         "bodyPresent": True,
         "noticePresent": False,
-        "pending": "0 / 0",
+        "watchedCell": "0 / 0",
     }
     after_failure = result["afterFailure"]
     assert after_failure["bodyPresent"] is True, "the last good fragment must stay on screen"
-    assert after_failure["pending"] == "0 / 0"
+    assert after_failure["watchedCell"] == "0 / 0"
     assert after_failure["noticePresent"] is True
     assert after_failure["noticeRole"] == "alert"
     assert after_failure["noticeIsFirstChild"] is True
@@ -627,13 +713,151 @@ def test_a_timed_out_poll_degrades_visibly_and_recovers_on_the_next_tick() -> No
 
     after_network_failure = result["afterNetworkFailure"]
     assert after_network_failure["bodyPresent"] is True
-    assert after_network_failure["pending"] == "0 / 0"
+    assert after_network_failure["watchedCell"] == "0 / 0"
     assert "the server did not answer" in after_network_failure["noticeText"]
 
     after_swap = result["afterSwap"]
     assert after_swap["noticePresent"] is False, "recovered data removes the stale-data warning"
     assert after_swap["bodyPresent"] is True
-    assert after_swap["pending"] == "42 / 42", "the tick that recovered rendered the new data"
+    assert after_swap["watchedCell"] == "42 / 42", "the tick that recovered rendered the new data"
+
+
+# ── htmx: the other polled pages degrade the same way ───────────────────
+
+
+def _polled_pool(failing_fragment: str | None = None) -> StubPool:
+    """The strict-CSP render tier's script set, optionally failing one read.
+
+    The insights and queues pages' reads are the ones the strict-CSP response
+    audit already serves; the render-only defaults merge FIRST because a
+    statement can carry two known fragments and the specific one (a seeded
+    read's own column alias) must answer before the audit's looser head.
+    Failing one fragment stages a statement timeout at the transport.
+    """
+    scripts: dict[str, Any] = {**dict(RENDER_ONLY_SCRIPTS), **dict(_CSP_SCRIPTS)}
+    if failing_fragment is None:
+        return StubPool(scripts=scripts)
+    return _FailingReadPool(
+        scripts=scripts,
+        failing_fragment=failing_fragment,
+        failure=asyncpg.exceptions.QueryCanceledError,
+    )
+
+
+def _timed_out_page(url: str, failing_fragment: str) -> Any:
+    """The branded 503 timeout page one poll tick of *url* receives."""
+    timing_out = _Mounted(
+        _polled_pool(failing_fragment=failing_fragment), redis_client=RedisProbe(reachable=True)
+    )
+    failure = timing_out.client.get(url, headers={"HX-Request": "true", "accept": "text/html"})
+    assert failure.status_code == 503, failure.text[:300]
+    return failure
+
+
+def test_an_insights_poll_tick_that_times_out_degrades_visibly() -> None:
+    """The insights page's own poll degrades under the ban like the fleet's.
+
+    The page renders realtime mode's hx-get of its own URL (window and
+    per_actor riding along), the timed-out tick answers the branded 503, the
+    last good body stays on screen with the chrome alert above it, and the
+    next good tick swaps the fresh snapshot in and removes the notice.
+    """
+    healthy = _Mounted(_polled_pool(), redis_client=RedisProbe(reachable=True))
+    waits = healthy.pool.scripts["AS p50_wait_s"]
+    assert isinstance(waits, list)
+    waits.append(_wait_row("email_q", "clean", count=3, p50=1.0, p95=4.0, max_wait=9.0))
+    healthy.bundle.fleet_snapshot_memo.invalidate()
+    initial = healthy.client.get("/insights", headers={"accept": "text/html"})
+    assert initial.status_code == 200, initial.text[:300]
+
+    waits[0]["count"] = 7
+    healthy.bundle.fleet_snapshot_memo.invalidate()
+    refreshed = healthy.client.get("/insights", headers={"HX-Request": "true"})
+    assert refreshed.status_code == 200, refreshed.text[:300]
+
+    failure = _timed_out_page("/insights", failing_fragment="AS p50_wait_s")
+
+    result = _report(
+        "htmx-poll-failure",
+        json.dumps(
+            {
+                "html": initial.text,
+                "refreshed": refreshed.text,
+                "timeoutPage": failure.text,
+                "watchedCellSelector": "#insights-body tbody tr td:nth-child(3)",
+            }
+        ),
+    )["result"]
+
+    assert result["before"] == {"bodyPresent": True, "noticePresent": False, "watchedCell": "3"}
+    after_failure = result["afterFailure"]
+    assert after_failure["bodyPresent"] is True, "the last good snapshot must stay on screen"
+    assert after_failure["watchedCell"] == "3", (
+        "the stale wait counts stay readable during the outage"
+    )
+    assert after_failure["noticePresent"] is True
+    assert after_failure["noticeRole"] == "alert"
+    assert after_failure["noticeIsFirstChild"] is True
+    assert "503" in after_failure["noticeText"]
+    assert after_failure["pageCarriesErrorPage"] is False, (
+        "the 503 body must never be swapped into the page as content"
+    )
+
+    after_swap = result["afterSwap"]
+    assert after_swap["noticePresent"] is False
+    assert after_swap["watchedCell"] == "7", "the tick that recovered rendered the fresh snapshot"
+
+
+def test_a_queues_poll_tick_that_times_out_degrades_visibly() -> None:
+    """The queues overview's poll degrades under the ban like the fleet's.
+
+    The table partial carries realtime mode's hx-get of the overview page; a
+    timed-out tick answers the branded 503 with no fragment to swap, the last
+    good table stays readable behind the alert, and the next good tick swaps
+    the fresh census in.
+    """
+    healthy = _Mounted(_polled_pool(), redis_client=RedisProbe(reachable=True))
+    census = healthy.pool.scripts["SELECT queue, count(*) FILTER (WHERE status"]
+    assert isinstance(census, list)
+    census.append(_census_row("email_q", pending_count=3))
+    initial = healthy.client.get("/queues", headers={"accept": "text/html"})
+    assert initial.status_code == 200, initial.text[:300]
+
+    census[0]["pending_count"] = 7
+    refreshed = healthy.client.get("/queues", headers={"HX-Request": "true"})
+    assert refreshed.status_code == 200, refreshed.text[:300]
+
+    failure = _timed_out_page(
+        "/queues", failing_fragment="SELECT queue, count(*) FILTER (WHERE status"
+    )
+
+    result = _report(
+        "htmx-poll-failure",
+        json.dumps(
+            {
+                "html": initial.text,
+                "refreshed": refreshed.text,
+                "timeoutPage": failure.text,
+                "watchedCellSelector": "#queue-table-wrap tbody tr td:nth-child(4)",
+            }
+        ),
+    )["result"]
+
+    assert result["before"] == {"bodyPresent": True, "noticePresent": False, "watchedCell": "3"}
+    after_failure = result["afterFailure"]
+    assert after_failure["bodyPresent"] is True, "the last good table must stay on screen"
+    assert after_failure["watchedCell"] == "3", "the stale census stays readable during the outage"
+    assert after_failure["noticePresent"] is True
+    assert after_failure["noticeRole"] == "alert"
+    assert after_failure["noticeIsFirstChild"] is True
+    assert "503" in after_failure["noticeText"]
+    assert after_failure["pageCarriesErrorPage"] is False, (
+        "the 503 body must never be swapped into the page as content"
+    )
+
+    after_swap = result["afterSwap"]
+    assert after_swap["noticePresent"] is False
+    assert after_swap["watchedCell"] == "7", "the tick that recovered rendered the fresh census"
 
 
 # ── workflows.js ─────────────────────────────────────────────────────────

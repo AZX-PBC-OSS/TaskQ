@@ -12,6 +12,7 @@ bar, the facet, the page turns, the recent-window summary and the bounded reads
 are verified against the UNION of both tables and the real FastAPI router.
 """
 
+import asyncio
 import json
 import re
 import time
@@ -1457,6 +1458,49 @@ async def test_history_facet_failure_degrades_without_poisoning_the_cache(
     recovered = _read_history_page(await _get_history(app, "/history"))
     assert recovered.facet_options, "the failed read must not be cached as an empty facet"
     assert failing.facet_reads == 2
+
+
+async def test_an_outer_deadline_during_the_optional_facet_fails_the_page(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[Any],
+) -> None:
+    """The facet degrades on its own statement failure, not on the page deadline.
+
+    The required rows and summary complete without suspension, so the zero
+    aggregate deadline first gets to fire while the optional facet is blocked.
+    That cancellation belongs to the whole page and must answer 503 rather than
+    being mistaken for a facet-only timeout that renders without suggestions.
+    """
+
+    class _FacetBlockingConnection(_FetchConn):
+        def __init__(self) -> None:
+            super().__init__(fetch_results=[[], []])
+            self.facet_started = False
+
+        async def fetch(self, query: str, *args: object) -> list[StubRecord]:
+            if "SELECT DISTINCT error_class" in query:
+                self.facet_started = True
+                await asyncio.get_running_loop().create_future()
+            return await super().fetch(query, *args)
+
+    connection = _FacetBlockingConnection()
+    monkeypatch.setattr(history_module, "PAGE_READ_DEADLINE_S", 0.0)
+    with _build_history_app(_FetchPool(connection), monkeypatch) as client:
+        response = client.get("/history", headers={"accept": "text/html"})
+
+    assert response.status_code == 503, response.text[:400]
+    assert response.headers["retry-after"] == "5"
+    assert "The database query timed out" in response.text
+    assert connection.facet_started, (
+        "the deadline must expire during the facet, not an earlier read"
+    )
+    assert not [
+        entry for entry in structlog_capture if entry.get("event") == "admin-history-facet-degraded"
+    ], "an aggregate cancellation is not a facet-only failure"
+    deadline_logs = [
+        entry for entry in structlog_capture if entry.get("event") == "admin-read-timeout"
+    ]
+    assert [entry["operation"] for entry in deadline_logs] == ["history-page"]
 
 
 class _StatementLoggingPool:

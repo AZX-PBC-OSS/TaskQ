@@ -18,6 +18,14 @@ pool), so it describes the console an operator actually loads:
   blocked past its bound aborts the whole snapshot (a failure is never served as
   a document), the pooled connection keeps no session-wide bound, and the next
   request answers the untouched fleet.
+* The console and the insights page share one app-owned snapshot memo without
+  colliding: surface, window and per-actor grouping each key their own document,
+  and a pool rotation or teardown retires every cached document on both surfaces.
+* A lock-induced timeout on ANY bounded surface (the console, the fleet and
+  history stats routes, insights, queues, history, and both jobs surfaces)
+  answers in that surface's own vocabulary and leaves a production-sized
+  (four-connection) pool clean: original session bound, no open transaction,
+  every surface answering again at once.
 * A dead-letter population past the sample cap is reported as that floor with
   ``depth_capped``, never as an exact count it does not have.
 * Past the 200-queue page ceiling the console stays a bounded page and says so,
@@ -35,6 +43,7 @@ against the database it reads, and seeds its fleet through the shared
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
 import time
@@ -54,15 +63,15 @@ from fastapi import FastAPI, HTTPException  # Why: importorskip guards the optio
 
 from taskq._humantime import humanize_wait
 from taskq._ids import new_uuid
-from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP
+from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP, UI_POOL_MAX
 from taskq.migrate import apply_pending
 from taskq.testing._shared_containers import (
     creator_labels,
     skip_test_without_docker,
     with_ephemeral_data,
 )
+from taskq.web.admin import create_router, setup_admin_state, teardown_admin_state
 from taskq.web.admin import fleet as fleet_mod
-from taskq.web.admin import teardown_admin_state
 from taskq.web.admin._fleet_memo import FLEET_SNAPSHOT_TTL_S
 from tests.test_insights import (
     _mark_queue_cap_slots,  # pyright: ignore[reportPrivateUsage]  # Why: one home for the fleet population's seeders, shared with the insights suite.
@@ -77,6 +86,7 @@ from tests.test_insights import (
 from tests.web_admin._fixtures import QUEUE_DRAINING_BADGE_RE, admin_app, set_admin_test_env
 from tests.web_admin.test_insights import (
     _seed_queue_page_ceiling_fleet,  # pyright: ignore[reportPrivateUsage]  # Why: the ceiling fleet is one shape, seeded once for both suites.
+    _snapshot_read_at,  # pyright: ignore[reportPrivateUsage]  # Why: the freshness disclosure's one parser, shared with the insights suite.
 )
 
 pytestmark = pytest.mark.integration
@@ -351,6 +361,8 @@ class _FleetLab:
     saturated_pool: asyncpg.Pool
     denied_app: FastAPI
     ceiling_app: FastAPI
+    hygiene_app: FastAPI
+    hygiene_pool: asyncpg.Pool
 
 
 @pytest.fixture(scope="module")
@@ -393,6 +405,12 @@ async def lab(plain_dsn: str) -> AsyncIterator[_FleetLab]:
         pools.append(saturated_pool)
         ceiling_pool = await asyncpg.create_pool(plain_dsn, min_size=1, max_size=2)
         pools.append(ceiling_pool)
+        # The production-sized pool: ``UI_POOL_MAX`` connections, the ceiling
+        # a served UI actually runs (docs/guides/admin-ui.md), over the seeded
+        # fleet, so the bounded surfaces' timeout hygiene is proven pool-wide
+        # and not on a single-connection lab pool.
+        hygiene_pool = await asyncpg.create_pool(plain_dsn, min_size=1, max_size=UI_POOL_MAX)
+        pools.append(hygiene_pool)
 
         app = admin_app(main_pool, schema, base_path="/admin", settings=fleet_settings)
         apps.append(app)
@@ -411,6 +429,8 @@ async def lab(plain_dsn: str) -> AsyncIterator[_FleetLab]:
             ceiling_pool, ceiling_schema, base_path="/admin", settings=fleet_settings
         )
         apps.append(ceiling_app)
+        hygiene_app = admin_app(hygiene_pool, schema, base_path="/admin", settings=fleet_settings)
+        apps.append(hygiene_app)
         # Pre-warm the clock-offset measurement for the saturation app: these
         # tests count checkouts, and that measurement's own checkout would spend
         # the bounded wait such a test means to attribute to the snapshot.
@@ -426,6 +446,8 @@ async def lab(plain_dsn: str) -> AsyncIterator[_FleetLab]:
             saturated_pool=saturated_pool,
             denied_app=denied_app,
             ceiling_app=ceiling_app,
+            hygiene_app=hygiene_app,
+            hygiene_pool=hygiene_pool,
         )
     finally:
         try:
@@ -446,12 +468,18 @@ async def lab(plain_dsn: str) -> AsyncIterator[_FleetLab]:
 # ── HTTP helpers (the web_admin idiom: httpx ASGI transport) ────────────
 
 
-async def _get(app: FastAPI, path: str, *, raise_app_exceptions: bool = True) -> httpx.Response:
+async def _get(
+    app: FastAPI,
+    path: str,
+    *,
+    headers: dict[str, str] | None = None,
+    raise_app_exceptions: bool = True,
+) -> httpx.Response:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app, raise_app_exceptions=raise_app_exceptions),
         base_url="http://test",
     ) as client:
-        return await client.get(path)
+        return await client.get(path, headers=headers)
 
 
 async def _json(app: FastAPI, path: str) -> dict[str, Any]:
@@ -474,22 +502,12 @@ async def _navigate(app: FastAPI, path: str) -> httpx.Response:
     that asked for anything gets the machine envelope and only a navigation
     gets the page.
     """
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://test",
-        headers={"accept": "text/html,application/xhtml+xml"},
-    ) as client:
-        return await client.get(path)
+    return await _get(app, path, headers={"accept": "text/html,application/xhtml+xml"})
 
 
 async def _partial(app: FastAPI, path: str) -> httpx.Response:
     """An htmx poll of a page route: the same URL a live page re-fetches."""
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app),
-        base_url="http://test",
-        headers={"hx-request": "true"},
-    ) as client:
-        return await client.get(path)
+    return await _get(app, path, headers={"hx-request": "true"})
 
 
 def _invalidate_snapshot(app: FastAPI) -> None:
@@ -849,6 +867,103 @@ async def test_an_oversized_dead_letter_queue_reports_its_floor_and_says_so(
             await conn.close()
 
 
+# ── Assembled composition: one memo and one pool across every surface ──
+
+
+async def test_fleet_and_insights_share_one_memo_without_cross_surface_collisions(
+    lab: _FleetLab,
+) -> None:
+    """Both fleet-wide surfaces resolve one app-owned memo, never each other's
+    document.
+
+    The console and the insights page read overlapping aggregates, so the
+    composition claim is the one the unit tiers cannot make: the fleet entry,
+    the insights entry and each per-actor grouping are distinct documents of
+    one memo, each served to its own surface inside the TTL and none leaked
+    across a surface or a toggle.
+    """
+    _invalidate_snapshot(lab.app)
+
+    fleet = await _json(lab.app, f"/admin/api/fleet?window={_WINDOW}")
+    page = await _html(lab.app, f"/admin/insights?window={_WINDOW}")
+    ungrouped_at = _snapshot_read_at(page)
+
+    # A different surface's document would not even render: the insights page
+    # renders its own six-read snapshot, and a fleet document's keys would
+    # fail the render outright.
+    assert "Wait distribution" in page, "the insights page must render its own sections"
+
+    grouped_at = _snapshot_read_at(
+        await _html(lab.app, f"/admin/insights?window={_WINDOW}&per_actor=true")
+    )
+    assert grouped_at > ungrouped_at, "the per-actor grouping is its own snapshot, not a shared one"
+
+    # Toggling back serves the ungrouped entry, and the fleet entry survived
+    # both insights reads: the surface and the toggle each key the cache.
+    assert _snapshot_read_at(await _html(lab.app, f"/admin/insights?window={_WINDOW}")) == (
+        ungrouped_at
+    )
+    fleet_again = await _json(lab.app, f"/admin/api/fleet?window={_WINDOW}")
+    assert fleet_again["as_of"] == fleet["as_of"], (
+        "the insights reads must not evict or overwrite the fleet's cached snapshot"
+    )
+
+
+async def test_pool_rotation_and_teardown_retire_cached_snapshots_on_both_surfaces(
+    lab: _FleetLab,
+) -> None:
+    """A rotated pool and an ended lifespan both leave neither surface a stale
+    document.
+
+    The rotation leg is ``TaskQ.reload_credentials()``'s shape (the host swaps
+    ``app.state.taskq_pg_pool`` under a running app); the teardown leg is the
+    lifespan ending and a new bundle being published. After each, both surfaces
+    read fresh documents through the new pool, and the new memo serves its own
+    entries inside the TTL.
+    """
+    fleet_settings = {"admin_worker_liveness_seconds": "3600"}
+    pool_a = await asyncpg.create_pool(lab.dsn, min_size=1, max_size=2)
+    pool_b = await asyncpg.create_pool(lab.dsn, min_size=1, max_size=2)
+    app = FastAPI()
+    try:
+        bundle = create_router(
+            pool_a, schema=lab.schema, base_path="/admin", settings=fleet_settings
+        )
+        setup_admin_state(app, bundle)
+        app.include_router(bundle.router, prefix="/admin")
+        memo = app.state.taskq_fleet_snapshot_memo
+
+        fleet_a = await _json(app, f"/admin/api/fleet?window={_WINDOW}")
+        page_a = _snapshot_read_at(await _html(app, f"/admin/insights?window={_WINDOW}"))
+
+        # Mid-lifespan rotation: both surfaces re-read through the new pool.
+        app.state.taskq_pg_pool = pool_b
+        fleet_b = await _json(app, f"/admin/api/fleet?window={_WINDOW}")
+        page_b = _snapshot_read_at(await _html(app, f"/admin/insights?window={_WINDOW}"))
+        assert datetime.fromisoformat(fleet_b["as_of"]) > datetime.fromisoformat(fleet_a["as_of"])
+        assert page_b > page_a, "the rotation must retire the cached insights document too"
+        assert (await _json(app, f"/admin/api/fleet?window={_WINDOW}"))["as_of"] == fleet_b[
+            "as_of"
+        ], "the new pool's own entries are served inside the TTL"
+
+        # Teardown: the lifespan's memo is retired, and the next one reads fresh.
+        teardown_admin_state(app)
+        reborn = create_router(
+            pool_b, schema=lab.schema, base_path="/admin", settings=fleet_settings
+        )
+        setup_admin_state(app, reborn)
+        assert app.state.taskq_fleet_snapshot_memo is not memo, (
+            "a new lifespan publishes its own memo"
+        )
+        fleet_c = await _json(app, f"/admin/api/fleet?window={_WINDOW}")
+        assert datetime.fromisoformat(fleet_c["as_of"]) > datetime.fromisoformat(fleet_b["as_of"])
+        page_c = _snapshot_read_at(await _html(app, f"/admin/insights?window={_WINDOW}"))
+        assert page_c > page_b, "teardown must retire the cached insights document too"
+    finally:
+        await pool_a.close()
+        await pool_b.close()
+
+
 # ── The bounded read: a real statement timeout ─────────────────────────
 
 
@@ -954,6 +1069,161 @@ async def test_an_aggregate_deadline_times_out_at_the_driver_and_is_not_cached(
         "failed": _CURRENT_FAILED,
         "crashed": _CURRENT_CRASHED,
     }
+
+
+#: Every bounded surface, as one parametrized case: the URL, the request kind
+#: a real client sends (browser navigation, htmx poll tick, or the default
+#: machine call), and the fragment root a poll must NOT find in a 503 body.
+_TIMEOUT_CASES: tuple[tuple[str, str, dict[str, str], str | None], ...] = (
+    (f"/admin/?window={_WINDOW}", "navigation", {"accept": "text/html"}, None),
+    (f"/admin/?window={_WINDOW}", "htmx", {"hx-request": "true"}, "fleet-body"),
+    (f"/admin/api/fleet?window={_WINDOW}", "machine", {}, None),
+    (f"/admin/insights?window={_WINDOW}", "navigation", {"accept": "text/html"}, None),
+    (f"/admin/insights?window={_WINDOW}", "htmx", {"hx-request": "true"}, "insights-body"),
+    ("/admin/queues", "navigation", {"accept": "text/html"}, None),
+    ("/admin/queues", "htmx", {"hx-request": "true"}, "queue-table-wrap"),
+    ("/admin/history", "navigation", {"accept": "text/html"}, None),
+    ("/admin/api/history/stats", "machine", {}, None),
+    ("/admin/jobs", "navigation", {"accept": "text/html"}, None),
+    ("/admin/jobs/count", "machine", {}, None),
+)
+
+
+@pytest.mark.parametrize(
+    ("path", "kind", "headers", "fragment_id"),
+    _TIMEOUT_CASES,
+    ids=[f"{path}-{kind}" for path, kind, _, _ in _TIMEOUT_CASES],
+)
+async def test_a_locked_read_times_out_with_the_surfaces_own_envelope(
+    lab: _FleetLab,
+    path: str,
+    kind: str,
+    headers: dict[str, str],
+    fragment_id: str | None,
+) -> None:
+    """A lock-induced statement timeout answers every bounded surface in that
+    surface's own vocabulary, and the pool answers the next surface at once.
+
+    Each case locks ``jobs`` (every bounded surface's first statement reads
+    it), fires the request, and asserts the surface-appropriate 503 envelope:
+    the JSON ``postgres_timeout`` body on machine routes, the branded non-
+    retrying timeout page on a navigation, and on an htmx poll tick a 503 that
+    carries no fragment to swap. The lock then releases and an immediate
+    follow-up to a different admin surface answers 200, so the timed-out read
+    cached nothing and stranded no connection.
+    """
+    _invalidate_snapshot(lab.hygiene_app)
+    locker = await asyncpg.connect(lab.dsn)
+    try:
+        await locker.execute("BEGIN")
+        await locker.execute(f'LOCK TABLE "{lab.schema}".jobs IN ACCESS EXCLUSIVE MODE')
+
+        response = await _get(lab.hygiene_app, path, headers=headers, raise_app_exceptions=False)
+
+        assert response.status_code == 503, f"{path} ({kind}): {response.text[:300]}"
+        assert response.headers["retry-after"] == "5"
+        if kind == "machine":
+            assert response.json() == {"detail": "postgres_timeout"}
+        else:
+            assert "text/html" in response.headers["content-type"]
+            assert "The database query timed out" in response.text
+            assert '<meta http-equiv="refresh"' not in response.text
+            if fragment_id is not None:
+                assert f'id="{fragment_id}"' not in response.text, (
+                    "the 503 body must carry no polled fragment for htmx to swap"
+                )
+    finally:
+        await locker.execute("ROLLBACK")
+        await locker.close()
+
+    # The other surfaces answer immediately: no failed entry is cached, and
+    # the read's connection came back clean.
+    follow_path, follow_headers = next(
+        (case_path, case_headers)
+        for case_path, case_kind, case_headers, _ in _TIMEOUT_CASES
+        if case_path != path and case_kind == "navigation"
+    )
+    follow = await _get(
+        lab.hygiene_app, follow_path, headers=follow_headers, raise_app_exceptions=False
+    )
+    assert follow.status_code == 200, (
+        f"{follow_path} must answer at once after {path}'s timeout: {follow.text[:300]}"
+    )
+
+
+async def test_a_timeout_storm_leaves_every_pool_connection_clean(lab: _FleetLab) -> None:
+    """Four concurrent timed-out reads across four surfaces leave the whole
+    production-sized pool ready for the next request.
+
+    Four operators watching four surfaces while a lock stalls the reads is the
+    production shape of the outage: each of the pool's four connections takes
+    its own statement timeout. Afterwards every connection reports the original
+    session bound, holds no open transaction, and every admin surface answers
+    200 again on the first try.
+    """
+    bound_probe = await asyncpg.connect(lab.dsn)
+    try:
+        default_bound = await bound_probe.fetchval("SHOW statement_timeout")
+    finally:
+        await bound_probe.close()
+
+    _invalidate_snapshot(lab.hygiene_app)
+    locker = await asyncpg.connect(lab.dsn)
+    try:
+        await locker.execute("BEGIN")
+        await locker.execute(f'LOCK TABLE "{lab.schema}".jobs IN ACCESS EXCLUSIVE MODE')
+
+        # Four distinct surfaces at once: four checkouts, four cancelled reads.
+        responses = list(
+            await asyncio.gather(
+                *(
+                    _get(lab.hygiene_app, path, raise_app_exceptions=False)
+                    for path in (
+                        f"/admin/api/fleet?window={_WINDOW}",
+                        f"/admin/insights?window={_WINDOW}",
+                        "/admin/queues",
+                        "/admin/jobs",
+                    )
+                )
+            )
+        )
+        assert [response.status_code for response in responses] == [503, 503, 503, 503]
+        assert lab.hygiene_pool.get_size() == UI_POOL_MAX, (
+            "the storm must have opened the whole pool"
+        )
+    finally:
+        await locker.execute("ROLLBACK")
+        await locker.close()
+
+    # Every connection the pool now holds: the session bound is untouched and
+    # no transaction survived its cancelled statement.
+    holders = [await lab.hygiene_pool.acquire() for _ in range(UI_POOL_MAX)]
+    try:
+        pids: list[int] = []
+        for holder in holders:
+            assert await holder.fetchval("SHOW statement_timeout") == default_bound, (
+                "SET LOCAL must end with its transaction, never become the session's bound"
+            )
+            pids.append(await holder.fetchval("SELECT pg_backend_pid()"))
+    finally:
+        for holder in holders:
+            await lab.hygiene_pool.release(holder)
+
+    auditor = await asyncpg.connect(lab.dsn)
+    try:
+        dirty = await auditor.fetch(
+            "SELECT pid, state, xact_start FROM pg_stat_activity WHERE pid = ANY($1) "
+            "AND (state <> 'idle' OR xact_start IS NOT NULL)",
+            pids,
+        )
+        assert dirty == [], "a cancelled read left its transaction open on the pool"
+    finally:
+        await auditor.close()
+
+    # And every admin surface answers 200 on the first try after the storm.
+    for path, kind, _, _ in _TIMEOUT_CASES:
+        response = await _get(lab.hygiene_app, path, raise_app_exceptions=False)
+        assert response.status_code == 200, f"{path} ({kind}): {response.text[:300]}"
 
 
 # ── Degradation at the pool and at the door ────────────────────────────
