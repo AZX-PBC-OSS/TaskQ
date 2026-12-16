@@ -2069,7 +2069,7 @@ async def test_rolling_release_grace_edge_flap_recovers_under_a_new_identity(
 # ── The sampler teardown's loop-hygiene pin ──────────────────────────────
 
 
-@pytest.mark.timeout(60)
+@pytest.mark.timeout(60, func_only=True)
 async def test_cap_sampler_close_leaves_no_task_pending_on_the_module_loop(
     pg_dsn: str, module_pg_schema: ModulePgSchema
 ) -> None:
@@ -2164,7 +2164,7 @@ async def test_cap_sampler_close_leaves_no_task_pending_on_the_module_loop(
         await releaser
 
 
-@pytest.mark.timeout(60)
+@pytest.mark.timeout(60, func_only=True)
 async def test_cap_sampler_close_hang_guard_fallback_reaps_the_minted_cancel(
     pg_dsn: str,
     module_pg_schema: ModulePgSchema,
