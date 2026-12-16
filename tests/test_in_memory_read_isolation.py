@@ -14,7 +14,7 @@ accepts a caller-owned dict: mutating the object a caller holds must never
 change what a later ``get`` (or ``get_archived``) returns.
 """
 
-from dataclasses import FrozenInstanceError
+from dataclasses import FrozenInstanceError, replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -33,6 +33,7 @@ from taskq.backend._protocol import (
 )
 from taskq.constants import ROOT_JOB_ID_METADATA_KEY
 from taskq.dlq import DeadLetterEntry, DeadLetterFilter
+from taskq.exceptions import BatchMaxPendingExceededError
 from taskq.testing._runner import archive_terminal_jobs
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
@@ -154,6 +155,22 @@ async def test_has_active_descendants_reads_stored_lineage_not_read_copies() -> 
     row.metadata.pop(ROOT_JOB_ID_METADATA_KEY)
 
     assert await backend.has_active_descendants(root_job_id) is True
+
+
+async def test_batch_cap_refusal_admitted_rows_do_not_alias_storage() -> None:
+    """Rows carried by a partial-admission error are read copies too."""
+    backend = _make_backend()
+    await backend.enqueue(replace(_args(actor="capped_actor"), max_pending=1))
+    admitted = _args()
+
+    with pytest.raises(BatchMaxPendingExceededError) as exc_info:
+        await backend.enqueue_batch([admitted, replace(_args(actor="capped_actor"), max_pending=1)])
+
+    (returned,) = exc_info.value.admitted_rows
+    assert returned.id == admitted.id
+    returned.payload["injected"] = True
+
+    assert "injected" not in await _stored_payload(backend, admitted.id)
 
 
 async def test_list_jobs_rows_do_not_alias_storage() -> None:

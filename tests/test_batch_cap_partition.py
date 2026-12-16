@@ -643,8 +643,19 @@ async def test_pg_enqueue_batch_reports_the_admitted_rows(
 
     backend = pool_backend(cron_settings(module_pg_schema.schema_name), module_pg_pool)
     await _seed_one_pending(backend, _admitted_rows_capped_ref)
+    holder = await backend.enqueue(
+        build_enqueue_args(
+            _admitted_rows_healthy_ref,
+            _Payload(value=99),
+            idempotency_key="admitted-holder",
+        )
+    )
     args_list = [
-        _args(_admitted_rows_healthy_ref, 0),
+        build_enqueue_args(
+            _admitted_rows_healthy_ref,
+            _Payload(value=0),
+            idempotency_key="admitted-holder",
+        ),
         _args(_admitted_rows_capped_ref, 1),
         _args(_admitted_rows_healthy_ref, 2),
     ]
@@ -654,7 +665,10 @@ async def test_pg_enqueue_batch_reports_the_admitted_rows(
 
     err = exc_info.value
     assert err.refused_indices == {_admitted_rows_capped_ref.name: [1]}
-    assert [row.id for row in err.admitted_rows] == [args_list[0].id, args_list[2].id]
+    # A deduplicated admission resolves to its stored holder, not the id the
+    # rejected insert carried; the fresh admission keeps its own id.
+    assert [row.id for row in err.admitted_rows] == [holder.id, args_list[2].id]
+    assert err.admitted_rows[0].payload == {"value": 99}
     assert [row.actor for row in err.admitted_rows] == [
         _admitted_rows_healthy_ref.name,
         _admitted_rows_healthy_ref.name,
