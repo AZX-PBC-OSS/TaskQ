@@ -319,7 +319,7 @@ enum. The columns that matter most when reading a row:
   records cancellation progress: `0` for none, `1` for cooperative, `2` for
   forced.
 - `progress_state` and `progress_seq` are the worker's latest progress snapshot
-  and its strictly monotone sequence.
+  and its monotone sequence.
 - `result`, `result_size_bytes`, and `result_expires_at` carry the actor's return
   value and its TTL.
 - `metadata` holds row-contract keys such as `batch_id`, `singleton`, and

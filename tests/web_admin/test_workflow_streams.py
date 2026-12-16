@@ -341,6 +341,7 @@ def _assert_one_session_denial(
     assert denials[0]["stream_phase"] == stream_phase
     assert denials[0][surface_field], f"the denial must name the stream it ended: {denials[0]!r}"
     if expected_event == "sse-session-verifier-error":
+        assert denials[0]["log_level"] == "error"
         assert denials[0]["error_type"] == "RuntimeError", (
             f"the crash must keep its cause, got {denials[0]!r}"
         )

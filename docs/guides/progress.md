@@ -236,8 +236,8 @@ the liveness answer, which is what termination needs.
 
 | `event` | `id` present | Description |
 |---|---|---|
-| `progress` | Single job: yes (`seq`); tree: no | Incremental update. `data` is the row's `progress_state` when the frame comes from Postgres (opening frame, single-job catch-up, a single-job keepalive reconciliation, or a tree reconciliation tick) and a JSON `ProgressEvent` on live Redis frames. |
-| `terminal` | Single job: yes (`seq`); tree: no | A job reached a terminal state; same row-snapshot versus live rule. Close in single-job mode; in tree mode this marks one job finished and the tree closes on `done`. |
+| `progress` | Single job: yes (monotonic resume cursor); tree: no | Incremental update. `data` is the row's `progress_state` when the frame comes from Postgres (opening frame, single-job catch-up, a single-job keepalive reconciliation, or a tree reconciliation tick) and a JSON `ProgressEvent` on live Redis frames. |
+| `terminal` | Single job: yes (monotonic resume cursor); tree: no | A job reached a terminal state; same row-snapshot versus live rule. Close in single-job mode; in tree mode this marks one job finished and the tree closes on `done`. |
 | `error` | No | Tree mode only, failing closed: `{"error": "tree_too_large", "limit": 4096}`. Close. |
 | `done` | No | The stream is closing (single job terminal, or tree at rest). Close. |
 | `: keepalive` | n/a | SSE comment every 15 s by default. No `event` field. |
@@ -284,14 +284,16 @@ when the job has been pruned to retention. A terminal row closes the stream with
 durable `terminal` frame followed by `done`, even when `progress_seq` is at or behind the
 `seq` already sent after a lost flush; a live job whose `progress_seq` moved past the
 cursor sends the newer snapshot as `progress`; otherwise the tick is only the
-`: keepalive` comment and the cursor does not move. A tick Postgres cannot answer (no
-live pool, a checkout or read timeout, an outage) or a row present in neither table ends
-the stream without
+`: keepalive` comment and the cursor does not move. In single-job mode, SSE `id:` is
+always the stream's monotonic resume cursor and never regresses when a live `state_change`
+or a reconciled `terminal` carries a behind-cursor `seq`. A tick Postgres cannot answer
+(no live pool, a checkout or read timeout, an outage) or a row present in neither table
+ends the stream without
 `event: done` and logs `sse-progress-reconcile-unavailable` or
 `sse-progress-reconcile-missing`, so a database outage is never hidden behind endless
 keepalives: the browser reconnects and gets a fresh snapshot. Live frames are
 deduplicated the way the Python transport dedups them, so a `progress` event at or behind
-the cursor is discarded while a `state_change` at the cursor is delivered.
+the cursor is discarded while a `state_change` at or behind the cursor is delivered.
 
 ### Streaming a root tree over SSE
 

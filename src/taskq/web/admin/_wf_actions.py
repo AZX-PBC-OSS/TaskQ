@@ -1054,8 +1054,8 @@ async def _stream_generator(
     The session law (the shared ``session_gate``, ``taskq.web._sse_limit``):
     ``session_verifier`` re-runs before the first frame and
     once per poll iteration — a session revoked mid-stream ends the
-    stream at the next tick, before any further frame. Fail-closed: a
-    verifier error is revocation, and a check that outlives
+    stream at the next tick, before any further frame. A verifier error fails
+    closed and logs ``sse-session-verifier-error``, and a check that outlives
     ``SESSION_RECHECK_TIMEOUT_SECS`` (a wedged IdP introspection) is
     unknown state, not a pass.
 

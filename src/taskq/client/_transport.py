@@ -964,10 +964,14 @@ async def _redis_progress_event_stream(
             if missing_is_error:
                 raise KeyError(job_id)
             return None
-        if row.progress_seq == last_seq and row.status == last_status:
+        is_terminal = row.status in TERMINAL_STATUSES
+        if not is_terminal and (
+            row.progress_seq < last_seq
+            or (row.progress_seq == last_seq and row.status == last_status)
+        ):
             return None
         event = row_to_progress_event(row, status_changed=row.status != last_status)
-        last_seq = row.progress_seq
+        last_seq = max(last_seq, row.progress_seq)
         last_status = row.status
         return event
 
@@ -978,7 +982,7 @@ async def _redis_progress_event_stream(
             return None
         if event.kind == "progress" and event.seq <= last_seq:
             return None
-        last_seq = event.seq
+        last_seq = max(last_seq, event.seq)
         # Why the cast: ProgressEvent.status is a plain str on the wire
         # (Redis pub/sub payload), the state variable carries JobStatus
         # for the row-diff comparison; every value here originated as a

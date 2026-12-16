@@ -141,6 +141,7 @@ async def test_sse_generator_verifier_error_fails_closed() -> None:
     assert [entry["event"] for entry in denials] == ["sse-session-verifier-error"], (
         f"a verifier crash is one incident, not a crash plus a revocation: {denials!r}"
     )
+    assert denials[0]["log_level"] == "error"
     assert (denials[0]["stream_phase"], denials[0]["topic"], denials[0]["schema"]) == (
         "initial",
         "queues",
@@ -172,6 +173,7 @@ async def test_holds_generator_verifier_error_is_reported_once() -> None:
     assert [entry["event"] for entry in denials] == ["sse-session-verifier-error"], (
         f"a verifier crash is one incident, not a crash plus a revocation: {denials!r}"
     )
+    assert denials[0]["log_level"] == "error"
     assert (denials[0]["stream_phase"], denials[0]["topic"], denials[0]["schema"]) == (
         "initial",
         "holds",

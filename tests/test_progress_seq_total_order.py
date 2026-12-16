@@ -578,13 +578,13 @@ async def test_sse_live_stream_delivers_a_terminal_state_change_at_the_cursor() 
 
 @pytest.mark.asyncio
 async def test_sse_older_state_change_is_admitted_without_rewinding_the_cursor() -> None:
-    """An older ``state_change`` never moves the high-water mark backwards.
+    """An older ``state_change`` never moves the high-water mark or wire cursor backwards.
 
     A reconnect that replays from cursor 5 can still be handed the earlier
-    transition's ``state_change`` (seq 4). It is delivered, but the cursor
-    stays at 5, so the duplicate ``progress`` at 5 that follows is still
-    filtered. Setting the cursor to the admitted envelope's own seq would rewind
-    to 4 and re-deliver 5 as if it were new.
+    transition's ``state_change`` (seq 4). It is delivered with the stream's
+    non-regressive wire ``id: 5``, while its JSON payload keeps ``kind ==
+    "state_change"`` and ``seq == 4``, and the duplicate ``progress`` at 5 that
+    follows stays filtered.
     """
     messages = [
         _event_json(seq=4, kind="state_change", status="running", terminal=False),
@@ -594,8 +594,11 @@ async def test_sse_older_state_change_is_admitted_without_rewinding_the_cursor()
     results = await _drive_sse(pg_seq=5, is_terminal=False, last_event_id=None, messages=messages)
     encoded = [sse.encode().decode("utf-8") for sse in results]
     ids = [int(e.split("id: ")[1].split("\n")[0]) for e in encoded if "id: " in e]
-    assert ids == [5, 4, 6], (
-        f"the cursor must stay at the high-water mark: an extra id: 5 would mean the "
-        f"older state_change rewound it: {encoded}"
+    assert ids == [5, 5, 6], (
+        f"the wire cursor must stay at the high-water mark without re-delivering duplicate "
+        f"progress@5: {encoded}"
     )
+    second_payload = json.loads(results[1].data)
+    assert second_payload["kind"] == "state_change"
+    assert second_payload["seq"] == 4
     assert any("event: done" in e for e in encoded), "the stream must close"

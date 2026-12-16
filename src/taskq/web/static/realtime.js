@@ -418,13 +418,11 @@
                     );
                     if (TERMINAL_STATUSES.has(body.status)) {
                         stopPolling();
-                        // The poll can be the only discoverer of the
-                        // terminal: in the lost-flush cut the terminal
-                        // envelope never rides the wire, so the stream can
-                        // never learn the job is over from a frame - left
-                        // open, it sits subscribed to a finished job
-                        // forever. Discovery is teardown: the stream closes
-                        // here, once, with the poller.
+                        // Polling can discover terminal state before the SSE
+                        // stream does (for example on a faster poll cadence
+                        // than heartbeat reconciliation or while SSE is
+                        // reconnecting), so tear down both the poller and the
+                        // stream here.
                         if (eventSource) {
                             eventSource.close();
                             eventSource = null;

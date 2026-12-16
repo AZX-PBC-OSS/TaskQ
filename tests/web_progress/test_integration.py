@@ -42,6 +42,7 @@ import pytest_asyncio
 
 pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
+pytest.importorskip("redis")
 
 import redis.asyncio as aioredis
 from fastapi import FastAPI, HTTPException
@@ -53,7 +54,7 @@ from taskq.migrate import apply_pending
 from taskq.progress._events import ProgressEvent
 from taskq.testing.assertions import wait_for
 from taskq.testing.fixtures import TEST_REDIS_CONNECT_TIMEOUT_SECS
-from taskq.testing.pg import setup_running_job
+from taskq.testing.pg import prune_terminal_jobs, setup_running_job
 from taskq.web.progress import create_router
 from tests._sse_asgi import parse_sse_frames, settle_sse_library_watcher
 
@@ -117,7 +118,7 @@ async def redis_client(private_redis_url: str) -> AsyncIterator[aioredis.Redis]:
     # lands on exactly that surface: a sibling test's broker-wide stretch
     # delays the fanout past the window and reds the pin with no defect in
     # the code under test (the historical weather class: subscriber wake,
-    # then the ping pins, then attack478's client pause - each fixed a
+    # then the ping pins, then test_progress_stream_conservation's client pause - each fixed a
     # single test and the band found the next). A per-test disposable
     # Dragonfly (~1s boot) ends the class by construction: no co-tenants.
     # socket_timeout explicit: redis-py 8's 5s default fires on a fresh
@@ -1091,20 +1092,18 @@ async def _prune_to_archive(
     progress_seq: int,
     progress_state: dict[str, Any] | None = None,
 ) -> None:
-    """Move a job from ``jobs`` to ``jobs_archive`` the way retention does."""
+    """Move a job from ``jobs`` to ``jobs_archive`` using the production prune."""
     ps = progress_state if progress_state is not None else {}
     async with pool.acquire() as conn, conn.transaction():
         await conn.execute(
-            f'INSERT INTO "{SCHEMA_LABEL}".jobs_archive ('
-            "id, actor, queue, payload, metadata, status, max_attempts, retry_kind, "
-            "progress_state, progress_seq, finished_at, archived_at, expire_at) "
-            f'SELECT id, actor, queue, payload, metadata, $2::"{SCHEMA_LABEL}".job_status, '
-            "max_attempts, retry_kind, $3::jsonb, $4, now(), now(), "
-            "now() + interval '30 days' "
-            f'FROM "{SCHEMA_LABEL}".jobs WHERE id = $1',
-            job_id,
-            status,
-            _json_dumps(ps),
+            f'UPDATE "{SCHEMA_LABEL}".jobs '
+            "SET progress_seq = $1, progress_state = $2::jsonb, "
+            "status = $3, finished_at = now() - interval '1 second' "
+            "WHERE id = $4",
             progress_seq,
+            _json_dumps(ps),
+            status,
+            job_id,
         )
-        await conn.execute(f'DELETE FROM "{SCHEMA_LABEL}".jobs WHERE id = $1', job_id)
+        result = await prune_terminal_jobs(conn, schema=SCHEMA_LABEL)
+        assert result.archived == 1, f"expected 1 archived row, got {result}"

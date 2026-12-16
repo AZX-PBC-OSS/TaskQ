@@ -482,6 +482,7 @@ async def test_generator_recheck_error_fails_closed() -> None:
     assert [entry["event"] for entry in denials] == ["sse-session-verifier-error"], (
         f"a verifier crash is one incident, not a crash plus a revocation: {denials!r}"
     )
+    assert denials[0]["log_level"] == "error"
     assert denials[0]["stream_phase"] == "initial"
     assert denials[0]["error_type"] == "RuntimeError"
     assert isinstance(denials[0]["exc_info"], RuntimeError), (
@@ -523,6 +524,7 @@ async def test_generator_recheck_host_timeout_is_not_reported_as_a_recheck_timeo
     assert [entry["event"] for entry in denials] == ["sse-session-verifier-error"], (
         f"a host-raised TimeoutError is a verifier failure, got {denials!r}"
     )
+    assert denials[0]["log_level"] == "error"
     assert denials[0]["error_type"] == "TimeoutError"
 
 

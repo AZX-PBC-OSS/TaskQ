@@ -29,16 +29,17 @@ consume each other's permits.
 The module also owns the SSE session re-check (``session_gate``): the
 mid-stream verifier bound every streaming generator shares, beside the
 ``SESSION_RECHECK_TIMEOUT_SECS`` constant that bounds it. The gate is the
-single owner of how a denied check is reported too: an ordinary revocation,
-TaskQ's own timeout expiry, and an unexpected verifier exception each emit
-exactly one surface-specific warning, so one incident never produces two
-contradictory events and a verifier crash is never misreported as a logout.
+single owner of how a denied check is reported too: an ordinary revocation and
+TaskQ's own timeout expiry each emit one surface-specific ``WARNING``, while an
+unexpected verifier exception logs ``sse-session-verifier-error`` at ``ERROR``,
+so one incident never produces two contradictory events and a verifier crash is
+never misreported as a logout.
 """
 
 import asyncio
 import contextlib
 from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping
-from typing import Any
+from typing import Any, Final
 
 import structlog
 from fastapi import HTTPException
@@ -96,6 +97,8 @@ _SEMAPHORES: dict[tuple[str, int], asyncio.Semaphore] = {}
 #: A check that outlives this bound is treated as revocation (fail closed):
 #: unknown session state must not keep a privileged stream open.
 SESSION_RECHECK_TIMEOUT_SECS: float = 5.0
+
+_SESSION_VERIFIER_ERROR_EVENT: Final[str] = "sse-session-verifier-error"
 
 
 class SlotLease:
@@ -368,7 +371,6 @@ def session_gate(
     revoked_warning: str,
     timeout_warning: str,
     log_fields: Mapping[str, object],
-    error_warning: str = "sse-session-verifier-error",
 ) -> Callable[[], Awaitable[bool]]:
     """The mid-stream session re-check, built once per stream: runs
     before the first frame and once per streaming loop iteration, gating
@@ -379,27 +381,28 @@ def session_gate(
     keepalive path).
 
     Every SSE generator that re-checks a session rides this one gate, and
-    the gate is the only place a denied check is logged: exactly one warning
+    the gate is the only place a denied check is logged: exactly one event
     per outcome, so a caller never has to guess which of several lines
     describes the incident.
 
-    *log*, *revoked_warning*, *timeout_warning*, *error_warning* and
-    *log_fields* carry the generator's own surface: its logger, the event
-    name each outcome is reported under, and the static low-cardinality
-    fields (the job id, the channel, the topic, the run id) those events
-    carry. *error_warning* is shared across surfaces on purpose: one event
-    name for a verifier crash, whatever stream it ended.
+    *log*, *revoked_warning*, *timeout_warning*, and *log_fields* carry the
+    generator's own surface: its logger, the surface-specific ``WARNING`` event
+    names for revocation and timeout, and the static low-cardinality fields
+    (the job id, the channel, the topic, the run id) those events carry.
+    Unexpected verifier exceptions always emit ``sse-session-verifier-error``
+    at ``ERROR`` across every surface: one event name for a verifier crash,
+    whatever stream it ended.
 
     The three outcomes and what each logs:
 
-    - ordinary ``False``: *revoked_warning* alone;
-    - TaskQ's own timeout expiry: *timeout_warning* alone, with the bound
-      and the stream phase;
+    - ordinary ``False``: *revoked_warning* at ``WARNING``;
+    - TaskQ's own timeout expiry: *timeout_warning* at ``WARNING``, with the
+      bound and the stream phase;
     - unexpected ``Exception`` (a host-raised ``TimeoutError`` included):
-      *error_warning* alone, with the stream phase, ``error_type`` and the
-      exception as ``exc_info`` so the scrubbers render a diagnostic
-      traceback while keeping credentials and row values out of both
-      TaskQ's output and any foreign root handler.
+      ``sse-session-verifier-error`` at ``ERROR``, with the stream phase,
+      ``error_type``, and the exception as ``exc_info`` so the scrubbers
+      render a diagnostic traceback while keeping credentials and row values
+      out of both TaskQ's output and any foreign root handler.
 
     The timeout is distinguished from a host-raised ``TimeoutError`` with
     :meth:`asyncio.Timeout.expired` (the same pattern
@@ -436,8 +439,8 @@ def session_gate(
             else:
                 # The traceback is the operator's cause here -- this is the
                 # only line that reports it.
-                log.warning(
-                    error_warning,
+                log.error(
+                    _SESSION_VERIFIER_ERROR_EVENT,
                     **surface,
                     error_type=type(exc).__name__,
                     exc_info=exc,

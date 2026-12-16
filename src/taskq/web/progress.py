@@ -68,9 +68,9 @@ Design notes
   configures ``sse_heartbeat_interval`` (the clamp is logged at startup).
   The re-check itself is bounded too (``SESSION_RECHECK_TIMEOUT_SECS``): a
   verifier that hangs is fail-closed revocation, never a frozen generator.
-  The shared gate owns the reporting of every denial: a revoked session, a
-  re-check that outlived its bound, and a verifier that raised each emit
-  exactly one warning, so one incident never reads as two contradictions.
+  The shared gate owns the reporting of every denial: a revoked session and a
+  re-check that outlived its bound each emit one warning, and a verifier that
+  raised emits one error, so one incident never reads as two contradictions.
   The check is cookie-only -- no session store, no DB round trip -- so
   server-side revocation of a still-validly-signed cookie is impossible by
   construction (docs/guides/sso.md states the same limits).
@@ -1148,16 +1148,16 @@ async def _event_generator(
                 if row_status in TERMINAL_STATUSES:
                     # The dropped terminal publish: the browser must learn the
                     # job is over, so the row's own terminal state is delivered
-                    # even at the seq the stream already emitted. The cursor
-                    # still only ever advances.
+                    # even at or behind the seq the stream already emitted. The
+                    # wire cursor still only ever advances.
                     last_emitted_seq = max(last_emitted_seq, row_seq)
-                    yield _make_sse_event(event="terminal", seq=row_seq, data=row_data)
+                    yield _make_sse_event(event="terminal", seq=last_emitted_seq, data=row_data)
                     async for frame in _completion(_admit_completion):
                         yield frame
                     return
                 if row_seq > last_emitted_seq:
                     last_emitted_seq = row_seq
-                    yield _make_sse_event(event="progress", seq=row_seq, data=row_data)
+                    yield _make_sse_event(event="progress", seq=last_emitted_seq, data=row_data)
                     continue
                 yield _make_keepalive()
                 continue
@@ -1198,7 +1198,7 @@ async def _event_generator(
                 # terminal event, emit payload then done, close.
                 yield _make_sse_event(
                     event="terminal",
-                    seq=seq,
+                    seq=last_emitted_seq,
                     data=raw_str,
                 )
                 async for frame in _completion(_admit_completion):
@@ -1207,7 +1207,7 @@ async def _event_generator(
 
             yield _make_sse_event(
                 event="progress",
-                seq=seq,
+                seq=last_emitted_seq,
                 data=raw_str,
             )
 
@@ -2354,12 +2354,6 @@ def create_router(
         tree_channels = (progress_topic, progress_root_channel(schema, job_id))
         channels: tuple[str, ...] = tree_channels if include_children else (progress_topic,)
         reconcile_sql = _PROGRESS_SQL.format(schema=schema)
-        # The keepalive reconciliation reads the same projection from the live
-        # table, then from the archive a pruned job moved to.
-        durable_progress_sql = _DurableProgressSql(
-            live=reconcile_sql,
-            archived=_ARCHIVED_PROGRESS_SQL.format(schema=schema),
-        )
         open_sql = _TREE_ROOT_OPEN_SQL.format(schema=schema) if include_children else reconcile_sql
         log_fields: dict[str, object] = (
             {"root_job_id": str(job_id), "channels": list(tree_channels)}
@@ -2513,6 +2507,12 @@ def create_router(
                     clock=_monotonic_clock,
                 )
             else:
+                # The keepalive reconciliation reads the same projection from
+                # the live table, then from the archive a pruned job moved to.
+                durable_progress_sql = _DurableProgressSql(
+                    live=reconcile_sql,
+                    archived=_ARCHIVED_PROGRESS_SQL.format(schema=schema),
+                )
                 body = _event_generator(
                     pubsub=broker,
                     channel=progress_topic,
@@ -2610,8 +2610,8 @@ def create_router(
         # consumer passes the seq its progress buffer just flushed,
         # exactly the row's current cursor, so the status flips terminal
         # and the cursor stands still. A 304 there would hide the
-        # terminal transition behind an unchanged cursor, and the poll
-        # client (realtime.js stops only on a downloaded terminal status)
+        # terminal transition behind an unchanged cursor, and a polling-only
+        # client (which stops only on a downloaded terminal status)
         # would render running forever. A terminal row therefore always
         # answers 200: the terminal body is the last body a poll client
         # needs, the one download that ends the poll loop, so the cost is

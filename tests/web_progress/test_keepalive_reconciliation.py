@@ -333,7 +333,7 @@ async def test_terminal_row_behind_the_wire_cursor_still_closes_the_stream() -> 
         "terminal",
         "done",
     ]
-    assert _ids(frames) == [0, 1, 2, 3, 4, 5, 2]
+    assert _ids(frames) == [0, 1, 2, 3, 4, 5, 5]
     assert json.loads(frames[-2].data) == {"percent": 25, "detail": "replacement failed"}
 
 
@@ -423,6 +423,9 @@ async def test_unchanged_or_older_durable_row_keeps_the_keepalive_without_rewind
         f"a row at or behind the cursor must keep the stream on keepalives: {frames!r}"
     )
     assert _ids(frames) == [5], "the cursor must not move, so the duplicate stays filtered"
+    assert pool.reads == ["jobs", "jobs", "jobs"], (
+        f"each keepalive tick must reconcile against jobs without reading the archive: {pool.reads!r}"
+    )
 
 
 # ── An unanswerable tick ends the stream without ``done`` ─────────────────

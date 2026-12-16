@@ -311,7 +311,7 @@ def test_session_verifier_error_is_classified_so_it_survives_warning_and_off(
 ) -> None:
     """A verifier crash on an SSE stream must stay visible at every level.
 
-    The production call site emits it at WARNING, which survives ``off`` by
+    The production call site emits it at ERROR, which survives ``off`` by
     level alone. The INFO arm is what proves the classification is doing the
     work: at ``off`` an INFO-method emission is dropped, so the event is not
     merely passing through the fail-open path.
