@@ -1,30 +1,38 @@
-# Tutorial: Building a Notification Digest System
+# Tutorial: Build a Notification Digest System
 
-This tutorial builds a **notification digest system** from scratch, one pattern
-at a time. Each part adds a new capability to the same codebase. By the end you
-will have a cron-scheduled, retried, deduplicated, DI-wired, batch-fan-out job
-pipeline with progress reporting, cancellation, and unit tests.
+This tutorial builds a notification digest system one pattern at a time. Each
+part adds one capability to the same codebase, so by the end you have a
+cron-scheduled, retried, deduplicated, DI-wired, batch fan-out pipeline with
+progress reporting, cancellation, and unit tests.
 
-All code lives in a single `myapp/actors.py` module (plus a few scripts). Each
-part shows the **new or changed code**; earlier definitions remain in place
-unless explicitly replaced.
+All code lives in one `myapp/actors.py` module plus a few small scripts. Each
+part shows only the new or changed code; earlier definitions stay in place
+unless a part replaces them.
 
----
+| Part | What you add |
+| --- | --- |
+| 1 | A first actor and a worker |
+| 2 | Typed results and `handle.wait()` |
+| 3 | Retries and error classification |
+| 4 | Deduplication with `unique_for` |
+| 5 | Dependency injection |
+| 6 | Batch fan-out |
+| 7 | Cron scheduling |
+| 8 | Progress reporting and cancellation |
+| 9 | Unit tests without a database |
 
 ## Prerequisites
 
-- Python 3.12+, TaskQ installed (`uv add taskq-py`)
-- Postgres with schema applied (`taskq migrate up`)
-- Redis (optional; for real-time progress streaming)
+- Python 3.12 or newer, with TaskQ installed (`uv add taskq-py`).
+- Postgres with the schema applied (`taskq migrate up`).
+- Redis, optional, for real-time progress streaming.
 
-See [Getting Started](../getting-started/quick-start.md) for initial setup.
+See [Quick Start](../getting-started/quick-start.md) if any of that is missing.
 
----
+## Part 1: A first actor
 
-## Part 1: First Actor
-
-Define an actor that compiles a notification digest for a user. Payloads and
-results must be `pydantic.BaseModel` subclasses.
+The actor compiles a notification digest for one user. Payloads and results
+must be Pydantic models.
 
 ```python
 # myapp/actors.py
@@ -56,23 +64,22 @@ async def compile_digest(payload: DigestPayload) -> DigestResult:
 registry = [compile_digest]
 ```
 
-Start a worker:
+Start a worker for the queue this actor lives on:
 
 ```bash
 taskq worker --actors myapp.actors:registry --queues digests
 ```
 
-!!! note "A worker consumes only the `default` queue unless told otherwise"
-    `compile_digest` is declared on `queue="digests"`, and `TASKQ_QUEUES`
-    defaults to `default`, so the `--queues digests` flag above is load-bearing:
-    without it the worker boots healthy, the enqueue succeeds, and
-    `handle.wait()` times out because no consumer will ever claim the job.
-    Every later part reuses the `digests` queue and adds `email` in Part 5,
-    so from there on start the worker with `--queues digests --queues email`.
+!!! note "A worker consumes only `default` unless told otherwise"
+    `TASKQ_QUEUES` defaults to `default`, so the `--queues digests` flag is
+    required here. Without it the worker starts normally, the enqueue succeeds,
+    and `handle.wait()` times out because nothing claims the job. Later parts
+    add an `email` queue, so from Part 5 onward start the worker with
+    `--queues digests --queues email`.
 
-Enqueue a job from a script using `TaskQ`:
+Enqueue from a script:
 
-```python no-exec — not executed: continues the user-local module the guide is building
+```python no-exec - continues the user-local module the guide is building
 # myapp/enqueue.py
 import asyncio
 from datetime import date
@@ -99,16 +106,15 @@ asyncio.run(main())
 python -m myapp.enqueue
 ```
 
----
+## Part 2: Results and waiting
 
-## Part 2: Results & Waiting
+`JobHandle.wait()` polls until the job reaches a terminal status, then returns
+the deserialised result typed as `R`. Set `result_ttl` to control how long the
+result stays readable.
 
-`JobHandle.wait()` polls until terminal status, then returns the deserialized
-result typed as `R`. Add `result_ttl` to control how long the result is retained.
+Replace the decorator from Part 1:
 
-Replace the `@actor` decorator from Part 1:
-
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec - continues the user-local module the guide is building
 from datetime import timedelta
 
 
@@ -121,13 +127,9 @@ async def compile_digest(payload: DigestPayload) -> DigestResult:
     )
 ```
 
-```bash
-taskq worker --actors myapp.actors:registry --queues digests
-```
+Then wait for the typed result in the script:
 
-Update the enqueue script to wait for the typed result:
-
-```python no-exec — not executed: continues the user-local module the guide is building
+```python no-exec - continues the user-local module the guide is building
 # myapp/enqueue.py
 import asyncio
 from datetime import date
@@ -151,7 +153,7 @@ async def main() -> None:
         except JobFailed as exc:
             print(f"failed: {exc.row.error_class}: {exc.row.error_message}")
         except ResultUnavailable:
-            print("result gone (TTL expired?)")
+            print("result gone, possibly past its TTL")
         except TimeoutError:
             print("timed out waiting")
 
@@ -159,19 +161,19 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-`wait()` raises `JobFailed` for non-success terminal states (with `exc.row`),
-`ResultUnavailable` when the result is missing, and `TimeoutError` when the
-timeout elapses.
+`wait()` raises `JobFailed` for any non-success terminal status and carries the
+job row as `exc.row`. It raises `ResultUnavailable` when the job succeeded but
+the stored result is gone, and `TimeoutError` when the timeout elapses.
 
----
+## Part 3: Retries and error handling
 
-## Part 3: Retries & Error Handling
+The digest calls a notifications API that can rate-limit you. Give the actor a
+`RetryPolicy`, mark permanent errors as non-retryable, and turn an HTTP 429 into
+`RetryAfter` so the worker honours the `Retry-After` delay.
 
-The digest compilation calls a notifications API that can be rate-limited.
-Configure a `RetryPolicy`, mark permanent errors as non-retryable, and use
-`RetryAfter` for `Retry-After` headers. Add these classes and replace the actor:
+Add these classes and replace the actor:
 
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec - continues the user-local module the guide is building
 from taskq.exceptions import RetryAfter
 from taskq.retry import RetryPolicy
 
@@ -218,23 +220,18 @@ async def compile_digest(payload: DigestPayload) -> DigestResult:
     )
 ```
 
-```bash
-taskq worker --actors myapp.actors:registry --queues digests
-```
+`RetryAfter(delay)` reschedules at `now + delay` and skips the backoff curve.
+Pass `consume_budget=False` to reschedule without spending an attempt.
+`non_retryable_exceptions` fails the listed types immediately. See
+[Retries](../guides/retries.md).
 
-`RetryAfter(delay)` reschedules at `now + delay`, bypassing backoff. Pass
-`consume_budget=False` to skip the attempt count. `non_retryable_exceptions`
-fails immediately for listed types. See [Retries](retries.md).
+## Part 4: Deduplicate duplicate requests
 
----
-
-## Part 4: Deduplication
-
-If the cron fires twice or an operator re-triggers a run, you do not want
-duplicate digests. Configure `unique_for` on the actor and pass
+If cron fires twice, or an operator re-triggers a run, you do not want two
+digests for the same user and date. Set `unique_for` on the actor and pass an
 `identity_key` at enqueue time.
 
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec - continues the user-local module the guide is building
 @actor(
     queue="digests",
     result_ttl=timedelta(hours=24),
@@ -245,13 +242,7 @@ duplicate digests. Configure `unique_for` on the actor and pass
 async def compile_digest(payload: DigestPayload) -> DigestResult: ...
 ```
 
-```bash
-taskq worker --actors myapp.actors:registry --queues digests
-```
-
-Enqueue with `identity_key` so `unique_for` can match duplicate requests:
-
-```python no-exec — not executed: continues the user-local module the guide is building
+```python no-exec - continues the user-local module the guide is building
 # myapp/enqueue.py
 import asyncio
 from datetime import date
@@ -282,21 +273,20 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-!!! warning "`identity_key` is required for `unique_for`"
-    If `identity_key` is omitted at enqueue time, `unique_for` is a **silent
-    no-op**: the library logs a warning and creates a fresh job every time.
+!!! warning "`unique_for` needs `identity_key`"
+    Without `identity_key` at the call site, `unique_for` does nothing: the
+    library logs a warning and creates a fresh job every time.
 
----
+## Part 5: Dependency injection
 
-## Part 5: Dependency Injection
+The digest needs an SMTP client. Register it at `Scope.LOOP` so one client lives
+as long as the event loop and is torn down when the loop closes. Actors with DI
+dependencies need the programmatic `worker_main` entry point, because the worker
+must receive the provider registry.
 
-The digest system needs an SMTP client. Register it at `Scope.LOOP` so one
-client lives for the event loop duration with proper teardown. Actors with DI
-dependencies must run through the programmatic `worker_main` entry point.
+Add the payload, client, and actor:
 
-Add a new actor and `SmtpClient` class to `actors.py`:
-
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec - continues the user-local module the guide is building
 class SendDigestEmailPayload(BaseModel):
     user_id: str
     target_date: date
@@ -325,9 +315,9 @@ async def send_digest_email(
 registry = [compile_digest, send_digest_email]
 ```
 
-Create a worker entry point that builds and passes the DI registry:
+Then build a worker entry point that registers the provider:
 
-```python no-exec — not executed: continues the user-local module the guide is building
+```python no-exec - continues the user-local module the guide is building
 # myapp/worker.py
 from taskq.di import ProviderRegistry, Scope
 from taskq.settings import WorkerSettings
@@ -360,27 +350,25 @@ if __name__ == "__main__":
 TASKQ_QUEUES=digests,email python -m myapp.worker
 ```
 
-!!! warning "Do not pre-validate the registry"
+!!! warning "Do not validate the registry yourself"
     The worker calls `registry.validate()` after auto-registering
-    `WorkerSettings`, `Clock`, and `asyncpg.Pool`. Pre-validating raises
-    `MissingProvider`.
+    `WorkerSettings`, `Clock`, and `asyncpg.Pool`. Validating it before that
+    raises `MissingProvider`.
 
-| Scope | Lifetime | Use |
-|---|---|---|
-| `PROCESS` | Worker process lifetime | Config, shared singletons |
-| `LOOP` | Event loop lifetime | HTTP clients, SMTP, Redis |
-| `TRANSIENT` | Per actor invocation | Per-request helpers |
+| Scope | Lifetime | Typical use |
+| --- | --- | --- |
+| `PROCESS` | The worker process | Config, shared read-only singletons |
+| `LOOP` | The event loop | HTTP clients, SMTP, Redis |
+| `TRANSIENT` | One actor call | Per-request helpers |
 
-See [Dependency Injection](dependency-injection.md).
+See [Dependency Injection](../guides/dependency-injection.md).
 
----
+## Part 6: Fan out with a batch
 
-## Part 6: Batch Fan-Out
+Sending one email at a time does not scale. Fan the per-user sends out as child
+jobs with `ctx.jobs.enqueue_batch()`. Add a `compile_batch_digest` actor:
 
-Instead of sending one email at a time, fan out individual send jobs using
-`ctx.jobs.enqueue_batch()`. Add a `compile_batch_digest` actor to `actors.py`:
-
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec - continues the user-local module the guide is building
 from datetime import date
 
 from taskq import EnqueueItem
@@ -425,13 +413,9 @@ async def compile_batch_digest(
 registry = [compile_digest, send_digest_email, compile_batch_digest]
 ```
 
-```bash
-TASKQ_QUEUES=digests,email python -m myapp.worker
-```
-
 Enqueue the batch digest from a script:
 
-```python no-exec — not executed: continues the user-local module the guide is building
+```python no-exec - continues the user-local module the guide is building
 # myapp/enqueue_batch.py
 import asyncio
 from datetime import date
@@ -462,15 +446,17 @@ python -m myapp.enqueue_batch
 ```
 
 !!! note "Sub-job enqueue is transactional"
-    Sub-jobs via `ctx.jobs.enqueue_batch()` are part of the parent's database
-    transaction. If the parent raises, sub-jobs are rolled back atomically.
+    Child jobs added through `ctx.jobs.enqueue_batch()` join the parent's
+    database transaction. If the parent raises, the child jobs roll back with
+    it.
 
----
+Batch enqueue has its own page: [Batches](../guides/jobs/batches.md) covers
+`enqueue_batch_fast()`, failure policies, finalizers, and `wait_for_batch()`.
 
-## Part 7: Cron Scheduling
+## Part 7: Run it on a schedule
 
-Wire up a cron schedule so the batch digest fires every day at 03:00 UTC.
-Declare it with `cron()`; the worker auto-discovers and persists it at startup.
+Declare a cron schedule so the batch digest fires every day at 03:00 UTC. The
+worker discovers and persists the declaration at startup.
 
 ```python
 from taskq import cron
@@ -496,35 +482,35 @@ cron(
 TASKQ_QUEUES=digests,email python -m myapp.worker
 ```
 
-The `cron()` call auto-registers at import time. At worker startup the
-bootstrap creates it in `cron_schedules` (create-only, skip-on-conflict by
-default; pass `definition_owner="code"` to converge definition changes on
-worker boot). The maintenance leader fires the job daily at 03:00 UTC.
+`cron()` registers the schedule at import time. At worker startup the bootstrap
+creates the row in `cron_schedules`. That write is create-only and skips on
+conflict by default; pass `definition_owner="code"` to converge definition
+changes on every worker boot. The maintenance leader fires the job daily at
+03:00 UTC.
 
-| Parameter | Description |
-|---|---|
-| `expression` | Standard 5-field cron expression. |
-| `actor` | Actor name; must match a registered `ActorRef.name`. |
-| `payload_factory` | Dotted path to a callable returning `dict` or `BaseModel`. |
-| `static_payload` | Fixed payload dict. Mutually exclusive with `payload_factory`. |
-| `identity_key` | Opaque key passed to `enqueue()` on every fire. Enables cron↔on-demand dedup. |
+| Parameter | Meaning |
+| --- | --- |
+| `expression` | Standard five-field cron expression |
+| `actor` | Actor name, which must match a registered `ActorRef.name` |
+| `payload_factory` | Dotted path to a callable returning a `dict` or `BaseModel` |
+| `static_payload` | Fixed payload, mutually exclusive with `payload_factory` |
+| `identity_key` | Key passed to `enqueue()` on every fire, which lets a cron fire deduplicate against an on-demand enqueue |
 
-See [Cron Scheduling](cron.md) for per-property schedules and DST.
+See [Cron Scheduling](../guides/cron.md) for timezones, DST handling, and
+per-property schedules.
 
----
+## Part 8: Report progress and handle cancellation
 
-## Part 8: Progress & Cancellation
+A batch digest can process thousands of users. Add a progress and cancellation
+loop at the start of `compile_batch_digest`'s body, before the `items` list
+comprehension.
 
-The batch digest may process thousands of users. Add a progress and
-cancellation loop to the start of `compile_batch_digest`'s body, before the
-existing `items` list comprehension:
-
-```python no-exec — not executed: excerpt of a larger listing (does not stand alone)
+```python no-exec - excerpt of a larger listing, does not stand alone
     total = len(payload.user_ids)
 
     for i, uid in enumerate(payload.user_ids):
         # Raises CancelledError when a cancel has been requested, so the job
-        # lands in `cancelled`. Returning instead would mark it `succeeded`.
+        # lands in `cancelled`. Returning normally would mark it `succeeded`.
         ctx.check_cancelled()
 
         await ctx.progress(
@@ -534,13 +520,9 @@ existing `items` list comprehension:
         )
 ```
 
-```bash
-TASKQ_QUEUES=digests,email python -m myapp.worker
-```
-
 Cancel a running job from client code:
 
-```python no-exec — not executed: continues the user-local module the guide is building
+```python no-exec - continues the user-local module the guide is building
 # myapp/cancel.py
 import asyncio
 from datetime import date
@@ -560,8 +542,8 @@ async def main() -> None:
                 target_date=date(2026, 7, 10),
             ),
         )
-        # Synchronise on the job's own event stream instead of sleeping:
-        # the first `running` state-change means the worker has claimed it.
+        # Wait on the job's own event stream instead of sleeping: the first
+        # `running` state change means a worker has claimed it.
         async with asyncio.timeout(30.0):
             async for event in handle.progress_stream():
                 if event.status == "running":
@@ -577,23 +559,20 @@ asyncio.run(main())
 python -m myapp.cancel
 ```
 
-!!! note "Redis required for real-time progress streaming"
-    `progress_stream()` requires `[redis]` extra and `TASKQ_REDIS_URL`. Without
-    Redis it falls back to 500 ms Postgres polling.
+!!! note "Redis makes progress real time"
+    `progress_stream()` is real time with the `[redis]` extra and
+    `TASKQ_REDIS_URL`. Without Redis it falls back to 500 ms Postgres polling.
 
-See [Progress](progress.md) and [Cancellation](cancellation.md).
+See [Progress](../guides/progress.md) and
+[Cancellation](../guides/cancellation.md).
 
----
+## Part 9: Test without a database
 
-## Part 9: Testing
+`InMemoryBackend` and `FakeClock` run the whole enqueue, dispatch, and execute
+cycle in process. Register a stub, enqueue, drain, and assert.
 
-Test the digest system without Postgres or Redis using `InMemoryBackend` and
-`FakeClock`. Register stubs, enqueue jobs, call `run_until_drained()`, assert.
-The full test-support surface is indexed in the
-[Testing API reference](../api-reference/testing.md).
-
-```python no-exec — not executed: continues the user-local module the guide is building
-# tests/test_digest.py
+```python no-exec - continues the user-local module the guide is building
+# myapp/tests/digest_checks_test.py
 from datetime import UTC, date, datetime
 
 from taskq import FakeClock, JobsClient
@@ -606,8 +585,8 @@ async def test_compile_digest_returns_result() -> None:
     backend = InMemoryBackend(clock=clock)
     client = JobsClient(backend)
     # Pass the ActorRef, not the bare name: the ref carries the declared
-    # payload model, so the stub validates payloads against it (a bare name
-    # falls back to the permissive PassthroughPayload and emits a warning).
+    # payload model, so the stub validates payloads against it. A bare name
+    # falls back to the permissive PassthroughPayload and logs a warning.
     backend.register_stub(
         compile_digest,
         lambda p, ctx: {"user_id": p["user_id"], "notification_count": 3, "summary": "3 new"},
@@ -652,42 +631,47 @@ async def test_direct_invocation_no_queue() -> None:
 ```
 
 ```bash
-uv run pytest tests/test_digest.py -v
+uv run pytest myapp/tests/digest_checks_test.py -v
 ```
 
-| Testing primitive | Purpose |
-|---|---|
-| `InMemoryBackend` | In-process backend simulating the full enqueue-dispatch-execute cycle. |
-| `FakeClock` | Deterministic clock (`advance()` and `move_to()` control time). |
-| `register_stub(actor, fn)` | Register `(payload, ctx) -> dict` that `run_until_drained` executes. Pass the `ActorRef`, not its name, so the stub validates payloads against the actor's declared model and inherits its retry policy, hooks, and result TTL. |
-| `run_until_drained()` | Drive the dispatch loop to completion, auto-advancing through snoozes. |
+| Helper | Purpose |
+| --- | --- |
+| `InMemoryBackend` | An in-process backend that simulates the full enqueue, dispatch, and execute cycle |
+| `FakeClock` | A deterministic clock; `advance()` and `move_to()` control time |
+| `register_stub(actor, fn)` | Registers a `(payload, ctx) -> dict` handler that `run_until_drained()` executes |
+| `run_until_drained()` | Drives the dispatch loop to completion, stepping through snoozes |
 
-!!! note "Stubs receive payload as `dict`"
-    The stub receives `(payload: dict, ctx)` where `ctx` has `job_id`,
-    `attempt`, `payload`, and `cancel_event`. Call the `ActorRef` directly to
-    test real handler logic: `await compile_digest(payload)`.
+Pass the `ActorRef` rather than its name to `register_stub`, so the stub
+validates payloads against the actor's declared model and inherits its retry
+policy, hooks, and result TTL.
 
-See [Testing](testing.md) for the full toolkit.
+!!! note "Stubs receive the payload as a `dict`"
+    The stub signature is `(payload: dict, ctx)`, where `ctx` carries `job_id`,
+    `attempt`, `payload`, and `cancel_event`. To exercise the real handler body,
+    call the `ActorRef` directly: `await compile_digest(payload)`.
 
----
+See [Testing](../guides/testing.md) for the full toolkit.
 
 ## Summary
 
-| Part | Pattern | Key API |
-|---|---|---|
+| Part | Pattern | API |
+| --- | --- | --- |
 | 1 | First actor | `@actor`, `TaskQ`, `tq.enqueue()` |
-| 2 | Results & waiting | `handle.wait()`, `result_ttl`, `JobFailed` |
-| 3 | Retries & errors | `RetryPolicy`, `non_retryable_exceptions`, `RetryAfter` |
+| 2 | Results and waiting | `handle.wait()`, `result_ttl`, `JobFailed` |
+| 3 | Retries and errors | `RetryPolicy`, `non_retryable_exceptions`, `RetryAfter` |
 | 4 | Deduplication | `unique_for`, `identity_key`, `was_existing` |
 | 5 | Dependency injection | `ProviderRegistry`, `Scope.LOOP`, `worker_main(di_registry=...)` |
 | 6 | Batch fan-out | `EnqueueItem`, `ctx.jobs.enqueue_batch()` |
 | 7 | Cron scheduling | `cron()`, `payload_factory` |
-| 8 | Progress & cancellation | `ctx.progress()`, `ctx.check_cancelled()`, `handle.cancel()` |
+| 8 | Progress and cancellation | `ctx.progress()`, `ctx.check_cancelled()`, `handle.cancel()` |
 | 9 | Testing | `InMemoryBackend`, `FakeClock`, `register_stub`, `run_until_drained` |
 
-Next steps: run the flagship fleet demo (narrated in
-`examples/fleet_demo/README.md`; run with
-`uv run python -m examples.fleet_demo.run_demo`) to watch these same
-patterns — dispatch, rate-limit denials, cancels, cron, shutdown — through a
-real worker's logs on real containers, and browse `examples/README.md` for
-the full example application (trigger UI, admin UI, worker entrypoints).
+To watch these same patterns through a real worker's logs on real containers,
+run the fleet demo:
+
+```bash
+uv run python -m examples.fleet_demo.run_demo
+```
+
+`examples/actors/` groups a smaller set of runnable demos by feature, with one
+module per domain and a docstring describing what to look for.

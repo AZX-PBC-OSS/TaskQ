@@ -1,142 +1,83 @@
-# Getting Started
+# Quick Start
 
-From a fresh install to a running worker dispatching its first job.
+This page takes you from a fresh install to a worker that has run its first job.
+It assumes a local Postgres and uses the bundled Docker Compose file. For the
+full prerequisite policy, see [Installation](installation.md).
 
----
-
-## Prerequisites
-
-- Python 3.12 or later
-- `uv` or `pip` for package management
-- Postgres **18.6 minimum; 18.6+ and 19 covered by CI** (TaskQ follows a
-  `cloud major - 1` support floor, and within PG 18 the enforced patch level is
-  18.6 — earlier 18.x releases are refused at startup; the bundled Docker
-  Compose pins the `postgres:18.7` image for dev) — see
-  [Installation: prerequisites](installation.md#prerequisites) for the full
-  support policy
-- Redis (optional; required only for real-time progress fanout and admin UI live updates)
-
----
-
-## Installation
+## 1. Install
 
 ```bash
-pip install taskq-py                      # core only
-pip install "taskq-py[redis]"             # + real-time progress fanout, Redis rate limiters
-pip install "taskq-py[fastapi]"           # + admin UI
-pip install "taskq-py[redis,otel,fastapi]"  # full (add prometheus for scrapes)
+pip install taskq-py
 ```
 
-**Extras**
-
-| Extra | Installs | When you need it |
-|-------|----------|-----------------|
-| `taskq-py[flows]` | *(nothing — core-deps-only marker)* | The workflows engine opt-in marker (`import taskq.workflows`); see [Workflows](../guides/workflows.md) |
-| `taskq-py[redis]` | `redis>=8.0.1` | Real-time progress fanout, Redis-backed rate limiters |
-| `taskq-py[otel]` | `opentelemetry-sdk`, `opentelemetry-exporter-otlp` | OTel provider setup, in-process test utilities |
-| `taskq-py[fastapi]` | `fastapi`, `jinja2`, `sse-starlette`, `uvicorn` | Admin UI, SSE progress bridge |
-| `taskq-py[prometheus]` | `opentelemetry-exporter-prometheus` | Prometheus metric scrapes |
-| `taskq-py[oidc]` | `authlib>=1.9.5,<2`, `httpx2`, `itsdangerous` | OIDC/SSO auth for the admin UI; see [SSO / SAML](../guides/sso.md) |
-| `taskq-py[saml]` | `python3-saml`, `itsdangerous` | SAML/SSO auth for the admin UI; see [SSO / SAML](../guides/sso.md) |
-| `taskq-py[aad]` | `azure-identity`, `aiohttp` | Azure Entra ID managed-identity DB auth; see [Managed Identities](../guides/managed-identities.md) |
-| `taskq-py[aws]` | `boto3` | AWS IAM RDS auth for Postgres; see [Managed Identities](../guides/managed-identities.md) |
-| `taskq-py[vault]` | `hvac` | HashiCorp Vault dynamic credentials; see [Managed Identities](../guides/managed-identities.md) |
-| `taskq-py[reload]` | `watchfiles` | Autoreload of workers and the admin UI during local development |
-| `taskq-py[bench]` | `py-spy`, `pyinstrument` | Profilers for the `benchmarks/` toolkit |
-
----
-
-## Docker Compose quickstart
-
-The bundled `docker-compose.yml` starts Postgres, Redis, and the admin UI in one command. This is the fastest path to a running local environment.
+`[redis]` adds real-time progress fanout and Redis rate limiters. `[fastapi]`
+adds the admin UI. Everything else is optional, and
+[Installation](installation.md) lists the rest.
 
 ```bash
-docker compose up -d
+pip install "taskq-py[redis,fastapi]"
 ```
 
-Services started:
-
-| Service | Port | Notes |
-|---------|------|-------|
-| `postgres` | 5432 | Postgres with `max_connections=200`, `shared_buffers=256MB` |
-| `redis` | 6379 | Redis without persistence (`appendonly no`) |
-| `admin` | 8080 | TaskQ admin UI (`taskq ui serve --migrate`, so migrations are applied on startup) |
-
-The `admin` service runs `taskq ui serve --migrate` which applies pending migrations before starting the UI. When using the full compose stack you do not need to run migrations manually.
-
-To start Postgres and Redis only (for running the worker locally outside Docker):
+## 2. Start Postgres and apply the schema
 
 ```bash
 docker compose up -d postgres redis
+cp .env.example .env
+taskq migrate up
 ```
 
----
-
-## Environment setup
-
-Copy the example env file and adjust as needed:
+`migrate up` is idempotent and takes an advisory lock, so two replicas cannot
+race it. Check the schema at any time without changing it:
 
 ```bash
-cp .env.example .env
+taskq migrate status
 ```
 
-No env var is strictly required: `TASKQ_PG_DSN` defaults to `postgresql://taskq:taskq@localhost:5432/taskq`. For any real deployment, set it to your actual database.
+If you would rather run the admin UI from the same compose stack,
+`docker compose up -d` starts Postgres, Redis, and the UI on port 8080. The UI
+applies `pre`-phase migrations at startup; run `taskq migrate up` once to apply
+the `post` phase too.
 
-> **The default DSN is a footgun on a custom port.** The default points at
-> `localhost:5432`. If your Postgres listens elsewhere and the worker's
-> environment forgot `TASKQ_PG_DSN`, the worker connects to whatever is on
-> 5432 and fails with `InvalidPasswordError` ("password authentication
-> failed") — which reads as a wrong password when the real problem is a
-> wrong server. `taskq worker` prints the resolved (password-masked) DSN
-> with that error and names the variable; on a machine with nothing on
-> 5432 the failure is a connect refusal instead. Set the DSN explicitly in
-> every environment the worker runs in.
+### Set the DSN explicitly
+
+`TASKQ_PG_DSN` defaults to `postgresql://taskq:taskq@localhost:5432/taskq`. That
+default is the most common cause of a confusing first failure: a worker started
+without the variable connects to whatever listens on 5432 and fails with
+`InvalidPasswordError`, which reads like a wrong password when the real problem
+is a wrong server. `taskq worker` prints the resolved, password-masked DSN
+beside that error and names the variable. On a host with nothing on 5432 you get
+a connection refusal instead.
 
 ```dotenv
 # Direct PG DSN: sessions, LISTEN/NOTIFY, and advisory locks require this.
 TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq
 
-# Schema name for all TaskQ tables. Override if multi-tenanting.
+# Schema for all TaskQ tables.
 TASKQ_SCHEMA_NAME=taskq
 
 # Optional. Enables real-time progress fanout and admin UI live updates.
 TASKQ_REDIS_URL=redis://localhost:6379/0
 ```
 
-> **PgBouncer warning:** Advisory locks and `LISTEN/NOTIFY` require a direct Postgres connection. Do not point `TASKQ_PG_DSN` at a PgBouncer endpoint in transaction-pooling mode.
+!!! warning "PgBouncer"
+    Advisory locks and `LISTEN/NOTIFY` need a direct connection. Do not point
+    `TASKQ_PG_DSN` at a PgBouncer endpoint in transaction-pooling mode.
 
-TaskQ loads configuration through `dotenvmodel` with cascading `.env` discovery:
-`.env` → `.env.local` → `.env.{env}` → `.env.{env}.local`, where `{env}` comes from the `ENV` variable (default `dev`). Real environment variables take precedence over `.env` files; see [Configuration](../guides/configuration.md) for the full resolution rules.
+Configuration cascades through `.env`, `.env.local`, `.env.{env}`, and
+`.env.{env}.local`, where `{env}` comes from `ENV` (default `dev`). Real
+environment variables win over `.env` files. See
+[Configuration](../guides/configuration.md).
 
-The worker validates cross-field constraints at startup (e.g. `TASKQ_LOCK_LEASE` must cover the worst coherent failed-beat cascade: `max(TASKQ_HEARTBEAT_INTERVAL, TASKQ_HEARTBEAT_COMMAND_TIMEOUT) + (TASKQ_MAX_HEARTBEAT_FAILURES + 1) × (TASKQ_HEARTBEAT_INTERVAL + TASKQ_HEARTBEAT_COMMAND_TIMEOUT)`, 58 s at the defaults). See [Worker](../guides/workers.md) for the full settings reference.
+## 3. Write an actor
 
----
-
-## Run migrations
-
-Apply all pending migrations before starting a worker:
-
-```bash
-taskq migrate up
-```
-
-The command is idempotent: re-running against an up-to-date schema is a no-op. To inspect applied and pending migrations without making changes:
-
-```bash
-taskq migrate status
-```
-
-Alternatively, set `TASKQ_MIGRATE_ON_START=true` to have the admin UI apply migrations automatically at startup. Production workers should still run `taskq migrate up` manually before the worker process starts.
-
----
-
-## Define your first actor
-
-An actor is a function decorated with `@actor`. Both `async def` and plain `def` are supported; sync functions run in a thread via `asyncio.to_thread()` to avoid blocking the event loop. The payload and result must be `pydantic.BaseModel` subclasses. `@actor` can be applied bare or with keyword arguments:
+An actor is a function decorated with `@actor`. The first parameter is the
+payload and must be a Pydantic model. Put actors in an importable module,
+because the worker loads them by dotted path.
 
 ```python
 # myapp/actors.py
 from pydantic import BaseModel
+
 from taskq import actor
 
 
@@ -150,27 +91,41 @@ class SendEmailResult(BaseModel):
     message_id: str
 
 
-# Bare form: omit retry for the default: 3 attempts, exponential backoff.
 @actor
 async def send_email(payload: SendEmailPayload) -> SendEmailResult:
-    # Replace with your real email logic.
-    print(f"Sending '{payload.subject}' to {payload.to}")
+    # Replace this with your real email logic.
+    print(f"Sending {payload.subject!r} to {payload.to}")
     return SendEmailResult(message_id="msg-123")
 
 
-# Parameterised form: override queue, retry policy, etc.
-# @actor(queue="priority")
-# async def send_email(...) -> ...:
-#     ...
+# The worker's --actors flag resolves this attribute.
+registry = [send_email]
 ```
 
-The `@actor` decorator validates the signature at import time. It rejects unannotated parameters and payload types that are not `BaseModel` subclasses. Both `async def` and `def` are accepted.
+The decorator validates the signature at import time. It rejects unannotated
+parameters, a payload type that is not a `BaseModel` subclass, and a missing
+return annotation. Both `async def` and `def` are accepted; a sync actor runs
+through `asyncio.to_thread()`, so it never blocks the event loop.
 
-**Sync actors** run via `asyncio.to_thread()`, so the event loop is never blocked. Cancellation for sync actors is cooperative: poll `ctx.should_abort()` in long-running loops. LOOP-scoped DI dependencies (e.g. `asyncpg.Connection`) are not thread-safe and should not be used by sync actors; the worker logs a warning at startup validation when a sync actor declares one. See [Actor API: Sync actors](../guides/actors.md#sync-actors) for details.
+To override defaults, pass keyword arguments. The bare form is the same as
+`@actor(queue="default")` with the default retry policy of 3 attempts and
+exponential backoff.
 
-**Tags** can be attached at enqueue time for filtering and categorization:
+```python no-exec - fragment, names bound by an earlier fence
+@actor(queue="priority", max_concurrent=4, max_pending=1000)
+async def send_email(payload: SendEmailPayload) -> SendEmailResult: ...
+```
 
-```python no-exec — not executed: fragment, names bound by an earlier fence
+Sync actors cannot be force-cancelled, so they must poll `ctx.should_abort()` in
+long loops, and they should not hold LOOP-scoped dependencies such as
+`asyncpg.Connection`. See [Actors](../guides/actors.md).
+
+## 4. Add tags for filtering
+
+Tags are optional labels stored in `jobs.tags`. They have no routing effect, but
+they show up as filters in the admin UI and in `JobFilter` queries.
+
+```python no-exec - fragment, names bound by an earlier fence
 handle = await client.enqueue(
     send_email,
     SendEmailPayload(to="user@example.com", subject="Hello", body="World"),
@@ -178,32 +133,22 @@ handle = await client.enqueue(
 )
 ```
 
-Tags appear in the admin UI as filterable badges. Tag validation: `\A\w(?:[\w\-:]*\w)?\Z` (interior colons allowed, e.g. `tenant:acme`), max 255 chars per tag (short tags like `ci` are fine). See [Jobs: Tags](../guides/jobs-clients.md#tags) for details.
+A tag must match `\A\w(?:[\w\-:]*\w)?\Z`, which allows interior colons for
+namespaced tags such as `tenant:acme`, and must be at most 255 characters. See
+[Jobs and Clients: Tags](../guides/jobs-clients.md#tags).
 
-See [Actor API](../guides/actors.md) for the full decorator reference: queue assignment, retry policies, concurrency caps, singletons, rate limits, and DI dependencies.
+## 5. Start a worker
 
----
-
-## Register actors and start a worker
-
-The worker needs a reference to your actor registry. The `--actors` flag takes a `module:attribute` import path. The attribute must resolve to a `Mapping[str, ActorRef]` or a `list`/`tuple` of `ActorRef` objects. Generators are not accepted: they are exhausted during type-checking and cannot be iterated again for dispatch.
-
-Define a registry in your actors module:
-
-```python no-exec — not executed: fragment, names bound by an earlier fence
-# myapp/actors.py  (continued)
-registry = [send_email]
-# or equivalently:
-# registry = {"send_email": send_email}
-```
-
-Start the worker:
+`--actors` takes a `module:attribute` path. The attribute must resolve to a
+`Mapping[str, ActorRef]` or to a `list` or `tuple` of `ActorRef` objects.
+Generators are rejected, because they are consumed during type checking and
+cannot be iterated again for dispatch.
 
 ```bash
 taskq worker --actors myapp.actors:registry
 ```
 
-The worker reads configuration from environment variables (or `.env`). You can override key settings at the command line:
+Override settings on the command line when needed:
 
 ```bash
 taskq worker --actors myapp.actors:registry \
@@ -211,43 +156,44 @@ taskq worker --actors myapp.actors:registry \
   --max-concurrency 16
 ```
 
-To start a worker from Python (e.g., in a process supervisor or test harness):
+A worker consumes only the `default` queue unless told otherwise. If an actor
+declares `queue="priority"` and the worker was started without `--queues
+priority`, the enqueue succeeds and `handle.wait()` times out, because no
+consumer will ever claim the job.
 
-```python no-exec — not executed: continues the user-local module the guide is building
+The worker validates cross-field settings at startup. One example is
+`TASKQ_LOCK_LEASE`, which must cover the worst coherent failed-heartbeat
+cascade; at the defaults that is 58 seconds. See [Workers](../guides/workers.md)
+for the full settings reference.
+
+To start a worker from Python, for example in a process supervisor or a test
+harness:
+
+```python no-exec - continues the user-local module this guide is building
 from taskq.settings import WorkerSettings
 from taskq.worker import worker_main
 from myapp.actors import send_email
 
 settings = WorkerSettings.load()
-# actor_registry keys must match each ActorRef's registered name
-# (defaults to the function's __qualname__).
-# Passing actor_registry=None runs stub consumers only: not for production use.
+# Keys must match each ActorRef's registered name.
+# actor_registry=None runs stub consumers only; never use that in production.
 exit_code = worker_main(settings, actor_registry={"send_email": send_email})
 ```
 
-To run a worker until the queue is **drained, then exit** — the shape a
-demo, test harness, or CI step wants — pass `until_idle=True` (or
-`--until-idle` on the CLI): the worker exits 0 when every job succeeded, 3
-when some failed, 4 when `--idle-max-runtime` was exceeded.
+Pass `until_idle=True` (or `--until-idle` on the CLI) to drain the queue and
+exit, which suits demos, test harnesses, and CI steps. The exit code is 0 when
+every job succeeded, 3 when some failed, and 4 when `--idle-max-runtime` was
+exceeded.
 
-```python no-exec — not executed: continues the user-local module the guide is building
+```python no-exec - continues the user-local module this guide is building
 exit_code = worker_main(settings, actor_registry={"send_email": send_email}, until_idle=True)
 ```
 
-See [Worker: Until-idle mode](../guides/workers.md#until-idle-mode) for the settle window and the scheduled-jobs caveat.
+## 6. Enqueue a job and wait for the result
 
-See [Worker](../guides/workers.md) for pool sizing, heartbeat configuration, and graceful shutdown.
-
----
-
-## Enqueue a job
-
-The `TaskQ` facade is the production entry point for enqueuing from application
-code (a FastAPI route, a script, anything outside a worker): it owns the
-Postgres pool, resolves the schema the way the worker does, and hands you
-enqueue-plus-wait in one object.
-
-**Production (real Postgres):**
+`TaskQ` is the client for application code: a FastAPI route, a script, anything
+outside a worker. It owns the Postgres pool, resolves the schema the way the
+worker does, and gives you enqueue plus wait in one object.
 
 ```python
 import asyncio
@@ -270,8 +216,8 @@ class SendEmailResult(BaseModel):
     message_id: str
 
 
-# In a real application this lives in myapp/actors.py (the module the
-# worker's --actors flag resolves).
+# In a real application this lives in myapp/actors.py, the module the
+# worker's --actors flag resolves.
 @actor
 async def send_email(payload: SendEmailPayload) -> SendEmailResult:
     return SendEmailResult(message_id="msg-123")
@@ -280,12 +226,12 @@ async def send_email(payload: SendEmailPayload) -> SendEmailResult:
 async def main() -> None:
     settings = TaskQSettings.load()
 
-    # First run on a fresh database: apply the schema migrations
-    # (`taskq migrate up` does the same from the CLI).
+    # First run on a fresh database: apply the schema migrations.
+    # `taskq migrate up` does the same from the CLI.
     conn = await asyncpg.connect(str(settings.resolved_pg_dsn_direct))
     try:
-        # phase=None applies every migration phase, matching `taskq migrate up`
-        # (the default phase="pre" would silently skip the :post migrations).
+        # phase=None applies every phase, matching `taskq migrate up`.
+        # The default, phase="pre", silently skips the post migrations.
         await apply_pending_locked(conn=conn, schema=str(settings.schema_name), phase=None)
     finally:
         await conn.close()
@@ -298,126 +244,118 @@ async def main() -> None:
         print(handle.job_id)  # UUID of the enqueued job
         print(handle.was_existing)  # False for a fresh enqueue
 
-        # Nothing runs the job until a worker consumes it. Start the worker
-        # from the previous section and re-run to see the job complete;
-        # without a consumer, wait() times out with a bare TimeoutError.
+        # Nothing runs the job until a worker claims it. With the worker from
+        # step 5 running, this returns the result; without one it times out.
         try:
-            result = await handle.wait(timeout=10.0)
-            print(result.message_id)  # SendEmailResult.message_id
+            result = await handle.wait(timeout=5.0)
+            print(result.message_id)
         except TimeoutError:
-            print("no worker consumed the job within 10s")
+            print("no worker consumed the job within 5s")
 
 
 asyncio.run(main())
 ```
 
-`handle.wait()` returns only once a consumer has run the job; see
-[Wait for a result](#wait-for-a-result) below for what it raises. For the
-full production wiring pattern — including a FastAPI application that shares
-the worker's pools via dependency injection — see
-[Client API](../guides/jobs-clients.md).
+For the production wiring used by a FastAPI application, including sharing pools
+with the worker through dependency injection, see
+[Jobs and Clients](../guides/jobs-clients.md).
 
-**For tests and local demos (no infrastructure):** `JobsClient` over
-`InMemoryBackend` runs entirely in-process, no Postgres or Redis needed.
-It is not persistent and holds state in memory only — never for production:
+### The same call with no infrastructure
 
-```python no-exec — not executed: continues the user-local module the guide is building
+`JobsClient` over `InMemoryBackend` runs entirely in process, with no Postgres
+and no Redis. It keeps state in memory only, so it is for tests and demos, never
+for production.
+
+```python no-exec - continues the user-local module this guide is building
 from datetime import UTC, datetime
+
 from taskq import FakeClock, JobsClient
-from taskq.testing.in_memory import InMemoryBackend
-from myapp.actors import send_email, SendEmailPayload
+from taskq.testing import InMemoryBackend
+from myapp.actors import SendEmailPayload, send_email
 
 
 async def demo() -> None:
-    clock = FakeClock(start=datetime.now(UTC))
-    backend = InMemoryBackend(clock=clock)
+    backend = InMemoryBackend(clock=FakeClock(start=datetime.now(UTC)))
     client = JobsClient(backend)
+    backend.register_stub(
+        send_email,
+        lambda payload, ctx: {"message_id": "msg-123"},
+    )
 
     handle = await client.enqueue(
         send_email,
         SendEmailPayload(to="user@example.com", subject="Hello", body="World"),
     )
-    print(handle.job_id)  # UUID of the enqueued job
-    print(handle.was_existing)  # False for a fresh enqueue
+    print(handle.job_id)
+    print(handle.was_existing)
 ```
 
-The production path never goes through `open_worker_deps` from application
-code: `PostgresBackend` is built internally by the worker and is not
-constructible from a bare pool in standalone code — the `TaskQ` facade above
-is the supported way to reach Postgres from a client process.
+Application code never builds a `PostgresBackend` itself. The `TaskQ` facade is
+the supported way to reach Postgres from a client process.
 
----
+## 7. Understand what `wait()` can raise
 
-## Wait for a result
+`JobHandle.wait()` polls until the job reaches a terminal status, then
+deserialises the stored result.
 
-`JobHandle.wait()` polls until the job reaches a terminal status and returns the deserialized result:
-
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec - fragment, names bound by an earlier fence
 result = await handle.wait(timeout=30.0)
-print(result.message_id)  # SendEmailResult.message_id
+print(result.message_id)
 ```
 
-`wait()` returns only once a **consumer** has run the job. Nothing executes it until then: in production the worker from the previous section is the consumer; in an in-process demo, register a stub and drain the backend before waiting:
+| Exception | Meaning |
+| --- | --- |
+| `JobFailed` | The job ended `failed`, `cancelled`, `crashed`, or `abandoned`. The job row is attached as `exc.row`. |
+| `ResultUnavailable` | The job succeeded but no result is stored, for example after result TTL expiry or when the actor returned `None` for a non-`None` result type. |
+| `TimeoutError` | `timeout` elapsed before any terminal transition. Without a consumer the timeout is the only signal you get. |
 
-```python no-exec — not executed: fragment, names bound by an earlier fence
+In an in-process demo, register a stub and drain the backend before waiting:
+
+```python no-exec - fragment, names bound by an earlier fence
 backend.register_stub(send_email, lambda payload, ctx: SendEmailResult(message_id="msg-123"))
 await backend.run_until_drained()
 result = await handle.wait(timeout=30.0)  # now resolves
 ```
 
-Without a consumer, `wait()` times out after `timeout` seconds — a bare `TimeoutError` with no other signal.
+## 8. Check worker health
 
-`wait()` raises:
-
-- `JobFailed`: the job reached a non-success terminal state (`failed`, `cancelled`, `crashed`, or `abandoned`); the raw job row is attached as `exc.row`.
-- `ResultUnavailable`: the job succeeded but no result was stored (e.g., result TTL expired, or the actor returned `None` while `R` is non-`None`).
-- `TimeoutError`: `timeout` elapsed before any terminal transition was observed.
-
----
-
-## Verify with health checks
-
-Once a worker is running, probe it via the CLI health subcommands. `taskq health` requires a subcommand:
+`taskq health` requires a subcommand. All three connect to the worker's Unix
+socket and exit 0 on success, 1 on failure.
 
 ```bash
-taskq health live     # returns 0 if the worker process is alive
-taskq health ready    # returns 0 if the worker can reach the database
-taskq health metrics  # returns current worker metrics
+taskq health live     # the worker process is alive
+taskq health ready    # the worker can reach the database
+taskq health metrics  # current worker metrics
 ```
 
-All health commands connect to the worker's Unix socket and return exit code 0 on success, 1 on failure. The commands must be run on the same host as the worker. An unconfigured worker binds the per-process default `/tmp/taskq_health_<pid>.sock` (logged at boot as `health-server-started`'s `socket_path`), so set `TASKQ_HEALTH_SOCKET_PATH` to that path before probing it.
+These commands must run on the same host as the worker. A worker with no
+configured path binds a per-process default socket at
+`/tmp/taskq_health_<pid>.sock`, logged at boot as `health-server-started` with
+its `socket_path`. Set `TASKQ_HEALTH_SOCKET_PATH` to that path before probing.
 
----
+## 9. Open the admin UI
 
-## Open the admin UI
-
-If you used `docker compose up -d` or ran `taskq ui serve` manually, the admin UI is available at:
-
-```
-http://localhost:8080/admin
-```
-
-The UI provides a live view of queues, jobs, workers, and actor configurations. Live updates are delivered over Server-Sent Events when `TASKQ_REDIS_URL` is set.
-
-To run the admin UI as a standalone process:
+If you used `docker compose up -d` or started `taskq ui serve`, the UI is at
+`http://localhost:8080/admin`. It shows live queues, jobs, workers, and actor
+configuration, with SSE updates when `TASKQ_REDIS_URL` is set.
 
 ```bash
 taskq ui serve --host 0.0.0.0 --port 8080
 ```
 
-See [Admin UI](../guides/admin-ui.md) for the full reference.
-
----
+Outside a dev environment the UI refuses to start without an auth dependency,
+so configure SSO or pass your own. See [Admin UI](../guides/admin-ui.md).
 
 ## Next steps
 
-| Topic | Doc |
-|-------|-----|
-| Actor options: retry policies, concurrency caps, singletons, DI | [Actor API](../guides/actors.md) |
-| Enqueueing, `JobHandle.wait()`, cancellation, unique jobs | [Client API](../guides/jobs-clients.md) |
-| Worker configuration, pools, heartbeat, graceful shutdown | [Worker](../guides/workers.md) |
-| Going to production: timeouts, sizing, fan-out patterns, footguns | [Operations & Adoption](../guides/ops.md) |
-| CLI command reference | [CLI](../guides/cli.md) |
+| Topic | Page |
+| --- | --- |
+| Actor options: retries, concurrency limits, singletons, DI | [Actors](../guides/actors.md) |
+| Enqueueing, `JobHandle.wait()`, deduplication, cancellation | [Jobs and Clients](../guides/jobs-clients.md) |
+| Batch enqueue, failure policies, finalizers | [Batches](../guides/jobs/batches.md) |
+| Worker configuration, pools, heartbeat, shutdown | [Workers](../guides/workers.md) |
+| Timeouts, sizing, fan-out patterns | [Operations](../guides/ops.md) |
+| CLI reference | [CLI](../guides/cli.md) |
 | Admin UI | [Admin UI](../guides/admin-ui.md) |
 | Testing with `InMemoryBackend` and pytest fixtures | [Testing](../guides/testing.md) |
-| Architecture internals | [Architecture](../architecture.md) |
+| Dispatch internals | [Architecture](../architecture.md) |

@@ -3796,8 +3796,9 @@ async def _stranded_jobs_loop(ctx: SweepContext, shutdown: asyncio.Event) -> Non
         except Exception as exc:
             # error_class/error_message (not the shared helper's error=repr(exc))
             # and the stranded-jobs-query-failed name are a documented log
-            # contract (docs/guides/upgrading.md, "Sub-enqueue failure events
-            # carry error_class/error_message"), preserved here even though
+            # contract (docs/guides/upgrading/breaking-changes.md,
+            # "Sub-enqueue failure events carry error_class and error_message"),
+            # preserved here even though
             # the read-failed-detector shape is otherwise shared.
             record_sweep_timeout("stranded_jobs")
             log.warning(

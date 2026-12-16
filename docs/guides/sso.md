@@ -1,28 +1,24 @@
-# SSO / SAML
+# SSO and SAML
 
-The TaskQ admin UI supports optional single sign-on (SSO) via **OIDC** (primary,
-for Microsoft Entra ID and any OIDC-compliant provider) and **SAML** (for legacy
-IdPs), behind a shared abstraction. Both are purely additive: the default
-(`TASKQ_SSO_BACKEND=none`) remains the unauthenticated / bring-your-own-auth
-behavior described in [admin-ui.md](admin-ui.md).
+The TaskQ admin UI can authenticate users through OpenID Connect (OIDC) or
+SAML. OIDC is the recommended option and works with Microsoft Entra ID and any
+OIDC provider. SAML is available for identity providers that require it.
 
----
+Both are opt-in. The default, `TASKQ_SSO_BACKEND=none`, leaves authentication
+to your own dependency or reverse proxy.
 
-## Which one should I use?
+## Which protocol?
 
 | | OIDC (`taskq-py[oidc]`) | SAML (`taskq-py[saml]`) |
 |---|---|---|
-| **Native dependencies** | None (pure Python) | None on common platforms; see [SAML container requirements](#saml-container-requirements) |
-| **Setup complexity** | Lower | Slightly higher (IdP metadata exchange; no container changes needed on common platforms) |
-| **Entra support** | App registrations (recommended) | Enterprise applications (SAML gallery/non-gallery) |
-| **When to use** | Default for new integrations | Only if an IdP or compliance requirement mandates SAML |
+| native dependencies | none, pure Python | none on common platforms |
+| setup | app registration or client credentials | metadata exchange with the identity provider |
+| Entra | app registrations | enterprise applications |
+| when to use | default for new deployments | only when an identity provider or compliance rule requires SAML |
 
-**Default to OIDC.** It requires no system packages, no container changes, and
-works against any OIDC provider. Reserve SAML for IdPs that genuinely require it.
+Choose OIDC unless you have a specific reason not to.
 
----
-
-## Quick start: OIDC with `taskq ui serve`
+## Quick start with OIDC
 
 ```sh
 pip install 'taskq-py[fastapi]' 'taskq-py[oidc]'
@@ -37,91 +33,66 @@ export TASKQ_OIDC_SESSION_SECRET="$(python -c 'import secrets; print(secrets.tok
 taskq ui serve
 ```
 
-The CLI reads `TASKQ_SSO_BACKEND` and the matching `TASKQ_OIDC_*` settings,
-builds the auth bundle, and mounts the `/login`, `/callback`, and `/logout`
-routes alongside the admin router at `/admin`. When `TASKQ_SSO_BACKEND=oidc`
-(or `saml`), a non-`None` `auth_dependency` is passed to `create_router`, which
-also satisfies the `admin_ui_require_auth` fail-closed check.
+The CLI reads `TASKQ_SSO_BACKEND` and the matching settings, builds the auth
+bundle, and mounts `/login`, `/callback`, and `/logout` beside the admin router
+at `/admin`. With `TASKQ_SSO_BACKEND=oidc` or `saml`, the SSO dependency is
+passed to `create_router()` and satisfies the admin's fail-closed auth check.
 
-`TASKQ_SSO_BACKEND=none` (the default) preserves today's unauthenticated /
-BYO-auth behavior unchanged.
-
-### Cookie security in local dev
-
-`secure_cookie` is derived from `TASKQ_ENVIRONMENT`: set
-`TASKQ_ENVIRONMENT=dev` (or `development`) to use non-secure cookies over
-local `http://localhost`. In any other environment, cookies are `Secure`
-(HTTPS only).
-
----
+For local development over plain HTTP, set `TASKQ_ENVIRONMENT=dev` so session
+cookies are not marked `Secure`.
 
 ## OIDC configuration
 
-### `OIDCAuthConfig`
+`OIDCAuthConfig` fields:
 
-| Field | Type | Default | Env var |
-|---|---|---|---|
-| `issuer` | `str` | n/a | `TASKQ_OIDC_ISSUER` |
-| `client_id` | `str` | n/a | `TASKQ_OIDC_CLIENT_ID` |
-| `client_secret` | `str` | n/a | `TASKQ_OIDC_CLIENT_SECRET` |
-| `redirect_uri` | `str` | n/a | `TASKQ_OIDC_REDIRECT_URI` |
-| `session_secret` | `str` | n/a | `TASKQ_OIDC_SESSION_SECRET` |
-| `session_max_age_seconds` | `int` | `28800` (8h) | `TASKQ_OIDC_SESSION_MAX_AGE_SECONDS` |
-| `scope` | `str` | `openid profile email` | `TASKQ_OIDC_SCOPE` |
-| `group_claim` | `str \| None` | `None` | `TASKQ_OIDC_GROUP_CLAIM` |
-| `allowed_groups` | `str` | `""` (empty) | `TASKQ_OIDC_ALLOWED_GROUPS` (comma-separated) |
-| `group_resolver` | `Callable \| None` | `None` | _(programmatic only)_ |
+| Field | Default | Environment variable |
+|---|---|---|
+| `issuer` | required | `TASKQ_OIDC_ISSUER` |
+| `client_id` | required | `TASKQ_OIDC_CLIENT_ID` |
+| `client_secret` | required | `TASKQ_OIDC_CLIENT_SECRET` |
+| `redirect_uri` | required | `TASKQ_OIDC_REDIRECT_URI` |
+| `session_secret` | required | `TASKQ_OIDC_SESSION_SECRET` |
+| `session_max_age_seconds` | `28800` | `TASKQ_OIDC_SESSION_MAX_AGE_SECONDS` |
+| `scope` | `openid profile email` | `TASKQ_OIDC_SCOPE` |
+| `group_claim` | `None` | `TASKQ_OIDC_GROUP_CLAIM` |
+| `allowed_groups` | empty | `TASKQ_OIDC_ALLOWED_GROUPS` (comma-separated) |
+| `group_resolver` | `None` | programmatic only |
 
-`session_secret` should be at least 32 bytes of random data. Rotating it
-invalidates every outstanding session at once, since there is no session store to flush.
+Use at least 32 random bytes for `session_secret`. Rotating it invalidates every
+outstanding session at once; there is no session store to flush.
 
 ### Login flow
 
-1. **`/login`**: generates a PKCE `code_verifier` + `state`, stores both in a
-   short-lived signed cookie (separate from the session cookie), and redirects
-   to the IdP authorization endpoint.
-2. **`/callback`**: validates `state`, exchanges the code for tokens,
-   validates the ID token (issuer, audience, signature via JWKS), extracts
-   claims into `IdentityClaims`, sets the session cookie, and redirects to the
-   admin UI root.
-3. **`/logout`** (POST), requires a CSRF token bound to the live session
-   (the admin UI's Sign out control posts it), clears the session cookie,
-   and redirects to the admin root. `GET /logout` is refused (405), so a
-   forced top-level navigation from any page cannot clear an admin session
-   (see [Logging out](#logging-out)).
+1. `/login` generates a PKCE code verifier, a state value, and a nonce. It
+   stores them in a short-lived signed cookie and redirects to the identity
+   provider.
+2. `/callback` validates `state`, exchanges the code for tokens, validates the
+   ID token's issuer, audience, and signature through the provider's JWKS, and
+   builds `IdentityClaims`. It sets the session cookie and redirects to the
+   admin root.
+3. `/logout` is a POST with a session-bound CSRF token. It clears the session
+   cookie and redirects to the admin root. `GET /logout` returns `405`.
 
-On any error during `/callback` (token exchange failure, JWKS fetch timeout,
-invalid ID token), the user is redirected with a generic
-`?error=authentication+failed`; **never** raw exception text. The full
-exception is logged server-side.
+Any callback error redirects with `?error=authentication+failed`. The
+exception detail is logged server-side, never shown to the browser.
 
-### Discovery and JWKS caching
+### Discovery and JWKS cache
 
-`/login` needs the issuer's discovery document and `/callback` needs the
-discovery document plus the JWKS. Both are cached in memory per issuer with
-a 300 s TTL (bounded to the most recently used 16 issuers), so a flood of
-unauthenticated `/login` requests costs at most one outbound fetch per
-issuer per TTL window instead of one per request. A refresh that fails
-invalidates the issuer's cache entry, the next request starts from a fresh
-fetch rather than serving a document the IdP would not refresh, and a
-rotated IdP signing key is picked up when the entry expires, at most one
-TTL window later. The cache is process-local, like every store in the SSO
-layer; replicas fetch independently.
+The discovery document and JWKS are cached per issuer for 300 seconds, bounded
+to the 16 most recently used issuers. A failed refresh invalidates the entry,
+so the next request fetches fresh data instead of serving a stale document. A
+rotated signing key is picked up when the entry expires. The cache is
+process-local, so replicas fetch independently.
 
-### Group overage (Entra-specific)
+### Group overage on Entra
 
-Once a user belongs to more than ~200 groups, Entra omits the `groups` claim
-from the ID token and emits a `_claim_names`/`hasgroups` marker instead. The
-optional `group_resolver` callable handles this: it receives an
-`OIDCTokenContext` (ID token claims + access token) and returns a
-`frozenset[str]` of groups, typically by calling Microsoft Graph
-`/me/memberOf`. To use it, add `Group.Read.All` to `TASKQ_OIDC_SCOPE`.
-
-A reference Graph-API resolver (using `httpx2`) ships as a documented example;
-it is **not** a hard dependency of `taskq-py[oidc]`:
+When a user belongs to more than about 200 groups, Entra omits the `groups`
+claim and sends a marker instead. Supply a `group_resolver` to fetch groups
+from Microsoft Graph. Add `Group.Read.All` to `TASKQ_OIDC_SCOPE`.
 
 ```python
 import httpx2
+
 from taskq.web.admin.auth import OIDCAuthConfig, OIDCTokenContext, create_oidc_auth
 
 
@@ -131,16 +102,14 @@ async def graph_group_resolver(ctx: OIDCTokenContext) -> frozenset[str]:
     headers = {"Authorization": f"Bearer {ctx.access_token}"}
     groups: set[str] = set()
     url = "https://graph.microsoft.com/v1.0/me/memberOf?$select=id"
-    # One client for the whole page walk reuses its connection pool instead
-    # of paying connection setup again for every page.
     async with httpx2.AsyncClient() as client:
         while url:
             resp = await client.get(url, headers=headers)
             resp.raise_for_status()
             data = resp.json()
-            for g in data.get("value", []):
-                if g.get("@odata.type", "").endswith("group"):
-                    groups.add(g["id"])
+            for group in data.get("value", []):
+                if group.get("@odata.type", "").endswith("group"):
+                    groups.add(group["id"])
             url = data.get("@odata.nextLink")
     return frozenset(groups)
 
@@ -159,83 +128,62 @@ config = OIDCAuthConfig(
 bundle = create_oidc_auth(config, base_path="/admin")
 ```
 
----
-
 ## SAML configuration
 
-### `SAMLAuthConfig`
+`SAMLAuthConfig` fields:
 
-| Field | Type | Default | Env var |
-|---|---|---|---|
-| `entity_id` | `str` | n/a | `TASKQ_SAML_ENTITY_ID` |
-| `acs_url` | `str` | n/a | `TASKQ_SAML_ACS_URL` |
-| `idp_entity_id` | `str` | n/a | `TASKQ_SAML_IDP_ENTITY_ID` |
-| `idp_sso_url` | `str` | n/a | `TASKQ_SAML_IDP_SSO_URL` |
-| `idp_x509_cert` | `str` (PEM) | n/a | `TASKQ_SAML_IDP_X509_CERT` |
-| `sp_x509_cert` | `str \| None` | `None` | `TASKQ_SAML_SP_X509_CERT` |
-| `sp_private_key` | `str \| None` | `None` | `TASKQ_SAML_SP_PRIVATE_KEY` |
-| `session_secret` | `str` | n/a | `TASKQ_SAML_SESSION_SECRET` |
-| `session_max_age_seconds` | `int` | `28800` | `TASKQ_SAML_SESSION_MAX_AGE_SECONDS` (same default as OIDC) |
-| `group_attribute` | `str \| None` | `None` | `TASKQ_SAML_GROUP_ATTRIBUTE` |
-| `allowed_groups` | `str` | `""` (empty) | `TASKQ_SAML_ALLOWED_GROUPS` (comma-separated) |
-| `allow_cookieless_fallback` | `bool` | `false` | `TASKQ_SAML_ALLOW_COOKIELESS_FALLBACK` |
+| Field | Default | Environment variable |
+|---|---|---|
+| `entity_id` | required | `TASKQ_SAML_ENTITY_ID` |
+| `acs_url` | required | `TASKQ_SAML_ACS_URL` |
+| `idp_entity_id` | required | `TASKQ_SAML_IDP_ENTITY_ID` |
+| `idp_sso_url` | required | `TASKQ_SAML_IDP_SSO_URL` |
+| `idp_x509_cert` | required (PEM) | `TASKQ_SAML_IDP_X509_CERT` |
+| `sp_x509_cert` | `None` | `TASKQ_SAML_SP_X509_CERT` |
+| `sp_private_key` | `None` | `TASKQ_SAML_SP_PRIVATE_KEY` |
+| `session_secret` | required | `TASKQ_SAML_SESSION_SECRET` |
+| `session_max_age_seconds` | `28800` | `TASKQ_SAML_SESSION_MAX_AGE_SECONDS` |
+| `group_attribute` | `None` | `TASKQ_SAML_GROUP_ATTRIBUTE` |
+| `allowed_groups` | empty | `TASKQ_SAML_ALLOWED_GROUPS` (comma-separated) |
+| `allow_cookieless_fallback` | `false` | `TASKQ_SAML_ALLOW_COOKIELESS_FALLBACK` |
 
-### Routes
+Routes:
 
-- **`/login`**: builds a SAML `AuthnRequest` and redirects to the IdP SSO URL.
-- **`/callback`** (POST, the ACS endpoint): validates the signed SAML
-  response, requires the AuthnRequest correlation cookie set by `/login`
-  (see [Session handling](#session-handling); a cookie-less callback is
-  refused unless `allow_cookieless_fallback` is on), extracts the NameID +
-  attributes into `IdentityClaims`, sets the session cookie, and redirects
-  to the admin root.
-- **`/metadata`** (GET): returns SP metadata XML for IdP configuration.
-- **`/logout`** (POST), requires the session-bound CSRF token; clears the
-  session cookie (see [Logging out](#logging-out)).
+- `/login` builds an `AuthnRequest` and redirects to the identity provider.
+- `/callback` is the ACS endpoint. It validates the signed response and the
+  correlation cookie, extracts NameID and attributes into `IdentityClaims`,
+  sets the session cookie, and redirects to the admin root.
+- `/metadata` returns SP metadata XML for provider configuration.
+- `/logout` is a POST with the session-bound CSRF token.
 
-v1 supports SP-initiated flow only (the user hits `/login` first). IdP-initiated
-SSO is a non-goal for v1.
+Only identity-provider-initiated login is unsupported in this release; the
+user starts at `/login`.
 
 ### SAML container requirements
 
-`python3-saml` depends on the `xmlsec` Python package. As
-currently pinned, `xmlsec` ships prebuilt `manylinux`/`musllinux`
-wheels (Linux x86_64/aarch64, both
-glibc and musl) as well as macOS and Windows wheels, each bundling its
-native dependencies internally, confirmed via `ldd` against the installed
-extension module, which links only against base glibc (`libc`, `libm`,
-`libpthread`, `librt`), nothing `libxmlsec1`/`libxml2`/`libssl`-related.
-**No system package installation is required** to install or run
-`taskq-py[saml]` on any of these platforms: a plain `uv add "taskq-py[saml]"`
-(or `pip install`) into your application environment is sufficient, no
-system packages and no base-image rebuild needed.
+`python3-saml` depends on the `xmlsec` package. Prebuilt wheels exist for
+Linux x86_64 and aarch64 (glibc and musl), macOS, and Windows, and they bundle
+their native dependencies. On those platforms a plain `uv add
+"taskq-py[saml]"` or `pip install` needs no system packages.
 
-> **Container installs**: the production image ships **no pip and no uv**
-> (both are removed at build time — see the Dockerfile's runtime stage), so
-> `pip install taskq-py[saml]` inside a `taskq-worker`-based container fails
-> with `pip: not found`. Build the base image locally from this repository's
-> root `Dockerfile` (`docker build -t taskq-worker .`; CI does not push it to
-> a registry) and add extras in your extending Dockerfile. Note the build
-> inherits the image's non-root `USER`, so the install step needs `USER root`
-> and an out-of-`$HOME` uv cache (`/app` is root-owned):
->
-> ```dockerfile
-> FROM taskq-worker        # built locally via `docker build -t taskq-worker .`
-> USER root
-> COPY --from=ghcr.io/astral-sh/uv:0.13.10 /uv /usr/local/bin/uv
-> RUN UV_CACHE_DIR=/tmp/uv-cache uv pip install --python /app/.venv/bin/python "taskq-py[saml]"
-> USER taskq
-> COPY myapp/ myapp/
-> CMD ["taskq", "worker", "--actors", "myapp.actors:registry"]
-> ```
->
-> (The published distribution is `taskq-py`; `taskq[saml]` on PyPI resolves
-> to an unrelated package with no `saml` extra.)
+The production `taskq-worker` image contains no pip or uv. To add the extra,
+extend a locally built image:
 
-The one case that still needs system build dependencies is an **unsupported
-platform/architecture with no matching prebuilt wheel** (e.g. a niche or very
-new architecture), where the resolver would fall back to building `xmlsec`
-from source. If that happens, you'll need:
+```dockerfile
+FROM taskq-worker
+USER root
+COPY --from=ghcr.io/astral-sh/uv:0.13.10 /uv /usr/local/bin/uv
+RUN UV_CACHE_DIR=/tmp/uv-cache uv pip install --python /app/.venv/bin/python "taskq-py[saml]"
+USER taskq
+COPY myapp/ myapp/
+CMD ["taskq", "worker", "--actors", "myapp.actors:registry"]
+```
+
+The distribution is named `taskq-py`. The name `taskq` on PyPI is a different
+package and has no `saml` extra.
+
+An unsupported platform with no matching wheel falls back to building
+`xmlsec` from source and needs:
 
 ```dockerfile
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -243,103 +191,88 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 ```
 
-Check which case applies to your deployment target by running
-`uv add "taskq-py[saml]"` (or `pip install "taskq-py[saml]"`) directly; if it
-resolves a wheel (no compilation step in the install output), no system
-packages are needed.
+## Authorization
 
----
+### Authentication only
 
-## Authorization model
-
-### Default: authentication-only (IdP-side assignment)
-
-When no group field is configured (`group_claim=None` for OIDC,
-`group_attribute=None` for SAML), any user who completes the login flow is
-authorized. **This is the recommended configuration for Entra** regardless of
-protocol: enable **"User assignment required"** on the enterprise application
-and assign the specific users/groups who should have admin access. Entra then
-refuses to issue a token/assertion to anyone not assigned, so the app never sees
-a login attempt from an unauthorized user, no group-claim parsing is needed, and
-the group-overage edge case never comes up.
-
-### Optional: group/role allowlist
-
-When configured, the auth dependency additionally checks `IdentityClaims.groups`
-against `allowed_groups`. Empty intersection = `403 Forbidden` for every client
-(API and browser alike), with no `Location` redirect. The caller has already
-completed SSO, so sending them back to the IdP logs them in again and returns
-the same refusal - a redirect loop with no way out. The admin UI renders that
-`403` as "Access denied". Use this for app-side, in-repo-configurable control
-instead of (or in addition to) IdP-side assignment, or with IdPs that lack an
-app-assignment concept.
-
-**Fail-closed:** if `allowed_groups` is non-empty but group membership cannot be
-determined (the claim/attribute is absent and no `group_resolver` is configured),
-the login is rejected; no session cookie is issued. The user is never silently
+When no group setting is configured (`group_claim=None` for OIDC or
+`group_attribute=None` for SAML), any user who completes the login is
 authorized.
 
-### Interaction with `create_router(login_url=..., home_url=...)`
+This is the recommended setup for Entra. Turn on **User assignment required**
+on the enterprise application and assign the users and groups who should have
+admin access. Entra then refuses to issue a token to anyone else, and the group
+overage case never comes up.
 
-When built-in OIDC or SAML is mounted on `create_router(login_url=..., home_url=...)`:
+### Group allowlist
 
-- **Unauthenticated browser HTML navigations** keep the SSO dependency's own
-  `302` redirect to `login_path` (`Location` passes through untouched).
-- **Unauthenticated `HX-Request: true` polls** (and non-HTML API requests) receive
-  `401` rather than `302`; on page routes, the admin error boundary honors
-  `login_url` via `HX-Redirect` so htmx performs a full-page navigation instead of
-  swapping a login document into the polled table.
-- **Group-mismatch `403` refusals** render the minimal-chrome "Access denied" page
-  with the configured `home_url` escape hatch and never redirect back to the IdP.
+When `allowed_groups` is set, the auth dependency checks
+`IdentityClaims.groups` against it. An empty intersection returns `403` for
+browser and API callers alike, with no redirect to the identity provider.
+Sending an authenticated user back there only loops them through the same
+refusal.
 
----
+If `allowed_groups` is non-empty and group membership cannot be determined, the
+login is rejected and no session cookie is issued.
 
-## Entra ID app-registration walkthrough
+The dependency re-checks the allowlist on every request, so a change takes
+effect for existing sessions on their next request.
 
-### OIDC (app registration)
+### Interaction with `login_url` and `home_url`
 
-1. In the Entra portal, go to **App registrations** → **New registration**.
-2. Set the **Redirect URI** to `https://admin.example.com/admin/callback`
-   (Web platform).
-3. Note the **Application (client) ID** and **Directory (tenant) ID**.
-4. Under **Certificates & secrets**, create a client secret →
+When SSO is mounted with `create_router(login_url=..., home_url=...)`:
+
+- Unauthenticated browser HTML navigations follow the SSO dependency's own
+  `302` to the login path.
+- htmx polls and non-HTML API requests receive `401`. On page routes, the admin
+  error boundary honors `login_url` through `HX-Redirect`, so htmx performs a
+  full-page navigation instead of swapping a login page into the table.
+- Group-mismatch `403` responses render the access-denied page with the
+  configured `home_url` and never redirect back to the identity provider.
+
+## Entra ID walkthrough
+
+### OIDC app registration
+
+1. In Entra, open **App registrations** and create a new registration.
+2. Set the redirect URI to `https://admin.example.com/admin/callback` on the
+   Web platform.
+3. Note the application (client) ID and directory (tenant) ID.
+4. Create a client secret under **Certificates and secrets** and set
    `TASKQ_OIDC_CLIENT_SECRET`.
 5. Set `TASKQ_OIDC_ISSUER` to
    `https://login.microsoftonline.com/{tenant_id}/v2.0`.
-6. *(Optional)* Under **Token configuration**, add the `groups` claim to the ID
-   token, then set `TASKQ_OIDC_GROUP_CLAIM=groups` and
+6. Optional: add the `groups` claim to the ID token under **Token
+   configuration**, then set `TASKQ_OIDC_GROUP_CLAIM=groups` and
    `TASKQ_OIDC_ALLOWED_GROUPS` to the allowed group object IDs.
-7. *(Optional, overage fallback)* Add **Microsoft Graph** →
-   **Group.Read.All** (delegated) permission and set
-   `TASKQ_OIDC_SCOPE=openid profile email Group.Read.All` with a
-   `group_resolver`.
+7. Optional, for overage: add the delegated Microsoft Graph
+   `Group.Read.All` permission, set `TASKQ_OIDC_SCOPE=openid profile email
+   Group.Read.All`, and supply a `group_resolver`.
 
-### SAML (enterprise application)
+### SAML enterprise application
 
-1. In the Entra portal, go to **Enterprise applications** → **New application**
-   → **Create your own application** → "Non-gallery" SAML app.
-2. Under **Single sign-on** → **SAML**, set:
-   - **Identifier (Entity ID)** = `TASKQ_SAML_ENTITY_ID`
-   - **Reply URL (ACS URL)** = `TASKQ_SAML_ACS_URL`
-3. Download the IdP **certificate** → `TASKQ_SAML_IDP_X509_CERT` (PEM).
+1. In Entra, open **Enterprise applications**, create an application, and
+   choose a non-gallery SAML app.
+2. Under **Single sign-on**, set the identifier (entity ID) to
+   `TASKQ_SAML_ENTITY_ID` and the reply URL (ACS URL) to
+   `TASKQ_SAML_ACS_URL`.
+3. Download the identity provider certificate and set
+   `TASKQ_SAML_IDP_X509_CERT` to its PEM text.
 4. Set `TASKQ_SAML_IDP_ENTITY_ID` and `TASKQ_SAML_IDP_SSO_URL` from the
-   Entra-provided metadata.
+   provider metadata.
 5. Visit `https://admin.example.com/admin/metadata` to fetch SP metadata for
-   Entra's "Upload metadata file" option (or enter the values manually).
-6. *(Optional)* Under **User attributes & claims**, add a group claim
-   (attribute name `http://schemas.microsoft.com/ws/2008/06/identity/claims/groups`)
-   → set `TASKQ_SAML_GROUP_ATTRIBUTE` to that name and
-   `TASKQ_SAML_ALLOWED_GROUPS` to the allowed group object IDs.
-7. Enable **User assignment required** and assign the users/groups who should
-   have admin access.
-
----
+   the upload option.
+6. Optional: add a group claim and set `TASKQ_SAML_GROUP_ATTRIBUTE` and
+   `TASKQ_SAML_ALLOWED_GROUPS`.
+7. Turn on **User assignment required** and assign the users and groups who
+   should have admin access.
 
 ## Mounting into an existing FastAPI app
 
-Instead of `taskq ui serve`, embed the admin router and SSO router together:
+Build the SSO bundle and the admin bundle from the same settings, mount both,
+and wire the admin lifespan as usual:
 
-```python no-exec — requires TASKQ_OIDC_* settings (including a non-empty session secret) and a live PostgreSQL pool
+```python no-exec - needs TASKQ_OIDC_* settings and a live PostgreSQL pool
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -355,9 +288,6 @@ oidc = settings.oidc
 sso_config = OIDCAuthConfig(
     issuer=oidc.issuer,
     client_id=oidc.client_id,
-    # Settings secret fields are SecretStr (masked in any repr or error);
-    # unwrap at the boundary where the runtime auth config needs the
-    # plain string.
     client_secret=oidc.client_secret.get_secret_value(),
     redirect_uri=oidc.redirect_uri,
     session_secret=oidc.session_secret.get_secret_value(),
@@ -366,8 +296,6 @@ sso_config = OIDCAuthConfig(
 )
 sso_bundle = create_oidc_auth(sso_config, base_path="/admin")
 
-# Built once without a pool: the lifespan binds the per-lifespan pool at
-# readiness, so repeated lifespans never re-register routes.
 bundle = create_router(
     schema=settings.schema_name,
     auth_dependency=sso_bundle.dependency,
@@ -394,238 +322,128 @@ app.include_router(sso_bundle.router, prefix="/admin")
 app.include_router(bundle.router, prefix="/admin")
 ```
 
-The SAML equivalent uses `SAMLAuthConfig` and `create_saml_auth`; the wiring is
-identical. SSO sub-configs are separate `DotEnvConfig` classes with their own
-`env_prefix` (`TASKQ_OIDC_*`, `TASKQ_SAML_*`), accessed via lazy properties:
-`settings.oidc.issuer`, `settings.saml.entity_id`, etc. The env var names are
-unchanged from the flat-field layout.
+The SAML version uses `SAMLAuthConfig` and `create_saml_auth` with the same
+wiring.
 
-**The SSO sub-configs stay environment-backed.** `settings.oidc` and
-`settings.saml` read their `TASKQ_OIDC_*` / `TASKQ_SAML_*` variables lazily
-from the process environment and `.env` cascade on first access, and they are
-not fields a programmatic settings object carries or a `settings=` mapping
-can name: injecting programmatic settings into
-`admin.create_router(..., settings=...)` (see
-[admin-ui.md](admin-ui.md#programmatic-settings-injection)) changes what the
-routers enforce — auth gate, schema, SSE caps — but never the SSO
-configuration. A host that builds its SSO configuration in code constructs
-the `OIDCAuthConfig` / `SAMLAuthConfig` factories directly, exactly as the
-example above does, reading whatever source it chooses.
+`settings.oidc` and `settings.saml` are separate configuration objects with
+their own `TASKQ_OIDC_*` and `TASKQ_SAML_*` prefixes. They stay
+environment-backed even when the admin router receives programmatic settings.
+A host that builds SSO configuration in code constructs the auth config
+directly, as above.
 
-The SSO routes (login/callback/logout, and SAML's metadata endpoint) stay
-out of the host app's OpenAPI schema by default; opt in with
-`include_in_schema=True` on `create_oidc_auth(...)` / `create_saml_auth(...)`
-itself. The same flag on `create_router(...)` governs only the admin and
-nested progress routes — the SSO bundle is mounted from its own factory, so
-its schema visibility is set there.
+SSO routes stay out of the host's OpenAPI schema unless you pass
+`include_in_schema=True` to `create_oidc_auth(...)` or `create_saml_auth(...)`.
+The same flag on `create_router(...)` governs only the admin routes.
 
----
+## Sessions
 
-## Session handling
+Sessions are stateless signed cookies, created with
+`itsdangerous.URLSafeTimedSerializer`. No Redis or database lookup is needed.
+The payload holds `subject`, `email`, and `groups`. Cookies are `HttpOnly`,
+`SameSite=Lax`, and `Secure` outside dev.
 
-Sessions are stateless signed cookies (`itsdangerous.URLSafeTimedSerializer`),
-no Redis/DB dependency. The cookie payload stores only `subject`, `email`, and
-`groups` (as a sorted list). Cookie flags: `HttpOnly`, `Secure` (configurable),
-`SameSite=Lax`.
+SAML sets a second short-lived cookie (`taskq_saml_request`, 5 minutes) that
+ties the ACS callback to the `AuthnRequest` that started the login. The cookie
+is `SameSite=None` when secure cookies are on, because a hosted provider posts
+the assertion from another site. It is scoped to `/callback`.
 
-The SAML backend also sets a second, short-lived cookie (`taskq_saml_request`,
-5 minutes) that correlates the ACS callback with the AuthnRequest that started
-the login. A hosted IdP POSTs its assertion from a different site, and a
-browser withholds a `SameSite=Lax` cookie from a cross-site POST, so this one
-is marked `SameSite=None` when `secure_cookie` is on and is scoped to the
-`/callback` path alone. The session cookie's policy is untouched.
+OIDC sets `taskq_oidc_state` (5 minutes) with the state, PKCE verifier, and
+nonce in one signed record.
 
-The OIDC backend sets the analogous short-lived cookie (`taskq_oidc_state`,
-5 minutes) carrying the `state`, the PKCE `code_verifier`, and the `nonce` in
-one signed record. It is scoped to the callback route the same way, it is
-consumed by exactly one route, so it is offered on exactly one.
+The correlation cookie is signed with `session_secret`, so any replica sharing
+the secret can verify it. Multi-replica deployments need no sticky sessions for
+the normal cookie path.
 
-The correlation cookie is the binding: the callback accepts an assertion only
-when its `InResponseTo` matches the request ID the signed cookie carries
-(python3-saml enforces the same comparison inside `process_response`), and the
-cookie is single-use: cleared on every callback outcome, and its request ID
-recorded as answered so a re-supplied captured copy cannot buy a second
-assertion on the process that answered it, with a 300 s TTL. Because it is
-signed with `session_secret`, **any replica sharing the secret can verify
-it**: multi-replica deployments and `uvicorn --workers N` need no sticky
-sessions, and a login whose callback lands on a different process than the
-one that issued it completes normally.
+SAML replay protection uses a shared Postgres table (`saml_replay_store`,
+created by the migrations). A captured ACS POST replayed against a sibling
+process is refused there, and records expire by TTL rather than under pressure.
+The store needs the admin pool. A bare app with no TaskQ wiring falls back to
+per-process records; an app the admin wired fails closed when its pool or
+schema is missing rather than falling back. Each checkout is bounded by
+`TASKQ_ADMIN_ACQUIRE_TIMEOUT`, and a timeout fails the callback without issuing
+a session cookie.
 
-One caveat remains: the
-consumed-assertion replay record and the answered-request record live in a
-shared Postgres table (`saml_replay_store`, created by the bundled
-migrations) that every replica reads and writes, so a captured ACS POST
-replayed against a sibling process is refused there the same as on the
-accepting process, and no flood of valid assertions can evict a consumed
-record (rows expire by TTL, never by pressure). The store needs the admin
-app's Postgres pool, which `taskq ui serve` always wires; mounting the SAML
-router on a bare app of your own (no `taskq_pg_pool`/`taskq_schema` in
-`app.state` — the legacy un-namespaced keys work too) falls back to
-per-process records with exactly the old limits. An app the admin UI wired (any
-of `taskq_client`, `taskq_schema`, or `taskq_pg_pool` present) does **not** fall
-back: when its pool is not live or its schema is absent — a deferred binding
-that never completed, a closed `TaskQ` client, or incomplete manual wiring —
-the callback is refused, because a per-process record on a replica whose
-siblings share the shared store would accept a replay there. Every pool
-checkout made by the shared store is also bounded by
-`TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default `5.0` s): if the pool is exhausted, the
-checkout logs `pool-acquire-timeout` (`role="admin-saml"`) and the callback
-fails closed with the authentication-error redirect without minting a session
-cookie or falling back to process-local state. Over HTTPS a
-captured POST still implies a compromised client, a MITM, or a TLS break,
-each of which already yields session theft directly.
+### Cookie-less SAML fallback
 
-### The cookie-less fallback (opt-in, default off)
+Some browsers withhold `SameSite=None` cookies from a cross-site POST. A default
+deployment refuses such a callback, and the user retries from the same browser
+to get a fresh correlation cookie.
 
-A hosted IdP's ACS POST is a genuine cross-site POST, and some browsers
-withhold even a `SameSite=None` cookie from it (third-party cookie blocking,
-privacy modes). On a default deployment such a callback is refused, so the user
-sees the standard login error and can retry from the same browser, which
-re-issues a fresh correlation cookie.
+`TASKQ_SAML_ALLOW_COOKIELESS_FALLBACK=true` accepts an assertion with no usable
+cookie when, after full signature and timestamp validation, its `InResponseTo`
+names an `AuthnRequest` the receiving process issued in the last 5 minutes and
+has not spent.
 
-Deployments that must serve cookie-blocking browsers can opt in:
+This weakens the binding between the response and the browser that posts it. A
+party who starts a login, authenticates as themselves, and captures the signed
+response without posting it can have a victim's browser post it within the
+5-minute window, and the victim receives a session for that party's NameID. If
+that does not fit your threat model, leave the flag off.
 
-```sh
-export TASKQ_SAML_ALLOW_COOKIELESS_FALLBACK=true
-```
+Two consequences of enabling it:
 
-The callback then also accepts an assertion with no usable cookie when, after
-full signature and timestamp validation, its `InResponseTo` names an
-AuthnRequest the receiving process issued in the last 5 minutes and has not
-yet spent.
+- The pending-request record is per process, so a cookie-less callback must
+  reach the process that issued the login. Use sticky sessions, or expect an
+  occasional retry.
+- The record is capped at 10000 entries with soonest-to-expire eviction, so a
+  flood of login starts can evict a real pending ID and force a retry.
 
-**The tradeoff, stated directly:** nothing ties that response to the browser
-posting it. A party who starts a login, authenticates at the IdP as
-themselves, and captures the signed response without posting it to the ACS
-can have a cookie-less victim's browser POST it within the 5-minute window;
-the victim receives a session cookie for that party's NameID. The replay
-cache only blocks the *second* presentation of the same assertion. If your
-threat model cannot carry that, leave the flag off.
+OIDC has no such fallback. Its callback is a top-level GET, which browsers
+allow `SameSite=Lax` cookies on, and PKCE cannot complete without the cookie's
+code verifier.
 
-Two operational consequences of opting in:
+### SSE streams
 
-- The pending-request record is **per process**. A cookie-less callback must
-  land on the same process that issued the login: put the SSO routes behind
-  sticky sessions, or expect an occasional retry when the browser withholds
-  the cookie *and* the callback lands on a different replica than the login.
-  This is the only configuration that needs sticky sessions: the cookie path
-  above works on any replica.
-- The record is capped (10,000 entries, soonest-to-expire eviction) and
-  `/login` is unauthenticated, so a flood of login starts can evict a real
-  pending ID and force that one cookie-less login to retry. The cookie path
-  is immune to eviction pressure.
+Long-lived SSE streams re-run session verification before every event and at
+every keepalive tick. A session that expires, loses group membership, or has
+its secret rotated ends the stream within one keepalive interval (at most
+60 seconds). The browser reconnects and is refused with `401` or `403`, and the
+user logs in again.
 
-### Why OIDC does not have this fallback
+The re-check reads the request's cookie bytes and verifies the signature. It
+makes no store or identity provider call. Server-side revocation of a
+still-valid signed cookie is not possible; rotate `session_secret`, let the
+session age out, or change `allowed_groups`.
 
-The OIDC callback is a top-level GET redirect, which browsers allow
-`SameSite=Lax` cookies on: the state cookie (carrying `state`, the PKCE
-`code_verifier`, and the `nonce` in one signed cookie) arrives where the SAML
-correlation cookie does not, because the ACS POST is not a safe-method
-navigation. PKCE also makes a cookie-less OIDC callback structurally unable
-to complete: without the `code_verifier` from the cookie there is no token
-exchange at all, and the nonce binds the ID token to the login that started
-it. OIDC therefore took the stateless-no-fallback tradeoff: a browser that
-loses the state cookie cannot log in, and has neither the
-cross-replica dependency nor the cookie-less acceptance shape.
+Each re-check is bounded at 5 seconds. A hanging host verifier is treated as
+revocation.
 
-The auth dependency re-checks the group allowlist on every request, so changing
-`allowed_groups` takes effect immediately for existing sessions (a user whose
-group no longer intersects the allowlist gets 403 on the next request). Rotating
-`session_secret` invalidates all sessions at once.
-
-**Long-lived SSE streams** are the one place a per-request check is not
-enough, so both streaming endpoints (the per-job progress stream and the
-admin `/sse/{topic}` channel) re-run the same session verification while the
-stream is open: before every streamed event and at every keepalive tick. A
-session invalidated mid-stream -- a session that ages past
-`max_age_seconds`, an `allowed_groups` change that excludes the identity,
-or a rotated `session_secret` -- ends the live stream within one keepalive
-interval (at most 60 seconds, whatever `sse_heartbeat_interval` is set to; a
-larger interval is clamped to that 60 s cap and the clamp is logged at
-startup); the browser's `EventSource` reconnects, is refused (401 for a missing
-or expired session, 403 once the identity has left `allowed_groups`), and the
-user either logs in again or is told they are not authorized.
-
-What the re-check consults, exactly: the request's cookie bytes and nothing
-else. There is no session store, no database round trip, no IdP call -- one
-signature verification per tick, microseconds of CPU. That is the same
-statelessness the per-request check has, and it carries the same limits:
-
-- **Server-side revocation of a still-validly-signed, still-unexpired
-  cookie is impossible.** "Log this session out" is not an operation a
-  stateless cookie supports; a revocation reaches a live stream only by
-  making its cookie stop verifying (rotate the secret, let it age out, or
-  change `allowed_groups`).
-- **Rotation is read per tick from the session manager's signing key.**
-  Assigning a new `session_secret` (the manager built the stream's re-check
-  around the manager object, so `manager.secret = "new"` -- the rotation
-  `session_secret`'s "rotate to invalidate all sessions" describes) ends
-  every live stream within one tick. Rebuilding the router with a fresh
-  manager ends new requests, but a stream already running keeps the
-  verifier it was built with. A secret restored to its old value within one
-  keepalive tick re-validates the streams it briefly ended; that one-tick
-  window is inherent to a stateless cookie design.
-- **Each re-check invocation is bounded** (5 s). A host-supplied verifier
-  that hangs -- a wedged introspection endpoint -- is treated as
-  revocation, fail closed, rather than freezing the stream inside its own
-  keepalive path.
-
-Streams built with taskq's own `create_auth_dependency` or `token_auth` get
-the re-check automatically. A host supplying its own `auth_dependency`
-**must** pass a `session_verifier` (`Callable[[Request], Awaitable[bool]]`)
-to `create_router` explicitly to keep the re-check: a third-party dependency
-carries no verifier attribute for the router to derive, the stream then
-authenticates once rather than re-checking each frame, and both routers warn at
-startup -- `admin-sse-no-session-verifier` and
-`progress-stream-no-session-verifier`, once per router, not per request.
-
----
+Streams built with TaskQ's own `create_auth_dependency` or `token_auth` get the
+re-check automatically. A host supplying its own `auth_dependency` must pass
+`session_verifier` to `create_router` explicitly. Without it, the stream
+authenticates once, and the routers log `admin-sse-no-session-verifier` and
+`progress-stream-no-session-verifier` at startup.
 
 ### Logging out
 
-Logout is a POST, not a GET. Both backends refuse `GET /logout` (405), so a
-forced top-level navigation, a link, an image, a redirect from any page ,
-cannot clear an admin session, and the POST must carry a CSRF token derived
-from the live session cookie (an HMAC of the cookie value under
-`session_secret`). The admin UI's **Sign out** control is a small POST form
-that the server renders with that token in a hidden field whenever an SSO
-session is live, and the token ends where the session ends: a fresh login
-mints a fresh value, and a logged-out or expired session has no valid token
-at all. A cross-site attacker has neither the HttpOnly session cookie the
-token is derived from nor `session_secret`, so a forged form POST cannot
-carry a valid token either; the `SameSite=Lax` session cookie would not ride
-a cross-site POST in the first place.
+Logout is a POST, not a GET. Both backends refuse `GET /logout` with `405`, so
+a link, image, or forced navigation cannot end a session. The POST carries a
+CSRF token derived from the live session cookie (an HMAC under
+`session_secret`). The admin UI's sign-out control renders that token in a
+hidden field.
 
-Integrations that logged out by fetching `GET /admin/logout` must switch to
-an authenticated `POST /admin/logout` with the token. There is no endpoint
-that ends a session without one.
+Integrations that used `GET /admin/logout` must switch to an authenticated
+`POST /admin/logout` with the token. No endpoint ends a session without one.
 
-## Machine-token auth (`token_auth`)
+## Machine-token auth
 
-For endpoints that serve machine-to-machine traffic (Prometheus scrapers,
-kubelet probes, CI scripts) an interactive OIDC/SAML redirect isn't practical.
-`token_auth` provides a lightweight bearer-token dependency with no extra
-dependencies:
+For scrapers, health checks, and scripts, `token_auth` provides a bearer-token
+dependency with no extra packages:
 
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec - fragment, app and pool are bound by your app
 from taskq.web.admin import create_router, setup_admin_state
 from taskq.web.admin.auth import token_auth
 
 health_dependency = token_auth("your-secret-token")
 
 bundle = create_router(pool, auth_dependency=health_dependency, base_path="/admin")
-
-# setup_admin_state() publishes the bundle's app.state.* values; the router is
-# mounted separately. create_router() returns an AdminBundle, not a router.
 setup_admin_state(app, bundle)
 app.include_router(bundle.router, prefix="/admin")
 ```
 
-The dependency uses `hmac.compare_digest` for timing-safe comparison and
-raises `HTTPException(401)` on missing or mismatched tokens. Passing an empty
-string or a token containing non-ASCII characters to `token_auth()` raises
-`ValueError`; only non-empty ASCII tokens are accepted.
+The dependency compares tokens with `hmac.compare_digest` and raises
+`HTTPException(401)` on a missing or mismatched token. An empty token or one
+with non-ASCII characters raises `ValueError`.
 
-When using `taskq ui serve`, set `TASKQ_HEALTH_TOKEN` instead of wiring
-`token_auth` manually; the CLI applies it to health and metrics routes
-automatically (see [admin-ui.md](admin-ui.md#protecting-health-endpoints-with-a-bearer-token)).
+With `taskq ui serve`, set `TASKQ_HEALTH_TOKEN` instead; the CLI applies it to
+the health and metrics routes automatically.

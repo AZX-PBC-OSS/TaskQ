@@ -1,84 +1,66 @@
-# The doc-ingest pipeline — workflows in one graph
+# The doc-ingest pipeline: workflows in one graph
 
 A document-ingestion pipeline: documents arrive, get enriched, pass an
-editorial review, and publish — with the failures REPORTED, never
-swallowed. This page is the minimal copy-paste form; the repo's
-`examples/` directory runs the SAME graph live (the demo app
-`examples/app.py`, serving the graph wired in `examples/workflows.py`)
-with the admin's run explorer attached.
+editorial review, and publish, with the failures reported instead of swallowed.
+This page is the copy-paste version of that graph. The repository's `examples/`
+directory runs the same wiring live, with the admin's run explorer attached.
 
-> **New to the workflows engine?** The guides are the tutorial:
-> [the workflows guide](../guides/workflows.md) teaches the wiring
-> verbs, the joins, the routes, the retry ladder and the body's three
-> input channels with runnable fences; [the progress
-> guide](../guides/progress.md) owns the run display + the listener;
-> [the rate-limiting guide](../guides/rate-limiting.md) owns the
-> per-step buckets. This page is the one-graph example.
+If you are new to the engine, read [Workflows](../guides/workflows.md) first
+for the verbs and joins, then come back here for a full graph.
 
-## Prerequisites (the env vars the fence reads)
+## Prerequisites
 
-Install with the `fastapi` extra (the fence's resolve writes its audit
-row through the admin surface — core alone stops at
-`ModuleNotFoundError: fastapi`):
+Install the `fastapi` extra, because the example's resolve path writes its
+audit row through the admin surface:
 
 ```bash
 uv pip install "taskq-py[fastapi]"     # or: uv add "taskq-py[fastapi]"
 ```
 
-The fence's `main()` drives a REAL Postgres. Before copy-pasting, set the
-variables it reads — this is the whole list (the repo's
-`.env.example` carries the full
-reference; the same names every TaskQ surface loads through
-`TaskQSettings`):
+The example's `main()` drives a real Postgres. Before copy-pasting, set these
+variables:
 
 ```bash
 export TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq
-# REQUIRED — the fence fails fast with a named error without it.
-# Any reachable Postgres works (18.6 minimum; 18.6+ and 19 covered by CI — see
-# docs/getting-started/installation.md); `docker run -d -p 5432:5432 -e
-# POSTGRES_USER=taskq -e POSTGRES_PASSWORD=taskq -e POSTGRES_DB=taskq postgres:18-alpine`
-# is the two-minute one.
+# Required. The example stops with a named error without it. Any reachable
+# Postgres 18.6 or newer works:
+#   docker run -d -p 5432:5432 -e POSTGRES_USER=taskq -e POSTGRES_PASSWORD=taskq \
+#     -e POSTGRES_DB=taskq postgres:18-alpine
 
 export TASKQ_SCHEMA_NAME=fence_first_hour
-# OPTIONAL — defaults to "taskq" (the .env.example's documented default).
-# A FRESH schema is the disposable first hour: the fence migrates it on
-# start and you can drop it afterwards.
+# Optional, defaults to "taskq". A fresh schema is the disposable first hour:
+# the example migrates it on start, and you can drop it afterwards.
 
 export TASKQ_QUEUES=enrich,cpu,io,classify
-# OPTIONAL but honest — the fence's four placement queues (shape 1). The
-# in-process driver executes every body regardless, but declaring the
-# queues keeps the graph's validate() at ZERO findings — the zero-warning
-# budget counts WARNINGs too (W2-unknown-queue: a queue no worker may
-# listen on). validate() RETURNS the diagnostics (empty when clean), so
-# the budget is assertable: `assert compiled.validate() == ()`.
+# Optional. The example's four placement queues. The in-process driver runs
+# every body regardless, but declaring the queues keeps validate() at zero
+# findings: the zero-warning budget counts warnings too, and a queue no worker
+# may listen on is W2-unknown-queue.
 ```
 
-Without a configured Postgres DSN the fence stops at the named error,
-not with an interpreter traceback — every variable the code reads is
-documented HERE, at the top, because the first hour should never start
-that way.
+Without a configured DSN the example stops at the named error instead of an
+interpreter traceback.
 
-The example demonstrates the nine load-bearing shapes of the flow API:
+## The graph
 
-1. fork-of-N enrichment with heterogeneous placement (three queues),
-2. per-item fork + collect — the map's 13 items (12 readable + 1 ghost)
-   fan in as ONE collect, the partial result carried,
-3. the HITL approval hold with a typed payload (`ReviewDecision`),
-4. the retry ladder + partial-retry isolation (a failed item re-runs
-    alone; `max_attempts` named on the map),
-5. the barrier join — the edges' policies are the worked duality
-   (`fail_closed` over the required path, `maybe` over the
-   classifiable one),
-6. the budget-capped loop with the held approval (the budget PAUSES
-   while a human reviews — the hold counts for nothing on wake),
-7. the union routing shape — `Summary | Unreadable` consumed with
-   `match` + `assert_never` (per-node exhaustiveness; the portable
-   idiom BOTH checkers guard a missing arm through),
-8. the typed terminal payload — the run ends in a `PublishReport`
-   DERIVED from the run's collect (the dead letters NAMED — the ghost
-   rides the report, a hardcoded `[]` is a report that lies),
-9. the cron-fired nightly refresh — the cron-slot key IS the run key:
-   the same slot twice produces ONE run.
+The example exercises nine parts of the authoring surface in one workflow:
+
+1. A fork of N enrichment jobs across three queues.
+2. A per-item map with a collect: 13 items (12 readable plus one unknown id)
+   fan in as one collected list, and the partial result is carried forward.
+3. A human approval hold with a typed payload (`ReviewDecision`).
+4. A retry ladder with per-item isolation: a failed item re-runs alone, and
+   `max_attempts` is declared on the map.
+5. A barrier join with both failure policies in one graph: `fail_closed` over
+   the required path and `collect` over the classifiable one.
+6. A budget-capped loop around the held approval, where the budget pauses while
+   a human reviews.
+7. Union routing: `Summary | Unreadable` consumed with `match` and
+   `assert_never`, so a missing branch is a type error.
+8. A typed terminal payload: the run ends in a `PublishReport` derived from the
+   collected results, with the dead letters named.
+9. A cron-fired nightly refresh where the cron slot is the run key, so the same
+   slot twice produces one run.
 
 ```python
 import asyncio
@@ -89,6 +71,7 @@ from pydantic import BaseModel
 from taskq.settings import TaskQSettings
 from taskq.workflows import (
     Done,
+    Expired,
     FlowRunner,
     HitlClient,
     Promise,
@@ -238,16 +221,19 @@ def _labeled_doc(item: Summary | Unreadable) -> str:
             assert_never(it)
 
 
-async def review_iteration(ctx: StepContext, carry: int) -> Done[str] | Refine[str]:
-    """Shapes 3+6 — the hold INSIDE the loop: the typed review pauses
-    the budget (the hold counts for nothing on wake); a reject refines
-    with the note; the walls are the cap + the budget, named."""
-    decision = await ctx.wait_signal(
+async def review_iteration(ctx: StepContext, carry: int) -> Done[str] | Refine[int]:
+    """Hold inside the loop: the typed review pauses the budget while waiting
+    for a decision, a reject refines, and an expired hold completes cleanly."""
+    outcome = await ctx.wait_signal(
         (ReviewDecision,), timeout_s=7 * 24 * 3600.0, reason="editorial review before publish"
     )
-    if decision.verdict == "approve":
-        return Done(decision.note)
-    return Refine(carry + 1)
+    match outcome:
+        case ReviewDecision() as decision:
+            if decision.verdict == "approve":
+                return Done(decision.note)
+            return Refine(carry + 1)
+        case Expired():
+            return Done("review expired")
 
 
 async def publish_body(
@@ -429,64 +415,57 @@ async def main() -> None:
 main_task = asyncio.run(main())
 ```
 
-What each shape shows (and where to look):
+| # | Part | Where to look |
+| --- | --- | --- |
+| 1 | Heterogeneous fork across three queues | `queue=` on `summarize`, `extract_entities`, and `classify` |
+| 2 | Per-item fork with a collect | `map_source(ingested, enrich_item, ...)` |
+| 3 | Typed approval hold | `ctx.wait_signal((ReviewDecision,), ...)` inside the loop |
+| 4 | Isolated retry ladder | `max_attempts=3` on `map_source`, so a child re-runs alone |
+| 5 | Both failure policies in one graph | `gather([summaries, entities], on_failure="fail_closed")` versus `gather([labels], on_failure="collect")` |
+| 6 | Budget-capped loop with a paused budget | `loop("review", ..., max_iterations=3, budget_s=3600.0)` |
+| 7 | Union routing | `match item:` with `case _ as it: assert_never(it)` in `route_body` |
+| 8 | Typed terminal verdict | `PublishReport`, derived from the run's collected results |
+| 9 | Cron-slot run key | `run_key=f"doc_ingest:nightly:{slot}"` in `run_nightly_refresh` |
 
-| # | Shape | Where |
-|---|-------|-------|
-| 1 | heterogeneous fork (three queues) | `summarize` / `extract_entities` / `classify` — `queue=` on each |
-| 2 | per-item fork + collect | `map_source(ingested, enrich_item, …)` |
-| 3 | typed HITL hold | `ctx.wait_signal((ReviewDecision,), …)` inside the loop |
-| 4 | retry ladder, isolated | `max_attempts=3` on `map_source` (the item's ladder — a child re-runs alone) |
-| 5 | the worked duality | `gather([summaries, entities], on_failure="fail_closed")` vs `gather([labels], on_failure="collect")` |
-| 6 | budget-capped loop, held budget | `loop("review", …, max_iterations=3, budget_s=3600.0)` |
-| 7 | union routing | `match item:` + `case _ as it: assert_never(it)` in `route_body` |
-| 8 | typed terminal verdict | `PublishReport` — derived from the run's collect (the ghost named) |
-| 9 | cron-slot run key | `run_nightly_refresh`'s `run_key=f"doc_ingest:nightly:{slot}"` |
-
-**Run it live**: the demo app (`examples/app.py`, with the graph wired
-in `examples/workflows.py`) serves this same
-graph behind HTTP with the admin's run explorer. **The verify loop**: the
-example's fence executes in CI (`make test-docs-examples`), the fast tier
-runs its `build()` + `validate()` without containers, and the compiled
-Mermaid is byte-pinned.
+**Run it live.** Start the example app (`examples/app.py`, with the graph wired
+in `examples/workflows.py`) to serve the same graph over HTTP with the run
+explorer attached. The docs test lane executes the fence above, and the example
+test suite compiles and validates the graph without containers.
 
 ---
 
-## The four demonstrations (the capabilities, live)
+## Four things to try
 
-Each leg is a RUNNABLE path in the demo — trigger the run, watch it,
-recover it, read its rows — with the capability and the observation it
-leaves behind:
+Each of these is a runnable path in the demo: trigger a run, watch it, recover
+it, and read its rows.
 
-| # | Capability | The runnable path | The evidence it leaves |
-|---|-----------|-------------------|-----------------------|
-| 1 | **Cancellation mid-flight** | trigger → the run holds mid-flight → `taskq flows cancel <run_id> --reason ...` → the explorer shows the story: the root `cancelled`, the nodes' named states (the held signal resolved, the downstream cancelled), the derived status `cancelled`, the audit ROW (the principal + the reason) | the audit row and the derived status, readable after the cancel |
-| 2 | **Resumability (the kill-and-resume)** | a PRODUCTION worker (`taskq worker --actors examples.workflows:ACTORS`) claims a node mid-run → **SIGKILL** → a fresh worker's lease-expiry + reclaim re-runs the killed node → **the run COMPLETES** (the ledger records the reclaim; nothing is lost — the killed attempt's rows are the record) | the attempt rows and the terminal run |
-| 3 | **Observability (gauge rendering)** | a real run driven to its hold → `WORKFLOW_PROGRESS_SQL` + registered-name collapse run in-process → `taskq_wf_progress_nodes_total{workflow,state}` rendered through `create_metrics_router` verbatim (for the live maintenance-leader scrape on a worker's `TASKQ_METRICS_PORT` listener, see [the observability guide](../guides/observability.md#serving-the-metrics-the-prometheus-endpoint)) | the metrics endpoint's response |
-| 4 | **The conditional router (the chain)** | the demo's `doc_screen_router` run: the chain's SCREEN step routes each record — READABLE → `index`, UNREADABLE → `dead_letter`; the totals are the FENCE (a non-total route refused at declaration; a body outcome with no arm = the loud `RouterNotTotal`) | each record's terminal outcome, read off the rows |
+| # | Capability | The path | What you are left with |
+| --- | --- | --- | --- |
+| 1 | Cancelling mid-flight | Trigger a run, let it hold, then `taskq flows cancel <run_id> --reason ...`. The run explorer shows the root `cancelled`, each node's named state, the resolved hold, and the audit row with the principal and the reason. | An audit row and a derived status you can read after the fact |
+| 2 | Kill and resume | A production worker (`taskq worker --actors examples.workflows:ACTORS`) claims a node, you SIGKILL it, and a fresh worker's lease expiry and reclaim re-run the killed node. The run completes. | The attempt rows and the terminal run |
+| 3 | Gauge rendering | Drive a run to its hold, run `WORKFLOW_PROGRESS_SQL` with the registered-name collapse in process, and render `taskq_wf_progress_nodes_total{workflow,state}` through `create_metrics_router`. For the live scrape, see [the observability guide](../guides/observability.md#metrics). | The metrics endpoint's response |
+| 4 | The conditional router | Run the demo's `doc_screen_router`. The screen step routes each record: readable to `index`, unreadable to `dead_letter`. A non-total route is refused at declaration, and an outcome with no branch fails with `RouterNotTotal`. | Each record's terminal outcome, read from the rows |
 
-**The two doors' contracts differ — stated AT the example (the pick:
-document, don't shim):** the `step(...)` door COERCES — the example's
-`IngestBatch(doc_ids=...)` (a pydantic model) re-validates at the
-boundary (the dict round-trips as the model; the body sees the type it
-declared). The `ctx.emit_batch(...)` door REFUSES pydantic models
-LOUDLY — its payloads are DICTS/BYTES (the emit path's zero-copy
-discipline: the emission rides the wire's own vocabulary, never a
-model-shaped second encoding; a wrong shape is the raised refusal, the
-authoring error is the body's problem). The pattern this example
-teaches: pass `model.model_dump()` at emit; hand the MODEL to `step`
-(the door coerces). (The small coercion shim at emit was considered and
-DECLINED: hiding the wire's vocabulary behind a shim moves the
-zero-copy discipline from the contract to the accident; the ergonomics
-fix is on the ledger's refuted-claim discipline.)
+## The two doors behave differently
 
-The demo's worker subscription: the compose stack's workers SUBSCRIBE
-to the workflow cohorts' queues — per worker, per the placement
-(`worker-1` carries `demo-enrich,demo-cpu,demo-publish`; `worker-2`
-carries `demo-io,demo-classify,demo-screen`; each cohort lands on
-exactly ONE worker of the stack, so a queue's node runs on ITS worker —
-the demo's worker layout is built that way). A worker subscribes
-with `TASKQ_QUEUES=demo-screen,demo-cpu,...` — the boot projection
-declares the cohorts in `actor_config` (the worker's import of
-`examples.workflows` populates the definition registry the bodies resolve
-from); the subscription is the operator's deployment knob.
+`step(...)` accepts a pydantic model and re-validates it at the boundary, so the
+body sees the type it declared. The example passes `IngestBatch(doc_ids=...)`
+this way.
+
+`ctx.emit_batch(...)` refuses pydantic models. Its payloads are dicts and
+bytes, because the emission rides the wire's own vocabulary and never a
+second, model-shaped encoding. A wrong value raises a refusal inside the body.
+Pass `model.model_dump()` at the emit boundary, and pass the model itself to
+`step`.
+
+## Worker placement in the demo
+
+The demo's compose stack gives each worker a subset of the queues. Worker 1
+carries `demo-enrich,demo-cpu,demo-publish`; worker 2 carries
+`demo-io,demo-classify,demo-screen`. Each cohort lands on exactly one worker,
+so a queue's node runs on its own worker.
+
+A worker subscribes with `TASKQ_QUEUES=demo-screen,demo-cpu,...`. The boot
+projection declares the cohorts in `actor_config`, and the worker's import of
+`examples.workflows` populates the definition registry the bodies resolve from.
+The subscription itself is the operator's deployment choice.

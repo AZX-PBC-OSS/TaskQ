@@ -1,18 +1,45 @@
-# LedgerWatch: the adoption story (a worked build-through)
+# LedgerWatch: a worked adoption
 
-A compliance-monitoring service — **LedgerWatch** — built ON TaskQ,
-the way an adopting team builds: a transaction batch flows ingest →
-enrich (a fan-out over a flaky external API) → branch by risk class →
-HIGH-risk transactions hold for a human approval (the Expired arm
-escalates to a compliance queue) → the rest auto-clear → a typed
-completion report; a scheduled reconciliation pass runs on a durable
-timer. The full product lives at `examples/ledgerwatch/` with its own
-scenario suite (real worker subprocesses, SIGKILL crash scenarios, a
-duplicate-feed scenario, a chaos suite); this page teaches the build-through
-and runs its fences against a real Postgres.
+LedgerWatch is a compliance-monitoring service built on TaskQ. A transaction
+batch flows through ingest, enrichment (a fan-out over a flaky external API),
+and a branch by risk class. High-risk transactions open a review run and wait
+for a human decision; the rest clear automatically. A typed report closes the
+batch, and a scheduled reconciliation pass runs on a durable timer.
 
-The five-minute fence below is the whole loop, self-contained: wire the
-graphs, drive the run, resolve the human's hold, read the typed report.
+The full product lives in `examples/ledgerwatch/` with a scenario suite that
+runs real workers and covers crashes, duplicate feeds, and chaos cases. This
+page is the build-through: one runnable example that wires both workflows,
+drives the batch, answers the human holds, and reads the typed report.
+
+## What the example shows
+
+- Two workflows: `ledger_watch` for the batch and `txn_review` for one
+  transaction's approval.
+- A map fan-out with retries, a typed route with two branches, and a reduce that
+  produces a report.
+- A human hold whose identity includes the node key and map index, so sibling
+  holds in a map are separate rows.
+- A run key that keeps a re-delivered feed on the same review run.
+
+## Run it
+
+The example needs a Postgres database with the TaskQ migrations. It applies
+pending migrations itself, so a fresh schema works:
+
+```bash
+export TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq
+export TASKQ_SCHEMA_NAME=taskq
+python ledgerwatch_example.py
+```
+
+Expected output:
+
+```text
+the batch's report: {'failed': [], 'cleared': ['T1', 'T3'], 'pending_review': ['T2', 'T4']}
+the reviews' verdicts: ['T2', 'T4']
+```
+
+## The complete example
 
 ```python
 import asyncio
@@ -40,9 +67,9 @@ from taskq.workflows import (
 
 
 # ── the payload contract ────────────────────────────────────────────────
-# THE DISCRIMINATOR LAW: every union member carries a REQUIRED
-# ``kind: Literal[...]`` tag. A tag with a DEFAULT is optional — the
-# validator reads only REQUIRED fields when it proves a union decodable,
+# The discriminator rule: every union member carries a required
+# ``kind: Literal[...]`` tag. A tag with a default is optional; the
+# validator reads only required fields when it proves a union decodable,
 # and field-identical required faces are the build refusal (E16).
 
 
@@ -120,7 +147,7 @@ async def enrich_item(ctx: StepContext, txn: Txn) -> HighRiskTxn | ClearableTxn:
             if attempt == 5:
                 raise TransientEnrichmentError(txn.txn_id)
             continue
-        # the generic industry rule: a large amount is HIGH risk
+        # the generic industry rule: a large amount is high risk
         if txn.amount_cents >= 50_000:
             return HighRiskTxn(kind="high", txn_id=txn.txn_id, score=88.0)
         return ClearableTxn(kind="clearable", txn_id=txn.txn_id, score=12.0)
@@ -128,7 +155,7 @@ async def enrich_item(ctx: StepContext, txn: Txn) -> HighRiskTxn | ClearableTxn:
 
 
 async def ingest_body(ctx: StepContext, params: list[Txn]) -> list[Txn]:
-    # THE RUN'S OWN INPUT IS THE TRUTH: the trigger's create_flow(input=…)
+    # The run's own input wins: the trigger's create_flow(input=...)
     # is consumed; the wiring's declared batch is only the default.
     raw = ctx.input if ctx.input is not None else params
     return [Txn.model_validate(t) for t in raw]
@@ -137,9 +164,9 @@ async def ingest_body(ctx: StepContext, params: list[Txn]) -> list[Txn]:
 async def branch_body(
     ctx: StepContext, enriched: list[HighRiskTxn | ClearableTxn]
 ) -> list[HighRiskTxn | ClearableTxn]:
-    # THE ROUTE'S SEAT: the typed route attaches to a wired SOURCE node —
-    # a map's derived join declares no body, so the pass-through IS the
-    # honest spelling of "the route's source is the enriched collect".
+    # The route's source: the typed route attaches to a wired source node.
+    # A map's derived join declares no body, so the pass-through is the
+    # correct way to express "the route's source is the enriched collect".
     _ = ctx
     return enriched
 
@@ -147,8 +174,8 @@ async def branch_body(
 async def queue_for_review(
     ctx: StepContext, txn: HighRiskTxn, pool: asyncpg.Pool
 ) -> PendingReviewTxn:
-    # THE HIGH-RISK ARM: open ONE review run for the transaction
-    # (idempotent by the run key). THE HOLD LIVES THERE — a hold's
+    # The high-risk branch: open one review run for the transaction
+    # (idempotent by the run key). The hold lives there: a hold's
     # identity is (workflow_id, node_key, signal_name, hold_epoch) plus
     # the map index, so concurrent holds from map siblings are
     # individually addressable; the separate review run is a design
@@ -168,8 +195,8 @@ async def auto_clear(ctx: StepContext, txn: ClearableTxn) -> ClearedTxn:
 
 
 async def review_body(ctx: StepContext, req: ReviewRequest) -> ReviewVerdict:
-    # THE HITL FACE: the typed wait; the CHECKER forces the fail-close
-    # arm (the union's Expired member). The run's OWN input is the truth.
+    # The human-wait face: the typed wait; the checker forces the fail-close
+    # branch (the union's Expired member). The run's own input is the truth.
     raw = ctx.input if ctx.input is not None else req
     txn_id = ReviewRequest.model_validate(raw).txn_id
     outcome = await ctx.wait_signal(
@@ -181,7 +208,7 @@ async def review_body(ctx: StepContext, req: ReviewRequest) -> ReviewVerdict:
                 return ApprovedTxn(kind="approved", txn_id=txn_id)
             return EscalatedTxn(kind="escalated", txn_id=txn_id)
         case Expired():
-            # THE ESCALATION: nobody approved in the window.
+            # The escalation case: nobody approved in the window.
             return EscalatedTxn(kind="escalated", txn_id=txn_id)
 
 
@@ -195,13 +222,13 @@ async def report_body(ctx: StepContext, verdicts: list[RoutingVerdict]) -> dict:
     }
 
 
-# ── the wiring (the pool is the deps instance, bound ONCE at the door) ──
+# ── the wiring (the pool is the deps instance, bound once at construction) ──
 
 _BATCH: list[Txn] = [
     Txn(txn_id="T1", amount_cents=10_000),
-    Txn(txn_id="T2", amount_cents=90_000),  # HIGH
+    Txn(txn_id="T2", amount_cents=90_000),  # high risk
     Txn(txn_id="T3", amount_cents=20_000),
-    Txn(txn_id="T4", amount_cents=70_000),  # HIGH
+    Txn(txn_id="T4", amount_cents=70_000),  # high risk
 ]
 
 _APPS: dict[str, WorkflowApp] = {}
@@ -255,21 +282,21 @@ async def main() -> None:
     # phase=None applies every migration phase, matching `taskq migrate up`.
     await taskq.migrate.apply_pending_locked(dsn, schema=SCHEMA, phase=None)
     pool = await asyncpg.create_pool(dsn)
-    app = WorkflowApp(deps=pool)  # the deps bound ONCE at the door
+    app = WorkflowApp(deps=pool)  # the deps bound once at construction
     wire(app)
 
     runner = FlowRunner(app.get("ledger_watch"), pool, SCHEMA)
     flow_id = (await runner.create_flow(input=[t.model_dump() for t in _BATCH])).flow_id
 
-    # THE BATCH'S PIPELINE terminalizes: the cleared named, the pending
-    # reviews NAMED (their holds live in their own runs).
+    # The batch pipeline reaches terminal: cleared names, and pending
+    # reviews named (their holds live in their own runs).
     assert await runner.drive(str(flow_id), until="terminal", max_ticks=600) == "terminal"
     report = await runner.result(str(flow_id))
     print("the batch's report:", report)
     assert report["failed"] == []
     assert report["pending_review"] == ["T2", "T4"]
 
-    # THE OPERATOR'S FACE: the review runs HOLD; the typed door delivers
+    # The operator face: the review runs hold; the typed resolve delivers
     # the human's answer; the verdicts are typed.
     client = HitlClient(pool, schema=SCHEMA)
     review_runner = FlowRunner(app.get("txn_review"), pool, SCHEMA)
@@ -281,7 +308,7 @@ async def main() -> None:
         )
         out: list[ReviewVerdict] = []
         for r in rows:
-            # THE QUIESCENT STOP: drive to HELD (the hold registered),
+            # The quiescent stop: drive to held (the hold registered),
             # resolve, then drive on to the terminal.
             held = await review_runner.drive(str(r["id"]), until="held", max_ticks=300)
             assert held == "held", f"the review run never held: {held}"
@@ -292,7 +319,7 @@ async def main() -> None:
                 await review_runner.drive(str(r["id"]), until="terminal", max_ticks=300)
                 == "terminal"
             )
-            # the read face decodes ONCE (a dict); the TYPED verdict is
+            # the read face decodes once (a dict); the typed verdict is
             # the declared model re-validated over it
             raw = await review_runner.result(str(r["id"]))
             out.append(ApprovedTxn.model_validate(raw))
@@ -308,27 +335,46 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-Verified output (the docs-example harness's capture, on a fresh schema):
 
-```
-the batch's report: {'failed': [], 'cleared': ['T1', 'T3'], 'pending_review': ['T2', 'T4']}
-the reviews' verdicts: ['T2', 'T4']
-```
+## Five lessons from the build
 
-## The full product (`examples/ledgerwatch/`)
+1. **Union tags must be required.** A `kind: Literal[...]` field with a default
+   is optional, and the build reads only required fields when proving a union
+   decodable. Two field-identical required faces are refused. Stamp the tag at
+   every construction site, and the union decodes by tag.
+2. **A route attaches to a wired source node.** A map's derived join declares
+   no body, so a route cannot hang directly off the join. The identity
+   pass-through step is the correct connection.
+3. **A hold's identity includes the node key and map index.** The identity is
+   `(workflow_id, node_key, signal_name, map_index, hold_epoch)`. Map siblings
+   of one step share the node key, yet their holds are distinct rows and can be
+   resolved separately. This example opens one review run per transaction
+   because the review is its own graph with its own operator page, and the run
+   key keeps re-delivery on the same run.
+4. **A map item's retry ladder honors the wired `max_attempts`.**
+   `map_source(..., max_attempts=6)` allows up to six failed ledger rows per
+   item. A reclaim after a worker death re-runs the attempt without spending
+   one. The example also keeps a short retry loop in the body for the flaky
+   API, which is a performance choice, not a replacement for the ladder.
+5. **Use `ctx.substep` only for calls that cannot tolerate a re-run.**
+   `ctx.substep` memoizes by node execution and name, not by attempt, so a
+   replayed body returns the recorded result instead of calling again. The
+   enrichment call is deliberately not memoized: its result is a pure function
+   of the transaction, so a re-run lands the same value. The claim and the
+   terminal write each take their own pool acquisition, so the body holds no
+   connection between them.
 
-The fence above is the teaching shape. The ADOPTED PRODUCT carries the
-real dynamics:
+## The full product
 
-| module | what it is |
-| --- | --- |
-| `examples/ledgerwatch/config.py` | the ADVERSE-WORLD profile, RECORDED: 15% transient flake + 5% hangs past the declared timeout + 50–300 ms jitter (env-tunable, `LW_PROFILE=adverse`) |
-| `examples/ledgerwatch/enrichment.py` | the MOCK external enrichment API: typed transient errors, the declared timeout, and a DURABLE per-call journal (the scenarios' record) |
-| `examples/ledgerwatch/feed.py` | the at-least-once feed (deterministic batches; re-delivery is the scenario's world) |
-| `examples/ledgerwatch/app.py` | the THREE graphs: `ledger_watch` (the pipeline), `txn_review` (the per-transaction HITL hold), `reconciliation` (the durable timer) |
-| `examples/ledgerwatch/store.py` | the app's own idempotent tables: the journal, the compliance queue, the reports, the recon passes |
-| `examples/ledgerwatch/worker.py` | the REAL worker entry (`python -m examples.ledgerwatch.worker`) |
-| `examples/ledgerwatch/tests/` | the scenario suite: happy path, the 1000-txn flake scenario, SIGKILL crash scenarios, the duplicate-feed scenario, the timer scenario, the faces, and a 5-iteration chaos suite |
+| Module | What it contains |
+|---|---|
+| `examples/ledgerwatch/config.py` | the adverse-world profile: transient flakes, hangs past the declared timeout, and jitter |
+| `examples/ledgerwatch/enrichment.py` | the mock external API with typed transient errors and a durable call journal |
+| `examples/ledgerwatch/feed.py` | the at-least-once feed with deterministic batches |
+| `examples/ledgerwatch/app.py` | the three graphs: pipeline, review, and reconciliation |
+| `examples/ledgerwatch/store.py` | the app's own idempotent tables |
+| `examples/ledgerwatch/worker.py` | the real worker entrypoint |
+| `examples/ledgerwatch/tests/` | the scenario suite |
 
 Run the scenarios against your own Postgres:
 
@@ -337,59 +383,35 @@ LEDGERWATCH_TEST_DSN=postgresql://postgres:taskq@localhost:5802/taskq \
   pytest examples/ledgerwatch/tests/ -q
 ```
 
-## The five lessons the build taught (each one earned)
-
-1. **The discriminator must be REQUIRED.** A `kind: Literal[...]` with a
-   default value is an optional field; E16 reads required fields only,
-   and the build refuses the union as field-identical. Stamp the tag at
-   every construction site; the union then decodes BY TAG.
-2. **The route attaches to a wired source node** — a map's derived join
-   declares no body, so a route cannot hang off `enrich.join` directly;
-   the identity pass-through step is the honest spelling.
-3. **A hold's identity includes the node key AND the map index.**
-   `(workflow_id, node_key, signal_name, map_index, hold_epoch)` — map
-   siblings of one step share the node key, and their holds are still
-   distinct rows, individually addressable and resolvable. The product
-   still opens ONE review run per transaction, because the review is
-   its own graph with its own operator page (and the run key keeps the
-   feed's re-delivery and the body's own re-execution on the same run).
-4. **The map item's ladder honours the wired `max_attempts`.**
-   `map_source(..., max_attempts=6)` allows up to six `failed` ledger
-   rows per item; a reclaim (the worker died) re-runs the attempt WITHOUT
-   burning one. The example still keeps a short client-side retry
-   budget in the body for the flaky external API — a performance
-   choice (a flake costs a cheap re-call, not a body re-run), never a
-   compensation for the ladder.
-5. **Substep the calls that cannot tolerate a re-run, and only those.**
-   `ctx.substep` records its memo per node execution plus name — not
-   per attempt — so a replayed body returns the recorded result instead
-   of re-calling. The claim and the terminal write each take their own
-   pool acquisition, so the body holds no connection between them and a
-   hot fan-out is bounded by the workers, not by the pool. The
-   enrichment call here is deliberately NOT substep-ledgered: it
-   tolerates the at-least-once boundary (the verdict is a pure function
-   of the transaction, so a re-run re-calls the API and lands the same
-   value).
-
 ## The durable timer
 
-The reconciliation pass's timer is a HOLD whose DB-clock deadline IS the
-tick: the body arms the schedule ONCE through `ctx.substep` (a resume
-replays the recorded schedule — it cannot drift), waits on a declared
-gate, and ENFORCES the schedule against the DB clock on every wake — an
-early nudge (a delivered payload) waits again; the Expired member (the
-normal face) fires the pass at-or-after the deadline. A worker death
-mid-hold costs nothing: the hold is a Postgres row and the sweep's
-expiry arm is the only live timer. The scenarios prove both faces: fired
-no-earlier-than-scheduled, and the hold survives a SIGKILL.
+The reconciliation pass uses a hold whose database-clock deadline is the timer.
+The body creates the schedule once through `ctx.substep`, so a resume replays the
+recorded schedule and cannot drift. It then waits on a declared gate and
+enforces the schedule against the database clock on every wake. An early nudge
+waits again; the `Expired` face fires the pass at or after the deadline.
 
-## Verification & scenarios
+A worker death mid-hold costs nothing. The hold is a row, and the sweep's
+expiry sweep is the only live timer.
 
-The example's scenario suite (`examples/ledgerwatch/tests/`) verifies these
-invariants end to end: the 1000-transaction flake scenario's journal (every
-external call, its outcome, its latency), the concurrency overlap measured
-from the rows (the fan-out enriched 32-wide), the engine attempt histograms,
-the SIGKILL scenarios' resume proofs (children carried past attempt 1 by the
-reclaim), and the chaos suite's per-iteration variance. The invariants
-run UNCONDITIONALLY: all transactions reach typed terminal, nothing
-lost, nothing duplicated — any violation fails the scenario outright.
+## What the scenarios verify
+
+The example's tests cover:
+
+- the 1000-transaction flake scenario's journal: every external call, its
+  outcome, and its latency
+- the fan-out's measured concurrency from the rows
+- the engine's attempt histograms
+- SIGKILL resume: reclaim carries children past attempt 1
+- the duplicate-feed scenario
+- the timer firing no earlier than scheduled, and surviving a SIGKILL
+- a chaos suite with per-iteration variance
+
+The invariants hold unconditionally: every transaction reaches a typed
+terminal state, nothing is lost, and nothing is duplicated.
+
+## Related documentation
+
+- [Workflows](workflows.md): the graph, DI, fan-out, and HITL reference.
+- [Retries](retries.md): retry policies and crash versus shutdown.
+- [Jobs and clients](jobs-clients.md): idempotency and run keys.

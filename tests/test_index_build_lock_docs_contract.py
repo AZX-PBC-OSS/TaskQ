@@ -3,7 +3,7 @@
 
 """`01.00.02_01`'s index build takes a SHARE lock: readers keep flowing.
 
-`docs/architecture.md`'s index-build paragraph claims, of the bundled
+`docs/architecture/reliability-and-storage.md`'s index-build paragraph claims, of the bundled
 `01.00.02_01_pre_job_events_outbox.sql` `CREATE INDEX`:
 
 * the build holds a `SHARE` lock on `job_events`;

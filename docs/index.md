@@ -1,166 +1,149 @@
 # TaskQ
 
-# :simple-python: Async-native, Postgres-backed background job library for Python 3.12+
+## Async-native, Postgres-backed background jobs for Python 3.12+
 
-**TaskQ** lets application code enqueue work as strongly-typed jobs that are persisted in
-Postgres and executed by one or more worker processes. Because Postgres is the durable store,
-you get exactly the transactional guarantees you already rely on: no separate broker, no
-message loss across restarts, no split-brain between your application database and your job
-state. A single `TASKQ_PG_DSN` is sufficient to run the full stack.
+TaskQ stores jobs as rows in your Postgres database and runs them in one or more
+worker processes. Because the queue is your database, a job enqueued inside a
+transaction commits or rolls back with the rest of that transaction, and no
+separate broker has to be kept in sync with your data. One `TASKQ_PG_DSN` covers
+the workers, scheduling, retries, rate limiting, and the admin UI.
 
----
+## Try it in one file
 
-## Why TaskQ?
+This runs a complete enqueue, dispatch, and result cycle in a single process
+with the in-memory backend. No Postgres, no Redis, no worker process.
 
-TaskQ's key capabilities and where it fits:
+```python
+import asyncio
+from datetime import UTC, datetime
 
-| | TaskQ |
-|---|---|
-| **Broker** | Postgres (no external broker); no Redis/RabbitMQ required |
-| **Async-native** | Yes (asyncio + asyncpg); the full stack speaks async natively |
-| **Type-safe end-to-end** | Yes (Pydantic + pyright strict); inferred types flow from `@actor` through results |
-| **Admin UI** | Built-in (FastAPI + htmx); no separate dashboard required |
-| **DI engine** | Yes (scoped providers), which resolve dependencies at dispatch time |
-| **Cron scheduling** | Built-in (leader-elected); periodic schedules with no extra daemon |
-| **Rate limiting** | Built-in (token bucket, sliding window, reservations); no external rate limiter needed |
-| **Observability** | OpenTelemetry-native, vendor-neutral: OTLP spans, metrics, and logs |
-| **Batch enqueue** | Yes (COPY FROM up to 50K rows); transactional fan-out with idempotency |
-| **Cooperative cancellation** | Three-phase protocol: cooperative, then forced, then abandoned |
+from pydantic import BaseModel
 
-**When to choose TaskQ:**
+from taskq import FakeClock, JobsClient, actor
+from taskq.testing import InMemoryBackend
 
-- You already use Postgres and want durable background jobs without standing up Redis/RabbitMQ
-- Your codebase is async-first and you need a worker that speaks asyncio natively
-- You want end-to-end type safety from `@actor` through `JobHandle[R].wait()`
-- You need built-in rate limiting, cron scheduling, or dependency injection
-- You want a production-grade admin UI out of the box
 
-**When to look elsewhere:**
+class EmailPayload(BaseModel):
+    to: str
+    subject: str
 
-- You need a polyglot broker shared across multiple languages (language-agnostic message broker)
-- You need massive throughput (>50K jobs/sec) where Redis's in-memory dispatch wins over Postgres
-- You're on an older Python (<3.12) or don't use async
 
----
+class EmailResult(BaseModel):
+    message_id: str
 
-## Features
 
-<div class="grid cards" markdown>
+@actor(queue="default")
+async def send_email(payload: EmailPayload) -> EmailResult:
+    return EmailResult(message_id=f"msg-{payload.to}")
 
--   :material-atom:{ .lg .middle } **Actors**
 
-    ---
+async def main() -> None:
+    backend = InMemoryBackend(clock=FakeClock(start=datetime.now(UTC)))
+    client = JobsClient(backend)
+    backend.register_stub(
+        send_email,
+        lambda payload, ctx: {"message_id": f"msg-{payload['to']}"},
+    )
 
-    Define typed job handlers with `@actor`. Payload and result types are inferred from
-    annotations and validated at decoration time. Both `async def` and sync functions are
-    supported.
+    handle = await client.enqueue(
+        send_email,
+        EmailPayload(to="alice@example.com", subject="Hi"),
+    )
+    await backend.run_until_drained()
+    result = await handle.wait()
+    print(f"sent {result.message_id}")
 
--   :material-database:{ .lg .middle } **Postgres-Native**
 
-    ---
+asyncio.run(main())
+```
 
-    The entire job lifecycle (enqueue, dispatch, heartbeat, retry, cancellation) is
-    expressed in SQL. Advisory locks and `SKIP LOCKED` replace broker semantics. No
-    separate infrastructure required.
+## The same call against Postgres
 
--   :material-lightning-bolt:{ .lg .middle } **Async-First**
+`TaskQ` owns the connection pool and resolves the schema the way the worker
+does. The worker's `--actors` flag points at the module that declares your
+actors, so keep them in an importable module such as `myapp/actors.py`.
 
-    ---
+```python no-exec - needs a running Postgres and a worker process
+import asyncio
 
-    Built on `asyncio` and `asyncpg`. Actors are `async def` functions. The worker and
-    client are both fully async. `LISTEN/NOTIFY` provides near-zero-latency dispatch
-    wakeups.
+from taskq import TaskQ
+from taskq.settings import TaskQSettings
 
--   :material-shield-key:{ .lg .middle } **Type-Safe End-to-End**
+from myapp.actors import EmailPayload, send_email
 
-    ---
 
-    `@actor` infers `P` and `R` from the handler's annotations. `ActorRef[P, R]` flows
-    into `JobsClient.enqueue`, which returns `JobHandle[R]`. `handle.wait()` returns
-    `R`. The entire chain is checked by pyright in strict mode.
+async def main() -> None:
+    settings = TaskQSettings.load()
+    async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
+        handle = await tq.enqueue(
+            send_email,
+            EmailPayload(to="alice@example.com", subject="Hi"),
+        )
+        result = await handle.wait(timeout=30.0)
+        print(f"sent {result.message_id}")
 
--   :material-speedometer:{ .lg .middle } **Rate Limiting**
 
-    ---
+asyncio.run(main())
+```
 
-    Token bucket, sliding window, and concurrency reservation primitives backed by Redis
-    or Postgres. Compose multiple limits per actor. Automatic Redis-to-Postgres fallback.
+```bash
+taskq migrate up
+taskq worker --actors myapp.actors:registry --queues default
+```
 
--   :material-sitemap:{ .lg .middle } **Dependency Injection**
+## Start here
 
-    ---
+Pick the path that matches what you are doing. Each path opens the pages that
+matter for that job.
 
-    FastAPI-style signature convention: declare what you need as typed keyword parameters.
-    The worker's DI engine resolves them at dispatch time. Three scope lifetimes
-    (PROCESS, LOOP, TRANSIENT) with cycle detection at startup.
+### Evaluating TaskQ
 
--   :material-monitor-dashboard:{ .lg .middle } **Admin UI**
+If you are still deciding, read [Comparing TaskQ with
+alternatives](getting-started/comparing-taskq.md) for a side-by-side comparison
+with Celery, Temporal, LangGraph, Prefect, Dagster, and Airflow, then run the
+[afternoon
+evaluation](getting-started/comparing-taskq.md#evaluate-taskq-in-an-afternoon)
+with your own payloads. The [examples index](examples/index.md) shows what a
+finished integration looks like.
 
-    ---
+### Building with TaskQ
 
-    Read-only by default observability dashboard built with FastAPI and Jinja2. Live queue, job,
-    worker, schedule, and rate-limit views. Real-time SSE updates when Redis is
-    configured; polling fallback otherwise. Write operations (cancel, retry,
-    run-schedule) are gated behind `TASKQ_ADMIN_ACTIONS_ENABLED` (default `false`).
+Start with the [quick start](getting-started/quick-start.md), then keep
+[Actors](guides/actors.md) and [Jobs and clients](guides/jobs-clients.md) open.
+[Developer recipes](examples/developer-recipes.md) has complete files for typed
+actors, batches, FastAPI streaming, rate limits, and cron. [Production usage
+patterns](examples/usage-patterns.md) covers transactions, deduplication, tenant
+isolation, and long-running jobs.
 
-    !!! tip "Fail-closed by default"
-        The admin UI raises `RuntimeError` at startup in non-dev environments
-        if no `auth_dependency` is configured. Configure SSO via `taskq-py[oidc]`
-        or `taskq-py[saml]`, pass a custom `auth_dependency`, or explicitly opt
-        out with `TASKQ_ADMIN_UI_REQUIRE_AUTH=false`. See
-        [Admin UI: Security](guides/admin-ui.md#security).
+### Workflows
 
--   :material-chart-line:{ .lg .middle } **Observability**
+[Workflows](guides/workflows.md) introduces the engine and builds a five-minute
+pipeline. The detail is split by task: [building
+flows](guides/workflows/building-flows.md), [human approvals and
+timers](guides/workflows/hitl-and-timers.md),
+[reliability](guides/workflows/reliability.md), and
+[operations](guides/workflows/operations.md).
 
-    ---
+### Testing
 
-    OpenTelemetry-native, vendor-neutral. Spans, metrics, and structured logs are emitted
-    via OTLP. Point `OTEL_EXPORTER_OTLP_ENDPOINT` at any OTel-compatible collector.
+Test an actor with no database through the [testing guide](guides/testing.md),
+which covers `InMemoryBackend`, `FakeClock`, and the pytest fixtures. [Testing
+patterns](examples/testing-patterns.md) adds template databases, workflow tests,
+and Admin UI tests. [Advanced
+testing](guides/testing/advanced-testing.md) covers multi-role schemas and the
+DI harness.
 
--   :material-clock-outline:{ .lg .middle } **Cron Scheduling**
+### Operating in Production
 
-    ---
+[Deployment](guides/deployment.md) and the [production
+checklist](guides/production-checklist.md) cover the first rollout. Day-two work
+lives in [Operations](guides/ops.md), [operator
+recipes](examples/operator-recipes.md), and [alert
+runbooks](guides/runbooks.md). Keep [Configuration](guides/configuration.md) and
+the [configuration reference](guides/configuration/reference.md) nearby, and
+open [Troubleshooting](guides/troubleshooting.md) when a job is stuck.
 
-    Declare periodic schedules with `cron(...)`. Standard 5-field cron expressions (plus an
-    optional 6th seconds field), timezone support with DST gap/overlap handling, payload
-    factories, and auto-discovery at worker startup.
-
--   :material-package-variant:{ .lg .middle } **Batch Enqueue**
-
-    ---
-
-    `enqueue_batch()` for transactional fan-out with idempotency keys. `enqueue_batch_fast()`
-    uses PG `COPY FROM` for up to 50K rows at maximum throughput.
-
--   :material-cancel:{ .lg .middle } **Cancellation**
-
-    ---
-
-    Three-phase protocol: cooperative (`cancel_event`) then forced (`task.cancel()`) then
-    abandoned. Pending and scheduled jobs are cancelled immediately without worker
-    involvement.
-
--   :material-progress-check:{ .lg .middle } **Progress Tracking**
-
-    ---
-
-    Actors emit structured progress updates via `ctx.progress()`. Real-time Redis pub/sub
-    delivery to Python async iterators or HTTP SSE endpoints. Postgres retains the latest
-    snapshot.
-
--   :material-group:{ .lg .middle } **Workgroups**
-
-    ---
-
-    Lightweight process orchestrator for multi-queue deployments. Per-worker configuration
-    from a TOML file with crash restart, health checking, and graceful shutdown
-    propagation.
-
-</div>
-
----
-
-## Installation
+## Install
 
 ```bash
 pip install taskq-py
@@ -172,89 +155,150 @@ Or with [uv](https://docs.astral.sh/uv/):
 uv add taskq-py
 ```
 
-!!! tip "Python 3.12+"
-    TaskQ requires Python 3.12 or newer. Core dependencies include `asyncpg`, `pydantic`,
-    `opentelemetry-api`, and `structlog`.
+!!! warning "Check the package name"
+    The distribution is `taskq-py`. An unrelated `taskq` package exists on PyPI,
+    so `pip install taskq` installs the wrong project.
 
-**Optional extras:**
+TaskQ needs Python 3.12 or newer and PostgreSQL 18.6 or newer. The base install
+pulls in `asyncpg`, `pydantic`, `structlog`, `typer`, and `opentelemetry-api`
+plus their support libraries. A web framework, a Redis client, and the
+OpenTelemetry SDK are not included.
 
-| Extra | Adds | When to use |
-|-------|------|-------------|
-| `taskq-py[redis]` | `redis>=8.0.1` | Real-time progress fanout via Redis pub/sub, Redis-backed rate limiters |
-| `taskq-py[otel]` | `opentelemetry-sdk`, `opentelemetry-exporter-otlp`, `opentelemetry-instrumentation` | Configuring OTel providers programmatically; in-process test utilities |
-| `taskq-py[fastapi]` | `fastapi`, `humanize`, `jinja2`, `sse-starlette`, `starlette`, `uvicorn` | Admin UI (`taskq ui serve`), SSE progress bridge, Prometheus metrics router |
+Optional extras:
+
+| Extra | Adds | When to use it |
+| --- | --- | --- |
+| `taskq-py[redis]` | `redis>=8.0.1` | Real-time progress fanout and Redis-backed rate limiters |
+| `taskq-py[otel]` | `opentelemetry-sdk`, `opentelemetry-exporter-otlp`, `opentelemetry-instrumentation` | Configuring OTel providers in code, in-process test utilities |
+| `taskq-py[fastapi]` | `fastapi`, `humanize`, `jinja2`, `sse-starlette`, `starlette`, `uvicorn` | Admin UI, SSE progress bridge, Prometheus metrics router |
 | `taskq-py[prometheus]` | `opentelemetry-exporter-prometheus`, `prometheus-client` | Prometheus metric scrapes |
-| `taskq-py[reload]` | `watchfiles` | Autoreload of workers and the admin UI during local development |
-| `taskq-py[oidc]` | `authlib>=1.9.5,<2`, `httpx2`, `itsdangerous` | OIDC/SSO auth backend for the admin UI; see [SSO / SAML](guides/sso.md). The OIDC path uses `httpx2` as its HTTP client (authlib ≥ 1.8 is httpx2-first); `httpx` is not installed by this extra |
-| `taskq-py[saml]` | `python3-saml`, `itsdangerous` | SAML/SSO auth backend for the admin UI; see [SSO / SAML](guides/sso.md) |
+| `taskq-py[reload]` | `watchfiles` | Autoreload of workers and the admin UI during development |
+| `taskq-py[oidc]` | `authlib>=1.9.5,<2`, `httpx2`, `itsdangerous` | OIDC single sign-on for the admin UI; see [SSO](guides/sso.md) |
+| `taskq-py[saml]` | `python3-saml`, `itsdangerous` | SAML single sign-on for the admin UI; see [SSO](guides/sso.md) |
 | `taskq-py[aad]` | `azure-identity`, `aiohttp` | Azure Entra ID managed-identity DB auth; see [Managed Identities](guides/managed-identities.md) |
 | `taskq-py[aws]` | `boto3` | AWS IAM RDS auth for Postgres; see [Managed Identities](guides/managed-identities.md) |
 | `taskq-py[vault]` | `hvac` | HashiCorp Vault dynamic credentials; see [Managed Identities](guides/managed-identities.md) |
 
 ```bash
-pip install "taskq-py[redis,otel,fastapi,prometheus]"     # full
+pip install "taskq-py[redis,otel,fastapi,prometheus]"
 ```
 
----
+## What you get
 
-## Quick Start
+<div class="grid cards" markdown>
 
-```python
-from pydantic import BaseModel
-from taskq import actor, TaskQ
+-   :material-atom:{ .lg .middle } **Actors**
 
+    ---
 
-class SendEmailPayload(BaseModel):
-    to: str
-    subject: str
-    body: str
+    Decorate a function with `@actor`. Payload and result types are inferred
+    from the annotations and checked at import time. `async def` and `def` both
+    work; sync actors run in a thread so the event loop keeps moving.
 
+-   :material-database:{ .lg .middle } **Postgres dispatch**
 
-class SendEmailResult(BaseModel):
-    message_id: str
+    ---
 
+    Enqueue, claim, heartbeat, retry, and cancel are all SQL. `SKIP LOCKED`
+    replaces broker semantics, and `LISTEN/NOTIFY` keeps dispatch latency low
+    without polling.
 
-# Define an actor: payload and result types are inferred from annotations.
-@actor
-async def send_email(payload: SendEmailPayload) -> SendEmailResult:
-    print(f"Sending '{payload.subject}' to {payload.to}")
-    return SendEmailResult(message_id="msg-123")
+-   :material-lightning-bolt:{ .lg .middle } **Async first**
 
+    ---
 
-# Enqueue a job and wait for the result.
-async def main() -> None:
-    from taskq.settings import TaskQSettings
+    `asyncio` and `asyncpg` throughout, with no thread pool or sync wrapper on
+    the hot path.
 
-    settings = TaskQSettings.load()
-    async with TaskQ(dsn=str(settings.resolved_pg_dsn_pooled)) as tq:
-        handle = await tq.enqueue(
-            send_email,
-            SendEmailPayload(to="user@example.com", subject="Hello", body="World"),
-        )
-        result = await handle.wait(timeout=30.0)
-        print(f"sent: {result.message_id}")
+-   :material-shield-key:{ .lg .middle } **Types end to end**
 
+    ---
 
-# Run the worker:
-#   taskq migrate up
-#   taskq worker --actors myapp.actors:registry
-```
+    `ActorRef[P, R]` flows into `enqueue()`, which returns `JobHandle[R]`.
+    `handle.wait()` returns `R`. Pyright checks the whole chain in strict mode.
 
----
+-   :material-speedometer:{ .lg .middle } **Rate limiting**
 
-## Next Steps
+    ---
 
-- [:material-rocket-launch-outline: The Fleet Demo](https://github.com/AZX-PBC-OSS/taskq/blob/main/examples/fleet_demo/README.md): **the flagship end-to-end demo** — one command, seven acts (enqueue, rate limits, cancel, cron catch-up, SIGTERM, doctor, insights) on its own containers; see `examples/fleet_demo/README.md` in this repo
-- [:material-download: Installation](getting-started/installation.md): Set up TaskQ in your project
-- [:material-rocket-launch: Quick Start](getting-started/quick-start.md): Go from zero to running worker in minutes
-- [:material-atom: Actors](guides/actors.md): `@actor` decorator, retry policies, concurrency caps, DI
-- [:material-swap-horizontal: Jobs & Clients](guides/jobs-clients.md): `JobsClient.enqueue`, `JobHandle.wait`, batch, cancellation
-- [:material-engine: Workers](guides/workers.md): Worker configuration, pools, heartbeat, graceful shutdown
-- [:material-speedometer: Rate Limiting](guides/rate-limiting.md): Token bucket, sliding window, concurrency reservations
-- [:material-clock-outline: Cron Scheduling](guides/cron.md): Periodic schedules with `cron()`
-- [:material-sitemap: Dependency Injection](guides/dependency-injection.md): Provider registry, scopes, lifecycle
-- [:material-tune: Configuration](guides/configuration.md): All `TASKQ_*` env vars, `.env` cascade, pool sizing, watchdog, PgBouncer
-- [:material-clipboard-check: Operations & Adoption](guides/ops.md): The one-page ops guide: timeouts, sizing math, fan-out patterns, footguns
-- [:material-tools: Troubleshooting](guides/troubleshooting.md): Problem-solution reference for stuck jobs, crashes, NOTIFY failures, and more
-- [:material-api: API Reference](api-reference/taskq.md): Full autogenerated API docs
-- [:material-account-tree: Architecture](architecture.md): Dispatch CTE, advisory locks, leader election internals
+    Token bucket, sliding window, and concurrency reservations, backed by Redis
+    or Postgres. Compose several limits on one actor, and fall back to Postgres
+    automatically when Redis is unavailable.
+
+-   :material-sitemap:{ .lg .middle } **Dependency injection**
+
+    ---
+
+    Declare what an actor needs as typed keyword parameters and the worker's DI
+    engine resolves them at dispatch time. Three scope lifetimes, with cycle
+    detection at startup.
+
+-   :material-monitor-dashboard:{ .lg .middle } **Admin UI**
+
+    ---
+
+    A FastAPI and Jinja2 dashboard over queues, jobs, workers, schedules, and
+    rate limits. Live views use SSE when Redis is configured and poll otherwise.
+    Write actions such as cancel and retry stay off until
+    `TASKQ_ADMIN_ACTIONS_ENABLED=true`.
+
+    !!! tip "Auth is required outside dev"
+        The admin UI raises `RuntimeError` at startup in non-dev environments
+        when no `auth_dependency` is configured. Configure SSO with the
+        `taskq-py[oidc]` or `taskq-py[saml]` extra, pass your own
+        `auth_dependency`, or opt out with `TASKQ_ADMIN_UI_REQUIRE_AUTH=false`.
+        See [Admin UI](guides/admin-ui.md#authentication-and-security).
+
+-   :material-chart-line:{ .lg .middle } **Observability**
+
+    ---
+
+    OpenTelemetry spans, metrics, and structured logs, exported over OTLP to any
+    compatible backend.
+
+-   :material-clock-outline:{ .lg .middle } **Cron scheduling**
+
+    ---
+
+    Declare periodic work with `cron()`. Five-field expressions plus an optional
+    seconds field, timezone and DST handling, payload factories, and discovery
+    at worker startup.
+
+-   :material-package-variant:{ .lg .middle } **Batch enqueue**
+
+    ---
+
+    `enqueue_batch()` writes up to 1,000 jobs in one INSERT, and
+    `enqueue_batch_fast()` uses `COPY FROM` for up to 50,000 rows. See
+    [Batches](guides/jobs/batches.md).
+
+-   :material-cancel:{ .lg .middle } **Cancellation**
+
+    ---
+
+    Cooperative cancel first, then a forced cancel, then abandonment. Pending
+    and scheduled jobs are cancelled without involving a worker.
+
+-   :material-progress-check:{ .lg .middle } **Progress tracking**
+
+    ---
+
+    Actors report through `ctx.progress()`. Events reach subscribers over Redis
+    pub/sub or an HTTP SSE endpoint, and Postgres keeps the latest snapshot.
+
+-   :material-group:{ .lg .middle } **Workgroups**
+
+    ---
+
+    Run several worker processes from one supervisor with a shared heartbeat,
+    crash restart, health checks, and graceful shutdown.
+
+</div>
+
+## Reference
+
+- [API reference](api-reference/taskq.md): generated class and function docs.
+- [Architecture](architecture.md): dispatch SQL, leader election, and storage.
+- [CLI](guides/cli.md): every `taskq` command.
+- [Changelog](changelog.md): user-visible changes by release.
+- [Fleet demo](https://github.com/AZX-PBC-OSS/taskq/blob/main/examples/fleet_demo/README.md): the end-to-end demo on real containers.

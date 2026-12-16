@@ -1,33 +1,43 @@
-# Alert Runbooks
+# Alert runbooks
 
-One section per TaskQ Prometheus alert, in the shape an on-call reader needs
-first: what fired, how to confirm it against the database (not just the
-metric), how to remediate, and (for the backlog alerts) how to tell
-*under-provisioned* (add workers) from *stalled* (fix the sweep/database;
-scaling out makes it worse).
+Each section covers one TaskQ Prometheus alert: what fired, how to confirm it
+against the database rather than the metric alone, and how to fix it. For the
+backlog alerts, the first question is always whether the fleet is
+under-provisioned (add workers) or stalled (fix the sweep or the database;
+adding workers makes it worse).
 
-The shipped alert rules live in
+The shipped rules live in
 [`src/taskq/contrib/prometheus/rules.yaml`](https://github.com/AZX-PBC-OSS/TaskQ/blob/main/src/taskq/contrib/prometheus/rules.yaml)
-(plain) and
-[`src/taskq/contrib/kubernetes/prometheus_rule.yaml`](https://github.com/AZX-PBC-OSS/TaskQ/blob/main/src/taskq/contrib/kubernetes/prometheus_rule.yaml)
-(PrometheusRule CRD); the two carry identical alerts.
+and
+[`src/taskq/contrib/kubernetes/prometheus_rule.yaml`](https://github.com/AZX-PBC-OSS/TaskQ/blob/main/src/taskq/contrib/kubernetes/prometheus_rule.yaml).
+They carry the same alerts.
 
-SQL examples assume the default schema (`TASKQ_SCHEMA_NAME=taskq`); substitute
-your schema. Timestamps in the jobs table are written by the database clock,
-which is why every age check below uses `clock_timestamp()` server-side
-instead of subtracting in your own clock domain.
-
----
+SQL examples assume the default schema `taskq`; substitute yours. Age checks
+use `clock_timestamp()` on the server so they do not depend on your clock.
 
 ## TaskQQueueDepthHigh
 
-**What fired.** `max by (actor, queue) (taskq_jobs_oldest_pending_age_seconds) > 900` for 5 minutes: the oldest PENDING job of some (actor, queue) pair has been eligible for more than 15 minutes, sustained. The gauge is attributed per actor and per queue on purpose, not per queue: in a multi-worker fleet no worker refuses to start because an actor's declared queue has no consumer (no supervisor can know what consumes a queue), so a misrouted actor produces no refusal, no error and no failed job, and its rows pile up pending while every probe stays green. Age rather than depth, because a deep queue that drains is healthy throughput.
+**What fired.** `max by (actor, queue) (taskq_jobs_oldest_pending_age_seconds) > 900`
+for 5 minutes. The oldest pending job for one actor and queue pair has been
+ready for more than 15 minutes.
+
+The gauge has actor and queue labels because a queue alone hides misrouting.
+No worker refuses to start when an actor's declared queue has no consumer, so
+a misrouted actor piles up rows while every health check stays green. The alert uses
+age rather than depth because a deep queue that drains is healthy throughput.
 
 **How to confirm.**
 
-- A **paused** queue is excluded from this rule (`unless on(queue) (taskq_queue_paused == 1)`), because a pause grows pending age on purpose. If the alert still fires for a queue an operator believed paused, read `taskq_queue_paused{queue="..."}`: `0` or absent means the queue is not paused as far as the leader's sample can see (an unconfigured queue serves no series at all), so treat the alert as real; the paused-queue checklist is under [ops.md: Pausing a queue](ops.md#pausing-a-queue).
-- Metric: `taskq_jobs_oldest_pending_age_seconds{actor="...", queue="..."}` climbing while the same queue's other actors stay flat is the misroute-or-starvation shape; the whole queue rising together is shared capacity. Read `taskq_queue_live_workers{queue="..."}` beside it: a zero there is the never-consumed case, which [TaskQQueueUnserved](#taskqqueueunserved) owns.
-- SQL: the pending head of every (actor, queue) pair right now:
+- A paused queue is excluded from the rule
+  (`unless on(queue) (taskq_queue_paused == 1)`). If the alert fires for a
+  queue you believed paused, read `taskq_queue_paused{queue="..."}`. `0` or
+  absent means the leader does not see it paused, so treat the alert as real.
+- Watch `taskq_jobs_oldest_pending_age_seconds{actor="...", queue="..."}`.
+  One actor aging while its queue-mates stay flat points at that actor. The
+  whole queue rising together points at shared capacity. Read
+  `taskq_queue_live_workers{queue="..."}` beside it; zero is the unserved case
+  owned by [TaskQQueueUnserved](#taskqqueueunserved).
+- The pending head of every actor and queue pair:
 
   ```sql
   SELECT actor, queue, count(*) AS depth,
@@ -38,79 +48,99 @@ instead of subtracting in your own clock domain.
   ORDER BY oldest_age_s DESC;
   ```
 
-- The gauge is fed by the leader's `actor_backlog` sampler. If the series went absent or frozen exactly when the incident got worst, the sampler read is what died; check [TaskQSweepTimeouts](#taskqsweeptimeouts) before trusting the (now silent) gauge.
+- The gauge comes from the leader's `actor_backlog` sampler. If it froze or
+  vanished when the incident got worse, the sampler read is the failure.
+  Check [TaskQSweepTimeouts](#taskqsweeptimeouts) before trusting it.
 
 **How to remediate.**
 
-1. No live worker subscribes to the queue: add the queue to some worker's `TASKQ_QUEUES` and restart it, or run a worker that serves it. The pile dispatches on its own once a consumer exists; nothing was lost.
-2. Live workers present and draining slowly: the queue is under-provisioned. Add workers or raise `TASKQ_MAX_CONCURRENCY` on the fleet that serves it.
-3. One actor aging while its queue-mates drain: check for a damper holding its rows back, the actor's own `max_concurrent` or a queue cap from `taskq queues set-max-concurrent`; the alert shows the head's age, the cap is the cause. A queue cap the operator has just changed is live: `taskq queues get <queue>` shows the stored value, and the Admin UI's `/admin/queues` page shows the cap beside the slots it is spending plus a `draining` count for any surplus still running above it. A non-zero draining count that does not fall means those jobs are not finishing (see [TaskQAbandonedJobs](#taskqabandonedjobs) and the lease-expiry runbooks), not that the cap failed to apply.
-4. A queue that is (or should be) paused: `taskq queues resume <queue>` when the work should start again. The rule silences itself while the pause is visible to the leader's sample; the paused-queue runbook is under [ops.md: Pausing a queue](ops.md#pausing-a-queue).
-5. Confirm recovery: the age falls under the threshold and the depth drains.
+1. No live worker subscribes to the queue: add the queue to a worker's
+   `TASKQ_QUEUES` and restart it, or start a worker that serves it. The pile
+   dispatches once a consumer exists.
+2. Live workers exist but drain slowly: add workers or raise
+   `TASKQ_MAX_CONCURRENCY` for the fleet that serves the queue.
+3. One actor ages while its queue-mates drain: check its `max_concurrent`
+   setting or a queue cap set with `taskq queues set-max-concurrent`.
+   `taskq queues get <queue>` shows the stored cap. The admin queue page shows
+   the cap beside the slots it is spending and a `draining` count for jobs
+   still running above it. A draining count that never falls means those jobs
+   are not finishing, not that the cap failed to apply.
+4. The queue was paused unintentionally, or the work should start again:
+   `taskq queues resume <queue>` resumes it. Do not resume a queue that was
+   paused on purpose, for a failing downstream, a moving shard, or a
+   suspended tenant. See [Pausing a queue](ops.md#pausing-a-queue).
+5. Confirm recovery: age falls below the threshold and depth drains.
 
-Do not clear the gauge by deleting or re-enqueueing the pending pile: the rows are eligible work that dispatches in order once capacity exists, and re-enqueueing duplicates them.
-
----
+Do not delete or re-enqueue the pending pile. Those rows are eligible work
+and will dispatch in order; re-enqueueing duplicates them.
 
 ## TaskQScheduledBacklogGrowing
 
-**What fired.** `taskq_jobs_oldest_due_age_seconds > 300 and (taskq_jobs_scheduled_count > (taskq_jobs_scheduled_count offset 5m) or changes(taskq_jobs_scheduled_count[5m]) == 0)` for 5 minutes: the oldest due job has been waiting more than 5 minutes AND the `scheduled` job count is demonstrably not draining: either it is HIGHER than it was 5 minutes ago (promotion from `scheduled` to `pending` is not keeping up with arrivals) or it has not moved at all across those 5 minutes (promotion has stopped and no arrivals are landing net, the stalled plateau). Either way, due work is waiting while the scheduled backlog fails to shrink, not merely one slow-to-clear job.
+**What fired.** `taskq_jobs_oldest_due_age_seconds > 300 and
+(taskq_jobs_scheduled_count > (taskq_jobs_scheduled_count offset 5m) or
+changes(taskq_jobs_scheduled_count[5m]) == 0)` for 5 minutes. A due job has
+waited more than 5 minutes while the scheduled count is either higher than it
+was 5 minutes ago or has not moved at all. In both cases promotion from
+`scheduled` to `pending` is not keeping up.
 
-An earlier form of this alert joined the oldest-due-age gauge against its own value 5 minutes back. That self-join is satisfied by a perfectly healthy, steadily draining backlog for the entire time its current straggler waits its turn: the age of "whichever job is currently oldest" climbs monotonically right up until that one job is promoted, regardless of how healthily everything behind it drains, so the join degenerated to a bare `age > 300` threshold and paged on healthy operation. Count, not the single oldest item's age, is what distinguishes "stalled" from "one slow straggler": a `scheduled` count that is moving (falling as jobs promote, rising as arrivals land) is healthy flow no matter how long the current straggler has waited. What is never healthy is a due job aging past the threshold while the count never moves at all, and a strict growth comparison cannot see it: a flat count is never `>` itself 5 minutes back, so a promoter that has stopped completely while arrivals are absent (or throttled, or backpressured) would stay silent forever on the growth arm alone. That is the stalled plateau the `changes(...) == 0` arm catches.
+The count comparison is deliberate. The oldest-due age rises monotonically
+for whichever job is currently oldest, even when everything behind it drains
+normally, so an age-only rule fires on healthy operation. A scheduled count
+that falls as jobs promote and rises as arrivals land is healthy flow. A count
+that never moves while a due job ages is a stalled promoter.
 
-`taskq_jobs_scheduled_count` is a label-less twin of `taskq_jobs_by_status{status="scheduled"}`, sampled by the same leader tick; it exists so every operand of the alert carries an identical (empty) label set. Prometheus pairs the two sides of a vector `and`/`or` (or comparison) only when their label sets are identical, with no `on`/`ignoring` modifier here to reconcile a mismatch, and it reports a non-matching join as an empty result rather than an error, so a version of this alert that joined the per-`status` depth gauge directly against the label-less age gauge could never fire, however bad the stall.
+`taskq_jobs_scheduled_count` is a label-free twin of
+`taskq_jobs_by_status{status="scheduled"}`, sampled by the same leader tick.
+Prometheus pairs both sides of a vector comparison only when the label sets
+match, so the label-free twin keeps the expression able to fire.
 
 **How to confirm.**
 
-- Metrics: `taskq_jobs_oldest_due_age_seconds` climbing; `taskq_jobs_scheduled_count` (equivalently `taskq_jobs_by_status{status="scheduled"}`) either rising while `{status="pending"}` is flat (outpaced by arrivals) or not moving at all (the stalled plateau).
-- SQL: jobs that are due for promotion right now:
+- `taskq_jobs_oldest_due_age_seconds` climbing; `taskq_jobs_scheduled_count`
+  rising while `{status="pending"}` stays flat, or not moving at all.
+- Jobs due for promotion right now:
 
   ```sql
   SELECT count(*) FROM taskq.jobs
   WHERE status = 'scheduled' AND scheduled_at <= clock_timestamp();
   ```
 
-  A persistently non-zero count on the leader is the confirmation; a healthy
-  promotion sweep drives it to zero (or near zero) every second.
+  A healthy promotion sweep drives this to zero or near zero every second.
 
-**How to remediate.** This alert is the derivative *and* the age: depth alone
-can be a legitimate burst, but due jobs aging past 5 minutes is not. Follow
-the triage below before touching replica counts.
+**How to remediate.** Decide under-provisioned versus stalled before changing
+replica counts.
 
-**Under-provisioned or stalled?**
-
-- *Under-provisioned* → **add workers**: queue depth high,
-  `taskq_jobs_oldest_due_age_seconds` low or falling, and
+- Under-provisioned: queue depth high, oldest-due age low or falling, and
   `taskq_maintenance_leader_sweep_last_success_seconds{sweep_name="scheduled_to_pending"}`
-  fresh (moving every second). Dispatch capacity is the bottleneck; scale out.
-- *Stalled* → **fix the sweep/database, do NOT scale out**:
-  `taskq_jobs_oldest_due_age_seconds` climbing while the scheduled count
-  rises or never moves. The usual signature is the sweep's `last_success`
-  stamp gone stale: promotion is not running at all. A FRESH stamp with a
-  frozen count is the subtler shape: the sweep completes but promotes
-  nothing, so check `TaskQSweepTimeouts` and `TaskQSweepDegraded` and
-  confirm with the due-jobs SQL above. No amount of extra workers promotes a
-  scheduled job; only the leader's sweep does. Scaling a stalled engine adds
-  database load without adding progress. See
-  [TaskQPromotionStalled](#taskqpromotionstalled) and continue there.
-
----
+  moving every second. Add workers.
+- Stalled: oldest-due age climbing while the scheduled count rises or never
+  moves. A stale `last_success` stamp means promotion is not running. A fresh
+  stamp with a frozen count means the sweep completes but promotes nothing;
+  check [TaskQSweepTimeouts](#taskqsweeptimeouts) and
+  [TaskQSweepDegraded](#taskqsweepdegraded). No number of extra workers
+  promotes a scheduled job.
 
 ## TaskQPromotionStalled
 
-**What fired.** `time() - taskq_maintenance_leader_sweep_last_success_seconds{sweep_name="scheduled_to_pending"} > 120` for 2 minutes: the `scheduled_to_pending` sweep has not completed in 2 minutes. Three cadences are in play and they are not the same number: the promotion tick runs every second (`worker/leader.py`'s `scheduled_wake` loop), `sweep_interval` — the unit the staleness bound is expressed in — defaults to 30 s, and three missed `sweep_interval`s — the `/ready` degraded criterion — is a stall, not slowness, while this alert's own threshold is the fixed 120 s. This is the same signature as the 12,732-job incident, where a second schema in one database silently held the maintenance lock and promotion stopped while everything else looked green.
+**What fired.** `time() - taskq_maintenance_leader_sweep_last_success_seconds{sweep_name="scheduled_to_pending"} > 120`
+for 2 minutes. The promotion sweep has not completed in 2 minutes.
+
+Three cadences are involved: the promotion tick runs every second, the sweep
+interval defaults to 30 s, and the readiness check treats three missed sweep
+intervals as degraded. This alert uses a fixed 120 s threshold.
 
 **How to confirm.**
 
-- Metric: the `last_success` stamp for `sweep_name="scheduled_to_pending"` frozen while the process is up; `taskq_jobs_by_status{status="scheduled"}` climbing.
-- SQL: due jobs accumulating:
+- The `last_success` stamp for `scheduled_to_pending` is frozen while the
+  process is up, and `taskq_jobs_by_status{status="scheduled"}` climbs.
+- Due jobs accumulating:
 
   ```sql
   SELECT count(*), min(scheduled_at) FROM taskq.jobs
   WHERE status = 'scheduled' AND scheduled_at <= clock_timestamp();
   ```
 
-- SQL: inspect the authoritative `{schema}.maintenance_leader` lease row:
+- The authoritative lease row:
 
   ```sql
   SELECT worker_id, elected_at, expires_at,
@@ -118,73 +148,63 @@ the triage below before touching replica counts.
   FROM taskq.maintenance_leader;
   ```
 
-  The lease row is what confers leadership; the courtesy advisory lock
-  (`taskq:maintenance_leader:<schema>`) is taken by a winner only for
-  old-release roll protection and is never required or waited on. An
-  empty table or a lapsed lease (`lease_live = false`) that no survivor
-  claims points at connectivity, `election-attempt-failed` errors, or
-  missing grants on `{schema}.maintenance_leader`. A live lease held by
-  a running leader while due jobs accumulate points at sweep timeouts
-  (`TaskQSweepTimeouts` / `TaskQSweepDegraded`) or database latency on
-  that leader. (The historical second-schema starvation incident was
-  fixed by schema-scoped lease tables and schema-qualified lock keys; see
-  [TaskQLeaderLockContention](#taskqleaderlockcontention).)
+  Leadership comes from this row. The advisory lock
+  `taskq:maintenance_leader:<schema>` is courtesy protection for
+  old-release rolls and is never required. An empty table or a lapsed lease
+  that no survivor claims points at connectivity, election errors, or missing
+  grants on `{schema}.maintenance_leader`. A live lease held by a running
+  leader while due jobs accumulate points at sweep timeouts or database
+  latency on that leader.
 
-**Clock-domain caveat (both sides of the difference are wall clock).** The
-alert's expression computes `time() - <gauge>` in the wall-clock domain on
-both operands: the gauge is stamped from `time.time()` inside the leader
-process (see the metric's description) and Prometheus's `time()` is the
-scrape-time wall clock. A backward clock step (an NTP correction, a manual
-change, a VM restored from a suspended state) moves `time()` behind the
-stamp, so the expression reads negative and stays under the 120 s
-threshold until wall time has caught up with the stale stamp: a sweep
-that stopped completing reads fresh for the whole catch-up window and
-this alert is muted for exactly that long. A forward step has the
-opposite polarity: it can fire the alert one jump early. This caveat is
-scoped to the Prometheus alert expression and to the
-`sweep_last_success_seconds` gauge it reads — both operands are wall
-clock. The readiness body's in-process `maintenance` view is deliberately
-NOT in that scope: `worker/health.py` computes its staleness from the
-monotonic ledger (`_sweep_success_monotonic_cache`, `time.monotonic()`),
-which cannot step backwards, so `/ready`'s maintenance section is
-trustworthy through NTP corrections and every other wall-clock event
-(the two-ledger design — a wall stamp recorded beside every monotonic
-one at the same call site — is documented at `obs/_otel.py`'s
-`record_sweep_success`). If a promotion stall is suspected during or
-right after a clock correction, do not trust the alert expression: run
-the due-jobs SQL below and watch the `last_success` stamp's own
-movement, which is a timestamp, not a difference — and trust `/ready`,
-whose maintenance view has no such exposure.
+**Clock-domain caveat.** Both sides of the alert's difference are wall clock:
+the gauge is stamped from `time.time()` in the leader, and Prometheus's
+`time()` is scrape time. A backward clock step makes the expression read
+negative until wall time catches up, which mutes the alert for that window. A
+forward step can fire it early. The readiness body's maintenance view is
+computed from a monotonic clock and is trustworthy through clock corrections.
+If a stall is suspected around a clock correction, run the due-jobs SQL and
+watch whether the `last_success` timestamp itself moves, and check `/ready`.
 
 **How to remediate.**
 
-1. Check `TaskQSweepTimeouts` and `TaskQSweepDegraded`; if either is firing,
-   the database cannot finish the sweep's batches and that is the root cause.
-2. Check `{schema}.maintenance_leader.expires_at`. A lease that has lapsed
-   and that no pod takes over means the survivors cannot reach or write that
-   table; check their `election-attempt-failed` logs and the application
-   role's grants on it. Recovering the role needs nothing else: no privilege
-   over other sessions, and no manual intervention in the database.
-3. If the lease is live and no sweep timeouts are firing: check leader health
-   (`sum(taskq_maintenance_leader_is_leader) == 1`; the
-   `TaskQLeaderSplitBrainOrNoLeader` alert covers the zero-leader case) and
-   Postgres connectivity/latency from the leader pod.
-4. After the cause is fixed, confirm recovery: the `last_success` stamp moves
-   again and the due-jobs count from the SQL above drains to zero.
+1. Check [TaskQSweepTimeouts](#taskqsweeptimeouts) and
+   [TaskQSweepDegraded](#taskqsweepdegraded). If either fires, the database
+   cannot finish the sweep's batches.
+2. Check `{schema}.maintenance_leader.expires_at`. A lapsed lease with no
+   successor means surviving pods cannot reach or write the table. Check their
+   `election-attempt-failed` logs and the application role's grants.
+3. If the lease is live and no sweep timeouts fire, check leader health
+   (`sum(taskq_maintenance_leader_is_leader) == 1`) and Postgres latency from
+   the leader pod.
+4. Confirm recovery: the stamp moves again and the due-jobs count drains.
 
-**Do not scale out.** Promotion is a leader-side sweep, not worker capacity.
-Extra workers consume `pending` jobs faster but promote nothing.
-
----
+Do not scale out. Promotion is a leader-side sweep, not worker capacity.
 
 ## TaskQSweepTimeouts
 
-**What fired.** `rate(taskq_maintenance_leader_sweep_timeouts_total[5m]) > 0` for 5 minutes: sweep batches are being aborted by deadlines (`TimeoutError` on the client) or server-side cancels (`QueryCanceledError` from `statement_timeout`): the database cannot finish bounded batches, or a gauge sampler's read did not complete. The `sweep_name` label says which: sweep names are aborted batches; the sampler names (`queue_depth`, `backlog_detection`, `actor_backlog`, `reservation_slots`, `wf_progress`, `chain_barriers`, `terminal_hooks`, `cancel_pending`, `retry_ladder`, `ratelimit_buckets`, `queue_paused`, `dead_letter`, `cron_disabled`) are reads that did not happen, counted for every failure class; a dead sampler's gauges go stale or absent while nothing else names the loss, and the per-actor backlog read dying resolves `TaskQQueueDepthHigh` at the exact moment the incident it alerts on is killing the read, which is why that failure must land here. `wf_progress` is the sampler behind `TaskQWorkflowBlockedStuck`, `chain_barriers` behind the two armed-barrier gauges, `terminal_hooks` behind the two terminal-hook backlog gauges, `cancel_pending` behind `taskq_jobs_cancel_pending`, `queue_paused` behind `taskq_queue_paused` / `taskq_queue_paused_age_seconds` (whose failure leaves the `TaskQQueueDepthHigh` pause exclusion reading a frozen flag), `dead_letter` behind `taskq_jobs_dead_letter_depth` / `taskq_jobs_dead_letter_oldest_age_seconds`, and `cron_disabled` behind `taskq_cron_disabled_schedules` / `taskq_cron_failure_disabled_schedules` (when `cron_disabled` sampling fails, both cron disabled-schedule gauges clear to absent and `TaskQCronScheduleDisabled` cannot fire until sampling recovers): while a sampler is dead its alert is reading a frozen or absent series, not a trustworthy current sample. The `dlq_prune` sweep name is the closed-episode prune's batch (it is not a sampler): a rate under that label means the batch delete is being aborted, so closed episodes accumulate.
+**What fired.** `rate(taskq_maintenance_leader_sweep_timeouts_total[5m]) > 0`
+for 5 minutes. Sweep batches are hitting deadlines (`TimeoutError`) or
+server-side cancels (`QueryCanceledError` from `statement_timeout`), or a
+gauge sampler's read did not complete.
+
+The `sweep_name` label tells you which. Batch names mean aborted sweep work.
+Sampler names mean a gauge read failed: `queue_depth`, `backlog_detection`,
+`actor_backlog`, `reservation_slots`, `wf_progress`, `chain_barriers`,
+`terminal_hooks`, `cancel_pending`, `retry_ladder`, `ratelimit_buckets`,
+`queue_paused`, `dead_letter`, and `cron_disabled`. A dead sampler leaves its
+gauges stale or absent with nothing else naming the loss. For example, a dead
+`actor_backlog` read resolves [TaskQQueueDepthHigh](#taskqqueuedepthhigh) at
+the moment the incident is killing the read.
+
+The `dlq_prune` name is the closed-episode prune batch, so a rate under that
+label means closed episodes are accumulating.
 
 **How to confirm.**
 
-- Metric: `taskq_maintenance_leader_sweep_timeouts_total` rising, labeled by `sweep_name`; `TaskQSweepDegraded` often follows once the batch-size breaker latches. A sampler name rather than a batch name means a gauge read is failing; read that gauge beside the counter: an absent or frozen series while this rate rises is the dead-sampler signature, never a resolved alert.
-- SQL: what the sweeping session is doing when it dies (run while the rate is non-zero):
+- `taskq_maintenance_leader_sweep_timeouts_total` rising, labeled by
+  `sweep_name`. A sampler name plus an absent or frozen gauge is the
+  dead-sampler signature.
+- What the sweeping session was doing:
 
   ```sql
   SELECT pid, state, wait_event_type, wait_event, now() - query_start AS age,
@@ -193,43 +213,46 @@ Extra workers consume `pending` jobs faster but promote nothing.
   WHERE query ILIKE '%job_events%' OR query ILIKE '%taskq%';
   ```
 
-  Long `age` with `wait_event_type = 'Lock'` points at a lock pile-up;
-  `age` near `TASKQ_EVENT_WRITER_STATEMENT_TIMEOUT_MS` with no wait event
-  points at plain slowness (I/O, bloat, plan regression).
+  Long `age` with `wait_event_type = 'Lock'` points at a lock pile-up. `age`
+  near `TASKQ_EVENT_WRITER_STATEMENT_TIMEOUT_MS` with no wait event points at
+  slowness.
 
 **How to remediate.**
 
-1. Identify the wait from the SQL above. Lock pile-up: find and clear the
-   blocking session (`pg_blocking_pids()`). Slowness: check table bloat and
-   indexes on the tables the sweep writes (`job_events`, `jobs`).
+1. Clear a lock pile-up by finding and ending the blocking session
+   (`pg_blocking_pids()`). For slowness, check bloat and indexes on
+   `job_events` and `jobs`.
 2. If the database is genuinely slower than the batch budget, lower
-   `TASKQ_EVENT_WRITER_BATCH_SIZE` (each batch gets smaller; the sweep drains
-   the remainder across more batches) rather than raising
+   `TASKQ_EVENT_WRITER_BATCH_SIZE` rather than raising
    `TASKQ_EVENT_WRITER_STATEMENT_TIMEOUT_MS` past the
-   `reclaim_event_visibility_delay` margin; the margin is what keeps
-   out-of-commit-order reclaim events from being silently missed.
-3. Remember the reduced tier is a *degradation ceiling*, not a fix: if
-   `TaskQSweepDegraded` is firing alongside this alert, the worker has
-   already latched to reduced batches and the database problem is still there.
+   `reclaim_event_visibility_delay` margin. The margin keeps
+   out-of-order reclaim events from being missed.
+3. The reduced tier is a degradation ceiling, not a fix. If
+   [TaskQSweepDegraded](#taskqsweepdegraded) also fires, the worker has
+   latched to smaller batches and the database problem remains.
 
-**Note on foreground schedule bulk drains:** Foreground client bulk operations
-(`disable_schedules_for_actors`, `recover_auto_disabled_schedules`, and
-`prune_orphan_schedules`) are
-deliberately excluded from `taskq.maintenance_leader.sweep_timeouts` so
-retryable client drains never page `TaskQSweepTimeouts`. See
+Foreground schedule bulk drains (`disable_schedules_for_actors`,
+`recover_auto_disabled_schedules`, `prune_orphan_schedules`) are excluded from
+this counter. They have their own alert:
 [Schedule Bulk-Drain Timeouts](#schedule-bulk-drain-timeouts).
-
----
 
 ## Schedule Bulk-Drain Timeouts
 
-**What happened.** `taskq_schedule_bulk_drain_timeouts_total` (OTel: `taskq.schedule.bulk_drain_timeouts`, labeled by `operation`: `disable_schedules_for_actors`, `recover_auto_disabled_schedules`, or `prune_orphan_schedules`) incremented: a bounded keyset batch in a foreground client schedule drain hit a client, statement, or transaction deadline (`TimeoutError`, PostgreSQL `57014` / `QueryCanceledError`, or transaction timeout). Caller task cancellation (`asyncio.CancelledError`) is deliberately excluded from this counter and logs `timeout=false` without incrementing it.
+**What happened.** `taskq_schedule_bulk_drain_timeouts_total` (OTel:
+`taskq.schedule.bulk_drain_timeouts`) incremented. The label `operation` is
+`disable_schedules_for_actors`, `recover_auto_disabled_schedules`, or
+`prune_orphan_schedules`. A bounded keyset batch hit a client, statement, or
+transaction deadline. Caller cancellation is excluded and logged with
+`timeout=false` without incrementing the counter.
 
 **How to confirm.**
 
-- Metric: `taskq_schedule_bulk_drain_timeouts_total{operation="..."}` rising.
-- Logs: look for `schedule-bulk-drain-aborted` warnings carrying `operation`, `batch_size`, `statement_timeout_ms`, `batch_elapsed_ms`, `elapsed_ms`, `batches_completed`, `committed_affected`, `actor_count`, `actors_sample` (and `name_count` / `names_sample` for scoped recovery), `error_type`, `error`, `timeout`, and `sqlstate` (when PostgreSQL returned one).
-- SQL: inspect active lock holders blocking writes on `cron_schedules`:
+- The counter rising for the named operation.
+- Logs: `schedule-bulk-drain-aborted` warnings carry `operation`,
+  `batch_size`, `statement_timeout_ms`, `batch_elapsed_ms`, `elapsed_ms`,
+  `batches_completed`, `committed_affected`, `actor_count`, and
+  `actors_sample`, plus `error_type`, `error`, `timeout`, and `sqlstate`.
+- Sessions blocking writes on `cron_schedules`:
 
   ```sql
   SELECT pid, state, wait_event_type, wait_event,
@@ -243,65 +266,89 @@ retryable client drains never page `TaskQSweepTimeouts`. See
 
 **How to remediate.**
 
-1. Earlier batches already committed durably (`committed_affected` in the abort log); clear any long-held lock on `cron_schedules` (`pg_blocking_pids()`) or wait for transient contention to pass.
-2. Re-run the client call (`disable_schedules_for_actors(...)`, `recover_auto_disabled_schedules(...)`, or `prune_orphan_schedules(...)`) to converge idempotently over any remaining rows.
-3. If `cron_schedules` is legitimately slow for the default batch size, pass a smaller `batch_size`, raise `TASKQ_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS` (default `4000` ms, valid range `50.0`–`86400000.0` ms; see [configuration.md](configuration.md)), or check table bloat.
-
----
+1. Earlier batches already committed (`committed_affected` in the log). Clear
+   any long-held lock on `cron_schedules` or wait for transient contention.
+2. Re-run the client call. It converges idempotently over the remaining rows.
+3. If `cron_schedules` is legitimately slow, pass a smaller `batch_size`,
+   raise `TASKQ_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS` (default 4000 ms, range
+   50 to 86400000), or check table bloat. See
+   [Configuration](configuration.md).
 
 ## TaskQSweepUnexpectedErrors
 
-**What fired.** `rate(taskq_maintenance_leader_sweep_unexpected_errors_total[5m]) > 0` for 5 minutes: prune-family sweep batches (the `prune` and `archive_expiry` sweeps) are being aborted by an error outside the deadline family, a constraint violation, a connection reset, or any other fault that is not a statement cancel. `TaskQSweepTimeouts` covers the deadline family only; this counter is the rest, and without it a drain stopped by this class reads healthy on every success-path metric: the row counters and success stamps only move on success, so a prune that keeps failing looks like a quiet day.
+**What fired.**
+`rate(taskq_maintenance_leader_sweep_unexpected_errors_total[5m]) > 0` for
+5 minutes. Prune-family batches (`prune` and `archive_expiry`) are aborting
+with an error outside the deadline family: a constraint violation, a
+connection reset, or another fault that is not a statement cancel. A prune
+stopped by this class otherwise looks healthy, because success-path counters
+do not move on failure.
 
 **How to confirm.**
 
-- Metric: `taskq_maintenance_leader_sweep_unexpected_errors_total` rising, labeled by `sweep_name` (`prune` or `archive_expiry`). The `prune-failed` / `archive-expiry-failed` error log lines carry the `error` repr next to each increment; the exception class is the diagnosis.
-- Cadence: one increment per aborted batch, and the first aborted batch ends the sweep attempt, so the counter advances on the retry ladder (`TASKQ_SWEEP_BREAKER_*` backoff, 60s doubling to a 1800s cap) rather than per batch per second. A rate that stays positive over the 5m window is a persistent failure, not a busy drain.
-- Latch: the batch-size breaker counts these failures the same as deadline failures, so `TaskQSweepDegraded` firing alongside means the worker has latched to the reduced tier and is still failing there.
+- `taskq_maintenance_leader_sweep_unexpected_errors_total` rising, labeled by
+  `sweep_name` (`prune` or `archive_expiry`). The `prune-failed` and
+  `archive-expiry-failed` log lines carry the exception `repr`.
+- The counter advances once per aborted batch, and the first abort ends the
+  sweep attempt, so it advances on the retry ladder (60 s doubling to a
+  1800 s cap), not per batch per second.
+- The batch-size breaker counts these failures, so a simultaneous
+  [TaskQSweepDegraded](#taskqsweepdegraded) means the worker latched to the
+  reduced tier and still failed.
 
 **How to remediate.**
 
-1. Read the exception class on the `prune-failed` log line. A `UniqueViolationError` against the archive tables usually means duplicate archive targets: check for a second writer inserting into `jobs_archive` (a sibling taskq deployment pointed at the same schema), or a partially-restored backup.
-2. A connection-class error (`PostgresConnectionError`, `OSError`): treat as a database or network incident; the retry ladder resumes the drain when the connection is back.
-3. Anything else: the error class is new, the reduced tier is the safety net that keeps the batches small while you look. If the sweep stays stopped, the retention backlog grows silently behind `TaskQSweepDegraded`; escalate before the backlog hits dispatch latency.
-
----
+1. Read the exception class. A `UniqueViolationError` against the archive
+   tables usually means duplicate archive targets: a second TaskQ deployment
+   writing the same schema, or a partially restored backup.
+2. A connection-class error is a database or network incident. The retry
+   ladder resumes the drain when the connection returns.
+3. Anything else is new. The reduced tier keeps batches small while you
+   investigate. If the sweep stays stopped, the retention backlog grows behind
+   [TaskQSweepDegraded](#taskqsweepdegraded); escalate before it reaches
+   dispatch latency.
 
 ## TaskQSweepDegraded
 
-**What fired.** `taskq_maintenance_leader_sweep_batch_size < taskq_maintenance_leader_sweep_batch_size_configured` (for 0m, page immediately): a sweep is running at the reduced batch tier. The worker itself is reporting an unhealthy database: the batch-size breaker only latches after repeated batch cancellations, and it does not unlatch for the rest of the process lifetime. Both series are emitted by the same worker under the same `sweep_name` label, so the comparison always tracks that worker's own `TASKQ_EVENT_WRITER_BATCH_SIZE` configuration; no threshold to maintain.
+**What fired.** `taskq_maintenance_leader_sweep_batch_size < taskq_maintenance_leader_sweep_batch_size_configured`
+with no `for:` delay. A sweep is running at the reduced batch tier. The
+batch-size breaker latches after repeated cancellations and does not unlatch
+until the process restarts. Both series carry the same `sweep_name`, so the
+comparison tracks that worker's own `TASKQ_EVENT_WRITER_BATCH_SIZE`.
 
 **How to confirm.**
 
-- Metric: `taskq_maintenance_leader_sweep_batch_size` per `sweep_name` below the same worker's `taskq_maintenance_leader_sweep_batch_size_configured` (the configured `TASKQ_EVENT_WRITER_BATCH_SIZE`).
-- SQL: the sweep is still making progress, just slower:
+- The used batch size per `sweep_name` is below the same worker's configured
+  size.
+- The sweep still makes progress, more slowly:
 
   ```sql
   SELECT count(*) FROM taskq.jobs
   WHERE status = 'scheduled' AND scheduled_at <= clock_timestamp();
   ```
 
-  Combined with `TaskQSweepTimeouts` history: the breaker latched because
-  batches kept being cancelled within `TASKQ_SWEEP_BREAKER_WINDOW_SECS`.
+  The breaker latched because batches kept being cancelled within
+  `TASKQ_SWEEP_BREAKER_WINDOW_SECS`.
 
 **How to remediate.**
 
-1. Treat this as the worker's own verdict on the database: find and fix the
-   underlying slowness (see [TaskQSweepTimeouts](#taskqsweeptimeouts)).
-2. Restart the worker (or let the orchestrator recycle it) after the database
-   is healthy again; the breaker does not unlatch, so the reduced tier
-   persists until a fresh process.
-
----
+1. Treat it as the worker's verdict on the database and fix the underlying
+   slowness. See [TaskQSweepTimeouts](#taskqsweeptimeouts).
+2. Restart the worker after the database is healthy. The breaker does not
+   unlatch, so the reduced tier lasts until a fresh process.
 
 ## TaskQDispatchLatencyHigh
 
-**What fired.** `histogram_quantile(0.99, rate(taskq_dispatch_duration_seconds_bucket[5m])) > 0.05` for 5 minutes, by `queue`: the dispatch query's p99 exceeds 50 ms. The histogram times the claim round trip's SQL execution only, not actor run time, so this is the database getting slow at handing out work. The threshold is set near where the claim's `FOR UPDATE SKIP LOCKED` plan stops being index-shaped: a healthy dispatch round is sub-millisecond, so a 50 ms p99 is a plan or contention problem, not a tuning nit.
+**What fired.** `histogram_quantile(0.99, rate(taskq_dispatch_duration_seconds_bucket[5m])) > 0.05`
+for 5 minutes, by `queue`. The claim query's p99 exceeds 50 ms. The histogram
+times the claim round's SQL, not actor runtime. A healthy claim is
+sub-millisecond, so 50 ms is a plan or contention problem.
 
 **How to confirm.**
 
-- Metric: `taskq_dispatch_duration_seconds` p99 by `queue`. One queue high while the rest are flat points at that queue's claim path; every queue high at once points at the database.
-- SQL: what the dispatching sessions are waiting on while the alert fires:
+- p99 by `queue`. One queue high points at that queue; every queue high
+  points at the database.
+- What dispatching sessions wait on:
 
   ```sql
   SELECT pid, state, wait_event_type, wait_event,
@@ -310,27 +357,41 @@ retryable client drains never page `TaskQSweepTimeouts`. See
   WHERE query ILIKE '%SKIP LOCKED%' OR query ILIKE '%taskq%';
   ```
 
-  `wait_event_type = 'Lock'` with short ages is dispatcher-on-dispatcher contention; ages near the threshold with an I/O wait is heap or index pressure on `jobs`.
-- Plan check: the claim reads the `pending` partial index (`jobs_dispatch_idx`). A bloated table or a dropped index shows as a sequential-scan plan; `EXPLAIN` the claim query to verify it uses an index scan with sub-millisecond latency.
+  `wait_event_type = 'Lock'` with short ages is dispatcher contention. Long
+  ages with I/O waits point at heap or index pressure on `jobs`.
+- Check the plan. The claim reads the `pending` partial index
+  (`jobs_dispatch_idx`). A bloated table or dropped index shows as a
+  sequential scan.
 
 **How to remediate.**
 
-1. Every queue slow: treat it as a database incident first. [TaskQSweepTimeouts](#taskqsweeptimeouts) and [TaskQRateLimitDependencyOutage](#taskqratelimitdependencyoutage) read the same Postgres; a latency problem there degrades dispatch with it, and fixing dispatch alone fixes nothing.
-2. One queue slow: check the population the claim has to consider. A very deep `pending` backlog on that queue, a large `TASKQ_DISPATCH_OVERSAMPLE`, and table bloat all grow the candidate set the claim probes before it locks.
-3. Confirm recovery: the p99 falls back under 50 ms.
+1. Every queue slow: treat it as a database incident first. Fixing dispatch
+   alone fixes nothing if [TaskQSweepTimeouts](#taskqsweeptimeouts) or
+   [TaskQRateLimitDependencyOutage](#taskqratelimitdependencyoutage) shares
+   the same Postgres.
+2. One queue slow: check the candidate population. A very deep pending
+   backlog, a large `TASKQ_DISPATCH_OVERSAMPLE`, and table bloat all grow the
+   set the claim checks.
+3. Confirm recovery: p99 falls below 50 ms.
 
-Do not scale dispatchers out to fix this: more concurrent claim rounds multiply contention on the same rows and push the p99 up, not down. Capacity adds consumption rate; it does not make the claim faster.
-
----
+Do not add dispatchers to fix this. More concurrent claim rounds multiply
+contention on the same rows.
 
 ## TaskQClaimLatencyDegraded
 
-**What fired.** `taskq_claim_degradation_ratio > 10` for 5 minutes, by `queue`: this worker's claim-query latency p99 is more than ten times its own rolling 24-hour baseline (minute-bucketed p99s, kept for a day). The ratio is the PREDICTOR of the MVCC death spiral: a long or overlapping transaction pins the MVCC horizon, VACUUM cannot reclaim, and the claim query's B-tree scans degenerate through the dead tuples the queue's own churn leaves behind - brandur.org/postgres-queues measured 15x lock-time degradation this way, and PlanetScale's 2026 re-run confirmed SKIP LOCKED only "lifts the floor, not the ceiling" (identical dead-tuple scans under both). The ratio exists because an absolute threshold cannot see this failure: a fleet that degrades slowly makes each new latency its own normal (and [TaskQDispatchLatencyHigh](#taskqdispatchlatencyhigh), the absolute twin, stays silent).
+**What fired.** `taskq_claim_degradation_ratio > 10` for 5 minutes, by
+`queue`. The claim query's p99 is more than ten times its own rolling
+24-hour baseline. This is an early warning for the MVCC death spiral: a long
+transaction holds the MVCC horizon, vacuum cannot reclaim dead tuples, and the
+claim query's index scans slow down. An absolute threshold cannot see a fleet
+that degrades slowly, because each new latency becomes the new normal.
 
 **How to confirm.**
 
-- Metric: `taskq_claim_degradation_ratio{queue="..."}` climbing past 10 while `taskq_claim_claims_per_second{queue="..."}` falls is the spiral's last visible stage (the claim path slowing until throughput collapses). The percentiles (`taskq_claim_latency_p50_seconds` and its p95/p99 siblings) show the distribution moving as a whole: p50 moving with p99 is the whole scan degrading, not one straggler.
-- SQL: find the transaction pinning the horizon - the one thing every dead tuple needs gone before VACUUM can touch it:
+- `taskq_claim_degradation_ratio{queue="..."}` above 10 while
+  `taskq_claim_claims_per_second{queue="..."}` falls. The latency percentiles
+  moving together show the whole scan degrading.
+- Find the transaction holding the MVCC horizon:
 
   ```sql
   SELECT pid, state,
@@ -343,8 +404,9 @@ Do not scale dispatchers out to fix this: more concurrent claim rounds multiply 
   ORDER BY xact_start;
   ```
 
-  A long-running transaction of any shape is the pin: an idle-in-transaction app session holding a connection mid-transaction, a long migration, a `pg_dump` with a snapshot, a stuck `LISTEN`/event-loop transaction.
-- Confirm the dead-tuple pressure it causes:
+  An idle-in-transaction app session, a long migration, a `pg_dump` snapshot,
+  or a stuck listener transaction all hold it.
+- Confirm dead-tuple pressure:
 
   ```sql
   SELECT n_dead_tup, n_live_tup, last_autovacuum
@@ -352,39 +414,58 @@ Do not scale dispatchers out to fix this: more concurrent claim rounds multiply 
   WHERE relname = 'jobs' AND schemaname = 'taskq';
   ```
 
-  `n_dead_tup` climbing while `last_autovacuum` stalls in the past is the horizon pinned; the claim scans pay for every one of those rows.
+  `n_dead_tup` climbing while `last_autovacuum` stays in the past is the
+  horizon held.
 
-**Why the timeouts do not save you.** Postgres ships three relevant knobs, and none of them catches this failure:
-
-- `idle_in_transaction_session_timeout` (default 0 = off) fires only when a session sits IDLE inside a transaction - an *actively working* long transaction (a batch migration, a COPY) never trips it;
-- `transaction_timeout` (default 0 = off) caps a transaction's total lifetime, but the pinning transactions in production are usually *legitimate* - a 20-minute migration is not a leak - so operators leave the knob off, and an app pool's idle-in-transaction session may not be the one pinning anything anyway;
-- `statement_timeout` bounds ONE statement, not the transaction: a transaction that runs a million short statements never trips it while pinning the horizon for its whole life.
-
-And even when a timeout fires, it fixes the future, not the present: the dead tuples accumulated while the horizon was pinned stay until VACUUM reaches them.
+**Why timeouts do not save you.** `idle_in_transaction_session_timeout` does
+not catch an actively working transaction. `transaction_timeout` is usually
+left off because long migrations are legitimate. `statement_timeout` bounds
+one statement, not a transaction. And ending a transaction does not reclaim
+dead tuples already accumulated; vacuum still has to reach them.
 
 **How to remediate.**
 
-1. Kill or complete the pinning transaction: `SELECT pg_terminate_backend(<pid>);` for an app-held one (the app retries; that is what retries are for), or let the migration finish. The horizon unpins the moment the last snapshot that can see the dead tuples ends.
-2. Confirm VACUUM drains: `n_dead_tup` falls and `taskq_claim_degradation_ratio` returns toward 1. The ratio falls within a claim-window of the vacuum, which is the confirmation the incident is over - do not re-page on the absolute gauge's slow decay.
-3. Check what held the horizon: an application session left `idle in transaction` needs `idle_in_transaction_session_timeout` set on THAT role (`ALTER ROLE app SET idle_in_transaction_session_timeout = '5min'`), which is a targeted fix that cannot break legitimate long migrations.
+1. End or complete the holding transaction: `SELECT
+   pg_terminate_backend(<pid>);` for an app-held one, or let the migration
+   finish.
+2. Confirm vacuum drains: `n_dead_tup` falls and
+   `taskq_claim_degradation_ratio` returns toward 1.
+3. Prevent repeats: set `idle_in_transaction_session_timeout` on the role
+   that left the session idle, for example
+   `ALTER ROLE app SET idle_in_transaction_session_timeout = '5min';`.
 
-**Opt-in mitigation:** the claim cursor (`TASKQ_CLAIM_CURSOR_RESET_SECONDS`, default off) bounds the claim query's candidates at the worker's per-queue high-water mark of claimed ids, so the candidate probe's seek can land on live tuples instead of walking the dead zone. It is a selection predicate: a below-cursor row strands until the jitter reset forgets the cursor (the configured interval, ±50%), and round-robin queues are exempt. Its end-to-end benefit is plan-dependent because other claim-query surfaces may still walk dead tuples. Enable it only when the fleet's claim plans benefit from the candidate bound; it does not replace ending the pinning transaction and letting VACUUM drain.
-
----
+**Optional mitigation.** `TASKQ_CLAIM_CURSOR_RESET_SECONDS` (default 0, off)
+bounds the claim query's candidates at the worker's per-queue high-water mark
+of claimed ids. A row below the cursor waits until the jitter reset forgets the
+cursor, and round-robin queues are exempt. It is plan-dependent and does not
+replace ending the holding transaction.
 
 ## TaskQLeaderLockContention
 
-**What fired.** `sum(rate(taskq_leader_lock_contention_total[10m])) > 0 and sum(taskq_maintenance_leader_is_leader) < 1` sustained for 10 minutes: maintenance contention events are being recorded AND no worker holds leadership. The counter is recorded by the *losing* side, labeled by `lock`, across two distinct paths:
+**What fired.** `sum(rate(taskq_leader_lock_contention_total[10m])) > 0 and
+sum(taskq_maintenance_leader_is_leader) < 1` for 10 minutes. Contention is
+being recorded while no worker holds leadership.
 
-- **Leader election (`taskq:maintenance_leader:<schema>`):** leadership is conferred by the `{schema}.maintenance_leader` lease row (the courtesy advisory lock is optional old-release roll protection and is never required or waited on). A losing candidate records contention **once per distinct observed holder** `(worker_id, elected_at)` or whenever it cannot read the lease row at all — so a stable multi-worker fleet settles with zero ongoing election contention, and a normal handover records one event per follower.
-- **Maintenance sweeps (`taskq:prune:<schema>`, `taskq:archive_expiry:<schema>`):** `prune` and `archive_expiry` take real non-blocking `pg_try_advisory_lock` locks and record contention when another session holds that sweep's advisory lock.
+The counter is recorded by the losing side, labeled by `lock`:
 
-The leader-count operand (`sum(taskq_maintenance_leader_is_leader) < 1`) separates benign handover bursts or transient sweep contention from a leaderless fleet: brief contention while a healthy leader holds the role (`sum == 1`) is not a leader outage, whereas sustained contention while no worker holds leadership means election handover churn, pods unable to read or claim `{schema}.maintenance_leader`, or repeated renewal failures. Both operands are summed to fleet-wide scalars so the vector join pairs; an `and` between series carrying different label sets never matches, and Prometheus reports that as an empty result rather than an error. Every lock key is schema-qualified via `taskq.constants.schema_lock_name`, so another schema in the same database uses a distinct lease table and distinct lock keys and cannot starve this deployment.
+- Leader election (`taskq:maintenance_leader:<schema>`): a losing candidate
+  records once per distinct observed holder `(worker_id, elected_at)`, or
+  whenever it cannot read the lease row. A stable fleet records nothing after
+  it stabilizes.
+- Maintenance sweeps (`taskq:prune:<schema>`, `taskq:archive_expiry:<schema>`):
+  these take non-blocking advisory locks and record contention when another
+  session holds the sweep's lock.
+
+Both operands are summed to fleet-wide scalars so the vector comparison pairs.
+Every lock key is schema-qualified, so another schema in the same database has
+its own lease table and lock keys.
 
 **How to confirm.**
 
-- Metric: `taskq_leader_lock_contention_total` rising, labeled by `lock`; check whether the label is `taskq:maintenance_leader:<schema>` (leader-lease election transitions / unreadable lease row) or a sweep advisory lock (`taskq:prune:<schema>`, `taskq:archive_expiry:<schema>`). Read it beside `sum(taskq_maintenance_leader_is_leader)` and `taskq_leader_election_attempts_total`: a rising election-contention rate with leader count at 0 means no worker is retaining the lease.
-- SQL: inspect the authoritative `{schema}.maintenance_leader` lease row first:
+- `taskq_leader_lock_contention_total` rising, labeled by `lock`. Read it
+  beside `sum(taskq_maintenance_leader_is_leader)` and
+  `taskq_leader_election_attempts_total`.
+- The lease row:
 
   ```sql
   SELECT worker_id, elected_at, expires_at,
@@ -392,8 +473,10 @@ The leader-count operand (`sum(taskq_maintenance_leader_is_leader) < 1`) separat
   FROM taskq.maintenance_leader;
   ```
 
-  Because election contention is recorded once per distinct observed holder, a stable fleet records nothing after it settles and a handover records one event per follower. A sustained rate on `taskq:maintenance_leader:<schema>` therefore means either the row's `(worker_id, elected_at)` keeps changing (handover churn) or the counting pod cannot read the lease row (check its `leader-retry` and `election-attempt-failed` logs and Postgres connectivity).
-- SQL (for `prune` / `archive_expiry` advisory-lock contention, or to inspect courtesy locks during a mixed-version roll):
+  A sustained rate on the election lock means either the row's
+  `(worker_id, elected_at)` keeps changing or the counting pod cannot read the
+  row. Check its `leader-retry` and `election-attempt-failed` logs.
+- Advisory locks for sweep contention:
 
   ```sql
   SELECT l.pid, l.classid, l.objid, l.granted, a.application_name,
@@ -402,35 +485,38 @@ The leader-count operand (`sum(taskq_maintenance_leader_is_leader) < 1`) separat
   WHERE l.locktype = 'advisory' AND l.classid = 0;
   ```
 
-  Match `objid` against `SELECT hashtextextended('<lock_name>', 0)` (for example `taskq:prune:<your-schema>` or `taskq:archive_expiry:<your-schema>`).
+  Match `objid` against `SELECT hashtextextended('<lock_name>', 0)`.
 
 **How to remediate.**
 
-1. Check `{schema}.maintenance_leader` and worker `election-attempt-failed` / `leader-retry` logs. If the row is absent or lapsed (`expires_at < clock_timestamp()`) and no pod claims it, fix surviving pods' Postgres connectivity or restore `INSERT`/`UPDATE`/`DELETE` grants on `{schema}.maintenance_leader`. If `(worker_id, elected_at)` keeps changing (handover churn), investigate why elected leaders lose renewals (database latency, watchdog failures, or pod restarts). No manual lock termination is needed to recover leadership: the lease row is authoritative and nothing waits on the courtesy advisory lock.
-2. If the rising `lock` label is `taskq:prune:<schema>` or `taskq:archive_expiry:<schema>`, use the `pg_locks` query above to identify the session holding that sweep's advisory lock (a long-running prune/archive sweep or a stuck session on this same schema).
-3. **Upgrade discipline:** the schema-qualified names replaced the
-   unqualified (`taskq:maintenance_leader`) ones outright, and a courtesy
-   lock held by a session no lease row accounts for points at a pod from a
-   pre-lease release (or a session one left behind). Mixed pre-lease and
-   lease-row fleets can double-lead the same schema during a roll (sweeps
-   stay row-safe under `FOR UPDATE SKIP LOCKED`; cron gains a double-fire
-   window because its lock is what serialises ticks). Adopt a release that
-   changes lock names or election authority by restarting the fleet onto
-   it, not by rolling it (see `taskq.constants.schema_lock_name`).
-4. Confirm recovery: `taskq_leader_lock_contention_total` stops rising and
-   `sum(taskq_maintenance_leader_is_leader) == 1` again
-   (see `TaskQLeaderSplitBrainOrNoLeader`).
-
----
+1. If the lease is absent or lapsed and no pod claims it, fix surviving pods'
+   connectivity or restore `INSERT`, `UPDATE`, and `DELETE` grants on
+   `{schema}.maintenance_leader`. If `(worker_id, elected_at)` keeps changing,
+   investigate why leaders lose renewals.
+2. For sweep lock contention, use the `pg_locks` query to find the holder.
+3. Upgrade discipline: lock names are schema-qualified. A courtesy lock held
+   by a session no lease row accounts for points at a pre-lease pod. Mixed
+   pre-lease and lease-row fleets can double-lead a schema during a roll. Sweeps
+   stay row-safe under `FOR UPDATE SKIP LOCKED`, but cron gains a double-fire
+   window. Restart the fleet onto a release that changes lock names instead of
+   rolling it.
+4. Confirm recovery: contention stops rising and
+   `sum(taskq_maintenance_leader_is_leader) == 1`.
 
 ## TaskQLeaderSplitBrainOrNoLeader
 
-**What fired.** `sum(taskq_maintenance_leader_is_leader) != 1` for 2 minutes, severity critical. The gauge reads 1 on the elected leader pod and 0 on every follower, labeled by `worker_id`, so the fleet-wide sum is the leader count. 0 means no worker holds the maintenance role: promotion, cron, reclaim and prune are all stopped. Above 1 means two pods both believe they are leader. Both are split-brain conditions in the operational sense: the single-serialiser contract everything else assumes is not holding.
+**What fired.** `sum(taskq_maintenance_leader_is_leader) != 1` for 2 minutes,
+severity critical. The gauge reads 1 on the elected leader and 0 on every
+follower. Zero means no worker holds the maintenance role, so promotion, cron,
+reclaim, and prune are stopped. Above one means two pods both believe they
+lead. Both are split-brain conditions.
 
 **How to confirm.**
 
-- Metric: `taskq_maintenance_leader_is_leader` per `worker_id`. All zeros, or two 1s. The zero case with `taskq_leader_lock_contention_total` rising is no worker ever winning the election; see [TaskQLeaderLockContention](#taskqleaderlockcontention).
-- SQL: who the database says holds the role, and who holds the advisory lock:
+- The per-`worker_id` gauge. All zeros, or two 1s. All zeros with contention
+  rising means no worker is winning the election; see
+  [TaskQLeaderLockContention](#taskqleaderlockcontention).
+- Who the database says holds the role:
 
   ```sql
   SELECT worker_id, elected_at, expires_at FROM taskq.maintenance_leader;
@@ -440,62 +526,103 @@ The leader-count operand (`sum(taskq_maintenance_leader_is_leader) < 1`) separat
   WHERE locktype = 'advisory' AND classid = 0;
   ```
 
-  A healthy read is exactly one lease row with `expires_at` in the future, held (via the schema-qualified bigint key) by that pod. Two lease rows with overlapping terms, or a pod still reporting `is_leader = 1` after its own row lapsed, is the finding.
-- The above-one shape has a known mundane cause: a fleet mid-upgrade across releases whose lock names differ holds different keys and can both act as leader of the same schema at once. Rule the mixed-fleet case out first (see the upgrade discipline in [TaskQLeaderLockContention](#taskqleaderlockcontention)) before hunting anything exotic.
+  A healthy read is one lease row with a future `expires_at`, held by that
+  pod. Two overlapping lease rows, or a pod reporting leader after its row
+  lapsed, is the finding.
+- A fleet mid-upgrade across releases with different lock names can hold
+  different keys and both lead. Rule that out first.
 
 **How to remediate.**
 
-1. Zero leaders: work the contention path, not the gauge. Follow [TaskQLeaderLockContention](#taskqleaderlockcontention) and [TaskQPromotionStalled](#taskqpromotionstalled). Everything leader-side is stopped while this reads 0, so pending and scheduled work piles up, but nothing is lost; workers keep consuming what is already `pending`.
-2. Two leaders: identify the stale believer from the metric's `worker_id` and restart that pod. The usual shape is a pod partitioned from Postgres right after winning: its in-process `is_leader` event stays set until a renewal fails, while the lease row it left behind lapses and a successor takes over. The sweeps are row-safe under `FOR UPDATE SKIP LOCKED` either way; the one real double-fire window is cron, whose advisory lock is what serialises ticks, so check `cron_schedules`-driven jobs for duplicates on the overlap interval before declaring no damage.
-3. Confirm recovery: the sum returns to exactly 1 and the per-sweep `last_success` stamps move again.
-
----
+1. Zero leaders: work the contention path. Follow
+   [TaskQLeaderLockContention](#taskqleaderlockcontention) and
+   [TaskQPromotionStalled](#taskqpromotionstalled). Work piles up but nothing
+   is lost; workers keep consuming what is already pending.
+2. Two leaders: identify the stale believer from the metric's `worker_id` and
+   restart that pod. The usual cause is a pod partitioned from Postgres right
+   after winning. Sweeps are row-safe, but cron's advisory lock is what
+   serialises ticks, so check for duplicate cron jobs on the overlap interval.
+3. Confirm recovery: the sum returns to 1 and the per-sweep `last_success`
+   stamps move.
 
 ## TaskQRateLimitDependencyOutage
 
-**What fired.** `rate(taskq_ratelimit_acquire_dependency_failures_total[5m]) > 0` for 5 minutes: rate-limit acquires are failing because the limiter's store (Redis, or the PG fallback behind it) could not answer. On the active dispatch path the worker fails the acquire closed as a denial, so every rate-limited dispatch is snoozing while the outage lasts: no work is lost, but nothing rate-limited moves either, and the queue looks calm while it piles up behind the limiter. The counter also rises when an in-flight acquire settles with a store error while its caller was being cancelled (a shutdown or job cancel overlapping the outage) — those arrive as `ratelimit-cancel-inflight-error` warnings naming the bucket, not as denials.
+**What fired.** `rate(taskq_ratelimit_acquire_dependency_failures_total[5m]) > 0`
+for 5 minutes. Rate-limit acquires cannot reach their store (Redis, or the
+Postgres fallback). Dispatch fails the acquire closed as a denial, so every
+rate-limited dispatch snoozes. No work is lost, but nothing rate-limited moves,
+and the queue looks calm while it piles up.
+
+The counter also rises when an in-flight acquire returns a store error
+while its caller is being cancelled. Those appear as
+`ratelimit-cancel-inflight-error` warnings, not as denials.
 
 **How to confirm.**
 
-- Metric: `taskq_ratelimit_acquire_dependency_failures_total` rising, labeled by `error_type` (the exception class name). Read it beside `taskq_reservation_denials_total{source="rate_limit"}`: denials with this counter flat are ordinary contention; denials with this counter rising are an outage masquerading as contention; the two must be told apart before anyone scales a bucket. Counter risings with denials flat point at the cancellation overlap: check the `ratelimit-cancel-inflight-error` warnings for the affected buckets.
-- The `error_type` label names the failure class (a Redis connection error, a timeout): it distinguishes "the store is unreachable" from "the store is slow".
-- Check the store from a worker pod, not from your laptop: the outage is between the worker's network position and the store (DNS, NetworkPolicy, the store itself).
+- The counter rising, labeled by `error_type`. Read it beside
+  `taskq_reservation_denials_total{source="rate_limit"}`. Denials with the
+  counter flat are ordinary contention. Denials with the counter rising are an
+  outage. Counter rising with denials flat points at the cancellation overlap.
+- Check the store from a worker pod, not your laptop: DNS, network policy, and
+  the store itself sit between them.
 
 **How to remediate.**
 
-1. Restore the store dependency: Redis connectivity from the worker pods first (the common cause), then the store itself. The PG fallback fails the same closed way when Postgres is the sick dependency; check `TaskQSweepTimeouts` / `TaskQDispatchLatencyHigh` before touching Redis.
-2. Do NOT raise bucket limits or disable rate limiting during the outage: the denials are the limiter failing closed (the configured safe behavior), and widening limits cannot create store capacity.
-3. Snoozed dispatches retry on their own once acquires succeed again; confirm recovery by watching `taskq_ratelimit_acquire_dependency_failures_total` flatten and the snoozed backlog drain (`taskq_jobs_by_status{status="scheduled"}` falling).
-
----
+1. Restore the store. Check Redis connectivity from worker pods first, then
+   the store. The Postgres fallback fails closed the same way when Postgres is
+   sick; check [TaskQSweepTimeouts](#taskqsweeptimeouts) and
+   [TaskQDispatchLatencyHigh](#taskqdispatchlatencyhigh) before touching
+   Redis.
+2. Do not raise bucket limits or disable rate limiting during the outage. The
+   denials are the limiter failing closed, and wider limits cannot create
+   store capacity.
+3. Snoozed dispatches retry themselves. Confirm recovery by watching the
+   failure rate flatten and `taskq_jobs_by_status{status="scheduled"}` fall.
 
 ## TaskQProgressPublishFailures
 
-**What fired.** `rate(taskq_progress_publish_failures_total[5m]) > 0` for 5 minutes: Redis publish round trips for progress events are failing. The counter is bumped on every failed publish attempt, labeled by `channel` (`per_job`, `root`, or `global`) and `error_type` (the exception class name). The `progress-publish-failure` WARNING beside it is window-gated to one line per channel per minute, because a sustained Redis death fails every publish of every job and a log line per attempt is a flood, not a signal; the counter is the per-attempt aggregate the alert reads.
+**What fired.** `rate(taskq_progress_publish_failures_total[5m]) > 0` for
+5 minutes. Redis publishes for progress events are failing. The counter is
+labeled by `channel` (`per_job`, `root`, `global`) and `error_type`. The
+`progress-publish-failure` warning is rate-limited to one line per channel per
+minute; the counter is the real signal.
 
-**What it means.** Only the real-time fanout degrades: the admin UI's live progress views fall back to polling at `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS`, so pages stay correct and merely stale between polls. The progress rows themselves persist on a separate Postgres path, counted by `taskq_progress_flush_failures_total` (a `stage="per_job"` versus `stage="pool"` distinction, a different incident); a job's settled progress is not lost by a publish failure.
+**What it means.** Only live progress fanout degrades. The admin UI falls back
+to polling at `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS`, so pages stay correct
+but stale. Progress rows persist on a separate Postgres path
+(`taskq_progress_flush_failures_total` covers that path). A publish failure
+does not lose a job's completed progress.
 
 **How to confirm.**
 
-- Metric: `taskq_progress_publish_failures_total` by `channel, error_type`. `per_job` failures drop live updates for individual jobs' viewers; `root` failures drop the updates a root-tree subscriber receives for a fan-out tree's descendants; `global` failures drop the fleet-wide progress channel. `error_type` distinguishes the shapes: connection classes are network between the worker and Redis, `ResponseError` is Redis answering with an error (read-only replica, maxmemory), timeout classes are saturation.
-- The admin UI shows the degradation directly: a page whose SSE stream cannot deliver events still polls, so "the page updates, only late" is the published symptom of this alert, never of the flush counter.
+- The counter by `channel` and `error_type`. Connection classes point at the
+  network between workers and Redis; `ResponseError` is Redis answering with an
+  error (read-only replica, maxmemory); timeout classes mean saturation.
+- The UI symptom is a page that updates late, not a page that is wrong.
 
 **How to remediate.**
 
-1. Restore Redis from the worker pods' position (the outage is between them and the store, so test from there, not from your laptop): connectivity first, then capacity (`maxmemory` evictions, a read-only replica after a failover).
-2. Do not disable progress emission to quiet the alert: the publish is fire-and-forget and its failure mode (a stale admin page that still polls) is strictly better than flying without progress telemetry.
-3. Confirm recovery: the rate returns to 0 and the live views resume updating between polls.
-
----
+1. Restore Redis from the worker pods' position: connectivity first, then
+   capacity (`maxmemory` evictions, a read-only replica after failover).
+2. Do not disable progress emission to quiet the alert. A stale page that
+   still polls is better than no progress telemetry.
+3. Confirm recovery: the rate returns to 0 and live views resume.
 
 ## TaskQCronLockContention
 
-**What fired.** `rate(taskq_cron_lock_contention_total[10m]) > 0` for 10 minutes: cron ticks are returning without firing because another session holds the cron advisory lock, sustained. A brief low rate is the benign leader-handover overlap; a rate sustained at the tick cadence means cron is not running anywhere: the lock is transaction-scoped and releases on COMMIT/ROLLBACK, which never happens if the holding session was partitioned without a FIN. That is the fleet-wide cron stall: every schedule silently stops firing, and the signals an operator would check first (`taskq_cron_disabled_schedules`, `taskq_cron_consecutive_failures`) deliberately stay still in that mode.
+**What fired.** `rate(taskq_cron_lock_contention_total[10m]) > 0` for 10
+minutes. Cron ticks return without firing because another session holds the
+cron advisory lock. A brief rate is the leader handover overlap. A rate
+sustained at the tick cadence means cron is not running anywhere: the lock is
+transaction-scoped and releases on commit, which never happens if the holder
+was partitioned without a FIN. Every schedule silently stops firing, while the
+signals an operator checks first stay still.
 
 **How to confirm.**
 
-- Metric: `taskq_cron_lock_contention_total` rising at roughly the tick rate (one contention per tick attempt), not brief bursts. `taskq_cron_disabled_schedules` staying 0 while no `cron fired` lines appear is the same stall seen from the other side.
-- SQL: the cron lock holder (the lock name is `taskq:cron:<schema>`, a single bigint key via `hashtextextended`, so it appears with `classid = 0`):
+- The counter rising at roughly the tick rate, not in brief bursts.
+  `taskq_cron_disabled_schedules` stays 0 while no `cron fired` lines appear.
+- The lock holder (`taskq:cron:<schema>`):
 
   ```sql
   SELECT l.pid, l.granted, a.state, a.wait_event_type,
@@ -506,26 +633,41 @@ The leader-count operand (`sum(taskq_maintenance_leader_is_leader) < 1`) separat
     AND l.objid = (SELECT hashtextextended('taskq:cron:<your-schema>', 0));
   ```
 
-  A long-lived `granted` session whose `session_age` far exceeds worker liveness (partitioned without a FIN) is the finding; a healthy leader's hold is transaction-scoped and momentary.
+  A long-lived granted session whose age far exceeds worker liveness is the
+  finding. A healthy leader's hold is transaction-scoped and brief.
 
 **How to remediate.**
 
-1. Terminate the stale holder if it is dead weight
-   (`SELECT pg_terminate_backend(<pid>);`); the server reaps partitioned sessions only on its `tcp_keepalives_*` schedule, which can outlast a maintenance window.
-2. If the holder is a healthy worker of THIS schema: two pods both running cron loops against the same schema points at a deployment/election misconfiguration: one cron loop per schema is the contract; fix the deployment, do not kill the session.
-3. Confirm recovery: `taskq_cron_lock_contention_total` stops rising, `cron fired` lines resume, and missed schedules catch up (due schedules fire immediately once the lock is free; cron does not skip missed ticks by default; see the cron guide for `TASKQ_CRON_TICK_LIMIT` if the backlog is large).
-
----
+1. Terminate a stale holder: `SELECT pg_terminate_backend(<pid>);`. The
+   server reaps partitioned sessions on its TCP keepalive schedule, which can
+   outlast a maintenance window.
+2. If the holder is a healthy worker of this schema, two pods are running cron
+   loops against the same schema. That is a deployment error; fix it instead of
+   killing the session.
+3. Confirm recovery: contention stops, `cron fired` lines resume, and due
+   schedules catch up. A large catch-up backlog drains over ticks; see
+   `TASKQ_CRON_TICK_LIMIT`.
 
 ## TaskQCronBudgetDeferrals
 
-**What fired.** A sustained rate of `taskq_cron_budget_deferrals_total` (one increment per cron fire the tick's funded factory budget could not fund a grant for). A brief burst is benign: catch-up backlogs drain in tick-sized batches and each draining tick defers whatever its factories' waits could not fit. A rate that persists for minutes means one schedule's payload factory is **monopolizing the tick budget every tick**: it is planned ahead of its peers (an older `next_fire_at`, or a catch-up crawl), consumes most of the funded factory budget, and still SUCCEEDS, so it never strikes, never auto-disables, and never frees the budget. Its peers then defer on every tick: delayed (the deferral advances `next_fire_at` one leader tick, the owed slot stays inside the catch-up window), never struck, never disabled: quiet starvation with no auto-disable rescue, which is exactly why the counter exists. The monopolizer itself looks perfectly healthy (`cron fired` lines, `consecutive_failures = 0`).
+**What fired.** A sustained rate of `taskq_cron_budget_deferrals_total`: one
+increment per cron fire the tick's funded factory budget could not fund. A
+brief burst is a catch-up drain. A rate lasting minutes means one schedule's
+payload factory is consuming the tick budget every tick. It is planned ahead of
+its peers (older `next_fire_at` or a catch-up crawl), succeeds, never strikes,
+and never frees the budget. Its peers defer every tick: delayed, never struck,
+never disabled. The monopolizer looks healthy (`cron fired` lines,
+`consecutive_failures = 0`).
 
 **How to confirm.**
 
-- Metric: `rate(taskq_cron_budget_deferrals_total[5m])` non-zero and flat, not decaying: a decaying rate is a catch-up drain ending. The `actor` label names the STARVING schedule's actor (per-schedule attribution is on the log line, not the label).
-- Logs: `cron-fire-budget-deferred` events with the same `schedule_id` every ~1s, while a NEIGHBOUR schedule's `cron fired` lines keep appearing; the neighbour whose fires sit immediately beside the deferrals in the timeline is the monopolizer. Its factory's duration is visible in the gap between consecutive `cron fired` lines.
-- SQL: the order the tick plans in (the monopolizer is the enabled, due row at the front):
+- `rate(taskq_cron_budget_deferrals_total[5m])` non-zero and flat, not
+  decaying. The `actor` label names the starving schedule's actor.
+- Logs: `cron-fire-budget-deferred` events with the same `schedule_id` every
+  second, while a neighbour schedule's `cron fired` lines keep appearing. The
+  neighbour beside the deferrals is the monopolizer; its factory duration is
+  the gap between consecutive fires.
+- The order the tick plans in:
 
   ```sql
   SELECT id, actor, name, payload_factory, next_fire_at,
@@ -536,26 +678,52 @@ The leader-count operand (`sum(taskq_maintenance_leader_is_leader) < 1`) separat
   LIMIT 10;
   ```
 
-  The monopolizer is the due row with a `payload_factory` and the oldest `next_fire_at` (or one advancing by one catch-up slot per tick); the deferring schedules are the factory-backed rows behind it.
+  The monopolizer is the due row with a `payload_factory` and the oldest
+  `next_fire_at`.
 
 **How to remediate.**
 
-1. Tighten `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` to below the monopolizing factory's real duration (read it off the `cron fired` timeline gaps). The factory then outruns its granted deadline, takes the strike it has earned, and auto-disables after `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` ticks, freeing its peers. This is the intended consequence, not collateral damage: a payload factory slower than the operator-declared budget is a defect of that schedule.
-2. If the monopolizer's duration is legitimate, raise `TASKQ_DISPATCHER_COMMAND_TIMEOUT` so the funded factory budget (90% of it) fits the monopolizer plus a fundable grant (a quarter of the funded budget) for its peers, which then fire in the same tick. Check the watchdog interplay documented on that setting before widening it.
-3. Or move the slow work out of the factory: payload factories run inside the leader's tick, holding the cron advisory lock for the whole planning batch. Work slower than a fraction of a tick belongs in the job the schedule enqueues, not in the payload build.
-4. Confirm recovery: `taskq_cron_budget_deferrals_total` stops rising, the deferring schedules' `cron fired` lines resume, and their owed slots fire (deferred slots are retried, not skipped; nothing was lost).
-
----
+1. Tighten `TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT` below the monopolizing
+   factory's real duration. It then takes the strike it earned and
+   auto-disables after `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` ticks.
+2. If the duration is legitimate, raise `TASKQ_DISPATCHER_COMMAND_TIMEOUT` so
+   the funded factory budget fits the monopolizer plus a grant for its peers.
+   Check the watchdog interaction documented on that setting first.
+3. Move slow work out of the factory. Factories run inside the leader's tick
+   while it holds the cron lock; work slower than a fraction of a tick belongs
+   in the job the schedule enqueues.
+4. Confirm recovery: deferrals stop, the deferring schedules' `cron fired`
+   lines resume, and their owed slots fire. Deferred slots are retried, not
+   skipped.
 
 ## TaskQCronSkippedSlots
 
-**What fired.** A sustained rate of `taskq_cron_skipped_slots_total` (one increment per cron fire attempt, carrying that attempt's full drop count, labeled by actor): the schedule's `next_fire_at` fell behind `now() - TASKQ_CRON_CATCH_UP_WINDOW`, and every schedule occurrence between the owed slot and the recomputed one is a fire the system could not even attempt. The count is in FIRE UNITS — a `*/5` schedule reported as 3 means three dropped fires (about 15 minutes of schedule time). Skipped slots are never replayed: the recompute lands `next_fire_at` in the future, so the count IS the record of what was dropped. A brief burst is a leader failover or a paused fleet crossing the window once; a rate sustained for 5 minutes means the schedule is losing the race every period — the **runaway fan-out**: a cron-triggered sync whose actor's jobs clear slower than the cron period fires them.
+**What fired.** A sustained rate of `taskq_cron_skipped_slots_total`: one
+increment per fire attempt, carrying that attempt's drop count, labeled by
+actor. The schedule's `next_fire_at` fell behind `now() -
+TASKQ_CRON_CATCH_UP_WINDOW`, so every occurrence between the owed slot and the
+recomputed one is a fire the system could not attempt. The count is in fire
+units: a `*/5` schedule reporting 3 dropped three fires, about 15 minutes of
+schedule time.
+
+Skipped slots are never replayed. The recompute moves `next_fire_at` into the
+future, so the counter is the record of what was dropped. A brief burst is a
+failover or a paused fleet crossing the window once. A sustained rate means the
+schedule loses the race every period, usually because a cron-triggered actor's
+jobs clear slower than the cron period.
 
 **How to confirm.**
 
-- Metric: `rate(taskq_cron_skipped_slots_total[5m])` — sustained non-zero is the runaway; a spike that decays to zero is a one-off (failover, paused fleet). The depth (how far behind the actor's worst schedule was at the skip) is `taskq_cron_slots_behind{actor}` — a depth that keeps CLIMBING period over period is the fan-out compounding; a depth that returns to 0 on the next fire is a one-time drop.
-- Logs: the `cron missed slots skipped` WARNING carries `skipped_slots` and `schedule_id` per drop; the `cron fired` line for the same fire repeats the depth, so one schedule's timeline shows exactly which periods were dropped.
-- SQL: the clearance comparison — is the actor's job completion rate slower than the cron period? — is the runaway predicate in `src/taskq/insights.py` (the per-schedule fires-vs-clearance SQL; fires are attributable to their schedule through the durable `metadata->>'cron_schedule_id'` stamp on every cron-enqueued job). Run it to name the schedule and quantify the gap:
+- `rate(taskq_cron_skipped_slots_total[5m])`. Sustained non-zero is the
+  runaway; a spike decaying to zero is one-off.
+- `taskq_cron_slots_behind{actor}` shows how far behind the worst schedule
+  was. A depth that climbs period over period is compounding; one that returns
+  to 0 on the next fire was a one-time drop.
+- The `cron missed slots skipped` warning carries `skipped_slots` and
+  `schedule_id`.
+- The clearance comparison uses the per-schedule fire and clearance SQL in
+  `taskq.insights`; fires are attributable through the durable
+  `metadata->>'cron_schedule_id'` stamp. The due schedules:
 
   ```sql
   SELECT id, actor, name, cron_expr, next_fire_at,
@@ -566,25 +734,39 @@ The leader-count operand (`sum(taskq_maintenance_leader_is_leader) < 1`) separat
   LIMIT 10;
   ```
 
-- Distinguish the sibling signals: `taskq.cron.budget_deferrals` is a budget-shaped lag (the fire is DEFERRED one tick and retried — nothing dropped); `taskq.cron.skipped_slots` is a real drop (the slot is gone). A schedule can carry both.
+- Distinguish the sibling counter: `taskq_cron_budget_deferrals_total` means a
+  fire was deferred one tick and retried. This counter means the slot is gone.
+  A schedule can carry both.
 
 **How to remediate.**
 
-1. Widen the fan-out's capacity: the actor's jobs take longer than the cron period, so the backlog compounds period over period — raise the actor's concurrency (a second worker on its queue) or make each job cheaper, until jobs clear faster than the period. The `taskq.jobs.actor_backlog` / `taskq.jobs.oldest_pending_age_seconds` gauges show the pile-up on the job plane while the counter shows the drops on the cron plane.
-2. Lengthen the cron period on the schedule (or fan out from one fire into a batched job) so the period fits the actor's real clearance time.
-3. If the drops are acceptable (the schedule only needs the LATEST occurrence, and stale ones may be dropped — a common and legitimate shape for sync triggers), widen `TASKQ_CRON_CATCH_UP_WINDOW` to stop the drops, or leave it: the counter then documents the drops instead of hiding them. What the system never does is drop a slot without counting it.
-4. Confirm recovery: the counter's rate returns to 0 and `taskq_cron_slots_behind` re-observes the actor at 0 on its next clean fire.
-
----
+1. Widen capacity: raise the actor's concurrency or make each job cheaper
+   until jobs clear faster than the period. The actor backlog gauges show the
+   pile-up on the job plane.
+2. Lengthen the cron period, or fan out from one fire into a batched job.
+3. If only the latest occurrence matters, widen `TASKQ_CRON_CATCH_UP_WINDOW`
+   to stop the drops, or leave it and let the counter document them.
+4. Confirm recovery: the rate returns to 0 and `taskq_cron_slots_behind`
+   reads 0 on a clean fire.
 
 ## TaskQCronScheduleDisabled
 
-**What fired.** `taskq_cron_failure_disabled_schedules > 0` (for 0m, immediately): one or more cron schedules have been auto-disabled after `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` (default 3) consecutive `payload_factory` / fire failures (`enabled = false AND disabled_by = 'auto' AND last_fire_error IS NOT NULL`). Intentional operator pauses (`disabled_by = 'operator'`) and bulk lane teardowns via `disable_schedules_for_actors` (`disabled_by = 'auto'` with `last_fire_error IS NULL`) do **not** fire this alert; monitor `taskq_cron_disabled_schedules` for total disabled fleet inventory (`enabled = false`). Both gauges are sampled on the leader's periodic metrics cadence (`TASKQ_QUEUE_DEPTH_INTERVAL`) and refreshed immediately on auto-disabling cron ticks, and both clear to absent on leader demotion so a demoted pod never keeps alerting. A disabled schedule enqueues nothing: its jobs stop firing, silently, on the schedule's own cadence.
+**What fired.** `taskq_cron_failure_disabled_schedules > 0`, immediately. One
+or more schedules were auto-disabled after `TASKQ_CRON_AUTO_DISABLE_THRESHOLD`
+(default 3) consecutive failures. That means `enabled = false`,
+`disabled_by = 'auto'`, and `last_fire_error` is set. Operator pauses
+(`disabled_by = 'operator'`) and bulk lane teardowns
+(`disabled_by = 'auto'` with `last_fire_error IS NULL`) do not fire this alert.
+
+Both cron disabled gauges are sampled on the leader's metrics cadence and
+refreshed on auto-disabling ticks. They clear to absent on leader demotion. A
+disabled schedule enqueues nothing.
 
 **How to confirm.**
 
-- Metric: `taskq_cron_failure_disabled_schedules` (failure-count auto-disables) alongside `taskq_cron_disabled_schedules` (all disabled rows). Both refresh on the leader's periodic metrics cadence and immediately on auto-disabling cron ticks, returning to `0` once disabled schedules are re-enabled or deleted.
-- SQL: inspect `disabled_by`, `consecutive_failures`, and `last_fire_error` to identify the failing schedule(s) and distinguish them from intentional bulk lane teardowns or operator pauses:
+- Read `taskq_cron_failure_disabled_schedules` beside
+  `taskq_cron_disabled_schedules` (all disabled rows).
+- Inspect each disabled row:
 
   ```sql
   SELECT actor, name, disabled_by, consecutive_failures, last_fire_error, next_fire_at
@@ -593,34 +775,68 @@ The leader-count operand (`sum(taskq_maintenance_leader_is_leader) < 1`) separat
   ORDER BY actor, name;
   ```
 
-  - `disabled_by = 'auto'` with `last_fire_error` set (and `consecutive_failures >= TASKQ_CRON_AUTO_DISABLE_THRESHOLD`): failure-count auto-disable; `last_fire_error` carries the exception text of the disabling strike, matching the `cron schedule auto-disabled` ERROR and `cron fire failed` log lines.
-  - `disabled_by = 'auto'` with `last_fire_error IS NULL`: bulk lane teardown via `disable_schedules_for_actors` (intentional feature-flagged or off-lane pause).
-  - `disabled_by = 'operator'`: deliberate operator pause (`handle.disable()`, `update_schedule(..., enabled=False)`, CLI, admin UI, actor deregistration, or an operator-owned disabled-at-birth row); `last_fire_error` is typically `NULL`.
-  - `disabled_by IS NULL`: either a code-owned disabled-at-birth row (`owner="code", enabled=False`) or an old pod's write during a mixed-version rolling deploy.
-- For failure-count auto-disables, the strikes are consecutive: a single success resets the count, so a schedule that reached auto-disable failed three ticks in a row. A factory raising every tick is a defect of that factory's code or configuration, not a transient dependency; a rate-limit or database outage during the ticks instead shows up in the alerts that own those dependencies.
+  - `auto` with `last_fire_error` set: failure-count auto-disable.
+  - `auto` with `last_fire_error` null: bulk lane teardown.
+  - `operator`: deliberate pause, usually with a null error.
+  - null: a code-owned disabled-at-birth row, or an old pod's write during a
+    mixed-version deploy.
+
+  Strikes are consecutive; one success resets the count. A factory that raises
+  every tick is a defect in that factory or its configuration.
 
 **How to remediate.**
 
-1. Classify each disabled row by `disabled_by` and `last_fire_error` from the query above:
-   - **Failure-count auto-disable (`disabled_by = 'auto'`, `last_fire_error` set):** fix the `payload_factory` or actor configuration named in `last_fire_error` and deploy the correction before re-enabling. Re-enabling a still-broken schedule spends three more strikes on the same defect and lands back here.
-   - **Bulk lane teardown (`disabled_by = 'auto'`, `last_fire_error IS NULL`):** confirm whether the lane is intentionally disabled. When re-enabling, dynamic/undeclared schedules recover via `recover_auto_disabled_schedules(actors, names=..., batch_size=...)`, while re-deployed code-owned `owner="code", enabled=True` lanes recover automatically at worker boot or leader takeover.
-   - **Operator pause (`disabled_by = 'operator'`):** deliberate operator intent — no restart or bulk recovery reverts it; leave it paused if intentional, or re-enable explicitly in step 3.
-2. Check whether a restart or leader takeover already resolved a code-owned `'auto'` row. Code-owned, code-enabled specs (`owner="code", enabled=True`) revert `disabled_by = 'auto'` automatically at worker boot (`cron-schedule-auto-disable-reverted`) and at leader takeover (`cron-schedule-auto-disable-reverted-at-takeover`), as well as mixed-version `disabled_by IS NULL` rows carrying the failure fingerprint (`consecutive_failures >= threshold` and `last_fire_error IS NOT NULL`). Rows with `disabled_by = 'operator'` or un-fingerprinted `disabled_by IS NULL` are never auto-reverted.
-3. Re-enable explicitly when needed: `handle.enable()` / `update_schedule(schedule_id, enabled=True)` (or the admin UI's schedules page) resets `consecutive_failures` to 0 and clears `last_fire_error` and `disabled_by`; `recover_auto_disabled_schedules(...)` re-enables only `disabled_by = 'auto'` rows in bounded batches. Missed fires inside `TASKQ_CRON_CATCH_UP_WINDOW` catch up on the next tick after enabling; older misses are skipped by design.
-4. Confirm recovery: `taskq_cron_failure_disabled_schedules` returns to `0` on the next leader metrics sample (or auto-disable tick) and `cron fired` lines resume for the re-enabled schedule.
+1. Classify the row by `disabled_by` and `last_fire_error`.
+   - Failure-count auto-disable: fix the factory or actor named in
+     `last_fire_error` and deploy before re-enabling. Re-enabling a broken
+     schedule spends three more strikes.
+   - Bulk teardown: confirm whether the lane is intentionally disabled.
+     Dynamic schedules recover with
+     `recover_auto_disabled_schedules(actors, names=..., batch_size=...)`.
+     Code-owned, code-enabled lanes recover at worker boot or leader takeover.
+   - Operator pause: leave it paused, or re-enable it explicitly.
+2. Check whether a restart or leader takeover already reverted a code-owned
+   `auto` row. Code-owned, code-enabled specs revert at worker boot and at
+   leader takeover, as do mixed-version null rows that carry the failure
+   fingerprint. Operator rows are never auto-reverted.
+3. Re-enable explicitly with `handle.enable()` or
+   `update_schedule(schedule_id, enabled=True)`, or from the admin schedules
+   page. That resets `consecutive_failures` and clears `last_fire_error` and
+   `disabled_by`.
+4. Confirm recovery: the failure-disabled gauge returns to 0 and `cron fired`
+   lines resume. Missed fires inside `TASKQ_CRON_CATCH_UP_WINDOW` catch up;
+   older misses are skipped.
 
-Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive: the auto-disable exists so a permanently failing factory stops consuming tick budget every second, and a larger budget only delays the same silence.
-
----
+Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule
+alive. It only delays the same silence.
 
 ## TaskQRunningLeaseExpired
 
-**What fired.** `taskq_jobs_running_lease_expired > 0` for 5 minutes: running jobs whose lock lease is past expiry, sustained, with no cancel in flight that recovery still owes grace (rows in a cancel phase — `cancel_phase != 0` on the column, or a workflow node carrying the pre-column `metadata.cancel_phase` mark — are carved out of the gauge *only while they are inside* the grace ladder, `cancel grace + cleanup grace + 60 s` past lease expiry, because recovery deliberately waits that long for a cancelling row before it pre-empts it; a cancelling row *past* the whole ladder is counted, since at that point the cancel is genuinely stuck). So an expired lease mid-cancel is the cancellation protocol working, not an incident (a cancel that never completes pages elsewhere: for a VANILLA claim, [TaskQAbandonedJobs](#taskqabandonedjobs) when its worker is alive to escalate through the phases; for a WORKFLOW node, whose terminal belongs to the engine and never reaches `mark_abandoned`, the `cancel-abandon-not-applied` WARNING while the holder is live and then the leader's `wf_cancelled_claims` arm, which settles it once the grace ladder has elapsed; `TaskQHeartbeatMisses` when the worker died mid-cancel; the reclaim sweep honors the row to `cancelled` either way). The ladder bound matters because this sampler runs on every worker while `wf_cancelled_claims` is leader-gated: without it a leaderless window hides a stranded cancel. A healthy fleet reads 0: the leader's reclaim sweep (`sweep_name="expired_locks"`) drains expired leases within a tick or two of expiry, so a sustained non-zero count means reclaim is not draining. Work is claimed and stuck in `running` while health probes stay green: the zombie-running shape.
+**What fired.** `taskq_jobs_running_lease_expired > 0` for 5 minutes.
+Running jobs have leases past expiry, and no cancel in flight still owes grace.
+
+Cancelling rows are excluded from the gauge only while they are inside the
+grace ladder of `cancel grace + cleanup grace + 60 s` past lease expiry.
+Recovery deliberately waits that long before pre-empting a cancelling row. A
+cancelling row past the whole ladder is counted because the cancel is stuck.
+The ladder matters because this sampler runs on every worker while the
+workflow cancel loop is leader-gated; without it, a leaderless window would hide
+a stranded cancel.
+
+A healthy fleet reads 0: the leader's reclaim sweep
+(`sweep_name="expired_locks"`) drains expired leases within a tick or two. A
+sustained non-zero count means reclaim is not draining. Work is claimed and
+stuck in `running` while health checks stay green.
 
 **How to confirm.**
 
-- Metric: `taskq_jobs_running_lease_expired` (sampled by every worker, so one flapping series is a sampling artifact; the alert fires on the sustained value). Cross-check both recovery owners' health: `taskq_maintenance_leader_sweep_last_success_seconds{sweep_name="expired_locks"}` and `taskq_maintenance_leader_sweep_last_success_seconds{sweep_name="wf_cancelled_claims"}`. A fresh stamp means the sweep runs but rows regrow faster than it drains (workers dying or wedging mid-run); a stale stamp means the sweep itself is stopped (see [TaskQPromotionStalled](#taskqpromotionstalled): the same signature, different sweep). The `wf_cancelled_claims` arm is leader-gated, so its stamp going stale across a leaderless window is the ordinary explanation for cancel-marked workflow nodes climbing the gauge.
-- SQL: the zombies and their holders (the gauge's own predicate, ladder included):
+- The gauge, sampled by every worker. Cross-check
+  `taskq_maintenance_leader_sweep_last_success_seconds{sweep_name="expired_locks"}`
+  and `...{sweep_name="wf_cancelled_claims"}`. A fresh stamp with regrowing
+  rows means workers die or wedge faster than the sweep drains. A stale stamp
+  means the sweep itself stopped; see
+  [TaskQPromotionStalled](#taskqpromotionstalled).
+- The zombies and their holders:
 
   ```sql
   SELECT id, actor, locked_by_worker, lock_expires_at,
@@ -638,7 +854,7 @@ Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive
   ORDER BY lock_expires_at;
   ```
 
-  Cancelling rows the sweep is still waiting out (expected, not zombies: inside the same grace ladder the reclaim sweep and the `wf_cancelled_claims` arm apply, on either cancel carrier):
+  Cancelling rows the sweep is still waiting out (expected, not zombies):
 
   ```sql
   SELECT id, actor, cancel_phase, cancel_requested_at, lock_expires_at
@@ -652,62 +868,72 @@ Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive
   ORDER BY lock_expires_at;
   ```
 
-- The admin `/jobs` page shows the per-row lease facts and holding worker. Its display-only `expired` badge is the immediate `lock_expires_at`/`cancel_phase` check, not the gauge's grace-ladder predicate, so a cancelling row inside the ladder can carry the badge without being a zombie.
-- **A long-running caller-owned emit is a benign cause that reads exactly like this.** `ctx.emit_batch(conn=...)` writes its page inside the caller's own transaction, and that row write is a lock held until the caller commits — so the worker's heartbeat cannot renew the source row and its lease freezes at the emit instant. While that transaction is open the reclaim sweep cannot see the row at all: its `FOR UPDATE SKIP LOCKED` candidate lock steps over the locked row, and the row's `wf_caller_emit_hold` mark is uncommitted (MVCC-invisible to every other session). Only once the page COMMITS with the lease still expired does the sweep grant the row one ordinary lease (`taskq_jobs_caller_page_deferrals_total` rises for the actor then) and leave it to the holder's next renewal. A caller that keeps working past the lease therefore shows up here until it commits or rolls back. Confirm the shape before hunting a zombie:
-
-  ```sql
-  SELECT pid, state, xact_start, now() - xact_start AS xact_age,
-         left(query, 120) AS query
-  FROM pg_stat_activity
-  WHERE xact_start IS NOT NULL AND now() - xact_start > interval '60 seconds'
-  ORDER BY xact_start;
-  ```
-
-  A matching long-lived idle-in-transaction backend on the caller's connection, together with `taskq_jobs_caller_page_deferrals_total` moving and `heartbeat-lease-renewal-skipped` lines naming the skipped count, is that cause. The remedy is on the caller: keep a `conn=` transaction short (one page per commit is the documented shape).
-
-- If the stuck rows are workflow nodes with a cancel in flight, the workflow
-  engine's own failures are named: `workflow-cancel-terminal-failed` (the
-  operator-cancel terminal rolled back) and `workflow-cancel-write-failed` (the
-  shutdown release could not reach the workflow door), each carrying the
-  settlement `stage` and the pool-checkout bound `acquire_timeout_s`. See
-  [observability.md §Key log events](observability.md#key-log-events).
-
-  A note on the two clocks this runbook lives between: a holder can read as
-  **dead** on the liveness surfaces (the admin banner, `taskq doctor`'s
-  "no live worker serves", `taskq.queue.live_workers`) while its RUNNING
-  rows are **not yet zombies**. Liveness is the worker row's heartbeat
-  window (`TASKQ_ADMIN_WORKER_LIVENESS_SECONDS`, default 30 s); the
-  reclaim is the ROW's own lease (`lock_expires_at`, default lease 60 s)
-  or its per-job heartbeat deadline - whichever fires first governs, and
-  neither consults the banner. So "doctor says no live worker" plus a
-  stuck `running` row inside its lease is the designed shape, not a
-  contradiction: the row's job follows the lease (this runbook), the
-  queue's *pending* work follows liveness ([TaskQStrandedJobs](#taskqstrandedjobs)).
-  The worker row itself is removed later still, by the stale-worker sweep's
-  own window (`heartbeat_interval * (max_heartbeat_failures + 3)`, 60 s at
-  the defaults) - the band between the liveness edge and that removal is
-  where the surfaces legitimately disagree.
+- The admin job page shows per-row lease facts and the holding worker. Its
+  `expired` badge is an immediate `lock_expires_at` check, not the gauge's
+  grace-ladder predicate, so a cancelling row inside the ladder can carry the
+  badge without being a zombie.
+- A long-running caller-owned emit looks the same. `ctx.emit_batch(conn=...)`
+  writes inside the caller's transaction, so the row lock prevents the
+  heartbeat from renewing the source row and its lease freezes at the emit
+  instant. The reclaim sweep cannot see the row while that transaction is open.
+  Only after the page commits with the lease expired does the sweep grant one
+  ordinary lease; `taskq_jobs_caller_page_deferrals_total` rises for the
+  actor. Keep caller transactions short, one page per commit.
+- A holder can read as dead on liveness surfaces while its running rows are
+  not yet zombies. Liveness is the worker row's heartbeat window
+  (`TASKQ_ADMIN_WORKER_LIVENESS_SECONDS`, default 30 s). Reclaim follows the
+  row's own lease (`lock_expires_at`, default 60 s) or an active per-job
+  heartbeat deadline, whichever fires first. "Doctor says no live worker"
+  plus a running row inside its lease is the designed behavior.
 
 **How to remediate.**
 
-1. If `TaskQHeartbeatMisses` is firing or the holders' workers are gone: the jobs self-heal: the reclaim sweep transitions them (retryable → `pending` after a backoff; exhausted → `crashed`). The alert's value is that it stays non-zero when that does NOT happen.
-2. If the reclaim sweep is stalled or timing out: follow [TaskQPromotionStalled](#taskqpromotionstalled) and [TaskQSweepTimeouts](#taskqsweeptimeouts); fix the sweep/database; the zombies are a symptom.
-3. If the sweep is healthy and the count still regrows: jobs are repeatedly outliving their lease: the lease (`lock_lease`-shaped settings) is shorter than the actor's real run time and heartbeats are not renewing fast enough. Check `TaskQLockExpiringSoon` (it reads the measured lease left at each renewal: `lock_lease` minus the gap since the previous one, so firing means renewals are landing late, from a slow heartbeat pool, failed ticks or a blocked event loop; `taskq_worker_event_loop_lag_seconds` and `taskq_heartbeat_misses_total` say which) and widen the lease/heartbeat budget for those actors; do not restart workers to "clear" the gauge: the same jobs will zombie again.
-4. Confirm recovery: `taskq_jobs_running_lease_expired` returns to 0 and stays there across several sweep intervals.
-
----
+1. If [TaskQHeartbeatMisses](#taskqheartbeatmisses) fires or the holders are
+   gone, the jobs self-heal: the reclaim sweep re-pends retryable rows or marks
+   exhausted rows crashed. This alert matters when that does not happen.
+2. If the reclaim sweep is stalled or timing out, follow
+   [TaskQPromotionStalled](#taskqpromotionstalled) and
+   [TaskQSweepTimeouts](#taskqsweeptimeouts).
+3. If the sweep is healthy and the count regrows, jobs are outliving their
+   lease. Check [TaskQLockExpiringSoon](#taskqlockexpiringsoon); renewals are
+   landing late. Widen the lease and heartbeat budget for those actors. Do not
+   restart workers to clear the gauge; the same jobs will zombie again.
+4. Confirm recovery: the gauge returns to 0 and stays there across several
+   sweep intervals.
 
 ## TaskQLeaseRenewalSkipsAtRisk
 
-**What fired.** `rate(taskq_heartbeat_lease_renewal_skipped_total{at_risk="true"}[5m]) > 0` for two minutes: heartbeat beats are stepping over due job locks whose earliest reclaim deadline — the lock lease, or an active per-job `heartbeat_timeout` when that is sooner — will pass before the next beat can renew them. The renewal is one lock-first statement whose losers are `SKIP LOCKED`, so a row another transaction holds is simply not renewed by this beat — and it may be far below the renewal threshold, which is why this series exists beside `TaskQLockExpiringSoon` (that histogram is a beat-cadence measure and cannot see a row the beat never touched). The two-minute pending window is deliberate: [TaskQRunningLeaseExpired](#taskqrunningleaseexpired) pages five minutes after a lease has already expired, so a longer window here could never precede it. When a job's own `heartbeat_timeout` is shorter than its lease, the lease stays live (so `TaskQRunningLeaseExpired` does not fire) and skipped beats still commit (so `TaskQHeartbeatMisses` does not fire); this series is then the primary warning while the reclaim sweep acts on that shorter deadline.
+**What fired.**
+`rate(taskq_heartbeat_lease_renewal_skipped_total{at_risk="true"}[5m]) > 0`
+for 2 minutes. Heartbeats are skipping due job locks whose earliest reclaim
+deadline will pass before the next beat can renew them. The renewal statement
+uses `SKIP LOCKED`, so a row another transaction holds is not renewed even when
+it is far below the renewal threshold. The two-minute window is deliberate:
+[TaskQRunningLeaseExpired](#taskqrunningleaseexpired) only pages five minutes
+after a lease has already expired.
 
-**What it usually is.** A caller-owned emit transaction: `ctx.emit_batch(conn=...)` writes its page inside the caller's own transaction, and that row write is a lock held until the caller commits. The heartbeat cannot renew the source row, and its reclaim deadline freezes at the emit instant or, when the job sets a `heartbeat_timeout`, keeps running toward that deadline. While the caller's transaction is open the reclaim sweep cannot see the row at all (its `FOR UPDATE SKIP LOCKED` candidate lock steps over it); once that page commits with the lease still expired, the sweep grants the row one lease instead of reclaiming it (`taskq_jobs_caller_page_deferrals_total` rises for the actor, and the `recovery_reclaim_deferred` line names the count). That is the protocol working — the series is a warning precisely so an operator sees it *before* [TaskQRunningLeaseExpired](#taskqrunningleaseexpired) pages five minutes after a real expiry.
+When a job's own `heartbeat_timeout` is shorter than its lease, the lease stays
+live and skipped beats still commit. This series then becomes the primary
+warning while the reclaim sweep acts on the shorter deadline.
+
+**What it usually is.** A caller-owned emit transaction
+(`ctx.emit_batch(conn=...)`). The row write holds a lock until the caller
+commits, so the heartbeat cannot renew the source row. While the transaction is
+open, the reclaim sweep steps over the row. Once the page commits with the
+lease still expired, the sweep grants one lease and
+`taskq_jobs_caller_page_deferrals_total` rises. The warning exists so you see
+this before [TaskQRunningLeaseExpired](#taskqrunningleaseexpired) pages.
 
 **How to confirm.**
 
-- Metrics: `taskq_heartbeat_lease_renewal_skipped_total{at_risk="true"}` beside `taskq_jobs_caller_page_deferrals_total`. Read the deferrals LAST, not first: while the caller's transaction is still open, its row's `wf_caller_emit_hold` mark is uncommitted (MVCC-invisible to every other session) and the row lock is what the reclaim sweep's `FOR UPDATE SKIP LOCKED` steps over, so deferrals stay flat for as long as the hold lasts. They rise only AFTER a late page commits and the mark becomes visible — which is exactly the page that no longer needs the deferral. Flat deferrals therefore do NOT rule out a caller hold; the open transaction itself is the evidence.
-- Log: the `heartbeat-lease-renewal-skipped` WARNING names the beat's `skipped`, `skipped_at_risk` and `skipped_safe` counts and the soonest remaining deadline (a lock lease or an active `heartbeat_timeout`, whichever is nearer). It fires when an at-risk skip appears and then at most once a minute while the hold persists (suppressed beats log `heartbeat-lease-renewal-skipped-benign` at debug), so its cadence is a reminder, never a per-beat rate.
-- SQL: the transactions holding the rows — lead with this, since it is the only direct evidence while the caller transaction is still open:
+- The at-risk skip rate beside `taskq_jobs_caller_page_deferrals_total`. Read
+  deferrals last: while the caller's transaction is open, its hold mark is
+  uncommitted and the row lock hides the row, so deferrals stay flat. Flat
+  deferrals do not rule out a caller hold.
+- The `heartbeat-lease-renewal-skipped` warning names `skipped`,
+  `skipped_at_risk`, `skipped_safe`, and the soonest remaining deadline. It
+  logs when an at-risk skip appears and then at most once a minute.
+- The transactions holding rows:
 
   ```sql
   SELECT pid, state, xact_start, now() - xact_start AS xact_age,
@@ -717,24 +943,34 @@ Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive
   ORDER BY xact_start;
   ```
 
-  A long-lived `idle in transaction` backend on the caller's connection is the signature.
+  A long-lived idle-in-transaction backend on the caller's connection is the
+  signature.
 
 **How to remediate.**
 
-1. If the holders are caller-owned emit transactions (the `pg_stat_activity` read above names them): shorten them. The documented shape is one page per commit (`async with conn.transaction(): ... emit_batch(..., conn=conn)`); a body that keeps application work in the same transaction as many pages holds the row — and the run's admission lock — for the whole span.
-2. If no open caller transaction is visible, treat it as ordinary lock contention: check for a stalled heartbeat pool or a blocked event loop (`taskq_worker_event_loop_lag_seconds`, `taskq_heartbeat_misses_total`) before widening any interval.
-3. Confirm recovery: the at-risk rate returns to 0 and the WARNING's reminder stops; `taskq_jobs_caller_page_deferrals_total` may tick up once as the last held page commits.
-
----
+1. Shorten caller-owned emit transactions. The documented pattern is one page
+   per commit: `async with conn.transaction(): ... emit_batch(..., conn=conn)`.
+2. If no open caller transaction is visible, treat it as ordinary lock
+   contention. Check for a stalled heartbeat pool or a blocked event loop
+   (`taskq_worker_event_loop_lag_seconds`,
+   `taskq_heartbeat_misses_total`) before widening intervals.
+3. Confirm recovery: the at-risk rate returns to 0 and the warning stops.
 
 ## TaskQFailedJobRateHigh
 
-**What fired.** `sum(rate(messaging_client_consumed_messages_total{outcome="failed"}[5m])) / sum(rate(messaging_client_consumed_messages_total[5m])) > 0.01` for 5 minutes: more than 1% of consumed attempts ended in a **terminal** failure: a non-retryable exception class, or the retry budget (`max_attempts` / `schedule_to_close`) exhausted. Retried failures are not in this share: they end as `outcome="scheduled"` and are counted by [TaskQRetryRateHigh](#taskqretryratehigh).
+**What fired.**
+`sum(rate(messaging_client_consumed_messages_total{outcome="failed"}[5m])) / sum(rate(messaging_client_consumed_messages_total[5m])) > 0.01`
+for 5 minutes. More than 1% of consumed attempts ended in a terminal failure:
+a non-retryable exception class, or an exhausted retry budget. Retried
+failures end as `outcome="scheduled"` and are counted by
+[TaskQRetryRateHigh](#taskqretryratehigh).
 
 **How to confirm.**
 
-- Metric: `messaging_client_consumed_messages_total{outcome="failed"}` by `actor`, and `taskq_jobs_attempt_failures_total{retryable="false"}` by `actor, error_type`; the second names the exception class per actor.
-- Database, the terminal rows and their reason:
+- `messaging_client_consumed_messages_total{outcome="failed"}` by `actor`, and
+  `taskq_jobs_attempt_failures_total{retryable="false"}` by `actor,
+  error_type`. The second names the exception class.
+- Terminal rows and their reason:
 
   ```sql
   SELECT actor, error_class, count(*)
@@ -743,24 +979,40 @@ Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive
   GROUP BY actor, error_class ORDER BY count(*) DESC;
   ```
 
-  `error_class = 'DeadlineExceeded'` is a `schedule_to_close` budget too tight for the actor's retry curve (`taskq_jobs_timeouts_total{kind="schedule_to_close"}` rises with it); a `PayloadValidationError` is a producer shipping a payload the actor's schema rejects; anything else is the actor's own exception.
+  `DeadlineExceeded` means the `schedule_to_close` budget is too tight for the
+  actor's retry curve. `PayloadValidationError` means a producer ships a
+  payload the actor rejects. Anything else is the actor's own exception.
 
 **How to remediate.**
 
-1. One actor, one `error_class`: fix that actor or its dependency; failed rows can be retried with `taskq job retry`, the admin UI's Retry button (`TASKQ_ADMIN_ACTIONS_ENABLED=true`, honoured by the standalone `taskq ui serve` as well), or `backend.retry_job()` once the cause is fixed (see [admin-ui.md](admin-ui.md#starting-the-ui)). A workflow graph node is not a `taskq job retry` target: re-arm a failed node in a non-cancelled run with `taskq flows retry <run_id> <node_key>` (other terminal node states, cancelled runs, and a `__flow__` root need a new run).
-2. `DeadlineExceeded` dominating: widen `schedule_to_close` (or the retry `base`/`cap`) for the actor; see [ops.md: Timeouts](ops.md#2-timeouts-start_to_close-and-schedule_to_close).
-3. Many actors at once: a shared dependency (database, downstream API); check `TaskQRetryRateHigh` and `TaskQDispatchLatencyHigh` first; the terminal share is the tail end of the same incident once budgets run out.
-
----
+1. One actor with one error class: fix that actor or its dependency, then
+   retry the failed rows with `taskq job retry`, the admin Retry button
+   (`TASKQ_ADMIN_ACTIONS_ENABLED=true`), or `backend.retry_job()`. A workflow
+   graph node is not a `taskq job retry` target: retry a failed node in a
+   non-cancelled run with `taskq flows retry <run_id> <node_key>`. Other
+   terminal node states, cancelled runs, and a `__flow__` root need a new run.
+2. `DeadlineExceeded` dominating: widen `schedule_to_close` or the retry
+   `base` and `cap` for the actor. See
+   [Timeouts](ops.md#timeouts-start_to_close-and-schedule_to_close).
+3. Many actors at once: look for a shared dependency. Check
+   [TaskQRetryRateHigh](#taskqretryratehigh) and
+   [TaskQDispatchLatencyHigh](#taskqdispatchlatencyhigh) first.
 
 ## TaskQRetryRateHigh
 
-**What fired.** `sum(rate(taskq_jobs_attempt_failures_total{retryable="true"}[5m])) / sum(rate(messaging_client_consumed_messages_total[5m])) > 0.1` for 10 minutes: more than 10% of consumed attempts raised and were rescheduled for another try. Each retry burns an attempt, a backoff delay and a worker slot, so a sustained rate is a dependency failing under retry cover: the jobs still complete, the terminal-failed share stays flat, and nothing else fires until budgets run out.
+**What fired.**
+`sum(rate(taskq_jobs_attempt_failures_total{retryable="true"}[5m])) / sum(rate(messaging_client_consumed_messages_total[5m])) > 0.1`
+for 10 minutes. More than 10% of consumed attempts raised and were
+rescheduled. Each retry burns an attempt, a backoff delay, and a worker slot,
+so a sustained rate is a dependency failing under retry cover. Jobs still
+complete and the terminal-failed share stays flat until budgets run out.
 
 **How to confirm.**
 
-- Metric: `taskq_jobs_attempt_failures_total{retryable="true"}` by `actor, error_type`; the exception class per actor is the diagnosis (`ConnectionError` / `TimeoutError` on one actor is its downstream; `asyncpg` classes across actors is the database).
-- Database, jobs currently waiting on a retry and what they last raised:
+- `taskq_jobs_attempt_failures_total{retryable="true"}` by `actor` and
+  `error_type`. One actor's downstream is one diagnosis; asyncpg classes across
+  actors point at the database.
+- Jobs waiting on a retry and their last error:
 
   ```sql
   SELECT actor, error_class, count(*), min(scheduled_at) AS next_try
@@ -771,20 +1023,29 @@ Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive
 
 **How to remediate.**
 
-1. Fix or wait out the dependency the `error_type` names; retries recover on their own once it answers again. Do not raise `max_attempts` to "make it go away": that spends more slots on the same failure.
-2. If the rate is one actor with a transient class that is really permanent (a bad payload that will never succeed), classify it: `non_retryable_exceptions` on the actor, or a `retry_classifier`; see [ops.md: Classifying failures](ops.md#6-classifying-failures-terminal-retryable-transient).
-3. Confirm recovery: the retried share falls back under the threshold and `taskq_jobs_by_status{status="scheduled"}` drains.
-
----
+1. Fix or wait out the dependency named by `error_type`. Retries recover on
+   their own once it answers.
+2. If a transient class is really permanent, classify it with
+   `non_retryable_exceptions` on the actor or a `retry_classifier`. See
+   [Classifying failures](ops.md#classifying-failures-terminal-retryable-transient).
+3. Do not raise `max_attempts` to make the alert go away; that spends more
+   slots on the same failure.
+4. Confirm recovery: the retried share falls below the threshold and scheduled
+   jobs drain.
 
 ## TaskQAbandonedJobs
 
-**What fired.** `rate(taskq_jobs_abandoned_total[5m]) > 0` for 5 minutes: a job was **abandoned**: an operator-requested cancel outlasted both grace periods (the actor was asked to stop, then forced with `task.cancel()`, and still never exited), so the running attempt was taken from it. Shutdowns never produce this: a deploy releases (interrupts) in-flight jobs back to the fleet. A retry or snooze never reaches this series either; those are `outcome="scheduled"` on the consumed-messages counter, so any rate here is a real actor ignoring cancellation.
+**What fired.** `rate(taskq_jobs_abandoned_total[5m]) > 0` for 5 minutes. A
+job was abandoned: an operator-requested cancel outlasted both grace periods,
+the actor was asked to stop and then forced with `task.cancel()`, and still did
+not exit. The running attempt was taken away. Shutdowns do not produce this;
+a deploy releases in-flight jobs back to the fleet. Retries and snoozes end as
+`outcome="scheduled"`, so any rate here is a real actor ignoring cancellation.
 
 **How to confirm.**
 
-- Metric: `taskq_jobs_abandoned_total` by `actor`; recorded by the abandon write itself, on both backends.
-- Database, the abandoned rows and the attempts that were taken away:
+- `taskq_jobs_abandoned_total` by `actor`, recorded by the abandon write.
+- The abandoned rows and their attempts:
 
   ```sql
   SELECT j.id, j.actor, j.finished_at, a.worker_id, a.duration_ms
@@ -796,21 +1057,36 @@ Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive
 
 **How to remediate.**
 
-1. The named actor does not yield to cancellation: it is blocking the event loop (a sync call without `asyncio.to_thread`), swallowing `CancelledError`, or running a native call that cannot be interrupted. Make it cooperative: poll `ctx.cancellation_requested` (or await `ctx.cancel_event`) in long loops, keep blocking work off the loop; see [ops.md: Thread-unsafe native libraries](ops.md#thread-unsafe-native-libraries).
-2. The abandoned row is terminal; the actor's coroutine may still be running in the worker until the process restarts. If it holds resources, restart that worker (`taskq_active_jobs` on its health socket shows the stuck slot).
-3. If the graces are too short for a well-behaved actor's cleanup, widen `TASKQ_CANCELLATION_GRACE_PERIOD` / `TASKQ_CLEANUP_GRACE_PERIOD`, but only after (1) is ruled out.
-
----
+1. Make the actor cooperative. It is blocking the event loop (a sync call
+   without `asyncio.to_thread`), swallowing `CancelledError`, or running a
+   native call that cannot be interrupted. Poll `ctx.cancellation_requested` or
+   await `ctx.cancel_event` in long loops, and keep blocking work off the loop.
+   See [Thread-unsafe native libraries](ops.md#thread-unsafe-native-libraries).
+2. The abandoned row is terminal, but the coroutine may still be running until
+   the process restarts. If it holds resources, restart that worker.
+3. Only after ruling out (1), widen `TASKQ_CANCELLATION_GRACE_PERIOD` or
+   `TASKQ_CLEANUP_GRACE_PERIOD` for a well-behaved actor's cleanup.
 
 ## TaskQHeartbeatMisses
 
-**What fired.** `rate(taskq_heartbeat_misses_total[5m]) > 0` for 5 minutes, severity critical: a worker's heartbeat renewal ticks are failing. The counter is bumped once per failed beat in the heartbeat loop, on every transient Postgres error class (connection resets, statement timeouts, server-side cancels). At `TASKQ_MAX_HEARTBEAT_FAILURES` (default 3) consecutive failures the worker does not limp on: it self-isolates, handing its running jobs back to the fleet (retryable rows re-pended, exhausted rows crashed) and terminating, so a sustained miss escalates from lost renewals to lost capacity within a few beats.
+**What fired.** `rate(taskq_heartbeat_misses_total[5m]) > 0` for 5 minutes,
+severity critical. A worker's heartbeat renewal ticks are failing. The counter
+increments once per failed beat for every transient Postgres error.
+
+At `TASKQ_MAX_HEARTBEAT_FAILURES` (default 3) consecutive failures, the worker
+does not limp on. It isolates, hands its running jobs back to the fleet
+(retryable rows re-pended, exhausted rows crashed), and terminates. A sustained
+miss becomes lost capacity within a few beats.
 
 **How to confirm.**
 
-- Metric: `rate(taskq_heartbeat_misses_total[5m])`. A blip that decays within a beat or two is one transient error; a flat sustained rate is a worker that cannot reach Postgres. The counter carries no worker label, so read it beside the logs of the replica that is reporting it.
-- Logs: `heartbeat-tick-failure` WARNING lines with `error_class` naming the Postgres failure, then `heartbeat-failures-approaching-limit` at half the budget, then the self-isolation. At the defaults the whole escalation fits in about 30 seconds (3 beats x 10 s).
-- SQL: which workers the database still considers alive:
+- The miss rate. A blip that decays is one transient error; a flat sustained
+  rate is a worker that cannot reach Postgres. The counter has no worker label,
+  so read it beside the logs of the replica reporting it.
+- Logs: `heartbeat-tick-failure` warnings with `error_class`, then
+  `heartbeat-failures-approaching-limit` at half the budget. At the defaults
+  the escalation fits in about 30 seconds.
+- Workers the database still considers alive:
 
   ```sql
   SELECT id, hostname, pid, worker_label, last_seen_at,
@@ -819,29 +1095,53 @@ Do not raise `TASKQ_CRON_AUTO_DISABLE_THRESHOLD` to keep a broken schedule alive
   ORDER BY last_seen_at DESC;
   ```
 
-  A row going silent for more than a beat while its process is up is the confirmation.
+  A row silent for more than a beat while its process is up confirms it.
 
 **How to remediate.**
 
-1. Read `error_class` on the `heartbeat-tick-failure` lines. Connection-refused classes are network or DNS between the pod and Postgres; server-shutdown classes are the database restarting under the fleet; timeout classes are latency, and [TaskQDispatchLatencyHigh](#taskqdispatchlatencyhigh) or [TaskQSweepTimeouts](#taskqsweeptimeouts) firing alongside points at a shared database incident.
-2. A worker that crossed the budget has already isolated: it exits, the orchestrator restarts it, and its re-pended jobs dispatch elsewhere. The capacity dip is the design working; do not pin a whole fleet's queue set on one replica.
-3. If misses cluster at deploys or failovers, check the lease arithmetic the settings loader enforces: `lock_lease` must cover `max(heartbeat_interval, heartbeat_command_timeout) + (max_heartbeat_failures + 1) * (heartbeat_interval + heartbeat_command_timeout)` (58 s at the defaults). A lease tighter than that turns a beat hiccup into [TaskQRunningLeaseExpired](#taskqrunningleaseexpired).
-4. Confirm recovery: the rate returns to 0 and the affected `taskq.workers` row's `last_seen_at` is fresh again.
+1. Read `error_class`. Connection-refused classes are network or DNS.
+   Server-shutdown classes mean the database restarted. Timeout classes mean
+   latency, and [TaskQDispatchLatencyHigh](#taskqdispatchlatencyhigh) or
+   [TaskQSweepTimeouts](#taskqsweeptimeouts) firing alongside points at a
+   shared database incident.
+2. A worker over budget has already isolated. It exits, the orchestrator
+   restarts it, and its jobs dispatch elsewhere. That capacity dip is the
+   design working.
+3. If misses cluster at deploys or failovers, check the lease arithmetic the
+   settings loader enforces: `lock_lease >= max(heartbeat_interval,
+   heartbeat_command_timeout) + (max_heartbeat_failures + 1) *
+   (heartbeat_interval + heartbeat_command_timeout)`. A tighter lease turns a
+   beat hiccup into [TaskQRunningLeaseExpired](#taskqrunningleaseexpired).
+4. Confirm recovery: the rate returns to 0 and the worker row's
+   `last_seen_at` is fresh.
 
-Do not raise `TASKQ_MAX_HEARTBEAT_FAILURES` to quiet this alert: the budget is the worker's deadline for handing its jobs back while their leases are still sane, and widening it widens the window in which a dead worker's jobs look running.
-
----
+Do not raise `TASKQ_MAX_HEARTBEAT_FAILURES` to quiet this alert. The budget is
+the worker's deadline for handing jobs back while their leases are still sane.
 
 ## TaskQLockExpiringSoon
 
-**What fired.** `histogram_quantile(0.99, rate(taskq_lock_expires_in_seconds_bucket[5m])) < 30` for 5 minutes: the lease left on job locks at the moment the heartbeat renewed them has a p99 below 30 s. The histogram records, on every successful beat, `lock_lease` minus the measured gap since the previous beat's UPDATE, both stamps taken at the same point so network latency cancels; a sample near 0 means the beat landed just before the leases it renewed expired. The reclaim sweep takes a job the moment the gap reaches the lease, so this alert is the leading edge of [TaskQRunningLeaseExpired](#taskqrunningleaseexpired): renewals are landing late, and the budget is being spent.
+**What fired.**
+`histogram_quantile(0.99, rate(taskq_lock_expires_in_seconds_bucket[5m])) < 30`
+for 5 minutes. The lease left on job locks at renewal has a p99 below 30 s. The
+histogram records `lock_lease` minus the gap since the previous beat, with both
+stamps taken at the same point, so network latency cancels out. A sample near 0
+means renewals land just before the leases expire. The reclaim sweep takes a
+job when the gap reaches the lease, so this is the leading edge of
+[TaskQRunningLeaseExpired](#taskqrunningleaseexpired).
 
 **How to confirm.**
 
-- Metric: the p99 of `taskq_lock_expires_in_seconds` against your configured `TASKQ_LOCK_LEASE` (default 60 s): a p99 of 30 s means half the lease is gone to lateness. Read `taskq_heartbeat_misses_total` (failed ticks) and `taskq_worker_event_loop_lag_seconds` (a blocked loop) beside it; those two say WHICH kind of lateness this is.
-- **First check your cadence before debugging lateness.** The threshold (30 s) sits exactly on the histogram's `le="30"` bucket edge, and a sample is quantized into that bucket: a HEALTHY configuration whose steady-state remaining lease — `lock_lease − heartbeat_interval` — lands in **(20, 30] seconds** serves a p99 of ~29.9 s and this alert pages forever on a fleet with nothing wrong. Example: `TASKQ_HEARTBEAT_INTERVAL=5` with `TASKQ_LOCK_LEASE=33` (the cascade floor for that cadence) reads ~28 s at every beat. If your cadence's lease-minus-interval falls in that window, override the threshold in your own rule configuration to below your cadence's steady-state value (a `p99 < lock_lease − heartbeat_interval − margin` shape); the shipped default is tuned for the default cadence (60 s lease − 10 s interval = ~50 s, which quantiles to ~59.9 s — safely above the line).
-- The sample is stamped on every successful beat whether or not the renewal threshold renewed any rows, so the histogram measures the beat cadence itself: a late beat lowers it exactly as a failed one does.
-- SQL: what the fleet's running locks have left:
+- The p99 against your configured `TASKQ_LOCK_LEASE` (default 60 s).
+  Read `taskq_heartbeat_misses_total` (failed ticks) and
+  `taskq_worker_event_loop_lag_seconds` (a blocked loop) beside it.
+- Check your cadence before debugging lateness. The 30 s threshold sits on the
+  histogram's `le="30"` bucket edge. A healthy configuration whose steady-state
+  remaining lease (`lock_lease - heartbeat_interval`) falls between 20 and 30
+  seconds serves a p99 near 29.9 and pages forever. Example:
+  `TASKQ_HEARTBEAT_INTERVAL=5` with `TASKQ_LOCK_LEASE=33` reads about 28 s at
+  every beat. If your cadence lands there, override the threshold below your
+  steady-state value.
+- What running locks have left:
 
   ```sql
   SELECT id, actor, locked_by_worker, lock_expires_at,
@@ -854,23 +1154,35 @@ Do not raise `TASKQ_MAX_HEARTBEAT_FAILURES` to quiet this alert: the budget is t
 
 **How to remediate.**
 
-1. `taskq_heartbeat_misses_total` rising with it: the heartbeat pool cannot answer in time. Follow [TaskQHeartbeatMisses](#taskqheartbeatmisses) (connectivity first, then the heartbeat pool's `TASKQ_HEARTBEAT_POOL_SIZE` and `TASKQ_HEARTBEAT_COMMAND_TIMEOUT`).
-2. Heartbeats clean but `taskq_worker_event_loop_lag_seconds` high: the beats are late because the loop is blocked. Find the blocking actor (the worker's `event-loop-stall-attributed` warnings name it and the admin UI's Stall hotspots column aggregates it); this is an actor defect, not a lease misconfiguration.
-3. Neither, and Postgres latency is the story: widen the budget through the enforced arithmetic (`lock_lease >= max(heartbeat_interval, heartbeat_command_timeout) + (max_heartbeat_failures + 1) * (heartbeat_interval + heartbeat_command_timeout)`); a settings load that fails the invariant is the loader keeping the lease ahead of the isolation cascade, not a bug.
-4. Confirm recovery: the p99 climbs back above the threshold, toward the full lease.
+1. Misses rising: the heartbeat pool cannot answer in time. Follow
+   [TaskQHeartbeatMisses](#taskqheartbeatmisses), then check
+   `TASKQ_HEARTBEAT_POOL_SIZE` and `TASKQ_HEARTBEAT_COMMAND_TIMEOUT`.
+2. Heartbeats clean but event loop lag high: beats are late because the loop
+   is blocked. Find the blocking actor from the `event-loop-stall-attributed`
+   warnings; this is an actor defect.
+3. Neither, and Postgres latency is the cause: widen the budget through the
+   enforced lease arithmetic.
+4. Confirm recovery: the p99 climbs back toward the full lease.
 
-Do not fix this by raising `TASKQ_LOCK_LEASE` alone when the cause is a blocked event loop: a longer lease moves the reclaim deadline out over the same wedged beat, and the actor stays wedged twice as long before anything notices.
-
----
+Do not fix a blocked event loop by raising `TASKQ_LOCK_LEASE` alone. A longer
+lease moves the reclaim deadline over the same wedged beat.
 
 ## TaskQQueueUnserved
 
-**What fired.** `taskq_queue_depth{queue!="_other_"} > 0 unless on(queue) taskq_queue_live_workers > 0` for 2 minutes: a queue holds pending or scheduled jobs and **no live worker subscribes to it**: no worker row whose `last_seen_at` is inside `TASKQ_ADMIN_WORKER_LIVENESS_SECONDS` (default 30 s, three heartbeats) lists the queue in its `queues`. Nothing will consume the work. Both gauges come from the same leader sampler tick, so the join never compares two moments; a worker row that stopped heartbeating does not count even before the stale-worker sweep removes it.
+**What fired.** `taskq_queue_depth{queue!="_other_"} > 0 unless on(queue)
+taskq_queue_live_workers > 0` for 2 minutes. A queue holds pending or scheduled
+jobs and no live worker subscribes to it. Live means a worker row with
+`last_seen_at` inside `TASKQ_ADMIN_WORKER_LIVENESS_SECONDS` (default 30 s)
+whose `queues` list contains the queue. Nothing will consume the work.
+
+Both gauges come from the same leader sample, so the comparison never mixes
+moments. A worker row that stopped heartbeating does not count even before the
+stale-worker sweep removes it.
 
 **How to confirm.**
 
-- Metric: `taskq_queue_depth{queue="<q>"}` beside `taskq_queue_live_workers{queue="<q>"}` (absent, or 0).
-- Database: who last served the queue and when:
+- Depth beside live workers for the queue (absent or 0).
+- Who last served the queue:
 
   ```sql
   SELECT id, hostname, pid, worker_label, last_seen_at,
@@ -880,27 +1192,57 @@ Do not fix this by raising `TASKQ_LOCK_LEASE` alone when the cause is a blocked 
   ORDER BY last_seen_at DESC;
   ```
 
-  No rows: nothing ever subscribed (a producer enqueues onto a queue name nobody runs, or the queue was dropped from every `TASKQ_QUEUES` at the last deploy). Rows, none live: the replicas serving it are down or partitioned from Postgres; check their `/ready` and `TaskQHeartbeatMisses`.
-- The admin UI's queues page shows the same condition as the "pending jobs but no alive worker" banner.
+  No rows: nothing ever subscribed, so either a producer uses a queue name
+  nobody runs or the queue was dropped from every `TASKQ_QUEUES`. Rows but
+  none live: the replicas serving it are down or partitioned; check `/ready`
+  and [TaskQHeartbeatMisses](#taskqheartbeatmisses).
+- The admin queues page shows the same condition as a "pending jobs but no
+  alive worker" banner.
 
 **How to remediate.**
 
-1. Start (or scale up) a worker whose `TASKQ_QUEUES` includes the queue, or add the queue to an existing worker's subscription. The backlog drains on its own once a live worker subscribes; nothing was lost.
-2. If the queue name is a producer mistake (a typo, a stale config), re-route the jobs: `taskq actor-config move-queue` for a whole actor, or re-enqueue. The stranded-jobs detector names the actors involved (`taskq_jobs_stranded{reason="unserved_queue"}`).
-3. Confirm recovery: `taskq_queue_live_workers{queue="<q>"} > 0` and the depth falling.
-
----
+1. Start or scale a worker whose `TASKQ_QUEUES` includes the queue, or add the
+   queue to an existing worker's subscription. The backlog drains on its own.
+2. If the queue name is a producer mistake, move the work with
+   `taskq actor-config move-queue` or re-enqueue.
+3. Confirm recovery: `taskq_queue_live_workers{queue="<q>"} > 0` and depth
+   falls.
 
 ## TaskQStrandedJobs
 
-**What fired.** `taskq_jobs_stranded > 0` for 5 minutes: pending/scheduled jobs that cannot make progress, with the reason on the label. `reason="no_actor_config"`: the actor has no `actor_config` row (deregistered with `taskq actor-config deregister`, or never registered by any worker), so the dispatch CTE, which derives its candidates from `actor_config`, never sees the rows. `reason="unserved_queue"`: the queue dispatch routes the actor on (the actor's current assignment for a re-pended row, the row's own queue otherwise) has no live worker subscribed. `reason="stamp_unresolved"`: the row carries a `metadata.hold` stamp — the held representation's marker — whose `wf_signals` hold is no longer `held` (delivered, abandoned, cancelled, or absent). These three reasons are dispatch-invisible: neither dispatch nor the deadline sweep will ever touch such rows (the fleet's dispatch fence refuses every stamped row). `reason="workflow_root_missing"` is a different class of fault — control-plane data corruption, not a routing condition: the rows are workflow nodes whose own run has lost its `__flow__` root row. Such a row is refused by every claim fence — fleet dispatch, the claimable probes, the in-process runner — because the body resolves from the root's `metadata.workflow` stamp and a root-less claim could never reach one; the RUN can make no progress either, and no worker knob repairs it.
+**What fired.** `taskq_jobs_stranded > 0` for 5 minutes. Pending or scheduled
+jobs cannot make progress; the `reason` label says why.
 
-A pre-upgrade estate that already carries these rows pays a dispatch cost while they remain: on an affected (actor, queue) whose claimable probe finds nothing routable, the probe walks the refused pending range and probes each refused row's root before it can answer "nothing remains". Each such round is therefore proportional to the orphan backlog, not to the actor/queue count — measured at roughly 27-35 ms and 60-80k buffer touches per round for 30,000 fully-refused pending rows, against ~0.03 ms for an empty queue with no refused rows. Clearing the orphans (step 3) removes the metric and that per-round scan together.
+- `no_actor_config`: the actor has no `actor_config` row, so dispatch never
+  sees the rows.
+- `unserved_queue`: the queue dispatch routes the actor on has no live worker
+  subscribed.
+- `stamp_unresolved`: the row carries a `metadata.hold` stamp whose
+  `wf_signals` hold is no longer `held`.
+- `workflow_root_missing`: control-plane data corruption. The rows are
+  workflow nodes whose run has lost its `__flow__` root row.
+
+The first three are dispatch-invisible routing conditions. The fleet's
+dispatch fence refuses every stamped row, so neither dispatch nor the deadline
+sweep touches them. A root-missing row is refused by every claim fence:
+dispatch, the claimable-job checks, and the in-process runner. The row's body
+resolves from the root's `metadata.workflow` stamp, which no longer exists, and
+the run can make no progress.
+
+A pre-upgrade estate that already carries these rows pays a dispatch cost while
+they remain. On an affected actor and queue whose claimable-job check finds nothing
+routable, the check walks the refused pending range and inspects each refused
+row's root before answering "nothing remains". Each round costs time
+proportional to the orphan backlog. Clearing the orphans removes both the
+metric and the scan.
 
 **How to confirm.**
 
-- Metric: `taskq_jobs_stranded` by `actor, reason`; sampled by the leader every `TASKQ_STRANDED_JOBS_INTERVAL`; the `stranded-jobs-no-actor-config` / `stranded-jobs-unserved-queue` / `stranded-jobs-stamp-unresolved` / `stranded-jobs-workflow-root-missing` log events carry the same counts — the second names the queues, the third and fourth name up to 10 affected run ids (lexicographic, bounded). The heal's own `event=wf-hold-stamp-reclaimed` carries the cleared batch's `job_ids` and `flow_ids` (up to 50), so a stamp row's recovery correlates with its detection.
-- Database:
+- `taskq_jobs_stranded` by `actor` and `reason`, sampled every
+  `TASKQ_STRANDED_JOBS_INTERVAL`. The matching log events are
+  `stranded-jobs-no-actor-config`, `stranded-jobs-unserved-queue`,
+  `stranded-jobs-stamp-unresolved`, and `stranded-jobs-workflow-root-missing`.
+- Counts per reason:
 
   ```sql
   -- no_actor_config
@@ -935,9 +1277,27 @@ A pre-upgrade estate that already carries these rows pays a dispatch cost while 
 
 **How to remediate.**
 
-1. `no_actor_config`: run a worker that registers the actor (registration writes the row at boot), or, if the actor is gone for good, cancel the rows (`JobsClient.cancel_where(JobFilter(actor=...))`, `taskq job cancel-where`, or the embedded admin UI's cancel action) so they stop counting. That bulk verb skips workflow rows — a workflow node or `__flow__` root belongs to the workflow cancel door, and the admin job page offers the run link instead of the generic cancel form — so cancel those runs with `cancel_workflow_run(flow_id=...)` / `taskq flows cancel <flow_id>`. `wf_after_terminal_effect` leaf jobs and vanilla jobs carrying a coincidental `metadata.flow_id` are ordinary matches and are cancelled by the bulk verb as usual.
-2. `unserved_queue`: follow [TaskQQueueUnserved](#taskqqueueunserved): subscribe a live worker to the named queue, or move the actor's assignment with `taskq actor-config move-queue`.
-3. `workflow_root_missing` (control-plane recovery, never a worker knob): restore the exact missing `__flow__` root row and its original flow identity through a validated database recovery/restore procedure after stopping the affected writers, and investigate the destructive path that dropped it. If faithful restoration is impossible, stop every writer for the affected run and have the application owner review the exact orphan set before any write. The following PostgreSQL recipe targets only non-root, nonterminal, non-after-terminal-effect rows whose `metadata->>'flow_id'` is the reviewed run id and whose `__flow__` root is still absent. It locks and prints the target set before mutation; **ROLL BACK if that set is not exactly the approved set**. It then terminalises those orphans as `cancelled`, fences only their exact current claims, and writes one state-change event per winner in the same transaction. The example assumes the default `taskq` schema and `psql`; for a non-default schema the application owner must review the schema-qualified names before running it. Substitute the reviewed UUID for `<reviewed-flow-uuid>`.
+1. `no_actor_config`: run a worker that registers the actor, or cancel the rows
+   with `JobsClient.cancel_where(JobFilter(actor=...))`, `taskq job
+   cancel-where`, or the admin cancel action. That bulk verb skips workflow
+   rows; cancel those runs with `cancel_workflow_run(flow_id=...)` or `taskq
+   flows cancel <flow_id>`. Ordinary jobs that merely carry a `metadata.flow_id`
+   are cancelled by the bulk verb.
+2. `unserved_queue`: follow [TaskQQueueUnserved](#taskqqueueunserved). Subscribe
+   a live worker to the queue, or move the actor's assignment with `taskq
+   actor-config move-queue`.
+3. `workflow_root_missing` (control-plane recovery, never a worker knob): stop
+   every writer for the affected run, then restore the missing `__flow__` root
+   row and its original flow identity through a validated database restore, or
+   quarantine the orphans as below. Investigate what dropped the root. The
+   recipe targets only non-root, nonterminal, non-after-terminal-effect rows
+   whose `metadata->>'flow_id'` is the reviewed run id and whose `__flow__` root
+   is still absent. It locks and prints the target set before mutation. Roll
+   back if that set is not exactly the approved set. It terminalises the
+   orphans as `cancelled`, fences only their exact current claims, and writes
+   one state-change event per winner in the same transaction. The example
+   assumes the default `taskq` schema and `psql`; review the schema-qualified
+   names before running it. Substitute the reviewed UUID.
 
     ```sql
     \set flow_id '<reviewed-flow-uuid>'
@@ -1045,87 +1405,184 @@ A pre-upgrade estate that already carries these rows pays a dispatch cost while 
     COMMIT;
     ```
 
-    Any missing id or non-`cancelled` status means the recovery did not cover the approved set: ROLLBACK rather than issuing a second unreviewed write. This recipe must not touch a root row, another flow or child flow, terminal history, a materialised after-terminal effect, older-epoch or sibling substep/map ledger history, unrelated current claims, `job_attempts`, or the capacity and rotation records. Those records remain forensic evidence. Recreate replacement work as a new run; do not resurrect orphaned bodies under the missing flow id. Confirm the root-missing detector is clear on its next tick and then resolve any independently reported no-actor/unserved condition.
+    Any missing id or non-`cancelled` status means the recovery missed the
+    approved set: roll back rather than issuing a second unreviewed write. The
+    recipe must not touch a root row, another flow or child flow, terminal
+    history, a materialised after-terminal effect, older-epoch or sibling
+    ledger history, unrelated current claims, `job_attempts`, or capacity and
+    rotation records. Those are forensic evidence. Recreate replacement work as
+    a new run.
 
-    `fenced` must be true for every row whose `had_current_claim` is true and the row count must equal the reviewed set; any disagreement is a half-recovery — ROLLBACK and report it, never COMMIT.
+    `fenced` must be true for every row whose `had_current_claim` is true, and
+    the row count must equal the reviewed set. Any disagreement is a
+    half-recovery: roll back and report it.
 
-    This SQL remedy does not implement the product's cooperative phase-1 cancellation: it hard-terminalises a selected `running` row, whereas shipped cancellation leaves that row `running`. That is safe **only because every writer for the run is stopped**. A body still executing under a missed stop can commit external effects after its row is cancelled, and its own ledger terminal write will then refuse against the fenced claim. Lease columns, `attempt`, and the park marker keys remain as forensic evidence; the residue is inert because every lease-consuming maintenance arm is `status='running'`-gated and exact-park identity is `status='scheduled'`-gated.
+    This recipe hard-terminalises the selected rows, unlike the product's
+    cooperative phase-1 cancellation, which leaves a running row running. That
+    is safe only because every writer for the run is stopped. A body still
+    executing under a missed stop can commit external effects after its row is
+    cancelled, and its ledger terminal write will refuse against the fenced
+    claim. Lease columns, `attempt`, and park markers remain as evidence.
 
-    Actor registration, `TASKQ_QUEUES`, and queue moves do not repair the run. Per-run cancellation is NOT the cleanup mechanism here: `taskq flows cancel <run_id>` flips the root row first and then refuses loudly with a non-zero exit when the root is missing — it never touches the surviving nodes.
-4. `stamp_unresolved` (no operator SQL — the leader's arm owns it): the row is `pending`, due and unclaimable until `wf_hold_stamp_reconcile` clears the dead stamp. That arm is `drain=True` and re-invoked up to `sweep_drain_batches` times per `sweep_interval`, at `batch_size = event_writer_batch_size`, so it clears up to `event_writer_batch_size x sweep_drain_batches` rows per tick (100 x 8 = 800 at the defaults) and a wider backlog drains over further ticks. Its `event=wf-hold-stamp-reclaimed` WARNING names the cleared `job_ids`/`flow_ids`; if the reason persists, check the arm's own `sweep_wf_hold_stamp_reconcile_failed` warning and `TaskQSweepTimeouts` — the arm is failing, not the stamp.
-5. Confirm recovery: the series clears on the next detector tick (an empty reading is published, not a frozen last value) and the `stranded-jobs-cleared` event logs. The reasons interact in one direction only: a row reported as `stamp_unresolved` is ALREADY routable (its actor config exists and a live worker serves its routing queue — otherwise a routing reason would have won), while repairing `workflow_root_missing`, `no_actor_config` or `unserved_queue` can expose a latent `stamp_unresolved` row on the next tick. The detector re-reports it under the new reason and the reconcile tick clears it.
-
----
+    Actor registration, `TASKQ_QUEUES`, and queue moves do not repair the run.
+    `taskq flows cancel <run_id>` flips the root row first and refuses with a
+    non-zero exit when the root is missing; it never touches the surviving
+    nodes.
+4. `stamp_unresolved` (no operator SQL; the leader's sweep step owns it): the row
+   stays pending, due, and unclaimable until `wf_hold_stamp_reconcile` clears
+   the dead stamp. That step drains up to
+   `event_writer_batch_size * sweep_drain_batches` rows per tick (800 at the
+   defaults). Its `event=wf-hold-stamp-reclaimed` warning names the cleared
+   `job_ids` and `flow_ids`. If the reason persists, check the step's
+   `sweep_wf_hold_stamp_reconcile_failed` warning and
+   [TaskQSweepTimeouts](#taskqsweeptimeouts); the step is failing, not the
+   stamp.
+5. Confirm recovery: the series clears on the next detector tick (an empty
+   reading is published, not a frozen value) and `stranded-jobs-cleared` logs.
+   A row reported as `stamp_unresolved` is already routable. Repairing another
+   reason can expose a latent stamp row on the next tick, and the reconcile
+   clears it.
 
 ## TaskQDeadLetterDepthHigh
 
-**What fired.** `taskq_jobs_dead_letter_depth > 100` for 15 minutes: more than 100 dead-letter episodes are open. An episode is a reference to a terminal job whose retries are spent (never a payload copy), so an open count is exactly the triage backlog: failures the fleet gave up on and no operator has redriven or discarded. A non-zero depth is not itself a fault — a DLQ doing its job holds work until someone works it — which is why this is a warning with a 15-minute hold, and why the companion age gauge matters as much as the depth.
+**What fired.** `taskq_jobs_dead_letter_depth > 100` for 15 minutes. More than
+100 dead-letter episodes are open. An episode references a terminal job whose
+retries are spent; it is not a payload copy. The open count is the triage
+backlog. A non-zero depth is not itself a fault: a dead-letter queue holds work
+until someone works it. That is why this is a warning with a 15-minute hold and
+why the age gauge matters as much as the depth.
 
-The gauge is BOUNDED. The sampler reads at most 1001 open episodes through `dead_letter_entries_open_entered_idx`, so a reading of `1001` means “at least 1001”, never “exactly 1001”: the alert threshold stays well below the saturation point, so a saturated gauge still fires. The closed population is never counted, and closed episodes are pruned on their own schedule (`TASKQ_DLQ_CLOSED_RETENTION_PERIOD`).
+The gauge is bounded. The sampler reads at most 1001 open episodes through
+`dead_letter_entries_open_entered_idx`, so a reading of 1001 means "at least
+1001". The alert threshold stays below saturation. Closed episodes are pruned
+on their own schedule (`TASKQ_DLQ_CLOSED_RETENTION_PERIOD`).
 
 **How to confirm.**
 
-- Metric: `taskq_jobs_dead_letter_depth` (no labels: the fleet total) beside `taskq_jobs_dead_letter_oldest_age_seconds`. A depth that stops falling while the age climbs is an abandoned backlog, not a burst.
-- CLI: `taskq dlq list --limit 50` (add `--actor`, `--queue`, `--error-class`, `--reason` to narrow). The listing is open episodes, newest first.
-- Admin UI: `/dead-letters`, which shows the same rows with age, reason, error class and a link to each source job.
-- SQL: `SELECT count(*) FROM taskq.dead_letter_entries WHERE state = 'open';` — the exact count, if you need one above the gauge's cap.
+- `taskq_jobs_dead_letter_depth` beside
+  `taskq_jobs_dead_letter_oldest_age_seconds`. A depth that stops falling while
+  age climbs is an abandoned backlog.
+- CLI: `taskq dlq list --limit 50`, optionally with `--actor`, `--queue`,
+  `--error-class`, or `--reason`. The listing is open episodes, newest first.
+- Admin UI: `/dead-letters` shows age, reason, error class, and a link to each
+  source job.
+- Exact count: `SELECT count(*) FROM taskq.dead_letter_entries WHERE state =
+  'open';`.
 
 **How to remediate.**
 
-1. Work the backlog: redrive the entries worth retrying (`taskq dlq redrive <dead_letter_id>` or a filtered bulk run) and discard the ones that are not (`taskq dlq discard ... --reason-text "..."`). A workflow-owned or batch-member entry refuses redrive by design; the CLI prints the correct next command (`taskq flows retry <flow_id> <step_key>` for workflow nodes).
-2. Redrive clones the source job (the terminal source stays terminal and inspectable), so a redriven entry closes on its own. Nothing here needs a database operator.
-3. If the depth is a burst after a bad deploy, expect it to drain as the backlog is worked; the alert stays firing until the open count drops back under the threshold, which is the intended signal (the episodes are still real work).
-4. If the series is ABSENT rather than high while this pod should be leading, sampling is failing: check `taskq_maintenance_leader_sweep_timeouts_total` under `sweep_name="dead_letter"` (the DLQ read) and `sweep_name="queue_depth"` (an earlier read in the same tick) — see [TaskQSweepTimeouts](#taskqsweeptimeouts). Absence is also normal after demotion, so confirm leadership before treating it as a sampler fault; neither case proves the backlog cleared.
-
----
+1. Redrive entries worth retrying (`taskq dlq redrive <dead_letter_id>` or a
+   filtered bulk run) and discard the rest (`taskq dlq discard ...
+   --reason-text "..."`). Workflow-owned and batch-member entries refuse
+   redrive and the CLI prints the right command (`taskq flows retry <flow_id>
+   <step_key>` for workflow nodes).
+2. Redrive clones the source job, so a redriven entry closes itself. The
+   terminal source stays inspectable.
+3. After a bad deploy, a burst drains as the backlog is worked. The alert stays
+   firing until the open count drops below the threshold, which is correct.
+4. If the series is absent while this pod should lead, sampling is failing.
+   Check `taskq_maintenance_leader_sweep_timeouts_total` under
+   `sweep_name="dead_letter"` and `sweep_name="queue_depth"`. Absence is also
+   normal after demotion, so confirm leadership first.
 
 ## TaskQDeadLetterAgeHigh
 
-**What fired.** `taskq_jobs_dead_letter_oldest_age_seconds > 86400` for 30 minutes: the OLDEST open dead-letter episode has been waiting more than 24 hours. The age is computed on the database clock (`statement_timestamp() - entered_at`) from the same statement as the depth gauge, so a skewed worker clock cannot fabricate it. Depth alone cannot see this shape: one abandoned episode keeps `TaskQDeadLetterDepthHigh` silent forever while the oldest wait grows without bound.
+**What fired.** `taskq_jobs_dead_letter_oldest_age_seconds > 86400` for
+30 minutes. The oldest open dead-letter episode has waited more than 24 hours.
+The age is computed on the database clock from the same statement as the depth
+gauge, so a skewed worker clock cannot fabricate it. Depth alone cannot see
+this case: one abandoned episode keeps the depth alert silent while the oldest
+wait grows.
 
-The series is ABSENT when no episode is open — there is no age to report. It is also absent on leader demotion, a failed DLQ read, or an earlier queue-depth read failure; after a failover the new leader republishes on its next tick. Absence alone therefore does not prove the queue is empty: read the depth gauge and the `dead_letter` / `queue_depth` sampler-failure counters before concluding the incident cleared.
+The series is absent when no episode is open, and also on leader demotion or a
+failed read. After failover the new leader republishes on its next tick.
+Absence alone does not prove the queue is empty.
 
 **How to confirm.**
 
-- Metric: `taskq_jobs_dead_letter_oldest_age_seconds` beside `taskq_jobs_dead_letter_depth`; a climbing age with a flat depth is triage that stopped, not an arrival burst.
-- CLI: `taskq dlq list --limit 50` — the listing is newest first and prints `entered_at`, so page with `--cursor` to reach the oldest entries, or use the oldest-first SQL below; `taskq dlq show <dead_letter_id>` shows one episode's source job and error.
-- SQL (oldest first): `SELECT dead_letter_id, actor, queue, dlq_reason, entered_at FROM taskq.dead_letter_entries WHERE state = 'open' ORDER BY entered_at LIMIT 20;`
+- The age beside the depth. A climbing age with a flat depth is triage that
+  stopped.
+- CLI: `taskq dlq list --limit 50` prints `entered_at`, so page with `--cursor`
+  to reach the oldest entries. `taskq dlq show <dead_letter_id>` shows one
+  episode's source job and error.
+- SQL, oldest first: `SELECT dead_letter_id, actor, queue, dlq_reason,
+  entered_at FROM taskq.dead_letter_entries WHERE state = 'open' ORDER BY
+  entered_at LIMIT 20;`
 
 **How to remediate.**
 
-1. Triage the oldest entries first (they are the ones this alert measures): redrive or discard with an operator reason, as in [TaskQDeadLetterDepthHigh](#taskqdeadletterdepthhigh).
-2. If the backlog is deliberately worked on a weekly cadence, raise the threshold in your copy of `rules.yaml`: the 24-hour line is a default triage expectation, not a correctness bound. The closed-episode prune never deletes an unworked episode, so nothing is lost by leaving it open longer.
-3. If the series goes absent while depth stays non-zero, check `TaskQSweepTimeouts` under `dead_letter` and `queue_depth`, plus current leadership and series freshness; a non-zero depth from another or recently demoted pod does not prove this pod sampled successfully.
-
----
+1. Triage the oldest entries first, as in
+   [TaskQDeadLetterDepthHigh](#taskqdeadletterdepthhigh).
+2. If the backlog is worked on a weekly cadence, raise the threshold in your
+   copy of `rules.yaml`. The 24-hour line is a default expectation, not a
+   correctness bound. The closed-episode prune never deletes an unworked
+   episode.
+3. If the series goes absent while depth stays non-zero, check
+   [TaskQSweepTimeouts](#taskqsweeptimeouts) under `dead_letter` and
+   `queue_depth`, plus current leadership.
 
 ## Event-loop stall attribution (worker warnings)
 
-**What fires.** No alert: the worker's lag watchdog warns on its own. A warning named `event-loop-stall-attributed` logs once per stall at the warn tier and again at the terminal trip tier, alongside the existing `worker-watchdog-lag-warn` and `worker-watchdog-trip` events. Every attribution also bumps `taskq_worker_loop_stall_attributions_total{actor, kind}`, and the heartbeat merges the worker's rolling tally (top 20 actors by count, with per-kind counts) into its `workers` row metadata, so the hotspots are visible fleet-wide in `/admin/workers` and `taskq doctor` without scraping each worker.
+**What fires.** No alert. The worker's lag watchdog warns on its own with
+`event-loop-stall-attributed`, once per stall at the warning tier and again at
+the terminal trip tier, beside `worker-watchdog-lag-warn` and
+`worker-watchdog-trip`. Each attribution increments
+`taskq_worker_loop_stall_attributions_total{actor, kind}`, and the heartbeat
+merges the worker's rolling tally (top 20 actors) into its `workers` row.
+Hotspots appear in `/admin/workers` and `taskq doctor` without scraping each
+worker.
 
-**What it means.** The event loop could not schedule (a beat was late past the warn budget), and the watchdog attributes the stall to the actor whose frame sat under the work holding the interpreter. The `kind` label separates the two shapes:
+**What it means.** The event loop could not schedule, so a beat was late past
+the warning budget, and the watchdog attributes the stall to the actor whose
+frame held the interpreter. The `kind` label separates two cases:
 
-- `blocking_call`: the actor's synchronous call RELEASED the GIL (`time.sleep`, a socket or HTTP wait, a subprocess). The sampling is exact: the watchdog thread kept running and caught the blocking frame.
-- `gil_held`: the synchronous work HELD the GIL (a C extension that does not release it, such as a large document parse, or a hot pure-Python loop). The watchdog's own wakeups starved; the sample is approximate and points at (or just after) the C call.
+- `blocking_call`: the actor's synchronous call released the GIL
+  (`time.sleep`, a socket or HTTP wait, a subprocess). The sample is exact.
+- `gil_held`: the synchronous work held the GIL (a C extension that does not
+  release it, or a hot pure-Python loop). The sample is approximate and points
+  at or just after the C call.
 
-The warning's `frame` field is `file:line:function` of the deepest non-taskq frame, and `actor`/`job_id` name the registered actor and (when exactly one running job matched) the job.
+The warning's `frame` field is `file:line:function` for the deepest non-TaskQ
+frame. `actor` and `job_id` name the actor and, when exactly one running job
+matched, the job.
 
 **How to remediate.**
 
-1. `blocking_call`: move the blocking call off the event loop (`asyncio.to_thread` / `run_in_executor`) or make the actor async.
-2. `gil_held`: the actor holds the GIL in a long synchronous computation: use `@actor(isolate=True)` for process-isolated execution, chunk it, or move it off the loop.
-3. Confirm recovery: the per-actor rate of `taskq_worker_loop_stall_attributions_total` flattens, and the worker's Stall hotspots column in `/admin/workers` stops growing.
-
----
+1. `blocking_call`: move the call off the event loop (`asyncio.to_thread`,
+   `run_in_executor`) or make the actor async.
+2. `gil_held`: use `@actor(isolate=True)` for process isolation, chunk the
+   work, or move it off the loop.
+3. Confirm recovery: the per-actor attribution rate flattens and the Stall
+   hotspots column stops growing.
 
 ## TaskQWorkflowBlockedStuck
 
-**What fired.** `taskq_wf_progress_nodes_total{state="blocked"} > 0` for 30 minutes: workflow node rows are sitting in a BLOCKED representation — join-wait (`pending` + `deps_pending > 0`), a blocked-with-reason stamp (`metadata.blocking_reason` set to `'orphan_parent'`, `'failed_parent'`, or `'flow_dead'`), or held (`metadata ? 'hold'` — the dispatch fence the hold stamp sets) — with no transition for half an hour. The rule carries **no progress gate**: the gauge aggregates by DECLARED workflow and never by run, so no expression can tell a healthy sibling run's completion from the stuck run's own progress — a gate on it muted the alert for *every* stuck run in a workflow with a healthy sibling. A healthy multi-hour streaming import (its armed barrier plus the consumer waiting on it) therefore pages here at the 30-minute mark: raise the rule's `for:` in your own copy, or add a `workflow!="<the long-running one>"` variant. One stalled armed barrier also has its own fleet-level rule, [TaskQWorkflowChainBarrierStalled](#taskqworkflowchainbarrierstalled). A fired join's `'join'` marker (`deps_pending = 0`) and `'body_unavailable'` are NOT blocked rows on their own: both derive `state="pending"` **unless the same row is also held** (`metadata ? 'hold'`), which is a block in its own right and makes the row unclaimable. The gauge is sampled by the maintenance leader in the worker process and served on that worker's `TASKQ_METRICS_PORT` listener (scrape the workers, every pod — an admin-only scrape never carries it), dimensioned by the DECLARED workflow (`_other_` carries the unregistered collapse; never per-node labels).
+**What fired.** `taskq_wf_progress_nodes_total{state="blocked"} > 0` for
+30 minutes. Workflow node rows are in a blocked representation with no
+transition for half an hour. The representations are: join wait (`pending` with
+`deps_pending > 0`), a blocking reason stamp (`metadata.blocking_reason` set to
+`orphan_parent`, `failed_parent`, or `flow_dead`), or held
+(`metadata` has a `hold` key, which the dispatch fence refuses).
+
+The rule has no progress gate. The gauge aggregates by declared workflow and
+never by run, so no expression can tell a healthy sibling run's progress from
+the stuck run's. A healthy multi-hour streaming import (its waiting barrier plus
+the consumer waiting on it) pages here at 30 minutes. Raise the rule's `for:`
+in your own copy, or exclude that workflow. A stalled waiting barrier also has
+its own fleet-level rule:
+[TaskQWorkflowChainBarrierStalled](#taskqworkflowchainbarrierstalled).
+
+A fired join's `join` marker (`deps_pending = 0`) and `body_unavailable` are not
+blocked rows on their own; both derive `state="pending"` unless the same row is
+also held, which is a block in its own right. The gauge is sampled by the
+maintenance leader and served on that worker's `TASKQ_METRICS_PORT` listener,
+so scrape every worker, not only the admin.
 
 **How to confirm.**
 
-- Metric: `taskq_wf_progress_nodes_total{state="blocked"}` per workflow. A healthy fleet reads 0, and a count that moves with the run's other states is progress. A pinned count is a pin only once the run's other states freeze: a multi-hour streaming import legitimately holds its armed barrier plus its downstream consumer blocked for the import's whole duration, so read the per-run rows (below) before concluding the run is wedged.
-- SQL: the blocked nodes and their reasons (the run id from the workflow's run key / the admin's runs page):
+- `taskq_wf_progress_nodes_total{state="blocked"}` per workflow. A healthy
+  fleet reads 0. A count that moves with the run's other states is progress.
+- The blocked nodes and reasons for one run:
 
   ```sql
   SELECT id, step_key, status, deps_pending,
@@ -1136,45 +1593,109 @@ The warning's `frame` field is `file:line:function` of the deepest non-taskq fra
   ORDER BY id;
   ```
 
-- Read `metadata.blocking_reason`:
-  - `'join'` — the join is waiting on its parents: check the parents' states (the per-node rollup query, `docs/guides/insights.md`'s blocked-by recipe). A parent stuck mid-ladder is normal; a parent gone (pruned, never inserted) wedges the join — the sweep stamps it `'orphan_parent'`. **Only a `'join'` row with `deps_pending > 0` counts as `state="blocked"`**: once the counter reaches 0 the marker stays as the fire record and the gauge reads it `state="pending"` — unless the row also carries the hold stamp (`metadata ? 'hold'`), in which case it is still `state="blocked"` and is NOT claimable until the hold resolves.
-  - `'orphan_parent'` — an edge points at a parent row that does not exist (a misnamed child): the join can never fire; fix the definition and re-run.
-  - `'failed_parent'` — the fail-closed cascade or the sweep's heal resolved this join because a parent reached a FAILURE terminal (`failed`, `crashed`, or `abandoned`) on a non-absorbing edge; the terminal-flow fence also uses this stamp to name a failure-terminal parent on an absorbing edge. The record names the parent in `metadata.failed_parent` / `metadata.failed_step`. Other unresolved work can keep the root running; a live fail-closed run converges to `failed`. The retained `pending` join row derives `state="blocked"` — so this alert keeps firing for that workflow until the row is cleared (see **How to remediate**).
-  - `'flow_dead'` — the run's root terminalized while this join still waited: the flow is dead, so the fire can never happen. Same alert-visible consequence as `'failed_parent'` (a retained `pending` row), with no parent left to retry. A `flow_dead` CHAIN BARRIER is the exception a retry can repair — see **How to remediate**.
-  - `'chain_barrier'` — an ARMED chain barrier: it waits for its chain source to finish emitting and for every emitted record's branch to reach a terminal state. Healthy while the chain drains; a candidate that stops moving is a stalled chain (the source stalled, or a chain branch is stuck mid-ladder). Read `taskq.workflows.chain_barriers_armed` beside `taskq.workflows.oldest_armed_barrier_age_seconds` for the fleet view, and the barrier's own `metadata.wf_barrier_source` / `wf_barrier_steps` for the chain it drains.
-  - A join over a CANCELLED parent is not a retained block: the sweep terminalizes it (`status='cancelled'`, `error_class='CancelledByCancelledParent'`, the parent named in `metadata.cancelled_parent`). Once other live work finishes, the run converges to `cancelled` unless an unabsorbed failure takes precedence and makes it `failed`. Find those rows with the same query — `status = 'cancelled' AND error_class = 'CancelledByCancelledParent'` — and note that the retained `blocking_reason='join'` on them is the joined-row family marker, not a wait. The same marker also lands on the converged `__flow__` run root (with a message naming the graph origin), so add `step_key != '__flow__'` when you want the join rows only.
-  - `'body_unavailable'` — the join FIRED but its reducer body resolved NOWHERE: the delivery continued, the record is loud, and the row is **not** `state="blocked"` (it derives `state="pending"`, unless the same row is also held — then the hold is the block). **This is a deployment defect**: the workflow's definitions are not imported in every worker process — the fire arm resolves bodies from the REGISTERED definition; make every worker carry the same definitions.
-- If a run's rows are blocked but its flow root is `running` with NO live nodes, the sweep's maintenance leg will resolve the root at its next tick; a root still `running` past a tick or two is the sweep's own health (see [TaskQPromotionStalled](#taskqpromotionstalled) — the same signature, different sweep).
+- Read `blocking_reason`:
+  - `join`: the join waits on parents. Check their states with the blocked-by
+    recipe in [Insights](insights.md). A parent mid-ladder is normal. A parent
+    that never existed wedges the join; the sweep stamps `orphan_parent`. Only a
+    `join` row with `deps_pending > 0` counts as blocked; once the counter
+    reaches 0 the marker is a fire record and the row is pending, unless it is
+    also held.
+  - `orphan_parent`: an edge points at a parent that does not exist. The join
+    can never fire; fix the definition and start a new run.
+  - `failed_parent`: the fail-closed cascade or the sweep resolved this join
+    because a parent reached a failure terminal (`failed`, `crashed`, or
+    `abandoned`) on a non-absorbing edge. The parent is named in
+    `metadata.failed_parent` and `metadata.failed_step`. The retained pending
+    join keeps the alert firing until it is cleared.
+  - `flow_dead`: the run's root terminalised while this join waited. Same
+    alert-visible consequence as `failed_parent`, with no parent left to retry.
+    A `flow_dead` chain barrier is the exception a retry can repair.
+  - `chain_barrier`: a waiting barrier waits for its chain source to finish
+    emitting and for every emitted record's branch to reach a terminal state.
+    Healthy while the chain drains. Read
+    `taskq_workflows_chain_barriers_armed` and
+    `taskq_workflows_oldest_armed_barrier_age_seconds` for the fleet view.
+  - A join over a cancelled parent is terminalized with `status='cancelled'`
+    and `error_class='CancelledByCancelledParent'`; its retained `join` marker
+    is a family marker, not a wait. The same marker lands on the converged
+    `__flow__` root, so add `step_key != '__flow__'` to see join rows only.
+  - `body_unavailable`: the join fired but its reducer body resolved nowhere.
+    This is a deployment defect: the workflow definitions are not imported in
+    every worker. Make every worker carry the same definitions.
+- If a run's rows are blocked but its root is `running` with no live nodes, the
+  sweep's maintenance step resolves the root at its next tick. A root still
+  running past a tick or two is a sweep health problem; see
+  [TaskQPromotionStalled](#taskqpromotionstalled).
 
-**What not to do.** Do not hand-flip `deps_pending` to 0: the counter is a CACHE of the edge ledger's truth, and a hand-zeroed join fires over a partial record. Resolve the parents while the run is still non-terminal (or, for an already-terminal **failed** root, use `taskq flows retry` on the failed parent; a cancelled root refuses retry) and let the re-derivation do the write: a cancel terminalises rows only while the root is still non-terminal — on a terminal root it is an idempotent no-op that does not clear a retained fenced join.
+**What not to do.** Do not hand-flip `deps_pending` to 0. The counter caches
+the edge ledger's truth, and a hand-zeroed join fires over a partial record.
+Resolve the parents while the run is non-terminal, or retry a failed parent,
+and let re-derivation write.
 
-**The stuck-run walk-through** (the run-level face of the same alert — a run whose nodes are blocked is what this alert measures):
+**The stuck-run walk-through.**
 
-- CLI: `taskq flows status <run_id>` — every stuck node names its waiting-on state + its remedy (the held rows name the gate + the hold id + the deadline; the join-waits name the deps counter; the failures name the claim headroom, `attempt` vs `max_attempts`, which the CLI labels "ladder headroom").
-- CLI: `taskq flows holds <run_id>` — the pending HITL holds. A hold past its `expires_at` is the expiry sweep's input (the sweep resolves it `expired` per the gate's `on_timeout`).
-- Admin: the run page (`/admin/workflows/{run_id}`) renders the same derivation + the audit trail (who resolved what, when).
+- `taskq flows status <run_id>` names every stuck node's waiting state and
+  remedy, plus claim headroom (`attempt` vs `max_attempts`).
+- `taskq flows holds <run_id>` lists pending human holds. A hold past
+  `expires_at` is the expiry sweep's input.
+- The admin run page renders the same derivation and the audit trail.
 
 **How to remediate.**
 
-1. The run holds on a human: `taskq flows resolve <hold_id> '<decision json>' --app myapp.workflows:app` (the typed door — a wrong payload is refused with the named error and the hold survives).
-2. A node failed: `taskq flows retry <run_id> <node>` (the ledger is kept; neither count resets, so a transient node whose ladder ran out gets one more body attempt and its first crash is terminal; the blocked closure re-opens).
-3. A join waiting on the fence's record (`failed_parent`): retry the failed parent — `taskq flows retry <run_id> <node>` re-opens a `failed` root (`running`) and re-stamps its `'failed_parent'` closure back to `'join'` on the non-terminal rows. The same retry re-arms every `'flow_dead'`-fenced CHAIN BARRIER of the run (a barrier is outside any branch's descendant closure, so a closure-only re-arm would leave it fenced with a marker no settle seat recognises and wedge the run). The re-stamped row is join-wait again (`deps_pending > 0`), so it still derives `state="blocked"` — the series clears when the retried parent completes and the rederive resolves the join, **not** when the retry returns. The join fires only if every parent-edge resolved; if the earlier fail-closed cascade cancelled a peer, the rederive instead terminalizes the unreachable join with `CancelledByCancelledParent`. A parent that ended `crashed` or `abandoned` is NOT re-armable (`taskq flows retry` re-opens `status='failed'` rows only), and a cancelled root refuses retry: re-run the work under a new `run_key`. Debris shapes with no shipped CLI verb that clears them: an `'orphan_parent'` join (the parent never existed — fix the definition and start a new run), a `'flow_dead'` ordinary join on a terminal or live root (outside the retried branch and not a barrier), and any `'failed_parent'` join on a run you will not retry. Those retained `pending` rows keep both `state="blocked"` and the prune root-hold active until they are terminalised directly (a hand `UPDATE` restoring or clearing the stamp); `taskq flows status <run_id>` reports such a row truthfully as a stale `flow_dead` fence when the root is not terminal. A `'flow_dead'` row that waits on a chain barrier is NOT debris while that barrier's failed owner is still retryable — including on a live root: retrying an unrelated failed branch reopens the root to `running` and leaves the barrier `failed_parent`-fenced, but retrying the barrier's own failed chain step re-arms it and returns the consumer to its join wait, and `taskq flows status <run_id>` prescribes exactly that retry. The same gap is noted in `docs/guides/maintenance-sweeps.md`.
-4. The run should never finish: `taskq flows cancel <run_id> --reason ...` (the cascade resolves the held signals in the same snapshot; the audit row carries the reason). The cancel terminalises pending nodes only while the run root is still non-terminal — on an already-terminal root it is an idempotent no-op and does NOT clear a retained `pending` fenced join.
+1. The run holds on a human: `taskq flows resolve <hold_id> '<decision json>'
+   --app myapp.workflows:app`. A wrong payload is refused and the hold
+   survives.
+2. A node failed: `taskq flows retry <run_id> <node>`. The ledger is kept,
+   neither count resets, and the blocked closure re-opens.
+3. A join waiting on a failed parent: retry the parent with `taskq flows retry
+   <run_id> <node>`. That re-opens a failed root and re-stamps its
+   `failed_parent` closure back to `join` on non-terminal rows. It also reopens
+   every `flow_dead`-fenced chain barrier of the run. The re-stamped row is a
+   join wait again, so the series clears when the retried parent completes and
+   the re-derive resolves the join, not when the retry returns. A parent that
+   ended `crashed` or `abandoned` cannot be retried, and a cancelled root
+   refuses retry: re-run under a new `run_key`. An `orphan_parent` join, a
+   `flow_dead` ordinary join on a terminal or live root, and a `failed_parent`
+   join on a run you will not retry have no shipped CLI verb; those retained
+   pending rows keep the alert and the prune root-hold active until
+   terminalised directly.
+4. The run should never finish: `taskq flows cancel <run_id> --reason ...`.
+   The cascade resolves held signals in the same snapshot and records the
+   reason. A cancel only terminalises pending nodes while the root is
+   non-terminal; on a terminal root it is an idempotent no-op.
 
-**The hold-expiry face** (a resolved-loud `expired` under the same alert's held arm): the signals' expiry sweep resolved hold rows past their deadline — a human did not answer in the gate's window, and the gate's `on_timeout` policy took over (`fail` → the node fails through the ladder; the sweep-enforced cap). Confirm with `taskq flows holds <run_id>` (the pending set) vs the run's `wf_signals` rows with `status='expired'`; the node panel's attempt ledger shows the expiry's terminal. Remediate by re-running the node (`taskq flows retry <run_id> <node>`) — the re-run registers a NEW hold (a NEW epoch; the stale payload cannot answer it — the epoch is the fence). If the deadline was too tight for the humans, declare a longer `timeout_s=` at the gate (or accept the W1 warning and wait forever — deliberately, with the warning read).
+**The hold-expiry face.** The expiry sweep resolves hold rows past their
+deadline and applies the gate's `on_timeout` policy. Confirm with `taskq flows
+holds <run_id>` against `wf_signals` rows with `status='expired'`. Re-run the
+node with `taskq flows retry <run_id> <node>`; the re-run registers a new hold
+with a new epoch, so the stale payload cannot answer it. If the deadline was
+too tight, declare a longer `timeout_s=` at the gate.
 
-Nothing is lost by waiting: a held run's budget is PAUSED (the hold counts for nothing on wake), and the rows are the truth — the driver picks the work up when the resolve lands.
-
----
+Nothing is lost by waiting. A held run's budget is paused, and the rows are the
+truth.
 
 ## TaskQWorkflowChainBarrierStalled
 
-**What fired.** `taskq_workflows_oldest_armed_barrier_age_seconds > 3600 and taskq_workflows_chain_barriers_armed > 0` for 10 minutes: at least one chain barrier has stayed ARMED for over an hour. An armed barrier waits on REAL work — its chain source finishing its emission pages, and every emitted record's chain branch reaching a terminal state — so an hour of that means either the source stopped emitting or a chain branch is stuck mid-ladder. Both operands are fleet-level and label-free: the armed COUNT and the age of the single OLDEST armed barrier, sampled on every worker (`src/taskq/worker/_leader_sweeps.py`). That is why this rule exists beside [TaskQWorkflowBlockedStuck](#taskqworkflowblockedstuck): the node gauge aggregates per declared workflow, so one healthy sibling run's completions cannot mask a single stalled barrier here.
+**What fired.** `taskq_workflows_oldest_armed_barrier_age_seconds > 3600 and
+taskq_workflows_chain_barriers_armed > 0` for 10 minutes. At least one chain
+barrier has stayed in the waiting state for over an hour. A waiting barrier waits on real work:
+its chain source finishing its emission pages, and every emitted record's chain
+branch reaching a terminal state. An hour means the source stopped emitting or
+a chain branch is stuck mid-ladder.
+
+Both operands are fleet-level and label-free: the waiting count and the age of
+the oldest waiting barrier, sampled on every worker. This rule exists beside
+[TaskQWorkflowBlockedStuck](#taskqworkflowblockedstuck) because the node gauge
+aggregates per declared workflow, so one healthy sibling run cannot mask a
+single stalled barrier here.
 
 **How to confirm.**
 
-- Metric: `taskq.workflows.chain_barriers_armed` and `taskq.workflows.oldest_armed_barrier_age_seconds`, read together. A deep-but-moving chain and a single stuck barrier look the same in the age gauge alone — a healthy long-running streaming import keeps climbing while it stays armed. The fault is a rising age beside an armed count that never falls **and** a run whose other states stopped moving.
-- SQL: the armed barriers and the chain they wait on:
+- The waiting count and oldest age together. A deep but moving chain and a stuck
+  barrier look the same in the age gauge alone; a healthy long streaming import
+  keeps climbing while it waits. The fault is a rising age beside a
+  waiting count that never falls, plus a run whose other states stopped moving.
+- The waiting barriers and their chains:
 
   ```sql
   SELECT id, step_key, created_at,
@@ -1187,282 +1708,207 @@ Nothing is lost by waiting: a held run's budget is PAUSED (the hold counts for n
   ORDER BY created_at;
   ```
 
-  Then read the barrier's source row and its emitted chain rows (`taskq flows status <run_id>` does both, and names what each row is waiting on). Rows still reaching `succeeded` between two checks are a chain that is draining, not a stall.
-- Confirm the sampler itself is alive: an absent `taskq.workflows.chain_barriers_armed` is a FAILED sample (the series never reports a healthy-looking zero on failure), and those failures count on `taskq_maintenance_leader_sweep_timeouts_total{sweep_name="chain_barriers"}`.
+  Then read the source row and its emitted chain rows (`taskq flows status
+  <run_id>` does both). Rows still reaching `succeeded` between checks mean the
+  chain is draining.
+- An absent `taskq_workflows_chain_barriers_armed` is a failed sample, not a
+  healthy zero. Those failures count on
+  `taskq_maintenance_leader_sweep_timeouts_total{sweep_name="chain_barriers"}`.
 
-**What not to do.** Do not cancel the run because the barrier is old — cancel resolves a live source's remaining work and the run converges to `cancelled`. Do not retry a chain row that has not failed: `taskq flows retry` re-opens `status='failed'` rows only.
+**What not to do.** Do not cancel a run because its barrier is old. Cancel
+resolves the live source's remaining work and the run converges to cancelled.
+Do not retry a chain row that has not failed; `taskq flows retry` re-opens
+`status='failed'` rows only.
 
 **How to remediate.**
 
-1. A chain branch failed and the barrier is `'failed_parent'`-fenced: `taskq flows retry <run_id> <the step named by metadata.failed_step>`. The retry re-arms the barrier and returns its consumer to join wait; the run then drains or terminalises per the fail-closed rules.
-2. The source stopped emitting (its row is `running` under a dead lease, or the emitting process died): follow [A workflow run's mid-run hard crash](#a-workflow-runs-mid-run-hard-crash-the-operators-page) — reclaim re-pends the killed attempt.
-3. A chain row is stuck mid-ladder: `taskq flows status <run_id>` names its claim headroom (`attempt` vs `max_attempts`). Let the ladder run out (it terminalises `failed`), then step 1.
-4. The chain is genuinely long and healthy: raise the rule's 3600 s threshold in your own copy. Age alone cannot distinguish a healthy multi-hour chain from a stalled one, which is why this page asks you to confirm first.
-
----
+1. A chain branch failed and the barrier is `failed_parent`-fenced: `taskq
+   flows retry <run_id> <the step named by metadata.failed_step>`. That restores
+   the barrier and returns its consumer to join wait.
+2. The source stopped emitting (its row is running under a dead lease, or the
+   emitting process died): follow [A workflow run's mid-run hard
+   crash](#a-workflow-runs-mid-run-hard-crash-the-operators-page); reclaim
+   re-pends the killed attempt.
+3. A chain row is stuck mid-ladder: `taskq flows status <run_id>` names its
+   claim headroom. Let the ladder run out, then step 1.
+4. The chain is genuinely long and healthy: raise the rule's 3600 s threshold
+   in your own copy.
 
 ## A workflow run's mid-run hard crash (the operator's page)
 
-The executing process died mid-attempt (SIGKILL, OOM, the box went
-away). The run's rows stay `running` with a lock lease owned by a dead
-worker. THIS is the runbook the guides' resume sections assume; work
-top to bottom.
+The executing process died mid-attempt (SIGKILL, OOM, the machine went away).
+The run's rows stay running with a lease owned by a dead worker. Work through
+this page top to bottom.
 
-1. **Do NOT re-drive in-process and wait.** `FlowRunner.drive(flow_id,
-   execute=True)` on a fresh runner runs NO lock-reclaim sweep — it
-   ticks to its `max_ticks` budget (~110 s at the 5000-tick default),
-   returns the string `"max_ticks"` (a bounded give-up, not a status —
-   CHECK the return), and changes nothing. The in-process driver is the
-   dev-loop door for LIVE runs, not a recovery tool.
-2. **The reclaim is the WORKER-hosted sweep's job, and it costs the
-   lease arithmetic.** The maintenance leader's expired-lock sweep
-   waits out the dead claim's lock lease (`TASKQ_LOCK_LEASE`, 60 s at
-   the default) plus the sweep cadence and the failed-beat cascade
-   margin the lease must cover. MEASURED WALL: ~2 minutes from the
-   kill to the killed child re-pending (122 s for a 40-site fan at the
-   defaults) — a "stuck" run for the first two minutes after a crash
-   is the mechanism working, not wedged. Confirm takeover: the
-   `maintenance_leader` row names a LIVE worker, then the expired
-   sweep's counters move.
-3. **What the reclaim does with the killed child**: the row re-pends
-   (`running→scheduled→pending`) while retry budget remains — the
-   next claim advances `attempt` (the body-failure ladder is untouched), the ledger's idempotency absorbs any
-   partially-written effects of the killed attempt (safe by the step
-   ledger). Budget exhausted (`attempt >= max_attempts`) → the row
-   terminalizes `crashed` (the FAILED class — see the workflow guide's
-   collect-contract note for what a crash-class child means to a
-   `collect` join).
-4. **Resume through the fleet door**: `drive(flow_id, execute=False)`
-   on a runner (the orchestration-only drive — the tick runs the sweep
-   arms, the fleet's workers execute the re-pended work), or keep a
-   worker running; the re-pended rows dispatch like any work.
-   The kill-retry cycle is bounded by the child's claim counter
-   (`attempt < max_attempts` on a transient step), not by its body-failure ladder
-   ([retries.md §12](retries.md#12-crash-vs-shutdown-what-happens-to-the-attempt-count))
-   — budget `max_attempts=` for the crashes you expect, knowing the same
-   setting also sizes the ladder.
-5. **The manual verbs refuse live rows**: `taskq flows
-   retry <run_id> <node>` re-opens `status='failed'` rows only — a live row
-   and any other terminal (`cancelled`, `succeeded`, `crashed`,
-   `abandoned`) is refused with "nothing re-opened: node … is not a
-   re-armable terminal … , unknown to run …, or is the run's own root", and
-   `taskq job retry` refuses a running job — retrying a live row would
-   double-run it — and refuses any workflow graph node or `__flow__` root
-   outright (`WorkflowRetryRequiredError`; the flows retry verb is for the
-   terminal-failed child described below, not every terminal state). A
-   `running` row under a dead lease is
-   step 2's patient, not a retry target. A terminal-FAILED child (the
-   ladder spent) is the retry verbs' customer; a `crashed`/`abandoned` one
-   is not (re-run under a new `run_key`).
-6. **When the re-drive is not wanted — cancel + re-issue**: `taskq
-   flows cancel <run_id> --reason ...` (the cascade resolves the live
-   rows in the same snapshot), then re-issue the run under a NEW
-   `run_key` (a terminal run's key is never re-used). The re-issue's
-   re-execution is absorbed by the workflow's idempotent design (the
-   step ledger replays `ctx.substep` records; idempotent upserts in
-   the bodies make data effects exact) — this is the scenario-proven path
-   when the fleet is down and the driver is your only instrument.
-
----
+1. **Do not re-drive in-process and wait.** `FlowRunner.drive(flow_id,
+   execute=True)` on a fresh runner runs no lock-reclaim sweep. It ticks to its
+   `max_ticks` budget, returns the string `"max_ticks"`, and changes nothing.
+   The in-process driver is a development tool for live runs, not a recovery
+   tool.
+2. **Reclaim belongs to the worker-hosted sweep.** The maintenance leader's
+   expired-lock sweep waits out the dead claim's lease (`TASKQ_LOCK_LEASE`,
+   60 s by default) plus the sweep cadence and the failed-beat cascade margin.
+   A run that looks stuck for the first two minutes after a crash is the
+   mechanism working. Confirm the new leader: the `maintenance_leader` row
+   names a live worker and the expired sweep's counters move.
+3. **What reclaim does with the killed child.** While retry budget remains, the
+   row re-pends (`running` to `scheduled` to `pending`), the next claim advances
+   `attempt`, and the ledger's idempotency absorbs any partially written effects.
+   If budget is exhausted (`attempt >= max_attempts`), the row terminalises
+   `crashed`.
+4. **Resume through the fleet.** Use `drive(flow_id, execute=False)` on a
+   runner (orchestration only; the fleet's workers execute the re-pended work),
+   or keep a worker running. The kill-retry cycle is bounded by the child's
+   claim counter, not its body-failure ladder, so budget `max_attempts=` for
+   the crashes you expect. See [Retries](retries.md).
+5. **Manual verbs refuse live rows.** `taskq flows retry <run_id> <node>`
+   re-opens `status='failed'` rows only; live rows and other terminals are
+   refused. `taskq job retry` refuses a running job and refuses any workflow
+   graph node or `__flow__` root outright. A running row under a dead lease is
+   step 2's patient, not a retry target. A terminal failed child is the retry
+   verb's customer; a crashed or abandoned one is not (re-run under a new
+   `run_key`).
+6. **When re-drive is not wanted, cancel and re-issue.** `taskq flows cancel
+   <run_id> --reason ...` resolves live rows in the same snapshot. Then
+   re-issue the run under a new `run_key`; a terminal run's key is never
+   reused. The step ledger replays recorded substeps, so re-execution is
+   absorbed when the workflow is idempotent.
 
 ## A schema change under a live fleet: the online `NOT NULL` pattern
 
-Not an alert: the runbook you reach for when a change to a hot TaskQ table
-(`jobs` first) needs a `NOT NULL` column while workers keep dispatching.
-`jobs` carries `fillfactor = 80` and two `BEFORE UPDATE OF status` triggers,
-and a claim round runs against it every dispatch interval, so a DDL that takes
-`AccessExclusiveLock` for a full table scan is a write outage — every enqueue,
-claim and terminal write queues behind it until the scan ends.
+This is the runbook for adding a `NOT NULL` column to a hot TaskQ table
+(`jobs` first) while workers keep dispatching. `jobs` uses `fillfactor = 80`
+and has two `BEFORE UPDATE OF status` triggers, and a claim round touches it
+every dispatch interval. A DDL that takes `AccessExclusiveLock` for a full
+table scan is a write outage.
 
-PostgreSQL 18 lets you separate "enforce it from now on" from "prove the
-rows already there satisfy it". Two statements, in this order:
+PostgreSQL 18 separates "enforce from now on" from "prove existing rows satisfy
+it". Run two statements in this order:
 
 ```sql
--- AFTER the backfill, enforce for subsequent writes, catalogue-only
--- (measured: AccessExclusiveLock, no scan).
+-- AFTER the backfill, enforce for later writes. Catalogue-only, no scan.
 ALTER TABLE taskq.jobs
   ADD CONSTRAINT jobs_tenant_id_nn NOT NULL tenant_id NOT VALID;
 
--- Prove the existing rows: reads and writes continue (measured:
--- ShareUpdateExclusiveLock — it conflicts with VACUUM and maintenance DDL, not DML).
+-- Prove existing rows. Reads and writes continue.
 ALTER TABLE taskq.jobs VALIDATE CONSTRAINT jobs_tenant_id_nn;
 ```
 
-Things that trip operators:
+What trips operators:
 
 - **`ALTER COLUMN ... SET NOT NULL NOT VALID` is a syntax error.** The
-  `NOT VALID` form exists only for `ADD CONSTRAINT ... NOT NULL col`.
-  A bare `SET NOT NULL` is the blocking version: `AccessExclusiveLock` plus a
-  full scan, held for as long as the table takes to walk.
+  `NOT VALID` form exists only for `ADD CONSTRAINT ... NOT NULL col`. A bare
+  `SET NOT NULL` takes `AccessExclusiveLock` and scans the table.
 - **Backfill before adding the constraint.** Deploy writers that populate the
-  column, add it (metadata-only — no rewrite without a `DEFAULT`), and backfill
-  in bounded batches while it is still nullable. Then add and validate the
-  constraint. `NOT VALID` skips the initial scan, not enforcement on later
-  writes: adding it early makes even an unrelated status update fail on every
-  row still waiting for its backfill (measured on live PG 18). Validating
-  before the backfill likewise fails with the offending rows, which is the
-  constraint doing its job.
-- **Hypertables propagate, chunk by chunk.** Measured on
-  `timescale/timescaledb:2.32.1-pg18`: the `NOT VALID` constraint lands on
-  every existing chunk, `VALIDATE CONSTRAINT` on the parent validates the
-  parent and all chunks, and chunks created afterwards inherit the validated
-  constraint. The validation walk still touches every chunk's rows, so run it
-  in a low-churn window; on a large `job_events` hypertable check the
-  retention floor first — validating chunks the retention job is about to drop
-  is wasted work.
-- **Check the verdict, do not assume it.** `pg_constraint` reports
-  `convalidated = true` per relation (parent and, on a hypertable, each
-  chunk). A `false` on any chunk means that chunk's rows have not been proven
-  and the constraint is still only forward-enforcing.
+  column, add the column (metadata-only without a `DEFAULT`), backfill in
+  bounded batches while it is nullable, then add and validate the constraint.
+  `NOT VALID` skips the initial scan, not enforcement: adding it early makes
+  unrelated status updates fail on rows still awaiting backfill.
+- **Hypertables propagate chunk by chunk.** On TimescaleDB, `NOT VALID` lands
+  on every existing chunk, and `VALIDATE CONSTRAINT` on the parent validates
+  the parent and all chunks. Run the validation in a low-churn window, and on a
+  large `job_events` hypertable skip chunks the retention job is about to drop.
+- **Check the verdict.** `pg_constraint` reports `convalidated = true` per
+  relation (parent and, on a hypertable, each chunk). A `false` on any chunk
+  means that chunk's rows are not proven.
 - **Watch the table afterwards.** `taskq doctor`'s hot-table health line
-  reports the new-page-update ratio: an added column that no longer fits the
-  page's free space shows up there as a jump, and the fix is the fillfactor
-  conversation in [ops.md](ops.md#database-performance-knobs), not another
-  DDL round.
-
----
+  reports the new-page-update ratio. An added column that no longer fits the
+  page's free space shows up as a jump; see
+  [Database performance knobs](ops.md#database-performance-knobs).
 
 ## Repacking a bloated hot table on PG 19: `REPACK (CONCURRENTLY)`
 
-Not an alert: the DBA operation you reach for when `jobs` (or an archive table) has
-inherited bloat a lowered `fillfactor` cannot recover — the repair `VACUUM FULL` used to
-own, at lock severities a live fleet cannot afford. PostgreSQL 19 ships
-`REPACK (CONCURRENTLY)` as a server command. TaskQ deliberately ships **no CLI wrapper**
-for it: this is a run-in-`psql` maintenance operation with sharp edges, not a fleet
-verb, and the version gate is the server's, not TaskQ's.
+This is the DBA operation for inherited bloat on `jobs` or an archive table
+that a lowered `fillfactor` cannot recover. PostgreSQL 19 ships
+`REPACK (CONCURRENTLY)` as a server command. TaskQ ships no CLI wrapper for
+it. Run it in `psql`; the version gate is the server's.
 
-!!! warning "`REPACK (CONCURRENTLY)` is NOT MVCC-safe — this is the headline"
-    A transaction using a snapshot taken before repacking started reads the table as
-    **empty** after the repack commits. The rewrite swaps the relation, and the old
-    snapshot has no valid view of the new one. Concretely: a long-running admin query,
-    an open `psql` session, a repeatable-read read replica transaction — anything whose
-    snapshot predates the repack's start — sees zero rows from the repacked table once the
-    repack commits, not the old rows. Plan around it: no long-lived transaction may
-    span the repack on a table anyone reads concurrently. This is the property that
-    makes it unsuitable to ever run automatically from a job runner.
-
-The operation and its preconditions on PostgreSQL 19:
+!!! warning "`REPACK (CONCURRENTLY)` is not MVCC-safe"
+    A transaction using a snapshot taken before the repack started reads the
+    table as empty after the repack commits. That includes a long-running admin
+    query, an open `psql` session, and a repeatable-read replica transaction.
+    No long-lived transaction may span the repack on a table anyone reads
+    concurrently. This is why it must never run automatically from a job
+    runner.
 
 ```sql
--- Set a lock budget FIRST: the command takes short locks repeatedly, and an
--- unbounded wait on a hot table queues every enqueue behind it.
+-- Set a lock budget first: an unbounded wait on a hot table queues every
+-- enqueue behind it.
 SET lock_timeout = '5s';
 
--- Name the table. ALWAYS. (See the bare-REPACK warning below.)
+-- Always name the table.
 REPACK (CONCURRENTLY) taskq.jobs;
 ```
 
 What refuses, and what to do instead:
 
-- **Bare `REPACK` with no table name and no option.** The bare form rewrites **every**
-  table and materialized view in the current database on which the role has `MAINTAIN`,
-  holding `ACCESS EXCLUSIVE` on each for the whole non-concurrent rewrite. Never run it
-  against a live database; always name the table (the syntax above).
-- **TimescaleDB hypertables.** `REPACK (CONCURRENTLY)` does not accept a hypertable parent — it is a
-  rewrite of one storage relation, and a hypertable is many chunks. Repack per chunk
-  (each chunk is a plain table) or rely on the columnstore compression + retention
-  drop cycle TaskQ's hypertable mode arms instead (see [timescaledb.md](timescaledb.md)).
-- **Partitioned tables.** `CONCURRENTLY` refuses the partitioned parent; repack each
-  leaf partition individually (each named explicitly). Non-concurrent `REPACK` on a
-  parent instead recurses through its partitions, with the corresponding locking cost.
-- **Execution context and replica identity.** `REPACK (CONCURRENTLY)` cannot run inside
-  a transaction block. Keep the statements above in autocommit `psql`, and name a table
-  with a primary key or index-based replica identity: without one, concurrent repack
-  refuses the table because it cannot capture and apply concurrent changes safely.
-- **Invalid indexes.** Any `INVALID` index on the table aborts the repack. Drop it or
-  `REINDEX` it first — run `taskq migrate status` (which inspects and lists any `INVALID`
-  indexes or checksum drift in the schema up front, exiting non-zero (`1`) when any
-  blocking condition is present) or check `pg_index.indisvalid` for the table before you
-  start (`taskq migrate up` also inspects and clears `INVALID` debris automatically before
-  rebuilding a concurrent index target, and its failure report lists any remaining
-  `INVALID` indexes after a failed no-transaction migration).
-- **Privileges.** The command requires the `MAINTAIN` privilege on the table — not
-  merely the connection role's write grants. A migration/automation role without it
-  fails at the start, not mid-rewrite.
-- **`lock_timeout`.** Set one (as above) for every repack against a live fleet: the
-  command's brief locks must queue behind nothing, and an unbounded wait on the hot
-  `jobs` table is a self-inflicted write outage — the same hazard the
-  [online `NOT NULL` runbook](#a-schema-change-under-a-live-fleet-the-online-not-null-pattern)
-  guards against.
-- **A busy table can fail the run late.** The concurrent form can fail *after* most of
-  the work is done: DDL another transaction runs on the same table during the repack
-  fails it, and so does crossing roughly 104 million rows updated or deleted while it
-  runs. `taskq.jobs` is exactly that table on a live fleet — repack it in a low-churn
-  window, keep deploys out of that window (a pre-deploy `taskq migrate up` is DDL on
-  these same tables), and watch `SELECT * FROM pg_stat_progress_repack;` instead of
-  guessing how far along it is.
-- **A free repack replication slot.** `CONCURRENTLY` captures the changes that land
-  while it runs and refuses when `max_repack_replication_slots` (default 5, set at
-  server start) has no slot free for it — the shape a server whose slots are already
-  committed to replicas or CDC meets.
-- **Disk for the copy.** `REPACK` writes a full copy of the table and every index before
-  the swap, plus the captured concurrent changes for `CONCURRENTLY`, so the host needs
-  free space at least equal to the table plus its indexes. On a managed volume that is
-  an autoscaling event or a failed repack, not a shrug.
+- **Bare `REPACK` with no table and no option.** It rewrites every table and
+  materialized view the role can maintain, holding `ACCESS EXCLUSIVE` on each.
+  Never run it against a live database.
+- **TimescaleDB hypertables.** The concurrent form refuses a hypertable parent.
+  Repack each chunk (a plain table), or use the columnstore compression and
+  retention drop cycle from [TimescaleDB](timescaledb.md).
+- **Partitioned tables.** `CONCURRENTLY` refuses the parent. Repack each leaf
+  partition individually.
+- **Execution context and replica identity.** It cannot run inside a
+  transaction block. Name a table with a primary key or index-based replica
+  identity, or the concurrent form refuses it.
+- **Invalid indexes.** Any `INVALID` index aborts the repack. Run `taskq
+  migrate status` (which lists invalid indexes and checksum drift) or check
+  `pg_index.indisvalid` first.
+- **Privileges.** The role needs `MAINTAIN` on the table.
+- **`lock_timeout`.** Set one for every repack against a live fleet, as above.
+- **Late failures on a busy table.** DDL from another transaction during the
+  repack fails it, and so does crossing roughly 104 million rows updated or
+  deleted while it runs. `taskq.jobs` is that table on a live fleet. Repack in
+  a low-churn window, keep deploys out, and watch
+  `SELECT * FROM pg_stat_progress_repack;`.
+- **A free repack replication slot.** The concurrent form refuses when
+  `max_repack_replication_slots` has none free.
+- **Disk for the copy.** Budget free space at least equal to the table plus
+  its indexes.
 
-Afterwards, re-check `taskq doctor`'s hot-table health line: the new-page-update ratio
-should drop as updates land in realigned pages.
-
----
+Afterwards, re-check `taskq doctor`'s hot-table health line. The
+new-page-update ratio should drop.
 
 ## Read-your-writes on a read replica: PG 19 `WAIT FOR LSN`
 
-Not an alert: the pattern for teams adding read replicas to a TaskQ database and
-needing a read-after-write guarantee across the replication hop. PostgreSQL 19 ships
-the top-level `WAIT FOR LSN` command for the standby. TaskQ ships **no wrapper and no
-HTTP LSN-routing service** for this — it is session-level `psql`/driver discipline,
-run by the application that needs the guarantee.
-
-The pattern on PostgreSQL 19:
+This is the pattern for teams that add read replicas to a TaskQ database and
+need read-after-write across the replication hop. PostgreSQL 19 ships
+`WAIT FOR LSN`. TaskQ ships no wrapper and no HTTP LSN routing; it is session
+discipline in the application that needs the guarantee.
 
 ```sql
 -- 1. On the PRIMARY, after the commit you must read, capture the insert LSN:
 SELECT pg_current_wal_insert_lsn();
 
--- 2. On the REPLICA, BEFORE opening the read's own snapshot (before any
---    statement that takes a snapshot or a lock on that session):
+-- 2. On the REPLICA, before opening the read's own snapshot:
 WAIT FOR LSN '0/1B2C3D4E' WITH (TIMEOUT '5000ms', NO_THROW);
 -- Read only when the returned status is 'success'.
 ```
 
-The details that bite:
+Details that bite:
 
-- **Execute it pre-snapshot, pre-lock.** `WAIT` must be a top-level command, not a
-  function, procedure or `DO` body. Run it outside a transaction or as the first
-  statement of one, before the reading transaction acquires a snapshot or any lock.
-  In driver terms that is a fresh autocommit connection, or `BEGIN; WAIT ...;` followed
-  by the reads — never a wait after the read's snapshot already exists.
-- **`NO_THROW` returns a status string.** The possible results are `success`, `timeout`,
-  and `"not in recovery"` — with spaces in the last value, not an underscored
-  identifier and not `NULL`. Require `success` before reading; a primary returns `not
-  in recovery`, and a timeout returns `timeout`. Without `NO_THROW`, those two
-  unsuccessful outcomes raise instead, which is the safer default when the caller has
-  no explicit status-handling branch. `NO_THROW` changes only how those two outcomes are
-  reported: a malformed LSN, an unrecognised option, or a wait issued while the session
-  already holds a lock still raises, so a caller's error handling cannot treat the
-  command as exception-free.
-- **Timeouts below 1 ms silently become forever.** A timeout value `<= 0.5 ms` rounds
-  to `0`, and `0` means **wait indefinitely** — a lost replication stream then hangs
-  the caller instead of failing. Use `>= 1` ms, and treat a small timeout as the
-  fail-closed choice: the caller retries or serves stale, bounded.
-- **Timeline switches are the edge.** `WAIT` compares only the numeric LSN; it has no
-  notion of which timeline produced it. A promotion returns `not in recovery` (or raises
-  without `NO_THROW`), while a standby following an upstream timeline switch can report
-  `success` once its numeric position passes the target regardless of timeline. After a
-  failover, re-capture the LSN from the promoted primary and validate the expected
-  timeline where that distinction matters — never assume an old-timeline target proves
-  the new timeline contains your write.
+- **Run it before a snapshot or lock.** `WAIT` is a top-level command, not a
+  function or `DO` body. Run it outside a transaction or as the first statement
+  of one, before the reading transaction acquires a snapshot or lock.
+- **`NO_THROW` returns a status string.** Possible results are `success`,
+  `timeout`, and `not in recovery` (with spaces). Require `success`. Without
+  `NO_THROW`, the unsuccessful outcomes raise.
+- **Timeouts below 1 ms become forever.** A value of 0.5 ms or less rounds to
+  0, and 0 means wait indefinitely. Use at least 1 ms.
+- **Timeline switches are the edge.** `WAIT` compares only the numeric LSN. A
+  standby following an upstream timeline switch can report `success` once its
+  numeric position passes the target. After a failover, re-capture the LSN from
+  the promoted primary and validate the expected timeline.
 
-TaskQ's own reads (the admin UI, insights) run against the primary DSNs you
-configure; TaskQ never reads a replica. This runbook exists for applications that
-put their own read path on a replica alongside TaskQ's tables.
-
----
+TaskQ's own reads run against the primary DSNs you configure. This runbook is
+for applications that put their own read path on a replica alongside TaskQ's
+tables.
 
 ## Related documentation
 
-- [Observability](observability.md): the metrics these alerts evaluate,
-  including the sweep sample-population rule.
-- [Configuration](configuration.md): `TASKQ_EVENT_WRITER_*`,
-  `TASKQ_SWEEP_*` and `TASKQ_CRON_TICK_LIMIT` knobs referenced above.
-- [Troubleshooting](troubleshooting.md): symptom-first diagnosis paths.
+- [Observability](observability.md): the metrics these alerts evaluate.
+- [Configuration](configuration.md): the sweep, writer, and cron settings
+  referenced above.
+- [Troubleshooting](troubleshooting.md): symptom-first diagnosis.

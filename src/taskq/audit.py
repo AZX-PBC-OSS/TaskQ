@@ -125,7 +125,7 @@ logger = structlog.get_logger("taskq.web.admin.audit")
 # line. A log line is not alertable, and the window it reports can persist
 # indefinitely (a wedged pool, an unmigrated schema), so the compensating
 # control for warn-mode is an alert on a nonzero rate of this counter.
-# Doc: docs/guides/admin-ui.md, "When the audit record itself fails".
+# Doc: docs/guides/admin-ui.md, "Audit trail".
 _record_failed_counter: Counter = get_meter().create_counter(
     name="taskq.admin.audit.record_failed",
     description=(

@@ -1,8 +1,10 @@
-# Connections (BYO / Factories)
+# Connections (bring your own)
 
-Connection hook points: `WorkerConnections` per-role overrides and the
-`PoolFactory` / `ConnFactory` / `RedisFactory` type aliases. See the
-[Managed Identities & BYO Connections guide](../guides/managed-identities.md)
-for the ownership model and deployment patterns.
+Connection hook points for embedders: `WorkerConnections` per-role overrides
+and the `PoolFactory`, `ConnFactory`, and `RedisFactory` type aliases.
+
+The [Managed identities and BYO connections
+guide](../guides/managed-identities.md) covers the ownership rules: TaskQ
+never closes a resource you pass in.
 
 ::: taskq.connections

@@ -1,10 +1,10 @@
 """Pins: the documented "mounted automatically" claim for the Prometheus
 metrics endpoint covers the DATA, not just the route.
 
-``docs/guides/admin-ui.md`` §"Health routes" says:
+``docs/guides/admin-ui.md`` ("Health routes") says:
 
-    "The Prometheus metrics endpoint is mounted automatically when
-    taskq[prometheus] is installed."
+    "The metrics endpoint is mounted automatically when the extra is
+    installed"
 
 An adopter reads that, installs ``taskq-py[prometheus]``, runs
 ``taskq ui serve`` exactly as the guide shows, points Prometheus at
@@ -49,8 +49,8 @@ def test_metrics_endpoint_should_serve_taskq_series_under_documented_setup() -> 
     no-extra-steps setup, the mounted endpoint serves the ``taskq_*`` /
     ``messaging_*`` series the shipped rules.yaml depends on.
 
-    ``docs/guides/admin-ui.md`` ("Prometheus metrics endpoint is mounted
-    automatically when taskq[prometheus] is installed") and
+    ``docs/guides/admin-ui.md`` ("The metrics endpoint is mounted
+    automatically when the extra is installed") and
     ``docs/guides/observability.md``'s "Ready-made alert rules" section
     (which tells an operator to import ``rules.yaml`` "instead of writing
     from scratch") together promise a working scrape target once the

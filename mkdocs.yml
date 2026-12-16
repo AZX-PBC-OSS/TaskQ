@@ -92,49 +92,84 @@ markdown_extensions:
 
 nav:
   - Home: index.md
-  - Getting Started:
+  - Get Started:
       - Installation: getting-started/installation.md
       - Quick Start: getting-started/quick-start.md
       - Tutorial: guides/tutorial.md
+      - Comparing TaskQ: getting-started/comparing-taskq.md
   - Guides:
-      - Actors: guides/actors.md
-      - The Scenario Grounds: guides/scenario-grounds.md
-      - Jobs & Clients: guides/jobs-clients.md
-      - Workers: guides/workers.md
-      - Rate Limiting: guides/rate-limiting.md
-      - Retries: guides/retries.md
-      - Workflows (DAG Engine): guides/workflows.md
-      - Agent Fleets (LLM-gated): guides/agent-fleet.md
-      - Event Pipelines: guides/event-pipeline.md
-      - Lifecycle Events: guides/lifecycle-events.md
-      - Task Stacks: guides/task-stacks.md
-      - DocShelf (the Adoption Story): guides/docshelf.md
-      - Pattern Catalog: guides/patterns.md
-      - Cancellation: guides/cancellation.md
-      - Progress Tracking: guides/progress.md
-      - Workgroups: guides/workgroups.md
-      - Cron Scheduling: guides/cron.md
-      - Dependency Injection: guides/dependency-injection.md
-      - Observability: guides/observability.md
-      - Operational Insights (SQL): guides/insights.md
-      - Alert Runbooks: guides/runbooks.md
-      - Maintenance Sweeps: guides/maintenance-sweeps.md
-      - Testing: guides/testing.md
-      - FastAPI Integration: guides/fastapi.md
-      - Admin UI: guides/admin-ui.md
-      - SSO / SAML: guides/sso.md
-      - Configuration: guides/configuration.md
-      - Managed Identities & BYO Connections: guides/managed-identities.md
-      - CLI: guides/cli.md
-      - Troubleshooting: guides/troubleshooting.md
-      - Migrating Graph-Checkpoint Workflows: guides/migrating-graph-checkpoints.md
-      - The LedgerWatch Adoption Story: guides/ledgerwatch-adoption.md
-      - Upgrading: guides/upgrading.md
-      - The Production Checklist: guides/production-checklist.md
-      - Production Deployment: guides/deployment.md
-      - Scaling: guides/scaling.md
-      - Operations & Adoption: guides/ops.md
-      - TimescaleDB Hypertables (Optional): guides/timescaledb.md
+      - Core Concepts:
+          - Actors: guides/actors.md
+          - Jobs & Clients: guides/jobs-clients.md
+          - Batches: guides/jobs/batches.md
+          - Workers: guides/workers.md
+          - Workgroups: guides/workgroups.md
+          - Retries & Dead Letters: guides/retries.md
+          - Cancellation: guides/cancellation.md
+      - Scheduling & Control:
+          - Rate Limiting: guides/rate-limiting.md
+          - Cron Scheduling: guides/cron.md
+          - Dependency Injection: guides/dependency-injection.md
+          - Progress Tracking: guides/progress.md
+          - Lifecycle Events: guides/lifecycle-events.md
+      - Web & Tools:
+          - FastAPI Integration: guides/fastapi.md
+          - Admin UI: guides/admin-ui.md
+          - Embedding & Configuring Admin UI: guides/admin-ui/configuration-and-embedding.md
+          - SSO / SAML: guides/sso.md
+          - CLI: guides/cli.md
+      - Testing:
+          - Testing Guide: guides/testing.md
+          - Advanced Testing & Templates: guides/testing/advanced-testing.md
+          - The Scenario Grounds: guides/scenario-grounds.md
+  - Workflows:
+      - Fundamentals:
+          - Workflows Overview: guides/workflows.md
+          - Building Flows: guides/workflows/building-flows.md
+          - Human-in-the-Loop & Timers: guides/workflows/hitl-and-timers.md
+      - Production Workflows:
+          - Reliability & Admission: guides/workflows/reliability.md
+          - Running & Operations: guides/workflows/operations.md
+      - Patterns & Migrations:
+          - Pattern Catalog: guides/patterns.md
+          - Agent Fleets (LLM-gated): guides/agent-fleet.md
+          - Event Pipelines: guides/event-pipeline.md
+          - Task Stacks: guides/task-stacks.md
+          - Migrating Graph-Checkpoint Workflows: guides/migrating-graph-checkpoints.md
+          - DocShelf Adoption Story: guides/docshelf.md
+  - Operations:
+      - Deploying & Configuring:
+          - Production Checklist: guides/production-checklist.md
+          - Configuration: guides/configuration.md
+          - Configuration Reference: guides/configuration/reference.md
+          - Production Deployment: guides/deployment.md
+          - Managed Identities & BYO Connections: guides/managed-identities.md
+          - Scaling: guides/scaling.md
+      - Observability & Triage:
+          - Observability: guides/observability.md
+          - Operational Insights (SQL): guides/insights.md
+          - Alert Runbooks: guides/runbooks.md
+          - Maintenance Sweeps: guides/maintenance-sweeps.md
+          - Troubleshooting: guides/troubleshooting.md
+          - Operations Handbook: guides/ops.md
+          - TimescaleDB Hypertables: guides/timescaledb.md
+      - Upgrading:
+          - Upgrade Overview: guides/upgrading.md
+          - Migration Notes: guides/upgrading/migrations.md
+          - Breaking Changes: guides/upgrading/breaking-changes.md
+          - Behavior Changes: guides/upgrading/behavior-changes.md
+  - Examples:
+      - Overview: examples/index.md
+      - Developer Recipes: examples/developer-recipes.md
+      - Usage Patterns: examples/usage-patterns.md
+      - Operator Recipes: examples/operator-recipes.md
+      - Testing Patterns: examples/testing-patterns.md
+      - Doc-Ingest Pipeline: examples/doc-ingest.md
+      - LedgerWatch Adoption Story: guides/ledgerwatch-adoption.md
+  - Architecture:
+      - Overview: architecture.md
+      - Dispatch & Scheduling: architecture/dispatch-and-scheduling.md
+      - Reliability & Storage: architecture/reliability-and-storage.md
   - API Reference:
       - Package Overview: api-reference/taskq.md
       - Actor: api-reference/actor.md
@@ -157,17 +192,18 @@ nav:
       - AWS IAM RDS: api-reference/aws.md
       - HashiCorp Vault: api-reference/vault.md
       - CLI: api-reference/cli.md
-  - Architecture: architecture.md
-  - Examples:
-      - The Doc-Ingest Pipeline: examples/doc-ingest.md
-  - Changelog: changelog.md
+      - Changelog: changelog.md
 
 # Broken in-page anchors are a doc defect a reader hits by clicking, and MkDocs'
 # default level for them is ``info``, which ``--strict`` does not fail on. Raise
 # it to ``warn`` so the docs gate enforces the claim instead of asserting it.
+# A page present under ``docs/`` but missing from ``nav:`` likewise defaults to
+# ``info``, which would let a new page ship invisible; raise that too.
 validation:
   links:
     anchors: warn
+  nav:
+    omitted_files: warn
 
 extra:
   social:
