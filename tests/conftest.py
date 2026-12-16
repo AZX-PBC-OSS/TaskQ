@@ -444,6 +444,26 @@ def _reset_notify_module_globals() -> Iterator[None]:  # pyright: ignore[reportU
         _clear_registries()
 
 
+@pytest.fixture()
+def notify_parse_failed_count(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """Count increments of ``taskq.notify.payload_parse_failed`` for one test.
+
+    The counter is a module-level OTel instrument; rebinding it is cheaper
+    and more precise than standing up a meter reader per callback test, and
+    three notify suites assert the same drop contract.
+    """
+    import taskq.worker.notify as notify_mod
+
+    calls = [0]
+
+    class _CountingCounter:
+        def add(self, amount: int, **_attrs: object) -> None:
+            calls[0] += amount
+
+    monkeypatch.setattr(notify_mod, "_notify_payload_parse_failed_counter", _CountingCounter())
+    return calls
+
+
 @pytest.fixture(autouse=True)
 def _reset_warn_once_stamps() -> Iterator[None]:  # pyright: ignore[reportUnusedFunction]  # Why: autouse fixture consumed implicitly by the test runner; pyright does not track fixture usage.
     """Reset the log-once warning stamps around every test.

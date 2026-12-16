@@ -212,7 +212,8 @@ COPY_ENQUEUE_COLUMNS: Final[tuple[str, ...]] = tuple(
 # keeps tr_notify_job_insert, when (new.status = 'pending'), INSERT only
 # , from waking the fleet for rows the fixup then defers, the invariant
 # migration 01.00.14_01 documents. The wake for the rows the fixup makes
-# runnable is the fixup's own, issued once and only when it made any.
+# runnable is the fixup's own: one pg_notify per distinct queue it
+# flipped to pending, issued only when it made any row runnable.
 COPY_ENQUEUE_STATUS: Final[str] = "scheduled"
 
 # The fragments below (deadline messages, terminal-write fence, attempt
@@ -2186,9 +2187,10 @@ WHERE actor = ANY($1::text[])
             # above), which is what makes a NULL ("immediate") scheduled_at
             # safe on this path too.  An UPDATE never fires the INSERT trigger,
             # so the wake for the rows this statement makes runnable is its
-            # own: one pg_notify on $6 (the wake channel), issued only when at
-            # least one row landed 'pending', the notify folded into the write
-            # and gated on the row being due.
+            # own: one pg_notify per distinct queue that received a 'pending'
+            # row, on $6 (the wake channel). A batch spanning queues wakes each
+            # of them once and no worker outside them; a batch with no pending
+            # row notifies nothing.
             enqueue_batch_fast_fixup=f"""\
 WITH params AS (
     SELECT * FROM unnest(
@@ -2206,10 +2208,9 @@ fixed AS (
                                  ELSE clock_timestamp() + p.result_ttl END
     FROM params p
     WHERE j.id = p.id
-    RETURNING j.status
+    RETURNING j.status, j.queue
 )
-SELECT pg_notify($6, '')
-WHERE EXISTS (SELECT 1 FROM fixed WHERE status = 'pending')""",
+SELECT pg_notify($6, q) FROM (SELECT DISTINCT queue AS q FROM fixed WHERE status = 'pending') AS queues""",
             # ── Read SQL templates ─────────────────────────────────────
             get_job=f"""\
 SELECT * FROM "{s}".jobs WHERE id = $1""",

@@ -20,6 +20,7 @@ from unittest.mock import AsyncMock, Mock
 
 import asyncpg
 import pytest
+import structlog.testing
 from opentelemetry.metrics import CallbackOptions
 
 from taskq._json import dumps_str
@@ -46,6 +47,7 @@ from taskq.worker.notify import (
     _make_worker_events_callback,
     _NotifyEntry,
     _observe_connected,
+    _recover_notify_conn,
     _register_listener,
     _set_listener_connected,
     _unregister_listener,
@@ -392,8 +394,7 @@ class TestReconnectPath:
 
     async def test_reconnect_fetch_wakes_subscriber(self) -> None:
         """reconnect-fetch fires wake callback and wakes a subscriber
-        registered before the reconnect.
-        """
+        registered before the reconnect."""
         deps = _make_mock_deps()
         backend = _make_backend()
         channels = _make_channels(backend)
@@ -423,13 +424,128 @@ class TestReconnectPath:
                     await _health_check_loop(deps, backend, shutdown, channels)
 
                 task = asyncio.create_task(_runner())
-                await asyncio.sleep(0.1)
+                try:
+                    # Both facts are asserted by one poll: the backfill runs
+                    # after the swap, and a fixed sleep raced both under load.
+                    await wait_for_condition(
+                        lambda: deps.notify_conn is new_conn and subscriber_event.is_set(),
+                        description=(
+                            "the reconnect to swap the notify connection and wake the subscriber"
+                        ),
+                    )
+                finally:
+                    shutdown.set()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
 
+                assert subscriber_event.is_set(), "reconnect-fetch should have set subscriber event"
+
+    @pytest.mark.parametrize(
+        "unlisten_error",
+        [
+            asyncpg.InterfaceError("connection interface closed"),
+            asyncpg.ConnectionDoesNotExistError("connection lost"),
+            asyncpg.AdminShutdownError("server shutting down"),
+            asyncpg.InternalClientError("protocol desynced"),
+            asyncpg.QueryCanceledError("canceling statement"),
+            TimeoutError("unlisten timed out"),
+            OSError("socket closed"),
+            RuntimeError("connection closed during reconnect"),
+            AttributeError("connection object closed"),
+        ],
+        ids=[
+            "interface",
+            "connection_does_not_exist",
+            "admin_shutdown",
+            "internal_client",
+            "query_canceled",
+            "timeout",
+            "os_error",
+            "runtime_error",
+            "attribute_error",
+        ],
+    )
+    async def test_dead_connection_unlisten_errors_do_not_block_recovery(
+        self, unlisten_error: BaseException
+    ) -> None:
+        """The dead conn's best-effort UNLISTEN may fail in the same ways the
+        shutdown unlisten does, and recovery must still reconnect.
+
+        While it reconnects the listener stays registered and publishes
+        itself as disconnected, so the gauge never reports a listener whose
+        channels are gone.
+        """
+        deps = _make_mock_deps()
+        backend = _make_backend()
+        shutdown = asyncio.Event()
+
+        old_conn = deps.notify_conn
+        old_conn.execute = AsyncMock(
+            side_effect=asyncpg.PostgresConnectionError("simulated failure")
+        )
+        old_conn.remove_listener = AsyncMock(side_effect=unlisten_error)
+
+        new_conn = _mock_conn()
+        new_conn.execute = AsyncMock()
+        observed_while_reconnecting: list[tuple[bool, bool]] = []
+
+        async def fake_factory() -> Mock:
+            observed_while_reconnecting.append(
+                (backend in _active_listeners, _connected_lookup.get(backend) is True)
+            )
+            return new_conn
+
+        deps.notify_conn_factory = fake_factory
+
+        import taskq.worker.notify as notify_mod
+
+        with pytest.MonkeyPatch().context() as monkeypatch:
+            monkeypatch.setattr(notify_mod, "logger", Mock())
+
+            task = asyncio.create_task(notify_listener_loop(deps, backend, shutdown, _WORKER_ID))
+            try:
+                await wait_for_condition(
+                    lambda: deps.notify_conn is new_conn and _connected_lookup.get(backend) is True,
+                    description="the recovery path to reconnect past the unlisten failure",
+                )
+            finally:
                 shutdown.set()
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
 
-                assert subscriber_event.is_set(), "reconnect-fetch should have set subscriber event"
+        assert observed_while_reconnecting == [(True, False)], (
+            "recovery must keep the listener registered and publish it as disconnected"
+        )
+        assert new_conn.add_listener.call_count == 6
+
+    @pytest.mark.parametrize(
+        "error",
+        [ValueError("teardown bug"), asyncio.CancelledError()],
+        ids=["unexpected_error", "cancellation"],
+    )
+    async def test_recovery_unlisten_propagates_cancellation_and_unexpected_errors(
+        self, error: BaseException
+    ) -> None:
+        """Recovery suppresses dead-connection failures, not control flow or bugs."""
+        deps = _make_mock_deps()
+        backend = _make_backend()
+        shutdown = asyncio.Event()
+        channels = _make_channels(backend)
+        conn = deps.notify_conn
+        conn.remove_listener = AsyncMock(side_effect=error)
+
+        with pytest.raises(type(error)):
+            await _recover_notify_conn(
+                deps,
+                backend,
+                shutdown,
+                channels,
+                conn,
+                asyncpg.PostgresConnectionError("health check failed"),
+            )
+
+        conn.close.assert_not_called()
+        assert deps.notify_conn is conn
 
 
 # ---- Shutdown path ------------------------------------------------------------------------------------------
@@ -833,24 +949,77 @@ class TestConcurrentGaugeReader:
 
 
 class TestShutdownTeardownRace:
-    async def test_shutdown_teardown_survives_mid_reconnect_race(self) -> None:
-        """try/except guard in notify_listener_loop's finally handles
-        remove_listener raising AttributeError during mid-reconnect race.
+    @pytest.mark.parametrize(
+        "teardown_error",
+        [
+            asyncpg.InterfaceError("connection interface closed"),
+            asyncpg.ConnectionDoesNotExistError("connection lost during unlisten"),
+            asyncpg.AdminShutdownError("server shutting down"),
+            asyncpg.InternalClientError("protocol desynced"),
+            asyncpg.QueryCanceledError("canceling statement due to user request"),
+            TimeoutError("unlisten timed out"),
+            OSError("socket closed"),
+            RuntimeError("concurrent modification"),
+            AttributeError("connection closed during reconnect"),
+        ],
+        ids=[
+            "interface",
+            "connection_does_not_exist",
+            "admin_shutdown",
+            "internal_client",
+            "query_canceled",
+            "timeout",
+            "os_error",
+            "runtime_error",
+            "attribute_error",
+        ],
+    )
+    async def test_dead_connection_unlisten_errors_are_suppressed_and_registries_clear(
+        self, teardown_error: BaseException
+    ) -> None:
+        """An expected teardown failure must not escape the listener's stop.
+
+        The unlisten runs on a conn being dropped, so the driver's
+        dead-connection family, a server cancel, a wedged-socket timeout, and
+        the closed-connection shapes all mean "this channel is gone". A raise
+        here replaces the in-flight shutdown with a listener crash; the
+        registries must still be cleared afterwards.
         """
         deps = _make_mock_deps()
         backend = _make_backend()
         shutdown = asyncio.Event()
-
-        deps.notify_conn.remove_listener = Mock(
-            side_effect=AttributeError("connection closed during reconnect")
-        )
-
         shutdown.set()
+        deps.notify_conn.remove_listener = AsyncMock(side_effect=teardown_error)
 
         await asyncio.wait_for(
             notify_listener_loop(deps, backend, shutdown, _WORKER_ID),
             timeout=2.0,
         )
+
+        assert _active_listeners == set()
+        assert _connected_lookup == {}
+
+    async def test_unexpected_unlisten_error_propagates_and_clears_registries(self) -> None:
+        """A failure outside the teardown family is a real defect.
+
+        Suppressing every exception would turn a programming bug in the
+        teardown into a silent one; the registries still clear through the
+        inner finally.
+        """
+        deps = _make_mock_deps()
+        backend = _make_backend()
+        shutdown = asyncio.Event()
+        shutdown.set()
+        deps.notify_conn.remove_listener = AsyncMock(side_effect=ValueError("teardown bug"))
+
+        with pytest.raises(ValueError, match="teardown bug"):
+            await asyncio.wait_for(
+                notify_listener_loop(deps, backend, shutdown, _WORKER_ID),
+                timeout=2.0,
+            )
+
+        assert _active_listeners == set()
+        assert _connected_lookup == {}
 
     async def test_forced_second_cancellation_during_unlisten_clears_registries(self) -> None:
         """A stop cancelled while unlistening must propagate CancelledError
@@ -896,41 +1065,6 @@ class TestShutdownTeardownRace:
             "the aborted teardown leaked the backend into _active_listeners"
         )
         assert _connected_lookup == {}, "the aborted teardown leaked the backend's health record"
-
-    async def test_unlisten_failure_propagates_and_clears_registries(self) -> None:
-        """An unexpected unlisten error must not strand a stopped listener
-        in the connected gauge's registries or disappear during teardown."""
-        deps = _make_mock_deps()
-        backend = _make_backend()
-        shutdown = asyncio.Event()
-        shutdown.set()
-        deps.notify_conn.remove_listener = AsyncMock(
-            side_effect=asyncpg.ConnectionDoesNotExistError("connection lost during unlisten")
-        )
-
-        with pytest.raises(asyncpg.ConnectionDoesNotExistError, match="connection lost"):
-            await asyncio.wait_for(
-                notify_listener_loop(deps, backend, shutdown, _WORKER_ID),
-                timeout=2.0,
-            )
-
-        assert _active_listeners == set()
-        assert _connected_lookup == {}
-
-    async def test_shutdown_teardown_survives_runtime_error(self) -> None:
-        """guard handles RuntimeError from remove_listener."""
-        deps = _make_mock_deps()
-        backend = _make_backend()
-        shutdown = asyncio.Event()
-
-        deps.notify_conn.remove_listener = Mock(side_effect=RuntimeError("concurrent modification"))
-
-        shutdown.set()
-
-        await asyncio.wait_for(
-            notify_listener_loop(deps, backend, shutdown, _WORKER_ID),
-            timeout=2.0,
-        )
 
 
 # ---- reconnect_notify_conn integration ----------------------------------------------------------------------------------------
@@ -2010,6 +2144,81 @@ class TestCancelEventRouting:
             cb(_mock_conn(), 0, "taskq_events_taskq_test", "not-json{{{")
             await asyncio.sleep(0.02)
             assert not event.is_set()
+
+    @pytest.mark.parametrize(
+        "callback_name", ["_make_events_callback", "_make_worker_events_callback"]
+    )
+    @pytest.mark.parametrize("payload", ["null", "42", '"cancel"', '["cancel"]', '{"type":'])
+    async def test_non_object_json_payloads_drop_with_one_count(
+        self,
+        callback_name: str,
+        payload: str,
+        notify_parse_failed_count: list[int],
+    ) -> None:
+        """Valid JSON of the wrong shape is a drop, not an AttributeError.
+
+        A foreign writer can put ``null``, a number, a string, or an array
+        on the events channels. Reading ``.get`` on that value raised
+        AttributeError out of the sync callback asyncpg invokes, so the
+        notification killed the channel instead of being discarded. Each
+        bad payload must count once and wake nobody.
+        """
+        backend = _make_backend()
+        cb = (
+            _make_events_callback(backend, _WORKER_ID)
+            if callback_name == "_make_events_callback"
+            else _make_worker_events_callback(backend)
+        )
+
+        async with backend.subscribe_cancel_wake() as event:
+            cb(_mock_conn(), 0, "taskq_events_taskq_test", payload)
+            assert not event.is_set(), f"a non-object payload must not wake: {payload!r}"
+
+        assert notify_parse_failed_count[0] == 1
+
+    async def test_parse_failure_logs_the_payload_head_once(
+        self, notify_parse_failed_count: list[int]
+    ) -> None:
+        """The drop's log carries the payload's head, not an unbounded copy."""
+        backend = _make_backend()
+        cb = _make_events_callback(backend, _WORKER_ID)
+        long_payload = '{"type": ' + "x" * 500
+
+        async with backend.subscribe_cancel_wake() as event:
+            with structlog.testing.capture_logs() as logs:
+                cb(_mock_conn(), 0, "taskq_events_taskq_test", long_payload)
+            assert not event.is_set()
+
+        parse_failed = [e for e in logs if e.get("event") == "notify-payload-parse-failed"]
+        assert len(parse_failed) == 1
+        assert parse_failed[0]["payload"] == long_payload[:200]
+        assert notify_parse_failed_count[0] == 1
+
+    async def test_empty_and_unknown_type_payloads_are_not_parse_failures(
+        self, notify_parse_failed_count: list[int]
+    ) -> None:
+        """Only parse drops count: an empty payload and a valid envelope
+        of an unhandled type are ordinary, not failures."""
+        backend = _make_backend()
+        cb = _make_events_callback(backend, _WORKER_ID)
+
+        async with backend.subscribe_cancel_wake() as event:
+            cb(_mock_conn(), 0, "taskq_events_taskq_test", "")
+            cb(
+                _mock_conn(),
+                0,
+                "taskq_events_taskq_test",
+                dumps_str({"worker_id": str(_WORKER_ID)}),
+            )
+            cb(
+                _mock_conn(),
+                0,
+                "taskq_events_taskq_test",
+                dumps_str({"type": "reschedule", "worker_id": str(_WORKER_ID)}),
+            )
+            assert not event.is_set()
+
+        assert notify_parse_failed_count[0] == 0
 
     async def test_worker_events_callback_wakes_cancel_subscriber(self) -> None:
         """Per-worker callback wakes _cancel_subscribers for any cancel payload."""

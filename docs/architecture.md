@@ -1857,18 +1857,18 @@ the INSERT (a future `scheduled_at` lands as `scheduled`), so the WHEN clause
 is what keeps a future-dated enqueue from waking the fleet. The COPY path
 cannot decide status in its write: its rows land as `scheduled` (the
 trigger stays silent) and the fixup UPDATE that flips the runnable rows to
-`pending` issues the one wake itself, only when it flipped any, so a
-future-dated COPY batch wakes nobody and a mixed batch wakes the fleet
-once. Postgres coalesces identical
+`pending` issues the wakes itself, one per distinct queue it flipped, so a
+future-dated COPY batch wakes nobody and a mixed batch wakes only the queues
+that received runnable work. Postgres coalesces identical
 `(channel, payload)` notifications within one transaction, so a batch costs
 one delivery per distinct queue. An app-side broadcast after the INSERT was
 redundant with the trigger and produced a second delivery on a caller's bare
 connection. A plain pool
 enqueue is therefore exactly one statement, `INSERT … RETURNING *`, in autocommit.
 
-An empty payload wakes every subscriber unfiltered: it comes from the COPY fixup's bulk wake (a
-batch spanning queues cannot name one queue) or from an older trigger still live in a rolling
-deploy. The non-empty payload is the row's queue. Paths that
+An empty payload wakes every subscriber unfiltered: it comes from an older producer or trigger in a
+rolling deploy, a manual wake, or the reconnect backfill's simulated wake. The non-empty payload is
+the row's queue. Paths that
 re-pend a row by UPDATE (admin retry, the reclaim sweeps) issue their own
 `pg_notify`, since the trigger fires on INSERT only. The scheduled promotion
 sweep names the promoted rows' distinct dispatch-routing queues the same way —

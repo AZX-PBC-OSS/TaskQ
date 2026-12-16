@@ -19,14 +19,19 @@ own queue.
 
 import asyncio
 from collections import Counter
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import timedelta
 
 import asyncpg
 import pytest
 
 from taskq.constants import wake_channel
+from taskq.queue_capacity import QueueWakeSignal
+from taskq.testing.assertions import wait_for
 from taskq.testing.fixtures import JobsApp
 from taskq.testing.jobs import make_enqueue_args
+from taskq.worker.notify import _make_callback
 
 pytestmark = pytest.mark.integration
 
@@ -63,6 +68,26 @@ class _Listener:
 
 def _listener(app: JobsApp) -> _Listener:
     return _Listener(str(app.deps.settings.pg_dsn), wake_channel(app.deps.settings.schema_name))
+
+
+@asynccontextmanager
+async def _wake_subscriber(app: JobsApp, queues: list[str]) -> AsyncGenerator[QueueWakeSignal]:
+    """Listen through the production callback and expose its queue-scoped wake.
+
+    ``notify_listener_loop`` wires exactly this pair: a dedicated connection
+    with ``_make_callback`` over the backend's registries, feeding the
+    subscriber ``subscribe_wake`` registers. A payload assertion here is
+    what a worker's dispatch loop observes, not just what PG delivered.
+    """
+    schema = app.deps.settings.schema_name
+    conn = await asyncpg.connect(str(app.deps.settings.pg_dsn))
+    try:
+        await conn.add_listener(wake_channel(schema), _make_callback(app.backend))  # pyright: ignore[reportArgumentType]  # Why: asyncpg stubs over-narrow the callback type.
+        async with app.backend.subscribe_wake(queues=queues) as signal:
+            assert isinstance(signal, QueueWakeSignal)
+            yield signal
+    finally:
+        await conn.close()
 
 
 async def test_a_pool_enqueue_wakes_listeners_exactly_once(clean_jobs_app: JobsApp) -> None:
@@ -108,9 +133,11 @@ async def test_a_copy_enqueue_wakes_listeners_exactly_once(clean_jobs_app: JobsA
 
 async def test_a_future_dated_copy_batch_wakes_nobody(clean_jobs_app: JobsApp) -> None:
     """The COPY tier decides status in its fixup UPDATE, after the rows
-    are in: rows that land ``pending`` at COPY time and are flipped to
-    ``scheduled`` afterwards would fire the INSERT trigger for work
-    nobody can dispatch - the herd the trigger's gate exists to prevent."""
+    are in: every row lands ``scheduled`` so the INSERT trigger stays
+    silent, and the fixup wakes only the queues of rows it flipped to
+    ``pending``. An all-future batch flipped none, so it wakes nobody - the
+    herd the trigger's gate exists to prevent would otherwise come from the
+    fixup."""
     async with _listener(clean_jobs_app) as listener:
         later = clean_jobs_app.backend._clock.now() + timedelta(hours=1)  # pyright: ignore[reportPrivateUsage]  # Why: the backend's own clock keeps the stamp in the store's domain.
         await clean_jobs_app.backend.enqueue_batch_fast(
@@ -140,6 +167,47 @@ async def test_a_copy_batch_on_a_bare_caller_connection_wakes_exactly_once(
                 [make_enqueue_args() for _ in range(5)], connection=conn
             )
         assert await listener.settled() == 1
+
+
+async def test_a_multi_queue_copy_batch_notifies_each_pending_queue_once(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """A batch spanning queues wakes each queue that received runnable work
+    once, and the queue of a future-dated row not at all."""
+    async with _listener(clean_jobs_app) as listener:
+        later = clean_jobs_app.backend._clock.now() + timedelta(hours=1)  # pyright: ignore[reportPrivateUsage]  # Why: the backend's own clock keeps the stamp in the store's domain.
+        await clean_jobs_app.backend.enqueue_batch_fast(
+            [make_enqueue_args(queue="queue_a") for _ in range(3)]
+            + [make_enqueue_args(queue="queue_b") for _ in range(2)]
+            + [make_enqueue_args(queue="queue_future", scheduled_at=later) for _ in range(2)]
+        )
+        await listener.settled()
+        assert Counter(listener.payloads) == Counter({"queue_a": 1, "queue_b": 1}), (
+            f"one wake per distinct pending queue; got {listener.payloads!r}"
+        )
+
+
+async def test_a_copy_batch_wakes_only_the_subscriber_serving_its_queue(
+    clean_jobs_app: JobsApp,
+) -> None:
+    """Queue A's COPY batch must not wake a queue-B-only subscriber.
+
+    The fixup used to publish an empty payload, which the wake filter reads
+    as "wake everyone": a single-queue import then cost every worker in the
+    fleet a claim round.
+    """
+    async with (
+        _wake_subscriber(clean_jobs_app, ["queue_a"]) as queue_a,
+        _wake_subscriber(clean_jobs_app, ["queue_b"]) as queue_b,
+    ):
+        await clean_jobs_app.backend.enqueue_batch_fast(
+            [make_enqueue_args(queue="queue_a") for _ in range(5)]
+        )
+        await wait_for(queue_a, description="queue_a subscriber's wake")
+        assert queue_a.consume() == (False, frozenset({"queue_a"}))
+        # A queue_b delivery would land inside the settle window.
+        await asyncio.sleep(_SETTLE)
+        assert not queue_b.is_set(), "queue B was woken by queue A's COPY batch"
 
 
 async def test_creating_a_workflow_wakes_only_the_queues_of_ready_steps(

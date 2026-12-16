@@ -287,8 +287,8 @@ async def test_pin_notify_wake_callback_flood_o1_retention() -> None:
     At one notify per re-pend the callback runs once per flood event.
     Two contracts at flood magnitude:
 
-    - the EMPTY payload (the wake-everything shape the COPY fixup and
-      rolling-deploy triggers send) wakes every subscriber, the
+    - the EMPTY payload (the wake-everything shape a rolling-deploy
+      trigger or a reconnect backfill sends) wakes every subscriber, the
       queue-filtered ones included - a dropped arm is the lost-wake
       dispatch stall;
     - a queue-filtered subscriber stays asleep on a foreign queue's

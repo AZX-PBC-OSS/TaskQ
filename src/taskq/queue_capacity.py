@@ -607,9 +607,11 @@ class QueueWakeSignal(asyncio.Event):
     """``asyncio.Event`` subclass recording which queue(s) woke the producer.
 
     Backward-compatible with plain ``asyncio.Event`` callers: ``set()`` marks
-    ``wake_all=True`` (broadcast wake: empty NOTIFY payload, COPY fixup wake,
-    reconnect backfill, or ``slot_freed_event``). ``notify_queue(queue)``
-    records a targeted queue payload without losing earlier queued payloads.
+    ``wake_all=True`` (broadcast wake: empty NOTIFY payload from a
+    rolling-deploy producer or trigger, a manual wake, reconnect backfill,
+    or ``slot_freed_event``).
+    ``notify_queue(queue)`` records a targeted queue payload without
+    losing earlier queued payloads.
     :meth:`consume` atomically snapshots ``(wake_all, frozenset(queues))`` and
     clears both the payload buffer and the event flag in one non-awaiting step.
     """

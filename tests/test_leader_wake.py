@@ -211,12 +211,31 @@ class TestWakeCallbackRouting:
         cb(None, 1, "ch", _notify("resigner", type_="leader_resigned_v2"))
         assert not event.is_set()
 
-    def test_empty_and_malformed_payloads_are_dropped(self) -> None:
+    def test_empty_and_malformed_payloads_are_dropped(
+        self, notify_parse_failed_count: list[int]
+    ) -> None:
+        """The empty reconnect wake is uncounted; every payload that is not a
+        JSON object is one counted, logged parse failure."""
         backend, event = _wake_backend()
         cb = _make_leader_wake_callback(backend, new_uuid())
-        for payload in ("", "not json", "[1, 2]", "null"):
+        for payload in ("", "not json", "[1, 2]", "null", "42", '"resigning"'):
             cb(None, 1, "ch", payload)
         assert not event.is_set()
+        assert notify_parse_failed_count[0] == 5
+
+    def test_unhandled_envelopes_and_own_echo_are_not_parse_failures(
+        self, notify_parse_failed_count: list[int]
+    ) -> None:
+        """A valid object of another kind, and the resigner's own echo, are
+        ordinary drops rather than parse failures."""
+        own = new_uuid()
+        backend, event = _wake_backend()
+        cb = _make_leader_wake_callback(backend, own)
+        cb(None, 1, "ch", "")
+        cb(None, 1, "ch", _notify("resigner", type_="cancel"))
+        cb(None, 1, "ch", _notify(str(own)))
+        assert not event.is_set()
+        assert notify_parse_failed_count[0] == 0
 
     def test_wake_heard_with_no_subscriber_registered_is_harmless(self) -> None:
         """Mid-bootstrap: the wake lands before the election loop exists.
