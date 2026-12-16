@@ -287,8 +287,10 @@ async def test_pin_notify_wake_callback_flood_o1_retention() -> None:
     At one notify per re-pend the callback runs once per flood event.
     Two contracts at flood magnitude:
 
-    - the EMPTY payload (the wake-everything shape a rolling-deploy
-      trigger or a reconnect backfill sends) wakes every subscriber, the
+    - the EMPTY payload (the wake-everything shape sent by lock-expiry
+      reclaim and admin retry, where re-pended rows follow the actor's
+      current queue assignment, as well as a rolling-deploy trigger, a
+      manual wake, or a reconnect backfill) wakes every subscriber, the
       queue-filtered ones included - a dropped arm is the lost-wake
       dispatch stall;
     - a queue-filtered subscriber stays asleep on a foreign queue's
@@ -323,8 +325,9 @@ async def test_pin_notify_wake_callback_flood_o1_retention() -> None:
     )
     assert all(event.is_set() for event in mine_only), (
         "the empty payload must wake EVERY subscriber, the queue-filtered "
-        "ones included - a dropped wake-all arm loses dispatches during a "
-        "rolling deploy"
+        "ones included - a dropped wake-all arm loses dispatches from "
+        "lock-expiry reclaim, admin retry, rolling deploys, manual wakes, "
+        "and reconnect backfills"
     )
     # Retention: the callback's own registry did not grow with the flood.
     assert len(backend._wake_subscribers) == 64  # pyright: ignore[reportAttributeAccessIssue]

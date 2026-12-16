@@ -23,6 +23,7 @@ import pytest
 import structlog.testing
 from opentelemetry.metrics import CallbackOptions
 
+from taskq._forkguard import ForkedInheritedProcessError
 from taskq._json import dumps_str
 from taskq.auth import ReloadSchedule, make_dedicated_conn_factory
 from taskq.backend.clock import Clock
@@ -450,8 +451,6 @@ class TestReconnectPath:
             asyncpg.QueryCanceledError("canceling statement"),
             TimeoutError("unlisten timed out"),
             OSError("socket closed"),
-            RuntimeError("connection closed during reconnect"),
-            AttributeError("connection object closed"),
         ],
         ids=[
             "interface",
@@ -461,15 +460,14 @@ class TestReconnectPath:
             "query_canceled",
             "timeout",
             "os_error",
-            "runtime_error",
-            "attribute_error",
         ],
     )
     async def test_dead_connection_unlisten_errors_do_not_block_recovery(
         self, unlisten_error: BaseException
     ) -> None:
-        """The dead conn's best-effort UNLISTEN may fail in the same ways the
-        shutdown unlisten does, and recovery must still reconnect.
+        """The dead conn's best-effort UNLISTEN suppresses dead-connection,
+        server-intervention, socket, and timeout failures so recovery still
+        reconnects.
 
         While it reconnects the listener stays registered and publishes
         itself as disconnected, so the gauge never reports a listener whose
@@ -520,13 +518,27 @@ class TestReconnectPath:
 
     @pytest.mark.parametrize(
         "error",
-        [ValueError("teardown bug"), asyncio.CancelledError()],
-        ids=["unexpected_error", "cancellation"],
+        [
+            ValueError("teardown bug"),
+            AttributeError("connection object closed"),
+            RuntimeError("connection closed during reconnect"),
+            ForkedInheritedProcessError("inherited notify_conn touched in forked child"),
+            asyncio.CancelledError(),
+        ],
+        ids=[
+            "unexpected_value_error",
+            "attribute_error",
+            "runtime_error",
+            "fork_guard_refusal",
+            "cancellation",
+        ],
     )
     async def test_recovery_unlisten_propagates_cancellation_and_unexpected_errors(
         self, error: BaseException
     ) -> None:
-        """Recovery suppresses dead-connection failures, not control flow or bugs."""
+        """Recovery suppresses dead-connection failures, not control flow,
+        programming errors (ValueError, AttributeError), or RuntimeError
+        (including ForkedInheritedProcessError)."""
         deps = _make_mock_deps()
         backend = _make_backend()
         shutdown = asyncio.Event()

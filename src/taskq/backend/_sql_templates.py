@@ -2188,9 +2188,10 @@ WHERE actor = ANY($1::text[])
             # safe on this path too.  An UPDATE never fires the INSERT trigger,
             # so the wake for the rows this statement makes runnable is its
             # own: one pg_notify per distinct queue that received a 'pending'
-            # row, on $6 (the wake channel). A batch spanning queues wakes each
-            # of them once and no worker outside them; a batch with no pending
-            # row notifies nothing.
+            # row, on $6 (the wake channel), matching WAKE_NOTIFY_QUEUES_SQL's
+            # queue-named payload contract in taskq.backend._sql. A batch
+            # spanning queues wakes each of them once and no worker outside
+            # them; a batch with no pending row notifies nothing.
             enqueue_batch_fast_fixup=f"""\
 WITH params AS (
     SELECT * FROM unnest(

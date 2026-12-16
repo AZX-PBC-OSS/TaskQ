@@ -122,20 +122,36 @@ class TestEnqueueWakesSubscriber:
             assert not event_a.is_set()
 
     async def test_enqueue_scheduled_job_does_not_wake(self) -> None:
-        """Enqueuing a scheduled (future) job should still set wake
-        event - the InMemoryBackend fires on any enqueue regardless of status.
-        This mirrors the PG behavior where pg_notify is fired on INSERT
-        even when the trigger only fires on status='pending'.
+        """Enqueuing a future-dated (scheduled) job does not wake subscribers.
+
+        Mirrors PostgreSQL's insert trigger and COPY fixup, which notify only
+        when a row lands as ``pending``; future-dated rows wake their served
+        queues later when ``scheduled_to_pending`` promotes them.
         """
         backend = _make_inmem_backend()
         future = datetime(2026, 1, 1, tzinfo=UTC)
 
-        async with backend.subscribe_wake() as event:
+        async with (
+            backend.subscribe_wake() as event,
+            backend.subscribe_wake(queues={"default"}) as scoped,
+        ):
             args = _enqueue_args(scheduled_at=future)
             await backend.enqueue(args)
-            # InMemoryBackend fires on all enqueues - matching PG behavior
-            # where application-side pg_notify fires unconditionally.
+            assert not event.is_set()
+            assert not scoped.is_set()
+
+            await backend.enqueue_batch_fast([_enqueue_args(scheduled_at=future)])
+            assert not event.is_set()
+            assert not scoped.is_set()
+
+            await backend.enqueue_batch_fast(
+                [
+                    _enqueue_args(scheduled_at=future, queue="other"),
+                    _enqueue_args(scheduled_at=_START, queue="default"),
+                ]
+            )
             assert event.is_set()
+            assert scoped.is_set()
 
 
 # ── scheduled_to_pending sweep wakes subscriber ───────────────────

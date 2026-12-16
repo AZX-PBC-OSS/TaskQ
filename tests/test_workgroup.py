@@ -6,7 +6,7 @@ import signal
 import sys
 import textwrap
 import time
-from collections.abc import Callable, Coroutine
+from collections.abc import Coroutine
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -2702,20 +2702,6 @@ async def test_run_forever_liveness_restarts_crashed_child() -> None:
 # ── active respawn guard: one crash, one budget slot ───────────────────
 
 
-async def _wait_until(condition: Callable[[], bool], message: str) -> None:
-    """Bounded monotonic-deadline poll for observables with no event.
-
-    Local poll loop, not ``wait_for_condition``: this test's run_forever
-    harness patches ``asyncio.get_running_loop``, which would break the
-    helper's own loop-clock deadline.
-    """
-    deadline = time.monotonic() + 15.0
-    while not condition():
-        if time.monotonic() > deadline:
-            pytest.fail(message)
-        await asyncio.sleep(0.01)
-
-
 @pytest.mark.asyncio
 async def test_active_respawn_backoff_costs_one_budget_slot_per_crash() -> None:
     """One crash costs one restart budget slot, not one per monitor tick.
@@ -2724,10 +2710,10 @@ async def test_active_respawn_backoff_costs_one_budget_slot_per_crash() -> None:
     backoff sleep, so every 0.5 s liveness tick re-enters the
     spawn-failure arm while the respawn task is still in flight. Without
     the active-respawn guard in ``_schedule_restart``, each of those
-    ticks burns a burst token, multiplies backoff, and logs a spurious
-    ``workgroup.restart_scheduled``, prematurely exhausting
-    ``burst_limit`` and latching ``gave_up`` during a single normal
-    restart backoff.
+    ticks consumes an extra burst slot, multiplies backoff, and logs a
+    spurious ``workgroup.restart_scheduled`` with ``reason="spawn_failed"``,
+    which under longer backoffs or tighter burst limits prematurely
+    exhausts ``burst_limit`` and latches ``gave_up``.
     """
     config = WorkgroupConfig(
         actors="myapp.actors:registry",
@@ -2754,6 +2740,8 @@ async def test_active_respawn_backoff_costs_one_budget_slot_per_crash() -> None:
         if sig == signal.SIGTERM:
             sigterm_registered.set()
 
+    real_loop = asyncio.get_running_loop()
+
     with (
         patch("taskq.worker.workgroup.load_workgroup_config", return_value=config),
         patch("asyncio.create_subprocess_exec", side_effect=fake_exec),
@@ -2761,6 +2749,9 @@ async def test_active_respawn_backoff_costs_one_budget_slot_per_crash() -> None:
         structlog.testing.capture_logs() as captured,
     ):
         mock_loop.return_value.add_signal_handler = capture_handler
+        # The condition-wait helper reads the running loop's monotonic clock;
+        # wire the double to the real one so its deadline is a real instant.
+        mock_loop.return_value.time = real_loop.time
 
         from taskq.worker.workgroup import run_forever
 
@@ -2780,17 +2771,17 @@ async def test_active_respawn_backoff_costs_one_budget_slot_per_crash() -> None:
             # First real crash. Backoff holds the respawn task active for
             # 1.5 s, so the monitor below ticks through it at least twice.
             procs[0]._returncode = 1
-            await _wait_until(
-                lambda: len(restart_events()) == 1,
-                "the liveness monitor never scheduled the crashed child's restart",
+            await wait_for_condition(
+                lambda: len(restart_events()) >= 1,
+                description="the liveness monitor to schedule the crashed child's restart",
             )
 
             # The replacement spawns once the backoff completes, and the
             # ticks spent inside the backoff window stayed in the guard:
             # one schedule, no synthetic spawn_failed, no burst critical.
-            await _wait_until(
+            await wait_for_condition(
                 lambda: len(procs) >= 2,
-                "the delayed replacement never spawned after backoff",
+                description="the delayed replacement to spawn after backoff",
             )
             assert len(restart_events()) == 1, (
                 "one crash must emit exactly one workgroup.restart_scheduled"
@@ -2806,13 +2797,16 @@ async def test_active_respawn_backoff_costs_one_budget_slot_per_crash() -> None:
             # budget was not consumed and gave_up never latched (a
             # given-up child is skipped by the monitor entirely).
             procs[1]._returncode = 1
-            await _wait_until(
-                lambda: len(restart_events()) == 2,
-                "the second crash never received its budgeted restart",
+            await wait_for_condition(
+                lambda: len(restart_events()) >= 2,
+                description="the second crash to receive its budgeted restart",
             )
-            await _wait_until(
+            await wait_for_condition(
                 lambda: len(procs) >= 3,
-                "the second crash's replacement never spawned",
+                description="the second crash's replacement to spawn",
+            )
+            assert len(restart_events()) == 2, (
+                "two crashes must emit exactly two workgroup.restart_scheduled events"
             )
             assert all(e.get("reason") == "child_exit" for e in restart_events())
         finally:

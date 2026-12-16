@@ -119,27 +119,36 @@ _notify_payload_parse_failed_counter = _meter.create_counter(
     unit="1",
 )
 
-# What a best-effort UNLISTEN may raise and still be treated as "the
-# channel is gone, carry on". Both teardown paths suppress exactly this
-# tuple: recovery tears down a conn already judged dead, and shutdown
-# drops a conn being stopped, so neither round trip may replace the
-# failure that brought the listener there. It covers the driver's
-# dead-connection family (InterfaceError, InternalClientError,
-# PostgresConnectionError and its ConnectionDoesNotExistError /
-# AdminShutdownError subclasses), a server-side cancel of the unlisten,
-# and the socket-level and closed-connection shapes the teardown close
-# already owns. asyncio.CancelledError is a BaseException outside this
-# tuple, so a stop still propagates, and a programming error outside it
-# (ValueError, TypeError) still crashes loudly instead of hiding behind
-# "best effort".
-_UNLISTEN_TEARDOWN_ERRORS: tuple[type[BaseException], ...] = (
+# Dead-connection, server-intervention, and socket/timeout errors a
+# best-effort UNLISTEN on a dropped connection may raise and still be
+# treated as "the channel is gone, carry on".
+#
+# asyncpg exception hierarchy:
+#   - ConnectionDoesNotExistError derives from PostgresConnectionError
+#   - AdminShutdownError and QueryCanceledError derive from
+#     OperatorInterventionError (not PostgresConnectionError)
+#   - TimeoutError derives from OSError, so OSError covers both
+#
+# asyncio.CancelledError is a BaseException outside this tuple, so
+# cancellation still propagates. Programming errors (ValueError, TypeError,
+# AttributeError) and RuntimeError (including ForkedInheritedProcessError)
+# are excluded from recovery so driver/seam breakage and fail-closed fork
+# refusals propagate loudly instead of hiding behind a reconnect.
+_RECOVERY_UNLISTEN_ERRORS: tuple[type[BaseException], ...] = (
     asyncpg.InterfaceError,
     asyncpg.InternalClientError,
     asyncpg.PostgresConnectionError,
     asyncpg.AdminShutdownError,
     asyncpg.QueryCanceledError,
-    TimeoutError,
     OSError,
+)
+
+# Shutdown teardown extends the recovery set with RuntimeError and
+# AttributeError for mid-reconnect races and optional deps.notify_conn
+# teardown (for example _close_notify_conn clearing deps.notify_conn to None
+# while the listener unwinds).
+_SHUTDOWN_UNLISTEN_ERRORS: tuple[type[BaseException], ...] = (
+    *_RECOVERY_UNLISTEN_ERRORS,
     RuntimeError,
     AttributeError,
 )
@@ -240,11 +249,13 @@ def _make_callback(
     each subscriber records the queue set it claims, so a worker wakes only
     for work it can claim (without the filter, a 50-worker fleet answers
     every event with a full claim round per worker). An EMPTY payload means
-    "wake everything": it comes from an older producer or trigger in a
-    rolling deploy, a manual wake, or a reconnect backfill's simulated
-    wake, and none can be filtered safely. A subscriber
-    registered with ``queues=None`` (the default) keeps the
-    wake-everything contract.
+    "wake everything": it comes from lock-expiry reclaim (``_sweeps.py``)
+    or admin retry (``postgres.py::_retry_job``), where re-pended rows
+    follow the actor's current assignment rather than a retained queue
+    label, or from an older producer or trigger in a rolling deploy, a
+    manual wake, or a reconnect backfill's simulated wake, and none can be
+    filtered safely. A subscriber registered with ``queues=None`` (the
+    default) keeps the wake-everything contract.
     """
 
     def _on_notify(
@@ -734,10 +745,11 @@ async def _recover_notify_conn(
         # round trip on a conn already judged dead; unbounded, a wedged conn
         # parks the health check's reconnect path forever.
         # notify_listener_setup_timeout is the loop family's existing execute
-        # bound, and _UNLISTEN_TEARDOWN_ERRORS is the same suppression the
-        # shutdown teardown applies - a timeout or dead-connection error is
-        # another suppressed failure, not a crash.
-        with contextlib.suppress(*_UNLISTEN_TEARDOWN_ERRORS):
+        # bound, and _RECOVERY_UNLISTEN_ERRORS suppresses only dead-connection,
+        # server-intervention, and socket/timeout errors so RuntimeError
+        # (including ForkedInheritedProcessError) and AttributeError still
+        # propagate loudly.
+        with contextlib.suppress(*_RECOVERY_UNLISTEN_ERRORS):
             await asyncio.wait_for(
                 conn.remove_listener(channel, on_notify),  # pyright: ignore[reportArgumentType]  # Why: stubs over-narrow callback type; runtime accepts sync callbacks
                 timeout=float(deps.settings.notify_listener_setup_timeout),
@@ -1000,10 +1012,10 @@ async def notify_listener_loop(
                 # conn stalls the listener's shutdown past every shutdown
                 # budget and the ShutdownWatchdog force-exits the process for
                 # it. notify_listener_setup_timeout is the loop family's
-                # existing execute bound, and _UNLISTEN_TEARDOWN_ERRORS is the
-                # same dead-connection family the recovery path suppresses;
+                # existing execute bound, and _SHUTDOWN_UNLISTEN_ERRORS covers
+                # dead-connection, socket/timeout, and shutdown-race shapes;
                 # anything outside it still propagates.
-                with contextlib.suppress(*_UNLISTEN_TEARDOWN_ERRORS):
+                with contextlib.suppress(*_SHUTDOWN_UNLISTEN_ERRORS):
                     await asyncio.wait_for(
                         deps.notify_conn.remove_listener(channel, on_notify_callback),  # pyright: ignore[reportArgumentType, reportOptionalMemberAccess]  # Why: stubs over-narrow callback type; notify_conn is non-None after open_worker_deps
                         timeout=float(deps.settings.notify_listener_setup_timeout),
