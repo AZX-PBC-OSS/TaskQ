@@ -47,7 +47,7 @@ import structlog
 from taskq._json import dumps as _json_dumps
 from taskq._json import dumps_str as _dumps_str
 from taskq.backend._protocol import ConnLike, JobId
-from taskq.obs import safe_str
+from taskq.obs import record_progress_flush_failure, safe_str
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._types import _jsonb
 
@@ -324,15 +324,15 @@ class ProgressEmitter:
         if not self._enabled:
             return
         if self._closed:
-            # ONE close per emitter: ``aclose`` marks the emitter closed before
-            # its last drain, and every production emitter is closed exactly
-            # once (the runner owns the attempt's single close, in the one
-            # finally around its body boundary). A submission arriving after
-            # that mark therefore belongs to no drain at all — a
-            # deadline-managed body outliving its attempt's close, or a stale
-            # writer racing the terminal — so it is dropped LOUDLY and counted,
-            # never buffered for a second close that never comes, and never
-            # allowed to arm another cadence task against the released claim.
+            # One close per emitter: ``aclose`` marks the emitter closed before
+            # its last drain, and every production emitter is closed once by the
+            # runner (ordinary body exits close in the inner ``finally`` around
+            # body execution, and loop nodes close in the loop branch's
+            # ``finally``). Any submission arriving after that mark has no drain
+            # left (for example, a deadline-managed body outliving its attempt's
+            # close, or a stale writer racing finalization), so it is dropped,
+            # logged, and counted rather than buffered or allowed to arm another
+            # cadence task against a released claim.
             self.write_errors += 1
             if self.write_errors == 1:
                 logger.warning(
@@ -464,10 +464,14 @@ class ProgressEmitter:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            # never the body's problem — counted on the record (the flush_lost
-            # surface) and swallowed. The first loss warns (the loudness half);
-            # the rest ride the counted record at debug.
+            # Never raise flush errors into the node body: count locally,
+            # increment the flush-failure counter, warn on the first failure,
+            # and log subsequent failures at debug.
             self.write_errors += 1
+            record_progress_flush_failure(
+                stage="workflow_node",
+                error_type=type(exc).__name__,
+            )
             if self.write_errors == 1:
                 logger.warning(
                     "progress-flush-lost",
@@ -515,12 +519,18 @@ class ProgressEmitter:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                self.write_errors += 1
+                record_progress_flush_failure(
+                    stage="workflow_node",
+                    error_type=type(exc).__name__,
+                )
                 logger.debug(
                     "progress-flush-lost",
                     kind="progress-flush-lost",
                     flow_id=str(self._flow_id),
                     node_id=str(self._node_id),
                     phase="aclose_inflight",
+                    write_errors=self.write_errors,
                     error=str(exc)[:200],
                 )
         try:
@@ -529,6 +539,10 @@ class ProgressEmitter:
             raise
         except Exception as exc:
             self.write_errors += 1
+            record_progress_flush_failure(
+                stage="workflow_node",
+                error_type=type(exc).__name__,
+            )
             logger.debug(
                 "progress-flush-lost",
                 kind="progress-flush-lost",

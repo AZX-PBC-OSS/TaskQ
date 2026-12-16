@@ -1663,6 +1663,48 @@ import paths can never diverge.
 
 ## Breaking API changes
 
+### `loop(until=...)` predicate exceptions exhaust the loop as `LoopBodyFailure`
+
+> **Unreleased.** Breaking for workflows whose `until=` predicate previously
+> relied on transient exceptions escaping to lease reclaim and succeeding on
+> a later drive.
+
+Exceptions raised while calling or awaiting a workflow loop's `until=`
+predicate are now treated as author-code failures rather than machinery
+faults:
+
+- **Previously:** an exception from `until=` (including a `ConnectionError`
+  or a `TypeError` from a non-awaitable sync predicate) escaped the loop
+  driver to lease reclaim, leaving the loop node to be re-claimed and
+  retried later.
+- **Now:** the first `Exception` from `until=` immediately exhausts the
+  loop as `LoopBodyFailure` (writing the terminal ledger row and applying
+  the loop's `on_exhausted` policy, which defaults to `"escalate"`). Only
+  `asyncio.CancelledError` propagates to cancellation recovery.
+
+An I/O-polling `until=` predicate that should keep polling across transient
+errors must catch those failures itself and return `False`.
+
+### Workflow `unique_for` window dedupe skips committed `pending` orphan roots
+
+> **Unreleased.** Behaviour change for workflows using `unique_for` +
+> `identity_key` when an interrupted create left a committed `pending` root
+> without node rows.
+
+`FLOW_UNIQUE_FOR_PREFLIGHT_SQL` now excludes `status = 'pending'` workflow
+roots regardless of `unique_states`:
+
+- **Previously:** a retry with the same `identity_key` inside the
+  `unique_for` window matched a committed `pending` orphan root (when
+  `'pending'` was in `unique_states`, including the default) and returned
+  `RunClaim(created=False, dedup_reason="unique_for")` pointing at the
+  nodeless root.
+- **Now:** committed `pending` roots are skipped by window deduplication
+  (matching explicit `run_key` adoption), and the retry proceeds to
+  admission and creation. Because a pending orphan still counts against
+  `max_active_runs` until reaped, a workflow at its active-run cap can
+  still raise `MaxActiveRunsExceededError` until the orphan is reaped.
+
 ### `migrate.apply_pending_locked`: `pg_provider` lifecycle opt-in and `direct_tls` `ValueError`
 
 > **Unreleased.** Additive for callers adopting `pg_provider=` /

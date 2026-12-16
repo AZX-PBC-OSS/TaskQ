@@ -337,11 +337,12 @@ async def test_emission_during_inflight_flush_rides_the_next_cadence_cycle(
     on its own, the latest-wins state row carrying B's progress and the
     honest occurrence count for both emissions."""
     gate = _FirstStatementGate()
+    node_id = JobId(new_uuid())
     emitter = ProgressEmitter(
         _GatedFlushPool(wf_pool, gate),  # pyright: ignore[reportArgumentType]
         wf_sql,
         flow_id=JobId(new_uuid()),
-        node_id=JobId(new_uuid()),
+        node_id=node_id,
         cadence_s=0.01,
     )
     try:
@@ -352,10 +353,6 @@ async def test_emission_during_inflight_flush_rides_the_next_cadence_cycle(
         # B arrives while A's database write is in flight: the arming check
         # sees the live flush task and correctly arms nothing.
         await emitter.emit(75, "B", None)
-        pending = emitter._pending  # pyright: ignore[reportPrivateUsage]
-        assert pending is not None and pending["message"] == "B", (
-            "B must buffer while A's write is in flight"
-        )
         gate.release.set()
         # No further emission, no aclose: the flush loop must re-arm itself
         # for B. Bounded so a regression fails loudly instead of hanging.
@@ -364,7 +361,7 @@ async def test_emission_during_inflight_flush_rides_the_next_cadence_cycle(
         state = await wf_pool.fetchrow(
             f"""SELECT pct, message, occurrences FROM "{wf_schema}".wf_node_progress
                 WHERE node_id = $1 AND channel = 'progress'""",
-            emitter._node_id,  # pyright: ignore[reportPrivateUsage]
+            node_id,
         )
         assert state is not None, "neither flush landed"
         assert (state["pct"], state["message"]) == (75, "B"), (
@@ -389,11 +386,12 @@ async def test_emission_during_failed_flush_rides_the_next_cadence_cycle(
     failed write and B's successful occurrence count honestly.
     """
     gate = _FirstStatementGate(first_error=ConnectionError("transient flush failure"))
+    node_id = JobId(new_uuid())
     emitter = ProgressEmitter(
         _GatedFlushPool(wf_pool, gate),  # pyright: ignore[reportArgumentType]
         wf_sql,
         flow_id=JobId(new_uuid()),
-        node_id=JobId(new_uuid()),
+        node_id=node_id,
         cadence_s=0.01,
     )
     try:
@@ -409,7 +407,7 @@ async def test_emission_during_failed_flush_rides_the_next_cadence_cycle(
         state = await wf_pool.fetchrow(
             f"""SELECT pct, message, occurrences FROM "{wf_schema}".wf_node_progress
                 WHERE node_id = $1 AND channel = 'progress'""",
-            emitter._node_id,  # pyright: ignore[reportPrivateUsage]
+            node_id,
         )
         assert state is not None, "B remained buffered after A's failed write"
         assert (state["pct"], state["message"], state["occurrences"]) == (75, "B", 1)

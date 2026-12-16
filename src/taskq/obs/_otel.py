@@ -2443,12 +2443,13 @@ def record_progress_flush_failure(stage: str, error_type: str) -> None:
     """Bump the progress.flush_failures counter.
 
     ``stage`` must be ``'per_job'`` (one job's flush UPDATE failed, that
-    job's progress since the last flush is lost) or ``'pool'`` (a pool
+    job's progress since the last flush is lost), ``'pool'`` (a pool
     could not be obtained at all, the loop-level getter failed, or the
-    per-job acquire failed/exhausted, so every job's progress is lost).
-    The two are materially different incidents and must stay
-    distinguishable in an alert rule, which is also why both pool-stage
-    sites log a different kind than the per-job one.
+    per-job acquire failed/exhausted, so every job's progress is lost),
+    or ``'workflow_node'`` (a workflow node's ``ProgressEmitter`` flush
+    or close wait/drain failed, so that node's buffered progress was
+    lost). These stages represent materially different incidents and must
+    stay distinguishable in an alert rule.
     ``error_type`` is the exception class name.
     Respects ``_otel_enabled``, no-op when False.
     """
@@ -2458,7 +2459,7 @@ def record_progress_flush_failure(stage: str, error_type: str) -> None:
         "taskq.progress.flush_failures",
         description=(
             "Progress flush failures, by stage. Attributes: stage "
-            "('per_job' | 'pool'), error_type (exception class name)."
+            "('per_job' | 'pool' | 'workflow_node'), error_type (exception class name)."
         ),
     ).add(1, {"stage": stage, "error_type": error_type})
 

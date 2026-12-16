@@ -1582,9 +1582,13 @@ full `max_active_runs` window.
 **A `pending` workflow root is never a match.** A committed root still in
 `pending` is the interrupted-create signature: its create died between the
 root commit and the node rows, so it is an orphan, not a run. The window
-skips it whatever `unique_states` contains and the create proceeds, the
-same rule the explicit `run_key` replay applies (`run_key` adoption also
-refuses pending roots).
+skips it whatever `unique_states` contains and creation proceeds to
+admission (the same rule explicit `run_key` replay applies, since `run_key`
+adoption also refuses pending roots). Skipping the orphan does not
+guarantee insertion: the pending root still counts toward
+`max_active_runs` until the nodeless-root reaper clears it after its grace
+window, so a capped workflow can raise `MaxActiveRunsExceededError` until
+reaping completes.
 
 **`run_key` wins.** An explicit `run_key` naming an existing run returns that
 run (`dedup_reason="run_key"`) even when another run of the same identity sits
@@ -2910,16 +2914,19 @@ failing). An infra fault raised by the DRIVER'S OWN machinery reclaims:
 the ledger says `crashed`, the ladder does NOT burn, the lease machinery
 re-claims from the ledger, the loop completes on the re-claim.
 
-**`until=` is AWAITED** (`Callable[[], Awaitable[bool]]`): a bare sync
-closure returning a coroutine object is TRUTHY — a verification that
-never awaits it proves nothing. The predicate is awaited by the
-driver, per iteration. A predicate exception is author-code failure,
-not machinery: it exhausts the loop as `LoopBodyFailure` (the same
-named state, ledger terminal, and exhaustion policy a body failure
-writes), even when it is a `ConnectionError`. Only
+**`until=` is AWAITED** (`Callable[[], Awaitable[bool]]`): the predicate
+is awaited by the driver on each iteration (including a synchronous
+wrapper that returns an awaitable). A predicate exception is author-code
+failure, not machinery: it exhausts the loop as `LoopBodyFailure` (the
+same named state, ledger terminal, and exhaustion policy a body failure
+writes), even when it is a `ConnectionError`. Because the first
+exception exhausts the loop instead of retrying on lease reclaim, an
+I/O-polling `until=` predicate must catch transient failures itself and
+return `False` when polling should continue. Only
 `asyncio.CancelledError` propagates to cancellation recovery. A bare
-sync predicate such as `until=lambda: True` raises `TypeError` at the
-await and fails the loop the same way.
+sync predicate returning a non-awaitable value such as
+`until=lambda: True` raises `TypeError` at the await and fails the loop
+the same way.
 
 **NAIVE-MEMO IS AUTHOR GUIDANCE**: the
 durable memo — one model invocation per iteration, never one per

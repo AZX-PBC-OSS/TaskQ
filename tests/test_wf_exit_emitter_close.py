@@ -1,23 +1,25 @@
 """The progress emitter's one-close invariant on the attempt's exit tail.
 
-``ProgressEmitter.aclose``'s docstring states the contract the ``_closed`` flag
-rests on: *"ONE close per emitter: every production emitter is closed exactly
-once, by the attempt that owns it."* The runner now owns that close
-structurally: one ``finally`` around its ordinary body-execution boundary, so
-every ordinary exit drains the buffer before any disposition write. The loop
-driver's close and the pre-context-build cancellation close are the only other
-sites.
+``ProgressEmitter.aclose`` states the contract the ``_closed`` flag rests on:
+every production emitter is closed once by the attempt that owns it. The runner
+owns that close structurally in one ``finally`` around its ordinary
+body-execution boundary, so ordinary exits drain the buffer before any
+disposition write. The loop branch's ``finally`` around ``_run_loop_node`` is
+the only other close site.
 
 These tests drive the shipped ``FlowRunner`` and read the node row immediately
-after the close completes, so the invariant is measured as a property of the
-runner: on every ordinary exit the attempt's emitter is closed exactly once,
-before its disposition lands on the row, and no cadence flush task outlives the
-attempt. Further pins cover the close's own failure modes: an ordinary flush failure
-is counted and swallowed (the chosen disposition stands), and a caller's
-cancellation arriving during the close propagates untouched (the disposition it
-interrupted never lands). The last test pins the other half of the exit tail: an
-unencodable ``Exit`` payload is an authoring failure the body ladder names, never
-a machinery escape that leaves the node stranded ``running``.
+after ``aclose`` completes across the measured ordinary exits (plain return,
+``Exit``, body failure, ``Snooze`` and ``RetryAfter`` deferrals, hold,
+deterministic refusal, and mid-body cancellation). For each measured exit they
+verify that the attempt's emitter closes once before its disposition lands on
+the row (or after the hold park already committed by ``ctx.wait_signal``) and
+that its armed cadence flush task is settled when the close returns. Further
+cases cover teardown failure modes: an ordinary flush failure is counted and
+swallowed (the chosen disposition stands), and a caller cancellation arriving
+during ``aclose`` propagates untouched (the interrupted disposition never
+lands). The last test verifies that an unencodable ``Exit`` payload is routed
+as a body-ladder authoring failure rather than leaving the node stranded
+``running``.
 """
 
 # ruff: noqa: S608  # Why: the schema identifier is the fixture-validated schema name; every caller value is $-bound.
@@ -25,8 +27,6 @@ a machinery escape that leaves the node stranded ``running``.
 from __future__ import annotations
 
 import asyncio
-import contextlib
-from collections.abc import AsyncGenerator, Callable
 from datetime import datetime, timedelta
 from typing import Any, NamedTuple
 
@@ -56,26 +56,31 @@ class Approval(BaseModel):
 
 
 class _CloseObservation(NamedTuple):
-    """One completed ``aclose`` call and the node row visible immediately after it."""
+    """One completed ``aclose`` call and the state visible immediately after it."""
 
     emitter: ProgressEmitter
     status: str | None
     error_class: str | None
+    flush_task: asyncio.Task[None] | None
+    flush_task_done: bool
 
 
 def _record_closes(
     monkeypatch: pytest.MonkeyPatch, pool: asyncpg.Pool, schema: str
 ) -> list[_CloseObservation]:
-    """Record each completed close and the row visible before the runner continues.
+    """Record each completed close, its flush task handle, and the visible row.
 
     Reading after the real close distinguishes completed teardown from merely
-    entering ``aclose`` before the disposition write.
+    entering ``aclose`` before the disposition write, and capturing the
+    emitter's own ``_flush_task`` checks the real task handle directly.
     """
     observed: list[_CloseObservation] = []
     original = ProgressEmitter.aclose
 
     async def _spy(self: ProgressEmitter) -> None:
         await original(self)
+        flush_task = self._flush_task
+        flush_task_done = flush_task is None or flush_task.done()
         row = await pool.fetchrow(
             f'SELECT status::text AS status, error_class FROM "{schema}".jobs WHERE id = $1',
             # Why: the emitter's own node identity; the spy wraps the shipped
@@ -87,40 +92,13 @@ def _record_closes(
                 emitter=self,
                 status=None if row is None else str(row["status"]),
                 error_class=None if row is None else row["error_class"],
+                flush_task=flush_task,
+                flush_task_done=flush_task_done,
             )
         )
 
     monkeypatch.setattr(ProgressEmitter, "aclose", _spy)
     return observed
-
-
-def _pending_cadence_tasks() -> list[asyncio.Task[None]]:
-    return [
-        task
-        for task in asyncio.all_tasks()
-        if not task.done() and "_flush_at_cadence" in repr(task.get_coro())
-    ]
-
-
-@contextlib.asynccontextmanager
-async def _watched_cadence_tasks() -> AsyncGenerator[Callable[[], list[asyncio.Task[None]]]]:
-    """Yield a reader for the cadence tasks this test armed, then reap them.
-
-    The reaping runs whatever the assertions did, so a red run cannot leak a
-    flush task into the next test's event loop.
-    """
-
-    def armed_since_start() -> list[asyncio.Task[None]]:
-        return [task for task in _pending_cadence_tasks() if task not in inherited]
-
-    inherited = set(asyncio.all_tasks())
-    try:
-        yield armed_since_start
-    finally:
-        for task in _pending_cadence_tasks():
-            task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await task
 
 
 async def _create_run(
@@ -206,6 +184,8 @@ async def test_a_plain_return_closes_the_attempts_emitter(
         "the emitter must drain before the success finalize writes the node's terminal, "
         f"but it saw the row already {closes[0].status!r}"
     )
+    assert closes[0].flush_task is not None and closes[0].flush_task_done
+    assert closes[0].flush_task.done()
 
 
 async def test_an_exit_body_closes_the_attempts_emitter(
@@ -222,22 +202,21 @@ async def test_an_exit_body_closes_the_attempts_emitter(
         await ctx.progress(40, "half", None)
         return Exit({"ok": True})
 
-    async with _watched_cadence_tasks() as leaked:
-        flow_id, runner = await _create_run(wf_pool, wf_schema, "exit_close", body)
-        assert await runner.drive(flow_id) == "terminal"
-        assert (await _node_row(wf_conn, wf_schema, flow_id))["status"] == "succeeded"
-        assert len(closes) == 1, (
-            f"an Exit-returning attempt must close its emitter exactly once, like every "
-            f"other exit; it closed it {len(closes)} time(s): {closes}"
-        )
-        assert closes[0].status == "running", (
-            f"the exit finalize ran before the emitter's close: it saw {closes[0].status!r}"
-        )
-        surviving = leaked()
-        assert not surviving, (
-            f"the exit attempt left {len(surviving)} progress flush task(s) pending after the "
-            "claim was released: the flush is node-keyed and unfenced"
-        )
+    flow_id, runner = await _create_run(wf_pool, wf_schema, "exit_close", body)
+    assert await runner.drive(flow_id) == "terminal"
+    assert (await _node_row(wf_conn, wf_schema, flow_id))["status"] == "succeeded"
+    assert len(closes) == 1, (
+        f"an Exit-returning attempt must close its emitter exactly once, like every "
+        f"other exit; it closed it {len(closes)} time(s): {closes}"
+    )
+    assert closes[0].status == "running", (
+        f"the exit finalize ran before the emitter's close: it saw {closes[0].status!r}"
+    )
+    assert closes[0].flush_task is not None and closes[0].flush_task_done, (
+        "the exit attempt left its cadence flush task unsettled after close: "
+        "the flush is node-keyed and unfenced"
+    )
+    assert closes[0].flush_task.done()
 
 
 async def test_a_body_failure_closes_before_the_ladder_records_it(
@@ -262,6 +241,8 @@ async def test_a_body_failure_closes_before_the_ladder_records_it(
         "the ladder's retry write landed before the emitter's close: the close saw "
         f"{(closes[0].status, closes[0].error_class)!r}"
     )
+    assert closes[0].flush_task is not None and closes[0].flush_task_done
+    assert closes[0].flush_task.done()
     row = await _node_row(wf_conn, wf_schema, flow_id)
     assert row["status"] == "scheduled", dict(row)
     assert row["scheduled_at"] > started_at, dict(row)
@@ -295,6 +276,8 @@ async def test_a_deferral_closes_before_the_node_is_rescheduled(
     assert (closes[0].status, closes[0].error_class) == ("running", None), (
         f"the deferral write landed before the emitter's close: it saw {closes[0].status!r}"
     )
+    assert closes[0].flush_task is not None and closes[0].flush_task_done
+    assert closes[0].flush_task.done()
     row = await _node_row(wf_conn, wf_schema, flow_id)
     assert row["status"] == "scheduled", dict(row)
     assert row["scheduled_at"] > await _db_now(wf_conn), dict(row)
@@ -321,15 +304,14 @@ async def test_a_hold_closes_after_the_park_and_leaves_no_cadence_task(
         await ctx.wait_signal(Approval, timeout_s=120.0)
         return {"approved": True}
 
-    async with _watched_cadence_tasks() as leaked:
-        flow_id, runner = await _create_run(wf_pool, wf_schema, "hold_close", body, gates=gates)
-        assert await runner.drive(flow_id, until="held") == "held"
-        assert len(closes) == 1, f"the hold path closed the emitter {len(closes)} times: {closes}"
-        assert (await _node_row(wf_conn, wf_schema, flow_id))["status"] == "pending"
-        surviving = leaked()
-        assert not surviving, (
-            f"the held attempt left {len(surviving)} progress flush task(s) pending"
-        )
+    flow_id, runner = await _create_run(wf_pool, wf_schema, "hold_close", body, gates=gates)
+    assert await runner.drive(flow_id, until="held") == "held"
+    assert len(closes) == 1, f"the hold path closed the emitter {len(closes)} times: {closes}"
+    assert (await _node_row(wf_conn, wf_schema, flow_id))["status"] == "pending"
+    assert closes[0].flush_task is not None and closes[0].flush_task_done, (
+        "the held attempt left its cadence flush task unsettled after close"
+    )
+    assert closes[0].flush_task.done()
 
 
 async def test_a_deterministic_refusal_closes_before_the_terminal(
@@ -355,6 +337,8 @@ async def test_a_deterministic_refusal_closes_before_the_terminal(
     assert (closes[0].status, closes[0].error_class) == ("running", None), (
         f"the refusal's terminal landed before the emitter's close: it saw {closes[0].status!r}"
     )
+    assert closes[0].flush_task is not None and closes[0].flush_task_done
+    assert closes[0].flush_task.done()
     row = await _node_row(wf_conn, wf_schema, flow_id)
     assert row["status"] == "failed", dict(row)
     assert row["error_class"] == "ProgressRefusedError", dict(row)
@@ -380,23 +364,22 @@ async def test_a_cancelled_attempt_closes_before_the_claim_is_released(
         await asyncio.Event().wait()  # the cancellation lands here
         return {"ok": True}
 
-    async with _watched_cadence_tasks() as leaked:
-        flow_id, runner = await _create_run(wf_pool, wf_schema, "cancel_close", body)
-        attempt = asyncio.create_task(runner.tick(flow_id))
-        await asyncio.wait_for(entered.wait(), timeout=30.0)
-        attempt.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await attempt
+    flow_id, runner = await _create_run(wf_pool, wf_schema, "cancel_close", body)
+    attempt = asyncio.create_task(runner.tick(flow_id))
+    await asyncio.wait_for(entered.wait(), timeout=30.0)
+    attempt.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await attempt
 
-        assert len(closes) == 1, f"the cancelled attempt closed {len(closes)} time(s): {closes}"
-        assert closes[0].status == "running", (
-            f"the row changed under the cancelled attempt's close: it saw {closes[0].status!r}"
-        )
-        assert (await _node_row(wf_conn, wf_schema, flow_id))["status"] == "running"
-        surviving = leaked()
-        assert not surviving, (
-            f"the cancelled attempt left {len(surviving)} progress flush task(s) pending"
-        )
+    assert len(closes) == 1, f"the cancelled attempt closed {len(closes)} time(s): {closes}"
+    assert closes[0].status == "running", (
+        f"the row changed under the cancelled attempt's close: it saw {closes[0].status!r}"
+    )
+    assert (await _node_row(wf_conn, wf_schema, flow_id))["status"] == "running"
+    assert closes[0].flush_task is not None and closes[0].flush_task_done, (
+        "the cancelled attempt left its cadence flush task unsettled after close"
+    )
+    assert closes[0].flush_task.done()
 
 
 async def test_a_flush_failure_during_close_keeps_the_chosen_disposition(
@@ -468,17 +451,19 @@ async def test_a_cancellation_during_close_wins_over_the_chosen_disposition(
     cancellation. Its cleanup still drains the emitter, then the original
     cancellation propagates and the deferral write never runs.
     """
-    closed: list[str] = []
+    closed_tasks: list[asyncio.Task[None] | None] = []
     close_started = asyncio.Event()
     original = ProgressEmitter.aclose
 
     async def _pausing_close(self: ProgressEmitter) -> None:
-        closed.append(str(self._node_id))
         close_started.set()
         try:
             await asyncio.Event().wait()
         finally:
-            await original(self)
+            try:
+                await original(self)
+            finally:
+                closed_tasks.append(self._flush_task)
 
     monkeypatch.setattr(ProgressEmitter, "aclose", _pausing_close)
 
@@ -486,22 +471,23 @@ async def test_a_cancellation_during_close_wins_over_the_chosen_disposition(
         await ctx.progress(50, "waiting", None)
         raise Snooze(timedelta(hours=1))
 
-    async with _watched_cadence_tasks() as leaked:
-        flow_id, runner = await _create_run(wf_pool, wf_schema, "cancel_in_close", body)
-        attempt = asyncio.create_task(runner.tick(flow_id))
-        await asyncio.wait_for(close_started.wait(), timeout=30.0)
-        attempt.cancel("cancelled during emitter close")
-        with pytest.raises(asyncio.CancelledError, match="cancelled during emitter close"):
-            await attempt
+    flow_id, runner = await _create_run(wf_pool, wf_schema, "cancel_in_close", body)
+    attempt = asyncio.create_task(runner.tick(flow_id))
+    await asyncio.wait_for(close_started.wait(), timeout=30.0)
+    attempt.cancel("cancelled during emitter close")
+    with pytest.raises(asyncio.CancelledError, match="cancelled during emitter close"):
+        await attempt
 
-        assert len(closed) == 1, f"the close ran {len(closed)} time(s): {closed}"
-        row = await _node_row(wf_conn, wf_schema, flow_id)
-        assert row["status"] == "running", (
-            "the deferral landed despite the cancellation during the close: the close's caller "
-            f"cancellation must outrank the body's chosen disposition ({dict(row)})"
-        )
-        assert row["error_class"] is None, dict(row)
-        assert not leaked(), "the cancelled close left a cadence flush task pending"
+    assert len(closed_tasks) == 1, f"the close ran {len(closed_tasks)} time(s): {closed_tasks}"
+    row = await _node_row(wf_conn, wf_schema, flow_id)
+    assert row["status"] == "running", (
+        "the deferral landed despite the cancellation during the close: the close's caller "
+        f"cancellation must outrank the body's chosen disposition ({dict(row)})"
+    )
+    assert row["error_class"] is None, dict(row)
+    assert closed_tasks[0] is not None and closed_tasks[0].done(), (
+        "the cancelled close left its cadence flush task unsettled"
+    )
 
 
 async def test_an_unencodable_exit_payload_fails_the_body_ladder(

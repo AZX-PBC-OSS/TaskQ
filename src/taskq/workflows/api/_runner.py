@@ -2478,46 +2478,38 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # a cold cache would otherwise have to acquire a connection from the
             # very pool the body is holding.
             await prime_pool_target(self.pool)
-        try:
-            step_input = (
-                await self._flow_input(flow_id) if flow_input is FLOW_INPUT_UNREAD else flow_input
-            )
-            ctx = build_step_context(
-                flow_id=flow_id,
-                job_id=JobId(row["id"]),
-                node_key=row["step_key"],
-                attempt=logical_attempt,
-                physical_attempt=attempt,
-                pool=self.pool,
-                wsql=self.wsql,
-                input=step_input,
-                map_index=row["map_index"],
-                ledger_id=ledger_id,
-                worker_id=self._worker_id,
-                is_chain_source=is_chain_source,
-                workflow_name=self.compiled.name,
-                redact=self._redact_hook(),
-                progress=emitter,
-                claim_epoch=claim_epoch,
-                # the run's declared admission control, handed to every
-                # ctx.emit_batch — the workflow-level declare's runtime wiring.
-                max_in_flight=getattr(self.compiled, "max_in_flight", None),
-                # the runtime info (the context contract — the observability
-                # primitive the body asserts on).
-                flow_name=self.compiled.name,
-                queue=self._body_queue(node, row),
-                claimed_at=datetime.now(UTC),
-                run_priority=run_priority,
-                cancel_state=cancel_state,
-                lock_lease=self._lock_lease,
-            )
-        except asyncio.CancelledError:
-            # The unfolded path's flow-input read is an await between the
-            # emitter's arming and the body boundary: cancellation here must
-            # not leave the cadence task alive to write this attempt's progress
-            # after its claim is released.
-            await emitter.aclose()
-            raise
+        step_input = (
+            await self._flow_input(flow_id) if flow_input is FLOW_INPUT_UNREAD else flow_input
+        )
+        ctx = build_step_context(
+            flow_id=flow_id,
+            job_id=JobId(row["id"]),
+            node_key=row["step_key"],
+            attempt=logical_attempt,
+            physical_attempt=attempt,
+            pool=self.pool,
+            wsql=self.wsql,
+            input=step_input,
+            map_index=row["map_index"],
+            ledger_id=ledger_id,
+            worker_id=self._worker_id,
+            is_chain_source=is_chain_source,
+            workflow_name=self.compiled.name,
+            redact=self._redact_hook(),
+            progress=emitter,
+            claim_epoch=claim_epoch,
+            # the run's declared admission control, handed to every
+            # ctx.emit_batch (the workflow-level declare's runtime wiring).
+            max_in_flight=getattr(self.compiled, "max_in_flight", None),
+            # the runtime info (the context contract, the observability
+            # primitive the body asserts on).
+            flow_name=self.compiled.name,
+            queue=self._body_queue(node, row),
+            claimed_at=datetime.now(UTC),
+            run_priority=run_priority,
+            cancel_state=cancel_state,
+            lock_lease=self._lock_lease,
+        )
 
         async def _route_deterministic_refusal(exc: Exception) -> str:
             """Route a deterministic authoring refusal to the ladder.
@@ -3362,7 +3354,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         attempt: int,
         node: Any,
         result: dict[str, object] | None,
-        emitter: ProgressEmitter | None = None,
         *,
         claim_epoch: int = 0,
         prebuilt_route_fork: ForkSpec | None = None,

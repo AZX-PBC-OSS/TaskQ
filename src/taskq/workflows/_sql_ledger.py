@@ -359,7 +359,7 @@ WHERE idempotency_scope = $1 AND idempotency_key = $2
 #: never committed), so window dedupe must never hand it back as a run, the
 #: same rule ``adopt_committed_run`` applies to explicit run keys. ``status``
 #: rides the index's INCLUDE list, so the exclusion is evaluated inside the
-#: index-only scan with no heap fetch.
+#: index-only scan with no extra heap access.
 #: Hitting this statement means returning the existing run (``created=False``).
 #: The statement itself writes nothing and takes no advisory lock; the producer
 #: holds the identity's ``unique_for`` serialization lock around this preflight

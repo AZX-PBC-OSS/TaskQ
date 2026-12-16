@@ -4,8 +4,10 @@
 one run of this workflow for this business entity in this period". The entity
 is the caller's ``identity_key`` (stored on the run's root row), the period is
 the caller's window, and ``unique_states`` decides which run states count as a
-match — the default folds ``succeeded`` in, because the work having already
-happened is exactly what the window exists to detect.
+match (the default includes ``succeeded`` because completed work is what the
+window exists to detect). Committed ``pending`` workflow roots are always
+excluded regardless of ``unique_states`` because they represent interrupted
+creates whose node rows never committed.
 
 The pairing rule is the vanilla one and is enforced identically here: a window
 without an identity is a documented no-op, never an error. What the contract
