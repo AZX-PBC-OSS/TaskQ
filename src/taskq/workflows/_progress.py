@@ -362,9 +362,24 @@ class ProgressEmitter:
     async def _flush_at_cadence(self) -> None:
         """Hold the cadence, write the latest, let the
         emissions that arrived during the hold ride along (the occurrence
-        counter counts them)."""
+        counter counts them), and keep the cadence ARMED: an emission
+        submitted while a flush's database write is in flight lands in the
+        buffer after the arming check in :meth:`_submit` ran (the task is
+        still live, so no new task arms), so the loop must pick it up on
+        the next cadence cycle instead of stranding it until a later
+        emission or the close."""
         await asyncio.sleep(self._cadence_s)
-        await self._flush_once()
+        while True:
+            await self._flush_once()
+            # Re-check under the lock with NO await between the check and a
+            # return: _submit runs synchronously, so an emission can only
+            # land before this check (the loop flushes it) or after the
+            # task completes (the arming check sees done() and arms a new
+            # task), and nothing can strand in between.
+            async with self._lock:
+                if self._closed or self._pending is None:
+                    return
+            await asyncio.sleep(self._cadence_s)
 
     async def _flush_once(self) -> None:
         """One drain: the STREAM append+trim (the drop count RETURNED) +
