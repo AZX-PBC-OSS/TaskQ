@@ -14,8 +14,8 @@ Design notes
 - Subscribe-before-query: the Redis channel is subscribed before the PG
   snapshot read to eliminate the race window where an event published between
   the PG read and the subscribe would be silently lost.
-- PG connections are short-lived: neither the opening snapshot nor tree-mode
-  reconciliation checkouts are held across a broker wait.
+- PG connections are short-lived: neither the opening snapshot nor a keepalive
+  reconciliation checkout is held across a broker wait.
 - The Redis subscribe and PG query happen in the handler body (before
   the response is created) so that 404/503 errors produce proper
   HTTP status codes rather than appearing inside an already-started SSE stream.
@@ -41,10 +41,11 @@ Design notes
   replacement. A driver error mid-read is followed the same way when the
   resolver already names a replacement, so a credential rotation
   (``TaskQ.reload_credentials()``) neither strands an active stream on a
-  retired broker nor lets redis-py resurrect one. Tree-mode reconciliation and
-  terminal liveness reads re-resolve the live PostgreSQL pool on every read for
-  the same reason. A host resolver that FastAPI cannot re-invoke safely (nested
-  ``Depends``, a yield dependency, extra parameters) is not called mid-stream:
+  retired broker nor lets redis-py resurrect one. Keepalive reconciliation
+  reads (the single-job keepalive tick and the tree's terminal liveness read)
+  re-resolve the live PostgreSQL pool on every read for the same reason. A host
+  resolver that FastAPI cannot re-invoke safely (nested ``Depends``, a yield
+  dependency, extra parameters) is not called mid-stream:
   the stream keeps the handle its request resolved and logs
   ``progress-stream-resolver-not-reinvocable`` once per router.
 - Standalone ``client=`` wiring: a host that already holds a ``TaskQ`` client
@@ -67,6 +68,9 @@ Design notes
   configures ``sse_heartbeat_interval`` (the clamp is logged at startup).
   The re-check itself is bounded too (``SESSION_RECHECK_TIMEOUT_SECS``): a
   verifier that hangs is fail-closed revocation, never a frozen generator.
+  The shared gate owns the reporting of every denial: a revoked session and a
+  re-check that outlived its bound each emit one warning, and a verifier that
+  raised emits one error, so one incident never reads as two contradictions.
   The check is cookie-only -- no session store, no DB round trip -- so
   server-side revocation of a still-validly-signed cookie is impossible by
   construction (docs/guides/sso.md states the same limits).
@@ -77,6 +81,18 @@ Design notes
   authorization at most once per effective heartbeat interval so bursty
   progress updates do not storm host authorization queries while revoked
   principals still lose stream access within a bounded window.
+- Durable reconciliation: Redis pub/sub is fire-and-forget, so a published
+  terminal (or progress) event can be dropped. On every keepalive tick a
+  single-job stream reads the job's own row - ``jobs`` first, then
+  ``jobs_archive`` - and ends the stream if PostgreSQL proves it terminal, or
+  forwards the durable snapshot when its ``progress_seq`` moved past the
+  stream's cursor. A tick PostgreSQL cannot answer (outage, timeout, no live
+  pool) or a row present in neither table ends the stream without ``event:
+  done``, so an outage never hides behind endless keepalives; the client
+  reconnects and recovers. Frames the channel does deliver are deduplicated the
+  way the Python client transport does it: only a ``progress`` envelope at or
+  behind the cursor is a duplicate, because a terminal ``state_change`` whose
+  ``progress_seq`` stood still is the event that closes the stream.
 - Opt-in root-tree streaming (``?include_children=true``): follows the whole
   fan-out beneath the requested job over two channels on ONE pubsub connection
   and one SSE slot - the root's per-job channel and the tree channel every
@@ -246,9 +262,17 @@ _monotonic_clock: Callable[[], float] = time.monotonic
 # byte-identical bodies to starlette's stdlib JSONResponse for these payloads.
 _OrjsonJSONResponse: "type[JSONResponse]" = orjson_response_class()
 
-# SQL for single-job snapshot reads and tree-mode reconciliation ticks (which
-# read only progress_state, progress_seq, and status).
+# SQL for single-job snapshot reads, the poll-state endpoint, and every
+# reconciliation tick (which read only progress_state, progress_seq, and
+# status).
 _PROGRESS_SQL = 'SELECT progress_state, progress_seq, status FROM "{schema}".jobs WHERE id = $1'
+
+# The same projection from the retention archive: a job pruned to
+# ``jobs_archive`` while a stream was open still has a durable terminal row,
+# so a single-job reconciliation looks here when ``jobs`` no longer has it.
+_ARCHIVED_PROGRESS_SQL = (
+    'SELECT progress_state, progress_seq, status FROM "{schema}".jobs_archive WHERE id = $1'
+)
 
 # Tree-mode opening read also selects ``parent_id`` and ``metadata`` so
 # ``_refuse_descendant_root`` can refuse both stamped descendants (naming their
@@ -377,10 +401,10 @@ def _resolve_last_event_id(
     2^31-1 sits far above anything the healthy pipeline issues and far
     below unbounded. Reading a bad id as "no cursor" instead would replay
     the stream from the snapshot and silently shadow a valid query
-    parameter.  And a cursor accepted ABOVE the ceiling is worse than a
-    rejected one: it fails the generator's ``seq <= last_emitted_seq``
-    dedup forever, a blackhole stream holding an SSE slot and a pubsub
-    subscription for the life of the connection.
+    parameter. And a cursor accepted ABOVE the ceiling is worse than a
+    rejected one: every later ``progress`` envelope fails the generator's
+    ``seq <= last_emitted_seq`` dedup, hiding all progress until a terminal
+    state change closes the stream.
     """
     header_val = request.headers.get("Last-Event-ID")
     if header_val is not None:
@@ -481,8 +505,8 @@ def _validate_progress_envelope(raw_str: str) -> dict[str, object]:
         # 01.00.20_03 widened it from int4), and 2^31-1 bounds what the wire
         # may claim far above anything the healthy pipeline issues. A lie that
         # passes the type check with a huge value would advance the single-job
-        # cursor past every future event and starve that stream into a
-        # blackhole; beyond the ceiling is malformed, discarded like any other
+        # cursor past every future progress event and hide all subsequent
+        # progress; beyond the ceiling is malformed, discarded like any other
         # malformed message.
         raise ValueError("seq outside the int4 cursor domain")
     terminal = envelope.get("terminal", False)
@@ -778,17 +802,20 @@ async def _admit_streaming_phase(
     session_valid: Callable[[], Awaitable[bool]],
     job_authorized: Callable[[Literal["initial", "streaming"]], Awaitable[bool]],
     pool_ready: Callable[[], bool],
-    log_fields: Mapping[str, object],
 ) -> bool:
     """The per-iteration gates that run after every broker read.
 
     Order matters and is the contract: session first (the cheap cookie/token
     re-check), then per-job authorization, then owner readiness immediately
-    before frame admission. The asynchronous checks can yield while the owner
-    closes, so the earlier pre-read readiness check cannot speak for this one.
+    before frame admission. The asynchronous checks can yield while the
+    owner closes, so the earlier pre-read readiness check cannot speak for
+    this one.
+
+    Each gate reports its own denial on its own surface (``session_gate`` for
+    the session, the authorization gate and the readiness gate for the other
+    two); this helper only orders them.
     """
     if not await session_valid():
-        logger.warning("sse-session-revoked", **log_fields, stream_phase="streaming")
         return False
     if not await job_authorized("streaming"):
         return False
@@ -809,9 +836,126 @@ async def _release_broker(
             release_stream_slot(sse_slot_semaphore, "progress", "progress-stream")
 
 
+class _Unavailable:
+    """The bounded read could not be answered; its warning is already logged."""
+
+    __slots__ = ()
+
+
+async def _read_live_pg[T](
+    resolve_pg_pool: Callable[[], Awaitable[BoundedPool | None]],
+    read: Callable[[BoundedPool], Awaitable[T]],
+    *,
+    unavailable_event: str,
+    log_fields: Mapping[str, object],
+) -> T | _Unavailable:
+    """Run one durable read through the live pool, or report it cannot be answered.
+
+    The one owner of the fail-closed read contract both stream families close
+    on. The pool is resolved per call, so a rotation that retired the pool the
+    previous read used is followed instead of surfacing as a closed-pool error,
+    and a resolver reporting no pool is the same outage as a failed read. Pool
+    resolution and the read itself run under
+    ``_STREAM_PG_READ_TIMEOUT_SECS + BROKER_READ_GRACE_SECS``, which also covers
+    a wedged socket the statement's own server-side bound cannot reach.
+    Failures are classified by :data:`_PG_OUTAGE_EXCEPTIONS` plus
+    ``BoundedPool``'s checkout ``HTTPException(503)``; a general ``PostgresError``
+    is deliberately absent, because a SQL error is this code's bug and must
+    propagate rather than masquerade as an outage.
+
+    An unavailable answer is fail-closed rather than a pass: a stream that
+    cannot prove a job's state cannot be trusted to end normally, so every
+    caller ends it without ``event: done`` and lets the client reconnect.
+    """
+    try:
+        # The app-level deadline covers live pool resolution as well as a
+        # wedged socket the statement's own server-side timeout cannot reach;
+        # the grace matches the broker read.
+        async with asyncio.timeout(
+            _STREAM_PG_READ_TIMEOUT_SECS + _stream_broker.BROKER_READ_GRACE_SECS
+        ):
+            pg_pool = await resolve_pg_pool()
+            if pg_pool is None:
+                logger.warning(unavailable_event, **log_fields, error_type="no_live_pool")
+                return _Unavailable()
+            return await read(pg_pool)
+    except HTTPException as exc:
+        if exc.status_code != 503:
+            raise
+        # BoundedPool's checkout timeout is already the postgres outage shape.
+        logger.warning(unavailable_event, **log_fields, error_type=type(exc).__name__)
+        return _Unavailable()
+    except _PG_OUTAGE_EXCEPTIONS as exc:
+        logger.warning(unavailable_event, **log_fields, error_type=type(exc).__name__)
+        return _Unavailable()
+
+
 # ------------------------------------------------------------------
 # SSE event generator
 # ------------------------------------------------------------------
+
+
+@dataclass(frozen=True, slots=True)
+class _DurableProgressSql:
+    """The job row projection a stream reconciles against, live table then archive.
+
+    Both statements carry the same ``progress_state, progress_seq, status``
+    projection and both are rendered from the schema the route resolved through
+    ``require_schema``, so the table names are identifiers this module
+    validated, never request text. Pairing them keeps a caller from wiring one
+    table without the other: a job pruned to the archive mid-stream is exactly
+    the case the second statement exists for.
+    """
+
+    live: str
+    archived: str
+
+
+async def _durable_progress_row(
+    resolve_pg_pool: Callable[[], Awaitable[BoundedPool | None]],
+    sql: _DurableProgressSql,
+    job_id: UUID,
+    *,
+    log_fields: Mapping[str, object],
+) -> Mapping[str, Any] | None:
+    """The job's durable row from ``jobs``, else ``jobs_archive``; ``None`` if unproven.
+
+    The authoritative answer a single-job stream acts on at a keepalive tick.
+    ``None`` is fail-closed rather than a pass: a job whose state PostgreSQL
+    cannot prove is one the stream cannot be trusted to keep open, so it ends
+    without ``event: done`` and the client reconnects. The two ways of not
+    getting an answer are logged apart - ``sse-progress-reconcile-unavailable``
+    from :func:`_read_live_pg` (no live pool, a checkout timeout, a read
+    timeout, a PostgreSQL outage) and ``sse-progress-reconcile-missing`` here
+    (the row is in neither table).
+
+    The live table is read first and the archive only on a miss, so a
+    streaming job costs one statement and a pruned terminal job still answers.
+    """
+
+    async def _read(pg_pool: BoundedPool) -> Mapping[str, Any] | None:
+        async with pg_pool.acquire() as conn:
+            row = await conn.fetchrow(sql.live, job_id)
+            if row is None:
+                row = await conn.fetchrow(sql.archived, job_id)
+            # Why the cast: asyncpg's Record is a mapping at runtime but its
+            # stubs do not declare the Mapping protocol.
+            return cast("Mapping[str, Any] | None", row)
+
+    row = await _read_live_pg(
+        resolve_pg_pool,
+        _read,
+        unavailable_event="sse-progress-reconcile-unavailable",
+        log_fields=log_fields,
+    )
+    if isinstance(row, _Unavailable):
+        return None
+    if row is None:
+        # Gone from both tables means the row was hard-deleted past retention
+        # (or never existed in this schema): either way the stream can no
+        # longer prove what the job did.
+        logger.warning("sse-progress-reconcile-missing", **log_fields)
+    return row
 
 
 async def _event_generator(
@@ -829,6 +973,8 @@ async def _event_generator(
     job_authorizer: Callable[[], Awaitable[bool]] | None = None,
     last_authorized_at: float | None = None,
     clock: Callable[[], float] | None = None,
+    resolve_pg_pool: Callable[[], Awaitable[BoundedPool | None]] | None = None,
+    durable_progress_sql: _DurableProgressSql | None = None,
 ) -> AsyncGenerator[ServerSentEvent, None]:
     """Yield SSE events from Redis pub/sub after the initial PG snapshot.
 
@@ -842,8 +988,10 @@ async def _event_generator(
     once per streaming-loop iteration -- before every yielded event and at
     every keepalive tick -- and a failure ends the stream: the finally below
     releases the SSE slot and unsubscribes/closes the Redis subscription. Any
-    exception out of the verifier is treated as revocation (fail closed); the
-    browser's EventSource reconnects and is refused at the door.
+    exception out of the verifier is treated as revocation (fail closed) and
+    reported under ``sse-session-verifier-error`` with its cause, never as a
+    revoked session; the browser's EventSource reconnects and is refused at
+    the door.
 
     ``pool_readiness`` is the host admin's cheap live-primary-pool check. It
     runs at the same cadence so closing the client ends even a stream whose
@@ -859,6 +1007,16 @@ async def _event_generator(
     ``clock() - last_authorized_at >= heartbeat_secs``. Revocation, timeout, or
     unexpected error ends the stream immediately without emitting
     ``event: done`` so the finally releases pubsub and the SSE slot.
+
+    ``resolve_pg_pool`` and ``durable_progress_sql`` together turn on the
+    keepalive reconciliation every production route uses: a tick with no
+    published message reads the job's durable row (live table, then archive)
+    and ends the stream when PostgreSQL proves it terminal, forwards the row's
+    snapshot when its ``progress_seq`` moved past this stream's cursor, and
+    otherwise keeps the keepalive. A tick it cannot answer - an outage, a
+    timeout, no live pool, or a row in neither table - ends the stream without
+    ``event: done`` so an outage is never hidden behind endless keepalives.
+    Both are optional so a direct caller can drive the pub/sub loop alone.
     """
 
     clock_fn = _monotonic_clock if clock is None else clock
@@ -866,8 +1024,9 @@ async def _event_generator(
     _session_still_valid = session_gate(
         session_verifier,
         logger,
+        revoked_warning="sse-session-revoked",
         timeout_warning="sse-session-recheck-timeout",
-        timeout_fields=log_fields,
+        log_fields=log_fields,
     )
     _job_still_authorized = _job_authorization_gate(
         job_authorizer,
@@ -884,7 +1043,6 @@ async def _event_generator(
             session_valid=_session_still_valid,
             job_authorized=_job_still_authorized,
             pool_ready=_pool_still_ready,
-            log_fields=log_fields,
         )
 
     # Normalised once at entry. Production hands the route's broker (one owner
@@ -906,11 +1064,6 @@ async def _event_generator(
 
     try:
         if not await _session_still_valid():
-            logger.warning(
-                "sse-session-revoked",
-                **log_fields,
-                stream_phase="initial",
-            )
             return
 
         if not await _job_still_authorized("initial"):
@@ -966,11 +1119,46 @@ async def _event_generator(
                 session_valid=_session_still_valid,
                 job_authorized=_job_still_authorized,
                 pool_ready=_pool_still_ready,
-                log_fields=log_fields,
             ):
                 return
 
             if raw_msg is None:
+                if resolve_pg_pool is None or durable_progress_sql is None:
+                    yield _make_keepalive()
+                    continue
+
+                row = await _durable_progress_row(
+                    resolve_pg_pool, durable_progress_sql, job_id, log_fields=log_fields
+                )
+                # The reconciliation awaits PostgreSQL after the admission
+                # gates; a revocation or owner loss during that wait wins over
+                # the frame or keepalive it would have produced.
+                if not await _admit_streaming_phase(
+                    session_valid=_session_still_valid,
+                    job_authorized=_job_still_authorized,
+                    pool_ready=_pool_still_ready,
+                ):
+                    return
+                if row is None:
+                    return
+
+                row_status: str = row["status"]
+                row_seq: int = row["progress_seq"]
+                row_data = _serialize_progress_state(row["progress_state"])
+                if row_status in TERMINAL_STATUSES:
+                    # The dropped terminal publish: the browser must learn the
+                    # job is over, so the row's own terminal state is delivered
+                    # even at or behind the seq the stream already emitted. The
+                    # wire cursor still only ever advances.
+                    last_emitted_seq = max(last_emitted_seq, row_seq)
+                    yield _make_sse_event(event="terminal", seq=last_emitted_seq, data=row_data)
+                    async for frame in _completion(_admit_completion):
+                        yield frame
+                    return
+                if row_seq > last_emitted_seq:
+                    last_emitted_seq = row_seq
+                    yield _make_sse_event(event="progress", seq=last_emitted_seq, data=row_data)
+                    continue
                 yield _make_keepalive()
                 continue
 
@@ -996,17 +1184,21 @@ async def _event_generator(
                 logger.debug("sse-redis-malformed-message", **log_fields)
                 continue
 
-            # filter duplicates.
-            if seq <= last_emitted_seq:
+            # Duplicate filter, mirroring the Python client transport: only a
+            # ``progress`` envelope at or behind the cursor is a duplicate. A
+            # terminal write's seq expression can stand still, so a
+            # ``state_change`` at the cursor is the event that closes the
+            # stream and dropping it strands the browser on keepalives.
+            if envelope["kind"] == "progress" and seq <= last_emitted_seq:
                 continue
 
-            last_emitted_seq = seq
+            last_emitted_seq = max(last_emitted_seq, seq)
 
             if terminal:
                 # terminal event, emit payload then done, close.
                 yield _make_sse_event(
                     event="terminal",
-                    seq=seq,
+                    seq=last_emitted_seq,
                     data=raw_str,
                 )
                 async for frame in _completion(_admit_completion):
@@ -1015,7 +1207,7 @@ async def _event_generator(
 
             yield _make_sse_event(
                 event="progress",
-                seq=seq,
+                seq=last_emitted_seq,
                 data=raw_str,
             )
 
@@ -1063,35 +1255,24 @@ async def _tree_drained(
     previous read used is followed here rather than surfacing as a closed-pool
     error. ``None`` from the resolver is the same outage as a failed read.
     """
-    try:
-        # The app-level deadline covers live pool resolution as well as a
-        # wedged socket that the statement's own server-side timeout cannot
-        # reach; the grace matches the broker read.
-        async with asyncio.timeout(
-            _STREAM_PG_READ_TIMEOUT_SECS + _stream_broker.BROKER_READ_GRACE_SECS
-        ):
-            pg_pool = await resolve_pg_pool()
-            if pg_pool is None:
-                logger.warning(
-                    "sse-tree-liveness-unavailable", **log_fields, error_type="no_live_pool"
-                )
-                return None
-            active = await _has_active_descendants(
-                pg_pool,
-                sql,
-                # Why the cast: the route's path parameter is a plain UUID; the
-                # read's parameter is the same value under the domain newtype.
-                cast("JobId", root_job_id),
-                timeout=_STREAM_PG_READ_TIMEOUT_SECS,
-            )
-    except HTTPException as exc:
-        if exc.status_code != 503:
-            raise
-        # BoundedPool's checkout timeout is already the postgres outage shape.
-        logger.warning("sse-tree-liveness-unavailable", **log_fields, error_type=type(exc).__name__)
-        return None
-    except _PG_OUTAGE_EXCEPTIONS as exc:
-        logger.warning("sse-tree-liveness-unavailable", **log_fields, error_type=type(exc).__name__)
+
+    async def _read(pg_pool: BoundedPool) -> bool:
+        return await _has_active_descendants(
+            pg_pool,
+            sql,
+            # Why the cast: the route's path parameter is a plain UUID; the
+            # read's parameter is the same value under the domain newtype.
+            cast("JobId", root_job_id),
+            timeout=_STREAM_PG_READ_TIMEOUT_SECS,
+        )
+
+    active = await _read_live_pg(
+        resolve_pg_pool,
+        _read,
+        unavailable_event="sse-tree-liveness-unavailable",
+        log_fields=log_fields,
+    )
+    if isinstance(active, _Unavailable):
         return None
     return not active
 
@@ -1247,8 +1428,9 @@ async def _tree_event_generator(
     _session_still_valid = session_gate(
         session_verifier,
         logger,
+        revoked_warning="sse-session-revoked",
         timeout_warning="sse-session-recheck-timeout",
-        timeout_fields=log_fields,
+        log_fields=log_fields,
     )
     _job_still_authorized = _job_authorization_gate(
         job_authorizer,
@@ -1265,7 +1447,6 @@ async def _tree_event_generator(
             session_valid=_session_still_valid,
             job_authorized=_job_still_authorized,
             pool_ready=_pool_still_ready,
-            log_fields=log_fields,
         )
 
     async def _reconcile() -> _TreeTick:
@@ -1278,31 +1459,21 @@ async def _tree_event_generator(
         to be terminal, so a busy tree does not turn every tick into a query.
         """
         nonlocal root_status
-        try:
-            async with asyncio.timeout(
-                _STREAM_PG_READ_TIMEOUT_SECS + _stream_broker.BROKER_READ_GRACE_SECS
-            ):
-                pg_pool = await resolve_pg_pool()
-                if pg_pool is None:
-                    logger.warning(
-                        "sse-tree-reconcile-unavailable", **log_fields, error_type="no_live_pool"
-                    )
-                    return _TreeTick(outcome="unavailable", frame=None)
-                async with pg_pool.acquire() as conn:
-                    row = await conn.fetchrow(sql_text, root_job_id)
-        except HTTPException as exc:
-            if exc.status_code != 503:
-                raise
-            logger.warning(
-                "sse-tree-reconcile-unavailable", **log_fields, error_type=type(exc).__name__
-            )
-            return _TreeTick(outcome="unavailable", frame=None)
-        except _PG_OUTAGE_EXCEPTIONS as exc:
-            logger.warning(
-                "sse-tree-reconcile-unavailable", **log_fields, error_type=type(exc).__name__
-            )
-            return _TreeTick(outcome="unavailable", frame=None)
 
+        async def _read(pg_pool: BoundedPool) -> Mapping[str, Any] | None:
+            async with pg_pool.acquire() as conn:
+                # Why the cast: asyncpg's Record is a mapping at runtime but its
+                # stubs do not declare the Mapping protocol.
+                return cast("Mapping[str, Any] | None", await conn.fetchrow(sql_text, root_job_id))
+
+        row = await _read_live_pg(
+            resolve_pg_pool,
+            _read,
+            unavailable_event="sse-tree-reconcile-unavailable",
+            log_fields=log_fields,
+        )
+        if isinstance(row, _Unavailable):
+            return _TreeTick(outcome="unavailable", frame=None)
         if row is None:
             # The stream cannot prove a tree it can no longer observe has come
             # to rest; say so instead of serving keepalives forever.
@@ -1402,7 +1573,6 @@ async def _tree_event_generator(
 
     try:
         if not await _session_still_valid():
-            logger.warning("sse-session-revoked", **log_fields, stream_phase="initial")
             return
         if not await _job_still_authorized("initial"):
             return
@@ -1430,7 +1600,6 @@ async def _tree_event_generator(
                 session_valid=_session_still_valid,
                 job_authorized=_job_still_authorized,
                 pool_ready=_pool_still_ready,
-                log_fields=log_fields,
             ):
                 return
 
@@ -1442,7 +1611,6 @@ async def _tree_event_generator(
                     session_valid=_session_still_valid,
                     job_authorized=_job_still_authorized,
                     pool_ready=_pool_still_ready,
-                    log_fields=log_fields,
                 ):
                     return
                 if tick.frame is not None:
@@ -1494,7 +1662,6 @@ async def _tree_event_generator(
                 session_valid=_session_still_valid,
                 job_authorized=_job_still_authorized,
                 pool_ready=_pool_still_ready,
-                log_fields=log_fields,
             ):
                 return
             if raw_msg is None:
@@ -1686,7 +1853,8 @@ def create_router(
         every Redis read (the retired subscription is closed without an
         ``UNSUBSCRIBE`` and the replacement is subscribed, preserving the
         stream's dedup cursor, authorization, and SSE slot), and its live pool
-        re-read before every tree-mode reconciliation and liveness read. A
+        re-read before every reconciliation and liveness read (a single-job
+        keepalive tick, and in tree mode every root and descendant read). A
         FastAPI ``app.dependency_overrides`` entry for the resolver is honoured
         the same way: the override itself participates in the shape check.
     pool_readiness:
@@ -1707,6 +1875,10 @@ def create_router(
         ``SESSION_RECHECK_TIMEOUT_SECS`` (5 s): a verifier that hangs or
         outlives the bound is treated as failure -- fail closed -- so a wedged
         host verifier cannot freeze the generator inside its keepalive path.
+        A verifier that raises is fail-closed too, and is reported once as
+        ``sse-session-verifier-error`` with the exception's type and scrubbed
+        traceback, never as a revoked session, so a broken session store is
+        not misread as an operator logging out.
         When omitted, the router derives it from the ``session_verifier``
         attribute the taskq auth dependencies (``create_auth_dependency``,
         ``token_auth``) attach to the callable they return. A host supplying
@@ -2335,6 +2507,12 @@ def create_router(
                     clock=_monotonic_clock,
                 )
             else:
+                # The keepalive reconciliation reads the same projection from
+                # the live table, then from the archive a pruned job moved to.
+                durable_progress_sql = _DurableProgressSql(
+                    live=reconcile_sql,
+                    archived=_ARCHIVED_PROGRESS_SQL.format(schema=schema),
+                )
                 body = _event_generator(
                     pubsub=broker,
                     channel=progress_topic,
@@ -2350,6 +2528,8 @@ def create_router(
                     job_authorizer=_job_authorizer,
                     last_authorized_at=last_authorized_at,
                     clock=_monotonic_clock,
+                    resolve_pg_pool=resolve_stream_pool,
+                    durable_progress_sql=durable_progress_sql,
                 )
 
             return ManagedEventSourceResponse(
@@ -2430,8 +2610,8 @@ def create_router(
         # consumer passes the seq its progress buffer just flushed,
         # exactly the row's current cursor, so the status flips terminal
         # and the cursor stands still. A 304 there would hide the
-        # terminal transition behind an unchanged cursor, and the poll
-        # client (realtime.js stops only on a downloaded terminal status)
+        # terminal transition behind an unchanged cursor, and a polling-only
+        # client (which stops only on a downloaded terminal status)
         # would render running forever. A terminal row therefore always
         # answers 200: the terminal body is the last body a poll client
         # needs, the one download that ends the poll loop, so the cost is

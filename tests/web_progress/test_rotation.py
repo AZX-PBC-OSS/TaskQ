@@ -1604,3 +1604,135 @@ async def test_hung_async_pg_resolver_during_tree_reconciliation_times_out_witho
     )
     assert retried.status_code == 200
     await _read_frames(retried, limit=1)
+
+
+class _RecordingPool(_StubPool):
+    """StubPool that counts the checkouts it served, so a read is attributable."""
+
+    def __init__(self, row: dict[str, Any]) -> None:
+        super().__init__(row)
+        self.checkouts = 0
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        self.checkouts += 1
+        return super().acquire(timeout=timeout)
+
+
+@pytest.mark.asyncio
+async def test_keepalive_reconciliation_follows_a_single_job_pg_pool_rotation() -> None:
+    """A single-job stream re-reads the live pool on every reconciliation tick.
+
+    The pool a stream opened with is retired by a credential rotation while the
+    stream is idle. The tick's reconciliation must read through the replacement,
+    or a rotated pool turns the next keepalive into a closed-pool error.
+    """
+    opening = _RecordingPool(_pg_row(status="running", progress_seq=5))
+    replacement = _RecordingPool(_pg_row(status="succeeded", progress_seq=5))
+    live = _LiveRedis(opening)
+    pubsub = _StubPubSub([None])
+    redis = _StubRedis(pubsub)
+    router = create_router(
+        opening,  # pyright: ignore[reportArgumentType]  # Why: duck-typed stub pool stands in for the asyncpg pool the route reads.
+        redis,  # pyright: ignore[reportArgumentType]
+        schema=_SCHEMA_LABEL,
+        resolve_pg_pool=live,
+        sse_heartbeat_interval=_HEARTBEAT,
+        max_sse_connections=1,
+    )
+    endpoint = next(
+        route.endpoint
+        for route in router.routes
+        if isinstance(route, APIRoute) and route.path.endswith("/progress/stream")
+    )
+
+    response = await endpoint(
+        job_id=_JOB_ID,
+        request=_mock_request(),
+        last_event_id=None,
+        pg_pool=opening,
+        redis_client=redis,
+        schema=_SCHEMA_LABEL,
+    )
+    frames: list[ServerSentEvent] = []
+    async with contextlib.aclosing(response.body_iterator) as body:
+        # The opening snapshot is already read; the rotation lands before the
+        # keepalive tick reads the row again.
+        frames.append(await body.__anext__())
+        live.client = replacement
+        async for frame in body:
+            frames.append(frame)
+
+    assert [frame.event for frame in frames] == ["progress", "terminal", "done"]
+    assert replacement.checkouts == 1, (
+        "the reconciliation must read through the pool the resolver reports now"
+    )
+
+
+@pytest.mark.asyncio
+async def test_hung_async_pg_resolver_mid_stream_times_out_without_done_and_releases_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A wedged async PG resolver on a single-job keepalive tick fails closed and frees its slot."""
+    monkeypatch.setattr(progress_mod, "_STREAM_PG_READ_TIMEOUT_SECS", 0.02)
+    monkeypatch.setattr(broker_mod, "BROKER_READ_GRACE_SECS", 0.01)
+
+    opening_pool = _StubPool(_pg_row(status="running", progress_seq=5))
+    hang_pool = False
+
+    def _idle_then_wedge_pg() -> None:
+        nonlocal hang_pool
+        hang_pool = True
+        return None
+
+    async def _resolve_pg() -> Any:
+        if hang_pool:
+            await asyncio.Event().wait()
+        return opening_pool
+
+    pubsub = _StubPubSub([_idle_then_wedge_pg])
+    redis = _StubRedis(pubsub)
+    router = create_router(
+        None,
+        redis,
+        schema=_SCHEMA_LABEL,
+        resolve_pg_pool=_resolve_pg,
+        sse_heartbeat_interval=_HEARTBEAT,
+        max_sse_connections=1,
+    )
+    endpoint = next(
+        route.endpoint
+        for route in router.routes
+        if isinstance(route, APIRoute) and route.path.endswith("/progress/stream")
+    )
+
+    with structlog.testing.capture_logs() as captured:
+        async with asyncio.timeout(2.0):
+            response = await endpoint(
+                job_id=_JOB_ID,
+                request=_mock_request(),
+                last_event_id=None,
+                pg_pool=opening_pool,
+                redis_client=redis,
+                schema=_SCHEMA_LABEL,
+            )
+            frames = await _read_frames(response)
+
+    assert [frame.event for frame in frames] == ["progress"]
+    assert pubsub.closed is True
+    unavailable = [
+        entry for entry in captured if entry["event"] == "sse-progress-reconcile-unavailable"
+    ]
+    assert [entry.get("error_type") for entry in unavailable] == ["TimeoutError"]
+
+    # The single SSE permit was released cleanly.
+    hang_pool = False
+    retried = await endpoint(
+        job_id=_JOB_ID,
+        request=_mock_request(),
+        last_event_id=None,
+        pg_pool=opening_pool,
+        redis_client=redis,
+        schema=_SCHEMA_LABEL,
+    )
+    assert retried.status_code == 200
+    await _read_frames(retried, limit=1)

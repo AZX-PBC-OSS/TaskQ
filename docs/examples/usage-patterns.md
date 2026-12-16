@@ -639,7 +639,7 @@ stream.addEventListener("terminal", (event) => {
 
 !!! warning "Tradeoffs"
     Progress is best-effort: the Redis publish is fire-and-forget and may arrive out
-    of order, and the stream discards older sequence numbers. The Postgres row is the
+    of order, and the stream discards older progress sequence numbers while still delivering terminal frames. The Postgres row is the
     durable source of truth. Do not treat a dropped frame as a state change.
 
 ## 8. React to lifecycle events

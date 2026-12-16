@@ -643,8 +643,9 @@ class JobContext[P: BaseModel]:
 
         The Redis publish is genuinely fire-and-forget: it may complete out
         of order relative to other in-flight publishes for the same job.
-        Consumers reading the SSE/pub-sub stream already discard any event
-        whose ``seq`` is not greater than the last one seen (see
+        Consumers reading the SSE/pub-sub stream discard a ``progress``
+        event whose ``seq`` is not greater than the last one seen, while a
+        terminal state change at that cursor remains deliverable (see
         :mod:`taskq.web.progress`), so out-of-order or dropped publishes
         never corrupt displayed state, the buffer mutation above (and the
         eventual Postgres flush) is the durable source of truth. Failures

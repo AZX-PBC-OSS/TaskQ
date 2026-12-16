@@ -86,6 +86,10 @@ class _KeepalivePubSub:
         self.closed = True
 
 
+class _VerifierControlError(BaseException):
+    """A host control-flow exception that is not an ordinary verifier failure."""
+
+
 class _StubRedis:
     def __init__(self, pubsub: _KeepalivePubSub) -> None:
         self._pubsub = pubsub
@@ -183,6 +187,18 @@ async def _wait_for_snapshot(chunks: list[bytes], *, timeout: float = 5.0) -> No
             return
         await asyncio.sleep(0.005)
     raise AssertionError(f"snapshot frame never arrived; got {chunks!r}")
+
+
+_SESSION_DENIAL_EVENTS = (
+    "sse-session-revoked",
+    "sse-session-recheck-timeout",
+    "sse-session-verifier-error",
+)
+
+
+def _session_denials(logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The session gate's denial lines, in emission order."""
+    return [entry for entry in logs if entry["event"] in _SESSION_DENIAL_EVENTS]
 
 
 # ── the triaged scenario, driven in-process over ASGI ─────────────────────
@@ -356,7 +372,13 @@ async def test_generator_recheck_false_at_open_yields_nothing() -> None:
     assert events == [], f"no frame may be emitted on a revoked session, got {events!r}"
     assert pubsub.unsubscribed and pubsub.closed
     assert slot.locked() is False, "the slot must be released when the generator exits"
-    assert any(log["event"] == "sse-session-revoked" for log in logs)
+    denials = _session_denials(logs)
+    assert [(entry["event"], entry["stream_phase"]) for entry in denials] == [
+        ("sse-session-revoked", "initial")
+    ], f"the refusal must be named once as a revocation, got {denials!r}"
+    assert denials[0]["job_id"] and denials[0]["channel"], (
+        f"the revocation must name the stream it ended, got {denials[0]!r}"
+    )
 
 
 async def test_generator_recheck_flip_ends_stream_at_next_tick() -> None:
@@ -428,8 +450,9 @@ async def test_generator_recheck_between_terminal_and_done_withholds_done() -> N
 
 
 async def test_generator_recheck_error_fails_closed() -> None:
-    """A verifier that raises is treated as revoked: the stream ends rather
-    than continuing on an unknown session state."""
+    """A verifier that raises is treated as revocation: the stream ends rather
+    than continuing on an unknown session state, and the crash is reported as
+    itself (with its cause) instead of as a session revocation."""
     pubsub = _KeepalivePubSub()
     slot = asyncio.Semaphore(1)
     await slot.acquire()
@@ -449,11 +472,147 @@ async def test_generator_recheck_error_fails_closed() -> None:
         sse_slot_semaphore=slot,
         session_verifier=_broken,
     )
-    events = await _drain_limited(gen, limit=1)
+    with structlog.testing.capture_logs() as logs:
+        events = await _drain_limited(gen, limit=1)
 
     assert events == []
     assert pubsub.unsubscribed and pubsub.closed
     assert slot.locked() is False
+    denials = _session_denials(logs)
+    assert [entry["event"] for entry in denials] == ["sse-session-verifier-error"], (
+        f"a verifier crash is one incident, not a crash plus a revocation: {denials!r}"
+    )
+    assert denials[0]["log_level"] == "error"
+    assert denials[0]["stream_phase"] == "initial"
+    assert denials[0]["error_type"] == "RuntimeError"
+    assert isinstance(denials[0]["exc_info"], RuntimeError), (
+        "the crash must carry its traceback cause, not a bare string"
+    )
+    assert denials[0]["job_id"] and denials[0]["channel"]
+
+
+async def test_generator_recheck_host_timeout_is_not_reported_as_a_recheck_timeout() -> None:
+    """A verifier that raises ``TimeoutError`` failed; it did not outlive
+    TaskQ's own bound, so it must be reported as a verifier error rather than
+    as a re-check timeout an operator would read as a hung IdP."""
+    pubsub = _KeepalivePubSub()
+    slot = asyncio.Semaphore(1)
+    await slot.acquire()
+
+    async def _host_timeout() -> bool:
+        raise TimeoutError("introspection request timed out")
+
+    gen = _event_generator(
+        pubsub=pubsub,  # pyright: ignore[reportArgumentType]  # Why: duck-typed pubsub double.
+        channel="chan",
+        job_id=new_uuid(),
+        is_terminal=False,
+        progress_seq=5,
+        progress_data="{}",
+        resolved_last_event_id=None,
+        heartbeat_secs=0.02,
+        sse_slot_semaphore=slot,
+        session_verifier=_host_timeout,
+    )
+    with structlog.testing.capture_logs() as logs:
+        events = await _drain_limited(gen, limit=1)
+
+    assert events == []
+    assert pubsub.unsubscribed and pubsub.closed
+    assert slot.locked() is False
+    denials = _session_denials(logs)
+    assert [entry["event"] for entry in denials] == ["sse-session-verifier-error"], (
+        f"a host-raised TimeoutError is a verifier failure, got {denials!r}"
+    )
+    assert denials[0]["log_level"] == "error"
+    assert denials[0]["error_type"] == "TimeoutError"
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        pytest.param(asyncio.CancelledError(), id="cancelled"),
+        pytest.param(_VerifierControlError(), id="control-exception"),
+    ],
+)
+async def test_generator_recheck_base_exceptions_propagate_without_denial_logs(
+    failure: BaseException,
+) -> None:
+    """Cancellation and other host control exceptions are not verifier denials.
+
+    They propagate unchanged so ASGI shutdown keeps its meaning, while the
+    generator still releases its pubsub and SSE permit and logs no revocation,
+    timeout, or verifier-error event for the interrupted check.
+    """
+    pubsub = _KeepalivePubSub()
+    slot = asyncio.Semaphore(1)
+    await slot.acquire()
+
+    async def _interrupted() -> bool:
+        raise failure
+
+    gen = _event_generator(
+        pubsub=pubsub,  # pyright: ignore[reportArgumentType]  # Why: duck-typed pubsub double.
+        channel="chan",
+        job_id=new_uuid(),
+        is_terminal=False,
+        progress_seq=5,
+        progress_data="{}",
+        resolved_last_event_id=None,
+        heartbeat_secs=0.02,
+        sse_slot_semaphore=slot,
+        session_verifier=_interrupted,
+    )
+    with structlog.testing.capture_logs() as logs, pytest.raises(type(failure)) as caught:
+        await _drain_limited(gen, limit=1)
+
+    assert caught.value is failure
+    assert pubsub.unsubscribed and pubsub.closed
+    assert slot.locked() is False
+    assert _session_denials(logs) == []
+
+
+async def test_generator_recheck_raising_mid_stream_emits_no_further_frames() -> None:
+    """A verifier that starts raising after the snapshot ends a live stream:
+    no further frame or keepalive is emitted, the resources are released, and
+    the crash is reported once with the streaming phase."""
+    pubsub = _KeepalivePubSub()
+    slot = asyncio.Semaphore(1)
+    await slot.acquire()
+    calls = 0
+
+    async def _raise_after_the_snapshot() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            raise RuntimeError("the session store went away")
+        return True
+
+    gen = _event_generator(
+        pubsub=pubsub,  # pyright: ignore[reportArgumentType]  # Why: duck-typed pubsub double.
+        channel="chan",
+        job_id=new_uuid(),
+        is_terminal=False,
+        progress_seq=5,
+        progress_data="{}",
+        resolved_last_event_id=None,
+        heartbeat_secs=0.02,
+        sse_slot_semaphore=slot,
+        session_verifier=_raise_after_the_snapshot,
+    )
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(2.0):
+            events = [event async for event in gen]
+
+    assert [event.event for event in events] == ["progress"], (
+        f"only the frame checked before the crash may be delivered, got {events!r}"
+    )
+    assert pubsub.unsubscribed and pubsub.closed
+    assert slot.locked() is False
+    denials = _session_denials(logs)
+    assert [(entry["event"], entry["stream_phase"]) for entry in denials] == [
+        ("sse-session-verifier-error", "streaming")
+    ], f"the crash must be named once with its phase, got {denials!r}"
 
 
 async def test_generator_recheck_pass_delivers_events() -> None:
@@ -559,9 +718,12 @@ async def test_hung_verifier_is_bounded_and_fails_closed() -> None:
     )
     assert slot.locked() is False, "the wedged stream must still release its SSE slot"
     timeouts = [e for e in logs if e.get("event") == "sse-session-recheck-timeout"]
-    assert timeouts, (
+    assert [entry["stream_phase"] for entry in timeouts] == ["initial"], (
         "the timeout must be visible as its own incident: logging it as a "
         "plain revocation sends an operator chasing a logout that never happened"
+    )
+    assert not [e for e in logs if e.get("event") == "sse-session-revoked"], (
+        "a hung verifier is one timeout incident, not a timeout plus a revocation"
     )
 
 

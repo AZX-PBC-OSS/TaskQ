@@ -109,3 +109,50 @@ def test_exception_text_is_scrubbed_before_any_handler_sees_it(
     assert CANARY not in own_output
     assert DIAGNOSTIC in own_output
     assert "UniqueViolationError" in own_output
+
+
+async def test_session_verifier_crash_is_scrubbed_before_any_handler_sees_it(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """The SSE session gate logs a verifier crash with ``exc_info``, so a
+    verifier whose store leaks a row value must be scrubbed on both channels
+    while the stream still fails closed and the cause stays diagnosable.
+
+    The gate takes its logger as a parameter, so this drives the production
+    logging path without an HTTP request: what the gate emits is exactly what
+    an operator's root handlers receive.
+    """
+    pytest.importorskip("fastapi")
+    pytest.importorskip("sse_starlette")
+    from taskq.web._sse_limit import session_gate
+
+    setup_logging(level="INFO", log_format="json")
+    foreign = _ForeignHandler()
+    logging.root.handlers.insert(0, foreign)
+    try:
+
+        async def _broken() -> bool:
+            raise _unique_violation()
+
+        gate = session_gate(
+            _broken,
+            get_logger("taskq.web._sse_limit"),
+            revoked_warning="sse-session-revoked",
+            timeout_warning="sse-session-recheck-timeout",
+            log_fields={"job_id": "job-1", "channel": "taskq:events:job-1"},
+        )
+        assert await gate() is False, "a verifier crash must fail closed"
+    finally:
+        logging.root.removeHandler(foreign)
+
+    assert len(foreign.seen) == 1
+    exc_info, message, rendered = foreign.seen[0]
+    assert CANARY not in rendered, f"row value reached a foreign handler:\n{rendered}"
+    assert exc_info is None
+    assert CANARY not in message
+
+    own_output = capsys.readouterr().err
+    assert CANARY not in own_output
+    assert "sse-session-verifier-error" in own_output
+    assert "UniqueViolationError" in own_output
+    assert DIAGNOSTIC in own_output

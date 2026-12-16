@@ -1938,19 +1938,10 @@ def _register_flow_progress_stream(router: APIRouter) -> None:
         session_still_valid = session_gate(
             (lambda: session_verifier(request)) if session_verifier is not None else None,
             logger,
+            revoked_warning="flow-progress-session-revoked",
             timeout_warning="flow-progress-session-recheck-timeout",
-            timeout_fields={"flow_id": str(flow_id)},
+            log_fields={"flow_id": str(flow_id)},
         )
-
-        async def _should_continue() -> bool:
-            if await session_still_valid():
-                return True
-            logger.warning(
-                "flow-progress-session-revoked",
-                flow_id=str(flow_id),
-                stream_phase="streaming",
-            )
-            return False
 
         # All admin SSE routes share one global concurrency budget so concurrent
         # streams cannot multiply across endpoints. Every permit below is a
@@ -2027,11 +2018,6 @@ def _register_flow_progress_stream(router: APIRouter) -> None:
                     # Refused at the door: no LISTEN consumer, no display read,
                     # no frame. The managed response's finalizer hands both
                     # permits back.
-                    logger.warning(
-                        "flow-progress-session-revoked",
-                        flow_id=str(flow_id),
-                        stream_phase="initial",
-                    )
                     return
 
                 try:
@@ -2055,7 +2041,7 @@ def _register_flow_progress_stream(router: APIRouter) -> None:
                             listener=listener,
                             resolve_pool=read_pool,
                             on_listener_closed=_drop_listener_and_release_lease,
-                            should_continue=_should_continue,
+                            should_continue=session_still_valid,
                         )
                     ) as frames:
                         async for frame in frames:

@@ -106,6 +106,10 @@ _ANOMALY_REPRESENTATIVES = (
     "sse-redis-unavailable",
     "sse-redis-resubscribe-failed",
     "progress-stream-resolver-not-reinvocable",
+    # One event name for a host session verifier that raised on any SSE
+    # stream's re-check, so an operator reads the crash itself rather than a
+    # contradictory revocation line.
+    "sse-session-verifier-error",
     "migration-concurrent-index-failed",
     "migrate-status-invalid-index-check-failed",
     "isolate-pool-unavailable-release",
@@ -300,6 +304,27 @@ def test_filter_at_warning_keeps_anomalies(events_level: object) -> None:
     classification is by event NAME, not stdlib level."""
     captured = _capture_with_filter("warning", _ANOMALY_REPRESENTATIVES)
     assert _captured_names(captured) == set(_ANOMALY_REPRESENTATIVES)
+
+
+def test_session_verifier_error_is_classified_so_it_survives_warning_and_off(
+    events_level: object,
+) -> None:
+    """A verifier crash on an SSE stream must stay visible at every level.
+
+    The production call site emits it at ERROR, which survives ``off`` by
+    level alone. The INFO arm is what proves the classification is doing the
+    work: at ``off`` an INFO-method emission is dropped, so the event is not
+    merely passing through the fail-open path.
+    """
+    name = "sse-session-verifier-error"
+    assert name in obs_structlog._ANOMALY_EVENTS
+
+    assert _capture_with_filter("warning", (name,)) == [
+        {"event": name, "methods": ["info", "warning", "error"]}
+    ]
+    assert _capture_with_filter("off", (name,)) == [
+        {"event": name, "methods": ["warning", "error"]}
+    ]
 
 
 def test_queue_partition_events_follow_the_events_level(events_level: object) -> None:
@@ -514,14 +539,16 @@ def test_cron_conn_family_follows_events_level_at_off(events_level: object) -> N
         "sse-redis-unavailable",
         "sse-redis-resubscribe-failed",
         "progress-stream-resolver-not-reinvocable",
+        "sse-progress-reconcile-unavailable",
+        "sse-progress-reconcile-missing",
     ),
 )
 def test_progress_stream_anomalies_are_classified_not_merely_passing(
     events_level: object, event_name: str
 ) -> None:
-    """The progress stream's rotation and resolver lines are classified anomalies.
+    """The progress stream's rotation, resolver, and reconciliation lines are classified anomalies.
 
-    Production emits all three at WARNING, which survives ``off`` by level
+    Production emits all of them at WARNING, which survives ``off`` by level
     alone. The INFO arm proves the NAME is classified rather than passing
     vacuously through the fail-open path, so a re-levelled call site stays a
     deliberate choice instead of a silently suppressed one.

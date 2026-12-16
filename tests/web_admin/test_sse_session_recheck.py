@@ -29,7 +29,7 @@ import taskq.web.admin.sse as _sse_mod
 from taskq.web._sse_limit import ADMIN_SSE_BUDGET_KEY
 from taskq.web.admin import create_router, setup_admin_state
 from taskq.web.admin.auth._session import IdentityClaims
-from taskq.web.admin.sse import _sse_generator
+from taskq.web.admin.sse import _holds_generator, _sse_generator
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -37,6 +37,16 @@ _TICK = 0.02
 
 
 # ── generator-level pins (keepalive-only path) ────────────────────────────
+
+
+def _admin_session_denials(logs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The admin surface's session gate denial lines, in emission order."""
+    events = (
+        "admin-sse-session-revoked",
+        "admin-sse-session-recheck-timeout",
+        "sse-session-verifier-error",
+    )
+    return [entry for entry in logs if entry["event"] in events]
 
 
 async def test_sse_generator_revoked_before_open_yields_nothing(
@@ -61,55 +71,151 @@ async def test_sse_generator_revoked_before_open_yields_nothing(
                 frames.append(frame)
 
     assert frames == [], f"no frame may be emitted on a revoked session, got {frames!r}"
-    assert sem._value == 1  # pyright: ignore[reportPrivateUsage]  # Why: no public API to read the permit state; the release is the assertion.
+    assert sem._value == 1  # pyright: ignore[reportPrivateUsage]  # Why: the exact counter proves one release without a double release.
     revoked = [log for log in logs if log["event"] == "admin-sse-session-revoked"]
     assert revoked, "the revocation must be logged"
     assert (revoked[0]["topic"], revoked[0]["schema"]) == ("queues", "taskq")
+    assert [entry["event"] for entry in _admin_session_denials(logs)] == [
+        "admin-sse-session-revoked"
+    ], "a plain refusal is not also a timeout or a verifier crash"
 
 
-async def test_sse_generator_flip_ends_stream_at_next_tick(
-    monkeypatch: pytest.MonkeyPatch,
+@pytest.mark.parametrize("failure", ["revoked", "verifier-error"])
+async def test_sse_generator_session_failure_after_open_ends_stream(
+    monkeypatch: pytest.MonkeyPatch, failure: str
 ) -> None:
-    """The verifier passes for the sentinel and the first tick, then fails:
-    the stream ends and never yields another frame."""
+    """The verifier passes for the sentinel and first tick, then fails closed."""
     monkeypatch.setattr(_sse_mod, "_KEEPALIVE_INTERVAL", _TICK)
     sem = asyncio.Semaphore(1)
     await sem.acquire()
 
     calls = {"n": 0}
 
-    async def _flip_after_two() -> bool:
+    async def _fail_after_two() -> bool:
         calls["n"] += 1
+        if calls["n"] >= 3 and failure == "verifier-error":
+            raise RuntimeError("the session store is unreachable")
         return calls["n"] < 3
 
-    gen = _sse_generator(sem, lambda: None, None, _flip_after_two)
+    gen = _sse_generator(sem, lambda: None, None, _fail_after_two)
     frames: list[str] = []
-    async with asyncio.timeout(2.0):
-        async for frame in gen:
-            frames.append(frame)
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(2.0):
+            async for frame in gen:
+                frames.append(frame)
 
     assert frames[0].startswith("event: status"), "the checked pre-flip frame is still delivered"
-    assert frames[-1] == ": keepalive\n\n"
-    assert len(frames) <= 4, f"the revoked stream must stop at the next tick, got {frames!r}"
-    assert sem._value == 1  # pyright: ignore[reportPrivateUsage]  # Why: the finally must have released the slot.
+    assert frames[1:] == [": keepalive\n\n"], (
+        f"the failed check must stop the next frame, got {frames!r}"
+    )
+    assert sem._value == 1  # pyright: ignore[reportPrivateUsage]  # Why: the exact counter proves the finally released exactly once.
+    expected_event = (
+        "sse-session-verifier-error" if failure == "verifier-error" else "admin-sse-session-revoked"
+    )
+    denials = _admin_session_denials(logs)
+    assert [(entry["event"], entry["stream_phase"]) for entry in denials] == [
+        (expected_event, "streaming")
+    ]
 
 
 async def test_sse_generator_verifier_error_fails_closed() -> None:
-    """A verifier that raises is treated as revoked."""
+    """A verifier that raises is treated as revoked and reported as the
+    crash it is: one verifier-error line naming the topic, the phase, and
+    the cause, never a contradictory revocation warning alongside it."""
     sem = asyncio.Semaphore(1)
     await sem.acquire()
 
     async def _broken() -> bool:
         raise RuntimeError("session store unavailable")
 
-    gen = _sse_generator(sem, lambda: None, None, _broken)
+    gen = _sse_generator(sem, lambda: None, "taskq", _broken, topic="queues")
     frames: list[str] = []
-    async with asyncio.timeout(2.0):
-        async for frame in gen:
-            frames.append(frame)
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(2.0):
+            async for frame in gen:
+                frames.append(frame)
 
     assert frames == []
-    assert sem._value == 1  # pyright: ignore[reportPrivateUsage]
+    assert sem._value == 1  # pyright: ignore[reportPrivateUsage]  # Why: the exact counter proves one release without a double release.
+    denials = _admin_session_denials(logs)
+    assert [entry["event"] for entry in denials] == ["sse-session-verifier-error"], (
+        f"a verifier crash is one incident, not a crash plus a revocation: {denials!r}"
+    )
+    assert denials[0]["log_level"] == "error"
+    assert (denials[0]["stream_phase"], denials[0]["topic"], denials[0]["schema"]) == (
+        "initial",
+        "queues",
+        "taskq",
+    )
+    assert denials[0]["error_type"] == "RuntimeError"
+    assert isinstance(denials[0]["exc_info"], RuntimeError)
+
+
+async def test_holds_generator_verifier_error_is_reported_once() -> None:
+    """The holds feed fails closed on a raising verifier and names the crash
+    on its own surface (the holds topic), never as a revocation."""
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()
+
+    async def _broken() -> bool:
+        raise RuntimeError("session store unavailable")
+
+    gen = _holds_generator(sem, lambda: None, "taskq", _broken)
+    frames: list[str] = []
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(2.0):
+            async for frame in gen:
+                frames.append(frame)
+
+    assert frames == []
+    assert sem._value == 1  # pyright: ignore[reportPrivateUsage]  # Why: the exact counter proves one release without a double release.
+    denials = _admin_session_denials(logs)
+    assert [entry["event"] for entry in denials] == ["sse-session-verifier-error"], (
+        f"a verifier crash is one incident, not a crash plus a revocation: {denials!r}"
+    )
+    assert denials[0]["log_level"] == "error"
+    assert (denials[0]["stream_phase"], denials[0]["topic"], denials[0]["schema"]) == (
+        "initial",
+        "holds",
+        "taskq",
+    )
+    assert denials[0]["error_type"] == "RuntimeError"
+
+
+@pytest.mark.parametrize("failure", ["revoked", "verifier-error"])
+async def test_holds_generator_session_failure_after_open_ends_stream(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A failed check after a degraded holds keepalive ends the feed and releases its slot."""
+    monkeypatch.setattr(_sse_mod, "_KEEPALIVE_INTERVAL", _TICK)
+    sem = asyncio.Semaphore(1)
+    await sem.acquire()
+    calls = 0
+
+    async def _fail_after_the_first_keepalive() -> bool:
+        nonlocal calls
+        calls += 1
+        if calls >= 3 and failure == "verifier-error":
+            raise RuntimeError("the session store is unreachable")
+        return calls < 3
+
+    gen = _holds_generator(sem, lambda: None, "taskq", _fail_after_the_first_keepalive)
+    frames: list[str] = []
+    with structlog.testing.capture_logs() as logs:
+        async with asyncio.timeout(2.0):
+            async for frame in gen:
+                frames.append(frame)
+
+    assert frames == [": keepalive\n\n"]
+    assert sem._value == 1  # pyright: ignore[reportPrivateUsage]  # Why: the exact counter proves one release without a double release.
+    expected_event = (
+        "sse-session-verifier-error" if failure == "verifier-error" else "admin-sse-session-revoked"
+    )
+    denials = _admin_session_denials(logs)
+    assert [(entry["event"], entry["stream_phase"]) for entry in denials] == [
+        (expected_event, "streaming")
+    ]
+    assert denials[0]["topic"] == "holds"
 
 
 async def test_sse_generator_pg_path_gates_each_payload() -> None:
@@ -150,7 +256,7 @@ async def test_sse_generator_pg_path_gates_each_payload() -> None:
         f"the payload checked pre-flip must be delivered, got {frames!r}"
     )
     assert frames[-1] == ": keepalive\n\n"
-    assert sem._value == 1  # pyright: ignore[reportPrivateUsage]
+    assert sem._value == 1  # pyright: ignore[reportPrivateUsage]  # Why: the exact counter proves one release without a double release.
 
 
 # ── endpoint-level: the triaged scenario over raw ASGI ────────────────────
@@ -321,7 +427,9 @@ async def test_sse_generator_hung_verifier_is_bounded_and_fails_closed() -> None
     # (2x the guard) is the belt to the guard's braces: it can only fail if
     # the guard itself stopped working.
     assert elapsed < 60, f"the hung verifier must be bounded, took {elapsed:.1f}s"
-    assert sem._value == 1  # pyright: ignore[reportPrivateUsage]  # Why: no public API to read the permit state; the release is the assertion.
-    assert any(e.get("event") == "admin-sse-session-recheck-timeout" for e in logs), (
-        "the timeout must be visible as its own incident, not a silent revocation"
-    )
+    assert sem._value == 1  # pyright: ignore[reportPrivateUsage]  # Why: the exact counter proves one release without a double release.
+    denials = _admin_session_denials(logs)
+    assert [(entry["event"], entry["stream_phase"]) for entry in denials] == [
+        ("admin-sse-session-recheck-timeout", "initial")
+    ], f"the timeout must be visible as its own incident, not a silent revocation: {denials!r}"
+    assert denials[0]["timeout_secs"] == _sse_limit_mod.SESSION_RECHECK_TIMEOUT_SECS

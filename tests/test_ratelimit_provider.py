@@ -34,7 +34,7 @@ async def test_get_redis_pool_yields_pingable_client(private_redis_url: str) -> 
         # test owns: a private per-test Dragonfly (``private_redis_url``,
         # ~1s boot, no co-tenants). On the shared pair a single ping is a
         # lottery - the leg's co-tenancy stall band (historically
-        # test_attack478_conserve's ``client pause 6000 all`` issued on
+        # test_progress_stream_conservation's ``client pause 6000 all`` issued on
         # the shared broker, plus ordinary -n 2 container churn)
         # measurably pushed every 5s-budget ping past its read deadline
         # when a band landed on the ping (measured 2026-09-27 on a

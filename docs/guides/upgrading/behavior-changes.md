@@ -28,6 +28,34 @@ age from the Prometheus metrics (`taskq_queue_depth` and
 `taskq_jobs_oldest_pending_age_seconds`) instead of scraping the admin UI's
 filtered count route.
 
+### SSE terminal frames can arrive at or behind the last emitted `seq`
+
+Silent for consumers that dedupe `progress` events only; breaking for
+third-party SSE consumers that dedupe every frame by `seq`.
+
+The single-job progress stream used to drop any frame whose `seq` was at
+or below the last emitted one, whatever its kind. It now delivers
+terminal frames there: a terminal write's durable `seq` expression is
+`GREATEST(progress_seq, ...)`, so the status can flip terminal while the
+durable `progress_seq` stands still (or trails the wire cursor after a
+lost flush), and the stream still delivers the `event: terminal` frame.
+A terminal recovered from Postgres on a keepalive tick after a dropped
+Redis publish lands the same way, and a replayed older `state_change`
+can also arrive after a newer `progress`. On the wire, SSE `id:` always
+carries the stream's monotonic resume cursor and never rewinds, even
+when delivering an older `state_change` or a reconciled `terminal` whose
+payload `seq` is at or behind the cursor.
+
+A consumer that dedupes across every event kind discards the terminal
+snapshot and can keep stale final progress even after the following
+`done` frame closes the stream. Dedupe `progress` frames only, and
+deliver a terminal frame whatever its `id:` carries. TaskQ's bundled
+consumers (the admin UI and the Python client) already dedupe
+`progress` only. The publisher-side allocation rule is unchanged: every
+published event still consumes the next `seq` within a worker attempt,
+as [State-change events consume the progress
+`seq`](#state-change-events-consume-the-progress-seq) records.
+
 ## Job lifecycle changes
 
 ### Terminal outcome writes raise on drift
@@ -656,15 +684,20 @@ consumer can be matching the old spellings.
 
 ### State-change events consume the progress `seq`
 
-The event stream's total order now holds.
+Publisher-side sequence allocation now orders progress and state changes
+strictly within a worker attempt.
 
 A state-change event, meaning the dispatch `running` transition, retries,
 snoozes, and every terminal or interrupted exit, used to carry the last progress
-event's `seq` unchanged. It now carries one past it, and the durable
-`jobs.progress_seq` ends at the terminal event's consumed value. The reason:
-consumers deduping or resuming by `seq` alone treated every state-change event as
-a duplicate of the progress event sharing its number and dropped it, so a terminal
-event could never arrive and an SSE stream never closed.
+event's `seq` unchanged. On the publisher side it now consumes one past it, and
+the durable `jobs.progress_seq` advances with `GREATEST(progress_seq, ...)` so
+it normally ends at the terminal event's consumed value (though a terminal row
+can still land at or behind a subscriber's wire cursor after a lost flush or a
+reclaimed attempt; see [SSE terminal frames can arrive at or behind the last
+emitted `seq`](#sse-terminal-frames-can-arrive-at-or-behind-the-last-emitted-seq)).
+The reason: consumers deduping or resuming by `seq` alone treated every
+state-change event as a duplicate of the progress event sharing its number and
+dropped it, so a terminal event could never arrive and an SSE stream never closed.
 
 Consumers that dedupe progress events see extra, correctly ordered values and need
 no change. Consumers that special-cased the old repeats, or that snapshotted from

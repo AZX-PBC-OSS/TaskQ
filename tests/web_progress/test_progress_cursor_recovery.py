@@ -171,8 +171,9 @@ async def _land_redispatched_terminal(pool: asyncpg.Pool, job_id: Any) -> None:
 # ── SSE capture ────────────────────────────────────────────────────────
 #
 # ``httpx.ASGITransport`` buffers the whole body before the response is
-# returned, so a stream that strands on keepalives (this cut's shape: no
-# terminal envelope ends it on a behind-cursor row) yields nothing at all.
+# returned, so a stream with nothing to deliver (this cut's shape: no terminal
+# envelope, and the capture ends before the next keepalive reconciliation tick)
+# yields nothing at all.
 # The capture below consumes the real ASGI app directly - the same app, the
 # same generator, the same Redis pub/sub - and cancels the reader the way a
 # client disconnect would, so the frames are captured live off the stranded
@@ -413,12 +414,13 @@ new Function(src)();
 for (const frame of script.sse) {
     if (global.lastEventSource.closed) break;
     global.lastEventSource.handlers[frame.event]({
+        type: frame.event,
         data: typeof frame.data === "string" ? frame.data : JSON.stringify(frame.data),
         lastEventId: frame.id,
     });
     if (log.includes("sse-close")) break;
 }
-global.lastEventSource.handlers.error({});
+if (!global.lastEventSource.closed) global.lastEventSource.handlers.error({});
 advance(1000);
 advance(32000);
 process.stdout.write(JSON.stringify({ log, writes }));
@@ -528,3 +530,67 @@ async def test_the_client_cursor_renders_the_durable_terminal_behind_the_wire_in
     assert log.count("sse-close") == 1, (
         f"terminal discovery tears the poller and the stream down: {log}"
     )
+
+
+@pytest.mark.parametrize(
+    ("terminal_frame", "expected_percent"),
+    [
+        (
+            {
+                "event": "terminal",
+                "id": "5",
+                "data": {"percent": 100, "terminal": True},
+            },
+            100,
+        ),
+        (
+            {
+                "event": "terminal",
+                "id": "2",
+                "data": {"percent": 25, "detail": "replacement failed"},
+            },
+            25,
+        ),
+        (
+            {
+                "event": "terminal",
+                "id": "0",
+                "data": {"percent": 100},
+            },
+            100,
+        ),
+    ],
+    ids=[
+        "live-state-change-at-the-cursor",
+        "durable-snapshot-behind-the-cursor",
+        "durable-snapshot-at-sequence-zero",
+    ],
+)
+@requires_node
+def test_terminal_sse_frames_render_without_advancing_the_cursor(
+    terminal_frame: dict[str, object], expected_percent: int, tmp_path: Path
+) -> None:
+    """The terminal event name, not a payload flag, admits durable SSE snapshots.
+
+    A live state change carries ``terminal=true``, but a row snapshot produced
+    by keepalive reconciliation carries only progress state. Both can arrive at
+    or behind the wire-inflated cursor. Neither may be discarded as ordinary
+    stale progress before ``done`` closes the feed.
+    """
+    script = {
+        "initial": {"seq": 0, "state": {}},
+        "sse": [
+            {"event": "progress", "id": "5", "data": {"percent": 50}},
+            terminal_frame,
+            {"event": "done", "data": ""},
+        ],
+        # A terminal SSE frame must make the page whole on its own. This live
+        # poll answer catches a test that accidentally relies on poll recovery.
+        "poll": {"status": "running", "progress_state": {"percent": 50}, "progress_seq": 5},
+    }
+
+    outcome = _drive_client(script, str(tmp_path / "terminal_cursor_script.json"))
+
+    percents = [w["value"] for w in outcome["writes"] if w["kind"] == "width"]
+    assert percents == ["50%", f"{expected_percent}%"], outcome
+    assert outcome["log"].count("sse-close") == 1, outcome["log"]

@@ -467,6 +467,73 @@ async def test_redis_state_change_not_deduplicated_by_seq() -> None:
     assert events[2].kind == "state_change"
 
 
+async def test_redis_older_state_change_does_not_rewind_cursor() -> None:
+    """An older ``state_change`` is delivered without lowering the dedup cursor."""
+    settings = TaskQSettings.load_from_dict({"TASKQ_SCHEMA_NAME": _SCHEMA_LABEL})
+    backend = _stub_backend(rows=[])
+    row = _row(status="running", progress_seq=0, job_id=_JOB_ID)
+
+    messages = [
+        {"type": "subscribe", "data": None, "channel": f"taskq:{_SCHEMA_LABEL}:progress:{_JOB_ID}"},
+        {"type": "message", "data": _progress_event_bytes(seq=2)},
+        {"type": "message", "data": _progress_event_bytes(seq=1, kind="state_change")},
+        {"type": "message", "data": _progress_event_bytes(seq=2)},
+        {
+            "type": "message",
+            "data": _progress_event_bytes(
+                seq=9, kind="state_change", status="succeeded", terminal=True
+            ),
+        },
+    ]
+    pubsub = _make_pubsub_mock(messages)
+
+    redis_client = MagicMock(spec=["pubsub"])
+    redis_client.pubsub.return_value = pubsub
+
+    handle = _handle_with_client(backend, row=row, redis_client=redis_client, settings=settings)
+
+    events: list[ProgressEvent] = []
+    async for event in handle.progress_stream():
+        events.append(event)
+
+    assert [e.seq for e in events] == [2, 1, 9]
+    assert events[1].kind == "state_change"
+    assert events[-1].terminal is True
+
+
+async def test_redis_behind_cursor_refetch_does_not_rewind_cursor() -> None:
+    """A non-terminal safety-net refetch behind the cursor is suppressed without rewinding."""
+    settings = TaskQSettings.load_from_dict({"TASKQ_SCHEMA_NAME": _SCHEMA_LABEL})
+    backend = _stub_backend(rows=[_row(progress_seq=7), _row(progress_seq=5)])
+    row = _row(status="running", progress_seq=7, job_id=_JOB_ID)
+
+    messages: list[dict[str, object] | None] = [
+        {"type": "subscribe", "data": None, "channel": f"taskq:{_SCHEMA_LABEL}:progress:{_JOB_ID}"},
+        {"type": "message", "data": _progress_event_bytes(seq=7)},
+        None,
+        {"type": "message", "data": _progress_event_bytes(seq=6)},
+        {
+            "type": "message",
+            "data": _progress_event_bytes(
+                seq=9, kind="state_change", status="succeeded", terminal=True
+            ),
+        },
+    ]
+    pubsub = _make_pubsub_mock(messages)
+
+    redis_client = MagicMock(spec=["pubsub"])
+    redis_client.pubsub.return_value = pubsub
+
+    handle = _handle_with_client(backend, row=row, redis_client=redis_client, settings=settings)
+
+    events: list[ProgressEvent] = []
+    async for event in handle.progress_stream():
+        events.append(event)
+
+    assert [e.seq for e in events] == [7, 9]
+    assert events[-1].terminal is True
+
+
 # ── Redis path: the snapshot replay at subscribe ────────────────────────
 
 

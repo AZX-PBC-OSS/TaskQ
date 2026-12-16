@@ -42,6 +42,7 @@ import pytest_asyncio
 
 pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
+pytest.importorskip("redis")
 
 import redis.asyncio as aioredis
 from fastapi import FastAPI, HTTPException
@@ -53,7 +54,7 @@ from taskq.migrate import apply_pending
 from taskq.progress._events import ProgressEvent
 from taskq.testing.assertions import wait_for
 from taskq.testing.fixtures import TEST_REDIS_CONNECT_TIMEOUT_SECS
-from taskq.testing.pg import setup_running_job
+from taskq.testing.pg import prune_terminal_jobs, setup_running_job
 from taskq.web.progress import create_router
 from tests._sse_asgi import parse_sse_frames, settle_sse_library_watcher
 
@@ -117,7 +118,7 @@ async def redis_client(private_redis_url: str) -> AsyncIterator[aioredis.Redis]:
     # lands on exactly that surface: a sibling test's broker-wide stretch
     # delays the fanout past the window and reds the pin with no defect in
     # the code under test (the historical weather class: subscriber wake,
-    # then the ping pins, then attack478's client pause - each fixed a
+    # then the ping pins, then test_progress_stream_conservation's client pause - each fixed a
     # single test and the band found the next). A per-test disposable
     # Dragonfly (~1s boot) ends the class by construction: no co-tenants.
     # socket_timeout explicit: redis-py 8's 5s default fires on a fresh
@@ -324,8 +325,20 @@ async def _collect_sse_lines(
     max_lines: int = 200,
     read_timeout: float = 10.0,
     overall_timeout: float = 30.0,
+    connected: asyncio.Event | None = None,
 ) -> list[str]:
     lines: list[str] = []
+
+    async def _observe_connection(scope: Scope, receive: Receive, send: Send) -> None:
+        async def _send(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                assert connected is not None
+                # The handler has subscribed and read its opening snapshot.
+                connected.set()
+            await send(message)
+
+        await app(scope, receive, _send)
+
     # Everything pending before the interaction is not this interaction's
     # leak (the reap's own task is excluded by identity, not by the baseline).
     baseline: frozenset[asyncio.Task[object]] = frozenset(asyncio.all_tasks())
@@ -334,7 +347,9 @@ async def _collect_sse_lines(
         nonlocal lines
         async with (
             httpx.AsyncClient(
-                transport=httpx.ASGITransport(app=app),
+                transport=httpx.ASGITransport(
+                    app=app if connected is None else _observe_connection
+                ),
                 base_url="http://test",
             ) as client,
             client.stream("GET", path, headers=headers, timeout=read_timeout) as resp,
@@ -663,6 +678,93 @@ async def test_terminal_stream_closes(pool: asyncpg.Pool, redis_client: aioredis
     assert remaining == [], f"No events after done, got: {remaining}"
 
 
+# ── A dropped terminal publish reconciles on the keepalive tick ─────
+
+
+def _frames_with_events(frames: list[dict[str, str]]) -> list[dict[str, str]]:
+    """The frames that carry an ``event:`` field, in delivery order."""
+    return [frame for frame in frames if "event" in frame]
+
+
+@pytest.mark.asyncio
+async def test_dropped_terminal_publish_reconciles_from_the_live_row(
+    pool: asyncpg.Pool, redis_client: aioredis.Redis
+) -> None:
+    """A terminal write with no publish closes the stream from the durable row.
+
+    The terminal write's seq expression is ``greatest(progress_seq, ...)``, so
+    the row can go terminal while ``progress_seq`` stands still at the seq the
+    stream already emitted. Redis never carries the event; the keepalive tick
+    reads the row and ends the stream with the durable terminal frame.
+    """
+    job_id = await _seed_running_job(pool, progress_seq=3, progress_state={"step": 3})
+    app = _make_app(pool, redis_client, sse_heartbeat_interval=timedelta(seconds=1))
+    connected = asyncio.Event()
+
+    async def _finish_without_publishing() -> None:
+        # The opening read has already captured the running row. Updating now
+        # leaves the dropped publish for the keepalive read to discover.
+        await asyncio.wait_for(connected.wait(), timeout=10.0)
+        await _update_progress(
+            pool, job_id, progress_seq=3, progress_state={"step": 4}, status="succeeded"
+        )
+
+    async with asyncio.TaskGroup() as tg:
+        tg.create_task(_finish_without_publishing())
+        lines = await _collect_sse_lines(
+            app,
+            f"/jobs/api/job/{job_id}/progress/stream",
+            overall_timeout=15.0,
+            connected=connected,
+        )
+
+    frames = parse_sse_frames(lines)
+    events = _frames_with_events(frames)
+    assert [frame["event"] for frame in events] == ["progress", "terminal", "done"], (
+        f"the keepalive tick must close the stream from the durable row: {frames}"
+    )
+    assert events[1]["id"] == "3", "the terminal frame carries the durable row's own seq"
+    assert json.loads(events[1]["data"]) == {"step": 4}
+
+
+@pytest.mark.asyncio
+async def test_dropped_terminal_publish_reconciles_from_the_archive(
+    pool: asyncpg.Pool, redis_client: aioredis.Redis
+) -> None:
+    """A job pruned to ``jobs_archive`` mid-stream still closes the stream.
+
+    The row leaves ``jobs`` for the retention archive with no publish at all:
+    the tick's live read misses and the archive read answers the terminal row,
+    so a pruned job never looks like an outage.
+    """
+    job_id = await _seed_running_job(pool, progress_seq=3, progress_state={"step": 3})
+    app = _make_app(pool, redis_client, sse_heartbeat_interval=timedelta(seconds=1))
+    connected = asyncio.Event()
+
+    async def _prune_without_publishing() -> None:
+        await asyncio.wait_for(connected.wait(), timeout=10.0)
+        await _prune_to_archive(
+            pool, job_id, status="succeeded", progress_seq=3, progress_state={"step": 5}
+        )
+
+    async with asyncio.TaskGroup() as tg:
+        tg.create_task(_prune_without_publishing())
+        lines = await _collect_sse_lines(
+            app,
+            f"/jobs/api/job/{job_id}/progress/stream",
+            overall_timeout=15.0,
+            connected=connected,
+        )
+
+    frames = parse_sse_frames(lines)
+    events = _frames_with_events(frames)
+    assert [frame["event"] for frame in events] == ["progress", "terminal", "done"], (
+        f"a pruned terminal job must close the stream, not look like an outage: {frames}"
+    )
+    assert events[1]["id"] == "3"
+    assert json.loads(events[1]["data"]) == {"step": 5}
+
+
 # ── Root-tree streaming against real PostgreSQL and Redis ──────────
 
 
@@ -980,3 +1082,28 @@ async def _update_progress(
                 _json_dumps(ps),
                 job_id,
             )
+
+
+async def _prune_to_archive(
+    pool: asyncpg.Pool,
+    job_id: uuid.UUID,
+    *,
+    status: str,
+    progress_seq: int,
+    progress_state: dict[str, Any] | None = None,
+) -> None:
+    """Move a job from ``jobs`` to ``jobs_archive`` using the production prune."""
+    ps = progress_state if progress_state is not None else {}
+    async with pool.acquire() as conn, conn.transaction():
+        await conn.execute(
+            f'UPDATE "{SCHEMA_LABEL}".jobs '
+            "SET progress_seq = $1, progress_state = $2::jsonb, "
+            "status = $3, finished_at = now() - interval '1 second' "
+            "WHERE id = $4",
+            progress_seq,
+            _json_dumps(ps),
+            status,
+            job_id,
+        )
+        result = await prune_terminal_jobs(conn, schema=SCHEMA_LABEL)
+        assert result.archived == 1, f"expected 1 archived row, got {result}"

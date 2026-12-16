@@ -1,39 +1,32 @@
 # ruff: noqa: S608  # Why: schema is a fixture identifier validated by the backend; every value is $-bound.
 
-"""Conservation attacks on the #478 recovery surface: when recovery SKIPS,
-is every job's progress state still exactly-once and whole?
+"""Progress stream conservation and reconnect recovery invariants.
 
-The surface is PR 478's diff (reverted): the client recovery skip plus the
-stream's reconnect catch-up. The question is conservation - a balancing
-counter per scenario: every sequence the durable row carried above a
-recovery cursor is delivered to the subscriber EXACTLY once (no duplicate
-delivery, no rewind, no blackhole), and a skip leaves no committed side
-effect.
+Verifies that across reconnect catch-up, broker pauses, and trailing durable
+rows, the latest durable state above a subscriber's cursor is delivered
+exactly once (no duplicate delivery, no cursor rewind, and no stalled stream),
+and a delayed older publish cannot supersede newer reconciled state.
 
-The scenarios run against real Postgres, real Dragonfly, and a real
-uvicorn socket (in-process ASGI transports buffer the body, so no
-mid-stream frame - a disconnect, a mid-stream death - is observable
-there; a real socket is the honest transport for this class):
+The scenarios run against real Postgres, real Dragonfly, and a real uvicorn
+socket (in-process ASGI transports buffer the body, so mid-stream frames and
+disconnects are not observable there):
 
-1. reconnect double-delivery: the catch-up snapshot, live deltas, and a
-   replayed frame on one stream - the delivered multiset must have no
-   duplicate sequence;
-2. a paused (all-commands-blocked) Dragonfly DURING the stream: the read
-   deadline ends the stream fail-visible on its own clock, the publish
-   inside the pause drops (bounded), the flush lands after the lift, and
-   the reconnect delivers every durable sequence above the cursor exactly
-   once;
-3. the terminal-trailing recovery: the durable row sits BELOW the client's
-   cursor (the deltas were seen on the wire but never flushed, the attempt
-   died, the reclaim wrote its own seq) - the recovery must deliver
-   nothing spurious, never rewind, and not blackhole the live events that
-   follow. This is the server-side fact that makes the corrected client's
-   poll path the only truthful restorer of the terminal state.
+1. reconnect deduplication: the catch-up snapshot, live deltas, and a replayed
+   frame on one stream must produce no duplicate sequence;
+2. a paused (all-commands-blocked) Dragonfly during the stream: keepalive
+   reconciliation delivers the latest durable state before the broker releases
+   an older queued publish, the stale publish is filtered, and a reconnect
+   restores that same durable state exactly once;
+3. a trailing durable row below the client's cursor: on a terminal row the
+   reconnect closes with ``event: done`` without replaying stale frames; on a
+   live row the reconnect stays silent without rewinding and delivers the
+   subsequent live frames exactly once.
 """
 
 from __future__ import annotations
 
 import asyncio
+import json
 import uuid
 from collections import Counter
 from collections.abc import AsyncIterator, Callable
@@ -52,6 +45,7 @@ import pytest_asyncio
 pytest.importorskip("fastapi")
 pytest.importorskip("sse_starlette")
 pytest.importorskip("uvicorn")
+pytest.importorskip("redis")
 
 import redis.asyncio as aioredis
 import uvicorn
@@ -59,7 +53,7 @@ import uvicorn
 from taskq.constants import progress_channel
 from taskq.migrate import apply_pending
 from taskq.testing.fixtures import TEST_REDIS_CONNECT_TIMEOUT_SECS
-from tests.web_progress.test_integration import (  # pyright: ignore[reportPrivateUsage]  # Why: the conservation attacks reuse the integration suite's app/seed scaffolding verbatim rather than forking it.
+from tests.web_progress.test_integration import (  # pyright: ignore[reportPrivateUsage]  # Why: the conservation suite reuses the integration suite's app/seed scaffolding verbatim rather than forking it.
     SCHEMA_LABEL,  # pyright: ignore[reportPrivateUsage]
     _make_app,  # pyright: ignore[reportPrivateUsage]
     _progress_event,  # pyright: ignore[reportPrivateUsage]
@@ -293,20 +287,18 @@ async def test_reconnect_delivers_every_sequence_exactly_once(
 
 
 @pytest.mark.asyncio
-async def test_paused_broker_drops_the_fanout_and_recovery_restores_exactly_once(
+async def test_paused_broker_reconciles_latest_state_and_recovery_restores_it(
     pool: asyncpg.Pool, redis_client: aioredis.Redis, private_redis_url: str, server: str
 ) -> None:
-    """Dragonfly paused mid-stream: the fanout drops, recovery heals exactly.
+    """Durable reconciliation supersedes a publish delayed by a broker pause.
 
-    On this broker a CLIENT PAUSE ALL starves the WRITE side - every
-    publish inside the window blocks past its bound and drops - while the
-    subscribed connection's read keeps its keepalive cadence, so the
-    stream survives. The conservation question is then: what does the
-    survivor miss, and does the recovery restore it exactly once? The
-    deltas whose publishes dropped exist only in PG (the flush is a PG
-    write); the reconnect at the pre-pause cursor must deliver the
-    durable state exactly once, and the surviving connection must never
-    deliver a sequence twice.
+    On this broker a CLIENT PAUSE ALL holds the WRITE side while the
+    subscribed connection's read keeps its keepalive cadence. The keepalive
+    can therefore read a newer durable row before the broker releases an
+    older queued publish. Once that newer snapshot is delivered, the delayed
+    publish is stale and must not rewind the survivor with an older frame.
+    The reconnect at the pre-pause cursor must restore the same durable state
+    exactly once.
 
     The broker here is the test's PRIVATE Dragonfly (``private_redis_url``):
     a ``CLIENT PAUSE`` is broker-global and must never target the shared
@@ -369,7 +361,7 @@ async def test_paused_broker_drops_the_fanout_and_recovery_restores_exactly_once
             _stream_frames(
                 server,
                 f"/jobs/api/job/{job_id}/progress/stream",
-                until=lambda fs: _delivered_seq_multiset(fs).total() >= 4,
+                until=lambda fs: _delivered_seq_multiset(fs)[8] == 1,
                 overall_timeout=15.0,
                 on_connected=lambda: subscription_live.set(),
                 on_frame=_on_frame,
@@ -379,31 +371,31 @@ async def test_paused_broker_drops_the_fanout_and_recovery_restores_exactly_once
 
         await wire_task
         assert pause_fired.is_set()
-        # The flushes ride PG, not the broker: seq 6 lands durably inside
-        # the pause window - the pause holds 6 s, the wire task's bounded
-        # publish consumed at most 2 s of it, so what remains is the
-        # pause's own budget, not a sleep's bet (the wire publish never
-        # happens for 6; at the reconnect the durable row is what heals).
-        await _update_progress(pool, job_id, progress_seq=6, progress_state={"step": 6})
 
         # The flush that outlives the pause is at seq 7, published to the
         # wire. The publish rides out the pause window: pause holds
         # commands and executes them the moment the pause lifts, so this
         # bounded publish is both the expiry clock and the post-pause
-        # fanout - it lands after the delayed seq-5 command the broker
-        # queued, keeping the wire order 5-then-7 that the survivor's
-        # exactly-once counter pins. The bound (pause 6 s + grace) only
-        # detects a broker that never lifts.
+        # fanout. By then the keepalive has already delivered the durable
+        # seq-7 snapshot, so this live duplicate must be filtered too.
+        # The bound (pause 6 s + grace) only detects a broker that never lifts.
         await _update_progress(pool, job_id, progress_seq=7, progress_state={"step": 7})
         async with asyncio.timeout(8.0):
             await redis_client.publish(channel, _pub(job_id, 7, step=7))
+        # A later sentinel proves the survivor processed the queue past the
+        # delayed 5 and the live 7. It must not deliver either stale frame.
+        await redis_client.publish(channel, _pub(job_id, 8, step=8))
 
         frames, _elapsed, _failure = await reader
 
-        # The pause delayed the fanout but lost nothing: the survivor
-        # delivered every published sequence - 3, 4, the delayed 5, the
-        # post-pause 7 - each exactly once, never a duplicate.
-        assert _delivered_seq_multiset(frames) == Counter({3: 1, 4: 1, 5: 1, 7: 1}), frames
+        # Keepalive reconciliation reads seq 7 from PG while seq 5 is still
+        # queued. The delayed 5 and the duplicate live 7 are then stale and
+        # filtered; the live 8 proves the stream continued past both.
+        assert _delivered_seq_multiset(frames) == Counter({3: 1, 4: 1, 7: 1, 8: 1}), frames
+        durable7 = next(frame for frame in frames if frame.get("id") == "7")
+        assert json.loads(durable7["data"]) == {"step": 7}, (
+            "seq 7 must be the durable row snapshot, not the later live envelope"
+        )
 
         reconnect, _elapsed, _failure = await _stream_frames(
             server,
@@ -426,23 +418,13 @@ async def test_paused_broker_drops_the_fanout_and_recovery_restores_exactly_once
 async def test_recovery_below_the_cursor_on_a_terminal_row_answers_done(
     pool: asyncpg.Pool, redis_client: aioredis.Redis, server: str
 ) -> None:
-    """A durable row BELOW the recovery cursor on a TERMINAL row: the
-    reconnect answers ``event: done`` and EOFs - the F4 contract that
-    superseded this scenario's old premise ("the stream stays open for
-    the events that follow").
+    """Reconnecting past a terminal row's durable seq closes with ``event: done``.
 
-    The supersession, on the record: a client that reconnects at a cursor
-    at-or-past a terminal row's seq has nothing to replay and - the old
-    arm - a stream that sat in the pub/sub loop emitting keepalives
-    forever when no retry ever came (the reconnect blackhole the audit's
-    F4 found). The client-level truth is unchanged: the page's POLL
-    (realtime.js bridges every drop with one) is the restorer that
-    downloads the terminal state - this scenario's own old docstring said
-    exactly that ("the corrected client's poll path is the only truthful
-    restorer"). The conservation halves that survive are pinned in the
-    first scenario below: below-the-cursor silence on a LIVE row (no
-    rewind, nothing spurious, the stream alive for the frames that
-    follow).
+    When a client reconnects with a cursor at or past a terminal row's durable
+    sequence, there is no newer snapshot to replay. Staying open on keepalives
+    would stall the connection indefinitely, so the stream answers ``event:
+    done`` and closes while the browser's polling bridge restores the terminal
+    state.
     """
     job_id = await _seed_running_job(pool, progress_seq=4, progress_state={"step": 4})
     await _update_progress(
@@ -458,11 +440,9 @@ async def test_recovery_below_the_cursor_on_a_terminal_row_answers_done(
 
     async def _wire() -> None:
         await asyncio.wait_for(stream_established.wait(), timeout=10.0)
-        # The retry attempt's own frames, published after the reconnect:
-        # under the F4 contract the stream has already answered done - a
-        # stream that said done delivers nothing further, and the client's
-        # page-level recovery is the poll bridge (this scenario's old
-        # docstring's own words), not the dead stream.
+        # Events published after the reconnect on a terminal row must not be
+        # delivered on the closed stream; the stream has already ended with
+        # done.
         await redis_client.publish(channel, _pub(job_id, 5, step=5))
         await _update_progress(
             pool,
@@ -483,9 +463,9 @@ async def test_recovery_below_the_cursor_on_a_terminal_row_answers_done(
             on_connected=lambda: stream_established.set(),
         )
 
-    # NOTHING spurious: no replay of 5/6, no rewind to the durable 4 -
-    # and no blackhole: the stream says done and EOFs, freeing the
-    # subscription and the SSE slot.
+    # Nothing spurious: no replay of 5/6, no rewind to durable 4, and no
+    # stalled stream. The stream emits done and closes, releasing its
+    # subscription and SSE slot.
     assert _delivered_seq_multiset(frames) == Counter(), frames
     events = [f["event"] for f in frames if "event" in f]
     assert events == ["done"], events
@@ -495,10 +475,12 @@ async def test_recovery_below_the_cursor_on_a_terminal_row_answers_done(
 async def test_recovery_below_the_cursor_on_a_live_row_stays_silent_then_delivers(
     pool: asyncpg.Pool, redis_client: aioredis.Redis, server: str
 ) -> None:
-    """The conservation half that survives F4: a LIVE row below the
-    cursor - the reconnect stays silent (no replay, no rewind, nothing
-    spurious) and the stream stays alive for the frames that follow,
-    delivering each exactly once."""
+    """Reconnecting past a live row's durable seq stays silent and delivers later events.
+
+    When the durable row is still non-terminal and behind the client's cursor,
+    the stream neither replays stale state nor rewinds the cursor, and stays
+    open to deliver each subsequent live frame exactly once.
+    """
     job_id = await _seed_running_job(pool, progress_seq=4, progress_state={"step": 4})
     channel = progress_channel(SCHEMA_LABEL, job_id)
 

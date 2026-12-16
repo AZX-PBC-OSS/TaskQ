@@ -1143,10 +1143,13 @@ Redis publishes are coalesced too: at most one publish per job is in flight, and
 the final one always lands, so SSE consumers see current state rather than every
 call.
 
-**Sequence numbers.** Each call increments a monotone `seq`. State-change events
-on the same stream (the `running` transition, retries, snoozes, terminal exits)
-consume the next value too, so `seq` orders the job's whole event stream and lets
-consumers deduplicate or resume with `Last-Event-ID`.
+**Sequence numbers.** Each call increments a monotone `seq` that serves as the
+progress cursor. State-change events on the same stream (the `running` transition,
+retries, snoozes, terminal exits) normally consume the next value too, while a
+terminal state change can stay at or behind the current cursor (for example after
+a lost flush or a `GREATEST(...)` terminal write) and is still delivered. Consumers
+deduplicate `progress` events by cursor, always apply `terminal` frames, and resume
+with `Last-Event-ID`.
 
 **Size limit.** `ProgressTooLarge` is raised when serialised `data` exceeds
 `WorkerSettings.progress_data_max_bytes`. Keep `data` small and put human text in

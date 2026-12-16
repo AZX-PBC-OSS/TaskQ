@@ -211,6 +211,26 @@ preserved``,
 ``not-reinvocable``                                 owner reports (or cannot
                                                    re-invoke the host's
                                                    resolver mid-stream).
+``sse-session-verifier-error``                      A host session verifier
+                                                   raised on an SSE stream's
+                                                   re-check: the stream ends
+                                                   fail-closed, and the
+                                                   crash is reported as
+                                                   itself, never as a
+                                                   revoked session. One
+                                                   event name across every
+                                                   SSE surface.
+``sse-progress-reconcile-``                        A single-job progress
+``unavailable``,                                   stream's keepalive
+``sse-progress-reconcile-``                        reconciliation: the
+``missing``                                        durable row could not be
+                                                   read, or is in neither
+                                                   ``jobs`` nor
+                                                   ``jobs_archive``. The
+                                                   stream ends without
+                                                   ``done`` rather than
+                                                   serving keepalives
+                                                   through an outage.
 ``dev-worker-exit``,
 ``dev-import-failed``,
 ``*-handler-unavailable``,
@@ -569,6 +589,18 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         # site deliberate rather than silently suppressed.
         "sse-redis-unavailable",
         "sse-redis-resubscribe-failed",
+        # A host session verifier raised during an SSE stream's re-check. The
+        # stream fails closed and reports the crash under this one event name
+        # on every surface, so it is never mistaken for a revoked session.
+        "sse-session-verifier-error",
+        # A single-job progress stream's keepalive reconciliation could not
+        # prove the job's durable state: the read failed (outage, timeout, no
+        # live pool) or the row is in neither jobs nor jobs_archive. The stream
+        # ends without done rather than serving keepalives through an outage,
+        # so these two are what tell an operator a dropped or unreadable
+        # terminal left a browser reconnecting.
+        "sse-progress-reconcile-unavailable",
+        "sse-progress-reconcile-missing",
         "progress-stream-resolver-not-reinvocable",
         "pool-release-failed",
         "pool-conn-dead-on-acquire",
