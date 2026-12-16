@@ -2905,7 +2905,13 @@ re-claims from the ledger, the loop completes on the re-claim.
 **`until=` is AWAITED** (`Callable[[], Awaitable[bool]]`): a bare sync
 closure returning a coroutine object is TRUTHY — a verification that
 never awaits it proves nothing. The predicate is awaited by the
-driver, per iteration.
+driver, per iteration. A predicate exception is author-code failure,
+not machinery: it exhausts the loop as `LoopBodyFailure` (the same
+named state, ledger terminal, and exhaustion policy a body failure
+writes), even when it is a `ConnectionError`. Only
+`asyncio.CancelledError` propagates to cancellation recovery. A bare
+sync predicate such as `until=lambda: True` raises `TypeError` at the
+await and fails the loop the same way.
 
 **NAIVE-MEMO IS AUTHOR GUIDANCE**: the
 durable memo — one model invocation per iteration, never one per

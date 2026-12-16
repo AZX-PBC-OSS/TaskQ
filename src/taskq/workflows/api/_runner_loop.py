@@ -529,24 +529,44 @@ class LoopOps(_LoopHost):
 
         max_wall = 10_000  # the driver's own bound (a hang is a defect with no stack)
         for _ in range(max_wall):
-            # the until predicate — awaited (a sync closure returning a
-            # coroutine object is the rejected dragon).
-            if node.loop_until is not None and await node.loop_until():
-                success_final = await self._finalize_success(
-                    flow_id,
-                    row,
-                    attempt,
-                    node,
-                    encode_result(carry),
-                    emitter=emitter,
-                    claim_epoch=claim_epoch,
-                    ledger_id=ledger_id,
-                    ledger_claimed_at=ledger_claimed_at,
-                    run_priority=run_priority,
-                )
-                if success_final.applied and success_final.outcome == "cancelled":
-                    return "cancelled"
-                return
+            # Author-supplied predicate code has its own boundary: every
+            # Exception, including ConnectionError, exhausts the loop instead
+            # of reclaiming. CancelledError propagates to operator recovery.
+            if node.loop_until is not None:
+                try:
+                    until_met = await node.loop_until()
+                except Exception as exc:
+                    recorded = deterministic_failure_leaf(exc)
+                    message = (
+                        "the loop until predicate failed: "
+                        f"{type(recorded).__name__}: {safe_str(recorded)}"
+                    )
+                    return await self._exhaust_loop(
+                        flow_id,
+                        row,
+                        LOOP_ERROR_BODY,
+                        message,
+                        worker_id=self._worker_id,
+                        attempt=attempt,
+                        claim_epoch=claim_epoch,
+                        redact=self._redact_hook(),
+                    )
+                if until_met:
+                    success_final = await self._finalize_success(
+                        flow_id,
+                        row,
+                        attempt,
+                        node,
+                        encode_result(carry),
+                        emitter=emitter,
+                        claim_epoch=claim_epoch,
+                        ledger_id=ledger_id,
+                        ledger_claimed_at=ledger_claimed_at,
+                        run_priority=run_priority,
+                    )
+                    if success_final.applied and success_final.outcome == "cancelled":
+                        return "cancelled"
+                    return
 
             # the cap check . The named state + the flow terminalized in the
             # same tx: stranded-flow.
@@ -1263,7 +1283,7 @@ class LoopOps(_LoopHost):
                         row["step_key"],
                         flow_id=flow_id,
                         error_class=error_class,
-                        message=message,
+                        message=persisted_message if message is not None else None,
                     )
                     if bindings is None:
                         logger.warning(
