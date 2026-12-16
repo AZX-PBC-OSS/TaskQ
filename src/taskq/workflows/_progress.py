@@ -326,13 +326,13 @@ class ProgressEmitter:
         if self._closed:
             # ONE close per emitter: ``aclose`` marks the emitter closed before
             # its last drain, and every production emitter is closed exactly
-            # once (each ``aclose`` site sits in a mutually exclusive exit
-            # branch). A submission arriving after that mark therefore belongs
-            # to no drain at all — a deadline-managed body outliving its
-            # attempt's close, or a stale writer racing the terminal — so it is
-            # dropped LOUDLY and counted, never buffered for a second close
-            # that never comes, and never allowed to arm another cadence task
-            # against the released claim.
+            # once (the runner owns the attempt's single close, in the one
+            # finally around its body boundary). A submission arriving after
+            # that mark therefore belongs to no drain at all — a
+            # deadline-managed body outliving its attempt's close, or a stale
+            # writer racing the terminal — so it is dropped LOUDLY and counted,
+            # never buffered for a second close that never comes, and never
+            # allowed to arm another cadence task against the released claim.
             self.write_errors += 1
             if self.write_errors == 1:
                 logger.warning(
