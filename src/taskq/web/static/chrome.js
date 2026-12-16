@@ -1,7 +1,8 @@
 /**
- * TaskQ Admin chrome: the global behaviour every page inherits — the
+ * TaskQ Admin chrome: the global behaviour every page inherits: the
  * pre-paint dark-mode decision, the dark-mode toggle, Lucide icon
- * rendering, and the confirmation prompts on destructive forms.
+ * rendering, the confirmation prompts on destructive forms, and the
+ * visible degradation notice when a background refresh fails.
  *
  * Loaded synchronously from <head> so the theme is on documentElement
  * before first paint. Nothing here assumes the body exists yet: the
@@ -50,6 +51,66 @@
         persistTheme(document.documentElement.classList.toggle("dark") ? "dark" : "light");
         syncThemeToggleState();
     });
+
+    // ── failed background refreshes ─────────────────────────────────────
+
+    // htmx swaps a 2xx and discards anything else, so without this a poll
+    // whose read timed out (the admin answers a timed-out read with a 503) or
+    // a lost connection leaves stale data on screen with nothing saying so.
+    // The notice keeps the last good render and labels it instead: the
+    // operator sees the degradation and still reads the numbers they had,
+    // and the next successful swap removes it. Its text carries the status
+    // only, never server-supplied content, and it is built with textContent
+    // so no response body can become markup.
+    var DEGRADED_ID = "taskq-poll-degradation";
+
+    function degradedNotice() {
+        return document.getElementById(DEGRADED_ID);
+    }
+
+    function refreshFailureMessage(status) {
+        var answered = status ? "the server answered " + status : "the server did not answer";
+        return (
+            "Refresh failed: " + answered +
+            ". The data shown here is from the last successful refresh."
+        );
+    }
+
+    function reportRefreshFailure(event) {
+        var main = document.querySelector("main");
+        if (!main) return;
+        var detail = event && event.detail;
+        var xhr = detail && detail.xhr;
+        var message = refreshFailureMessage(xhr && xhr.status);
+        var notice = degradedNotice();
+        if (notice) {
+            // The same failure repeating must not re-announce itself, so only
+            // a changed condition rewrites the alert's text.
+            if (notice.textContent !== message) notice.textContent = message;
+            return;
+        }
+        notice = document.createElement("div");
+        notice.id = DEGRADED_ID;
+        notice.setAttribute("role", "alert");
+        notice.className =
+            "bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 " +
+            "dark:border-yellow-800 rounded-lg p-3 text-sm mb-4 text-yellow-700 " +
+            "dark:text-yellow-300";
+        notice.textContent = message;
+        main.insertBefore(notice, main.firstChild);
+    }
+
+    function clearRefreshFailure() {
+        var notice = degradedNotice();
+        if (notice && notice.parentNode) notice.parentNode.removeChild(notice);
+    }
+
+    // The two ways an htmx request fails without a body to swap: an answer the
+    // server refused (4xx/5xx) and no answer at all. No admin page configures
+    // an htmx request timeout, so there is no third event to watch.
+    document.addEventListener("htmx:responseError", reportRefreshFailure);
+    document.addEventListener("htmx:sendError", reportRefreshFailure);
+    document.addEventListener("htmx:afterSwap", clearRefreshFailure);
 
     // ── Lucide icons ────────────────────────────────────────────────────
 

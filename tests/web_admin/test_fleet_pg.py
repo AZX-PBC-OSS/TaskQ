@@ -61,6 +61,7 @@ from taskq.testing._shared_containers import (
     skip_test_without_docker,
     with_ephemeral_data,
 )
+from taskq.web.admin import fleet as fleet_mod
 from taskq.web.admin import teardown_admin_state
 from taskq.web.admin._fleet_memo import FLEET_SNAPSHOT_TTL_S
 from tests.test_insights import (
@@ -920,6 +921,35 @@ async def test_a_stalled_read_times_out_without_caching_or_leaking_the_bound(
     assert document["cache_age_s"] < FLEET_SNAPSHOT_TTL_S, (
         "the next request must read the fleet, not reuse the aborted snapshot"
     )
+    assert document["failures"]["current"] == {
+        "failed": _CURRENT_FAILED,
+        "crashed": _CURRENT_CRASHED,
+    }
+
+
+async def test_an_aggregate_deadline_times_out_at_the_driver_and_is_not_cached(
+    lab: _FleetLab,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A zero aggregate deadline cancels a real asyncpg read, maps to the
+    timeout envelope, and leaves the next request free to read and cache a
+    complete snapshot rather than reusing a failure."""
+    _invalidate_snapshot(lab.app)
+    original_deadline = fleet_mod.PAGE_READ_DEADLINE_S
+    monkeypatch.setattr(fleet_mod, "PAGE_READ_DEADLINE_S", 0.0)
+
+    response = await _get(
+        lab.app,
+        f"/admin/api/fleet?window={_WINDOW}",
+        raise_app_exceptions=False,
+    )
+
+    assert response.status_code == 503, response.text[:400]
+    assert response.headers["retry-after"] == "5"
+    assert response.json() == {"detail": "postgres_timeout"}
+
+    monkeypatch.setattr(fleet_mod, "PAGE_READ_DEADLINE_S", original_deadline)
+    document = await _json(lab.app, f"/admin/api/fleet?window={_WINDOW}")
     assert document["failures"]["current"] == {
         "failed": _CURRENT_FAILED,
         "crashed": _CURRENT_CRASHED,

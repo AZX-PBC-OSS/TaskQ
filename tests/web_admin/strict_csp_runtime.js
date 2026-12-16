@@ -10,8 +10,8 @@
  * The harness reports observable facts (what the theme became, which prompts
  * were asked, which URLs were fetched, which directives resolved); the
  * assertions live in tests/web_admin/test_csp_runtime.py. Most scenarios use
- * small DOM doubles. The Fleet poll scenario uses the existing jsdom dependency
- * to exercise htmx's real swap and focus behaviour instead.
+ * small DOM doubles. The Fleet poll scenarios use the existing jsdom dependency
+ * to exercise htmx's real request, swap, focus and failure behaviour instead.
  *
  * Usage:
  *   node --disallow-code-generation-from-strings strict_csp_runtime.js \
@@ -21,10 +21,12 @@
  * so large rendered pages (such as a 200-row fleet table) never trip Linux's
  * 128 KiB per-argument MAX_ARG_STRLEN limit.
  *
- * Scenarios: chrome, alpine, realtime, workflows, fleet-poll, no-config.
+ * Scenarios: chrome, alpine, realtime, workflows, fleet-poll, fleet-poll-failure,
+ * no-config.
  */
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
 const SCENARIO = process.argv[2];
@@ -787,6 +789,156 @@ function fleetPollScenario() {
     };
 }
 
+// ── htmx: a timed-out poll degrades visibly instead of silently ─────────
+
+async function fleetPollFailureScenario() {
+    const { JSDOM } = require("jsdom");
+    const dom = new JSDOM(PAYLOAD.html, {
+        url: "http://admin.test/",
+        pretendToBeVisual: true,
+        runScripts: "outside-only",
+    });
+    const domWindow = dom.window;
+    // htmx's history bookkeeping and chrome.js's system-theme probe are the
+    // surrounding subsystems, not the failure path under test.
+    domWindow.document.evaluate = () => ({ iterateNext: () => null });
+    domWindow.XPathEvaluator = class {
+        createExpression() {
+            return { evaluate: () => ({ iterateNext: () => null }) };
+        }
+    };
+    domWindow.matchMedia = () => ({ matches: false, addEventListener() {}, addListener() {} });
+    // Execute the shipped scripts through Node's module loader, which the
+    // code-generation ban covers, while binding their browser globals to the
+    // real jsdom window whose events and swaps this scenario drives.
+    const browserGlobals = [
+        "window", "document", "navigator", "location", "history", "CustomEvent",
+        "Node", "Element", "HTMLElement", "SVGElement", "MutationObserver",
+        "getComputedStyle", "requestAnimationFrame", "XPathEvaluator", "Document",
+        "DocumentFragment", "DOMParser", "FormData", "Blob", "File",
+        "HTMLAnchorElement", "HTMLFormElement", "HTMLInputElement", "HTMLSelectElement",
+        "ShadowRoot", "IntersectionObserver", "CSS",
+    ];
+    for (const name of browserGlobals) defineGlobal(name, domWindow[name]);
+    // The vendored browser script has no CommonJS export. A temporary wrapper
+    // lets Node's ordinary loader expose the same htmx object under the ban.
+    const htmxWrapperDir = fs.mkdtempSync(path.join(os.tmpdir(), "taskq-htmx-"));
+    process.once("exit", () => fs.rmSync(htmxWrapperDir, { recursive: true, force: true }));
+    const htmxWrapper = path.join(htmxWrapperDir, "htmx.cjs");
+    fs.writeFileSync(
+        htmxWrapper,
+        fs.readFileSync(path.join(STATIC_DIR, "htmx.min.js"), "utf8")
+            + "\nmodule.exports = htmx;\n"
+    );
+    domWindow.htmx = require(htmxWrapper);
+    require(path.join(STATIC_DIR, "chrome.js"));
+
+    // The network is the one boundary doubled here: every answer below is a
+    // body the real admin route served, replayed at the transport htmx uses.
+    const pending = [];
+    domWindow.XMLHttpRequest = class {
+        constructor() {
+            this.upload = { addEventListener() {} };
+            this.status = 0;
+            this.response = null;
+            this.responseText = "";
+            this.timeout = 0;
+            this.withCredentials = false;
+        }
+        open(method, url) {
+            this.method = method;
+            this.url = url;
+        }
+        overrideMimeType() {}
+        setRequestHeader() {}
+        getAllResponseHeaders() {
+            return "";
+        }
+        getResponseHeader() {
+            return null;
+        }
+        addEventListener() {}
+        abort() {}
+        send() {
+            pending.push(this);
+        }
+    };
+
+    defineGlobal("XMLHttpRequest", domWindow.XMLHttpRequest);
+
+    function answer(xhr, status, body) {
+        xhr.status = status;
+        xhr.response = body;
+        xhr.responseText = body;
+        xhr.onload();
+    }
+
+    function loseConnection(xhr) {
+        xhr.onerror();
+    }
+
+    const poll = () =>
+        domWindow.htmx.ajax("GET", "/", {
+            target: "#fleet-body",
+            swap: "outerHTML",
+            select: "#fleet-body",
+        });
+    const cellText = (selector) => {
+        const cell = domWindow.document.querySelector(selector);
+        return cell ? cell.textContent.trim() : null;
+    };
+    const notice = () => domWindow.document.getElementById("taskq-poll-degradation");
+    const pendingSelector = "#fleet-queue-scroll tbody tr td:nth-child(2)";
+
+    const before = {
+        bodyPresent: domWindow.document.getElementById("fleet-body") !== null,
+        noticePresent: notice() !== null,
+        pending: cellText(pendingSelector),
+    };
+
+    const failed = poll();
+    answer(pending[0], 503, PAYLOAD.timeoutPage);
+    await failed;
+    const alert = notice();
+    const afterFailure = {
+        bodyPresent: domWindow.document.getElementById("fleet-body") !== null,
+        noticePresent: alert !== null,
+        noticeRole: alert ? alert.getAttribute("role") : null,
+        noticeText: alert ? alert.textContent.trim() : null,
+        noticeIsFirstChild:
+            (domWindow.document.querySelector("main") || {}).firstElementChild === alert,
+        pending: cellText(pendingSelector),
+        // The 503 body is a full error page; htmx must not have swapped it in
+        // as page content (the notice never repeats the error page's wording).
+        pageCarriesErrorPage: (domWindow.document.body.textContent || "").includes(
+            "The database query timed out"
+        ),
+    };
+
+    const lost = poll();
+    loseConnection(pending[1]);
+    await lost.catch(() => {
+        // htmx rejects ajax() after publishing sendError; the event's visible
+        // effect below, not that transport rejection, is the contract here.
+    });
+    const afterNetworkFailure = {
+        bodyPresent: domWindow.document.getElementById("fleet-body") !== null,
+        noticeText: notice() ? notice().textContent.trim() : null,
+        pending: cellText(pendingSelector),
+    };
+
+    const recovered = poll();
+    answer(pending[2], 200, PAYLOAD.refreshed);
+    await recovered;
+    const afterSwap = {
+        bodyPresent: domWindow.document.getElementById("fleet-body") !== null,
+        noticePresent: notice() !== null,
+        pending: cellText(pendingSelector),
+    };
+
+    return { before, afterFailure, afterNetworkFailure, afterSwap };
+}
+
 // ── admin.js: the page that carries no config island ────────────────────
 
 function noConfigScenario() {
@@ -811,6 +963,7 @@ const scenarios = {
     realtime: realtimeScenario,
     workflows: workflowsScenario,
     "fleet-poll": fleetPollScenario,
+    "fleet-poll-failure": fleetPollFailureScenario,
     "no-config": noConfigScenario,
 };
 
@@ -818,5 +971,25 @@ const scenario = scenarios[SCENARIO];
 if (!scenario) {
     throw new Error(`unknown scenario ${JSON.stringify(SCENARIO)}`);
 }
-report.result = stage(SCENARIO, scenario);
-process.stdout.write(JSON.stringify(report));
+
+function emit(result) {
+    report.result = result;
+    process.stdout.write(JSON.stringify(report));
+}
+
+const outcome = stage(SCENARIO, scenario);
+if (outcome && typeof outcome.then === "function") {
+    // An async scenario reports its rejection rather than leaving an unhandled
+    // one: the Python side asserts the errors list before any other fact.
+    outcome.then(emit, (err) => {
+        report.errors.push({
+            stage: SCENARIO,
+            name: err && err.name,
+            message: err && err.message,
+            stack: err && err.stack,
+        });
+        emit(null);
+    });
+} else {
+    emit(outcome);
+}

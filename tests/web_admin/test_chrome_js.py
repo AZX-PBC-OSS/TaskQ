@@ -62,6 +62,59 @@ if (scenario.includes("storage-blocked")) {
     global.localStorage = storage;
 }
 const documentElement = { classList: makeClassList() };
+
+// ── a minimal document body ─────────────────────────────────────────────
+//
+// chrome.js owns the page's degradation notice: an htmx refresh that fails
+// (a 5xx such as the admin's timed-out-read 503, or no answer at all) is not
+// swapped by htmx, so the notice is what tells the operator the visible data
+// is stale. These nodes are just enough DOM for it: a <main> children list,
+// element creation, and id lookup.
+function makeNode(tag) {
+    const attributes = {};
+    const node = {
+        tagName: String(tag).toUpperCase(),
+        attributes,
+        className: "",
+        textContent: "",
+        parentNode: null,
+        setAttribute(name, value) { attributes[name] = String(value); },
+        getAttribute(name) { return Object.prototype.hasOwnProperty.call(attributes, name) ? attributes[name] : null; },
+    };
+    // The DOM reflects `element.id` into the id attribute, and the notice is
+    // looked up by that attribute.
+    Object.defineProperty(node, "id", {
+        get() { return attributes.id || ""; },
+        set(value) { attributes.id = String(value); },
+    });
+    return node;
+}
+
+function makeContainer(tag) {
+    const node = makeNode(tag);
+    node.childNodes = [];
+    Object.defineProperty(node, "firstChild", { get() { return node.childNodes[0] || null; } });
+    node.insertBefore = (child, before) => {
+        const index = before ? node.childNodes.indexOf(before) : -1;
+        if (index < 0) node.childNodes.push(child); else node.childNodes.splice(index, 0, child);
+        child.parentNode = node;
+        return child;
+    };
+    node.removeChild = (child) => {
+        const index = node.childNodes.indexOf(child);
+        if (index >= 0) node.childNodes.splice(index, 1);
+        child.parentNode = null;
+        return child;
+    };
+    return node;
+}
+
+const mainNode = makeContainer("main");
+
+function degradationNotices() {
+    return mainNode.childNodes.filter((node) => node.attributes.id === "taskq-poll-degradation");
+}
+
 const toggleAttributes = { "aria-pressed": "false" };
 const toggleButton = {
     attributes: toggleAttributes,
@@ -107,6 +160,9 @@ global.document = {
     documentElement,
     addEventListener(name, fn) { (listeners[name] = listeners[name] || []).push(fn); },
     querySelectorAll(selector) { return selector === "[data-theme-toggle]" ? [toggleButton] : []; },
+    querySelector(selector) { return selector === "main" ? mainNode : null; },
+    createElement(tag) { return makeNode(tag); },
+    getElementById(id) { return mainNode.childNodes.find((node) => node.attributes.id === id) || null; },
 };
 
 function fire(name, evt) {
@@ -145,6 +201,32 @@ if (scenario.startsWith("icons")) {
     fire("DOMContentLoaded", {});
     fire("htmx:afterSwap", {});
     out.ariaPressedAtReady = toggleButton.getAttribute("aria-pressed");
+}
+
+if (scenario.startsWith("refresh-")) {
+    // htmx does not swap an error response, so a timed-out poll reaches the
+    // page only through these events.
+    fire("htmx:responseError", { detail: { xhr: { status: 503 } } });
+    const first = degradationNotices();
+    out.refresh = {
+        noticesAfterFailure: first.length,
+        firstChildIsNotice: mainNode.firstChild === first[0],
+        role: first[0] ? first[0].getAttribute("role") : null,
+        text: first[0] ? first[0].textContent : null,
+    };
+    if (scenario === "refresh-failed-twice") {
+        fire("htmx:responseError", { detail: { xhr: { status: 503 } } });
+        out.refresh.noticesAfterSecondFailure = degradationNotices().length;
+        out.refresh.sameNode = degradationNotices()[0] === first[0];
+    }
+    if (scenario === "refresh-network-failure") {
+        fire("htmx:sendError", { detail: { xhr: { status: 0 } } });
+        out.refresh.textAfterLostConnection = degradationNotices()[0].textContent;
+    }
+    if (scenario === "refresh-recovered") {
+        fire("htmx:afterSwap", {});
+        out.refresh.noticesAfterSwap = degradationNotices().length;
+    }
 }
 
 if (scenario.startsWith("submit-")) {
@@ -327,3 +409,43 @@ def test_forms_without_a_confirmation_contract_submit_untouched() -> None:
     out = _run_chrome("submit-unrelated-form")
     assert out["events"] == [], out
     assert out["prevented"] is False, out
+
+
+# ── Failed background refreshes ─────────────────────────────────────────
+#
+# htmx swaps a 2xx and discards every other response, so a poll whose read
+# timed out (the admin answers 503) leaves the last good data on screen. The
+# chrome's notice is what makes that degradation visible.
+
+
+@requires_node
+def test_a_failed_refresh_shows_a_visible_alert_above_the_page_content() -> None:
+    out = _run_chrome("refresh-failed")["refresh"]
+    assert out["noticesAfterFailure"] == 1, out
+    assert out["firstChildIsNotice"] is True, "the notice must be visible without scrolling"
+    assert out["role"] == "alert", out
+    assert "Refresh failed" in out["text"], out
+    assert "503" in out["text"], out
+    assert "last successful refresh" in out["text"], out
+
+
+@requires_node
+def test_repeated_refresh_failures_keep_one_notice() -> None:
+    """A poll that fails every interval must not stack notices or re-announce
+    an unchanged condition."""
+    out = _run_chrome("refresh-failed-twice")["refresh"]
+    assert out["noticesAfterSecondFailure"] == 1, out
+    assert out["sameNode"] is True, out
+
+
+@requires_node
+def test_a_lost_connection_replaces_the_status_wording() -> None:
+    out = _run_chrome("refresh-network-failure")["refresh"]
+    assert "the server did not answer" in out["textAfterLostConnection"], out
+
+
+@requires_node
+def test_a_successful_refresh_clears_the_notice() -> None:
+    out = _run_chrome("refresh-recovered")["refresh"]
+    assert out["noticesAfterFailure"] == 1, out
+    assert out["noticesAfterSwap"] == 0, "recovered data must remove the stale-data warning"

@@ -18,11 +18,13 @@ driver's poll, and the run page's boot graph - and configures them from the
 JSON islands the server actually rendered, so producer and consumer are
 exercised together.
 
-Most scenarios use small DOM doubles. The Fleet poll scenario uses the existing
-jsdom dependency to exercise htmx's real swap and focus behaviour; it does not
-weaken the no-codegen flag used by the CSP-critical scenarios. Node is the
-repository's only JS runtime; the module skips on a developer machine without it
-and fails in CI, where the workflow installs it.
+Most scenarios use small DOM doubles. The Fleet poll scenarios use the existing
+jsdom dependency to exercise htmx's real swap, focus and failure behaviour: the
+swap scenario boots htmx itself through the window's `eval`, so it runs without
+the no-codegen flag, while the failed-poll scenario (server and transport
+failures, then recovery) keeps the ban. Node is the repository's only JS runtime; the
+module skips on a developer machine without it and fails in CI, where the
+workflow installs it.
 """
 
 from __future__ import annotations
@@ -545,6 +547,65 @@ def test_the_fleet_poll_preserves_truncation_link_focus_and_toggles_state() -> N
     assert result["truncationStateBefore"] == "true"
     assert result["truncationStateAfter"] == "true"
     assert result["truncationStateAfterSecond"] == "false"
+
+
+def test_a_timed_out_poll_degrades_visibly_and_recovers_on_the_next_tick() -> None:
+    """A poll whose read timed out answers the branded 503, which real htmx
+    refuses to swap. The page keeps the last good fleet and the chrome's alert
+    reports the failure; the next successful tick removes it. Runs under the
+    code-generation ban, so the notice is proven to need no dynamic code."""
+    healthy = _Mounted(_fleet_pool(census=[_census_row("queue_alpha")]))
+    initial = healthy.page()
+    assert initial.status_code == 200
+    census = healthy.pool.scripts["AS draining_slots"]
+    assert isinstance(census, list)
+    census[0]["pending_count"] = 42
+    census[0]["due_pending_count"] = 42
+    healthy.bundle.fleet_snapshot_memo.invalidate()
+    refreshed = healthy.client.get("/", headers={"HX-Request": "true"})
+    assert refreshed.status_code == 200
+
+    timing_out = _Mounted(_fleet_pool(failing_fragment="AS draining_slots"))
+    failure = timing_out.client.get("/", headers={"HX-Request": "true", "accept": "text/html"})
+    assert failure.status_code == 503, failure.text[:200]
+
+    result = _report(
+        "fleet-poll-failure",
+        json.dumps(
+            {
+                "html": initial.text,
+                "refreshed": refreshed.text,
+                "timeoutPage": failure.text,
+            }
+        ),
+    )["result"]
+
+    assert result["before"] == {
+        "bodyPresent": True,
+        "noticePresent": False,
+        "pending": "0 / 0",
+    }
+    after_failure = result["afterFailure"]
+    assert after_failure["bodyPresent"] is True, "the last good fragment must stay on screen"
+    assert after_failure["pending"] == "0 / 0"
+    assert after_failure["noticePresent"] is True
+    assert after_failure["noticeRole"] == "alert"
+    assert after_failure["noticeIsFirstChild"] is True
+    assert "Refresh failed" in after_failure["noticeText"]
+    assert "503" in after_failure["noticeText"]
+    assert after_failure["pageCarriesErrorPage"] is False, (
+        "the 503 body must never be swapped into the page as content"
+    )
+
+    after_network_failure = result["afterNetworkFailure"]
+    assert after_network_failure["bodyPresent"] is True
+    assert after_network_failure["pending"] == "0 / 0"
+    assert "the server did not answer" in after_network_failure["noticeText"]
+
+    after_swap = result["afterSwap"]
+    assert after_swap["noticePresent"] is False, "recovered data removes the stale-data warning"
+    assert after_swap["bodyPresent"] is True
+    assert after_swap["pending"] == "42 / 42", "the tick that recovered rendered the new data"
 
 
 # ── workflows.js ─────────────────────────────────────────────────────────

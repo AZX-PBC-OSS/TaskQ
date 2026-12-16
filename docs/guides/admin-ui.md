@@ -531,6 +531,16 @@ when a tick changes nothing, patches only changed values, never scrolls the
 viewport, and sends `If-None-Match` so an unchanged tick is a `304` with no
 body.
 
+When a background htmx refresh fails (for example, a `503` from a read timeout
+or a lost connection), htmx discards the non-`2xx` response and leaves the last
+good fragment on screen. Instead of letting stale data sit silently, `chrome.js`
+shows a single `role="alert"` notice above the page content naming the failure
+(the HTTP status or that the server did not answer) and stating that the visible
+data is from the last successful refresh. The notice is static text built with
+`textContent`, does not re-announce repeated identical failures, and disappears
+on the next successful swap. Direct browser navigations still receive the
+branded error page, and machine routes still receive their JSON envelope.
+
 ### SSE limits
 
 All admin SSE endpoints share one budget,
@@ -563,8 +573,11 @@ The admin renders branded error pages with the following statuses:
 | `500` | an ordinary SQL error |
 | `503` | pool checkout timeout, Postgres unavailable, statement timeout, SSE cap, or missing backend |
 
-A pool checkout timeout carries `Retry-After: 2`. A statement timeout from the
-fleet snapshot carries `Retry-After: 5`. Failed snapshots cache nothing.
+A pool checkout timeout carries `Retry-After: 2`. A statement or aggregate read
+timeout carries `Retry-After: 5` (with `{"detail": "postgres_timeout"}` on JSON
+routes, the non-retrying branded timeout page on direct browser navigation, and
+the `role="alert"` stale-data notice on an htmx poll tick). Ordinary SQL errors
+stay `500`. Failed snapshots cache nothing.
 
 ## Related documentation
 
