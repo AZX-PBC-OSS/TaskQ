@@ -32,6 +32,7 @@ from taskq.web.admin._audit import (
     TARGET_TYPE_QUEUE,
     record_admin_action,
 )
+from taskq.web.admin._bounded_read import PAGE_READ_DEADLINE_S, bounded_reads
 from taskq.web.admin._constants import (
     parse_cursor_timestamp,
     parse_text_filter,
@@ -186,6 +187,13 @@ GROUP BY r.routing_queue
 ORDER BY stranded_count DESC
 LIMIT {_QUEUE_ROW_CAP}"""
 
+# Tied to _QUEUE_ROW_CAP: both the jobs overview census and this read are
+# ordered by queue name, and every orphan queue with pending jobs is a subset
+# of the jobs census, so keeping the banner cap equal to the table cap
+# guarantees every rendered orphan row carries its Pending badge. The SQL's
+# overfetch (cap + 1) proves more orphans exist and drives the banner notice.
+_ORPHAN_QUEUES_LIMIT: int = _QUEUE_ROW_CAP
+
 _ORPHAN_QUEUES_SQL = (
     "SELECT DISTINCT j.queue "
     'FROM "{schema}".jobs j '
@@ -195,7 +203,7 @@ _ORPHAN_QUEUES_SQL = (
     "    WHERE j.queue = ANY(w.queues) "
     "    AND w.last_seen_at > clock_timestamp() - make_interval(secs => {live_secs})"
     ") "
-    "ORDER BY j.queue"
+    f"ORDER BY j.queue LIMIT {_ORPHAN_QUEUES_LIMIT + 1}"
 )
 
 _QUEUE_HAS_ALIVE_WORKER_SQL = (
@@ -388,9 +396,19 @@ def register(router: APIRouter) -> None:
         config_rows: list[asyncpg.Record] = []
         state_rows: list[asyncpg.Record] = []
         cap_slot_rows: list[asyncpg.Record] = []
-        async with pool.acquire() as conn:
-            rows = await conn.fetch(overview_sql)
-            config_rows = await conn.fetch(config_sql)
+        # All seven reads run through the shared bounded-read contract: each
+        # statement in its own READ ONLY transaction under a transaction-local
+        # 2 s statement_timeout, the whole sequence under one aggregate 6 s
+        # deadline, so a slow or wedged read answers 503 instead of pinning a
+        # pooled connection.
+        async with bounded_reads(
+            pool,
+            operation="queues-overview",
+            deadline_s=PAGE_READ_DEADLINE_S,
+            schema=schema,
+        ) as reads:
+            rows = await reads.fetch(overview_sql)
+            config_rows = await reads.fetch(config_sql)
             # Merge, rank and cut BEFORE the remaining reads: the state and
             # occupancy reads below are keyed by exactly the queues that will
             # render, so the page cannot show a capped queue as unlimited (or
@@ -398,14 +416,16 @@ def register(router: APIRouter) -> None:
             queues, truncated = _merge_queue_rows(rows, config_rows)
             names = [str(q["queue"]) for q in queues]
             if names:
-                state_rows = await conn.fetch(state_sql, names)
-                cap_slot_rows = await conn.fetch(
+                state_rows = await reads.fetch(state_sql, names)
+                cap_slot_rows = await reads.fetch(
                     cap_slots_sql,
                     [queue_concurrency_reservation_name(name) for name in names],
                 )
-            orphan_rows = await conn.fetch(orphan_sql)
-            worker_rows = await conn.fetch(live_workers_sql, settings.admin_worker_liveness_seconds)
-            stranded_rows = await conn.fetch(stranded_sql, settings.admin_worker_liveness_seconds)
+            orphan_rows = await reads.fetch(orphan_sql)
+            worker_rows = await reads.fetch(
+                live_workers_sql, settings.admin_worker_liveness_seconds
+            )
+            stranded_rows = await reads.fetch(stranded_sql, settings.admin_worker_liveness_seconds)
         state_by_queue: dict[str, asyncpg.Record] = {str(r["name"]): r for r in state_rows}
         cap_slots_by_bucket: dict[str, asyncpg.Record] = {
             str(r["bucket_name"]): r for r in cap_slot_rows
@@ -423,6 +443,13 @@ def register(router: APIRouter) -> None:
             slots = cap_slots_by_bucket.get(queue_concurrency_reservation_name(name))
             q["held_count"] = int(slots["held_count"]) if slots is not None else 0
             q["draining_count"] = int(slots["draining_count"]) if slots is not None else 0
+        # The orphan banner names at most the read's display cap: row cap + 1
+        # existed only to prove there were more. The cut is deterministic (the
+        # read's own ORDER BY queue), and the banner says when it happened, so
+        # a partial orphan list never renders as the whole picture.
+        orphan_queues_truncated = len(orphan_rows) > _ORPHAN_QUEUES_LIMIT
+        if orphan_queues_truncated:
+            orphan_rows = orphan_rows[:_ORPHAN_QUEUES_LIMIT]
         orphan_queues: frozenset[str] = frozenset(str(r["queue"]) for r in orphan_rows)
         live_by_queue: dict[str, int] = {
             str(r["queue"]): int(r["worker_count"]) for r in worker_rows
@@ -446,6 +473,8 @@ def register(router: APIRouter) -> None:
         context = {
             "queues": queues,
             "orphan_queues": orphan_queues,
+            "orphan_queues_truncated": orphan_queues_truncated,
+            "orphan_queue_cap": _ORPHAN_QUEUES_LIMIT,
             "truncated": truncated,
             "page_size": _QUEUE_ROW_CAP,
             "realtime_mode": realtime_mode,

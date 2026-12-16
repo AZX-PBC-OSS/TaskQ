@@ -29,7 +29,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import AsyncGenerator, Callable, Generator
+from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -654,6 +654,47 @@ def admin_app(pool: Any, schema: str, **router_kwargs: Any) -> FastAPI:
     setup_admin_state(app, bundle)
     app.include_router(bundle.router, prefix=bundle.base_path)
     return app
+
+
+async def count_granted_access_exclusive_locks(
+    conn: asyncpg.Connection, qualified_table: str
+) -> int:
+    """Granted ACCESS EXCLUSIVE rows on *qualified_table* in this database only.
+
+    ``pg_locks`` is cluster-wide and every module database is cloned from the
+    invocation's one template, so the same table carries the same OID in each
+    sibling database: unscoped, another xdist worker's lock-holding test
+    counts here too (the scope ``check_reclaim_visibility_risk`` already
+    carries in production).
+    """
+    count = await conn.fetchval(
+        "SELECT count(*) FROM pg_locks "
+        "WHERE relation = $1::regclass "
+        "AND mode = 'AccessExclusiveLock' AND granted "
+        "AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
+        qualified_table,
+    )
+    return int(count)
+
+
+async def refresh_insights_live_workers(
+    pool: asyncpg.Pool,
+    schema: str,
+    worker_ids: Sequence[UUID],
+) -> None:
+    """Heartbeat the insights fixtures' live workers by explicit ID.
+
+    Carrying the seeded live worker IDs directly leaves any deliberately stale
+    control worker untouched without depending on seed-timestamp heuristics.
+    """
+    if not worker_ids:
+        return
+    async with pool.acquire() as conn:
+        await conn.execute(
+            f'UPDATE "{schema}".workers SET last_seen_at = clock_timestamp() '  # noqa: S608  # Why: fixture-owned schema identifier; worker IDs are $1-bound.
+            "WHERE id = ANY($1::uuid[])",
+            list(worker_ids),
+        )
 
 
 def legacy_wired_admin_app(

@@ -35,12 +35,18 @@ from fastapi import FastAPI, HTTPException  # Why: importorskip guards the optio
 from fastapi.testclient import TestClient
 
 from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP
+from taskq.insights import INSIGHTS_WINDOWS
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
 from taskq.web.admin import create_router, setup_admin_state
 from taskq.web.admin import fleet as fleet_mod
 from taskq.web.admin._factory import get_fleet_snapshot_memo
-from taskq.web.admin._fleet_memo import FLEET_SNAPSHOT_TTL_S, FleetSnapshotMemo
+from taskq.web.admin._fleet_memo import (
+    FLEET_SNAPSHOT_MAX_ENTRIES,
+    FLEET_SNAPSHOT_TTL_S,
+    FleetSnapshotMemo,
+    SnapshotSurface,
+)
 from taskq.web.admin._verdicts import (
     OVER_CAPACITY,
     PAUSED,
@@ -184,15 +190,20 @@ def _dead_letter_row(
 class _FailingReadConnection(StubConnection):
     """A connection whose named read fails, as a statement timeout does."""
 
-    def __init__(self, *, scripts: dict[str, object], failing_fragment: str) -> None:
+    def __init__(
+        self,
+        *,
+        scripts: dict[str, object],
+        failing_fragment: str,
+        failure: type[Exception] = asyncpg.exceptions.QueryCanceledError,
+    ) -> None:
         super().__init__(scripts=scripts)
         self._failing_fragment = failing_fragment
+        self._failure = failure
 
     async def fetch(self, query: str, *args: object) -> list[StubRecord]:
         if self._failing_fragment in query:
-            raise asyncpg.exceptions.QueryCanceledError(
-                "canceling statement due to statement timeout"
-            )
+            raise self._failure(f"{self._failure.__name__} on {self._failing_fragment}")
         return await super().fetch(query, *args)
 
 
@@ -202,13 +213,15 @@ class _FailingReadAcquire(StubAcquireContext):
         scripts: dict[str, object],
         connections: list[StubConnection],
         failing_fragment: str,
+        failure: type[Exception],
     ) -> None:
         super().__init__(scripts=scripts, connections=connections)
         self._failing_fragment = failing_fragment
+        self._failure = failure
 
     async def __aenter__(self) -> StubConnection:
         connection = _FailingReadConnection(
-            scripts=self._scripts, failing_fragment=self._failing_fragment
+            scripts=self._scripts, failing_fragment=self._failing_fragment, failure=self._failure
         )
         self._connections.append(connection)
         return connection
@@ -217,12 +230,21 @@ class _FailingReadAcquire(StubAcquireContext):
 class _FailingReadPool(StubPool):
     """A pool whose every checkout fails one named read."""
 
-    def __init__(self, *, scripts: dict[str, object], failing_fragment: str) -> None:
+    def __init__(
+        self,
+        *,
+        scripts: dict[str, object],
+        failing_fragment: str,
+        failure: type[Exception],
+    ) -> None:
         super().__init__(scripts=scripts)
         self._failing_fragment = failing_fragment
+        self._failure = failure
 
     def acquire(self, *, timeout: float | None = None) -> StubAcquireContext:
-        return _FailingReadAcquire(self.scripts, self.connections, self._failing_fragment)
+        return _FailingReadAcquire(
+            self.scripts, self.connections, self._failing_fragment, self._failure
+        )
 
 
 def _fleet_pool(
@@ -234,6 +256,7 @@ def _fleet_pool(
     waits: list[StubRecord] | None = None,
     dead_letters: StubRecord | None = None,
     failing_fragment: str | None = None,
+    failure: type[Exception] = asyncpg.exceptions.QueryCanceledError,
 ) -> StubPool:
     """A pool answering the six fleet reads (empty fleet by default)."""
     scripts: dict[str, object] = {
@@ -248,7 +271,7 @@ def _fleet_pool(
     }
     if failing_fragment is None:
         return StubPool(scripts=scripts)
-    return _FailingReadPool(scripts=scripts, failing_fragment=failing_fragment)
+    return _FailingReadPool(scripts=scripts, failing_fragment=failing_fragment, failure=failure)
 
 
 class _Mounted:
@@ -795,6 +818,42 @@ def test_a_failing_read_renders_the_branded_503_page_and_is_not_cached() -> None
     )
 
 
+def test_an_ordinary_sql_error_stays_a_500_rather_than_an_outage() -> None:
+    """A missing table is a bug, not a Postgres outage or a timeout: it is in
+    neither 503 family, so the request fails as a 500 and the failure is not
+    cached as if it were an answer."""
+    mounted = _Mounted(
+        _fleet_pool(
+            failing_fragment=_TREND_FRAGMENT,
+            failure=asyncpg.exceptions.UndefinedTableError,
+        )
+    )
+
+    first = mounted.fleet()
+    assert first.status_code == 500, first.text[:200]
+    assert "postgres_timeout" not in first.text
+    assert "postgres_unavailable" not in first.text
+
+    second = mounted.fleet()
+    assert second.status_code == 500, second.text[:200]
+    assert len(mounted.pool.connections) == 2, "a failed snapshot is never cached"
+
+
+def test_an_hx_poll_of_a_timed_out_read_answers_the_branded_503() -> None:
+    """An htmx poll whose read timed out still gets the 503 page, not a 200 with
+    an error body: htmx swaps only a 2xx, so the polled fragment keeps the last
+    good data and the page's own failure notice (driven by the htmx error event)
+    is what tells the operator. Proven against real htmx in
+    ``test_csp_runtime.py``."""
+    mounted = _Mounted(_fleet_pool(failing_fragment=_TREND_FRAGMENT))
+
+    poll = mounted.client.get("/", headers={"HX-Request": "true", "accept": "text/html"})
+
+    assert poll.status_code == 503, poll.text[:200]
+    assert poll.headers["retry-after"] == "5"
+    assert "The database query timed out" in poll.text
+
+
 def test_an_aggregate_snapshot_deadline_returns_503_without_caching(
     monkeypatch: pytest.MonkeyPatch,
     structlog_capture: list[structlog.types.EventDict],
@@ -803,56 +862,65 @@ def test_an_aggregate_snapshot_deadline_returns_503_without_caching(
     503 postgres_timeout with Retry-After, log the snapshot context, cache
     nothing, and allow the next request to succeed."""
 
-    class _SlowOnceConnection(StubConnection):
-        def __init__(self, *, scripts: dict[str, object], delay_s: float) -> None:
+    class _BlockedOnceConnection(StubConnection):
+        def __init__(self, *, scripts: dict[str, object], block: bool) -> None:
             super().__init__(scripts=scripts)
-            self._delay_s = delay_s
+            self._block = block
 
         async def fetch(self, query: str, *args: object) -> list[StubRecord]:
-            if self._delay_s > 0 and _TREND_FRAGMENT in query:
-                await asyncio.sleep(self._delay_s)
+            if self._block and _TREND_FRAGMENT in query:
+                # Yield once so the zero aggregate deadline fires. Without it
+                # the snapshot completes and the 503 assertion fails cleanly.
+                await asyncio.sleep(0)
             return await super().fetch(query, *args)
 
-    class _SlowOncePool(StubPool):
-        def __init__(self, *, scripts: dict[str, object], delay_s: float) -> None:
+    class _BlockedOncePool(StubPool):
+        def __init__(self, *, scripts: dict[str, object]) -> None:
             super().__init__(scripts=scripts)
-            self._delay_s = delay_s
             self._checkouts = 0
+            self.releases = 0
 
         def acquire(self, *, timeout: float | None = None) -> StubAcquireContext:
             self._checkouts += 1
-            delay = self._delay_s if self._checkouts == 1 else 0.0
+            block = self._checkouts == 1
             scripts = self.scripts
             connections = self.connections
+            pool = self
 
             class _Acquire(StubAcquireContext):
                 async def __aenter__(self) -> StubConnection:
-                    conn = _SlowOnceConnection(scripts=scripts, delay_s=delay)
+                    conn = _BlockedOnceConnection(scripts=scripts, block=block)
                     connections.append(conn)
                     return conn
 
+                async def __aexit__(self, *args: object) -> None:
+                    pool.releases += 1
+
             return _Acquire(scripts=scripts, connections=connections)
 
-    monkeypatch.setattr(fleet_mod, "_SNAPSHOT_TIMEOUT_S", 0.03)
+    monkeypatch.setattr(fleet_mod, "PAGE_READ_DEADLINE_S", 0.0)
     base_pool = _fleet_pool()
-    mounted = _Mounted(_SlowOncePool(scripts=base_pool.scripts, delay_s=0.2))
+    blocked_pool = _BlockedOncePool(scripts=base_pool.scripts)
+    mounted = _Mounted(blocked_pool)
 
     timed_out = mounted.fleet()
     assert timed_out.status_code == 503, timed_out.text[:200]
     assert timed_out.headers["retry-after"] == "5"
     assert timed_out.json() == {"detail": "postgres_timeout"}
 
-    snapshot_logs = [e for e in structlog_capture if e.get("event") == "fleet-snapshot-timeout"]
-    assert len(snapshot_logs) == 1
-    assert snapshot_logs[0]["schema"] == _SCHEMA
-    assert snapshot_logs[0]["window"] == "24h"
-    assert snapshot_logs[0]["timeout_s"] == 0.03
     admin_timeout_logs = [
         e for e in structlog_capture if e.get("event") == "admin-postgres-timeout"
     ]
-    assert len(admin_timeout_logs) == 1
+    assert len(admin_timeout_logs) == 1, structlog_capture
+    assert admin_timeout_logs[0]["path"] == "/api/fleet"
+    assert admin_timeout_logs[0]["operation"] == "fleet-snapshot"
+    assert admin_timeout_logs[0]["timeout_kind"] == "deadline"
+    assert admin_timeout_logs[0]["schema"] == _SCHEMA
+    assert admin_timeout_logs[0]["window"] == "24h"
+    assert admin_timeout_logs[0]["deadline_s"] == 0.0
     assert admin_timeout_logs[0]["error_type"] == "TimeoutError"
-    assert "0.03s" in str(admin_timeout_logs[0]["error"])
+    assert "0s" in str(admin_timeout_logs[0]["error"])
+    assert blocked_pool.releases == 1, "the timed-out read returned its checkout"
 
     recovered = mounted.fleet()
     assert recovered.status_code == 200, recovered.text[:400]
@@ -860,6 +928,7 @@ def test_an_aggregate_snapshot_deadline_returns_503_without_caching(
     assert len(mounted.pool.connections) == 2, (
         "a timed-out snapshot must not be cached: the next request reads fresh"
     )
+    assert blocked_pool.releases == 2, "the recovered read returned its checkout too"
 
 
 @pytest.mark.parametrize(
@@ -1092,12 +1161,16 @@ async def _snapshot(
     schema: str = _SCHEMA,
     window: str = "24h",
     worker_liveness_seconds: int = 30,
+    surface: SnapshotSurface = "fleet",
+    per_actor: bool = False,
 ) -> tuple[dict[str, Any], float]:
     return await memo.snapshot(
         pool,
+        surface=surface,
         schema=schema,
         window=window,
         worker_liveness_seconds=worker_liveness_seconds,
+        per_actor=per_actor,
         load=load,
     )
 
@@ -1153,6 +1226,88 @@ async def test_schema_and_worker_liveness_have_distinct_documents() -> None:
     assert (await _snapshot(memo, pool, load, schema="other"))[0] == other_schema
     assert (await _snapshot(memo, pool, load, worker_liveness_seconds=47))[0] == other_liveness
     assert loads == 3, "each fact set must reuse its own document"
+
+
+async def test_each_surface_and_wait_grouping_has_its_own_document() -> None:
+    """The insights page's document is never the fleet console's, and the two
+    wait groupings are different reads.
+
+    The two surfaces answer different documents from overlapping tables, and the
+    per-actor toggle changes the wait SQL, so a document read for one fact set
+    must never be served for another: a shared entry would render the fleet's
+    card data into the insights tables, or one grouping's rows under the other's
+    header.
+    """
+    memo = _memo(_ManualClock())
+    pool, _ = _two_pools()
+    loads = 0
+
+    async def load(_pool: BoundedPool) -> dict[str, Any]:
+        nonlocal loads
+        loads += 1
+        return {"read": loads}
+
+    fleet_document, _ = await _snapshot(memo, pool, load)
+    queue_grouped, _ = await _snapshot(memo, pool, load, surface="insights")
+    actor_grouped, _ = await _snapshot(memo, pool, load, surface="insights", per_actor=True)
+
+    assert (fleet_document, queue_grouped, actor_grouped) == (
+        {"read": 1},
+        {"read": 2},
+        {"read": 3},
+    )
+    assert loads == 3
+
+    assert (await _snapshot(memo, pool, load))[0] == fleet_document
+    assert (await _snapshot(memo, pool, load, surface="insights"))[0] == queue_grouped
+    assert (await _snapshot(memo, pool, load, surface="insights", per_actor=True))[0] == (
+        actor_grouped
+    )
+    assert loads == 3, "each surface and grouping must reuse only its own document"
+
+
+async def test_every_window_and_grouping_the_admin_offers_fits_the_entry_bound() -> None:
+    """The entry bound covers the whole key space both surfaces can ask for.
+
+    The fleet console asks for one document per window and the insights page for
+    one per window in each wait grouping. A viewer cycling all of them must be
+    served from cache on the second pass: an eviction here costs a fresh
+    six-read archive-union snapshot for a document another viewer is about to
+    ask for.
+    """
+    memo = FleetSnapshotMemo(clock=_ManualClock())
+    pool, _ = _two_pools()
+    loads = 0
+
+    async def load(_pool: BoundedPool) -> dict[str, Any]:
+        nonlocal loads
+        loads += 1
+        return {"read": loads}
+
+    key_space: list[tuple[SnapshotSurface, bool, str]] = [
+        *(("fleet", False, window) for window in INSIGHTS_WINDOWS),
+        *(
+            ("insights", per_actor, window)
+            for window in INSIGHTS_WINDOWS
+            for per_actor in (False, True)
+        ),
+    ]
+    assert len(key_space) <= FLEET_SNAPSHOT_MAX_ENTRIES, (
+        "the declared key space must fit the memo's bound"
+    )
+
+    for _pass in range(2):
+        for surface, per_actor, window in key_space:
+            await _snapshot(
+                memo,
+                pool,
+                load,
+                surface=surface,
+                per_actor=per_actor,
+                window=window,
+            )
+
+    assert loads == len(key_space), "the second pass must be served entirely from cache"
 
 
 async def test_a_document_expires_after_its_ttl() -> None:

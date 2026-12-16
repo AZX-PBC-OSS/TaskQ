@@ -1,10 +1,9 @@
 {# The insights page's polled fragment: the full page and the htmx poll
    both render this partial (the queues page's partial-poll pattern), so
    a poll tick never downloads or re-renders the document around it.
-   Six archive-union aggregates re-render every tick — the whole reason
-   this page owns its transport is that the meta refresh ran that union
-   stack every interval in real-time mode too. The wrapper carries the
-   poll attributes only in real-time mode - the poll is the realtime
+   The six archive-union aggregates make uncached reads expensive, so the
+   route serves one memoized data document to both render paths. The wrapper
+   carries the poll attributes only in real-time mode - the poll is the realtime
    transport; polling mode keeps the meta refresh as the page's single
    refresh (both firing at once was the double-fetch), so the attributes
    must not render there. The poll hx-gets the same URL the operator is
@@ -52,6 +51,10 @@
       </nav>
     </div>
   </div>
+  <p class="text-xs text-slate-500 dark:text-slate-400">
+    Snapshot read <time datetime="{{ read_at | iso_attr }}" title="{{ read_at | iso_attr }}">{{ read_at_label }}</time>, cached up to {{ cache_ttl_label }}.
+    Every section below comes from that one read: a refresh inside the cache window re-renders the same snapshot rather than reading the archive again.
+  </p>
   <p class="text-xs text-slate-500 dark:text-slate-400">
     Read-only aggregates over the trailing <strong>{{ window }}</strong> window (database clock), live rows UNION the archive.
     A window older than the archive's retention answers over the surviving chunks — the retention floor is the analytics floor.

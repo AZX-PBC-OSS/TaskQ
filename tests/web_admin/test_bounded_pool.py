@@ -1,4 +1,4 @@
-"""Behavioural coverage for bounded admin pool checkouts.
+"""Behavioural coverage for bounded admin pool checkouts and bounded reads.
 
 A handler or backend mutation that awaits ``pool.acquire()`` without a bound
 hangs for as long as the pool has no connection to hand out. These tests own
@@ -6,8 +6,12 @@ the cross-cutting bounded-pool seams: :class:`taskq.web._pool.BoundedPool`,
 settings/timeout resolution in :mod:`taskq.web.admin._state`, the cached read
 adapter's live timeout updates, direct route saturation, backend-mediated
 mutations (:class:`taskq.backend.postgres.PostgresMutationView`), and workflow
-action routes. Base route contracts remain owned by their route suites
-(``test_jobs.py``, ``test_ops_mutations.py``, ``test_dead_letters.py``,
+action routes. They also own the read half of the same discipline,
+:mod:`taskq.web.admin._bounded_read`: one ``READ ONLY`` transaction with a
+transaction-local statement bound per statement, under one aggregate deadline
+whose overrun is logged and raised as a chained ``TimeoutError``. Base route
+contracts remain owned by their route suites (``test_jobs.py``,
+``test_ops_mutations.py``, ``test_dead_letters.py``,
 ``test_backend_delegation.py``, ``test_wf_admin_lifecycle.py``,
 ``test_wf_admin_abandon.py``, and ``tests/test_saml_shared_replay_store.py``).
 
@@ -67,6 +71,7 @@ from taskq.settings import TaskQSettings
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.web._pool import BoundedPool
 from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin._bounded_read import bounded_read_context, bounded_reads
 from taskq.web.admin._bulk_cancel import bulk_cancel_review_digest
 from taskq.web.admin._factory import get_backend, get_settings
 from taskq.web.admin._state import (
@@ -75,7 +80,7 @@ from taskq.web.admin._state import (
 )
 from tests._dlq_fixtures import enqueue_and_claim, ensure_worker, failed_job, fresh_worker_id
 
-from . import StubPool
+from . import StubPool, StubRecord, bounded
 from ._fixtures import (
     AlwaysExhaustedPool,
     FailAfterNCheckoutsPool,
@@ -159,6 +164,147 @@ async def test_a_timeout_inside_the_checkout_is_the_handlers_own() -> None:
     with pytest.raises(TimeoutError):
         async with bounded.acquire():
             await asyncio.wait_for(asyncio.sleep(1), timeout=0.01)
+
+
+# ── The per-statement bounded read ───────────────────────────────────────
+
+
+async def _fetch_label(conn: Any, *, label: str) -> str:
+    """A fetcher in the ``fetch(conn, **kwargs)`` shape the reads use."""
+    row = await conn.fetchrow("SELECT 1 AS row_value")
+    return f"{label}:{row['value']}"
+
+
+def _bounded_read_pool() -> StubPool:
+    """The fail-closed stub answering one scalar and one row statement."""
+    return StubPool(
+        scripts={
+            "set_config('statement_timeout'": "SELECT 1",
+            "AS label_value": 7,
+            "AS row_value": [StubRecord(value=1)],
+        }
+    )
+
+
+async def test_every_read_opens_its_own_read_only_transaction_under_the_statement_bound() -> None:
+    """Each read - a statement or a fetcher - gets its own READ ONLY
+    transaction, opened with a transaction-local statement timeout, so one
+    overrun aborts the request instead of holding a long transaction."""
+    pool = _bounded_read_pool()
+
+    async with bounded_reads(
+        bounded(pool), operation="unit-reads", deadline_s=5.0, schema="unit"
+    ) as reads:
+        assert await reads.fetch("SELECT 1 AS row_value") == [StubRecord(value=1)]
+        assert await reads.fetchrow("SELECT 1 AS row_value") == StubRecord(value=1)
+        assert await reads.fetchval("SELECT 2 AS label_value") == 7
+        await reads.read(_fetch_label, label="unit")
+
+    connection = pool.connections[0]
+    assert [transaction.readonly for transaction in connection.transactions] == [True] * 4
+    assert [transaction.exits for transaction in connection.transactions] == [1] * 4
+    statement_bounds = [
+        args
+        for query, args in connection.executed_calls
+        if "set_config('statement_timeout'" in query
+    ]
+    assert statement_bounds == [("2000ms",)] * 4
+
+
+async def test_a_fetcher_receives_the_checkout_and_its_keyword_facts() -> None:
+    """The callable style hands the fetcher the session's own connection plus
+    the facts the page passes, exactly as the inline statement style does."""
+    pool = _bounded_read_pool()
+
+    async with bounded_reads(bounded(pool), operation="unit-reads", deadline_s=5.0) as reads:
+        assert await reads.read(_fetch_label, label="fleet") == "fleet:1"
+
+    assert pool.connections[0].fetchrow_calls == [("SELECT 1 AS row_value", ())]
+
+
+async def test_a_read_sequence_that_overruns_its_deadline_fails_loudly() -> None:
+    """The aggregate deadline ends the read with a TimeoutError naming the
+    operation and its facts, chains the cause, and attaches structured context
+    for the single boundary timeout log."""
+
+    async def yields_to_event_loop(conn: Any) -> None:
+        # One scheduling turn lets a zero deadline fire. Without that deadline
+        # the read completes and the expected-error assertion fails cleanly.
+        await asyncio.sleep(0)
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(TimeoutError) as failure,
+    ):
+        async with bounded_reads(
+            bounded(_bounded_read_pool()),
+            operation="unit-reads",
+            deadline_s=0.0,
+            schema="unit",
+        ) as reads:
+            await reads.read(yields_to_event_loop)
+
+    message = str(failure.value)
+    assert "unit-reads" in message, "the error names the operation"
+    assert "0s" in message, "the error names the budget it overran"
+    assert "schema=unit" in message, "the error carries the page's facts"
+    assert failure.value.__cause__ is not None, "the deadline keeps its cancellation attached"
+    ctx = bounded_read_context(failure.value)
+    assert ctx is not None
+    assert ctx.operation == "unit-reads"
+    assert ctx.timeout_kind == "deadline"
+    assert ctx.deadline_s == 0.0
+    assert ctx.context == {"schema": "unit"}
+    assert logs == [], (
+        "bounded_reads attaches context instead of double-logging before the boundary"
+    )
+
+
+async def test_a_reads_own_timeout_is_not_reported_as_the_aggregate_deadline() -> None:
+    """A TimeoutError the read raised itself is not the page's budget ending it:
+    it propagates unchanged instead of being relabelled as a deadline overrun."""
+
+    async def driver_timeout(conn: Any) -> None:
+        raise TimeoutError("the driver gave up")
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(TimeoutError, match="the driver gave up") as failure,
+    ):
+        async with bounded_reads(
+            bounded(_bounded_read_pool()), operation="unit-reads", deadline_s=5.0
+        ) as reads:
+            await reads.read(driver_timeout)
+
+    assert bounded_read_context(failure.value) is None
+    assert logs == []
+
+
+async def test_a_statement_cancellation_propagates_without_being_relabelled() -> None:
+    """Postgres cancelling the statement-bound read stays QueryCanceledError
+    and carries structured operation context for the boundary timeout log."""
+    pool = _bounded_read_pool()
+
+    async def statement_cancelled(conn: Any) -> None:
+        raise asyncpg.exceptions.QueryCanceledError("canceling statement due to statement timeout")
+
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(asyncpg.exceptions.QueryCanceledError, match="statement timeout") as failure,
+    ):
+        async with bounded_reads(
+            bounded(pool), operation="unit-reads", deadline_s=5.0, schema="unit"
+        ) as reads:
+            await reads.read(statement_cancelled)
+
+    assert pool.connections[0].transactions[0].exits == 1
+    ctx = bounded_read_context(failure.value)
+    assert ctx is not None
+    assert ctx.operation == "unit-reads"
+    assert ctx.timeout_kind == "statement"
+    assert ctx.deadline_s == 5.0
+    assert ctx.context == {"schema": "unit"}
+    assert logs == []
 
 
 def test_queue_overview_answers_503_when_the_pool_is_exhausted(

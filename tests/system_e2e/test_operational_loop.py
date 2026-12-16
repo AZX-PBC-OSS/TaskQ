@@ -942,7 +942,7 @@ async def test_operational_loop_deploy_observe_act_recover(loop_env: Any) -> Non
             )
             running_slow = await ui.get("/admin/jobs/count", actor="sys_hang", status="running")
             assert running_slow.status_code == 200
-            assert running_slow.json() == {"count": int(running_now)}, (
+            assert running_slow.json() == {"count": int(running_now), "capped": False}, (
                 f"the admin count endpoint does not tell the hold pair's truth "
                 f"(ledger: {running_now}): {running_slow.json()}"
             )
@@ -1160,7 +1160,7 @@ async def test_operational_loop_deploy_observe_act_recover(loop_env: Any) -> Non
                 "the job page does not render the operator's cancel"
             )
             ui_cancelled = await ui.get("/admin/jobs/count", actor="sys_hang", status="cancelled")
-            assert ui_cancelled.json() == {"count": 1}, (
+            assert ui_cancelled.json() == {"count": 1, "capped": False}, (
                 f"the standalone admin UI does not reflect the operator's cancel: "
                 f"{ui_cancelled.json()}"
             )
@@ -1244,7 +1244,7 @@ async def test_operational_loop_deploy_observe_act_recover(loop_env: Any) -> Non
             ui_cancelled_after = await ui.get(
                 "/admin/jobs/count", actor="sys_hang", status="cancelled"
             )
-            assert ui_cancelled_after.json() == {"count": 2}, (
+            assert ui_cancelled_after.json() == {"count": 2, "capped": False}, (
                 "the standalone admin UI count does not reflect both admin cancels: "
                 f"{ui_cancelled_after.json()}"
             )
@@ -1446,7 +1446,7 @@ async def test_operational_loop_deploy_observe_act_recover(loop_env: Any) -> Non
                 "the fleet's neighbor job survived the drain and completed",
             )
             ui_pending = await ui.get("/admin/jobs/count", actor="sys_drain", status="pending")
-            assert ui_pending.json() == {"count": len(held_ids)}, (
+            assert ui_pending.json() == {"count": len(held_ids), "capped": False}, (
                 f"the admin UI does not render the drain's held backlog: {ui_pending.json()}"
             )
             backlog_drained = await fetch_actor_backlog(conn, schema=schema)

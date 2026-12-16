@@ -133,6 +133,20 @@ sampler (`TASKQ_ADMIN_WORKER_LIVENESS_SECONDS`). The **Stranded** column counts
 the two routing reasons only: no actor config, or no live worker on the routing
 queue.
 
+The orphan warning banner names at most 200 queues with pending or scheduled
+work that no live worker subscribes to, sorted by name (reading one extra row
+to detect overflow). Above 200, it lists the first 200 and appends an explicit
+notice that more orphaned queues exist, so a partial list never reads as
+complete.
+
+All seven overview reads (queue roll-up, configured queues, stored queue state,
+cap-slot occupancy, orphaned queues, live workers, and stranded work) run on one
+connection checkout, each inside its own `READ ONLY` transaction with a
+transaction-local `statement_timeout = '2000ms'` under a 6 s aggregate deadline.
+A statement or aggregate overrun answers `503` with `Retry-After: 5` (the
+branded non-retrying timeout page on browser navigation, or the `role="alert"`
+stale-data notice on an htmx poll tick); ordinary SQL errors stay `500`.
+
 Queue writes:
 
 | Route | Effect |
@@ -155,7 +169,19 @@ tags. Sorting covers created time, start time, actor, queue, status, and
 attempt. Live results refresh by polling. With the live toggle on, the jobs
 list also opens an SSE stream on `/admin/sse/jobs`, which brings a refresh
 forward when a cancel event arrives. Polling remains the source of truth;
-terminal writes and dispatch do not notify that channel.
+terminal writes and dispatch do not notify that channel. A failed live poll
+(`401`, `403`, `503`, or a network failure) leaves the previous rows on screen
+and raises the page's `role="alert"` stale-data notice rather than letting stale
+rows read as live.
+
+The jobs page caps its filtered count at 1,000 rows (reading one extra row to
+detect overflow). At or below 1,000 matches, the header count is exact; above
+1,000, the header renders `1,000+` and carries `data-total` and
+`data-total-capped` on the table fragment so every swap and poll stays aligned
+without a separate count request. The page's row read and count read each run in
+their own `READ ONLY` transaction with a transaction-local `statement_timeout =
+'2000ms'` under one 6 s aggregate deadline; a timeout answers `503` with
+`Retry-After: 5`, and ordinary SQL errors stay `500`.
 
 `GET /admin/jobs/{job_id}` shows the job, its attempts, and its event log.
 Tracebacks are truncated at 2000 characters. An archived job loads from
@@ -187,10 +213,36 @@ A snooze refusal lands back on the job page with the reason named:
 Workflow rows show a panel naming the run and the command that owns the
 action instead of a cancel or retry form.
 
-`GET /admin/history` lists terminal rows from the live table and the archive.
-It pages 50 rows at a time and shows status counts and success rate for the
-filter set. `GET /admin/jobs/count` returns the same total the jobs page header
-shows.
+`GET /admin/history` lists jobs from both the live `jobs` table and
+`jobs_archive` (the five terminal statuses by default, or any of the eight when
+filtered). It pages 50 rows at a time in newest-first history order and shows a
+summary bar with total count, per-status counts, and success rate (`succeeded`
+over `succeeded`, `failed`, `crashed`, and `abandoned`, excluding `cancelled`).
+Above 1,000 matching rows, the summary counts the newest 1,000 rows in the same
+two-tier history order (reading one extra sentinel row to detect overflow),
+renders `1,000+` with the scope label `Latest 1,000 matching jobs (history
+order)`, and labels the rate card `Success rate (latest 1,000)`. At or below
+1,000 matches, every count and the success rate are exact.
+
+The history page's row read, recent-window summary, and optional error-class
+facet each run in their own `READ ONLY` transaction with a transaction-local
+`statement_timeout = '2000ms'` on one connection checkout under a 6 s aggregate
+deadline. A statement or aggregate overrun answers `503` with `Retry-After: 5`,
+and ordinary SQL errors stay `500`. A facet read that fails or is cancelled at
+its own statement bound degrades to no suggestions rather than failing the page,
+while an overrun of the page's aggregate deadline answers `503` like the
+required reads. `GET /admin/api/history/stats` runs its exact aggregate in a
+`READ ONLY` transaction with `statement_timeout = '2000ms'` inside a 2.5 s
+deadline, answering `503 {"detail": "postgres_timeout"}` with `Retry-After: 5`
+on timeout.
+
+`GET /admin/jobs/count` returns `{"count": <int>, "capped": <bool>}` for the same
+`tab` and filter parameters as `GET /admin/jobs`. At or below 1,000 matching
+rows, `count` is exact and `capped` is `false`; above 1,000, `count` is `1000`
+and `capped` is `true` (a lower bound rendered as `1,000+` on the page). The
+read runs in its own `READ ONLY` transaction with `statement_timeout = '2000ms'`
+inside a 2.5 s outer deadline, answering `503 {"detail": "postgres_timeout"}`
+with `Retry-After: 5` on timeout and `500` on ordinary SQL errors.
 
 ### Insights
 
@@ -199,6 +251,22 @@ fleet imbalance with verdicts, actor backlog, drain estimates,
 overprovisioning, and the cron fan-out ledger. It writes no SQL of its own.
 Parameters are `window` and `per_actor`. See [Insights](insights.md) for how to
 read each section.
+
+The six insights reads run sequentially on one connection checkout, each in its
+own `READ ONLY` transaction with a transaction-local `statement_timeout =
+'2000ms'` under a 6 s aggregate deadline (pool checkout acquisition stays
+governed by `TASKQ_ADMIN_ACQUIRE_TIMEOUT`). Because these are exact aggregates,
+a timeout aborts the whole page instead of returning a partial snapshot:
+statement and aggregate timeouts answer `503` with `Retry-After: 5`, ordinary
+SQL errors stay `500`, and failed snapshots are never cached. The body displays
+when the snapshot was read and its cache TTL so a cached poll tick is visibly
+dated rather than looking like a fresh read.
+
+Insights results are memoized per app for 5 seconds with single-flight sharing
+through the same per-app snapshot memo as `/admin/api/fleet`, keyed separately
+per surface, `window`, and `per_actor` grouping. Only the read data is cached;
+realtime mode, the mode label, and full-page versus fragment rendering are
+resolved per request, and teardown or a pool rotation clears the memo.
 
 `GET /admin/api/fleet` returns the fleet snapshot as JSON with explicit `null`
 for absent metrics. The read is all-or-nothing: six reads in read-only
@@ -531,6 +599,16 @@ when a tick changes nothing, patches only changed values, never scrolls the
 viewport, and sends `If-None-Match` so an unchanged tick is a `304` with no
 body.
 
+When a background htmx refresh fails (for example, a `503` from a read timeout
+or a lost connection), htmx discards the non-`2xx` response and leaves the last
+good fragment on screen. Instead of letting stale data sit silently, `chrome.js`
+shows a single `role="alert"` notice above the page content naming the failure
+(the HTTP status or that the server did not answer) and stating that the visible
+data is from the last successful refresh. The notice is static text built with
+`textContent`, does not re-announce repeated identical failures, and disappears
+on the next successful swap. Direct browser navigations still receive the
+branded error page, and machine routes still receive their JSON envelope.
+
 ### SSE limits
 
 All admin SSE endpoints share one budget,
@@ -563,8 +641,11 @@ The admin renders branded error pages with the following statuses:
 | `500` | an ordinary SQL error |
 | `503` | pool checkout timeout, Postgres unavailable, statement timeout, SSE cap, or missing backend |
 
-A pool checkout timeout carries `Retry-After: 2`. A statement timeout from the
-fleet snapshot carries `Retry-After: 5`. Failed snapshots cache nothing.
+A pool checkout timeout carries `Retry-After: 2`. A statement or aggregate read
+timeout carries `Retry-After: 5` (with `{"detail": "postgres_timeout"}` on JSON
+routes, the non-retrying branded timeout page on direct browser navigation, and
+the `role="alert"` stale-data notice on an htmx poll tick). Ordinary SQL errors
+stay `500`. Failed snapshots cache nothing.
 
 ## Related documentation
 

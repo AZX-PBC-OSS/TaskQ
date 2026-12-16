@@ -10,8 +10,8 @@
  * The harness reports observable facts (what the theme became, which prompts
  * were asked, which URLs were fetched, which directives resolved); the
  * assertions live in tests/web_admin/test_csp_runtime.py. Most scenarios use
- * small DOM doubles. The Fleet poll scenario uses the existing jsdom dependency
- * to exercise htmx's real swap and focus behaviour instead.
+ * small DOM doubles. The Fleet poll scenarios use the existing jsdom dependency
+ * to exercise htmx's real request, swap, focus and failure behaviour instead.
  *
  * Usage:
  *   node --disallow-code-generation-from-strings strict_csp_runtime.js \
@@ -21,10 +21,12 @@
  * so large rendered pages (such as a 200-row fleet table) never trip Linux's
  * 128 KiB per-argument MAX_ARG_STRLEN limit.
  *
- * Scenarios: chrome, alpine, realtime, workflows, fleet-poll, no-config.
+ * Scenarios: chrome, alpine, realtime, workflows, fleet-poll,
+ * htmx-poll-failure, jobs-poll-failure, no-config.
  */
 
 const fs = require("fs");
+const os = require("os");
 const path = require("path");
 
 const SCENARIO = process.argv[2];
@@ -373,19 +375,20 @@ function chromeScenario() {
 
 // ── alpine.min.js + admin.js: the jobs page's components ────────────────
 
-function alpineScenario() {
+function bootCspPage() {
+    // The boot both admin.js scenarios share: the served page's config islands
+    // feed the real admin.js, which registers its components against the real
+    // CSP Alpine build. Alpine.start() runs off a microtask after load, exactly
+    // as in a browser; draining here dispatches alpine:init. init() is NOT
+    // called - each scenario arms the page the way its journey does.
     const microtasks = [];
     global.queueMicrotask = (handler) => microtasks.push(handler);
     const intervals = stubIntervals();
     const eventSources = [];
-    const EventSourceStub = makeEventSourceClass(eventSources);
-    global.EventSource = EventSourceStub;
+    global.EventSource = makeEventSourceClass(eventSources);
     global.FormData = class {
         *[Symbol.iterator]() {}
     };
-    // The page's own transports are not the subject here; a refresh would only
-    // add noise to the report.
-    global.fetch = () => Promise.resolve({ text: () => Promise.resolve("") });
 
     const islands = {
         "taskq-status-classes": { textContent: PAYLOAD.statusClasses },
@@ -411,9 +414,6 @@ function alpineScenario() {
         registrations[name] = factory;
         return register(name, factory);
     };
-    // Alpine.start() runs off a microtask after load, exactly as in a browser;
-    // draining here dispatches alpine:init, where admin.js registers its
-    // components against the real library.
     for (let drained = 0; microtasks.length; drained += 1) {
         if (drained > 10000) throw new Error("alpine:init never settled");
         microtasks.shift()();
@@ -423,6 +423,14 @@ function alpineScenario() {
     Object.keys(registrations).forEach((name) => {
         instances[name] = registrations[name]();
     });
+    return { dom, instances, registrations, intervals, eventSources };
+}
+
+function alpineScenario() {
+    const { instances, registrations, intervals, eventSources } = bootCspPage();
+    // The page's own transports are not the subject here; a refresh would only
+    // add noise to the report.
+    global.fetch = () => Promise.resolve({ text: () => Promise.resolve("") });
 
     // Every directive the served page carries, evaluated by the real CSP
     // evaluator: it resolves a dot path through the scopes and logs an error
@@ -787,6 +795,200 @@ function fleetPollScenario() {
     };
 }
 
+// ── htmx: a timed-out poll degrades visibly instead of silently ─────────
+
+async function htmxPollFailureScenario() {
+    const { JSDOM } = require("jsdom");
+    const dom = new JSDOM(PAYLOAD.html, {
+        url: "http://admin.test/",
+        pretendToBeVisual: true,
+        runScripts: "outside-only",
+    });
+    const domWindow = dom.window;
+    // htmx's history bookkeeping and chrome.js's system-theme check are the
+    // surrounding subsystems, not the failure path under test.
+    domWindow.document.evaluate = () => ({ iterateNext: () => null });
+    domWindow.XPathEvaluator = class {
+        createExpression() {
+            return { evaluate: () => ({ iterateNext: () => null }) };
+        }
+    };
+    domWindow.matchMedia = () => ({ matches: false, addEventListener() {}, addListener() {} });
+    // Execute the shipped scripts through Node's module loader, which the
+    // code-generation ban covers, while binding their browser globals to the
+    // real jsdom window whose events and swaps this scenario drives.
+    const browserGlobals = [
+        "window", "document", "navigator", "location", "history", "CustomEvent",
+        "Node", "Element", "HTMLElement", "SVGElement", "MutationObserver",
+        "getComputedStyle", "requestAnimationFrame", "XPathEvaluator", "Document",
+        "DocumentFragment", "DOMParser", "FormData", "Blob", "File",
+        "HTMLAnchorElement", "HTMLFormElement", "HTMLInputElement", "HTMLSelectElement",
+        "ShadowRoot", "IntersectionObserver", "CSS",
+    ];
+    for (const name of browserGlobals) defineGlobal(name, domWindow[name]);
+    // The vendored browser script has no CommonJS export. A temporary wrapper
+    // lets Node's ordinary loader expose the same htmx object under the ban.
+    const htmxWrapperDir = fs.mkdtempSync(path.join(os.tmpdir(), "taskq-htmx-"));
+    process.once("exit", () => fs.rmSync(htmxWrapperDir, { recursive: true, force: true }));
+    const htmxWrapper = path.join(htmxWrapperDir, "htmx.cjs");
+    fs.writeFileSync(
+        htmxWrapper,
+        fs.readFileSync(path.join(STATIC_DIR, "htmx.min.js"), "utf8")
+            + "\nmodule.exports = htmx;\n"
+    );
+    domWindow.htmx = require(htmxWrapper);
+    require(path.join(STATIC_DIR, "chrome.js"));
+    // JSDOM parses synchronously to readyState === "interactive" before the
+    // scripts are required; firing DOMContentLoaded boots htmx (reading
+    // <meta name="htmx-config">) and chrome.js just as a browser does.
+    domWindow.document.dispatchEvent(new domWindow.Event("DOMContentLoaded"));
+
+    // The network is the one boundary doubled here: every answer below is a
+    // body the real admin route served, replayed at the transport htmx uses.
+    const pending = [];
+    domWindow.XMLHttpRequest = class {
+        constructor() {
+            this.upload = { addEventListener() {} };
+            this.status = 0;
+            this.response = null;
+            this.responseText = "";
+            this.timeout = 0;
+            this.withCredentials = false;
+        }
+        open(method, url) {
+            this.method = method;
+            this.url = url;
+        }
+        overrideMimeType() {}
+        setRequestHeader() {}
+        getAllResponseHeaders() {
+            return "";
+        }
+        getResponseHeader() {
+            return null;
+        }
+        addEventListener() {}
+        abort() {}
+        send() {
+            pending.push(this);
+        }
+    };
+
+    defineGlobal("XMLHttpRequest", domWindow.XMLHttpRequest);
+
+    function answer(xhr, status, body) {
+        xhr.status = status;
+        xhr.response = body;
+        xhr.responseText = body;
+        xhr.onload();
+    }
+
+    function loseConnection(xhr) {
+        xhr.onerror();
+    }
+
+    function timeOut(xhr) {
+        xhr.ontimeout();
+    }
+
+    // The page's own poll wiring: the element carrying hx-get names the URL,
+    // target, swap style and select the served template actually polls with,
+    // so every surface's scenario drives the wiring its page rendered.
+    const polled = domWindow.document.querySelector("[hx-get]");
+    if (!polled) {
+        throw new Error("the served page carries no hx-get poll to drive");
+    }
+    if (!PAYLOAD.watchedCellSelector) {
+        throw new Error("the payload must name the data cell the poll must keep readable");
+    }
+    const watchedCellSelector = PAYLOAD.watchedCellSelector;
+    const pollUrl = polled.getAttribute("hx-get");
+    const pollTarget = polled.getAttribute("hx-target");
+    const pollSelect = polled.getAttribute("hx-select");
+    const pollSwap = polled.getAttribute("hx-swap");
+    if (!pollSwap) {
+        throw new Error("the polled element carries no hx-swap style to drive");
+    }
+    const bodyId = pollTarget.replace("#", "");
+
+    const poll = () =>
+        domWindow.htmx.ajax("GET", pollUrl, {
+            target: pollTarget,
+            swap: pollSwap,
+            select: pollSelect,
+        });
+    const cellText = (selector) => {
+        const cell = domWindow.document.querySelector(selector);
+        return cell ? cell.textContent.trim() : null;
+    };
+    const watchedCell = () => cellText(watchedCellSelector);
+    const notice = () => domWindow.document.getElementById("taskq-poll-degradation");
+
+    const before = {
+        bodyPresent: domWindow.document.getElementById(bodyId) !== null,
+        noticePresent: notice() !== null,
+        watchedCell: watchedCell(),
+    };
+
+    const failed = poll();
+    answer(pending[0], 503, PAYLOAD.timeoutPage);
+    await failed;
+    const alert = notice();
+    const afterFailure = {
+        bodyPresent: domWindow.document.getElementById(bodyId) !== null,
+        noticePresent: alert !== null,
+        noticeRole: alert ? alert.getAttribute("role") : null,
+        noticeText: alert ? alert.textContent.trim() : null,
+        noticeIsFirstChild:
+            (domWindow.document.querySelector("main") || {}).firstElementChild === alert,
+        watchedCell: watchedCell(),
+        // The 503 body is a full error page; htmx must not have swapped it in
+        // as page content (the notice never repeats the error page's wording).
+        pageCarriesErrorPage: (domWindow.document.body.textContent || "").includes(
+            "The database query timed out"
+        ),
+    };
+
+    const lost = poll();
+    loseConnection(pending[1]);
+    await lost.catch(() => {
+        // htmx rejects ajax() after publishing sendError; the event's visible
+        // effect below, not that transport rejection, is the contract here.
+    });
+    const afterNetworkFailure = {
+        bodyPresent: domWindow.document.getElementById(bodyId) !== null,
+        noticeText: notice() ? notice().textContent.trim() : null,
+        watchedCell: watchedCell(),
+    };
+
+    const timedOut = poll();
+    const xhrTimeout = pending[2].timeout;
+    timeOut(pending[2]);
+    await timedOut.catch(() => {
+        // htmx rejects ajax() after publishing htmx:timeout.
+    });
+    const afterTimeout = {
+        bodyPresent: domWindow.document.getElementById(bodyId) !== null,
+        noticeText: notice() ? notice().textContent.trim() : null,
+        watchedCell: watchedCell(),
+    };
+
+    const recovered = poll();
+    answer(pending[3], 200, PAYLOAD.refreshed);
+    await recovered;
+    const afterSwap = {
+        bodyPresent: domWindow.document.getElementById(bodyId) !== null,
+        noticePresent: notice() !== null,
+        watchedCell: watchedCell(),
+    };
+
+    // A swapped fragment re-arms its own htmx poll (that is what the live
+    // page does), so the window's timers must go with the scenario or the
+    // process never exits.
+    dom.window.close();
+    return { before, xhrTimeout, afterFailure, afterNetworkFailure, afterTimeout, afterSwap };
+}
+
 // ── admin.js: the page that carries no config island ────────────────────
 
 function noConfigScenario() {
@@ -805,12 +1007,128 @@ function noConfigScenario() {
     return { thrown };
 }
 
+// ── admin.js: the jobs page's live poll meets a timed-out read ──────────
+
+async function jobsPollFailureScenario() {
+    // The jobs page's poll is admin.js's own fetch loop, not htmx's. The boot
+    // is the served page's config islands through the real CSP build, with
+    // the DOM doubles the poll's refresh path touches: the filters form the
+    // poll serializes, the container the fragment replaces, and the fragment
+    // element the server's swapped table carries.
+    const { instances, intervals, eventSources } = bootCspPage();
+    const page = instances.jobsPage;
+    if (!page) throw new Error("the jobs page must register the jobsPage component");
+
+    const container = makeElement("div");
+    container.id = "job-table-container";
+    const form = makeElement("form");
+    form.id = "job-filters";
+    const main = makeElement("main");
+    main.insertBefore = (child) => {
+        main.children.unshift(child);
+        child.parentNode = main;
+        return child;
+    };
+    main.removeChild = (child) => {
+        const index = main.children.indexOf(child);
+        if (index >= 0) main.children.splice(index, 1);
+        child.parentNode = null;
+        return child;
+    };
+    // The swapped fragment, as the server rendered it: its root carries the
+    // filtered total the component re-reads (the payload names the values so
+    // the double cannot drift from the served attrs).
+    const fragment = makeElement("div");
+    fragment.id = "job-table-container";
+    fragment.outerHTML = PAYLOAD.refreshed;
+    fragment.getAttribute = (name) => PAYLOAD.fragmentAttrs[name] ?? null;
+
+    const dom = makeDom({
+        getElementById: (id) => {
+            if (id === "job-table-container") return container;
+            if (id === "job-filters") return form;
+            if (id === "taskq-poll-degradation") {
+                return main.children.find((child) => child.id === id) || null;
+            }
+            return null;
+        },
+        querySelector: (selector) => selector === "main" ? main : null,
+        createElement: (tag) => {
+            const el = makeElement(tag);
+            el.querySelector = (selector) =>
+                selector === "#job-table-container" ? fragment : null;
+            return el;
+        },
+    });
+    installGlobals(dom, makeWindow(dom.document, { htmx: undefined }));
+    loadFresh("chrome.js");
+
+    page.init();
+    const pollHandler = intervals[0] ? intervals[0].handler : null;
+    if (!pollHandler) throw new Error("the live page armed no poll interval");
+
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+    const fetched = [];
+    const answer = (status, body) => {
+        fetched.push(status);
+        return Promise.resolve({
+            status,
+            headers: { get: () => null },
+            text: () => Promise.resolve(body || ""),
+        });
+    };
+
+    const rangeBefore = page.rangeText;
+    // An operator's failed HTMX navigation uses the shared chrome alert. The
+    // fetch poll's recovery must clear that alert as well as its own.
+    dom.document.dispatchEvent({
+        type: "htmx:responseError",
+        detail: { xhr: { status: 503 } },
+    });
+    const sharedNotice = () => main.children.find(
+        (child) => child.id === "taskq-poll-degradation"
+    ) || null;
+    global.fetch = () => answer(503, PAYLOAD.timeoutPage);
+    pollHandler();
+    await settle();
+    const afterFailure = {
+        pollError: page.pollError,
+        rangeText: page.rangeText,
+        hasPollError: page.hasPollError,
+        sharedNoticePresent: sharedNotice() !== null,
+        containerSwapped: container.outerHTML === PAYLOAD.refreshed,
+    };
+
+    global.fetch = () => answer(200, PAYLOAD.refreshed);
+    pollHandler();
+    await settle();
+    const afterRecovery = {
+        pollError: page.pollError,
+        hasPollError: page.hasPollError,
+        rangeText: page.rangeText,
+        totalCount: page.totalCount,
+        totalCountCapped: page.totalCountCapped,
+        sharedNoticePresent: sharedNotice() !== null,
+        containerSwapped: container.outerHTML === PAYLOAD.refreshed,
+    };
+
+    return {
+        eventSources,
+        rangeBefore,
+        afterFailure,
+        afterRecovery,
+        fetchedStatuses: fetched,
+    };
+}
+
 const scenarios = {
     chrome: chromeScenario,
     alpine: alpineScenario,
     realtime: realtimeScenario,
     workflows: workflowsScenario,
     "fleet-poll": fleetPollScenario,
+    "htmx-poll-failure": htmxPollFailureScenario,
+    "jobs-poll-failure": jobsPollFailureScenario,
     "no-config": noConfigScenario,
 };
 
@@ -818,5 +1136,25 @@ const scenario = scenarios[SCENARIO];
 if (!scenario) {
     throw new Error(`unknown scenario ${JSON.stringify(SCENARIO)}`);
 }
-report.result = stage(SCENARIO, scenario);
-process.stdout.write(JSON.stringify(report));
+
+function emit(result) {
+    report.result = result;
+    process.stdout.write(JSON.stringify(report));
+}
+
+const outcome = stage(SCENARIO, scenario);
+if (outcome && typeof outcome.then === "function") {
+    // An async scenario reports its rejection rather than leaving an unhandled
+    // one: the Python side asserts the errors list before any other fact.
+    outcome.then(emit, (err) => {
+        report.errors.push({
+            stage: SCENARIO,
+            name: err && err.name,
+            message: err && err.message,
+            stack: err && err.stack,
+        });
+        emit(null);
+    });
+} else {
+    emit(outcome);
+}

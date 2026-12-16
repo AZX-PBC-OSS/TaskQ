@@ -12,12 +12,14 @@ window are one read.
 Three disciplines hold the read inside the constitution's bounds:
 
 * **One checkout, six short transactions.** The six reads run sequentially on a
-  single :class:`~taskq.web._pool.BoundedPool` checkout, each inside its own
-  ``READ ONLY`` transaction preceded by a transaction-local
-  ``statement_timeout``. They are exact aggregates over windows and limits
-  rather than row batches: there is no per-row work to commit between, so a
-  read that overruns the 2 s bound aborts the whole snapshot instead of
-  holding one long transaction open over the fleet.
+  single :class:`~taskq.web._pool.BoundedPool` checkout through
+  :func:`taskq.web.admin._bounded_read.bounded_reads`, the shared contract that
+  owns the discipline: one ``READ ONLY`` transaction per statement with a
+  transaction-local ``statement_timeout``, all under one aggregate deadline.
+  The reads are exact aggregates over windows and limits rather than row
+  batches, so there is no per-row work to commit between, and a read that
+  overruns the 2 s bound aborts the whole snapshot instead of holding one long
+  transaction open over the fleet.
 * **A failure is never a snapshot.** Any read failing, timing out, or being
   cancelled propagates through the memo (which caches successes only) and out
   through the admin error boundary, so a half-read fleet is never served as if
@@ -40,11 +42,10 @@ work with no JavaScript at all.
 
 from __future__ import annotations
 
-import asyncio
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Mapping
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, Any
+from typing import Any
 from urllib.parse import quote
 
 from fastapi import Depends, HTTPException, Query, Request, Response
@@ -64,9 +65,9 @@ from taskq.insights import (
     fetch_queue_status_counts,
     fetch_wait_distribution,
 )
-from taskq.obs import get_logger
 from taskq.settings import TaskQSettings
 from taskq.web._pool import BoundedPool
+from taskq.web.admin._bounded_read import PAGE_READ_DEADLINE_S, bounded_reads
 from taskq.web.admin._constants import (
     DEFAULT_INSIGHTS_WINDOW,
     reject_unknown_query_params,
@@ -85,42 +86,13 @@ from taskq.web.admin._factory import (
 from taskq.web.admin._fleet_memo import FleetSnapshotMemo
 from taskq.web.admin._verdicts import queue_verdicts
 
-if TYPE_CHECKING:
-    from asyncpg.pool import PoolConnectionProxy
-
-logger = get_logger(__name__)
-
 #: The queue page this snapshot carries: the insights layer's own ceiling, so
 #: the fleet view can never ask for a page the read refuses to answer.
 _QUEUE_PAGE_LIMIT: int = QUEUE_STATUS_COUNTS_LIMIT_CEILING
 
-#: One statement's bound inside its own read-only transaction. Fleet aggregates
-#: are exact and LIMIT/window-bounded, so the failure this catches is a plan
-#: that went wrong (a missing index, a hypertable pruned to the wrong chunks),
-#: not a backlog that needs draining in batches.
-_STATEMENT_TIMEOUT: str = "2000ms"
-_STATEMENT_TIMEOUT_SQL: str = "SELECT set_config('statement_timeout', $1, true)"
-
-#: Aggregate deadline across all six sequential reads on one checked-out
-#: connection, keeping six near-limit statements or a wedged socket from
-#: pinning a pooled connection past one tight wall-clock budget.
-_SNAPSHOT_TIMEOUT_S: float = 6.0
-
 #: JSON bodies render through ``taskq._json`` (meteorjson), never stdlib json or
 #: orjson: one serializer for every TaskQ module, byte-identical contract.
 _FleetJSONResponse: type[JSONResponse] = orjson_response_class()
-
-
-async def _read[T](
-    conn: PoolConnectionProxy,
-    fetch: Callable[..., Awaitable[T]],
-    /,
-    **kwargs: Any,
-) -> T:
-    """Run one fleet read in its own short read-only transaction."""
-    async with conn.transaction(readonly=True):
-        await conn.execute(_STATEMENT_TIMEOUT_SQL, _STATEMENT_TIMEOUT)
-        return await fetch(conn, **kwargs)
 
 
 def _latency(segment: Mapping[str, Any] | None) -> dict[str, Any]:
@@ -249,43 +221,30 @@ async def _read_fleet_snapshot(
     database-clock instant: one read already establishes the snapshot's clock,
     so no seventh clock probe is needed to date it.
     """
-    async with pool.acquire() as conn:
-        try:
-            async with asyncio.timeout(_SNAPSHOT_TIMEOUT_S):
-                summary = await _read(
-                    conn, fetch_failure_summary, schema=schema, window=window_delta
-                )
-                trend = await _read(
-                    conn,
-                    fetch_failure_trend,
-                    schema=schema,
-                    window=window_delta,
-                    bucket=INSIGHTS_TREND_BUCKETS[window],
-                )
-                census_rows = await _read(
-                    conn, fetch_queue_status_counts, schema=schema, limit=_QUEUE_PAGE_LIMIT
-                )
-                imbalance_rows = await _read(
-                    conn,
-                    fetch_queue_imbalance,
-                    schema=schema,
-                    worker_liveness_seconds=worker_liveness_seconds,
-                )
-                wait_rows = await _read(
-                    conn, fetch_wait_distribution, schema=schema, window=window_delta
-                )
-                dead_letters = await _read(conn, fetch_open_dead_letter_summary, schema=schema)
-        except TimeoutError as exc:
-            logger.warning(
-                "fleet-snapshot-timeout",
-                schema=schema,
-                window=window,
-                timeout_s=_SNAPSHOT_TIMEOUT_S,
-            )
-            raise TimeoutError(
-                f"fleet snapshot timed out after {_SNAPSHOT_TIMEOUT_S:g}s "
-                f"(schema={schema}, window={window})"
-            ) from exc
+    async with bounded_reads(
+        pool,
+        operation="fleet-snapshot",
+        deadline_s=PAGE_READ_DEADLINE_S,
+        schema=schema,
+        window=window,
+    ) as reads:
+        summary = await reads.read(fetch_failure_summary, schema=schema, window=window_delta)
+        trend = await reads.read(
+            fetch_failure_trend,
+            schema=schema,
+            window=window_delta,
+            bucket=INSIGHTS_TREND_BUCKETS[window],
+        )
+        census_rows = await reads.read(
+            fetch_queue_status_counts, schema=schema, limit=_QUEUE_PAGE_LIMIT
+        )
+        imbalance_rows = await reads.read(
+            fetch_queue_imbalance,
+            schema=schema,
+            worker_liveness_seconds=worker_liveness_seconds,
+        )
+        wait_rows = await reads.read(fetch_wait_distribution, schema=schema, window=window_delta)
+        dead_letters = await reads.read(fetch_open_dead_letter_summary, schema=schema)
 
     # Truncation is the caller's evidence, so the census is sliced here: the
     # read overfetches one row and leaves the decision with this page.
@@ -376,6 +335,7 @@ async def _snapshot(
     """
     return await memo.snapshot(
         pool,
+        surface="fleet",
         schema=schema,
         window=window,
         worker_liveness_seconds=settings.admin_worker_liveness_seconds,

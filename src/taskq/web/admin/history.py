@@ -1,8 +1,8 @@
-"""Historical job list and per-actor metrics for completed/archived jobs."""
+"""Historical job list and per-actor metrics for live and archived jobs."""
 
 import time
 import uuid
-from collections import OrderedDict
+from collections import Counter, OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -15,13 +15,19 @@ from fastapi.responses import HTMLResponse, JSONResponse
 from jinja2 import Environment
 
 from taskq._json_response import orjson_response_class
-from taskq.backend._protocol import ConnLike
 from taskq.web._pool import BoundedPool
 from taskq.web.admin._actor_stats import fetch_actor_stats, resolve_stats_window
+from taskq.web.admin._bounded_read import (
+    PAGE_READ_DEADLINE_S,
+    SINGLE_READ_DEADLINE_S,
+    BoundedReader,
+    bounded_reads,
+)
 from taskq.web.admin._constants import (
     _ALL_STATUSES,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     _FETCH_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     _PAGE_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
+    _TERMINAL_STATUSES,  # pyright: ignore[reportPrivateUsage]  # Why: shared terminal status set used to describe the default /history scope.
     parse_cursor_timestamp,
     parse_job_statuses,
     parse_text_filter,
@@ -37,7 +43,13 @@ from taskq.web.admin._factory import (
 
 logger = structlog.get_logger("taskq.web.admin.history")
 
-_COUNT_CAP: int = 1001  # fetch one over 1000 so we can display "1000+"
+#: How many matching rows the summary cards count, and the one-row overfetch
+#: that proves there are more. Row 1,001 is a sentinel only: it decides whether
+#: the window was cut and is never counted, so the cards and the success rate
+#: always describe exactly the same rows.
+_SUMMARY_WINDOW: int = 1000
+_SUMMARY_LIMIT: int = _SUMMARY_WINDOW + 1
+
 _CURSOR_NULL_SENTINEL: str = "__NULL__"
 _CURSOR_FAR_FUTURE: datetime = datetime(9999, 12, 31, 23, 59, 59, tzinfo=UTC)
 
@@ -237,23 +249,32 @@ def _history_list_sql(schema: str, *, cursor: bool, limit: int, backward: bool =
     return union
 
 
-_SUMMARY_SQL = (
-    f"SELECT status, count(*) AS cnt "
-    f"FROM ("
-    f'    SELECT status FROM "{{schema}}".jobs_archive'
-    f"    WHERE status = ANY($1)"
-    f"      AND ($2::text IS NULL OR actor ILIKE '%' || $2 || '%')"
-    f"      AND ($3::text IS NULL OR queue = $3)"
-    f"      AND ($4::text IS NULL OR error_class = $4)"
-    f"    UNION ALL"
-    f'    SELECT status FROM "{{schema}}".jobs'
-    f"    WHERE status = ANY($1)"
-    f"      AND ($2::text IS NULL OR actor ILIKE '%' || $2 || '%')"
-    f"      AND ($3::text IS NULL OR queue = $3)"
-    f"      AND ($4::text IS NULL OR error_class = $4)"
-    f"    LIMIT {_COUNT_CAP}"
-    f") sub GROUP BY status"
-)
+#: The summary's projection: the ordering tuple plus the one column the cards
+#: count. Nothing here renders a row, so the list's display columns (duration,
+#: retry budget, error_class) would be read and thrown away.
+_SUMMARY_COLS = "status, finished_at, created_at, id"
+
+
+def _history_summary_sql(schema: str) -> str:
+    """The most recent matching rows, in the history list's own order.
+
+    Built from the same two-tier template as the list query, so the cards can
+    only describe rows the table itself would serve first: each tier is ordered
+    and limited to the window plus its one sentinel row, and the outer merge
+    re-sorts the two pages under the same tuple. A bare ``LIMIT`` over an
+    unordered ``UNION ALL`` would instead let the planner fill the limit from
+    arbitrary archive pages, hiding the newest live failures the page exists to
+    show.
+    """
+    return _HISTORY_UNION_TEMPLATE.format(
+        schema=schema,
+        seam="",
+        cols=_SUMMARY_COLS,
+        cols_live=_SUMMARY_COLS,
+        order_by=_HISTORY_ORDER_BY,
+        limit=_SUMMARY_LIMIT,
+    )
+
 
 # ── Error-class facet (the filter's suggestion list) ────────────────────
 
@@ -376,8 +397,21 @@ def _compute_success_rate(summary: dict[str, int]) -> float | None:
     return round(summary.get("succeeded", 0) / terminal * 100, 1)
 
 
+def _history_scope_label(statuses: Iterable[str]) -> str:
+    """Header subtitle matching the statuses this query actually reads."""
+    selected = frozenset(statuses)
+    if selected == _ALL_STATUSES:
+        return "Live and archived jobs in all statuses, newest first"
+    if selected == _TERMINAL_STATUSES:
+        return (
+            "Terminal live and archived jobs by default "
+            "(filter status for active jobs), newest first"
+        )
+    return "Filtered live and archived jobs, newest first"
+
+
 async def _load_error_class_facet(
-    conn: ConnLike,
+    reads: BoundedReader,
     memo: _ErrorClassFacetMemo,
     pool: BoundedPool,
     *,
@@ -394,7 +428,7 @@ async def _load_error_class_facet(
     try:
         classes = tuple(
             row["error_class"]
-            for row in await conn.fetch(_ERROR_CLASS_FACET_SQL.format(schema=schema))
+            for row in await reads.fetch(_ERROR_CLASS_FACET_SQL.format(schema=schema))
         )
     except _FACET_DEGRADED_FAMILY as exc:
         logger.warning(
@@ -495,14 +529,19 @@ def register(router: APIRouter) -> None:
         list_cursor_sql = _history_list_sql(
             schema, cursor=True, limit=_FETCH_SIZE, backward=backward
         )
-        summary_sql = _SUMMARY_SQL.format(schema=schema)
+        summary_sql = _history_summary_sql(schema)
         # A fresh facet short-circuits the read; a miss is fetched on the same
-        # connection the page already holds (no second checkout to wait on).
+        # checkout the page already holds (no second checkout to wait on).
         facet = facet_memo.fresh(pool, schema)
 
-        async with pool.acquire() as conn:
+        async with bounded_reads(
+            pool,
+            operation="history-page",
+            deadline_s=PAGE_READ_DEADLINE_S,
+            schema=schema,
+        ) as reads:
             if parsed_at is not None and parsed_id is not None and parsed_created is not None:
-                rows = await conn.fetch(
+                rows = await reads.fetch(
                     list_cursor_sql,
                     statuses,
                     actor,
@@ -513,10 +552,10 @@ def register(router: APIRouter) -> None:
                     parsed_id,
                 )
             else:
-                rows = await conn.fetch(list_first_sql, statuses, actor, queue, error_class)
-            summary_rows = await conn.fetch(summary_sql, statuses, actor, queue, error_class)
+                rows = await reads.fetch(list_first_sql, statuses, actor, queue, error_class)
+            summary_rows = await reads.fetch(summary_sql, statuses, actor, queue, error_class)
             if facet is None:
-                facet = await _load_error_class_facet(conn, facet_memo, pool, schema=schema)
+                facet = await _load_error_class_facet(reads, facet_memo, pool, schema=schema)
 
         overfetched = len(rows) > _PAGE_SIZE
         # Direction-aware display truncation (the jobs page's
@@ -562,13 +601,17 @@ def register(router: APIRouter) -> None:
             prev_cursor_created = first["created_at"].isoformat()
             prev_cursor_id = str(first["id"])
 
-        summary: dict[str, int] = {r["status"]: r["cnt"] for r in summary_rows}
-        total_shown = sum(summary.values())
-        total_display = (
-            f"{min(total_shown, _COUNT_CAP - 1):,}+"
-            if total_shown >= _COUNT_CAP
-            else f"{total_shown:,}"
-        )
+        # Row 1,001 only proves the window was cut; the cards count exactly
+        # the first _SUMMARY_WINDOW rows, so the totals, the per-status cards
+        # and the success rate can never disagree about how many rows they
+        # describe (an exact answer at or below the window). The window size is
+        # formatted once here and rendered into both the badge and the labels,
+        # so the page cannot claim a window it did not measure.
+        summary_capped = len(summary_rows) > _SUMMARY_WINDOW
+        window_rows = summary_rows[:_SUMMARY_WINDOW]
+        summary: dict[str, int] = Counter(r["status"] for r in window_rows)
+        summary_window_label = f"{_SUMMARY_WINDOW:,}"
+        total_display = f"{summary_window_label}+" if summary_capped else f"{len(window_rows):,}"
         success_rate = _compute_success_rate(summary)
 
         jobs = [dict(r) for r in display_rows]
@@ -580,6 +623,7 @@ def register(router: APIRouter) -> None:
             jobs=jobs,
             statuses=statuses,
             all_statuses=sorted(_ALL_STATUSES),
+            scope_label=_history_scope_label(statuses),
             actor_filter=actor,
             queue_filter=queue,
             error_class_filter=error_class,
@@ -594,6 +638,8 @@ def register(router: APIRouter) -> None:
             prev_cursor_id=prev_cursor_id,
             cursor_dir="prev" if backward else "next",
             summary=summary,
+            summary_capped=summary_capped,
+            summary_window_label=summary_window_label,
             total_display=total_display,
             success_rate=success_rate,
             realtime_mode=realtime_mode,
@@ -608,10 +654,17 @@ def register(router: APIRouter) -> None:
         window: str | None = Query(default=None),
     ) -> JSONResponse:
         # Same closed-set window selector the actors page renders as a
-        # toggle; None / "all" is the documented default.
+        # toggle; None / "all" is the documented default. One statement, so the
+        # outer budget is the single-read one rather than the page deadline.
         window_delta = resolve_stats_window(window)
-        async with pool.acquire() as conn:
-            data: list[dict[str, Any]] = await fetch_actor_stats(
-                conn, schema=schema, per_queue=True, window=window_delta
+        async with bounded_reads(
+            pool,
+            operation="history-stats",
+            deadline_s=SINGLE_READ_DEADLINE_S,
+            schema=schema,
+            window=window,
+        ) as reads:
+            data: list[dict[str, Any]] = await reads.read(
+                fetch_actor_stats, schema=schema, per_queue=True, window=window_delta
             )
         return _OrjsonJSONResponse(content={"actors": data})

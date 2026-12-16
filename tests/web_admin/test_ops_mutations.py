@@ -28,7 +28,14 @@ from taskq.ratelimit.sliding_window import SlidingWindow
 from taskq.ratelimit.token_bucket import TokenBucket
 from taskq.web.admin.ops import _fetch_redis_rl_state
 
-from . import StubBackend, StubConnection, StubPipelinedRedis, StubRecord, _stub_job_row
+from . import (
+    StubBackend,
+    StubConnection,
+    StubPipelinedRedis,
+    StubRecord,
+    _stub_job_row,
+    is_bounded_read_setup,
+)
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -68,6 +75,11 @@ class _ScriptedConnection(StubConnection):
         return self._fetchrow_results.pop(0) if self._fetchrow_results else None
 
     async def execute(self, query: str, *args: object) -> str:
+        if is_bounded_read_setup(query):
+            # The bounded-read setup statement answers the reader's discarded
+            # value; a scripted mutation result must survive for the mutation
+            # under test.
+            return "SELECT 1"
         if "execute" in self._raise_on:
             raise self._raise_on["execute"]
         self.execute_calls.append((query, args))

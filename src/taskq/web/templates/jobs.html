@@ -26,7 +26,8 @@
     "selectedStatuses": statuses,
     "allStatuses": all_statuses,
     "totalRows": total_rows,
-    "totalCount": total_count
+    "totalCount": total_count,
+    "totalCountCapped": total_count_capped
 } %}
 <script id="taskq-job-config" type="application/json">{{ job_config | tojson }}</script>
 <script src="{{ base_path }}/static/admin.js"></script>
@@ -39,14 +40,15 @@
         <h2 class="text-xl font-semibold tracking-tight">Jobs</h2>
         {# The header owns the count: the "of N" is the server's filtered
            total for the table below, carried on the swapped fragment
-           itself (data-total) and re-read by admin.js on every swap and
-           poll. The inner span's text is the no-JS render; Alpine
-           replaces it on boot. The sr-only twin is the polite
+           itself (data-total, plus data-total-capped when that number is a
+           lower bound) and re-read by admin.js on every swap and poll. The
+           inner span's text is the no-JS render; Alpine replaces it on
+           boot with the same string. The sr-only twin is the polite
            announcement: it speaks on operator-initiated swaps only,
            never on the background poll, which would chatter at screen
            readers every few seconds on a busy queue. #}
-        <span class="text-xs text-slate-500 dark:text-slate-400">Showing <span x-text="rangeText">1–{{ total_rows | default(0) }} of {{ "{:,}".format(total_count | default(0)) }}</span> results</span>
-        <span class="sr-only" role="status" aria-live="polite" x-text="statusAnnouncement">Showing 1–{{ total_rows | default(0) }} of {{ "{:,}".format(total_count | default(0)) }} results</span>
+        <span class="text-xs text-slate-500 dark:text-slate-400">Showing <span x-text="rangeText">{% if total_count %}1–{{ total_rows | default(0) }} of {{ total_display }}{% else %}0{% endif %}</span> results</span>
+        <span class="sr-only" role="status" aria-live="polite" x-text="statusAnnouncement">Showing {% if total_count %}1–{{ total_rows | default(0) }} of {{ total_display }}{% else %}0{% endif %} results</span>
     </div>
 
     {# Tabs #}
@@ -178,8 +180,8 @@
         </form>
     </div>
 
-    {# Live-poll refusal notice: surfaces 401 (without redirect) or 403 so
-       stale rows never look live. Uses bare dot paths for @alpinejs/csp. #}
+    {# Live-poll failure notice: stale rows never look live. Bare dot paths
+       keep the banner compatible with @alpinejs/csp. #}
     <div x-show="hasPollError"
          x-cloak
          role="alert"

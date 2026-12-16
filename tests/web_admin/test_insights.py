@@ -20,13 +20,17 @@ runaway schedule).
 from __future__ import annotations
 
 import os
+import re
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 import asyncpg
 import httpx
 import pytest
+import structlog.types
 
 pytest.importorskip("fastapi", reason="requires taskq[fastapi]")
 pytest.importorskip("jinja2", reason="requires taskq[fastapi]")
@@ -42,6 +46,9 @@ from taskq.testing._shared_containers import (
     with_ephemeral_data,
 )
 from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin import insights as insights_route
+from taskq.web.admin._bounded_read import PAGE_READ_DEADLINE_S
+from taskq.web.admin._fleet_memo import FLEET_SNAPSHOT_TTL_S
 from tests.test_insights import (
     _seed_active_job,
     _seed_config,
@@ -49,6 +56,8 @@ from tests.test_insights import (
     _seed_terminal_job,
     _seed_worker,
 )
+
+from ._fixtures import count_granted_access_exclusive_locks, refresh_insights_live_workers
 
 pytestmark = pytest.mark.integration
 
@@ -118,20 +127,20 @@ async def _migrate(conn: asyncpg.Connection, schema: str) -> None:
 # not a row-scoped one.
 
 
-async def _seed_healthy_fleet(conn: asyncpg.Connection, schema: str) -> None:
+async def _seed_healthy_fleet(conn: asyncpg.Connection, schema: str) -> tuple[UUID, ...]:
     """One balanced queue + one clearing-on-schedule cron schedule.
 
-    * 2 workers on ``healthy_q``, per-actor capacity 4 → effective
-      capacity 8; 2 due pending → utilization 0.25 (no badge).
+    * 2 workers on ``healthy_q``, per-actor capacity 4 -> effective
+      capacity 8; 2 due pending -> utilization 0.25 (no badge).
     * 5 clean terminal jobs + 4 schedule fires, all terminalised inside
-      the window → the drain estimate HAS traffic (eta 2 ÷ (9/3600) =
-      800 s → "13m") and the queue is not overprovisioned (9 ≥ 2).
+      the window -> the drain estimate HAS traffic (eta 2 / (9/3600) =
+      800 s -> "13m") and the queue is not overprovisioned (9 >= 2).
     * The schedule's fires == clearance in the current window and its
-      prior is empty → ``runaway_trending`` false.
+      prior is empty -> ``runaway_trending`` false.
     """
     await _seed_config(conn, schema, actor="healthy_a", queue="healthy_q", max_concurrent=4)
-    await _seed_worker(conn, schema, queues=["healthy_q"])
-    await _seed_worker(conn, schema, queues=["healthy_q"])
+    w1 = await _seed_worker(conn, schema, queues=["healthy_q"])
+    w2 = await _seed_worker(conn, schema, queues=["healthy_q"])
     for _ in range(2):
         await _seed_active_job(
             conn,
@@ -169,28 +178,29 @@ async def _seed_healthy_fleet(conn: asyncpg.Connection, schema: str) -> None:
             finished_age_s=5400.0,
             schedule_id=sid,
         )
+    return (w1, w2)
 
 
-async def _seed_mixed_fleet(conn: asyncpg.Connection, schema: str) -> None:
+async def _seed_mixed_fleet(conn: asyncpg.Connection, schema: str) -> tuple[UUID, ...]:
     """Every pathological shape beside the healthy queue of the same name.
 
-    * ``starve_q``  — due work, no live worker → utilization NULL → the
+    * ``starve_q``  - due work, no live worker -> utilization NULL -> the
       unservable badge.
-    * ``overcap_q`` — 5 due jobs behind capacity 1 x 1 → utilization 5.0 →
+    * ``overcap_q`` - 5 due jobs behind capacity 1 x 1 -> utilization 5.0 ->
       the over-capacity badge.
-    * ``idle_q``    — 2 live workers, zero due depth, zero
-      terminalisations in the window → the idle-fleet badge.
-    * ``quiet_q``   — due depth, no window traffic → the drain section
+    * ``idle_q``    - 2 live workers, zero due depth, zero
+      terminalisations in the window -> the idle-fleet badge.
+    * ``quiet_q``   - due depth, no window traffic -> the drain section
       must say so, never render an eta.
-    * ``runaway_a`` — 6 fires this window (1 cleared) and 3 in the prior
-      hour (0 cleared): fires > cleared in both windows → the runaway
+    * ``runaway_a`` - 6 fires this window (1 cleared) and 3 in the prior
+      hour (0 cleared): fires > cleared in both windows -> the runaway
       badge renders at the 1h window (at the 24h default the prior
-      window is empty, so the verdict is honestly false — pinned too).
+      window is empty, so the verdict is honestly false - pinned too).
     * The healthy queue carries a deferred (snoozed) row and a second
       actor's rows so the wait table's clean/deferred separation and the
       per-actor x queue toggle both have something honest to show.
     """
-    await _seed_healthy_fleet(conn, schema)
+    live_workers: list[UUID] = list(await _seed_healthy_fleet(conn, schema))
 
     # A deferred row: snooze_count > 0 → the deferred segment, wait = final leg only.
     await _seed_terminal_job(
@@ -216,7 +226,7 @@ async def _seed_mixed_fleet(conn: asyncpg.Connection, schema: str) -> None:
         )
 
     await _seed_config(conn, schema, actor="overcap_a", queue="overcap_q", max_concurrent=1)
-    await _seed_worker(conn, schema, queues=["overcap_q"])
+    live_workers.append(await _seed_worker(conn, schema, queues=["overcap_q"]))
     for _ in range(5):
         await _seed_active_job(
             conn,
@@ -227,8 +237,8 @@ async def _seed_mixed_fleet(conn: asyncpg.Connection, schema: str) -> None:
             scheduled_age_s=30.0,
         )
 
-    await _seed_worker(conn, schema, queues=["idle_q"])
-    await _seed_worker(conn, schema, queues=["idle_q"])
+    live_workers.append(await _seed_worker(conn, schema, queues=["idle_q"]))
+    live_workers.append(await _seed_worker(conn, schema, queues=["idle_q"]))
 
     await _seed_config(conn, schema, actor="quiet_a", queue="quiet_q", max_concurrent=4)
     for _ in range(4):
@@ -259,6 +269,7 @@ async def _seed_mixed_fleet(conn: asyncpg.Connection, schema: str) -> None:
             status="pending",
             schedule_id=sid,
         )
+    return tuple(live_workers)
 
 
 # ── The lab: two apps per mode, one pool each ────────────────────────────
@@ -268,6 +279,7 @@ async def _seed_mixed_fleet(conn: asyncpg.Connection, schema: str) -> None:
 class _Mounted:
     schema: str
     app: FastAPI
+    live_worker_ids: tuple[UUID, ...] = ()
 
 
 @dataclass
@@ -278,12 +290,12 @@ class _Lab:
     ts_healthy: _Mounted
 
 
-def _mount(pool: asyncpg.Pool, schema: str) -> _Mounted:
+def _mount(pool: asyncpg.Pool, schema: str, live_worker_ids: tuple[UUID, ...] = ()) -> _Mounted:
     bundle = create_router(pool, schema=schema, base_path="/admin")
     app = FastAPI()
     setup_admin_state(app, bundle)
     app.include_router(bundle.router, prefix="/admin")
-    return _Mounted(schema=schema, app=app)
+    return _Mounted(schema=schema, app=app, live_worker_ids=live_worker_ids)
 
 
 @pytest.fixture(scope="module")
@@ -306,17 +318,19 @@ async def lab(plain_dsn: str, timescale_dsn: str) -> AsyncIterator[_Lab]:
             "ts_healthy": f"insdash_ht_ok_{run_tag}",
         }
         pools: dict[str, asyncpg.Pool] = {}
+        live_workers_by_key: dict[str, tuple[UUID, ...]] = {}
         try:
             for dsn_key, dsn in (("plain", plain_dsn), ("ts", timescale_dsn)):
                 setup_conn = await asyncpg.connect(dsn)
                 try:
                     for suffix in ("mixed", "healthy"):
-                        schema = schemas[f"{dsn_key}_{suffix}"]
+                        key = f"{dsn_key}_{suffix}"
+                        schema = schemas[key]
                         await _migrate(setup_conn, schema)
                         seeder = _seed_mixed_fleet if suffix == "mixed" else _seed_healthy_fleet
                         seed_conn = await asyncpg.connect(dsn)
                         try:
-                            await seeder(seed_conn, schema)
+                            live_workers_by_key[key] = await seeder(seed_conn, schema)
                         finally:
                             await seed_conn.close()
                 finally:
@@ -326,10 +340,24 @@ async def lab(plain_dsn: str, timescale_dsn: str) -> AsyncIterator[_Lab]:
                         dsn, min_size=1, max_size=4
                     )
             yield _Lab(
-                plain_mixed=_mount(pools["plain_mixed"], schemas["plain_mixed"]),
-                plain_healthy=_mount(pools["plain_healthy"], schemas["plain_healthy"]),
-                ts_mixed=_mount(pools["ts_mixed"], schemas["ts_mixed"]),
-                ts_healthy=_mount(pools["ts_healthy"], schemas["ts_healthy"]),
+                plain_mixed=_mount(
+                    pools["plain_mixed"],
+                    schemas["plain_mixed"],
+                    live_workers_by_key["plain_mixed"],
+                ),
+                plain_healthy=_mount(
+                    pools["plain_healthy"],
+                    schemas["plain_healthy"],
+                    live_workers_by_key["plain_healthy"],
+                ),
+                ts_mixed=_mount(
+                    pools["ts_mixed"], schemas["ts_mixed"], live_workers_by_key["ts_mixed"]
+                ),
+                ts_healthy=_mount(
+                    pools["ts_healthy"],
+                    schemas["ts_healthy"],
+                    live_workers_by_key["ts_healthy"],
+                ),
             )
         finally:
             for pool in pools.values():
@@ -348,25 +376,53 @@ async def lab(plain_dsn: str, timescale_dsn: str) -> AsyncIterator[_Lab]:
 @pytest.fixture(params=["plain", "timescale"], ids=["plain-pg", "hypertable"])
 async def matrix(request: pytest.FixtureRequest, lab: _Lab) -> tuple[_Mounted, _Mounted]:
     """The same test body against both containers: (mixed, healthy)."""
-    if request.param == "plain":
-        return lab.plain_mixed, lab.plain_healthy
-    return lab.ts_mixed, lab.ts_healthy
+    mounted = (
+        (lab.plain_mixed, lab.plain_healthy)
+        if request.param == "plain"
+        else (lab.ts_mixed, lab.ts_healthy)
+    )
+    for item in mounted:
+        await refresh_insights_live_workers(
+            item.app.state.taskq_pg_pool, item.schema, item.live_worker_ids
+        )
+        item.app.state.taskq_fleet_snapshot_memo.invalidate()
+    return mounted
 
 
 # ── HTTP helpers (the web_admin idiom: httpx ASGI transport) ────────────
 
+#: The freshness disclosure's machine-readable read instant (the `<time>`
+#: element's ``datetime`` attribute).
+_SNAPSHOT_READ_AT = re.compile(r'Snapshot read <time datetime="([^"]+)"')
 
-async def _get(mounted: _Mounted, path: str) -> httpx.Response:
+#: A browser navigation's Accept header: the admin error boundary renders a page
+#: for it rather than the machine JSON envelope.
+_NAVIGATION: dict[str, str] = {"accept": "text/html"}
+
+
+async def _get(
+    mounted: _Mounted, path: str, *, headers: dict[str, str] | None = None
+) -> httpx.Response:
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=mounted.app), base_url="http://test"
     ) as client:
-        return await client.get(path)
+        return await client.get(path, headers=headers)
 
 
-async def _html(mounted: _Mounted, path: str = "/admin/insights") -> str:
-    resp = await _get(mounted, path)
+async def _html(mounted: _Mounted, path: str = "/admin/insights", *, htmx: bool = False) -> str:
+    # A navigation asks for HTML the way a browser does, so an error answers a
+    # page rather than the machine envelope an ``*/*`` caller gets.
+    headers = {"HX-Request": "true"} if htmx else {"accept": "text/html"}
+    resp = await _get(mounted, path, headers=headers)
     assert resp.status_code == 200, f"{path} -> {resp.status_code}: {resp.text[:400]}"
     return resp.text
+
+
+def _snapshot_read_at(html: str) -> datetime:
+    """The snapshot read instant the page disclosed."""
+    match = _SNAPSHOT_READ_AT.search(html)
+    assert match is not None, "the page must disclose the instant its snapshot was read"
+    return datetime.fromisoformat(match.group(1))
 
 
 def _rows_containing(html: str, needle: str) -> list[str]:
@@ -612,7 +668,7 @@ _PAUSED = 'data-verdict="paused"'
 _PROMOTION_STALLED = 'data-verdict="promotion-stalled"'
 
 
-async def _seed_queue_page_ceiling_fleet(conn: asyncpg.Connection, schema: str) -> None:
+async def _seed_queue_page_ceiling_fleet(conn: asyncpg.Connection, schema: str) -> tuple[UUID, ...]:
     """A healthy fleet past the ceiling, plus the three queues that sort after it.
 
     * ``page_q_000`` .. ``page_q_201``: one live worker subscribed to every one
@@ -684,13 +740,16 @@ async def _seed_queue_page_ceiling_fleet(conn: asyncpg.Connection, schema: str) 
             scheduled_age_s=600.0,
         )
 
+    worker_id = new_uuid()
     await conn.execute(
         f"""INSERT INTO {schema}.workers (id, hostname, pid, queues, started_at, last_seen_at)
-            VALUES (gen_random_uuid(), 'ceiling-host', 4242, $1,
+            VALUES ($1, 'ceiling-host', 4242, $2,
                     statement_timestamp() - interval '1 hour',
                     statement_timestamp() - interval '5 seconds')""",
+        worker_id,
         subscribed,
     )
+    return (worker_id,)
 
 
 @pytest.fixture(scope="module")
@@ -710,11 +769,11 @@ async def ceiling_lab(plain_dsn: str) -> AsyncIterator[_Mounted]:
         setup_conn = await asyncpg.connect(plain_dsn)
         try:
             await _migrate(setup_conn, schema)
-            await _seed_queue_page_ceiling_fleet(setup_conn, schema)
+            live_worker_ids = await _seed_queue_page_ceiling_fleet(setup_conn, schema)
         finally:
             await setup_conn.close()
         pool = await asyncpg.create_pool(plain_dsn, min_size=1, max_size=1)
-        yield _mount(pool, schema)
+        yield _mount(pool, schema, live_worker_ids)
     finally:
         if pool is not None:
             await pool.close()
@@ -731,6 +790,10 @@ async def test_insights_renders_the_verdicts_of_queues_past_the_page_ceiling(
 ) -> None:
     """``/insights`` is uncapped: queues past the fleet page's 200-row ceiling
     still render, each with the verdict its own facts earn."""
+    await refresh_insights_live_workers(
+        ceiling_lab.app.state.taskq_pg_pool, ceiling_lab.schema, ceiling_lab.live_worker_ids
+    )
+    ceiling_lab.app.state.taskq_fleet_snapshot_memo.invalidate()
     html = await _html(ceiling_lab)
 
     # The paused queue beyond the ceiling: its pause suppresses the capacity
@@ -768,6 +831,10 @@ async def test_the_fleet_endpoint_carries_the_bounded_queue_page(
     """``/api/fleet`` answers the bounded page: exactly the ceiling's worth of
     queues, the truncation flag, and only the paused queue of the three that
     sort past it."""
+    await refresh_insights_live_workers(
+        ceiling_lab.app.state.taskq_pg_pool, ceiling_lab.schema, ceiling_lab.live_worker_ids
+    )
+    ceiling_lab.app.state.taskq_fleet_snapshot_memo.invalidate()
     response = await _get(ceiling_lab, "/admin/api/fleet")
     assert response.status_code == 200, response.text[:400]
     body = response.json()
@@ -825,3 +892,220 @@ async def test_the_snapshot_statement_timeout_is_transaction_local(
         after = await conn.fetchval("SHOW statement_timeout")
         assert after == before, "SET LOCAL must not leak past the transaction"
         assert after != "2s", "the snapshot's 2000ms bound must not become the session default"
+
+
+# ── The snapshot: one bounded read shared by the page and its poll tick ──
+
+
+async def test_the_page_and_its_poll_tick_render_one_snapshot(
+    matrix: tuple[_Mounted, _Mounted],
+) -> None:
+    """A page render and the poll tick after it re-render the same snapshot.
+
+    The six reads are archive-UNION aggregates, so the poll that re-renders the
+    body must not re-run them while the TTL holds: both responses disclose the
+    same read instant, and that instant is the TTL window's own evidence. The
+    tick is the body fragment alone, a different wait grouping is a different
+    snapshot (a later instant), and an invalidated memo reads again.
+    """
+    mixed, _ = matrix
+    mixed.app.state.taskq_fleet_snapshot_memo.invalidate()
+
+    page = await _html(mixed, "/admin/insights?window=1h")
+    read_at = _snapshot_read_at(page)
+    ttl_label = f"cached up to {FLEET_SNAPSHOT_TTL_S:g}s"
+    assert ttl_label in page, "the page must disclose the TTL its snapshot is served under"
+    assert "<html" in page
+
+    tick = await _html(mixed, "/admin/insights?window=1h", htmx=True)
+
+    assert "<html" not in tick, "the tick renders the body fragment alone"
+    assert ttl_label in tick
+    assert _snapshot_read_at(tick) == read_at, (
+        "the poll tick must re-render the page's snapshot, not read the archive again"
+    )
+
+    grouped = await _html(mixed, "/admin/insights?window=1h&per_actor=true")
+
+    assert ">Actor</th>" in grouped, "the grouped snapshot must render the actor column"
+    assert _snapshot_read_at(grouped) > read_at, (
+        "the per-actor grouping is its own snapshot, never the queue-grouped one"
+    )
+
+    mixed.app.state.taskq_fleet_snapshot_memo.invalidate()
+    refreshed = await _html(mixed, "/admin/insights?window=1h")
+
+    assert _snapshot_read_at(refreshed) > read_at, "an invalidated memo must read again"
+
+
+# ── The bounded read: real statement and aggregate timeouts ─────────────
+
+
+@dataclass
+class _StallLab:
+    mounted: _Mounted
+    dsn: str
+
+
+@pytest.fixture(scope="module")
+async def stall_lab(plain_dsn: str) -> AsyncIterator[_StallLab]:
+    """One migrated plain-PostgreSQL schema behind a single-connection pool.
+
+    Exactly one connection, so the session state a cancelled read leaves behind
+    is read back off the same physical session that served the request.
+    """
+    mp = pytest.MonkeyPatch()
+    mp.setenv("TASKQ_ENVIRONMENT", "dev")
+    mp.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
+    schema = f"insdash_stall_{new_uuid().hex[:10]}"
+    pool: asyncpg.Pool | None = None
+    try:
+        setup_conn = await asyncpg.connect(plain_dsn)
+        try:
+            await _migrate(setup_conn, schema)
+        finally:
+            await setup_conn.close()
+        pool = await asyncpg.create_pool(plain_dsn, min_size=1, max_size=1)
+        yield _StallLab(mounted=_mount(pool, schema), dsn=plain_dsn)
+    finally:
+        if pool is not None:
+            await pool.close()
+        cleanup_conn = await asyncpg.connect(plain_dsn)
+        try:
+            await cleanup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup_conn.close()
+        mp.undo()
+
+
+async def test_a_stalled_read_times_out_without_caching_or_leaking_the_bound(
+    stall_lab: _StallLab,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """The per-statement 2 s bound really ends a stalled snapshot read.
+
+    A second session holds ``jobs`` under an ACCESS EXCLUSIVE lock, so the first
+    of the six reads cannot complete while the request is in flight: only its own
+    statement timeout can end it. The failure answers the branded 503 timeout
+    page with no partial snapshot, nothing is cached, the pooled session keeps no
+    bound of its own, and the next request reads and answers the untouched page.
+    """
+    mounted = stall_lab.mounted
+    pool = mounted.app.state.taskq_pg_pool
+    assert pool.get_max_size() == 1
+    async with pool.acquire() as conn:
+        session_bound = await conn.fetchval("SHOW statement_timeout")
+    mounted.app.state.taskq_fleet_snapshot_memo.invalidate()
+
+    locker = await asyncpg.connect(stall_lab.dsn)
+    try:
+        await locker.execute("BEGIN")
+        await locker.execute(f'LOCK TABLE "{mounted.schema}".jobs IN ACCESS EXCLUSIVE MODE')
+
+        response = await _get(mounted, "/admin/insights?window=1h", headers=_NAVIGATION)
+
+        assert response.status_code == 503, response.text[:400]
+        assert response.headers["retry-after"] == "5"
+        assert "text/html" in response.headers["content-type"]
+        assert "The database query timed out" in response.text
+        assert 'id="insights-body"' not in response.text, (
+            "a timed-out request must never render a partial snapshot"
+        )
+        assert (
+            await count_granted_access_exclusive_locks(locker, f'"{mounted.schema}".jobs') == 1
+        ), "only the locker may hold jobs ACCESS EXCLUSIVE when the timeout 503 is answered"
+        timeout_events = [
+            event for event in structlog_capture if event.get("event") == "admin-postgres-timeout"
+        ]
+        assert len(timeout_events) == 1, structlog_capture
+        assert timeout_events[0]["error_type"] == "QueryCanceledError", (
+            "Postgres's statement bound, not the application's aggregate deadline, "
+            "must cancel the blocked read"
+        )
+        assert timeout_events[0]["path"] == "/admin/insights"
+        assert timeout_events[0]["operation"] == "insights-snapshot"
+        assert timeout_events[0]["timeout_kind"] == "statement"
+        assert timeout_events[0]["schema"] == mounted.schema
+        assert timeout_events[0]["window"] == "1h"
+        assert timeout_events[0]["per_actor"] is False
+    finally:
+        await locker.execute("ROLLBACK")
+        await locker.close()
+
+    async with pool.acquire() as conn:
+        assert await conn.fetchval("SHOW statement_timeout") == session_bound, (
+            "SET LOCAL must end with its transaction, never become the session's bound"
+        )
+
+    recovered = await _get(mounted, "/admin/insights?window=1h")
+    assert recovered.status_code == 200, (
+        "a timed-out snapshot must not be cached: the next request reads fresh: "
+        + recovered.text[:400]
+    )
+    assert 'id="insights-body"' in recovered.text
+
+
+async def test_an_aggregate_deadline_times_out_and_caches_no_failure(
+    stall_lab: _StallLab,
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """Exceeding the aggregate deadline answers the same 503 boundary, logs the
+    deadline once with request path and read context, and caches nothing, so
+    the next request reads a whole snapshot instead of the failure."""
+    mounted = stall_lab.mounted
+    mounted.app.state.taskq_fleet_snapshot_memo.invalidate()
+    monkeypatch.setattr(insights_route, "PAGE_READ_DEADLINE_S", 0.0)
+
+    response = await _get(mounted, "/admin/insights?window=1h", headers=_NAVIGATION)
+
+    assert response.status_code == 503, response.text[:400]
+    assert response.headers["retry-after"] == "5"
+    assert 'id="insights-body"' not in response.text
+    timeouts = [
+        event for event in structlog_capture if event.get("event") == "admin-postgres-timeout"
+    ]
+    assert len(timeouts) == 1, structlog_capture
+    assert timeouts[0]["error_type"] == "TimeoutError"
+    assert timeouts[0]["path"] == "/admin/insights"
+    assert timeouts[0]["operation"] == "insights-snapshot"
+    assert timeouts[0]["timeout_kind"] == "deadline"
+    assert timeouts[0]["schema"] == mounted.schema
+    assert timeouts[0]["window"] == "1h"
+    assert timeouts[0]["per_actor"] is False
+
+    monkeypatch.setattr(insights_route, "PAGE_READ_DEADLINE_S", PAGE_READ_DEADLINE_S)
+    recovered = await _get(mounted, "/admin/insights?window=1h")
+
+    assert recovered.status_code == 200, recovered.text[:400]
+    assert 'id="insights-body"' in recovered.text
+
+
+async def test_a_poll_tick_that_times_out_answers_the_timeout_boundary(
+    stall_lab: _StallLab, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An HX-Request tick whose read times out answers the branded 503, never a
+    200 fragment.
+
+    The shared chrome hook reacts to that 5xx by refusing the swap and showing a
+    visible notice above ``<main>``, so the last good snapshot stays on screen
+    labelled stale. The page loads that hook, so the degradation is wired on this
+    surface rather than assumed, and the 503 body carries no polled fragment to
+    swap in.
+    """
+    mounted = stall_lab.mounted
+    page = await _html(mounted)
+    assert "static/chrome.js" in page, "the page must load the shared poll-failure hook"
+
+    mounted.app.state.taskq_fleet_snapshot_memo.invalidate()
+    monkeypatch.setattr(insights_route, "PAGE_READ_DEADLINE_S", 0.0)
+
+    tick = await _get(mounted, "/admin/insights", headers={"HX-Request": "true"})
+
+    assert tick.status_code == 503, tick.text[:400]
+    assert tick.headers["retry-after"] == "5"
+    assert "text/html" in tick.headers["content-type"]
+    assert "The database query timed out" in tick.text
+    assert 'id="insights-body"' not in tick.text, (
+        "the 503 must not carry the polled fragment: htmx keeps the last good snapshot"
+    )

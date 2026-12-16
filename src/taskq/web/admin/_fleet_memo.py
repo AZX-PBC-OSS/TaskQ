@@ -1,11 +1,12 @@
-"""The admin fleet snapshot memo: one short-TTL, single-flight read cache.
+"""The admin snapshot memo: one short-TTL, single-flight read cache.
 
-The fleet console asks for the same six-read snapshot on every render and
-re-renders on a fixed cadence, so without sharing, N operators watching one
-process cost N copies of the same archive-union aggregates per tick. This memo
-collapses them: one document per ``(pool, schema, window, liveness)``, reused
-for :data:`FLEET_SNAPSHOT_TTL_S`, and callers that arrive while a read is in
-flight wait for that read instead of starting another.
+The fleet-wide console surfaces (the fleet console and the insights page) ask
+for the same six-read snapshot on every render and re-render on a fixed cadence,
+so without sharing, N operators watching one process cost N copies of the same
+archive-union aggregates per tick. This memo collapses them: one document per
+``(pool, schema, surface, window, liveness, per_actor)``, reused for
+:data:`FLEET_SNAPSHOT_TTL_S`, and callers that arrive while a read is in flight
+wait for that read instead of starting another.
 
 Four rules make it safe to keep on the ``app.state`` lifecycle beside the clock
 and Redis caches:
@@ -38,7 +39,7 @@ from collections import OrderedDict
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import Any, Literal
 
 from taskq.obs import get_logger
 from taskq.web._pool import BoundedPool
@@ -48,27 +49,36 @@ __all__ = [
     "FLEET_SNAPSHOT_TTL_S",
     "FleetSnapshot",
     "FleetSnapshotMemo",
+    "SnapshotSurface",
 ]
+
+#: The fleet-wide admin surfaces one memo serves. A document read for one
+#: surface is never served to another: the two answer different documents from
+#: overlapping reads, and the insights page's wait grouping is a read parameter.
+type SnapshotSurface = Literal["fleet", "insights"]
 
 logger = get_logger(__name__)
 
-#: How long one fleet document is served before the next caller re-reads it.
-#: The response reports this as ``cache_ttl_s`` beside the snapshot's age, so the
-#: staleness an operator is looking at is the one the server admits to.
+#: How long one snapshot document is served before the next caller re-reads it.
+#: The fleet response reports this as ``cache_ttl_s`` beside the snapshot's age,
+#: and the insights page discloses it beside the read instant, so the staleness
+#: an operator is looking at is the one the server admits to.
 FLEET_SNAPSHOT_TTL_S: float = 5.0
 
-#: How many documents are retained. One admin app serves one pool and the
-#: window's closed set has four members, so this is a generous bound that only
-#: a rotation or a bench full of schemas can approach.
+#: How many documents are retained. One admin app serves one pool over the
+#: window's closed set (four members): four fleet documents, plus the insights
+#: page's four windows in each wait grouping, is twelve. The bound leaves
+#: headroom above that so a viewer toggling windows and groupings never evicts a
+#: document another viewer is about to ask for.
 FLEET_SNAPSHOT_MAX_ENTRIES: int = 16
 
 
 @dataclass(frozen=True, slots=True)
 class FleetSnapshot:
-    """One cached ``/api/fleet`` document, the instant it was read, and its pool.
+    """One cached snapshot document, the instant it was read, and its pool.
 
     The document is shared by every reader of one entry, so it is read-only by
-    contract: the route copies what it serves (plus the read-time age) into a
+    contract: a route copies what it serves (plus the read-time age) into a
     fresh response body and never mutates this one.
 
     ``pool`` is held strongly so the identity check is exact rather than a
@@ -87,8 +97,10 @@ class _FleetFacts:
     """The facts one document answers for: what a cache hit is keyed by."""
 
     schema: str
+    surface: SnapshotSurface
     window: str
     worker_liveness_seconds: int
+    per_actor: bool
 
 
 @dataclass(frozen=True, slots=True)
@@ -114,6 +126,7 @@ def _log_abandoned_failure(
     task: asyncio.Task[Any],
     *,
     schema: str,
+    surface: SnapshotSurface,
     window: str,
 ) -> None:
     """Retrieve an abandoned flight's outcome, logging any real failure once.
@@ -131,6 +144,7 @@ def _log_abandoned_failure(
         logger.warning(
             "fleet-snapshot-abandoned-read-failed",
             schema=schema,
+            surface=surface,
             window=window,
             error_type=type(exc).__name__,
             error=repr(exc),
@@ -139,7 +153,7 @@ def _log_abandoned_failure(
 
 
 class FleetSnapshotMemo:
-    """Short-TTL single-flight sharing of one fleet snapshot read.
+    """Short-TTL single-flight sharing of the admin's fleet-wide snapshot reads.
 
     One instance belongs to one admin app (see :class:`~taskq.web.admin.AdminBundle`):
     sharing a document between two apps in one process would hand one host's
@@ -187,18 +201,21 @@ class FleetSnapshotMemo:
         window: str,
         worker_liveness_seconds: int,
         load: Callable[[BoundedPool], Awaitable[dict[str, Any]]],
+        surface: SnapshotSurface = "fleet",
+        per_actor: bool = False,
     ) -> tuple[dict[str, Any], float]:
-        """The fleet document for these facts, and its age in seconds.
+        """The document for these facts, and its age in seconds.
 
         A fresh entry is served directly; otherwise the caller joins (or starts)
         the one in-flight read for those facts. ``load`` is the read itself,
-        passed in so this module stays free of SQL and of the fleet document's
-        shape.
+        passed in so this module stays free of SQL and of the documents' shape.
         """
         facts = _FleetFacts(
             schema=schema,
+            surface=surface,
             window=window,
             worker_liveness_seconds=worker_liveness_seconds,
+            per_actor=per_actor,
         )
         raw_pool = pool.pool
         cached = self._fresh(raw_pool, facts)
@@ -232,6 +249,7 @@ class FleetSnapshotMemo:
                 log_failure = partial(
                     _log_abandoned_failure,
                     schema=facts.schema,
+                    surface=facts.surface,
                     window=facts.window,
                 )
                 if not flight.task.done():

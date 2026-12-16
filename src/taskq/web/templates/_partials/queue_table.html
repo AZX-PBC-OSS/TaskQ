@@ -23,6 +23,9 @@
     {% else %}
     Queues {% for q in orphan_list %}<em>{{ q }}</em>{% if not loop.last %}, {% endif %}{% endfor %} have pending jobs but no alive worker.
     {% endif %}
+    {% if orphan_queues_truncated %}
+    <p class="mt-1">Showing the first {{ orphan_queue_cap }} orphaned queues; there are more queues with pending jobs and no alive worker than the banner lists.</p>
+    {% endif %}
     <a href="{{ base_path }}/workers" class="underline font-medium ml-1">Check workers</a>
 </div>
 {% endif %}
