@@ -341,6 +341,22 @@ def _keepalive_count(frames: list[str]) -> int:
     return sum(1 for frame in frames if ": keepalive" in frame)
 
 
+def _configure_fast_progress_heartbeat(monkeypatch: pytest.MonkeyPatch, *, cap_secs: float) -> None:
+    """Shorten the SSE progress heartbeat cap while widening broker-read grace.
+
+    Live credential rotations build and close real asyncpg/Redis pools on the
+    same event loop as the open SSE stream. Keeping the short heartbeat cap
+    lets keepalive ticks settle promptly, while a 2.0s broker-read grace
+    prevents scheduling jitter on loaded runners from firing the outer
+    ``sse-redis-read-timeout`` deadline alongside the inner read timeout.
+    """
+    import taskq.web._stream_broker as broker_module
+    import taskq.web.progress as progress_module
+
+    monkeypatch.setattr(progress_module, "_SSE_HEARTBEAT_CAP_SECS", cap_secs)
+    monkeypatch.setattr(broker_module, "BROKER_READ_GRACE_SECS", 2.0)
+
+
 async def _wait_for_rotated_subscription(
     frames: list[str], *, settled: int, description: str
 ) -> None:
@@ -943,14 +959,7 @@ async def test_closing_client_ends_nested_progress_stream(
     Redis ownership mode, without relying on the broker handle being closed."""
     import redis.asyncio as redis_async
 
-    import taskq.web._stream_broker as broker_module
-    import taskq.web.progress as progress_module
-
-    monkeypatch.setattr(progress_module, "_SSE_HEARTBEAT_CAP_SECS", 0.05)
-    # Keep the 50ms heartbeat cadence so closing the client ends the stream
-    # promptly, while widening broker-read grace so parallel coverage shards
-    # do not trip sse-redis-read-timeout on scheduling jitter mid-stream.
-    monkeypatch.setattr(broker_module, "BROKER_READ_GRACE_SECS", 2.0)
+    _configure_fast_progress_heartbeat(monkeypatch, cap_secs=0.05)
     supplied_redis = redis_async.from_url(redis_url) if redis_shape == "client" else None
     tq, _built = _rotating_client(
         pg_dsn,
@@ -1004,9 +1013,7 @@ async def test_standalone_client_router_follows_rotation_and_client_lifecycle(
     rotation closes both handles the stream opened on, so the frames before
     ``done`` are what prove the stream followed them.
     """
-    import taskq.web.progress as progress_module
-
-    monkeypatch.setattr(progress_module, "_SSE_HEARTBEAT_CAP_SECS", 0.2)
+    _configure_fast_progress_heartbeat(monkeypatch, cap_secs=0.2)
 
     redis_clients: list[Any] = []
     tq, built = _rotating_client(
@@ -1161,9 +1168,7 @@ async def test_nested_admin_tree_stream_reconciles_on_the_replacement_pool(
     ``progress_state``, so a terminal frame carrying the new step proves the
     stream read the replacement pool rather than a published message.
     """
-    import taskq.web.progress as progress_module
-
-    monkeypatch.setattr(progress_module, "_SSE_HEARTBEAT_CAP_SECS", 0.2)
+    _configure_fast_progress_heartbeat(monkeypatch, cap_secs=0.2)
 
     redis_clients: list[Any] = []
     tq, built = _rotating_client(
@@ -1270,9 +1275,7 @@ async def test_stacked_host_pool_override_survives_rotation_and_follows_a_swap(
     assigns, and ends cleanly on ``TaskQ.close()`` without TaskQ closing either
     host pool.
     """
-    import taskq.web.progress as progress_module
-
-    monkeypatch.setattr(progress_module, "_SSE_HEARTBEAT_CAP_SECS", 0.2)
+    _configure_fast_progress_heartbeat(monkeypatch, cap_secs=0.2)
 
     redis_clients: list[Any] = []
     render_one = await asyncpg.create_pool(pg_dsn, min_size=0, max_size=4)
