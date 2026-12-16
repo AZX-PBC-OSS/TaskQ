@@ -13,6 +13,10 @@ non-terminal job. It carries the status the single read observed. See the
 a production facade or an in-memory test client. See the [Clients guide's
 injection section](../guides/jobs-clients.md).
 
+`ActorsClient.get()`, `set_capacity()`, and `deregister()` accept either a
+registered actor name or an `ActorRef` symbol, and both address the same stored
+`actor_config` row.
+
 `TaskQ.watch_events()` streams the fleet's job lifecycle events. The [Lifecycle
 events API reference](events.md) documents the read model, exports, and error
 contract; the [guide](../guides/lifecycle-events.md) covers cursor modes,

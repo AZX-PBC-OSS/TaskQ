@@ -16,9 +16,10 @@ by path and pins the operator-visible count for each:
    cannot re-emit;
 3. leader failover mid-tick — the old leader's rollback reports nothing,
    the new leader's committed re-fire counts once;
-4. budget deferral, committed — counted (the suppression UPDATE durably
-   advances past the owed slots); budget deferral rolled back — nothing,
-   re-attempted, counted once on the commit;
+4. budget deferral, committed - counted once (the suppression UPDATE durably
+   advances ``next_fire_at`` to ``server_now + 1s``, so the retry fires as a
+   non-overdue slot and never re-walks the dropped backlog); budget deferral
+   rolled back - nothing, re-attempted, counted once on commit;
 5. the auto-disable boundary — a failing schedule's strikes count
    NOTHING (its UPDATE never advances ``next_fire_at``, the slots are
    re-attempted) right through the disable itself.
@@ -44,6 +45,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
 
 import pytest
@@ -65,7 +67,7 @@ from .test_cron_loop import (
     _FakeCronConn,
     _make_actor_config_row,
     _make_schedule_row,
-    _SteppableMonotonic,
+    _SteppableClock,
     _success_updates,
     _suppression_updates,
     _tick,
@@ -142,6 +144,18 @@ class _GatedCronConn(_FakeCronConn):
         self.channel_listeners: dict[str, Callable[..., None]] = {}
         self.notify_calls: list[tuple[str, str]] = []
         self.termination_listeners: list[Callable[[object], None]] = []
+        self._pending_next_fires: dict[object, object] = {}
+
+    def _apply_next_fire_updates(self, updates: dict[object, object]) -> None:
+        """Stage ``next_fire_at`` writes until ``deliver_commit_notify()`` commits them."""
+        self._pending_next_fires.update(updates)
+
+    async def fetch(self, sql: str, *args: object) -> list[Any]:
+        if "pg_try_advisory_xact_lock" in sql:
+            # A new tick starts a fresh transaction; any staged updates whose
+            # previous tick never committed rolled back.
+            self._pending_next_fires.clear()
+        return await super().fetch(sql, *args)
 
     def get_server_pid(self) -> int:
         return self.pid
@@ -163,6 +177,9 @@ class _GatedCronConn(_FakeCronConn):
 
     def deliver_commit_notify(self) -> None:
         """The server's answer when the arming tick's COMMIT succeeds."""
+        if self._pending_next_fires:
+            super()._apply_next_fire_updates(self._pending_next_fires)
+            self._pending_next_fires.clear()
         channel, nonce = self.notify_calls[-1]
         self.channel_listeners[channel](self, self.pid, channel, nonce)
 
@@ -373,7 +390,7 @@ async def test_leader_failover_mid_tick_counts_the_drop_exactly_once(
 # ── census path 4: budget deferral, committed and rolled back ──────────
 
 
-async def test_a_budget_deferred_suppression_counts_only_once_it_commits(
+async def test_a_rolled_back_budget_deferral_leaves_the_later_fire_counted_once(
     metric_reader: InMemoryMetricReader,
     gate_maps: None,
     monkeypatch: pytest.MonkeyPatch,
@@ -381,11 +398,8 @@ async def test_a_budget_deferred_suppression_counts_only_once_it_commits(
     """The budget-deferral census, both halves.
 
     Tick 1: the consumer fires and eats the funded grant; the OVERDUE
-    schedule behind it defers (its ``skipped_slots`` were already
-    computed in planning) and the suppression UPDATE durably advances it
-    past the owed slots. The COMMIT fails. Nothing is counted: the
-    rolled-back suppression did not durably advance anything — the owed
-    slots are re-attempted.
+    schedule behind it defers for one cadence, keeping its owed slots. The
+    COMMIT fails. Nothing is counted: the owed slots are re-attempted.
 
     Tick 2: with budget to fund both factories, the consumer fires (2
     dropped hourly slots) and the deferred schedule fires (3 dropped
@@ -418,7 +432,7 @@ async def test_a_budget_deferred_suppression_counts_only_once_it_commits(
     )
     settings = _runaway_settings()
     backend = InMemoryBackend(clock=FakeClock(_NOW))
-    fake_time = _SteppableMonotonic(100.0)
+    fake_time = _SteppableClock(100.0)
 
     async def _grant_consuming_resolver(
         row: object, *, timeout_s: float | None = None
@@ -427,7 +441,7 @@ async def test_a_budget_deferred_suppression_counts_only_once_it_commits(
         return {}
 
     monkeypatch.setattr(cron_loop, "resolve_payload", _grant_consuming_resolver)
-    monkeypatch.setattr(cron_loop, "time", fake_time)
+    monkeypatch.setattr(cron_loop, "_loop_clock", fake_time)
 
     async with conn.transaction():
         fired = await _tick(conn, settings, backend)
@@ -465,18 +479,20 @@ async def test_a_budget_deferred_suppression_counts_only_once_it_commits(
     assert _gauge_depths(metric_reader) == {"consumer_actor": 2, "deferred_runaway_actor": 3}
 
 
-async def test_a_committed_budget_deferral_counts_its_skips_from_the_suppression_alone(
+async def test_a_committed_budget_deferral_counts_its_skips_once_across_the_retry(
     metric_reader: InMemoryMetricReader,
     gate_maps: None,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The census row for the committed deferral, on the gated path, with
-    the suppression as the only possible source of the count: the
-    deferred schedule never fires — its owed slots are dropped purely by
-    the committed suppression UPDATE advancing ``next_fire_at`` past
-    them. If the suppression stopped carrying its ``skipped_slots``, the
-    drops would vanish from the metrics plane (the one silent-loss hole
-    the fix closed)."""
+    """A committed budget deferral advances ``next_fire_at`` to ``server_now + 1s``.
+
+    Because the suppression UPDATE moves an overdue schedule out of the
+    beyond-window state, the retry tick fires as a normal non-overdue slot with
+    ``skipped_slots=0``. The committed deferral therefore counts the three
+    dropped historical slots once on the counter, updates the gauge, and logs
+    the skip depth; the later retry does not double-count them and decays the
+    gauge back to zero.
+    """
     consumer_id, deferred_id = new_uuid(), new_uuid()
     conn = _GatedCronConn(
         pid=2**30 + 41,
@@ -503,37 +519,87 @@ async def test_a_committed_budget_deferral_counts_its_skips_from_the_suppression
     )
     settings = _runaway_settings()
     backend = InMemoryBackend(clock=FakeClock(_NOW))
-    fake_time = _SteppableMonotonic(100.0)
+    fake_time = _SteppableClock(100.0)
 
     async def _grant_consuming_resolver(
         row: object, *, timeout_s: float | None = None
     ) -> dict[str, object]:
-        fake_time.advance(timeout_s or 0.0)
+        # Leave 1.0s funded: below the 1.125s minimum factory grant, but
+        # enough for the deferred schedule's backlog walk to observe depth.
+        fake_time.advance(max(0.0, (timeout_s or 0.0) - 1.0))
         return {}
 
     monkeypatch.setattr(cron_loop, "resolve_payload", _grant_consuming_resolver)
-    monkeypatch.setattr(cron_loop, "time", fake_time)
+    monkeypatch.setattr(cron_loop, "_loop_clock", fake_time)
 
-    async with conn.transaction():
-        fired = await _tick(conn, settings, backend)
-    assert fired == 1
-    conn.deliver_commit_notify()
+    with structlog.testing.capture_logs() as tick1_logs:
+        async with conn.transaction():
+            fired = await _tick(conn, settings, backend)
+        assert fired == 1
+        conn.deliver_commit_notify()
 
+    deferred_row = next(r for r in conn.schedule_rows if r["id"] == deferred_id)
+    assert deferred_row["next_fire_at"] == _NOW + timedelta(seconds=1), (
+        "the committed suppression UPDATE moved next_fire_at to server_now + 1s"
+    )
+    by_actor = {
+        dict(p.attributes or {})["actor"]: p.value
+        for p in counter_data_points(metric_reader, _SKIP_COUNTER)
+    }
+    assert by_actor.get("consumer_actor") == 2
+    assert by_actor.get("deferred_runaway_actor") == 3, (
+        "the committed deferral dropped the three historical slots when it "
+        "advanced next_fire_at to server_now + 1s and must count them"
+    )
+    assert _gauge_depths(metric_reader) == {
+        "consumer_actor": 2,
+        "deferred_runaway_actor": 3,
+    }
+    deferred_warnings = [
+        e
+        for e in tick1_logs
+        if e["event"] == "cron missed slots skipped" and e["actor"] == "deferred_runaway_actor"
+    ]
+    assert len(deferred_warnings) == 1
+    assert deferred_warnings[0]["skipped_slots"] == 3
+    deferred_events = [
+        e
+        for e in tick1_logs
+        if e["event"] == "cron-fire-budget-deferred" and e["actor"] == "deferred_runaway_actor"
+    ]
+    assert len(deferred_events) == 1
+    assert deferred_events[0]["skipped_slots"] == 3
+
+    async def _fast_resolver(row: object, *, timeout_s: float | None = None) -> dict[str, object]:
+        return {}
+
+    monkeypatch.setattr(cron_loop, "resolve_payload", _fast_resolver)
+    conn.server_now = _NOW + timedelta(seconds=2)
+    with structlog.testing.capture_logs() as tick2_logs:
+        async with conn.transaction():
+            fired = await _tick(conn, settings, backend)
+        assert fired == 1, "only the deferred schedule's now+1s retry is due on tick 2"
+        conn.deliver_commit_notify()
+
+    fired_lines = [
+        e
+        for e in tick2_logs
+        if e["event"] == "cron fired" and e["actor"] == "deferred_runaway_actor"
+    ]
+    assert len(fired_lines) == 1
+    assert fired_lines[0]["skipped_slots"] == 0
     by_actor = {
         dict(p.attributes or {})["actor"]: p.value
         for p in counter_data_points(metric_reader, _SKIP_COUNTER)
     }
     assert by_actor.get("deferred_runaway_actor") == 3, (
-        "the deferred schedule never fired - its three dropped slots can "
-        "only have come from the committed suppression's carried count; "
-        "if this reads 0 (or is missing), the budget-deferral drops are "
-        "silently lost again"
+        "the retry fires at a non-overdue instant so the cumulative counter "
+        "stays at exactly 3 across the deferral and its retry"
     )
-    assert by_actor.get("consumer_actor") == 2
     assert _gauge_depths(metric_reader) == {
         "consumer_actor": 2,
-        "deferred_runaway_actor": 3,
-    }, "the gauge takes the suppression's depth too, not just the counter's"
+        "deferred_runaway_actor": 0,
+    }, "the clean retry fire decays the deferred actor's depth gauge back to 0"
 
 
 # ── census path 5: the auto-disable boundary counts nothing ────────────
@@ -957,3 +1023,126 @@ async def test_mutation_pin_re_queueing_dropped_history_stays_red(
         "added jobs above"
     )
     assert _gauge_depths(metric_reader) == {"runaway_actor": 3}
+
+
+# ── commit-gated skipped-slots warning across outcomes ─────────────────
+
+
+async def test_missed_slots_warning_is_silent_on_rollback_and_emits_once_on_commit(
+    metric_reader: InMemoryMetricReader,
+    gate_maps: None,
+) -> None:
+    """``cron missed slots skipped`` is commit-gated: a rolled-back tick must
+    not warn that slots were dropped, and the committed retry warns once."""
+    conn = _gated_overdue_conn(schedule_id=new_uuid(), pid=2**30 + 31)
+    settings = _runaway_settings()
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+
+    with structlog.testing.capture_logs() as rolled_back_logs:
+        async with conn.transaction():
+            await _tick(conn, settings, backend)
+
+    assert not [e for e in rolled_back_logs if e["event"] == "cron missed slots skipped"], (
+        "a rolled-back tick left next_fire_at unadvanced and must not emit "
+        "'cron missed slots skipped' before COMMIT"
+    )
+
+    with structlog.testing.capture_logs() as committed_logs:
+        async with conn.transaction():
+            await _tick(conn, settings, backend)
+        assert not [e for e in committed_logs if e["event"] == "cron missed slots skipped"]
+        conn.deliver_commit_notify()
+
+    warnings = [e for e in committed_logs if e["event"] == "cron missed slots skipped"]
+    assert len(warnings) == 1
+    assert warnings[0]["skipped_slots"] == 3
+    assert warnings[0]["skipped_slots_partial"] is False
+    assert counter_value(metric_reader, _SKIP_COUNTER) == 3
+
+
+async def test_missed_slots_warning_is_silent_when_enqueue_write_fails(
+    metric_reader: InMemoryMetricReader,
+    gate_maps: None,
+) -> None:
+    """A write failure during enqueue converts the plan into a strike without
+    advancing ``next_fire_at``; the slots remain owed so no skip warning may
+    fire even after the failure UPDATE commits."""
+    conn = _gated_overdue_conn(schedule_id=new_uuid(), pid=2**30 + 32)
+    settings = _runaway_settings()
+
+    class _FailingEnqueueBackend(InMemoryBackend):
+        async def enqueue_batch(self, args_list: Any, **kwargs: Any) -> Any:
+            raise RuntimeError("check constraint failed")
+
+    backend = _FailingEnqueueBackend(clock=FakeClock(_NOW))
+
+    with structlog.testing.capture_logs() as logs:
+        async with conn.transaction():
+            fired = await _tick(conn, settings, backend)
+        conn.deliver_commit_notify()
+
+    assert fired == 0
+    assert not [e for e in logs if e["event"] == "cron missed slots skipped"], (
+        "a write-failed fire did not advance next_fire_at and must not claim "
+        "missed slots were skipped"
+    )
+    assert counter_value(metric_reader, _SKIP_COUNTER) == 0
+
+
+@pytest.mark.parametrize("suppression_kind", ["singleton_collision", "max_pending"])
+async def test_missed_slots_warning_is_commit_gated_for_policy_suppressions(
+    suppression_kind: str,
+    metric_reader: InMemoryMetricReader,
+    gate_maps: None,
+) -> None:
+    """Overdue fires suppressed by ``singleton_collision`` or ``max_pending``
+    advance ``next_fire_at`` on commit, so their ``cron missed slots skipped``
+    warning must stay silent until commit and carry ``skipped_slots`` after."""
+    from taskq._fire_policy import ActorFirePolicy
+
+    actor = f"suppressed_{suppression_kind}_actor"
+    schedule_id = new_uuid()
+    blocker_id = new_uuid()
+
+    class _PolicyPreflightGatedConn(_GatedCronConn):
+        async def fetch(self, sql: str, *args: object) -> list[Any]:
+            if '"taskq".jobs' in sql and "blocking_job_id" in sql:
+                return [
+                    cron_loop_tests._FakeCronRecord(
+                        {"actor": actor, "active_count": 1, "blocking_job_id": blocker_id}
+                    )
+                ]
+            if '"taskq".jobs' in sql and "pending_count" in sql:
+                return [cron_loop_tests._FakeCronRecord({"actor": actor, "pending_count": 1})]
+            return await super().fetch(sql, *args)
+
+    conn = _PolicyPreflightGatedConn(
+        pid=2**30 + (33 if suppression_kind == "singleton_collision" else 34),
+        schedule_rows=[_overdue_row(actor=actor, schedule_id=schedule_id)],  # type: ignore[list-item]
+        actor_config_rows=[_make_actor_config_row(actor=actor)],  # type: ignore[list-item]
+    )
+    settings = _runaway_settings()
+    backend = InMemoryBackend(clock=FakeClock(_NOW))
+    policy = (
+        ActorFirePolicy(singleton=True)
+        if suppression_kind == "singleton_collision"
+        else ActorFirePolicy(max_pending=1)
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        async with conn.transaction():
+            fired = await _tick(conn, settings, backend, actor_policies={actor: policy})
+        assert fired == 0
+        assert not [e for e in logs if e["event"] == "cron missed slots skipped"], (
+            "policy-suppressed skip warning must wait for COMMIT"
+        )
+        conn.deliver_commit_notify()
+
+    warnings = [e for e in logs if e["event"] == "cron missed slots skipped"]
+    assert len(warnings) == 1
+    assert warnings[0]["actor"] == actor
+    assert warnings[0]["schedule_id"] == str(schedule_id)
+    assert warnings[0]["skipped_slots"] == 3
+    assert warnings[0]["skipped_slots_partial"] is False
+    assert counter_value(metric_reader, _SKIP_COUNTER) == 3
+    assert _gauge_depths(metric_reader) == {actor: 3}

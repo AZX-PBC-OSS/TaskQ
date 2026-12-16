@@ -34,7 +34,7 @@ from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, cast
+from typing import Any, cast
 from uuid import UUID
 
 import asyncpg
@@ -70,9 +70,6 @@ from taskq.workflows import (
 )
 from taskq.workflows import _worker_execution as seam
 from taskq.workflows.chain import DONE
-
-if TYPE_CHECKING:
-    from taskq.workflows.api._app import CompiledWorkflow
 
 
 def _claimed_row(record: asyncpg.Record) -> JobRow:
@@ -151,12 +148,20 @@ def test_the_compiled_cache_round_trips_and_misses_loud() -> None:
     """``record_compiled`` is the door's D1 face; a name that was never
     compiled misses with ``KeyError`` — the door converts it to the
     LOUD unresolvable error, never a silent wedge."""
-    marker = object()
-    seam.record_compiled("seam_probe_flow", marker)
+    app = WorkflowApp()
+
+    @app.workflow("seam_cached_flow")
+    def seam_cached_flow() -> Promise[object]:
+        return build(step(_seam_body, key="probe"))
+
+    compiled = app.get("seam_cached_flow")
+    # the door already recorded it; the explicit re-record is the idempotent
+    # case (one name, one graph).
+    seam.record_compiled("seam_cached_flow", compiled)
     try:
-        assert seam.get_compiled_workflow("seam_probe_flow") is marker
+        assert seam.get_compiled_workflow("seam_cached_flow") is compiled
     finally:
-        seam._compiled.pop("seam_probe_flow", None)
+        seam._compiled.pop("seam_cached_flow", None)
     with pytest.raises(KeyError):
         seam.get_compiled_workflow("seam_probe_never_compiled")
 
@@ -308,7 +313,7 @@ def test_the_projection_projects_the_declared_cohorts() -> None:
         # definition in this process (the door's body resolution). The
         # compile is deterministic, not memoized: a re-derive is equal,
         # not identical (the registry's own idempotency law).
-        compiled = cast("CompiledWorkflow", seam.get_compiled_workflow("seam_projection_flow"))
+        compiled = seam.get_compiled_workflow("seam_projection_flow")
         assert compiled.name == "seam_projection_flow"
         assert app.get("seam_projection_flow").nodes.keys() == compiled.nodes.keys()
     finally:
@@ -2097,7 +2102,7 @@ async def test_a_fleet_step_reads_its_run_input_without_a_second_round_trip(
         stamped = await wf_conn.fetchval(
             f'SELECT code_version FROM "{wf_schema}".jobs WHERE id = $1', job.id
         )
-        compiled = cast("CompiledWorkflow", seam.get_compiled_workflow(name))
+        compiled = seam.get_compiled_workflow(name)
         expected = FlowRunner(compiled, wf_pool, wf_schema)._body_code_version(  # pyright: ignore[reportPrivateUsage]  # Why: the stamp's canonical computation — the row's record is compared to the hash the claim writes for the body that ran.
             "solo", compiled.nodes["solo"], body
         )
@@ -2346,7 +2351,7 @@ async def test_a_reclaimed_fleet_attempt_restamps_the_redeployed_bodys_code_vers
             pool=wf_pool, wf_schema=wf_schema, worker_id=worker_id, job=first_job
         )
         assert first.outcome == "laddered", first
-        compiled = cast("CompiledWorkflow", seam.get_compiled_workflow(name))
+        compiled = seam.get_compiled_workflow(name)
         expected_v1 = FlowRunner(compiled, wf_pool, wf_schema)._body_code_version(  # pyright: ignore[reportPrivateUsage]  # Why: the stamp's canonical computation — the row's record names the body that ran.
             "solo", compiled.nodes["solo"], _restamp_body_v1
         )

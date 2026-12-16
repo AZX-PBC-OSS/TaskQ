@@ -7,8 +7,9 @@ the result.
 """
 
 import builtins  # Why: the ``list()`` method below would otherwise shadow the builtin in Python 3.14 annotation scope.
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
+from taskq.actor import ActorRef
 from taskq.actor_config_ops import (
     UNSET,
     ActorConfigRow,
@@ -19,6 +20,7 @@ from taskq.actor_config_ops import (
     list_actor_configs,
     set_actor_config_capacity,
 )
+from taskq.cron import _resolve_actor_name  # pyright: ignore[reportPrivateUsage]  # Why: the one actor-ref resolver the schedule surfaces share, so ActorsClient and the schedule clients agree on what an ActorRef means.
 
 if TYPE_CHECKING:
     import asyncpg
@@ -33,6 +35,10 @@ class ActorsClient:
     to ``taskq.actor_config_ops``, and returns the result. The
     caller must have opened the pool; this class does not manage its
     lifecycle.
+
+    ``get``, ``set_capacity``, and ``deregister`` accept either a
+    registered actor name or an :class:`~taskq.actor.ActorRef`; both address
+    the same stored ``actor_config`` row.
 
     .. note::
        This client is Postgres-only, it delegates to
@@ -59,14 +65,14 @@ class ActorsClient:
         async with self._pool.acquire() as conn:
             return await list_actor_configs(conn, schema=self._schema)
 
-    async def get(self, actor: str) -> ActorConfigRow | None:
+    async def get(self, actor: str | ActorRef[Any, Any]) -> ActorConfigRow | None:
         """Get one actor_config row, or ``None`` if not found."""
         async with self._pool.acquire() as conn:
-            return await get_actor_config(conn, actor, schema=self._schema)
+            return await get_actor_config(conn, _resolve_actor_name(actor), schema=self._schema)
 
     async def set_capacity(
         self,
-        actor: str,
+        actor: str | ActorRef[Any, Any],
         *,
         max_concurrent: int | Unset | None = UNSET,
         max_pending: int | Unset | None = UNSET,
@@ -76,7 +82,7 @@ class ActorsClient:
         async with self._pool.acquire() as conn:
             return await set_actor_config_capacity(
                 conn,
-                actor,
+                _resolve_actor_name(actor),
                 max_concurrent=max_concurrent,
                 max_pending=max_pending,
                 result_ttl=result_ttl,
@@ -85,7 +91,7 @@ class ActorsClient:
 
     async def deregister(
         self,
-        actor: str,
+        actor: str | ActorRef[Any, Any],
         *,
         force: bool = False,
         purge_queue: bool = False,
@@ -98,7 +104,7 @@ class ActorsClient:
         async with self._pool.acquire() as conn:
             return await deregister_actor(
                 conn,
-                actor,
+                _resolve_actor_name(actor),
                 force=force,
                 purge_queue=purge_queue,
                 schema=self._schema,

@@ -40,9 +40,10 @@ from taskq.workflows import (
     WorkflowApp,
     build,
     map_source,
+    run,
     step,
 )
-from tests._wf_fixtures import MEASUREMENTS, runtime_refusal_builder
+from tests._wf_fixtures import MEASUREMENTS, expire_holds, runtime_refusal_builder
 
 
 class Ingest(BaseModel):
@@ -66,12 +67,16 @@ async def _echo(value: dict[str, object]) -> dict[str, object]:
 
 
 async def _first_timer_pause(ctx: StepContext) -> str:
-    await ctx.wait_until(0.25)
+    # Why 120s: the hold pins' injected-clock discipline. No loaded tick can
+    # outlive the deadline, so only expire_holds can make this hold due.
+    await ctx.wait_until(120.0)
     return "first awake"
 
 
 async def _second_timer_pause(ctx: StepContext, previous: str) -> str:
-    await ctx.wait_until(0.25)
+    # Why 120s: the hold pins' injected-clock discipline. No loaded tick can
+    # outlive the deadline, so only expire_holds can make this hold due.
+    await ctx.wait_until(120.0)
     return f"{previous}; second awake"
 
 
@@ -152,6 +157,57 @@ async def test_join_user_body_cascades_downstream(
     assert await runner.drive(flow_id) == "terminal"
     # The cascade: tail saw the reducer's output (the decoded totals).
     assert await runner.result(flow_id) == {"total": 8}
+
+
+async def test_a_decorated_workflow_symbol_drives_like_the_compiled_graph(
+    wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """The decorated symbol IS the workflow: ``FlowRunner(my_flow, …)`` and
+    ``run(my_flow, …)`` compile through the app that declared it and drive the
+    same graph the ``CompiledWorkflow`` door drives, with no stringly name at
+    the call and no pre-compiled value to hold.
+    """
+    app = WorkflowApp()
+
+    @app.workflow
+    def symbol_flow() -> Promise[object]:
+        return build(step(_prepare, Ingest(doc_id="d1"), key="only"))
+
+    runner = FlowRunner(symbol_flow, wf_pool, wf_schema)
+    assert runner.compiled.name == "symbol_flow"
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+    symbol_result = await runner.result(flow_id)
+    assert symbol_result == {"ref": "d1"}
+
+    # The compiled door drives the identical graph: same decoded result, so the
+    # symbol form adds no behaviour of its own.
+    compiled = app.get("symbol_flow")
+    compiled_runner = FlowRunner(compiled, wf_pool, wf_schema)
+    compiled_flow_id = (await compiled_runner.create_flow()).flow_id
+    assert await compiled_runner.drive(compiled_flow_id) == "terminal"
+    assert await compiled_runner.result(compiled_flow_id) == symbol_result
+
+    # The packaged door resolves the same symbol (a distinct run key: the
+    # run-key arbiter would otherwise adopt a run above).
+    packaged = await run(symbol_flow, wf_pool, wf_schema, key="symbol_flow:packaged")
+    assert packaged.outcome == "terminal"
+    assert packaged.result == symbol_result
+
+
+async def test_the_runner_doors_refuse_an_undecorated_callable(
+    wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A plain callable is not a workflow: both runner doors refuse it by
+    name (@app.workflow) instead of failing later with a missing name."""
+
+    def not_a_workflow() -> object:
+        return object()
+
+    with pytest.raises(TypeError, match=r"@app\.workflow"):
+        FlowRunner(not_a_workflow, wf_pool, wf_schema)
+    with pytest.raises(TypeError, match=r"@app\.workflow"):
+        await run(not_a_workflow, wf_pool, wf_schema)
 
 
 async def test_sequenced_maps_depth3_one_flow(
@@ -546,18 +602,23 @@ async def test_an_idle_drive_still_sees_a_finishing_run_promptly(
 
 
 async def test_progress_resets_the_idle_backoff_to_tick(
+    wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: asyncpg.Pool,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A node completing after an idle wait resets the NEXT idle wait to tick.
 
-    Two real timer-backed steps force an idle pass before each completion. The
-    sleep boundary records the requested intervals: the second hold's ramp must
-    restart at tick, not continue the first hold's ramp. How MANY waits a hold
-    takes is machine-dependent (a slow pass can cover several intervals before
-    the timer's due time), so the pin asserts the restart and the ramp's
-    doubling shape, never a fixed wait count.
+    Two real timer-backed steps hold the flow on declared deadlines no
+    loaded tick can outlive (the hold pins' injected-clock discipline), so
+    the idle passes between a hold and its wake are structural: nothing
+    is claimable and nothing is due until this test expires the hold. The
+    sleep boundary records the requested intervals: the second hold's ramp
+    must restart at tick, not continue the first hold's ramp. How MANY
+    waits a hold takes is machine-dependent (a slow pass can cover several
+    intervals), so the ramp is observed on the recorded list and the pin
+    asserts the restart and the ramp's doubling shape, never a fixed wait
+    count.
     """
     import taskq.workflows.api._runner as runner_module
 
@@ -584,12 +645,38 @@ async def test_progress_resets_the_idle_backoff_to_tick(
     runner = FlowRunner(app.get("idle_backoff_reset_flow"), wf_pool, wf_schema)
     flow_id = (await runner.create_flow()).flow_id
 
-    assert await runner.drive(flow_id, tick=tick, max_ticks=30) == "terminal"
+    drive = asyncio.create_task(runner.drive(flow_id, tick=tick, max_ticks=30))
+    try:
+        # The first hold's ramp, observed on the recorded waits themselves:
+        # five doublings from tick reach the 0.25 s ceiling, whatever a
+        # pass's wall time is. (The condition deadlines below carry the same
+        # anti-load margin the declared timers now do.)
+        await wait_for_condition(
+            lambda: len(sleeps) >= 5,
+            description="the first hold's idle ramp to reach its ceiling",
+            timeout=30.0,
+        )
+        # Hold one is due NOW: a row fact this test sets, never a race
+        # between the minting pass's own tail sweep and a short deadline.
+        await expire_holds(wf_conn, wf_schema, flow_id)
+        # The wake fires on a sweep pass; the pass after it claims the node,
+        # and the second hold's first idle wait must restart at tick: the
+        # reset shows as tick reappearing after the first hold's longer
+        # waits (the waits only grow within a hold, so no earlier wait can
+        # read as tick).
+        await wait_for_condition(
+            lambda: len([delay for delay in sleeps if delay == tick]) >= 2,
+            description="the second hold's first idle wait to restart at tick",
+            timeout=30.0,
+        )
+        await expire_holds(wf_conn, wf_schema, flow_id)
+        assert await asyncio.wait_for(drive, timeout=30.0) == "terminal"
+    finally:
+        if not drive.done():
+            drive.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await drive
     assert await runner.result(flow_id) == "first awake; second awake"
-    # One idle pass per hold is deterministic: a hold's first pass has nothing
-    # to claim, so it waits. (A pass that runs work never waits at all, so the
-    # recorded list is the idle waits only.)
-    assert len(sleeps) >= 2, f"the timer holds produced no idle wait to observe: {sleeps}"
     # The reset shows as `tick` reappearing after a longer wait. A build that
     # carried the first hold's backoff forward would leave the first hold's
     # ramp start alone in the list, because the waits only grow within a hold.

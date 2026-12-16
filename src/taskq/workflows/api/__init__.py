@@ -32,6 +32,7 @@ from taskq.workflows.api._app import (
     CompiledWorkflow,
     WorkflowActor,
     WorkflowApp,
+    WorkflowSymbol,
 )
 from taskq.workflows.api._graph import (
     Exit,
@@ -63,6 +64,7 @@ __all__ = [
     "WorkflowActor",
     "WorkflowApp",
     "WorkflowBuildError",
+    "WorkflowSymbol",
     "build",
     "chain_barrier",
     "chain_source",

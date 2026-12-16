@@ -59,10 +59,12 @@ from taskq.workflows import (
     FlowRunner,
     Promise,
     RetrySpec,
+    SpawnTargetNotAWorkflowError,
     Step,
     StepContext,
     TerminalEffect,
     WorkflowApp,
+    WorkflowSymbol,
     build,
     chain_source,
     chain_start,
@@ -104,7 +106,7 @@ def _register_terminalless_child(app: WorkflowApp, name: str) -> None:
     assert compiled.terminal is None, compiled.terminal
 
 
-def _spawn_refusal(host: Any, name: str) -> ChildWorkflowUnknownError:
+def _spawn_refusal(host: Any, name: str | WorkflowSymbol[Any]) -> ChildWorkflowUnknownError:
     """Invoke the spawn on ``host`` and return the refusal it raised."""
     with pytest.raises(ChildWorkflowUnknownError) as exc_info:
         asyncio.run(CtxSpawnOps.spawn_flow(host, name, result=_LeafOut))
@@ -271,6 +273,134 @@ def test_the_unregistered_name_refusal_keeps_its_rolling_deploy_retry_tolerance(
     assert not is_deterministic_authoring_failure(ChildWorkflowUnknownError("terminal-less"))
 
 
+def test_an_undecorated_callable_is_refused_as_not_a_workflow() -> None:
+    """The spawn's child is a registered workflow NAME or the builder
+    ``@app.workflow`` decorated. A plain callable carries no registered name,
+    so the spawn refuses it (before the result contract is even read) instead
+    of resolving a name off the callable's identity and spawning whatever that
+    name happens to hold.
+
+    The refusal is DETERMINISTIC, like its terminal-less sibling and unlike the
+    unregistered-NAME base it subclasses: decorating the builder is the only
+    fix, so the retry ladder must never burn on it."""
+
+    def never_decorated() -> None:
+        return None
+
+    refusal = _spawn_refusal(cast("Any", StubSpawnHost()), never_decorated)
+    assert isinstance(refusal, SpawnTargetNotAWorkflowError), type(refusal)
+    assert "not a workflow symbol" in str(refusal), refusal
+    assert is_deterministic_authoring_failure(refusal), (
+        "a spawn of an undecorated callable is classified as retryable: every attempt "
+        "re-raises the same coding error and the node burns its whole budget"
+    )
+
+
+def test_a_symbol_cannot_spawn_another_apps_same_named_graph() -> None:
+    """A symbol resolves through its own app, never through a same-named
+    compile another app recorded. The conflicting declaration must fail loudly
+    instead of spawning the first app's child under the second symbol."""
+    from taskq.workflows.definitions import DuplicateWorkflowError
+
+    name = f"symbol_identity_child_{new_uuid().hex[:12]}"
+    first = _terminal_bearing_app(name)
+    assert _register(first, name) is None
+
+    second = WorkflowApp()
+
+    @second.workflow(name, max_active_runs=1)
+    def second_child() -> Promise[object]:
+        return build(step(_shared_leaf_body, key="leaf"))
+
+    with pytest.raises(DuplicateWorkflowError, match="different producer policy") as exc_info:
+        asyncio.run(
+            CtxSpawnOps.spawn_flow(cast("Any", StubSpawnHost()), second_child, result=_LeafOut)
+        )
+    assert is_deterministic_authoring_failure(exc_info.value), (
+        "a conflicting symbol registration cannot be fixed by retrying in the "
+        "same process and must fail deterministically without burning retries"
+    )
+    assert is_deterministic_authoring_failure(ExceptionGroup("fanout", [exc_info.value]))
+
+
+def test_a_symbol_with_a_validation_error_fails_deterministically_on_spawn() -> None:
+    """An invalid child workflow symbol fails deterministically on spawn.
+
+    Passing a decorated symbol compiles and validates the child on first
+    resolution. A ``WorkflowValidationError`` cannot heal on retry within the
+    same process, so the failure classifier must treat it as deterministic
+    while keeping unregistered string names retryable.
+    """
+    from taskq.workflows.api._validate import WorkflowValidationError
+
+    app = WorkflowApp()
+    bucket = f"overlap-lock-{new_uuid().hex[:12]}"
+
+    @app.workflow(f"invalid_symbol_child_{new_uuid().hex[:12]}", run_reservations=(bucket,))
+    def invalid_child() -> Promise[object]:
+        return build(step(_shared_leaf_body, key="bad_step", reservations=(bucket,)))
+
+    with pytest.raises(WorkflowValidationError) as exc_info:
+        asyncio.run(
+            CtxSpawnOps.spawn_flow(cast("Any", StubSpawnHost()), invalid_child, result=_LeafOut)
+        )
+    assert is_deterministic_authoring_failure(exc_info.value), (
+        "a compile-time WorkflowValidationError on symbol spawn must not burn "
+        "the parent step's retry budget"
+    )
+    assert is_deterministic_authoring_failure(ExceptionGroup("fanout", [exc_info.value]))
+
+
+def test_a_symbol_with_a_duplicate_step_body_fails_deterministically_on_spawn() -> None:
+    """Two loops declaring distinct escalation bodies fail deterministically on symbol spawn.
+
+    ``WorkflowApp._register_bodies`` refuses the compile with
+    ``DuplicateStepBodyError`` when two loops shadow the same escalation step
+    key with different bodies. Spawning that child by symbol reaches this
+    registration door from a parent step, so the refusal must classify as
+    deterministic both directly and inside an ``ExceptionGroup``.
+    """
+    from taskq.workflows import loop
+    from taskq.workflows.definitions import DuplicateStepBodyError
+
+    async def _escalation_a(ctx: StepContext, escalation: dict[str, object]) -> dict[str, object]:
+        return escalation
+
+    async def _escalation_b(ctx: StepContext, escalation: dict[str, object]) -> dict[str, object]:
+        return escalation
+
+    app = WorkflowApp()
+
+    @app.workflow(f"duplicate_step_body_child_{new_uuid().hex[:12]}")
+    def two_escalations() -> Promise[object]:
+        return build(
+            loop(
+                "l1",
+                _shared_leaf_body,
+                max_iterations=1,
+                on_exhausted="escalate",
+                escalates_to=_escalation_a,
+            ),
+            loop(
+                "l2",
+                _shared_leaf_body,
+                max_iterations=1,
+                on_exhausted="escalate",
+                escalates_to=_escalation_b,
+            ),
+        )
+
+    with pytest.raises(DuplicateStepBodyError) as exc_info:
+        asyncio.run(
+            CtxSpawnOps.spawn_flow(cast("Any", StubSpawnHost()), two_escalations, result=_LeafOut)
+        )
+    assert is_deterministic_authoring_failure(exc_info.value), (
+        "a compile-time DuplicateStepBodyError on symbol spawn must not burn "
+        "the parent step's retry budget"
+    )
+    assert is_deterministic_authoring_failure(ExceptionGroup("fanout", [exc_info.value]))
+
+
 # ── the persisted message window ───────────────────────────────────────
 
 
@@ -349,7 +479,7 @@ def test_a_second_app_cannot_flip_a_registered_name_to_terminal_bearing() -> Non
     name = f"flip_probe_{new_uuid().hex[:12]}"
 
     assert _register(_terminal_less_app(name), name) is None
-    assert get_compiled_workflow(name).terminal is None  # pyright: ignore[reportAttributeAccessIssue]  # Why: the cache is typed ``object``; the pin reads the one attribute at issue.
+    assert get_compiled_workflow(name).terminal is None
 
     from taskq.workflows.definitions import DuplicateWorkflowError
 
@@ -372,7 +502,7 @@ def test_a_second_app_cannot_take_a_working_spawn_target_away() -> None:
     name = f"flip_spawn_probe_{new_uuid().hex[:12]}"
 
     assert _register(_terminal_bearing_app(name), name) is None
-    assert get_compiled_workflow(name).terminal == "leaf"  # pyright: ignore[reportAttributeAccessIssue]  # Why: the cache is typed ``object``; the pin reads the one attribute at issue.
+    assert get_compiled_workflow(name).terminal == "leaf"
     assert _spawn_outcome(name) is None, "the terminal-bearing graph was refused"
 
     refused = _register(_terminal_less_app(name), name)

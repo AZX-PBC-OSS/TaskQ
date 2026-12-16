@@ -164,7 +164,7 @@ def workflow_document_hook_refused() -> None:
 
     @app.workflow(
         "workflow_document_hook_refused", redact=_mask_document
-    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): the workflow's redact hook is one string in, one string out
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type, no-matching-overload): the workflow's redact hook is one string in, one string out
     def document_hook_flow() -> Promise[Report]:
         wired = step(_body, Ingest(doc_id="d"), key="fetch")
         return build(wired)

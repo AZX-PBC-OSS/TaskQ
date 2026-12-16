@@ -144,6 +144,19 @@ Change the input list and the published list changes with it. That is the
 whole loop: typed values in, a typed result out, every step a row you can
 query afterwards.
 
+`@app.workflow("doc_pipeline")` is one of five forms: bare `@app.workflow`
+(which takes the builder's own `__name__`), `@app.workflow()`,
+`@app.workflow("name")`, `@app.workflow(name="name")`, and a keyword-only
+option form such as `@app.workflow(max_in_flight=2)`. Every form returns the
+original builder function unchanged, so `run(app.get("doc_pipeline"), ...)` and
+`run(doc_pipeline, ...)` run the same workflow without needing `app.get` at
+all. `FlowRunner(doc_pipeline, ...)`, `app.get(doc_pipeline)`, and
+`app.has(doc_pipeline)` accept the decorated function directly as well,
+resolving by identity on the app that declared it (a same-named function from
+another app returns `False` from `app.has` or raises `KeyError` from
+`app.get`, while string names still look up by name). See
+[The workflow declaration](../api-reference/workflows.md#the-workflow-declaration).
+
 ## Core concepts
 
 **A node is a job row.** Every node of a run is a row in `jobs`, claimed and
@@ -186,8 +199,8 @@ still resumes.
 | `loop(name, body, initial=..., until=..., max_iterations=...)` | Re-run a body while it returns `Refine`, stopping on `Done`. |
 | `chain_source(chain, source_body, key=...)` | A paged source that emits one record per chain branch, with a durable cursor. |
 | `chain_barrier(source)` | A node that resolves after the source finished emitting and every emitted record finished. |
-| `run(flow, pool, schema, ...)` | Create, drive, and read a run in one call (the in-process driver). |
-| `FlowRunner(flow, pool, schema)` | The long-form driver: `create_flow`, `drive`, `result`, `cancel_workflow`. |
+| `run(flow, pool, schema, ...)` | Create, drive, and read a run in one call (the in-process driver). `flow` is a `CompiledWorkflow` or a decorated workflow symbol. |
+| `FlowRunner(flow, pool, schema)` | The long-form driver: `create_flow`, `drive`, `result`, `cancel_workflow`. `flow` is a `CompiledWorkflow` or a decorated workflow symbol. |
 
 ## Where each topic lives
 

@@ -8,8 +8,8 @@ writes the enqueues plus the schedule advances as a handful of batched
 statements inside the caller's transaction.
 """
 
+import asyncio
 import re
-import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -43,6 +43,7 @@ from taskq.constants import (
 )
 from taskq.cron import (
     DST_STRATEGIES,
+    CronFactoryPoolRefusedError,
     compute_next_fire_after,
     repeated_range_bounds,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical bounds of a repeated wall range; redefining them here would let the tick's delivery hop and compute_next_fire_after drift on what "the repeated range" is.
 )
@@ -113,8 +114,8 @@ _MIN_FACTORY_GRANT_FRACTION: Final = 0.25
 may be granted; a smaller leftover funds no wait at all (the schedule
 defers: see :class:`_TickBudgetExhaustedError`).
 
-A REFUSAL threshold, never a guaranteed minimum: the distinction
-The "no floor" invariant turns on.  A guaranteed minimum grant lets
+A REFUSAL threshold, never a guaranteed minimum: that distinction is
+what the "no floor" invariant turns on.  A guaranteed minimum grant lets
 simultaneously-due hung factories SUM past the whole-tick deadline (N
 factories x floor > budget): the livelock the clamp closed.  This threshold
 only refuses grants, never enlarges one: every granted wait still fits
@@ -179,19 +180,31 @@ class _TickBudgetExhaustedError(TimeoutError):
     "timed out" claim against it would be a lie.
 
     ``skipped_slots`` rides along when the deferral happened after the
-    catch-up skip branch already recomputed the fire time: the
-    suppression UPDATE then durably advances ``next_fire_at`` past the
-    owed slots, so those drops must reach the skipped-slots counter
-    (see :func:`taskq.obs.record_cron_skipped_slots`) even though no
-    fire committed.  Zero for the common case (a punctual schedule's
-    deferral drops nothing).
+    catch-up skip branch already walked an overdue schedule: the
+    suppression UPDATE advances ``next_fire_at`` to
+    ``server_now + _TICK_BUDGET_RETRY_DELAY``, which moves the row out of
+    the beyond-window overdue state so the retry fires as a normal slot.
+    Those historical occurrences are therefore dropped on commit and must
+    reach :func:`taskq.obs.record_cron_skipped_slots`, the depth gauge,
+    and the warning/deferral logs.  Zero for a punctual schedule's deferral.
     """
 
     skipped_slots: int = 0
+    skipped_slots_partial: bool = False
+    deferral_reason: str | None = None
 
-    def __init__(self, message: str, *, skipped_slots: int = 0) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        skipped_slots: int = 0,
+        skipped_slots_partial: bool = False,
+        deferral_reason: str | None = None,
+    ) -> None:
         super().__init__(message)
         self.skipped_slots = skipped_slots
+        self.skipped_slots_partial = skipped_slots_partial
+        self.deferral_reason = deferral_reason
 
 
 _SKIP_WALK_BUDGET_FRACTION: Final = 0.1
@@ -214,12 +227,15 @@ The walk is TELEMETRY, the fire itself lands at the recomputed slot
 regardless, so the bound costs nothing but counting precision.  The
 budget is a tick-scoped WALK-TIME accumulator (:class:`_SkipWalkBudget`):
 every walk of the tick spends from one slice
-(``_SKIP_WALK_BUDGET_FRACTION`` of ``dispatcher_command_timeout``, 0.5s
-at defaults) measured as the walk's OWN elapsed time, never the tick's.
-Two properties fall out.  Payload-factory time cannot consume it -- a
+(``_SKIP_WALK_BUDGET_FRACTION`` of what is left of the tick's deadline,
+0.5s at defaults), measured as the walk's OWN elapsed time, never the
+tick's.
+Two properties fall out.  Payload-factory time does not debit it -- a
 factory's grant and a walk's count are different resources, and a
-schedule planned behind a slow factory must still count its own shallow
-backlog exactly (the deferred-overdue pin).  And a batch of
+schedule planned behind a slow factory still counts its own shallow
+backlog exactly when that walk fits before the funded deadline.  Each
+walk also clamps its allowance to the funded time left at its own start,
+preserving the write reserve and preventing a stale allowance.  And a batch of
 simultaneously-overdue fine-grained schedules cannot sum past the slice
 the way per-schedule grants would: the first walk spends the budget
 counting its backlog in depth, the rest trip instantly.  A walk the
@@ -312,7 +328,7 @@ CRON_DUE_SQL_TEMPLATE: Final = (
 """The tick's second statement: the planning clock and the due read
 ($1 = the batch limit), issued only after the lock is held.
 
-``statement_timestamp()`` (STABLE), not ``clock_timestamp()`` (VOLATILE) ,
+``statement_timestamp()`` (STABLE), not ``clock_timestamp()`` (VOLATILE),
 for the due bound: a volatile comparison cannot be a btree index condition,
 so cron_schedules_next_fire_idx (partial on enabled, keyed on
 next_fire_at) would degrade from an Index Cond that stops at the boundary
@@ -640,11 +656,42 @@ async def _emit_on_commit(
         emit()
 
 
-def _factory_deadline(settings: WorkerSettings, elapsed_s: float) -> float | None:
-    """The per-factory deadline for a factory called *elapsed_s* into the
-    tick: the configured budget, clamped to stay strictly inside what is
-    left of the leader's whole-tick deadline, or ``None`` when that
+def _loop_clock() -> float:
+    """The tick's single clock: the running loop's monotonic time.
+
+    The leader arms its whole-tick ``asyncio.timeout_at`` on this clock and
+    passes the resulting instant into the tick as ``tick_deadline_at``, so
+    every elapsed measure a tick takes, the factory grant and the skip-walk
+    slice alike, is derived from this one clock domain.  A
+    tick that dated itself from ``time.monotonic`` instead would be measuring
+    against a clock the leader's deadline is not armed on (uvloop does not
+    share it), and a phase spent before the tick started, the leader's
+    deferred ``conn.reset()`` repair, would be invisible to it.
+    """
+    return asyncio.get_running_loop().time()
+
+
+def _funded_until(settings: WorkerSettings, *, tick_deadline_at: float) -> float:
+    """The last instant factory or walk work may use before the write reserve."""
+    return tick_deadline_at - settings.dispatcher_command_timeout * _TICK_WRITE_RESERVE_FRACTION
+
+
+def _factory_deadline(
+    settings: WorkerSettings, *, tick_deadline_at: float, now: float
+) -> float | None:
+    """The per-factory deadline for a factory planned at *now*: the
+    configured budget, clamped to stay strictly inside what is left of the
+    tick's absolute deadline *tick_deadline_at*, or ``None`` when that
     leftover cannot fund a grant.
+
+    Both bounds are readings of :func:`_loop_clock`, and *tick_deadline_at*
+    is the exact instant the leader's outer ``asyncio.timeout_at`` expires,
+    so time the tick's iteration spent before reaching this plan (the deferred
+    repair, the tick's own reads) shrinks the grant.  A grant measured from the
+    tick's own entry instead would over-hold a budget the outer deadline is
+    already counting down: the outer would cancel the tick mid-factory, a
+    ``CancelledError`` no per-schedule ``except Exception`` can catch, rolling
+    back every healthy peer planned beside the hung schedule.
 
     See :data:`_TICK_WRITE_RESERVE_FRACTION` for why the clamp is not
     merely advice to the operator, and
@@ -661,7 +708,7 @@ def _factory_deadline(settings: WorkerSettings, elapsed_s: float) -> float | Non
     """
     whole_tick = settings.dispatcher_command_timeout
     funded = whole_tick * (1.0 - _TICK_WRITE_RESERVE_FRACTION)
-    remaining = funded - elapsed_s
+    remaining = _funded_until(settings, tick_deadline_at=tick_deadline_at) - now
     budget = min(settings.cron_payload_factory_timeout, remaining)
     # The threshold a leftover must clear to be a grant at all: a
     # quarter of the funded budget, capped by the operator's declared
@@ -670,6 +717,20 @@ def _factory_deadline(settings: WorkerSettings, elapsed_s: float) -> float | Non
     # tight-configured fleet of every grant).
     min_fundable = min(funded * _MIN_FACTORY_GRANT_FRACTION, settings.cron_payload_factory_timeout)
     return budget if budget >= min_fundable else None
+
+
+def _skip_walk_slice(*, tick_deadline_at: float, now: float) -> float:
+    """The tick's skip-walk slice: ``_SKIP_WALK_BUDGET_FRACTION`` of what is
+    left of *tick_deadline_at* at *now*.
+
+    A share of the REMAINING deadline, not of the configured whole tick: a
+    tick whose iteration entered late (the leader's deferred repair ahead of
+    it) has less walk time to spend, and granting the full configured slice
+    would let one walk outlive the leader's ``asyncio.timeout_at`` and cancel
+    the tick it was counting for.  Never larger than the configured slice, so
+    a healthy tick's budget is unchanged.
+    """
+    return max(0.0, tick_deadline_at - now) * _SKIP_WALK_BUDGET_FRACTION
 
 
 @dataclass(frozen=True, slots=True)
@@ -796,11 +857,14 @@ class _SuppressedFire:
     blocking_job_id: UUID | None
     current_count: int | None
     max_pending: int | None
-    # Skips the catch-up branch dropped before the suppression decided
-    # this fire: the suppression UPDATE durably advances next_fire_at past
-    # them, so the committed suppression must count them (a budget-deferred
-    # fire of an overdue schedule drops slots too -- silently otherwise).
+    # Skips the catch-up branch walked before this suppression or deferral
+    # decided the fire: the suppression UPDATE durably advances next_fire_at
+    # past the beyond-window overdue state (to the next cron slot for policy
+    # suppression, or to server_now + _TICK_BUDGET_RETRY_DELAY for budget/pool
+    # deferral), so the committed update must count these dropped slots.
     skipped_slots: int = 0
+    skipped_slots_partial: bool = False
+    deferral_reason: str | None = None
 
 
 async def resolve_payload(
@@ -809,11 +873,12 @@ async def resolve_payload(
     """Resolve payload from ``payload_factory`` or ``static_payload``.
 
     Delegates to :func:`~taskq.cron.resolve_payload`, passing the
-    caller's per-factory deadline through.  All exceptions (including
-    ``TypeError`` from a factory returning an unexpected type)
-    propagate to the caller so the per-schedule failure handling inside
-    :func:`tick_cron` increments ``consecutive_failures`` and triggers
-    auto-disable.
+    caller's per-factory deadline through. :class:`CronFactoryPoolRefusedError`
+    (pool refusal before user code ran) is converted by :func:`_plan_fire` into
+    a no-strike deferral; all other exceptions (including ``TypeError`` from a
+    factory returning an unexpected type) propagate to the caller so the
+    per-schedule failure handling inside :func:`tick_cron` increments
+    ``consecutive_failures`` and triggers auto-disable.
     """
     pf: str | None = row["payload_factory"]
     return await resolve_cron_payload(pf, row["metadata"], timeout_s=timeout_s)
@@ -1050,6 +1115,7 @@ def _singleton_suppressed(plan: _FireSuccess, blocking_job_id: UUID) -> _Suppres
         current_count=None,
         max_pending=None,
         skipped_slots=plan.skipped_slots,
+        skipped_slots_partial=plan.skipped_slots_partial,
     )
 
 
@@ -1064,6 +1130,7 @@ def _max_pending_suppressed(plan: _FireSuccess, current_count: int, cap: int) ->
         current_count=current_count,
         max_pending=cap,
         skipped_slots=plan.skipped_slots,
+        skipped_slots_partial=plan.skipped_slots_partial,
     )
 
 
@@ -1225,7 +1292,7 @@ async def _enqueue_planned_fires(
     """Enqueue the planned fires and return the plans whose jobs landed.
 
     The whole batch is one ``INSERT ... SELECT`` statement, so Postgres
-    aborts the entire statement when a single row violates a constraint ,
+    aborts the entire statement when a single row violates a constraint,
     and a statement error poisons the surrounding transaction (every later
     statement fails with SQLSTATE 25P02 until rollback).  Both halves of
     that sentence are what the pre-batching per-row enqueue never had to
@@ -1330,6 +1397,7 @@ async def tick_cron(
     limit: int = DEFAULT_EVENT_WRITER_BATCH_SIZE,
     actor_policies: Mapping[str, ActorFirePolicy] | None = None,
     is_leader: Callable[[], bool] | None = None,
+    tick_deadline_at: float | None = None,
 ) -> int:
     """Fire due cron schedules and return how many fired.  Holds
     ``pg_try_advisory_xact_lock`` on the schema-qualified cron lock name to
@@ -1337,6 +1405,15 @@ async def tick_cron(
 
     *conn* MUST already be in an open transaction, the advisory lock is
     transaction-scoped and releases on COMMIT/ROLLBACK.
+
+    *tick_deadline_at* is the tick's absolute deadline on
+    :func:`_loop_clock`'s clock.  The shipped caller, the leader's cron loop,
+    passes the exact instant its own ``asyncio.timeout_at`` expires, and every
+    deadline the tick derives from it (the per-factory grant, the skip-walk
+    slice) is measured against that same instant, so time the iteration spent
+    before this call is charged to the tick instead of over-granted past the
+    leader's deadline.  ``None``, for a standalone caller that owns no such
+    scope, means the full ``dispatcher_command_timeout`` budget starting now.
 
     The tick also registers a notification listener on *conn* (the telemetry
     commit gate, see :func:`_emit_on_commit`) and leaves it registered: the
@@ -1383,7 +1460,12 @@ async def tick_cron(
     require_schema(schema)
     validate_positive("limit", limit)
 
-    tick_started = time.monotonic()
+    # One clock domain dates the whole tick: the synthesized budget and every
+    # deadline derived from it. A caller that owns the enclosing scope (the
+    # leader's cron loop) hands in that scope's exact expiry instead, so the
+    # time it already spent before this call shrinks the tick's budget.
+    if tick_deadline_at is None:
+        tick_deadline_at = _loop_clock() + settings.dispatcher_command_timeout
     lock_name = schema_lock_name("cron", schema)
     # Two statements: the try-lock, then the planning clock + due read. The
     # leader ticks once a second and is idle almost always, so the idle
@@ -1473,8 +1555,11 @@ async def tick_cron(
     # has executed, see the emission section at the end of this function.
     failure_telemetry: list[_BufferedFailureTelemetry] = []
     # The tick's shared walk-time slice for the skip-count walks (see
-    # _SKIP_WALK_BUDGET_FRACTION): one pot for the whole batch.
-    walk_budget = _SkipWalkBudget(settings.dispatcher_command_timeout * _SKIP_WALK_BUDGET_FRACTION)
+    # _SKIP_WALK_BUDGET_FRACTION): one pot for the whole batch, sized from
+    # what is left of the tick's deadline once its reads are done.
+    walk_budget = _SkipWalkBudget(
+        _skip_walk_slice(tick_deadline_at=tick_deadline_at, now=_loop_clock())
+    )
 
     for row in rows:
         current_span = trace.get_current_span()
@@ -1502,7 +1587,7 @@ async def tick_cron(
                     settings,
                     actor_configs,
                     actor_policies,
-                    tick_started=tick_started,
+                    tick_deadline_at=tick_deadline_at,
                     walk_budget=walk_budget,
                 )
                 successes.append(plan)
@@ -1541,12 +1626,9 @@ async def tick_cron(
                         blocking_job_id=None,
                         current_count=None,
                         max_pending=None,
-                        # A deferral after the catch-up skip branch already
-                        # recomputed the fire time durably drops the owed
-                        # slots with the suppression UPDATE: carry the
-                        # count so the committed suppression counts them
-                        # (zero for a punctual schedule's deferral).
                         skipped_slots=budget_exc.skipped_slots,
+                        skipped_slots_partial=budget_exc.skipped_slots_partial,
+                        deferral_reason=budget_exc.deferral_reason,
                     )
                 )
             except Exception as exc:
@@ -1759,6 +1841,15 @@ async def tick_cron(
                 if committed is not None and not committed[1]
                 else {}
             )
+            if plan.skipped_slots or plan.skipped_slots_partial:
+                log.warning(
+                    "cron missed slots skipped",
+                    kind="cron_fire",
+                    actor=plan.actor,
+                    schedule_id=str(plan.schedule_id),
+                    skipped_slots=plan.skipped_slots,
+                    skipped_slots_partial=plan.skipped_slots_partial,
+                )
             log.info(
                 "cron fired",
                 kind="cron_fire",
@@ -1885,15 +1976,23 @@ async def tick_cron(
 
         for entry in suppressed:
             if entry.skipped_slots:
-                # A suppressed fire of an overdue schedule durably dropped
-                # its owed slots (the suppression UPDATE advanced
-                # next_fire_at past them): count them on the same series as
-                # any other skip. Without this, a budget-deferred runaway
-                # would vanish from the metrics plane -- the one silent-loss
-                # hole in the skip telemetry.
+                # A committed suppression or deferral of an overdue schedule
+                # durably advances next_fire_at past the beyond-window state,
+                # so the later retry never re-walks those historical slots.
+                # Count them on the same series as any other skip so nothing
+                # vanishes silently from the metrics plane.
                 record_cron_skipped_slots(entry.actor, entry.skipped_slots)
                 if entry.skipped_slots > slots_behind.get(entry.actor, 0):
                     slots_behind[entry.actor] = entry.skipped_slots
+            if entry.skipped_slots or entry.skipped_slots_partial:
+                log.warning(
+                    "cron missed slots skipped",
+                    kind="cron_fire",
+                    actor=entry.actor,
+                    schedule_id=str(entry.schedule_id),
+                    skipped_slots=entry.skipped_slots,
+                    skipped_slots_partial=entry.skipped_slots_partial,
+                )
             if entry.reason == "singleton_collision":
                 # Mirrors the enqueue path's own event shape (log only, the
                 # enqueue path does not count singleton collisions), with the
@@ -1932,6 +2031,11 @@ async def tick_cron(
                 else:
                     sup_next_iso = None
                     sup_preserved_fields = {}
+                deferral_reason_fields: dict[str, object] = (
+                    {"deferral_reason": entry.deferral_reason}
+                    if entry.deferral_reason is not None
+                    else {}
+                )
                 log.info(
                     "cron-fire-budget-deferred",
                     kind="cron_fire",
@@ -1939,6 +2043,9 @@ async def tick_cron(
                     schedule_id=str(entry.schedule_id),
                     worker_id=str(worker_id),
                     next_fire_at=sup_next_iso,
+                    skipped_slots=entry.skipped_slots,
+                    skipped_slots_partial=entry.skipped_slots_partial,
+                    **deferral_reason_fields,
                     **sup_preserved_fields,
                 )
                 record_cron_budget_deferral(entry.actor)
@@ -2087,7 +2194,7 @@ async def _skip_already_delivered_overlap_twins(
     )
     # Instants, not raw datetimes: the row comes back from the database in
     # UTC and the plans' next fires are schedule-timezone-local, and a
-    # cross-zone aware equality is not reliable in this runtime ,
+    # cross-zone aware equality is not reliable in this runtime,
     # normalize both sides.
     delivered: dict[int, set[datetime]] = {}
     for row in rows:
@@ -2127,7 +2234,7 @@ async def _plan_fire(
     actor_configs: dict[str, _ActorConfig],
     actor_policies: Mapping[str, ActorFirePolicy] | None = None,
     *,
-    tick_started: float,
+    tick_deadline_at: float,
     walk_budget: _SkipWalkBudget,
 ) -> _FireSuccess:
     """Plan one due schedule's fire: resolve the fire time (miss handling),
@@ -2141,9 +2248,12 @@ async def _plan_fire(
     beyond-window recompute, matching the server-side due-check that
     selected this row.
 
-    *tick_started* is the tick's ``time.monotonic()`` origin; the payload
-    factory's deadline is clamped against what is left of the leader's
-    whole-tick budget from it (see :func:`_factory_deadline`).
+    *tick_deadline_at* is the tick's absolute deadline on
+    :func:`_loop_clock`'s clock, the instant the leader's whole-tick
+    ``asyncio.timeout_at`` expires; the payload factory's grant is clamped
+    against what is left of it at plan time (see :func:`_factory_deadline`),
+    so time spent before this plan shrinks the grant instead of pushing it
+    past the leader's deadline.
     *walk_budget* is the tick's shared skip-count walk slice
     (:class:`_SkipWalkBudget`); a backlog that outlives it counts a
     flagged floor instead of outliving the tick.  When no
@@ -2169,7 +2279,7 @@ async def _plan_fire(
     catch_up_cutoff = server_now - settings.cron_catch_up_window
     fire_at: datetime = row["next_fire_at"]
     # Subscript, not .get(default): the tick's SELECT is contracted to provide
-    # this column, and a defaulting read is exactly what hid its absence ,
+    # this column, and a defaulting read is exactly what hid its absence,
     # every schedule silently fired with 'skip' semantics, whatever it stored,
     # and the dst-overlap branch below was unreachable.
     dst_strategy_raw: str = row["dst_strategy"]
@@ -2188,22 +2298,32 @@ async def _plan_fire(
     # future, so a sustained drop count means the schedule keeps losing
     # the race, exactly the signal.
     skipped_slots = 0
+    catching_up = fire_at < catch_up_cutoff
     # The walk is bounded by the tick's shared walk-time slice (see
     # _SKIP_WALK_BUDGET_FRACTION): a deep backlog trips the budget, the
     # count stops at its floor, and the fire proceeds. The walk charges
-    # its own elapsed time, so factory time ahead of it cannot consume the
-    # budget a shallow backlog still needs.
+    # its own elapsed time against the shared pot; the clamp below also
+    # keeps earlier tick work from extending it past the absolute deadline.
     skipped_slots_partial = False
-    if fire_at < catch_up_cutoff:
+    if catching_up:
         recomputed_fire = compute_next_fire_after(
             row["cron_expr"], row["timezone"], server_now, dst_strategy=dst_strategy
         )[0]
         recomputed_fire_utc = recomputed_fire.astimezone(UTC)
         cursor = fire_at
-        walk_started = time.monotonic()
-        walk_allowance = walk_budget.remaining
+        walk_started = _loop_clock()
+        # Earlier plans may have spent tick time since the shared slice was
+        # sized. The walk gets the smaller of its own pot and the funded time
+        # remaining now, leaving the write reserve for the batch and COMMIT.
+        walk_allowance = min(
+            walk_budget.remaining,
+            max(
+                0.0,
+                _funded_until(settings, tick_deadline_at=tick_deadline_at) - walk_started,
+            ),
+        )
         while cursor.astimezone(UTC) < recomputed_fire_utc:
-            if time.monotonic() - walk_started >= walk_allowance:
+            if _loop_clock() - walk_started >= walk_allowance:
                 skipped_slots_partial = True
                 break
             nxt = compute_next_fire_after(
@@ -2216,16 +2336,8 @@ async def _plan_fire(
                 break
             skipped_slots += 1
             cursor = nxt
-        walk_budget.remaining -= time.monotonic() - walk_started
+        walk_budget.remaining -= _loop_clock() - walk_started
         fire_at = recomputed_fire
-        log.warning(
-            "cron missed slots skipped",
-            kind="cron_fire",
-            actor=row["actor"],
-            schedule_id=str(row["id"]),
-            skipped_slots=skipped_slots,
-            skipped_slots_partial=skipped_slots_partial,
-        )
 
     actor: str = row["actor"]
     ac = actor_configs.get(actor)
@@ -2241,14 +2353,29 @@ async def _plan_fire(
         IdentityKey(str(identity_key_raw)) if identity_key_raw is not None else None
     )
 
-    payload_budget = _factory_deadline(settings, time.monotonic() - tick_started)
+    payload_budget = _factory_deadline(
+        settings, tick_deadline_at=tick_deadline_at, now=_loop_clock()
+    )
     if row["payload_factory"] is not None and payload_budget is None:
         raise _TickBudgetExhaustedError(
             "cron tick budget exhausted before payload factory "
             f"{row['payload_factory']!r} could run",
             skipped_slots=skipped_slots,
+            skipped_slots_partial=skipped_slots_partial,
+            deferral_reason="tick_budget",
         )
-    payload = await resolve_payload(row, timeout_s=payload_budget)
+    try:
+        payload = await resolve_payload(row, timeout_s=payload_budget)
+    except CronFactoryPoolRefusedError as exc:
+        # Shared pool saturation or queue-full refusal: this schedule's factory
+        # never ran, so defer without a strike rather than marching healthy
+        # schedules toward auto-disable on shared residue.
+        raise _TickBudgetExhaustedError(
+            str(exc),
+            skipped_slots=skipped_slots,
+            skipped_slots_partial=skipped_slots_partial,
+            deferral_reason="factory_pool_refused",
+        ) from exc
 
     # The tick's provenance stamp: the twin-coverage walk scopes delivered
     # instants to the schedule that enqueued them, identity_key cannot serve
@@ -2282,7 +2409,7 @@ async def _plan_fire(
             # Why no second args: both occurrences of the repeated hour
             # would sit active at once (the first pending, the second
             # scheduled) and both carry the singleton flag, so
-            # jobs_singleton_uniq, the very guarantee the flag turns on ,
+            # jobs_singleton_uniq, the very guarantee the flag turns on,
             # aborts the whole batched INSERT from inside the batch.
             # Singleton semantics are served sequentially instead:
             # next_fire_at lands on the first occurrence, and the repeated

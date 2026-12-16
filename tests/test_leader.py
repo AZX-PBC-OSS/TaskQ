@@ -6233,8 +6233,22 @@ def _cron_tick_stub(monkeypatch: pytest.MonkeyPatch, *, failures: int) -> None:
 
 
 def _cron_loop_leader(
-    conn: FakeConn, monkeypatch: pytest.MonkeyPatch, *, tick_deadline: float = 1.0
+    conn: FakeConn,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    tick_deadline: float = 1.0,
+    settings: WorkerSettings | None = None,
+    backend: object | None = None,
+    tick_failures: int | None = 1,
 ) -> tuple[MaintenanceLeader, WorkerDeps]:
+    """A leader whose cron loop ticks on *conn*.
+
+    *settings* and *backend* replace the minimal stubs: a loop left driving the
+    REAL ``tick_cron`` (``tick_failures=None``) reads the whole settings object
+    and enqueues through the backend, while the deadline tests need neither.  By
+    default the tick is stubbed to fail *tick_failures* times first, because
+    these doubles answer none of the statements a real tick issues.
+    """
     from types import SimpleNamespace
     from typing import cast
 
@@ -6250,18 +6264,26 @@ def _cron_loop_leader(
         SimpleNamespace(
             liveness=liveness,
             is_leader=is_leader,
-            settings=SimpleNamespace(
-                schema_name="taskq",
-                dispatcher_command_timeout=tick_deadline,
-                cron_tick_limit=100,
+            settings=(
+                settings
+                if settings is not None
+                else SimpleNamespace(
+                    schema_name="taskq",
+                    dispatcher_command_timeout=tick_deadline,
+                    cron_tick_limit=100,
+                )
             ),
         )
     )
     leader = MaintenanceLeader(
-        deps, new_uuid(), cast(Backend, SimpleNamespace()), clock=SystemClock()
+        deps,
+        new_uuid(),
+        cast(Backend, backend if backend is not None else SimpleNamespace()),
+        clock=SystemClock(),
     )
     leader._cron_conn = conn  # type: ignore[reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used throughout this module.
-    _cron_tick_stub(monkeypatch, failures=1)
+    if tick_failures is not None:
+        _cron_tick_stub(monkeypatch, failures=tick_failures)
     return leader, deps
 
 
@@ -6566,6 +6588,76 @@ async def test_a_slow_repair_does_not_spend_the_reserved_unwind_share(
         "deadline, not from what remains, so the outer deadline is the one that "
         "cut the body and the unwind that follows has no live timer - the park "
         "the reservation exists to prevent"
+    )
+
+
+async def test_the_tick_is_handed_the_iteration_deadline_after_a_slow_repair(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A repair before the tick is charged to the deadline the tick receives.
+
+    The tick sizes its payload-factory grant from the ``tick_deadline_at`` it is
+    handed.  Handing it a deadline computed at the tick's own entry would hand a
+    tick that entered late (after the deferred repair) a full fresh budget, and
+    the grant derived from that budget would outlive the leader's own
+    ``asyncio.timeout_at``: the outer scope then cuts the tick mid-factory, which
+    is a ``CancelledError`` no per-schedule handler can catch, so every healthy
+    peer and strike in the batch rolls back.
+    """
+    from taskq.worker import leader as leader_mod
+
+    tick_deadline = 3.0
+    repair_delay = 1.0
+
+    class _SlowResetConn(_RepairRecordingCronConn):
+        async def reset(self) -> None:
+            await asyncio.sleep(repair_delay)
+            self.reset_calls += 1
+
+    conn = _SlowResetConn()
+    leader, _deps = _cron_loop_leader(conn, monkeypatch, tick_deadline=tick_deadline)
+
+    # (deadline handed to the tick, tick entry) pairs from every tick call.
+    handed: list[tuple[float, float]] = []
+    calls = 0
+
+    async def _tick(*args: object, **kwargs: object) -> int:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            raise TimeoutError()  # the deadline family: leaves the conn to repair
+        deadline = kwargs.get("tick_deadline_at")
+        assert isinstance(deadline, float), (
+            f"the leader must hand the tick its absolute deadline; got {deadline!r}"
+        )
+        handed.append((deadline, asyncio.get_running_loop().time()))
+        return 0
+
+    monkeypatch.setattr(leader_mod, "tick_cron", _tick)
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(leader._cron_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await wait_for_condition(
+            lambda: bool(handed),
+            description="a tick call after the deferred repair",
+            timeout=max(5.0, tick_deadline * 4),
+        )
+    finally:
+        shutdown.set()
+        task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    assert conn.reset_calls >= 1, "the slow repair never ran, so the pin proves nothing"
+    deadline_at, entered_at = handed[0]
+    budget_left = deadline_at - entered_at
+    assert tick_deadline - budget_left >= repair_delay * 0.5, (
+        f"the tick was handed {budget_left:.2f}s of budget after a {repair_delay:.2f}s "
+        f"repair ({tick_deadline:.2f}s per iteration): the deadline is computed at "
+        "the tick's entry instead of at the iteration's start, so a late entry "
+        "re-grants the time the repair already spent, and the factory grant "
+        "derived from it outlives the leader's own scope - its cancellation "
+        "then rolls back every healthy peer in the batch"
     )
 
 
@@ -7017,7 +7109,11 @@ async def test_capacity_drain_loop_ignores_a_stale_demotion_edge_when_rearmed(
 
         # The same re-arm can land while a live subscription is waiting: that
         # waiter may complete and run one transition drain, but the discarded
-        # edge must not keep waking it.
+        # edge must not keep waking it.  Settle the loop back at its
+        # subscription wait first: re-arming before its waiter is registered
+        # discards the edge unseen, and the transition drain below never runs.
+        for _ in range(8):
+            await asyncio.sleep(0)
         deps.stop_leading()
         deps.is_leader.set()
         for _ in range(8):

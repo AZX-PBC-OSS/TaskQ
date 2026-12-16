@@ -66,7 +66,7 @@ from .test_cron_loop import (
     _FakeCronConn,
     _make_actor_config_row,
     _make_schedule_row,
-    _SteppableMonotonic,
+    _SteppableClock,
     _success_updates,
     _suppression_updates,
     _tick,
@@ -354,6 +354,7 @@ async def test_the_slots_behind_gauge_reads_the_latest_observed_depth(
             )
         ],
         actor_config_rows=[_make_actor_config_row(actor="runaway_actor")],
+        server_now=_NOW + timedelta(minutes=5),
     )
     await _tick(clean_conn, settings, backend)
 
@@ -453,16 +454,14 @@ async def test_a_budget_deferred_overdue_schedule_still_counts_its_skips(
     metric_reader: InMemoryMetricReader,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The silent-loss probe: OVERDUE (beyond-window) schedules whose fires
-    are then DEFERRED for tick budget. The skips already happened in
-    planning and the suppression UPDATE durably advances next_fire_at past
-    the owed slots — if the counter only counted committed SUCCESSES, this
-    shape would drop the slots from the metrics plane entirely. It must
-    not: the deferral carries the skip count onto the counter.
+    """An overdue schedule deferred for tick budget counts its dropped slots.
 
-    The budget consumer is the MORE overdue schedule (next_fire_at order),
-    so it skips and consumes the funded grant; the second schedule skips
-    and defers with nothing left to fund its factory."""
+    The suppression UPDATE advances ``next_fire_at`` to ``server_now + 1s``,
+    moving the row out of the beyond-window overdue state so the retry fires as
+    a normal slot. The committed deferral must therefore count the dropped
+    slots on the counter, publish the depth on the gauge, and emit the skip
+    depth on both the warning and deferral log events.
+    """
     consumer_id, deferred_id = new_uuid(), new_uuid()
     conn = _FakeCronConn(
         schedule_rows=[
@@ -489,35 +488,50 @@ async def test_a_budget_deferred_overdue_schedule_still_counts_its_skips(
     backend = InMemoryBackend(clock=FakeClock(_NOW))
     settings = _runaway_settings()
 
-    fake_time = _SteppableMonotonic(100.0)
+    fake_time = _SteppableClock(100.0)
 
     async def _grant_consuming_resolver(
         row: object, *, timeout_s: float | None = None
     ) -> dict[str, object]:
-        """The full-grant factory: consumes exactly its granted deadline of
-        the tick's elapsed budget and succeeds, leaving nothing funded for
-        the schedule behind it (the ``tests/test_cron_loop.py`` idiom)."""
-        fake_time.advance(timeout_s or 0.0)
+        """Leave 1.0s funded: below the factory minimum, but enough for
+        the deferred schedule's backlog walk to observe its depth."""
+        fake_time.advance(max(0.0, (timeout_s or 0.0) - 1.0))
         return {}
 
     monkeypatch.setattr(cron_loop, "resolve_payload", _grant_consuming_resolver)
-    monkeypatch.setattr(cron_loop, "time", fake_time)
+    monkeypatch.setattr(cron_loop, "_loop_clock", fake_time)
 
-    fired = await _tick(conn, settings, backend)
+    with structlog.testing.capture_logs() as captured:
+        fired = await _tick(conn, settings, backend)
 
     assert fired == 1, "the consumer fires; the deferred schedule does not"
     points = counter_data_points(metric_reader, _SKIP_COUNTER)
     by_actor = {dict(p.attributes or {})["actor"]: p.value for p in points}
-    # consumer_actor: owed 09:50 on an hourly expr, recomputed to 11:00 =
-    # two dropped occurrences (09:50, 10:00). deferred_runaway_actor: owed
-    # 09:55 on */5, recomputed to 10:10 = three dropped occurrences (09:55,
-    # 10:00, 10:05).
+    # consumer_actor dropped two hourly occurrences; deferred_runaway_actor
+    # dropped three */5 occurrences when its suppression UPDATE advanced
+    # next_fire_at to server_now + 1s.
     assert by_actor.get("consumer_actor") == 2
-    assert by_actor.get("deferred_runaway_actor") == 3, (
-        "a budget-deferred fire of an overdue schedule durably advanced "
-        "next_fire_at past the owed slots - the skipped slots must be "
-        "counted on the same series as any other skip, not lost"
-    )
+    assert by_actor.get("deferred_runaway_actor") == 3
+    assert _gauge_depths(metric_reader) == {
+        "consumer_actor": 2,
+        "deferred_runaway_actor": 3,
+    }
+    deferred_warnings = [
+        entry
+        for entry in captured
+        if entry["event"] == "cron missed slots skipped"
+        and entry["actor"] == "deferred_runaway_actor"
+    ]
+    assert len(deferred_warnings) == 1
+    assert deferred_warnings[0]["skipped_slots"] == 3
+    deferred_events = [
+        entry
+        for entry in captured
+        if entry["event"] == "cron-fire-budget-deferred"
+        and entry["actor"] == "deferred_runaway_actor"
+    ]
+    assert len(deferred_events) == 1
+    assert deferred_events[0]["skipped_slots"] == 3
 
 
 async def test_the_gauge_publishes_from_the_committed_emission(

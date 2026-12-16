@@ -29,6 +29,7 @@ __all__ = [
     "DEFAULT_ARCHIVE_RETENTION",
     "DEFAULT_CHUNK_SIZE",
     "DEFAULT_CLAIM_LEASE",
+    "DEFAULT_CRON_PAYLOAD_FACTORY_TIMEOUT",
     "DEFAULT_DISPATCHER_COMMAND_TIMEOUT",
     "DEFAULT_EVENT_POLL_LIMIT",
     "DEFAULT_EVENT_RETENTION_BATCH_SIZE",
@@ -517,6 +518,16 @@ The effective value is ``TaskQSettings.admin_acquire_timeout``
 (``TASKQ_ADMIN_ACQUIRE_TIMEOUT``); this constant is that setting's default and
 the finite fallback used when no settings object is bound on ``app.state``
 (for example, a direct or hand-wired SAML replay store).
+"""
+
+DEFAULT_CRON_PAYLOAD_FACTORY_TIMEOUT: Final[float] = 5.0
+"""Default per-call timeout (seconds) for a cron schedule's payload factory.
+
+The effective value is ``TaskQSettings.cron_payload_factory_timeout``
+(``TASKQ_CRON_PAYLOAD_FACTORY_TIMEOUT``), shared by the worker cron tick and
+the admin UI run-now path; this constant is that setting's default and the
+fallback used by direct callers of :func:`taskq.cron.resolve_payload` that omit
+``timeout_s``.
 """
 
 UI_POOL_MAX: Final[int] = 4

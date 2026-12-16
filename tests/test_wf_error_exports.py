@@ -67,6 +67,21 @@ def test_child_result_contract_error_is_a_top_level_workflow_export() -> None:
     assert issubclass(ChildResultContractError, ValueError)
 
 
+def test_spawn_target_not_a_workflow_error_is_a_top_level_workflow_export() -> None:
+    """``SpawnTargetNotAWorkflowError`` (the spawn's not-a-symbol refusal, which
+    the guide documents) is a top-level ``taskq.workflows`` export by the same
+    convention: the defining-module class itself, a member of ``__all__``, and a
+    ``ChildWorkflowUnknownError`` subclass so ``except ChildWorkflowUnknownError``
+    keeps catching every spawn target refusal."""
+    import taskq.workflows as wf
+    import taskq.workflows._childflow as childflow
+    from taskq.workflows import SpawnTargetNotAWorkflowError
+
+    assert "SpawnTargetNotAWorkflowError" in wf.__all__
+    assert SpawnTargetNotAWorkflowError is childflow.SpawnTargetNotAWorkflowError
+    assert SpawnTargetNotAWorkflowError.__bases__ == (childflow.ChildWorkflowUnknownError,)
+
+
 def test_every_childflow_symbol_the_root_reexports_is_in_the_module_all() -> None:
     """``_childflow.__all__`` is the module's own declaration of the surface
     it offers, and ``taskq.workflows`` re-exports from it. The two lists must

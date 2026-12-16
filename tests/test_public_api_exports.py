@@ -14,7 +14,7 @@ import subprocess
 import sys
 import textwrap
 from pathlib import Path
-from typing import Protocol, TypeVar, get_args, get_origin, get_type_hints
+from typing import Protocol, TypeVar, get_args, get_origin, get_overloads, get_type_hints
 from uuid import UUID
 
 import pytest
@@ -52,6 +52,7 @@ _NEW_EXPORTS = [
     "JobStatus",
     "NotFinished",
     "OIDCSettings",
+    "PayloadFactoryCallable",
     "ProgressTreeTooLargeError",
     "QueueDepthSummary",
     "QueueSummary",
@@ -737,9 +738,28 @@ def _annotation_shape(annotation: object) -> object:
 
 
 def _resolved_signature(owner: type, name: str) -> tuple[object, ...]:
+    return _signature_of(getattr(owner, name))
+
+
+def _resolved_overloads(owner: type, name: str) -> tuple[tuple[object, ...], ...]:
+    """The overloaded signatures of *name*, normalized like the runtime one.
+
+    ``inspect.signature`` sees only the implementation signature, so without
+    this comparison a face could drop or widen an overload while every
+    runtime signature still matched.
+    """
+    return tuple(_signature_of(overload) for overload in get_overloads(getattr(owner, name)))
+
+
+#: Operations whose overloads are part of the published contract: the protocol
+#: and both concrete clients must carry the identical set, so an ``ActorRef``
+#: payload is verified against its model on every face a service can hold.
+_OVERLOADED_CLIENT_METHODS = frozenset({"create_schedule", "converge_schedule"})
+
+
+def _signature_of(method: object) -> tuple[object, ...]:
     from taskq.backend import _protocol
 
-    method = getattr(owner, name)
     if sys.version_info >= (3, 14):
         import annotationlib
 
@@ -784,14 +804,23 @@ def _resolved_signature(owner: type, name: str) -> tuple[object, ...]:
 
 @pytest.mark.parametrize("name", sorted(_TASKQ_CLIENT_SURFACE - {"redis_configured"}))
 def test_taskq_client_signatures_match_both_concrete_clients(name: str) -> None:
-    """Parameter and return annotations, kinds, and defaults cannot drift silently.
+    """Parameter and return annotations, kinds, defaults, and overloads cannot drift silently.
 
     Structural assignability alone would allow the protocol to widen a parameter,
-    exposing calls that both concrete implementations reject.
+    exposing calls that both concrete implementations reject. The overloads are
+    part of the contract too: ``inspect.signature`` reports only the
+    implementation, so a face that dropped its typed overloads would otherwise
+    pass this check while rejecting calls its siblings accept.
     """
     expected = _resolved_signature(taskq.TaskQClient, name)
     assert _resolved_signature(taskq.TaskQ, name) == expected
     assert _resolved_signature(taskq.JobsClient, name) == expected
+
+    expected_overloads = _resolved_overloads(taskq.TaskQClient, name)
+    if name in _OVERLOADED_CLIENT_METHODS:
+        assert expected_overloads, f"{name} must publish its typed overloads"
+    assert _resolved_overloads(taskq.TaskQ, name) == expected_overloads
+    assert _resolved_overloads(taskq.JobsClient, name) == expected_overloads
 
 
 # -- taskq.testing.template surface --

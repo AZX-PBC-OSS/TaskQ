@@ -491,9 +491,9 @@ changes on every worker boot. The maintenance leader fires the job daily at
 | Parameter | Meaning |
 | --- | --- |
 | `expression` | Standard five-field cron expression |
-| `actor` | Actor name, which must match a registered `ActorRef.name` |
-| `payload_factory` | Dotted path to a callable returning a `dict` or `BaseModel` |
-| `static_payload` | Fixed payload, mutually exclusive with `payload_factory` |
+| `actor` | The actor to enqueue: an `ActorRef` symbol or its registered name |
+| `payload_factory` | Dotted path to a callable returning a `dict` or `BaseModel`, or a module-level callable itself (stored as its path) |
+| `static_payload` | Fixed payload: a `BaseModel` matching a typed actor's model (stored in JSON mode) or a plain dict, mutually exclusive with `payload_factory` |
 | `identity_key` | Key passed to `enqueue()` on every fire, which lets a cron fire deduplicate against an on-demand enqueue |
 
 See [Cron Scheduling](../guides/cron.md) for timezones, DST handling, and

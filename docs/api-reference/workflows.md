@@ -459,12 +459,69 @@ nothing.
 ## The workflow declaration
 
 ```text
-@app.workflow(name, *, actor=None, queue=None, capture_policy=None, capture=None,
-              redact=None, max_in_flight=1000, run_reservations=None,
-              max_active_runs=None, unique_for=None,
+@app.workflow(name=None, *, actor=None, queue=None, capture_policy=None,
+              capture=None, redact=None, max_in_flight=1000,
+              run_reservations=None, max_active_runs=None, unique_for=None,
               unique_states=("pending", "scheduled", "running", "succeeded"),
               on_terminal=None)
 ```
+
+Five authoring forms declare the same workflow:
+
+```python no-exec - declaration forms only; graph bodies live in the example above
+@app.workflow  # name defaults to the builder's __name__
+def doc_ingest() -> Promise[object]: ...
+
+
+@app.workflow()  # same, spelled as a call
+def called_doc_ingest() -> Promise[object]: ...
+
+
+@app.workflow("positional_doc_ingest")  # explicit name, positionally
+def positional_builder() -> Promise[object]: ...
+
+
+@app.workflow(name="keyword_doc_ingest")  # explicit name, as a keyword
+def keyword_builder() -> Promise[object]: ...
+
+
+@app.workflow(max_active_runs=2)  # workflow options, name from __name__
+def options_doc_ingest() -> Promise[object]: ...
+```
+
+Every form returns the original builder: the same function object with its
+`__name__` and `__doc__` intact, so a direct call runs the author's body and
+Go-to-Definition lands on it. The decorator stamps the registered name
+(`__wf_name__`) and the owning app (`__wf_app__`) onto the function. That
+decorated function is the workflow symbol, typed as `WorkflowSymbol[R]`
+(`Callable[[], Promise[R]]`, exported from `taskq.workflows`), and you can pass
+it directly instead of repeating a string name:
+
+```python no-exec - symbol usage across workflow entry points; pool, schema, and doc_child come from the caller
+from taskq.workflows import FlowRunner, run
+
+compiled = app.get(doc_ingest)  # same as app.get("doc_ingest")
+assert app.has(doc_ingest)
+runner = FlowRunner(doc_ingest, pool, schema)
+result = await run(doc_ingest, pool, schema, input=...)
+
+
+@app.actor(queue="cpu")
+async def investigate(ctx: StepContext, params: Ingest) -> Digest:
+    handle = await ctx.spawn_flow(doc_child, input=..., result=ChildResult)
+```
+
+Symbols resolve by identity on the app that declared them. `app.get` and
+`app.has` answer only for the exact function that app registered (another app's
+same-named builder returns `False` from `app.has` and raises `KeyError` from
+`app.get`), while `run`, `FlowRunner`, and `ctx.spawn_flow` compile the graph
+through the declaring app and refuse a callable that was never decorated.
+String names keep working at the doors that take a name (`app.get`, `app.has`,
+`ctx.spawn_flow`); `run` and `FlowRunner` accept a symbol or a
+`CompiledWorkflow` (the product of `app.get(...)`), never a bare string. The
+builder's return annotation remains statically checked: a builder annotated
+`-> object`, or an `async def` builder, is a static type error at the
+decoration site.
 
 `capture_policy=` and `capture=` are two spellings of one policy, defaulting to
 `"errors-only"`; declaring both with different values raises `ValueError`.
@@ -758,7 +815,9 @@ Boundaries:
 ## The runner (create, drive, result)
 
 `FlowRunner(compiled, pool, schema)` is the API's reference worker and the
-test and demo driver.
+test and demo driver. `compiled` is a `CompiledWorkflow` (returned by
+`app.get(...)`) or a builder decorated with `@app.workflow` (the symbol
+compiles through the app that declared it).
 
 `create_flow(*, input=None, key=None, run_key=None, root_metadata_extra=None,
 priority=None, max_active_runs=None, max_active_runs_lock_timeout_ms=5000.0,
@@ -838,8 +897,9 @@ unique_states=None, unique_for_lock_timeout_ms=5000.0, cancel_state=None,
 prefer_sql=None)` returns a `WorkflowRunResult`.
 
 This is the one-call path: create the run, drive it to `until`, and return the
-claim, the drive's outcome, and the decoded result. `key` is the run key, and
-`run_key=` rides as the alias.
+claim, the drive's outcome, and the decoded result. `flow` is a
+`CompiledWorkflow` or a decorated workflow symbol, as in `FlowRunner`. `key` is
+the run key, and `run_key=` rides as the alias.
 
 - `execute=True`, the default, runs the bodies in this process for development.
 - `execute=False` is the orchestration-only pass, where the fleet's workers

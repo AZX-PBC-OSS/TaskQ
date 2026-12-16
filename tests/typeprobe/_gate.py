@@ -165,6 +165,18 @@ _CORPUS: tuple[str, ...] = (
     # incompatible operation signature, and the excluded lifecycle/backend
     # surfaces red on both checkers.
     "taskq_client_protocol_types.py",
+    # the cron declaration and schedule client surfaces bind an ``ActorRef``
+    # to its payload model: a matching model, a returned-model factory, a
+    # legacy dict, and a payload-less schedule stay clean, while another
+    # actor's model, a factory returning the wrong model, and a payload plus
+    # a factory red on both checkers.
+    "cron_schedule_client_types.py",
+    # the workflow SYMBOL: every ``@app.workflow`` authoring form returns the
+    # builder typed ``WorkflowSymbol[R]``, and ``app.get``/``app.has``/``run``/
+    # ``FlowRunner``/``ctx.spawn_flow`` accept it (or the compiled graph) while
+    # refusing a plain callable; the bare and empty-call forms keep the typed
+    # builder door, and the spawn keeps ``result=`` mandatory and model-bounded.
+    "wf_symbol_ergonomics_types.py",
 )
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
@@ -205,6 +217,25 @@ def _must_error_lines(source: str) -> list[tuple[frozenset[str], frozenset[int]]
         doc_end = tree.body[0].end_lineno or 0
 
     statements: list[ast.stmt] = [n for n in ast.walk(tree) if isinstance(n, ast.stmt)]
+    decorators: list[ast.expr] = [
+        dec
+        for n in ast.walk(tree)
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+        for dec in n.decorator_list
+    ]
+
+    def _matching_decorator(lineno: int) -> ast.expr | None:
+        """The decorator expression whose span contains *lineno* (1-based), if any."""
+        best: ast.expr | None = None
+        for dec in decorators:
+            start = dec.lineno
+            end = dec.end_lineno or dec.lineno
+            if start <= lineno <= end and (
+                best is None
+                or (dec.lineno >= best.lineno and (dec.end_lineno or 0) <= (best.end_lineno or 0))
+            ):
+                best = dec
+        return best
 
     def _innermost(lineno: int) -> ast.stmt | None:
         """The deepest statement whose span contains *lineno* (1-based)."""
@@ -235,6 +266,17 @@ def _must_error_lines(source: str) -> list[tuple[frozenset[str], frozenset[int]]
             if match
             else frozenset()
         )
+        # A trailing marker on a decorator line belongs to that decorator
+        # expression, never the enclosing function body (in Python's AST a
+        # FunctionDef's lineno starts at `def`, so `_innermost` would otherwise
+        # walk out to the outer function).
+        decorator = _matching_decorator(lineno)
+        if decorator is not None:
+            span = frozenset(
+                range(decorator.lineno, (decorator.end_lineno or decorator.lineno) + 1)
+            )
+            markers.append((rules, span))
+            continue
         node = _innermost(lineno)
         if node is None:
             # A marker whose line no statement spans — keep the marker's

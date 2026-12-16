@@ -63,6 +63,15 @@ The reducer declares two `Stats` parameters and receives two decoded parent
 results, in wiring order. Nothing in its body knows it is a join; the second
 promise argument is what made it one.
 
+`@app.workflow` works in five forms: bare `@app.workflow` (using the builder's
+`__name__`), `@app.workflow()`, `@app.workflow("name")`,
+`@app.workflow(name="name")`, and keyword-only options such as
+`@app.workflow(max_active_runs=2)`. Every form returns the original builder
+function, so `app.get(doc_ingest)`, `app.has(doc_ingest)`,
+`run(doc_ingest, ...)`, and `FlowRunner(doc_ingest, ...)` accept the decorated
+function directly. `app.get` and `app.has` match a symbol by identity on the
+app that declared it (string names still look up by name).
+
 ## Step arguments
 
 `step()` is the only verb that names a node, so most policy lives here.
@@ -529,6 +538,12 @@ asyncio.run(main())
 The wait is a closed union, so the checker forces you to handle failure,
 cancellation, and expiry.
 
+`ctx.spawn_flow` accepts either the child workflow's registered name or the
+decorated child builder itself (`await ctx.spawn_flow(docs_childflow_child,
+input=..., result=SubReport)`). Passing the symbol avoids repeating the string
+name at the call site, and `result=` remains mandatory in both forms because
+the join's typed contract is declared explicitly rather than inferred.
+
 **Lineage both ways.** The parent's node row records the child run ids under
 `metadata.child_flows`; the child's root row records `parent_flow_id`,
 `parent_node_id`, and `parent_step_key`. Cancelling the parent walks that
@@ -552,9 +567,21 @@ cannot decode raises `ChildResultContractError` at the join, also without
 spending the ladder.
 
 **Target contract.** The child's workflow must be registered in the process
-doing the spawn (`ChildWorkflowUnknownError`) and must have a terminal node
-(`ChildWorkflowNoTerminalError`, which subclasses the first). Alert queries
-match `error_class` strings, so match both names.
+doing the spawn (`ChildWorkflowUnknownError`), must have a terminal node
+(`ChildWorkflowNoTerminalError`), and when passed as a callable must have been
+decorated with `@app.workflow` (`SpawnTargetNotAWorkflowError`). Passing a
+decorated symbol compiles and validates the child through its owning app on
+first resolution and reuses the compiled graph on subsequent spawns; if that
+compile hits a conflicting registration under the same name
+(`DuplicateWorkflowError`) or an invalid child graph
+(`WorkflowValidationError`), those refusals are also deterministic authoring
+failures that spend no retry budget. Both `ChildWorkflowNoTerminalError` and
+`SpawnTargetNotAWorkflowError` subclass `ChildWorkflowUnknownError` and are
+deterministic authoring failures that spend no retry budget and write no child
+flow row, spawn cursor, or receipt; an unregistered string name keeps
+`ChildWorkflowUnknownError`'s rolling-deploy retry tolerance. Alert queries
+match `error_class` strings, which record the concrete class name, so match
+all relevant refusal names.
 
 **Retention.** Do not purge a child's rows while its parent is live: a
 dangling pointer raises `ChildFlowLostError` and fails the parent, rather than

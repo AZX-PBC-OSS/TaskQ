@@ -19,10 +19,12 @@ W1 timeout warning and the delivery runtime all read it.
 
 from __future__ import annotations
 
+import contextlib
+import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Final, Literal, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
 
 from taskq.actor_config import (
     CAPACITY_OWNER_OPERATOR,
@@ -56,7 +58,55 @@ __all__ = [
     "CompiledWorkflow",
     "WorkflowActor",
     "WorkflowApp",
+    "WorkflowSymbol",
 ]
+
+#: A workflow SYMBOL: the builder ``@app.workflow`` returned. The decorator
+#: hands back the original function, so this is what a helper that takes a
+#: workflow annotates, and it is what ``app.get``/``app.has``, ``run``,
+#: ``FlowRunner`` and ``ctx.spawn_flow`` resolve to the graph the declaring app
+#: registered.
+type WorkflowSymbol[R] = Callable[[], Promise[R]]
+
+
+def _require_workflow_name(name: object) -> str:
+    """The declaration's workflow name: a non-empty string, because the run
+    root stamps it for body resolution and run-level terminal settlement."""
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError(
+            "a workflow name must be a non-empty string: the run root stamps it "
+            "for body resolution and run-level terminal settlement"
+        )
+    return name
+
+
+def workflow_symbol_name(symbol: WorkflowSymbol[Any]) -> str | None:
+    """The name the decorator stamped on *symbol*, or ``None`` when the
+    callable was never decorated with ``@app.workflow``.
+
+    The decorator defaults the name to the builder's own ``__name__`` and
+    stamps it as ``__wf_name__``; the stamp is the declaration, so a renamed
+    builder cannot drift from the name it registered under."""
+    declared = getattr(symbol, "__wf_name__", None)
+    return declared if isinstance(declared, str) else None
+
+
+def compile_workflow_symbol(symbol: WorkflowSymbol[Any]) -> CompiledWorkflow:
+    """Resolve the compiled workflow *symbol* declares through its owning app.
+
+    First resolution runs the full registration door (``owner.get(symbol)``)
+    and memoizes the compiled graph per app so repeated ``ctx.spawn_flow``
+    and runner calls reuse it by identity without recompiling on the event
+    loop. If the global compile registry was cleared or replaced (for example
+    between tests), resolution re-runs ``owner.get(symbol)`` cleanly.
+    """
+    owner = getattr(symbol, "__wf_app__", None)
+    if not isinstance(owner, WorkflowApp):
+        raise TypeError(
+            "expected a CompiledWorkflow or a builder decorated with "
+            f"@app.workflow, got {type(symbol).__module__}.{type(symbol).__qualname__}"
+        )
+    return owner._resolve_symbol(symbol)  # pyright: ignore[reportPrivateUsage]  # Why: module-internal helper keeping the per-app symbol cache encapsulated on WorkflowApp.
 
 
 #: The workflow actor's decorator defaults for the retry terms. They
@@ -383,7 +433,14 @@ class WorkflowApp:
         # declaration. Default False: no declaration = the env's own arm,
         # today's behavior byte-identically.
         self.queues_strict = queues_strict
-        self._workflows: dict[str, Callable[..., object]] = {}
+        self._workflows: dict[str, WorkflowSymbol[Any]] = {}
+        #: Per-app memo for symbol resolution (``compile_workflow_symbol``),
+        #: keyed weakly by builder function so repeated ``spawn_flow(symbol)``
+        #: calls reuse the compiled graph in O(1) while ``app.get(name)`` keeps
+        #: its deliberate fresh compile semantics.
+        self._compiled_symbols: weakref.WeakKeyDictionary[WorkflowSymbol[Any], CompiledWorkflow] = (
+            weakref.WeakKeyDictionary()
+        )
         #: The app's declared queue universe (the workflow actors'
         #: queues — validate's W2 rule reads the compiled projection;
         #: the fail-fast's fix).
@@ -510,16 +567,46 @@ class WorkflowApp:
                 capacity_owner=capacity_owner,
                 start_to_close=start_to_close,
             )
-            self._actor_queues.add(queue)
+            if queue not in self._actor_queues:
+                self._actor_queues.add(queue)
+                self._compiled_symbols.clear()
             return handle
 
         if fn is not None:
             return decorate(fn)
         return decorate
 
+    #: The bare form: ``@app.workflow`` applied to the builder itself.
+    @overload
     def workflow[R](
         self,
-        name: str,
+        build_fn: Callable[[], Promise[R]],
+        /,
+        *,
+        name: str | None = None,
+        actor: str | None = None,
+        queue: str | None = None,
+        capture_policy: Literal["none", "errors-only", "all"] | None = None,
+        capture: Literal["none", "errors-only", "all"] | None = None,
+        redact: Callable[[str], str] | None = None,
+        max_in_flight: int | None = EMIT_MAX_IN_FLIGHT_DEFAULT,
+        run_reservations: Sequence[PolicyReservation] | None = None,
+        max_active_runs: int | None = None,
+        unique_for: timedelta | None = None,
+        unique_states: tuple[JobStatus, ...] = DEFAULT_UNIQUE_STATES,
+        on_terminal: TerminalEffect | None = None,
+    ) -> Callable[[], Promise[R]]: ...
+
+    #: The decorator FACTORY forms: ``@app.workflow()``, the legacy positional
+    #: ``@app.workflow("name")`` and the keyword-only options
+    #: (``@app.workflow(max_active_runs=5)``). The name is positional-only here
+    #: so the keyword spelling below owns ``name=``: one shape per spelling, and
+    #: every one returns the builder's own type.
+    @overload
+    def workflow[R](
+        self,
+        name: str | None = None,
+        /,
         *,
         actor: str | None = None,
         queue: str | None = None,
@@ -532,10 +619,65 @@ class WorkflowApp:
         unique_for: timedelta | None = None,
         unique_states: tuple[JobStatus, ...] = DEFAULT_UNIQUE_STATES,
         on_terminal: TerminalEffect | None = None,
-    ) -> Callable[[Callable[[], Promise[R]]], Callable[[], Promise[R]]]:
+    ) -> Callable[[Callable[[], Promise[R]]], Callable[[], Promise[R]]]: ...
+
+    #: The keyword spelling: ``@app.workflow(name="legacy")``, and the bare
+    #: options forms that name nothing.
+    @overload
+    def workflow[R](
+        self,
+        /,
+        *,
+        name: str | None = None,
+        actor: str | None = None,
+        queue: str | None = None,
+        capture_policy: Literal["none", "errors-only", "all"] | None = None,
+        capture: Literal["none", "errors-only", "all"] | None = None,
+        redact: Callable[[str], str] | None = None,
+        max_in_flight: int | None = EMIT_MAX_IN_FLIGHT_DEFAULT,
+        run_reservations: Sequence[PolicyReservation] | None = None,
+        max_active_runs: int | None = None,
+        unique_for: timedelta | None = None,
+        unique_states: tuple[JobStatus, ...] = DEFAULT_UNIQUE_STATES,
+        on_terminal: TerminalEffect | None = None,
+    ) -> Callable[[Callable[[], Promise[R]]], Callable[[], Promise[R]]]: ...
+
+    def workflow[R](
+        self,
+        target: Callable[[], Promise[R]] | str | None = None,
+        /,
+        *,
+        name: str | None = None,
+        actor: str | None = None,
+        queue: str | None = None,
+        capture_policy: Literal["none", "errors-only", "all"] | None = None,
+        capture: Literal["none", "errors-only", "all"] | None = None,
+        redact: Callable[[str], str] | None = None,
+        max_in_flight: int | None = EMIT_MAX_IN_FLIGHT_DEFAULT,
+        run_reservations: Sequence[PolicyReservation] | None = None,
+        max_active_runs: int | None = None,
+        unique_for: timedelta | None = None,
+        unique_states: tuple[JobStatus, ...] = DEFAULT_UNIQUE_STATES,
+        on_terminal: TerminalEffect | None = None,
+    ) -> Callable[[], Promise[R]] | Callable[[Callable[[], Promise[R]]], Callable[[], Promise[R]]]:
         """``@app.workflow(name, actor=…, queue=…, capture=…, redact=…,
         max_in_flight=…)`` — the per-workflow declaration (the
-        policies). The declaration is what the capture writer and every
+        policies).
+
+        FIVE authoring forms, ONE declaration: the bare ``@app.workflow``
+        (the name defaults to the builder's ``__name__``), ``@app.workflow()``,
+        the legacy ``@app.workflow("name")``, ``@app.workflow(name="name")``
+        and the keyword-only options (``@app.workflow(max_active_runs=5)``).
+        Every form returns the ORIGINAL builder: same function object, same
+        ``__name__``/``__doc__``, so Go-to-Definition and a direct call still
+        reach the author's code, stamped with its registered name
+        (``__wf_name__``) and owning app (``__wf_app__``). Those stamps are
+        what :meth:`get` / :meth:`has` and the symbol-accepting run doors
+        (``run``, ``FlowRunner``, ``ctx.spawn_flow``) resolve, by identity:
+        the symbol is the registered workflow, never a same-named function
+        from another app.
+
+        The declaration is what the capture writer and every
         export surface consume; ``redact=fn`` is a PER-VALUE hook, one
         string in and one string out, that POST-COMPOSES on the default
         chain's output. It never receives the raw text the chain masked;
@@ -633,30 +775,26 @@ class WorkflowApp:
         because a run-level hook has no payload to key a bucket from. A
         workflow declaring one requires worker execution schema 4.
         """
-        if not isinstance(name, str) or not name.strip():  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime declaration boundary behind the typed signature.
-            raise ValueError(
-                "a workflow name must be a non-empty string: the run root stamps it "
-                "for body resolution and run-level terminal settlement"
-            )
-        # The placement's declaration-site guard: the placement
-        # names a real actor and a real queue — a non-str (or empty)
-        # value is the refused declaration, never a silent anything.
-        for field_name, value in (("actor", actor), ("queue", queue)):
-            if value is not None and (
-                not isinstance(value, str) or not value.strip()  # pyright: ignore[reportUnnecessaryIsInstance] — runtime guard against callers that bypass the type checker.
-            ):
+        # The positional slot is the builder (the bare form) or the legacy
+        # name; ``name=`` is the keyword spelling of the same declaration. Both
+        # are resolved before anything registers, so a refused declaration
+        # never leaves a half-registered workflow behind.
+        if isinstance(target, str):
+            if name is not None and name != target:
                 raise ValueError(
-                    f"the workflow {name!r}'s {field_name}= must be a "
-                    f"non-empty string or None (the current default), got {value!r}"
+                    f"the workflow name {target!r} and name={name!r} are both given "
+                    "and disagree: the name is ONE value; pass one spelling"
                 )
-        if name in self._workflows:
-            raise DuplicateWorkflowError(f"workflow {name!r} is already declared on this app")
+            declared_name: str | None = target
+            build_fn: Callable[[], Promise[R]] | None = None
+        else:
+            declared_name, build_fn = name, target
 
         # ``capture_policy=``; ``capture=`` rides as the alias. Both spellings
         # carry the None sentinel: two declared values that disagree are
         # refused (naming both) — never a silent winner decided by argument
-        # order. The refusal precedes the registration: a caught ValueError
-        # must not leave a half-registered workflow behind.
+        # order. The check needs no workflow name, so it is raised where the
+        # declaration is written.
         if capture_policy is not None and capture is not None and capture_policy != capture:
             raise ValueError(
                 f"capture_policy={capture_policy!r} and capture={capture!r} are both given "
@@ -669,40 +807,126 @@ class WorkflowApp:
             raise ValueError(
                 f"capture_policy={resolved_capture!r} is not one of 'none'/'errors-only'/'all'"
             )
-        from taskq.workflows._admission import validate_max_active_runs
-        from taskq.workflows._policy import validate_reservation_declarations
-        from taskq.workflows._unique_for import validate_unique_for, validate_unique_states
 
-        declared_run_reservations = validate_reservation_declarations(
-            run_reservations, what=f"the workflow {name!r}'s run_reservations"
-        )
-        if max_active_runs is not None:
-            validate_max_active_runs(
-                max_active_runs, what=f"the workflow {name!r}'s max_active_runs"
+        def validate_declaration(workflow_name: str) -> tuple[PolicyReservation, ...]:
+            """The name-dependent declaration checks: the placement guard, the
+            policy terms and the one-name law. Returns the resolved
+            run_reservations declaration (the term the compile consumes)."""
+            # The placement's declaration-site guard: the placement
+            # names a real actor and a real queue; a non-str (or empty)
+            # value is the refused declaration, never a silent anything.
+            for field_name, value in (("actor", actor), ("queue", queue)):
+                if value is not None and (
+                    not isinstance(value, str) or not value.strip()  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
+                ):
+                    raise ValueError(
+                        f"the workflow {workflow_name!r}'s {field_name}= must be a "
+                        f"non-empty string or None (the current default), got {value!r}"
+                    )
+            if workflow_name in self._workflows:
+                raise DuplicateWorkflowError(
+                    f"workflow {workflow_name!r} is already declared on this app"
+                )
+            from taskq.workflows._admission import validate_max_active_runs
+            from taskq.workflows._policy import validate_reservation_declarations
+            from taskq.workflows._unique_for import validate_unique_for, validate_unique_states
+
+            declared_run_reservations = validate_reservation_declarations(
+                run_reservations, what=f"the workflow {workflow_name!r}'s run_reservations"
             )
-        if unique_for is not None:
-            validate_unique_for(unique_for, what=f"the workflow {name!r}'s unique_for")
-        validate_unique_states(unique_states, what=f"the workflow {name!r}'s unique_states")
-        if on_terminal is not None:
-            from taskq.workflows._policy import validate_run_terminal_effect
+            if max_active_runs is not None:
+                validate_max_active_runs(
+                    max_active_runs, what=f"the workflow {workflow_name!r}'s max_active_runs"
+                )
+            if unique_for is not None:
+                validate_unique_for(unique_for, what=f"the workflow {workflow_name!r}'s unique_for")
+            validate_unique_states(
+                unique_states, what=f"the workflow {workflow_name!r}'s unique_states"
+            )
+            if on_terminal is not None:
+                from taskq.workflows._policy import validate_run_terminal_effect
 
-            validate_run_terminal_effect(on_terminal, where=f"the workflow {name!r}'s on_terminal")
+                validate_run_terminal_effect(
+                    on_terminal, where=f"the workflow {workflow_name!r}'s on_terminal"
+                )
+            return declared_run_reservations
+
+        if declared_name is not None:
+            # The forms that declare a name are checked at the call, before a
+            # decorator nobody may apply exists; a form whose name is the
+            # builder's own validates when the decorator is applied below.
+            validate_declaration(_require_workflow_name(declared_name))
 
         def decorate(build_fn: Callable[[], Promise[R]]) -> Callable[[], Promise[R]]:
-            self._workflows[name] = build_fn
-            build_fn.__wf_capture__ = resolved_capture  # type: ignore[attr-defined]  # Why: the definition's capture policy rides the build fn as data — the function-attribute face is this decorator's own contract.
-            build_fn.__wf_redact__ = redact  # type: ignore[attr-defined]
-            build_fn.__wf_max_in_flight__ = max_in_flight  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
-            build_fn.__wf_actor__ = actor  # type: ignore[attr-defined]
-            build_fn.__wf_queue__ = queue  # type: ignore[attr-defined]
-            build_fn.__wf_run_reservations__ = declared_run_reservations  # type: ignore[attr-defined]  # Why: the declaration rides the build fn as data, like every other policy face — the compile reads it.
-            build_fn.__wf_max_active_runs__ = max_active_runs  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
-            build_fn.__wf_unique_for__ = unique_for  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
-            build_fn.__wf_unique_states__ = unique_states  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
-            build_fn.__wf_on_terminal__ = on_terminal  # type: ignore[attr-defined]  # Why: the declaration rides the function — the compile reads it.
+            raw_name = (
+                declared_name if declared_name is not None else getattr(build_fn, "__name__", None)
+            )
+            if not isinstance(raw_name, str):
+                raise TypeError(
+                    f"workflow builder {build_fn!r} ({type(build_fn).__name__}) has no __name__ "
+                    "attribute; pass an explicit workflow name or declare a plain Python function"
+                )
+            workflow_name = _require_workflow_name(raw_name)
+            declared_run_reservations = validate_declaration(workflow_name)
+            existing_owner = getattr(build_fn, "__wf_app__", None)
+            if isinstance(existing_owner, WorkflowApp):
+                builder_label = getattr(build_fn, "__name__", repr(build_fn))
+                existing_name = getattr(build_fn, "__wf_name__", None)
+                name_suffix = f" as {existing_name!r}" if isinstance(existing_name, str) else ""
+                if existing_owner is self:
+                    raise ValueError(
+                        f"workflow builder {builder_label!r} is already declared on this app"
+                        f"{name_suffix}: a workflow symbol can carry only one registered name; "
+                        "define a separate builder function for each workflow"
+                    )
+                raise ValueError(
+                    f"workflow builder {builder_label!r} is already declared on another "
+                    f"WorkflowApp{name_suffix}: a workflow symbol resolves to one owning app; "
+                    "define a separate builder function for each app"
+                )
+
+            # Stamp all symbol metadata before publishing into self._workflows so
+            # a callable that rejects custom attributes (bound methods, builtins,
+            # __slots__ callables) fails cleanly without leaving an unresolvable
+            # half-registered entry behind.
+            stamps: tuple[tuple[str, object], ...] = (
+                ("__wf_name__", workflow_name),
+                ("__wf_app__", self),
+                ("__wf_capture__", resolved_capture),
+                ("__wf_redact__", redact),
+                ("__wf_max_in_flight__", max_in_flight),
+                ("__wf_actor__", actor),
+                ("__wf_queue__", queue),
+                ("__wf_run_reservations__", declared_run_reservations),
+                ("__wf_max_active_runs__", max_active_runs),
+                ("__wf_unique_for__", unique_for),
+                ("__wf_unique_states__", unique_states),
+                ("__wf_on_terminal__", on_terminal),
+            )
+            stamped: list[tuple[str, bool, object]] = []
+            try:
+                for attr, value in stamps:
+                    had_attr = hasattr(build_fn, attr)
+                    prev_value = getattr(build_fn, attr, None) if had_attr else None
+                    setattr(build_fn, attr, value)
+                    stamped.append((attr, had_attr, prev_value))
+            except (AttributeError, TypeError) as exc:
+                for attr, had_attr, prev_value in reversed(stamped):
+                    with contextlib.suppress(AttributeError, TypeError):
+                        if had_attr:
+                            setattr(build_fn, attr, prev_value)
+                        else:
+                            delattr(build_fn, attr)
+                raise TypeError(
+                    f"workflow builder {build_fn!r} ({type(build_fn).__name__}) cannot carry "
+                    "workflow symbol metadata (bound methods, builtins, and __slots__ callables "
+                    "do not support custom attributes); declare a plain Python function instead"
+                ) from exc
+
+            self._workflows[workflow_name] = build_fn
             return build_fn
 
-        return decorate
+        return decorate(build_fn) if build_fn is not None else decorate
 
     @property
     def deps(self) -> object | None:
@@ -713,8 +937,15 @@ class WorkflowApp:
         receives this object, never a copy."""
         return self._deps
 
-    def has(self, name: str) -> bool:
-        return name in self._workflows
+    def has(self, name: str | WorkflowSymbol[Any]) -> bool:
+        """Whether this app declared the workflow: a NAME answers from the
+        registry, a decorated SYMBOL only when it is the exact function this
+        app registered (a same-named function another app declared is not
+        this app's workflow)."""
+        if isinstance(name, str):
+            return name in self._workflows
+        declared = workflow_symbol_name(name)
+        return declared is not None and self._workflows.get(declared) is name
 
     def workflow_names(self) -> list[str]:
         """The app's declared workflow names (the boot projection's
@@ -722,16 +953,21 @@ class WorkflowApp:
         workflow to populate the D1 registry and the cohort set)."""
         return list(self._workflows)
 
-    def get(self, name: str) -> CompiledWorkflow:
-        """Compile the NAMED workflow and put it through the REGISTRATION
-        DOOR: compile, validate, register.
+    def get(self, name: str | WorkflowSymbol[Any]) -> CompiledWorkflow:
+        """Compile the NAMED workflow (or the DECORATED SYMBOL) and put it
+        through the REGISTRATION DOOR: compile, validate, register.
 
         The build function is SYNC and PURE — the wiring is compile-time
         dataflow spelling (the recorder's verbs); nothing async happens
         at compile. Its RETURN is the terminal promise (or an explicit
         ``build(...)`` result). This is the surface a fleet passes
         through: an invalid graph raises here (the door), never at
-        first claim."""
+        first claim.
+
+        A symbol resolves on the app whose ``@app.workflow`` declared it, by
+        identity: the foreign app's same-named function is the loud ``KeyError``
+        rather than a silent compile of this app's graph."""
+        name = self._declared_name(name)
         compiled = self._compile(name)
         # The registration door validates: compile + register is the last compile-time
         # seam a fleet passes through before rows exist; an invalid graph
@@ -747,7 +983,44 @@ class WorkflowApp:
         from taskq.workflows._worker_execution import record_compiled
 
         record_compiled(name, compiled)
+        build_fn = self._workflows.get(name)
+        if build_fn is not None:
+            with contextlib.suppress(TypeError):
+                self._compiled_symbols[build_fn] = compiled
         return compiled
+
+    def _resolve_symbol(self, symbol: WorkflowSymbol[Any]) -> CompiledWorkflow:
+        """Return the memoized compile for *symbol* when still active in the
+        global compile registry, otherwise compile and register via :meth:`get`."""
+        cached: CompiledWorkflow | None = None
+        with contextlib.suppress(TypeError):
+            cached = self._compiled_symbols.get(symbol)
+        if cached is not None:
+            from taskq.workflows._worker_execution import get_compiled_workflow
+
+            try:
+                if get_compiled_workflow(cached.name) is cached:
+                    return cached
+            except KeyError:
+                pass
+        return self.get(symbol)
+
+    def _declared_name(self, workflow: str | WorkflowSymbol[Any]) -> str:
+        """The name this app declared *workflow* under. A name passes
+        through (existence is the compile's own refusal); a decorated symbol
+        must be the exact function registered HERE."""
+        if isinstance(workflow, str):
+            return workflow
+        declared = workflow_symbol_name(workflow)
+        if declared is not None and self._workflows.get(declared) is workflow:
+            return declared
+        fallback = getattr(workflow, "__name__", None) or type(workflow).__name__
+        name = declared if declared is not None else fallback
+        raise KeyError(
+            f"workflow {name!r} is not declared on this app: a workflow symbol "
+            "resolves only on the app whose @app.workflow declared it, and only "
+            "that exact function; pass the registered workflow name instead"
+        )
 
     def _compile(self, name: str) -> CompiledWorkflow:
         """Compile without the registration door — the validator's own
@@ -765,7 +1038,10 @@ class WorkflowApp:
         # resolves the same cohort the definition's own rows will stamp.
         graph.declared_actor = getattr(build_fn, "__wf_actor__", None)
         graph.declared_queue = getattr(build_fn, "__wf_queue__", None)
-        returned = record_under(graph, build_fn)
+        # The builder's DECLARED return is ``Promise[R]``; the runtime value is
+        # not checked, so it is read as ``object`` and refused below rather than
+        # crashing on an attribute read a lying builder never provided.
+        returned = cast("object", record_under(graph, build_fn))
         if graph.terminal is None:
             if isinstance(returned, Promise):
                 graph.terminal = returned.key

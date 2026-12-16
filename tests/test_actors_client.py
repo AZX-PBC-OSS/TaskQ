@@ -9,7 +9,9 @@ from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from pydantic import BaseModel
 
+from taskq.actor import actor
 from taskq.actor_config_ops import (
     ActorConfigRow,
     DeregisterResult,
@@ -17,6 +19,15 @@ from taskq.actor_config_ops import (
 from taskq.exceptions import ActorNotFoundError
 
 pytestmark = [pytest.mark.asyncio]
+
+
+class _ActorPayload(BaseModel):
+    value: int = 0
+
+
+@actor(name="_actors_client_payload_actor")
+async def _actors_client_payload_actor(payload: _ActorPayload) -> None:
+    pass
 
 
 class _FakeConn:
@@ -207,5 +218,83 @@ async def test_actors_client_set_capacity_forwards_none_vs_unset(
         max_concurrent=None,
         max_pending=5,
         result_ttl=UNSET,
+        schema="test_schema",
+    )
+
+
+async def test_actors_client_get_resolves_an_actor_ref(monkeypatch: pytest.MonkeyPatch) -> None:
+    """An ActorRef target reaches the ops layer as the actor's registered name."""
+    from taskq.client._actors import ActorsClient
+
+    conn = _FakeConn()
+    client = ActorsClient(_FakePool(conn), schema="test_schema")
+
+    import taskq.client._actors as actors_mod
+
+    mock_get = AsyncMock(return_value=None)
+    monkeypatch.setattr(actors_mod, "get_actor_config", mock_get)
+
+    await client.get(_actors_client_payload_actor)
+
+    mock_get.assert_called_once_with(conn, "_actors_client_payload_actor", schema="test_schema")
+
+
+async def test_actors_client_set_capacity_resolves_an_actor_ref(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Capacity tuning by ref targets the same stored row its name does."""
+    from taskq.client._actors import UNSET, ActorsClient
+
+    conn = _FakeConn()
+    client = ActorsClient(_FakePool(conn), schema="test_schema")
+
+    import taskq.client._actors as actors_mod
+
+    mock_fn = AsyncMock(return_value=None)
+    monkeypatch.setattr(actors_mod, "set_actor_config_capacity", mock_fn)
+
+    await client.set_capacity(_actors_client_payload_actor, max_concurrent=4)
+
+    mock_fn.assert_called_once_with(
+        conn,
+        "_actors_client_payload_actor",
+        max_concurrent=4,
+        max_pending=UNSET,
+        result_ttl=UNSET,
+        schema="test_schema",
+    )
+
+
+async def test_actors_client_deregister_resolves_an_actor_ref(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Deregistration names the resolved actor, never the ref's repr."""
+    from taskq.client._actors import ActorsClient
+
+    conn = _FakeConn()
+    client = ActorsClient(_FakePool(conn), schema="test_schema")
+
+    import taskq.client._actors as actors_mod
+
+    expected = DeregisterResult(
+        actor="_actors_client_payload_actor",
+        queue="q",
+        actor_config_deleted=True,
+        schedules_disabled=0,
+        jobs_cancelled=0,
+        terminal_jobs_remaining=0,
+        queue_purged=False,
+    )
+    mock_deregister = AsyncMock(return_value=expected)
+    monkeypatch.setattr(actors_mod, "deregister_actor", mock_deregister)
+
+    result = await client.deregister(_actors_client_payload_actor)
+
+    assert result == expected
+    mock_deregister.assert_called_once_with(
+        conn,
+        "_actors_client_payload_actor",
+        force=False,
+        purge_queue=False,
         schema="test_schema",
     )

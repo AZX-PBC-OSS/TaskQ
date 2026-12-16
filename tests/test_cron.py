@@ -6,18 +6,26 @@ _resolve_factory succeeds and caches.
 _resolve_factory failure - ModuleNotFoundError.
 _resolve_factory failure - AttributeError.
 cron() with both payload_factory and static_payload raises ValueError.
+cron() with an ActorRef validates and stores its payload model in JSON mode,
+       rejects non-importable payload factories, and never runs a model
+       validator for a payload-less declaration.
 property test - compute_next_fire_after always returns a datetime
        strictly after the `after` argument for valid expressions.
 """
 
 import asyncio
 import contextlib
+import gc
+import importlib
+import inspect
 import threading
-import time
-from collections.abc import Iterator
+import weakref
+from collections.abc import Awaitable, Callable, Coroutine, Generator, Iterator
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
-from typing import Any, cast
+from decimal import Decimal
+from enum import StrEnum
+from typing import Any, Self, cast
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
@@ -25,8 +33,9 @@ import pytest
 from croniter import croniter
 from hypothesis import assume, given, settings
 from hypothesis import strategies as st
-from pydantic import BaseModel, ValidationError
+from pydantic import BaseModel, ValidationError, model_validator
 
+from taskq import PayloadValidationError, actor
 from taskq.backend._protocol import ScheduleRecord
 from taskq.cron import (
     DST_STRATEGIES,
@@ -42,6 +51,7 @@ from taskq.cron import (
     resolve_payload,
 )
 from taskq.scheduler import _CRON_REGISTRY, get_registered_crons, register_cron
+from taskq.testing.assertions import wait_for_condition
 
 
 def test_dst_strategies_matches_the_literal() -> None:
@@ -527,6 +537,686 @@ def test_cron_auto_registers() -> None:
     spec = cron("0 * * * *", "auto_actor")
     registered = get_registered_crons()
     assert spec in registered
+
+
+# ── Typed actor refs and payload declarations ──────────────────────────
+
+
+class _Tone(StrEnum):
+    WARM = "warm"
+
+
+class _InvoicePayload(BaseModel):
+    amount: Decimal
+    tone: _Tone
+
+
+class _OtherPayload(BaseModel):
+    other: str = ""
+
+
+@actor(name="_cron_invoice_actor")
+async def _cron_invoice_actor(payload: _InvoicePayload) -> None:
+    pass
+
+
+class _NeverValidatedPayload(BaseModel):
+    value: int = 0
+
+    @model_validator(mode="after")
+    def _refuse_validation(self) -> Self:
+        raise ValueError("a payload model must not be validated when no payload is declared")
+
+
+@actor(name="_cron_never_validated_actor")
+async def _cron_never_validated_actor(payload: _NeverValidatedPayload) -> None:
+    pass
+
+
+def _invoice_factory() -> _InvoicePayload:
+    return _InvoicePayload(amount=Decimal("2"), tone=_Tone.WARM)
+
+
+async def _async_invoice_factory() -> _InvoicePayload:
+    return _InvoicePayload(amount=Decimal("3"), tone=_Tone.WARM)
+
+
+class _AwaitableInvoicePayload:
+    def __await__(self) -> Generator[Any, None, _InvoicePayload]:
+        async def build() -> _InvoicePayload:
+            return _InvoicePayload(amount=Decimal("4"), tone=_Tone.WARM)
+
+        return build().__await__()
+
+
+def _awaitable_invoice_factory() -> Awaitable[_InvoicePayload]:  # pyright: ignore[reportUnusedFunction]  # Why: referenced by dotted path string in resolve_payload tests.
+    return _AwaitableInvoicePayload()
+
+
+def _exploding_invoice_factory() -> _InvoicePayload:
+    raise AssertionError("a payload factory must not be called at declaration time")
+
+
+def _make_closure_factory() -> object:
+    def _nested_factory() -> _InvoicePayload:
+        return _InvoicePayload(amount=Decimal("4"), tone=_Tone.WARM)
+
+    return _nested_factory
+
+
+class _FactoryOwner:
+    def build(self) -> _InvoicePayload:
+        return _InvoicePayload(amount=Decimal("5"), tone=_Tone.WARM)
+
+
+class _CallableFactory:
+    def __call__(self) -> _InvoicePayload:
+        return _InvoicePayload(amount=Decimal("6"), tone=_Tone.WARM)
+
+
+def _make_main_module_factory() -> Callable[[], _InvoicePayload]:
+    def _main_factory() -> _InvoicePayload:
+        return _InvoicePayload(amount=Decimal("8"), tone=_Tone.WARM)
+
+    _main_factory.__qualname__ = _main_factory.__name__
+    _main_factory.__module__ = "__main__"
+    return _main_factory
+
+
+#: Non-importable factories a declaration must refuse: the worker imports the
+#: stored dotted path, and none of these is reachable by name.
+_NON_IMPORTABLE_FACTORIES = (
+    (lambda: _InvoicePayload(amount=Decimal("7"), tone=_Tone.WARM), "lambda"),
+    (_make_closure_factory(), "module-level function"),
+    (_FactoryOwner().build, "bound method"),
+    (_CallableFactory(), "callable instances"),
+    (_make_main_module_factory(), "__main__"),
+)
+
+
+def test_cron_with_actor_ref_stores_model_payload_in_json_mode() -> None:
+    """A typed ref binds the payload model, stored JSON-safe like enqueue stores it."""
+    spec = cron(
+        "0 * * * *",
+        _cron_invoice_actor,
+        static_payload=_InvoicePayload(amount=Decimal("1.50"), tone=_Tone.WARM),
+    )
+
+    assert spec.actor == "_cron_invoice_actor"
+    assert spec.static_payload == {"amount": "1.50", "tone": "warm"}
+
+
+def test_cron_with_string_actor_stores_a_model_payload_in_json_mode() -> None:
+    """The legacy string actor keeps working and still gets JSON-safe serialization."""
+    spec = cron(
+        "0 * * * *",
+        "_cron_invoice_actor",
+        static_payload=_InvoicePayload(amount=Decimal("1.50"), tone=_Tone.WARM),
+    )
+
+    assert spec.actor == "_cron_invoice_actor"
+    assert spec.static_payload == {"amount": "1.50", "tone": "warm"}
+
+
+def test_cron_with_actor_ref_rejects_another_actors_payload_model() -> None:
+    """A mismatched payload model fails at declaration time, before registration."""
+    with pytest.raises(PayloadValidationError, match="_cron_invoice_actor"):
+        cron(
+            "0 * * * *",
+            _cron_invoice_actor,
+            static_payload=_OtherPayload(),  # pyright: ignore[reportCallIssue]  # Why: the test's point is the static mismatch the overload rejects and the runtime validation catches.
+        )
+
+    assert "_cron_invoice_actor" not in [spec.actor for spec in get_registered_crons()]
+
+
+def test_cron_with_actor_ref_rejects_an_invalid_field_dict() -> None:
+    """A dict missing a required model field fails with the field path, not a silent store."""
+    with pytest.raises(PayloadValidationError) as excinfo:
+        cron(
+            "0 * * * *",
+            _cron_invoice_actor,
+            static_payload={"tone": "warm"},  # pyright: ignore[reportCallIssue]  # Why: a typed ref rejects a raw dict statically; the test pins the runtime validation behind that door.
+        )
+
+    assert excinfo.value.actor == "_cron_invoice_actor"
+    assert [error["loc"] for error in excinfo.value.validation_errors] == [("amount",)]
+
+
+def test_cron_with_actor_ref_and_no_payload_never_validates_the_model() -> None:
+    """A payload-less declaration must not run the actor's model validators."""
+    spec = cron("0 * * * *", _cron_never_validated_actor)
+
+    assert spec.actor == "_cron_never_validated_actor"
+    assert spec.static_payload is None
+
+
+@pytest.mark.parametrize(
+    "factory",
+    [
+        _invoice_factory,
+        _async_invoice_factory,
+        _exploding_invoice_factory,
+    ],
+    ids=["sync", "async", "never-called"],
+)
+def test_cron_stores_a_module_level_factory_as_its_dotted_path(
+    factory: Any,
+) -> None:
+    """A callable factory becomes the importable path, and the callable is never invoked."""
+    spec = cron("0 * * * *", _cron_invoice_actor, payload_factory=factory)
+
+    assert spec.payload_factory == f"{__name__}.{factory.__qualname__}"
+    assert spec.static_payload is None
+
+
+@pytest.mark.parametrize(
+    ("factory", "diagnosis"),
+    _NON_IMPORTABLE_FACTORIES,
+    ids=["lambda", "closure", "bound-method", "callable-instance", "main-module"],
+)
+def test_cron_rejects_a_payload_factory_it_cannot_import(factory: Any, diagnosis: str) -> None:
+    """Only a module-level function can be stored as a path the worker imports."""
+    with pytest.raises(ValueError, match=diagnosis):
+        cron("0 * * * *", _cron_invoice_actor, payload_factory=factory)
+
+
+def test_cron_rejects_a_factory_replaced_on_its_module(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The stored path must resolve back to the same function, not another module attribute."""
+    original_factory = _invoice_factory
+    monkeypatch.setattr(f"{__name__}._invoice_factory", _async_invoice_factory)
+
+    with pytest.raises(ValueError, match="under that name"):
+        cron("0 * * * *", _cron_invoice_actor, payload_factory=original_factory)
+
+
+@pytest.mark.asyncio
+async def test_resolve_payload_serializes_model_results_in_json_mode() -> None:
+    """A factory's model result reaches the job payload exactly as enqueue stores it.
+
+    JSON mode is the contract for values a plain ``model_dump`` leaves as
+    Python objects: a Decimal would otherwise reach the jsonb write as a
+    non-JSON value and an enum as its member.
+    """
+    sync_result = await resolve_payload(f"{__name__}._invoice_factory", {})
+    async_result = await resolve_payload(f"{__name__}._async_invoice_factory", {})
+
+    assert sync_result == {"amount": "2", "tone": "warm"}
+    assert async_result == {"amount": "3", "tone": "warm"}
+
+
+@pytest.mark.asyncio
+async def test_resolve_payload_awaits_a_factory_returned_awaitable() -> None:
+    """The published Awaitable factory contract includes more than coroutine objects."""
+    result = await resolve_payload(f"{__name__}._awaitable_invoice_factory", {})
+
+    assert result == {"amount": "4", "tone": "warm"}
+
+
+# ── one budget for a coroutine-returning sync factory ─────────────────
+#
+# A sync factory that RETURNS a coroutine spends the budget twice if each
+# phase gets its own ``wait_for``: the call on the worker thread, then the
+# await of what it returned.  The published contract is one ``timeout_s``
+# for the factory, so the tick's whole-tick clamp holds as promised and a
+# factory that hangs in either phase is cut (and struck) inside its grant
+# instead of past the leader's ``asyncio.timeout_at``.
+
+
+class _SteppableClock:
+    """A loop-clock double patched over ``cron._loop_clock``.
+
+    Only the factory's REMAINING-budget arithmetic reads this clock; the
+    ``asyncio.wait_for`` deadline it computes is still real, short and
+    bounded by the budget under test.
+    """
+
+    def __init__(self, t0: float) -> None:
+        self._now = t0
+
+    def __call__(self) -> float:
+        return self._now
+
+    def advance(self, seconds: float) -> None:
+        self._now += seconds
+
+
+class _TwoPhaseFactoryState:
+    """State shared between a two-phase budget test and its dotted-path factory.
+
+    The factory is reachable only through the schedule's stored
+    ``payload_factory`` path, so the call-phase spend it simulates and the
+    coroutine it hands back are published here: the test drives the first and
+    asserts on the second when the resolve returns.
+    """
+
+    def __init__(self) -> None:
+        self.clock = _SteppableClock(0.0)
+        self.call_phase_spend = 0.0
+        self.awaitable: Coroutine[Any, Any, object] | None = None
+        # Why Future[Any]: the tests publish running Tasks here, and Future's
+        # type parameter is invariant, so Future[object] would refuse them.
+        self.task: asyncio.Future[Any] | None = None
+        self.second_phase_ran = False
+
+
+_two_phase_state = _TwoPhaseFactoryState()
+
+#: Held by the slow-call factory below until the test has let the deadline cut
+#: its waiter: an event, so the ordering is the test's, not the clock's.
+_two_phase_call_release = threading.Event()
+_two_phase_call_started = threading.Event()
+
+
+async def _two_phase_second_phase(delay_s: float) -> _InvoicePayload:
+    """The coroutine a two-phase factory returns: loop-affine work the
+    remaining budget must still be able to cut."""
+    await asyncio.sleep(delay_s)
+    _two_phase_state.second_phase_ran = True
+    return _InvoicePayload(amount=Decimal("9"), tone=_Tone.WARM)
+
+
+def _two_phase_invoice_factory() -> Awaitable[_InvoicePayload]:  # pyright: ignore[reportUnusedFunction]  # Why: resolved at runtime via its dotted path (payload_factory), never imported; pyright cannot see the string reference.
+    """Sync factory that spends ``call_phase_spend`` and returns a coroutine."""
+    _two_phase_state.clock.advance(_two_phase_state.call_phase_spend)
+    coroutine = _two_phase_second_phase(0.5)
+    _two_phase_state.awaitable = coroutine
+    return coroutine
+
+
+def _two_phase_slow_call_factory() -> Awaitable[_InvoicePayload]:  # pyright: ignore[reportUnusedFunction]  # Why: resolved at runtime via its dotted path (payload_factory), never imported; pyright cannot see the string reference.
+    """Sync factory whose CALL phase outlives the budget it then returns an
+    awaitable for: the waiter is gone before the awaitable exists.
+
+    Blocked on the test's release event rather than a sleep, so the call cannot
+    finish before the deadline has cut its waiter.  The wait is bounded so a
+    failing test cannot park this pool thread for the process's life.
+    """
+    _two_phase_call_started.set()
+    _two_phase_call_release.wait(timeout=10.0)
+    coroutine = _two_phase_second_phase(0.5)
+    _two_phase_state.awaitable = coroutine
+    return coroutine
+
+
+def _two_phase_task_factory() -> asyncio.Future[object]:  # pyright: ignore[reportUnusedFunction]  # Why: resolved at runtime via its dotted path (payload_factory), never imported; pyright cannot see the string reference.
+    """Sync factory that spends ``call_phase_spend`` and returns a running Task.
+
+    The Task is loop work that already exists when the resolve reads it, so an
+    exhausted budget cannot merely decline to await it: whatever cuts the wait
+    owns the duty to stop the body the factory set running.
+    """
+    _two_phase_state.clock.advance(_two_phase_state.call_phase_spend)
+    task = _two_phase_state.task
+    assert task is not None, "the test must publish the Task before the resolve"
+    return task
+
+
+def _two_phase_slow_call_task_factory() -> asyncio.Future[object]:  # pyright: ignore[reportUnusedFunction]  # Why: resolved at runtime via its dotted path (payload_factory), never imported; pyright cannot see the string reference.
+    """Sync factory whose CALL phase outlives its waiter and then returns a Task.
+
+    Blocked on the test's release event rather than a sleep, so the waiter is
+    gone before the Task arrives: the reclaim that runs on the worker thread
+    must stop it through the Task's own loop.  The wait is bounded so a failing
+    test cannot park this pool thread for the process's life.
+    """
+    _two_phase_call_started.set()
+    _two_phase_call_release.wait(timeout=10.0)
+    task = _two_phase_state.task
+    assert task is not None, "the test must publish the Task before the resolve"
+    return task
+
+
+def _arm_two_phase_factory(monkeypatch: pytest.MonkeyPatch, *, spend_s: float) -> None:
+    """Point the factories at a fresh steppable clock and reset their state."""
+    clock = _SteppableClock(100.0)
+    # Why the importlib lookup: ``taskq`` re-exports the ``cron`` decorator under
+    # the submodule's own name, so ``import taskq.cron as ...`` binds the function.
+    cron_module = importlib.import_module("taskq.cron")
+    monkeypatch.setattr(cron_module, "_loop_clock", clock)
+    _two_phase_state.clock = clock
+    _two_phase_state.call_phase_spend = spend_s
+    _two_phase_state.awaitable = None
+    _two_phase_state.task = None
+    _two_phase_state.second_phase_ran = False
+    _two_phase_call_release.clear()
+    _two_phase_call_started.clear()
+
+
+@pytest.mark.asyncio
+async def test_a_coroutine_returning_factory_spends_one_budget_across_both_phases(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The await phase gets the REMAINDER of the budget, not a second one.
+
+    The call phase spends 0.8s of a 1.0s budget, so the returned coroutine has
+    ~0.2s left: work that needs 0.5s must be cut as a ``TimeoutError`` naming
+    the factory.  A fresh budget for the second phase would let that same work
+    finish and hand back a payload, letting the two phases exceed the single
+    1.0s grant.
+    """
+    _arm_two_phase_factory(monkeypatch, spend_s=0.8)
+
+    with pytest.raises(TimeoutError, match="timed out after 1s") as exc_info:
+        await resolve_payload(f"{__name__}._two_phase_invoice_factory", {}, timeout_s=1.0)
+
+    assert f"{__name__}._two_phase_invoice_factory" in str(exc_info.value), (
+        "the failure must name the factory whose phases outran the budget"
+    )
+    assert not _two_phase_state.second_phase_ran, (
+        "the returned coroutine completed: it was awaited past the budget's end"
+    )
+
+
+@pytest.mark.asyncio
+async def test_a_cold_factory_import_spends_the_same_budget_as_the_factory_call(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Module resolution counts against ``timeout_s`` so cold imports cannot overshoot.
+
+    A slow first-use ``importlib.import_module`` inside ``_resolve_factory``
+    must spend from the same absolute deadline as the factory execution itself:
+    when the import spends 4.85s of a 5.0s budget, a blocked coroutine factory
+    hits the factory-named inner ``TimeoutError`` at ~0.15s instead of getting
+    a fresh 5.0s and tripping an outer tick timeout. And when the cold import
+    already spends the entire budget, the factory body never runs.
+    """
+    clock = _SteppableClock(100.0)
+    cron_module = importlib.import_module("taskq.cron")
+    monkeypatch.setattr(cron_module, "_loop_clock", clock)
+    body_calls: list[str] = []
+
+    async def _slow_coro_factory() -> dict[str, object]:
+        body_calls.append("started")
+        await asyncio.Event().wait()
+        body_calls.append("finished")
+        return {"ok": True}
+
+    def _slow_import_resolver(dotted_path: str) -> Callable[[], Any]:
+        clock.advance(4.85)
+        return _slow_coro_factory
+
+    monkeypatch.setattr(cron_module, "_resolve_factory", _slow_import_resolver)
+
+    # Outer timeout at 2.5s simulates the leader's tick deadline while leaving
+    # generous scheduling headroom above the ~0.15s remaining factory budget:
+    # the inner factory timeout must fire first rather than granting a fresh
+    # 5.0s budget and letting the outer deadline cancel the tick.
+    async with asyncio.timeout(2.5):
+        with pytest.raises(TimeoutError, match=r"cold\.mod\.factory") as exc_info:
+            await resolve_payload("cold.mod.factory", {}, timeout_s=5.0)
+    assert "timed out after 5s" in str(exc_info.value)
+    assert body_calls == ["started"]
+
+    # If the cold import consumes the whole budget, the factory is never called.
+    body_calls.clear()
+
+    def _exhausting_import_resolver(dotted_path: str) -> Callable[[], Any]:
+        clock.advance(5.2)
+        return _slow_coro_factory
+
+    monkeypatch.setattr(cron_module, "_resolve_factory", _exhausting_import_resolver)
+
+    with pytest.raises(TimeoutError, match="whole budget was spent"):
+        await resolve_payload("cold.mod.exhausted_factory", {}, timeout_s=5.0)
+    assert body_calls == []
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_budget_closes_the_returned_coroutine_without_awaiting_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A budget spent in the call phase closes the coroutine it returns.
+
+    Nothing may be awaited once the only budget is gone, and a coroutine left
+    unawaited is a ``RuntimeWarning`` against a factory that did exactly what
+    its contract allows.  The resolve therefore fails with the named
+    ``TimeoutError`` and the coroutine is closed, never started.
+    """
+    _arm_two_phase_factory(monkeypatch, spend_s=1.5)
+
+    with pytest.raises(TimeoutError, match="timed out after 1s") as exc_info:
+        await resolve_payload(f"{__name__}._two_phase_invoice_factory", {}, timeout_s=1.0)
+
+    assert f"{__name__}._two_phase_invoice_factory" in str(exc_info.value)
+    awaitable = _two_phase_state.awaitable
+    assert awaitable is not None, "the factory never ran, so the test proves nothing"
+    assert inspect.getcoroutinestate(awaitable) == inspect.CORO_CLOSED, (
+        "the coroutine the factory returned was left unawaited and unclosed: "
+        "Python reports `coroutine ... was never awaited` against a factory "
+        "whose call phase simply used its whole budget"
+    )
+    assert not _two_phase_state.second_phase_ran
+
+
+@pytest.mark.asyncio
+async def test_a_coroutine_arriving_after_its_waiter_left_is_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A call that outlives its budget and THEN returns a coroutine leaks nothing.
+
+    The cut ends the wait, not the call: the factory keeps running on its
+    worker thread and can still hand back a coroutine no one will await.  That
+    coroutine must be closed as it arrives, or its frame is retained and Python
+    eventually reports it as never awaited.
+    """
+    _arm_two_phase_factory(monkeypatch, spend_s=0.0)
+    resolution = asyncio.create_task(
+        resolve_payload(f"{__name__}._two_phase_slow_call_factory", {}, timeout_s=0.05)
+    )
+    try:
+        # The factory's start is observed before its cut is consumed: under
+        # load a queued call can take longer than its own 0.05s budget to be
+        # claimed, and the abandoned branch then cancels it unstarted, so the
+        # awaitable this test exists to reclaim would never arrive.
+        await wait_for_condition(
+            _two_phase_call_started.is_set,
+            description="the synchronous factory to start before its waiter is cut",
+        )
+        with pytest.raises(TimeoutError, match=r"timed out after 0\.05s"):
+            await resolution
+    finally:
+        # Do not strand the factory thread when the timeout assertion fails.
+        _two_phase_call_release.set()
+        resolution.cancel()
+        await asyncio.gather(resolution, return_exceptions=True)
+    # The awaitable it returns arrives with nobody to await it.
+
+    async def _awaitable_closed() -> bool:
+        awaitable = _two_phase_state.awaitable
+        return awaitable is not None and inspect.getcoroutinestate(awaitable) == inspect.CORO_CLOSED
+
+    await wait_for_condition(
+        _awaitable_closed,
+        description="the awaitable the abandoned call returned to be closed",
+        timeout=5.0,
+    )
+    assert not _two_phase_state.second_phase_ran
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_waiter_closes_an_awaitable_returned_afterwards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Outer-scope cancellation also cleans up a late coroutine result.
+
+    The leader can cancel the resolver before its own factory deadline. The
+    synchronous call cannot be interrupted, so its eventual coroutine still
+    needs an owner that closes it after the cancelled waiter has left.
+    """
+    _arm_two_phase_factory(monkeypatch, spend_s=0.0)
+    resolution = asyncio.create_task(
+        resolve_payload(f"{__name__}._two_phase_slow_call_factory", {}, timeout_s=30.0)
+    )
+    try:
+        await wait_for_condition(
+            _two_phase_call_started.is_set,
+            description="the synchronous factory to start before its waiter is cancelled",
+        )
+        resolution.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await resolution
+
+        _two_phase_call_release.set()
+
+        async def _awaitable_closed() -> bool:
+            awaitable = _two_phase_state.awaitable
+            return (
+                awaitable is not None
+                and inspect.getcoroutinestate(awaitable) == inspect.CORO_CLOSED
+            )
+
+        await wait_for_condition(
+            _awaitable_closed,
+            description="the coroutine returned after cancellation to be closed",
+        )
+        assert not _two_phase_state.second_phase_ran
+    finally:
+        _two_phase_call_release.set()
+        resolution.cancel()
+        await asyncio.gather(resolution, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_budget_cancels_a_returned_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A budget spent in the call phase cancels the Task the factory returns.
+
+    The coroutine sibling of this test is closed without ever being started; a
+    Task differs in exactly one way: its body is already running on the loop,
+    so declining to await it leaves that body alive behind the ``TimeoutError``
+    the schedule records.  The refuse-to-await branch therefore cancels the
+    Task and lets that cancellation land before raising, the same ownership
+    the ``asyncio.wait_for`` one line below it would have exercised.
+    """
+    _arm_two_phase_factory(monkeypatch, spend_s=1.5)
+    task = asyncio.create_task(asyncio.sleep(60))
+    _two_phase_state.task = task
+    try:
+        with pytest.raises(
+            TimeoutError, match=r"timed out after 1s: its whole budget was spent"
+        ) as exc_info:
+            await resolve_payload(f"{__name__}._two_phase_task_factory", {}, timeout_s=1.0)
+
+        assert f"{__name__}._two_phase_task_factory" in str(exc_info.value)
+        assert task.cancelled(), (
+            "the caller received its TimeoutError while the factory's Task kept "
+            "running: work the budget never covered outlived the refusal"
+        )
+    finally:
+        # Never strand the 60s sleeper, whatever the assertion above says.
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_waiter_cancels_a_task_returned_afterwards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Outer-scope cancellation also reclaims a late Task result.
+
+    The abandoned call finishes on its worker thread after the waiter is gone,
+    and a Task it hands back keeps running on the loop unless something stops
+    it there.  The reclaim runs on that worker thread, so the cancellation it
+    owes must be scheduled on the Task's own loop: ``Future.cancel`` is not
+    thread-safe to call from the executor thread that completed the call.
+    """
+    _arm_two_phase_factory(monkeypatch, spend_s=0.0)
+    task = asyncio.create_task(asyncio.sleep(60))
+    _two_phase_state.task = task
+    resolution = asyncio.create_task(
+        resolve_payload(f"{__name__}._two_phase_slow_call_task_factory", {}, timeout_s=30.0)
+    )
+    try:
+        await wait_for_condition(
+            _two_phase_call_started.is_set,
+            description="the synchronous factory to start before its waiter is cancelled",
+        )
+        resolution.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await resolution
+
+        _two_phase_call_release.set()
+
+        await wait_for_condition(
+            task.cancelled,
+            description="the Task returned by the abandoned call to be cancelled",
+        )
+    finally:
+        _two_phase_call_release.set()
+        resolution.cancel()
+        await asyncio.gather(resolution, return_exceptions=True)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_future_returned_after_its_waiter_left_is_reaped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Release a late failed Future without an asyncio exception report.
+
+    An idle worker must not retain the completed call's result. Once the
+    factory's waiter is gone, cancellation owns the failure and the last
+    reference can disappear without asyncio reporting it as unretrieved.
+    """
+    _arm_two_phase_factory(monkeypatch, spend_s=0.0)
+    loop = asyncio.get_running_loop()
+    failed = asyncio.Future[object]()
+    failed.set_exception(RuntimeError("late factory failure"))
+    failed_ref = weakref.ref(failed)
+    failed_id = id(failed)
+    _two_phase_state.task = failed
+    reclaimed = asyncio.Event()
+    reports: list[object] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: reports.append(context.get("message")))
+
+    cron_module = importlib.import_module("taskq.cron")
+    real_reclaim = cron_module._reclaim_unawaited
+
+    def observe_reclaim(result: object) -> None:
+        real_reclaim(result)
+        if id(result) == failed_id:
+            # The real reclaim schedules cancellation first. This second
+            # callback therefore proves the cancellation attempt has run.
+            loop.call_soon_threadsafe(reclaimed.set)
+
+    monkeypatch.setattr(cron_module, "_reclaim_unawaited", observe_reclaim)
+    resolution = asyncio.create_task(
+        resolve_payload(f"{__name__}._two_phase_slow_call_task_factory", {}, timeout_s=30.0)
+    )
+    try:
+        await wait_for_condition(
+            _two_phase_call_started.is_set,
+            description="the synchronous factory to start before its waiter is cancelled",
+        )
+        resolution.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await resolution
+        _two_phase_call_release.set()
+        await asyncio.wait_for(reclaimed.wait(), timeout=5.0)
+
+        _two_phase_state.task = None
+        del failed
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous_handler)
+        _two_phase_call_release.set()
+        resolution.cancel()
+        await asyncio.gather(resolution, return_exceptions=True)
+        remaining = failed_ref()
+        if remaining is not None:
+            remaining.cancel()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                remaining.exception()
+
+    assert failed_ref() is None, "the idle worker retained the completed call's result"
+    assert "Future exception was never retrieved" not in reports, reports
 
 
 # ── register_cron adds to registry; get_registered_crons returns it ──
@@ -1171,182 +1861,3 @@ async def testresolve_payload_async_factory_resolves_off_the_shared_thread_pool(
         for fut in blocker_futures:
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(fut, timeout=5.0)
-
-
-# ── A hung factory strands threads outside the actor pool ──────────────
-#
-# A sync factory that never returns is cut off at the per-factory
-# deadline, but the thread already running it cannot be interrupted: it
-# stays parked inside the factory. A schedule whose factory hangs every
-# fire strands one such thread per tick, and cron ticks forever. Those
-# stranded threads must come from cron's own bounded pool, never from the
-# pool sync actor bodies check out of - otherwise one permanently hung
-# schedule silently eats the fleet's actor execution capacity, a
-# slow-motion outage no cron metric reports.
-
-
-_HUNG_FACTORY_RELEASE = threading.Event()
-"""Release flag for :func:`_hung_sync_factory` - module scope because the
-factory is resolved by dotted path, so the test can only reach it here."""
-
-
-def _hung_sync_factory() -> dict[str, object]:
-    """Sync factory that blocks until the test releases it, recording the
-    thread it was parked on so the test can identify that thread's pool."""
-    _HUNG_PARKED_THREADS.append(threading.current_thread())
-    _HUNG_FACTORY_RELEASE.wait(60.0)
-    return {}
-
-
-_HUNG_PARKED_THREADS: list[threading.Thread] = []
-"""Threads :func:`_hung_sync_factory` was parked on, in call order."""
-
-
-@pytest.mark.asyncio
-async def testresolve_payload_hung_factories_never_strand_actor_pool_threads() -> None:
-    """Threads stranded by hung payload factories must not be the loop's
-    default-executor threads.
-
-    The per-factory deadline bounds how long a tick waits, not how long the
-    factory runs: each cut-off call leaves its thread parked inside the
-    factory until the factory itself returns, which a truly hung one never
-    does. Cron ticks indefinitely, so one permanently hung schedule strands
-    a thread per tick. If those calls run on the loop's default thread pool
-    - the one sync actor bodies run on - the hung schedule steadily
-    consumes the worker's own execution capacity until sync actors have no
-    thread left, with nothing in the cron telemetry to explain it. Cron
-    must strand only threads from a pool of its own.
-    """
-    _HUNG_FACTORY_RELEASE.clear()
-    _HUNG_PARKED_THREADS.clear()
-    loop = asyncio.get_running_loop()
-
-    # Materialize the loop's default executor and note its threads, so a
-    # parked factory thread can be attributed to that pool or not. It is
-    # created lazily, exactly as asyncio.to_thread would create it.
-    await loop.run_in_executor(None, lambda: None)
-    default_executor = loop._default_executor  # type: ignore[attr-defined]  # Why: no public accessor; this is exactly what to_thread submits to.
-
-    dotted = f"{_hung_sync_factory.__module__}.{_hung_sync_factory.__qualname__}"
-    try:
-        for _ in range(3):
-            with pytest.raises(TimeoutError):
-                await resolve_payload(dotted, {}, timeout_s=0.05)
-
-        assert len(_HUNG_PARKED_THREADS) == 3, (
-            "vacuous run: the factory never reached a thread, so nothing here "
-            f"says which pool it stranded; saw {_HUNG_PARKED_THREADS}"
-        )
-        default_threads = set(default_executor._threads)  # type: ignore[attr-defined]  # Why: no public accessor for a pool's worker threads.
-        stranded_from_actor_pool = [t for t in _HUNG_PARKED_THREADS if t in default_threads]
-        assert stranded_from_actor_pool == [], (
-            f"{len(stranded_from_actor_pool)} of 3 hung payload factories are "
-            "parked on the loop's default executor - the same pool sync actor "
-            "bodies run on. Each hung fire permanently removes one thread from "
-            "actor execution capacity, so a single stuck schedule degrades "
-            "unrelated work until the pool is exhausted"
-        )
-    finally:
-        _HUNG_FACTORY_RELEASE.set()
-
-
-@pytest.mark.asyncio
-async def testresolve_payload_healthy_factory_survives_a_saturated_cron_pool() -> None:
-    """A pool whose every thread is stranded on abandoned work must be
-    retired, not queue new work behind it forever.
-
-    The cron-dedicated factory pool is finite (_FACTORY_POOL_SIZE) and a
-    stdlib executor cannot recall a parked thread, so that many hung sync
-    factories strand the whole pool. Without recovery a healthy factory
-    then queues behind the residue and misses every deadline for the rest
-    of the process's life - cron's own contention against itself, one
-    level in from where the actor-pool isolation fixed it. The contract:
-    the submit path detects the fully-stranded pool, retires it loudly
-    (one WARN, naming the residue), and the healthy factory resolves on a
-    fresh pool. The parked threads are not reclaimed - they finish when
-    their factories return, which the test's release forces so nothing
-    outlives it.
-    """
-    import structlog.testing
-
-    from taskq.cron import (
-        _FACTORY_POOL_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the saturation level under test is the pool's own cap.
-    )
-
-    _HUNG_FACTORY_RELEASE.clear()
-    _HUNG_PARKED_THREADS.clear()
-    dotted = f"{_hung_sync_factory.__module__}.{_hung_sync_factory.__qualname__}"
-    try:
-        # Saturate the dedicated cron factory pool with _FACTORY_POOL_SIZE
-        # hung calls -- each one permanently strands its worker thread.
-        pool_size = _FACTORY_POOL_SIZE
-        for _ in range(pool_size):
-            with pytest.raises(TimeoutError):
-                await resolve_payload(dotted, {}, timeout_s=0.05)
-        assert len(_HUNG_PARKED_THREADS) == pool_size
-
-        # A completely healthy, instantaneous factory must now resolve -
-        # the saturated pool was retired instead of queueing this call
-        # behind residue it could never pass.
-        with structlog.testing.capture_logs() as captured:
-            result = await asyncio.wait_for(
-                resolve_payload(
-                    f"{_trivial_sync_factory.__module__}.{_trivial_sync_factory.__qualname__}",
-                    {},
-                    timeout_s=5.0,
-                ),
-                timeout=5.0,
-            )
-        assert result == {}
-
-        retired = [e for e in captured if e["event"] == "cron-factory-pool-saturated-retired"]
-        assert len(retired) == 1, (
-            f"expected exactly one pool-retirement WARN, got {len(retired)} - "
-            "retirement must be loud (it is the only place an operator learns "
-            "hung schedules stranded a pool) and must not spam per submit"
-        )
-        assert retired[0]["log_level"] == "warning"
-        assert retired[0]["abandoned"] == pool_size
-    finally:
-        _HUNG_FACTORY_RELEASE.set()
-
-
-def _slow_sync_factory() -> dict[str, object]:
-    """Slow-but-alive sync factory: occupies a pool thread briefly, then
-    returns - the live-work contrast to :func:`_hung_sync_factory`."""
-    time.sleep(0.3)
-    return {"slow": True}
-
-
-@pytest.mark.asyncio
-async def testresolve_payload_busy_but_alive_cron_pool_is_not_retired() -> None:
-    """Retirement is for ABANDONED residue, not busyness: a pool whose
-    threads are all occupied by slow-but-alive factories their waiters
-    still await must serve a queued call as soon as a thread frees, and
-    must not be retired out from under live work.
-    """
-    import structlog.testing
-
-    from taskq.cron import (
-        _FACTORY_POOL_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the occupancy level under test is the pool's own cap.
-    )
-
-    pool_size = _FACTORY_POOL_SIZE
-    dotted_slow = f"{_slow_sync_factory.__module__}.{_slow_sync_factory.__qualname__}"
-    dotted_trivial = f"{_trivial_sync_factory.__module__}.{_trivial_sync_factory.__qualname__}"
-    with structlog.testing.capture_logs() as captured:
-        # Occupy every thread with live, waited-on work...
-        slow = [
-            asyncio.create_task(resolve_payload(dotted_slow, {}, timeout_s=5.0))
-            for _ in range(pool_size)
-        ]
-        # ...then queue a healthy call behind them: it resolves as soon as
-        # the first slow call frees its thread.
-        healthy = asyncio.create_task(resolve_payload(dotted_trivial, {}, timeout_s=5.0))
-        results = await asyncio.wait_for(asyncio.gather(*slow, healthy), timeout=10.0)
-    assert results[:pool_size] == [{"slow": True}] * pool_size
-    assert results[pool_size] == {}
-    assert not [e for e in captured if e["event"] == "cron-factory-pool-saturated-retired"], (
-        "a busy-but-alive pool was retired - retirement is only for pools "
-        "whose every thread is stranded on work nobody waits for"
-    )

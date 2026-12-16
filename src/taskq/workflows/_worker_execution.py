@@ -528,7 +528,7 @@ def _optional_uuid(raw: object) -> UUID | None:
 # ── the app registry + the compiled cache ───────────────────────────────
 
 _apps: weakref.WeakSet[object] = weakref.WeakSet()
-_compiled: dict[str, object] = {}
+_compiled: dict[str, CompiledWorkflow] = {}
 """The compiled workflows, by their registered name — the SAME global
 namespace the D1 definition registry keys (one name, one graph; the
 compile is deterministic, a re-record of the same name is idempotent by
@@ -592,23 +592,13 @@ def iter_imported_apps() -> list[object]:
     return list(_apps)
 
 
-def _compiled_body_map(compiled: object) -> dict[str, object] | None:
-    """The compiled graph's step bodies by node key, or ``None`` when the
-    object is not a compiled graph (the compiled cache is typed ``object``).
-    This is the map the D1 registry's ``register()`` compares; the terminal
-    wiring is not on it."""
-    nodes = getattr(compiled, "nodes", None)
-    if not isinstance(nodes, dict):
-        return None
-    bodies: dict[str, object] = {}
-    for key, node in cast("dict[str, object]", nodes).items():
-        body = getattr(node, "body", None)
-        if body is not None:
-            bodies[key] = body
-    return bodies
+def _compiled_body_map(compiled: CompiledWorkflow) -> dict[str, object]:
+    """The compiled graph's step bodies by node key. This is the map the D1
+    registry's ``register()`` compares; the terminal wiring is not on it."""
+    return {key: node.body for key, node in compiled.nodes.items() if node.body is not None}
 
 
-def record_compiled(name: str, compiled: object) -> None:
+def record_compiled(name: str, compiled: CompiledWorkflow) -> None:
     """Record a compiled workflow under its registered name (the app's
     ``get`` calls this — the door's compiled lookup answers from here).
 
@@ -637,12 +627,8 @@ def record_compiled(name: str, compiled: object) -> None:
     existing = _compiled.get(name)
     if existing is not None and existing is not compiled:
         existing_bodies = _compiled_body_map(existing)
-        terminal_changed = getattr(existing, "terminal", None) != getattr(
-            compiled, "terminal", None
-        )
-        run_reservations_changed = getattr(existing, "run_reservations", ()) != getattr(
-            compiled, "run_reservations", ()
-        )
+        terminal_changed = existing.terminal != compiled.terminal
+        run_reservations_changed = existing.run_reservations != compiled.run_reservations
         producer_policy_changed = any(
             getattr(existing, field, None) != getattr(compiled, field, None)
             for field in (
@@ -654,10 +640,8 @@ def record_compiled(name: str, compiled: object) -> None:
                 "max_in_flight",
             )
         )
-        if (
-            existing_bodies is not None
-            and existing_bodies == _compiled_body_map(compiled)
-            and (terminal_changed or run_reservations_changed or producer_policy_changed)
+        if existing_bodies == _compiled_body_map(compiled) and (
+            terminal_changed or run_reservations_changed or producer_policy_changed
         ):
             changed = (
                 "terminal wiring"
@@ -674,7 +658,7 @@ def record_compiled(name: str, compiled: object) -> None:
     _compiled[name] = compiled
 
 
-def get_compiled_workflow(name: str) -> object:
+def get_compiled_workflow(name: str) -> CompiledWorkflow:
     """The compiled workflow registered under *name* (the door's D1
     face). ``KeyError`` = not compiled in this process."""
     return _compiled[name]
@@ -1079,7 +1063,7 @@ def _iter_live_recorded_workflows() -> Iterator[tuple[str, str, CompiledWorkflow
                 compiled = get_compiled_workflow(name)
             except KeyError:
                 compiled = None
-            yield app_face, name, compiled if isinstance(compiled, CompiledWorkflow) else None
+            yield app_face, name, compiled
 
 
 def workflow_deps_factory_count() -> int:
@@ -1424,11 +1408,7 @@ def _runner_for(
         pool,
         schema,
         worker_id=worker_id,
-        deps=(
-            compiled.deps
-            if isinstance(compiled, CompiledWorkflow) and deps_resolution is None
-            else None
-        ),
+        deps=(compiled.deps if deps_resolution is None else None),
         deps_resolution=deps_resolution,
         # the worker settings' value, threaded from the dispatch loop's deps.
         # Process-stable (the settings load once at boot), and part of the
@@ -2010,7 +1990,7 @@ async def execute_flow_job(
     # (``teardown_worker_workflow_state`` ← ``_bootstrap._main``'s exit stack).
     # A static ``deps=`` app has nothing to prepare: the instance rides the
     # compile into the runner.
-    binding = compiled.deps_factory if isinstance(compiled, CompiledWorkflow) else None
+    binding = compiled.deps_factory
     deps_resolution = (
         prepare_worker_deps(binding, workflow=workflow_name, worker_id=worker_id)
         if binding is not None

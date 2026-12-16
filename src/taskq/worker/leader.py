@@ -2369,6 +2369,13 @@ class MaintenanceLeader:
             # exists to prevent, reachable without any help from the
             # transport.
             iteration_end = asyncio.get_running_loop().time() + tick_deadline + unwind_bound
+            # The instant the tick's own scope below expires, on the loop
+            # clock just read: the factory-grant arithmetic inside tick_cron
+            # is sized from THIS instant, not from the tick's entry, so time
+            # this iteration already spent (the deferred repair) shrinks the
+            # grant instead of letting an inner factory deadline outlive the
+            # scope that is counting it down.
+            tick_deadline_at = iteration_end - unwind_bound
             fired: int | None = None
             # Whether the managed transaction's body was reached: entered
             # means ``__aexit__`` runs on unwind and sends ROLLBACK, so the
@@ -2523,7 +2530,7 @@ class MaintenanceLeader:
                         if self._deps.leader_term is not None
                         else None
                     )
-                    async with asyncio.timeout_at(iteration_end - unwind_bound):
+                    async with asyncio.timeout_at(tick_deadline_at):
                         async with conn.transaction():
                             tx_entered = True
                             fired = await tick_cron(
@@ -2534,6 +2541,9 @@ class MaintenanceLeader:
                                 self._worker_id,
                                 limit=self._deps.settings.cron_tick_limit,
                                 actor_policies=self._actor_policies,
+                                # The same instant this scope expires, so a
+                                # factory wait can never be granted past it.
+                                tick_deadline_at=tick_deadline_at,
                                 is_leader=lambda elected_at=tick_elected_at: (
                                     self._deps.leading()
                                     and (

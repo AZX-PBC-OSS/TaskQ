@@ -113,6 +113,7 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         SpawnDepthExceededError,
         SpawnKeyReservedError,
         SpawnResultModelError,
+        SpawnTargetNotAWorkflowError,
     )
     from taskq.workflows._emit import (
         EmitCapacityCorruptionError,
@@ -134,10 +135,15 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         WorkflowResultDetailUnavailableError,
         _RouteForkMissingError,  # pyright: ignore[reportPrivateUsage]  # Why: the fail-closed guard's own refusal is deterministic by construction; its home is the runner's error module.
     )
+    from taskq.workflows.api._validate import WorkflowValidationError
     from taskq.workflows.chain import (
         _EngineRouterNotTotal,  # pyright: ignore[reportPrivateUsage]  # Why: only the engine's own route throws are deterministic; the public class stays caller-classified.
     )
-    from taskq.workflows.definitions import FanInBoundExceededError
+    from taskq.workflows.definitions import (
+        DuplicateStepBodyError,
+        DuplicateWorkflowError,
+        FanInBoundExceededError,
+    )
 
     return (
         ProgressRefusedError,
@@ -147,6 +153,9 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         MapIndexExhaustedError,
         MapIndexSchemaError,
         FanInBoundExceededError,
+        DuplicateStepBodyError,  # compile-time body collision (e.g. symbol spawn registering conflicting loop escalations): retrying in-process cannot resolve it.
+        DuplicateWorkflowError,  # compile-time conflict (e.g. symbol spawn against a same-named graph): retrying in-process cannot resolve it.
+        WorkflowValidationError,  # invalid child graph on symbol spawn: retrying in-process cannot repair authoring validation errors.
         _EngineRouterNotTotal,
         _RouteForkMissingError,
         ReservedTimerNamespaceError,
@@ -156,6 +165,7 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
         SpawnResultModelError,  # never plain TypeError: every body TypeError would turn terminal.
         ChildResultContractError,  # the join's decode refusal (the declared result= model cannot read the child's row).
         ChildWorkflowNoTerminalError,  # never plain ChildWorkflowUnknownError: the unregistered-NAME refusal keeps its rolling-deploy retry tolerance.
+        SpawnTargetNotAWorkflowError,  # a symbol-less callable never becomes a workflow; same split from the base as above.
         ClaimEpochMissingError,
         VanishedNodeError,
         DuplicateSubstepError,
