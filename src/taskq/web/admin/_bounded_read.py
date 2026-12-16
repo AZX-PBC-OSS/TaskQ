@@ -1,8 +1,9 @@
-"""The admin's bounded read contract: one short read-only transaction per statement.
+"""The admin's bounded-read helper: one short read-only transaction per statement.
 
-Every operational admin page reads Postgres through a
+The high-traffic operational admin surfaces (fleet, insights, queues overview,
+history, and jobs) read Postgres through :func:`bounded_reads` over a
 :class:`~taskq.web._pool.BoundedPool` checkout, and two independent bounds keep
-that read inside the constitution's budget:
+each read sequence inside budget:
 
 * **One statement, one transaction.** Each read opens its own ``READ ONLY``
   transaction preceded by a transaction-local ``statement_timeout`` set through
@@ -15,11 +16,11 @@ that read inside the constitution's budget:
 * **One aggregate deadline per read sequence.** :func:`bounded_reads` wraps all
   of one page's reads in a single ``asyncio.timeout``, so several near-limit
   statements - or a wedged socket - cannot pin one of the admin pool's
-  connections past one tight wall-clock budget. A deadline that fires is logged
-  with the operation and the facts it was reading, then re-raised as
-  ``TimeoutError`` with its cause attached; a ``QueryCanceledError`` from a
-  statement bound travels the same way. The admin error boundary maps both to
-  its 503 timeout surface, while ordinary SQL errors stay 500s.
+  connections past one tight wall-clock budget. Both an expired aggregate
+  deadline (``TimeoutError`` with its cause attached) and a statement timeout
+  (``QueryCanceledError``) carry structured :class:`BoundedReadContext` for the
+  admin error boundary to log once with request path and operation context
+  while mapping both to its 503 timeout surface; ordinary SQL errors stay 500s.
 
 Both call styles the admin routes use are first class on :class:`BoundedReader`:
 :meth:`~BoundedReader.read` runs an ``async def fetch(conn, **kwargs)`` helper
@@ -33,19 +34,25 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from functools import partial
-from typing import TYPE_CHECKING, Any, Concatenate
+from typing import TYPE_CHECKING, Any, Concatenate, Literal
 
-from taskq.obs import get_logger
+import asyncpg
+
 from taskq.web._pool import BoundedPool
 
 if TYPE_CHECKING:
-    import asyncpg
     from asyncpg.pool import PoolConnectionProxy
 
-__all__ = ["PAGE_READ_DEADLINE_S", "SINGLE_READ_DEADLINE_S", "BoundedReader", "bounded_reads"]
-
-logger = get_logger(__name__)
+__all__ = [
+    "PAGE_READ_DEADLINE_S",
+    "SINGLE_READ_DEADLINE_S",
+    "BoundedReadContext",
+    "BoundedReader",
+    "bounded_read_context",
+    "bounded_reads",
+]
 
 #: One statement's bound inside its own read-only transaction. The reads are
 #: exact and LIMIT/window-bounded, so what this catches is a plan that went
@@ -53,10 +60,11 @@ logger = get_logger(__name__)
 #: a backlog that needs draining in batches.
 _STATEMENT_TIMEOUT: str = "2000ms"
 
-#: Aggregate deadline across one page's whole read sequence. Sized for several
-#: sequential statements at their individual 2 s bound, so a wedged connection
-#: cannot hold a pooled checkout indefinitely. An endpoint whose sequence is a
-#: single statement passes :data:`SINGLE_READ_DEADLINE_S` instead.
+#: Aggregate deadline across one page's whole read sequence. Intentionally
+#: tighter than the sum of every statement's 2 s bound, so several slow
+#: statements or a wedged connection cannot hold a pooled checkout past one
+#: wall-clock budget. An endpoint whose sequence is a single statement passes
+#: :data:`SINGLE_READ_DEADLINE_S` instead.
 PAGE_READ_DEADLINE_S: float = 6.0
 
 #: Aggregate deadline for an endpoint whose read sequence is a single statement.
@@ -65,6 +73,37 @@ PAGE_READ_DEADLINE_S: float = 6.0
 SINGLE_READ_DEADLINE_S: float = 2.5
 
 _SET_STATEMENT_TIMEOUT: str = "SELECT set_config('statement_timeout', $1, true)"
+_READ_CONTEXT_ATTR: str = "_taskq_bounded_read_context"
+
+type BoundedReadTimeoutKind = Literal["statement", "deadline"]
+
+
+@dataclass(frozen=True, slots=True)
+class BoundedReadContext:
+    """Operation context carried on a timed-out bounded-read exception."""
+
+    operation: str
+    timeout_kind: BoundedReadTimeoutKind
+    deadline_s: float
+    context: Mapping[str, object]
+
+    def log_fields(self) -> dict[str, object]:
+        """Structured fields for the admin timeout boundary warning."""
+        fields: dict[str, object] = dict(self.context)
+        fields["operation"] = self.operation
+        fields["timeout_kind"] = self.timeout_kind
+        fields["deadline_s"] = self.deadline_s
+        return fields
+
+
+def bounded_read_context(exc: BaseException) -> BoundedReadContext | None:
+    """Return the :class:`BoundedReadContext` attached to *exc*, if any."""
+    ctx: object = getattr(exc, _READ_CONTEXT_ATTR, None)
+    return ctx if isinstance(ctx, BoundedReadContext) else None
+
+
+def _attach_read_context(exc: BaseException, ctx: BoundedReadContext) -> None:
+    setattr(exc, _READ_CONTEXT_ATTR, ctx)
 
 
 class BoundedReader:
@@ -141,21 +180,36 @@ async def bounded_reads(
         try:
             async with deadline:
                 yield BoundedReader(conn=conn)
+        except asyncpg.exceptions.QueryCanceledError as exc:
+            _attach_read_context(
+                exc,
+                BoundedReadContext(
+                    operation=operation,
+                    timeout_kind="statement",
+                    deadline_s=deadline_s,
+                    context=dict(context),
+                ),
+            )
+            raise
         except TimeoutError as exc:
             if not deadline.expired():
                 # A TimeoutError the read raised itself: the aggregate budget is
                 # not what ended it, so it travels unchanged and its own message
                 # stays the one the operator reads.
                 raise
-            logger.warning(
-                "admin-read-timeout",
-                operation=operation,
-                deadline_s=deadline_s,
-                **context,
-            )
-            raise TimeoutError(
+            overrun = TimeoutError(
                 f"{operation} read sequence exceeded its {deadline_s:g}s deadline{_facts(context)}"
-            ) from exc
+            )
+            _attach_read_context(
+                overrun,
+                BoundedReadContext(
+                    operation=operation,
+                    timeout_kind="deadline",
+                    deadline_s=deadline_s,
+                    context=dict(context),
+                ),
+            )
+            raise overrun from exc
 
 
 def _facts(context: Mapping[str, object]) -> str:

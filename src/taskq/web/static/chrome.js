@@ -68,8 +68,13 @@
         return document.getElementById(DEGRADED_ID);
     }
 
-    function refreshFailureMessage(status) {
-        var answered = status ? "the server answered " + status : "the server did not answer";
+    function refreshFailureMessage(eventType, status) {
+        var answered;
+        if (eventType === "htmx:timeout") {
+            answered = "the request timed out";
+        } else {
+            answered = status ? "the server answered " + status : "the server did not answer";
+        }
         return (
             "Refresh failed: " + answered +
             ". The data shown here is from the last successful refresh."
@@ -81,7 +86,7 @@
         if (!main) return;
         var detail = event && event.detail;
         var xhr = detail && detail.xhr;
-        var message = refreshFailureMessage(xhr && xhr.status);
+        var message = refreshFailureMessage(event && event.type, xhr && xhr.status);
         var notice = degradedNotice();
         if (notice) {
             // The same failure repeating must not re-announce itself, so only
@@ -105,13 +110,14 @@
         if (notice && notice.parentNode) notice.parentNode.removeChild(notice);
     }
 
-    // The two ways an htmx request fails without a body to swap: an answer the
-    // server refused (4xx/5xx) and no answer at all. No admin page configures
-    // an htmx request timeout, so there is no third event to watch. The jobs
-    // page's fetch poll reports its successful swaps separately because they
-    // do not pass through htmx's event lifecycle.
+    // The three ways an htmx request fails without a body to swap: an answer
+    // the server refused (4xx/5xx), a transport error with no answer, and the
+    // client request timeout configured in _base.html's htmx-config meta. The
+    // jobs page's fetch poll reports its successful swaps separately because
+    // they do not pass through htmx's event lifecycle.
     document.addEventListener("htmx:responseError", reportRefreshFailure);
     document.addEventListener("htmx:sendError", reportRefreshFailure);
+    document.addEventListener("htmx:timeout", reportRefreshFailure);
     document.addEventListener("htmx:afterSwap", clearRefreshFailure);
     document.addEventListener("taskq:refreshSuccess", clearRefreshFailure);
 

@@ -43,6 +43,9 @@ from taskq.web._pool import BoundedPool
 from taskq.web._settings import resolve_router_settings
 from taskq.web.admin import _static
 from taskq.web.admin._auth_redirect import AuthRedirects, request_route_path
+from taskq.web.admin._bounded_read import (
+    _SET_STATEMENT_TIMEOUT,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the admin's shared transaction-local statement_timeout setup SQL.
+)
 from taskq.web.admin._constants import (
     BADGE_CHIP_BASE,
     STATUS_CHIP_CLASSES,
@@ -122,6 +125,8 @@ class GZipStaticOnly(_GZipMiddleware):
 # renders the answer itself, not through this filter.
 
 _CLOCK_OFFSET_TTL: float = 30.0
+_CLOCK_PROBE_STATEMENT_TIMEOUT: str = "1000ms"
+_CLOCK_PROBE_DEADLINE_S: float = 1.5
 
 
 def _app_now() -> datetime:
@@ -147,9 +152,13 @@ async def refresh_db_clock_offset(offset: _DbClockOffset, pool: BoundedPool) -> 
 
     The offset belongs to one admin app, so an app whose probe fails keeps its
     own previous measurement and its own back-off: another app mounted in the
-    same process keeps rendering its ages from its own probe. A failed probe is
-    logged, once per back-off window, as ``admin-clock-offset-probe-failed``: a
-    clock probe must never take down a page, and a slightly stale offset is
+    same process keeps rendering its ages from its own probe. The probe runs
+    inside a short ``READ ONLY`` transaction with a transaction-local
+    ``statement_timeout`` and an outer ``asyncio.timeout`` deadline, and claims
+    the back-off window before awaiting Postgres so concurrent requests cannot
+    stampede pool slots while a probe is stalled. A failed or timed-out probe
+    is logged, once per back-off window, as ``admin-clock-offset-probe-failed``:
+    a clock probe must never take down a page, and a slightly stale offset is
     still far closer to the truth than ignoring skew entirely - but every
     relative age on every page renders against it, so a probe that keeps
     failing has to be visible rather than silently ageing what the operator
@@ -158,15 +167,24 @@ async def refresh_db_clock_offset(offset: _DbClockOffset, pool: BoundedPool) -> 
     now = time.monotonic()
     if now < offset.expires_at:
         return
+    # Advance the expiry before awaiting the database so concurrent requests
+    # arriving while a probe is slow or stalled reuse the previous offset
+    # instead of piling onto pool checkouts.
+    offset.expires_at = now + _CLOCK_OFFSET_TTL
     try:
         before = _app_now()
-        async with pool.acquire() as conn:
+        async with (
+            pool.acquire() as conn,
+            asyncio.timeout(_CLOCK_PROBE_DEADLINE_S),
+            conn.transaction(readonly=True),
+        ):
+            await conn.execute(_SET_STATEMENT_TIMEOUT, _CLOCK_PROBE_STATEMENT_TIMEOUT)
             db_now: datetime = await conn.fetchval("SELECT clock_timestamp()")
         after = _app_now()
     except Exception as exc:
         # Back off for a full TTL rather than probing on every request; the
         # back-off is also what bounds this warning to one per window.
-        offset.expires_at = now + _CLOCK_OFFSET_TTL
+        offset.expires_at = time.monotonic() + _CLOCK_OFFSET_TTL
         logger.warning(
             "admin-clock-offset-probe-failed",
             error_type=type(exc).__name__,
@@ -182,7 +200,7 @@ async def refresh_db_clock_offset(offset: _DbClockOffset, pool: BoundedPool) -> 
     # measurement honest over a slow link.
     app_now = before + (after - before) / 2
     offset.seconds = (db_now - app_now).total_seconds()
-    offset.expires_at = now + _CLOCK_OFFSET_TTL
+    offset.expires_at = time.monotonic() + _CLOCK_OFFSET_TTL
 
 
 def _db_now(offset: _DbClockOffset) -> datetime:

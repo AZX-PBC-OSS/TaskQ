@@ -76,8 +76,9 @@
     {# HTMX injects an inline <style> for its indicators on DOMContentLoaded
        by default, which a strict host style-src 'self' blocks. No admin page
        renders an htmx-indicator element, so runtime style injection is turned
-       off here. #}
-    <meta name="htmx-config" content='{"includeIndicatorStyles": false}'>
+       off here. The 15 s request timeout sits above the server's bounded-read
+       503 budget while still surfacing stalled polls via htmx:timeout. #}
+    <meta name="htmx-config" content='{"includeIndicatorStyles": false, "timeout": 15000}'>
     <script src="{{ base_path }}/static/htmx.min.js"></script>
     {% block head %}{% endblock %}
 </head>

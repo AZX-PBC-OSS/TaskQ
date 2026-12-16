@@ -27,6 +27,7 @@ from taskq.web.admin._constants import (
     _ALL_STATUSES,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     _FETCH_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
     _PAGE_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: shared constants published by the admin constants module; private prefix scopes them within the admin package.
+    _TERMINAL_STATUSES,  # pyright: ignore[reportPrivateUsage]  # Why: shared terminal status set used to describe the default /history scope.
     parse_cursor_timestamp,
     parse_job_statuses,
     parse_text_filter,
@@ -396,6 +397,19 @@ def _compute_success_rate(summary: dict[str, int]) -> float | None:
     return round(summary.get("succeeded", 0) / terminal * 100, 1)
 
 
+def _history_scope_label(statuses: Iterable[str]) -> str:
+    """Header subtitle matching the statuses this query actually reads."""
+    selected = frozenset(statuses)
+    if selected == _ALL_STATUSES:
+        return "Live and archived jobs in all statuses, newest first"
+    if selected == _TERMINAL_STATUSES:
+        return (
+            "Terminal live and archived jobs by default "
+            "(filter status for active jobs), newest first"
+        )
+    return "Filtered live and archived jobs, newest first"
+
+
 async def _load_error_class_facet(
     reads: BoundedReader,
     memo: _ErrorClassFacetMemo,
@@ -609,6 +623,7 @@ def register(router: APIRouter) -> None:
             jobs=jobs,
             statuses=statuses,
             all_statuses=sorted(_ALL_STATUSES),
+            scope_label=_history_scope_label(statuses),
             actor_filter=actor,
             queue_filter=queue,
             error_class_filter=error_class,

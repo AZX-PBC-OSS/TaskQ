@@ -29,7 +29,7 @@ import os
 import re
 import shutil
 import subprocess
-from collections.abc import AsyncGenerator, Callable, Generator
+from collections.abc import AsyncGenerator, Callable, Generator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -677,18 +677,23 @@ async def count_granted_access_exclusive_locks(
     return int(count)
 
 
-async def refresh_insights_live_workers(pool: asyncpg.Pool, schema: str) -> None:
-    """Heartbeat the insights fixtures' live workers, not their stale control.
+async def refresh_insights_live_workers(
+    pool: asyncpg.Pool,
+    schema: str,
+    worker_ids: Sequence[UUID],
+) -> None:
+    """Heartbeat the insights fixtures' live workers by explicit ID.
 
-    Live workers are seeded five seconds before the module starts, while the
-    deliberately stale worker's heartbeat is fifty minutes after its start.
-    Re-heartbeating at each test's arrange phase keeps the 30-second liveness
-    verdict independent of module runtime and test order.
+    Carrying the seeded live worker IDs directly leaves any deliberately stale
+    control worker untouched without depending on seed-timestamp heuristics.
     """
+    if not worker_ids:
+        return
     async with pool.acquire() as conn:
         await conn.execute(
-            f'UPDATE "{schema}".workers SET last_seen_at = clock_timestamp() '  # noqa: S608  # Why: fixture-owned schema identifier.
-            "WHERE last_seen_at > started_at + interval '59 minutes'"
+            f'UPDATE "{schema}".workers SET last_seen_at = clock_timestamp() '  # noqa: S608  # Why: fixture-owned schema identifier; worker IDs are $1-bound.
+            "WHERE id = ANY($1::uuid[])",
+            list(worker_ids),
         )
 
 

@@ -2274,11 +2274,15 @@ async def test_a_lock_canceled_read_answers_503_and_leaves_no_bound_behind(
                 "the direct HTML navigation must render the branded timeout page"
             )
             timeout_logs = [e for e in captured if e.get("event") == "admin-postgres-timeout"]
-            assert [e.get("error_type") for e in timeout_logs] == ["QueryCanceledError"], (
+            assert len(timeout_logs) == 1, captured
+            assert timeout_logs[0]["error_type"] == "QueryCanceledError", (
                 "the lock must be ended by Postgres's statement timeout, not the "
                 "application's later aggregate deadline"
             )
-            assert not [e for e in captured if e.get("event") == "admin-read-timeout"]
+            assert timeout_logs[0]["path"] == "/queues"
+            assert timeout_logs[0]["operation"] == "queues-overview"
+            assert timeout_logs[0]["timeout_kind"] == "statement"
+            assert timeout_logs[0]["schema"] == schema
             granted = await count_granted_access_exclusive_locks(locker, f'"{schema}".jobs')
             assert granted == 1, (
                 "only the locker may hold jobs ACCESS EXCLUSIVE when the timeout 503 is answered"
@@ -2329,15 +2333,92 @@ async def test_an_outer_deadline_overrun_answers_503_and_the_next_request_recove
     assert response.json() == {"detail": "postgres_timeout"}, (
         "the overrun must be classified as a timeout, not a connectivity outage"
     )
-    deadline_logs = [e for e in captured if e.get("event") == "admin-read-timeout"]
-    assert len(deadline_logs) == 1
-    assert deadline_logs[0]["operation"] == "queues-overview"
-    assert deadline_logs[0]["deadline_s"] == 0.0
-    assert deadline_logs[0]["schema"] == schema
+    timeout_logs = [e for e in captured if e.get("event") == "admin-postgres-timeout"]
+    assert len(timeout_logs) == 1
+    assert timeout_logs[0]["error_type"] == "TimeoutError"
+    assert timeout_logs[0]["path"] == "/queues"
+    assert timeout_logs[0]["operation"] == "queues-overview"
+    assert timeout_logs[0]["timeout_kind"] == "deadline"
+    assert timeout_logs[0]["deadline_s"] == 0.0
+    assert timeout_logs[0]["schema"] == schema
 
     monkeypatch.setattr(queues_module, "PAGE_READ_DEADLINE_S", original_deadline)
     html = await _render_queues_page(module_pg_pool, schema)
     assert "default" in html, "the next request must read normally once the deadline is sane"
+
+
+@pytest.mark.integration
+async def test_a_deadline_fired_inside_a_running_statement_answers_the_timeout_surface(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An aggregate deadline expiring mid-statement answers the timeout 503,
+    logs the operation once with request path, and leaves the pooled connection
+    rollback-clean and reusable."""
+    import taskq.web.admin.queues as queues_module
+
+    schema = module_pg_schema.schema_name
+    await _seed_pending_job(clean_pg_conn, schema, queue="default")
+    # One physical session makes the post-timeout checks exact: a larger pool
+    # could answer them through a connection the request never used.
+    pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
+    try:
+        async with pool.acquire() as conn:
+            session_bound = await conn.fetchval("SHOW statement_timeout")
+
+        monkeypatch.setattr(queues_module, "PAGE_READ_DEADLINE_S", 0.4)
+        locker = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            await locker.execute("BEGIN")
+            await locker.execute(f'LOCK TABLE "{schema}".jobs IN ACCESS EXCLUSIVE MODE')
+
+            with structlog.testing.capture_logs() as captured:
+                async with admin_client(admin_app(pool, schema)) as client:
+                    response = await client.get(
+                        "/queues", headers={"accept": "text/html,application/xhtml+xml"}
+                    )
+        finally:
+            await locker.execute("ROLLBACK")
+            await locker.close()
+
+        assert response.status_code == 503, (
+            "a deadline fired mid-statement must answer the timeout 503, not the "
+            f"unavailable one and not a render: {response.status_code}"
+        )
+        assert response.headers["retry-after"] == "5"
+        assert "The database query timed out" in response.text
+        timeout_logs = [e for e in captured if e.get("event") == "admin-postgres-timeout"]
+        assert len(timeout_logs) == 1, captured
+        assert timeout_logs[0]["error_type"] == "TimeoutError"
+        assert timeout_logs[0]["path"] == "/queues"
+        assert timeout_logs[0]["operation"] == "queues-overview"
+        assert timeout_logs[0]["timeout_kind"] == "deadline"
+        assert timeout_logs[0]["schema"] == schema
+
+        async with pool.acquire() as conn:
+            assert await conn.fetchval("SHOW statement_timeout") == session_bound, (
+                "the cancelled read must leave no session-wide statement_timeout behind"
+            )
+            assert (
+                await conn.fetchval(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() "
+                    "AND state LIKE 'idle in transaction%' AND pid <> pg_backend_pid()"
+                )
+                == 0
+            ), "the cancelled read must not leave a transaction open on the pooled connection"
+            assert await conn.fetchval("SELECT 1") == 1
+
+        async with admin_client(admin_app(pool, schema)) as client:
+            recovered = await client.get("/queues")
+        assert recovered.status_code == 200, (
+            "the next request must read normally on the same pooled connection: "
+            + recovered.text[:400]
+        )
+        assert "default" in recovered.text
+    finally:
+        await pool.close()
 
 
 @pytest.mark.integration
@@ -2371,8 +2452,11 @@ async def test_orphan_banner_at_200_queues_lists_all_without_a_notice(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """At exactly the orphan cap every orphaned queue is named and no
-    truncation notice renders: the page must not cry wolf."""
+    """At exactly the orphan cap every orphaned queue is named, every rendered
+    row carries its orphan pending badge, and no truncation notice renders."""
+    from taskq.web.admin.queues import _ORPHAN_QUEUES_LIMIT, _QUEUE_ROW_CAP
+
+    assert _ORPHAN_QUEUES_LIMIT == _QUEUE_ROW_CAP
     schema = module_pg_schema.schema_name
     names = await _seed_orphan_queues(clean_pg_conn, schema, 200)
 
@@ -2380,6 +2464,9 @@ async def test_orphan_banner_at_200_queues_lists_all_without_a_notice(
 
     banner_names = _orphan_banner_names(html)
     assert banner_names == sorted(names), "the banner must name every orphaned queue, in name order"
+    assert html.count('title="No alive worker"') == 200, (
+        "every rendered orphan row must carry its Pending orphan badge"
+    )
     assert _orphan_notice() not in html, "200 orphans fit: no truncation notice"
 
 
@@ -2390,7 +2477,8 @@ async def test_orphan_banner_at_201_queues_truncates_to_200_with_a_notice(
     module_pg_schema: ModulePgSchema,
 ) -> None:
     """One orphan past the cap: the banner names the first 200 in name
-    order and says so, never showing a partial list as complete."""
+    order and says so, and every one of the 200 rendered rows carries its
+    orphan badge without dropping any rendered row."""
     schema = module_pg_schema.schema_name
     names = await _seed_orphan_queues(clean_pg_conn, schema, 201)
 
@@ -2399,5 +2487,8 @@ async def test_orphan_banner_at_201_queues_truncates_to_200_with_a_notice(
     banner_names = _orphan_banner_names(html)
     assert banner_names == sorted(names)[:200], (
         "the banner must name the first 200 orphans in name order, and only those"
+    )
+    assert html.count('title="No alive worker"') == 200, (
+        "every rendered orphan row must carry its Pending orphan badge alongside the banner"
     )
     assert _orphan_notice() in html, "a truncated orphan list must say it is truncated"

@@ -28,7 +28,7 @@
 <div class="space-y-4">
     <div class="flex items-center justify-between">
         <h2 class="text-xl font-semibold tracking-tight">Job History</h2>
-        <span class="text-xs text-slate-500 dark:text-slate-400">Live and archived jobs in every status, newest first</span>
+        <span class="text-xs text-slate-500 dark:text-slate-400">{{ scope_label | default("Terminal live and archived jobs by default (filter status for active jobs), newest first") }}</span>
     </div>
 
     {# Summary metrics. Above the recent-window size these cards describe the

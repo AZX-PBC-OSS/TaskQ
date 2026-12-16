@@ -908,16 +908,16 @@ def test_an_aggregate_snapshot_deadline_returns_503_without_caching(
     assert timed_out.headers["retry-after"] == "5"
     assert timed_out.json() == {"detail": "postgres_timeout"}
 
-    snapshot_logs = [e for e in structlog_capture if e.get("event") == "admin-read-timeout"]
-    assert len(snapshot_logs) == 1
-    assert snapshot_logs[0]["operation"] == "fleet-snapshot"
-    assert snapshot_logs[0]["schema"] == _SCHEMA
-    assert snapshot_logs[0]["window"] == "24h"
-    assert snapshot_logs[0]["deadline_s"] == 0.0
     admin_timeout_logs = [
         e for e in structlog_capture if e.get("event") == "admin-postgres-timeout"
     ]
-    assert len(admin_timeout_logs) == 1
+    assert len(admin_timeout_logs) == 1, structlog_capture
+    assert admin_timeout_logs[0]["path"] == "/api/fleet"
+    assert admin_timeout_logs[0]["operation"] == "fleet-snapshot"
+    assert admin_timeout_logs[0]["timeout_kind"] == "deadline"
+    assert admin_timeout_logs[0]["schema"] == _SCHEMA
+    assert admin_timeout_logs[0]["window"] == "24h"
+    assert admin_timeout_logs[0]["deadline_s"] == 0.0
     assert admin_timeout_logs[0]["error_type"] == "TimeoutError"
     assert "0s" in str(admin_timeout_logs[0]["error"])
     assert blocked_pool.releases == 1, "the timed-out read returned its checkout"

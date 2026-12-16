@@ -29,6 +29,7 @@ import re
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from typing import Any
+from uuid import UUID
 
 import asyncpg
 import httpx
@@ -189,7 +190,7 @@ async def _seed_bulk_actors(conn: asyncpg.Connection, schema: str, *, count: int
     )
 
 
-async def _seed_edges_fleet(conn: asyncpg.Connection, schema: str) -> None:
+async def _seed_edges_fleet(conn: asyncpg.Connection, schema: str) -> tuple[UUID, ...]:
     """The utilization verdict's boundary shapes, one queue each.
 
     * ``edge_exact_q``  — 2 due over (cap 2 x 1 worker) = EXACTLY 1.0: the
@@ -210,8 +211,9 @@ async def _seed_edges_fleet(conn: asyncpg.Connection, schema: str) -> None:
     * ``edge_fresh_q``  — the identical shape with a LIVE worker → 75%,
       no badge (the contrast that makes the stale verdict honest).
     """
+    live_workers: list[UUID] = []
     await _seed_config(conn, schema, actor="edge_exact_a", queue="edge_exact_q", max_concurrent=2)
-    await _seed_worker(conn, schema, queues=["edge_exact_q"])
+    live_workers.append(await _seed_worker(conn, schema, queues=["edge_exact_q"]))
     for _ in range(2):
         await _seed_active_job(
             conn,
@@ -223,23 +225,24 @@ async def _seed_edges_fleet(conn: asyncpg.Connection, schema: str) -> None:
         )
 
     await _seed_config(conn, schema, actor="edge_over_a", queue="edge_over_q", max_concurrent=500)
-    await _seed_worker(conn, schema, queues=["edge_over_q"])
-    await _seed_worker(conn, schema, queues=["edge_over_q"])
+    live_workers.append(await _seed_worker(conn, schema, queues=["edge_over_q"]))
+    live_workers.append(await _seed_worker(conn, schema, queues=["edge_over_q"]))
     await _bulk_pending(conn, schema, queue="edge_over_q", actor="edge_over_a", count=1001)
 
     await _seed_config(conn, schema, actor="edge_under_a", queue="edge_under_q", max_concurrent=500)
-    await _seed_worker(conn, schema, queues=["edge_under_q"])
-    await _seed_worker(conn, schema, queues=["edge_under_q"])
+    live_workers.append(await _seed_worker(conn, schema, queues=["edge_under_q"]))
+    live_workers.append(await _seed_worker(conn, schema, queues=["edge_under_q"]))
     await _bulk_pending(conn, schema, queue="edge_under_q", actor="edge_under_a", count=999)
 
-    await _seed_worker(conn, schema, queues=["edge_idle_q"])
+    live_workers.append(await _seed_worker(conn, schema, queues=["edge_idle_q"]))
 
     await _seed_config(conn, schema, actor="edge_orphan_a", queue="edge_orphan_q", max_concurrent=4)
 
     await _seed_config(conn, schema, actor="edge_zero_a", queue="edge_zero_q", max_concurrent=4)
-    await _seed_worker(conn, schema, queues=["edge_zero_q"])
+    live_workers.append(await _seed_worker(conn, schema, queues=["edge_zero_q"]))
 
     await _seed_config(conn, schema, actor="edge_stale_a", queue="edge_stale_q", max_concurrent=4)
+    # Deliberately excluded from live_workers so refresh_insights_live_workers leaves it stale.
     await _seed_worker(conn, schema, queues=["edge_stale_q"], seen_age_s=600.0)
     for _ in range(3):
         await _seed_active_job(
@@ -252,7 +255,7 @@ async def _seed_edges_fleet(conn: asyncpg.Connection, schema: str) -> None:
         )
 
     await _seed_config(conn, schema, actor="edge_fresh_a", queue="edge_fresh_q", max_concurrent=4)
-    await _seed_worker(conn, schema, queues=["edge_fresh_q"])
+    live_workers.append(await _seed_worker(conn, schema, queues=["edge_fresh_q"]))
     for _ in range(3):
         await _seed_active_job(
             conn,
@@ -265,16 +268,17 @@ async def _seed_edges_fleet(conn: asyncpg.Connection, schema: str) -> None:
 
     # The 500-actor render-size stress rides in the same schema.
     await _seed_bulk_actors(conn, schema)
+    return tuple(live_workers)
 
 
-async def _seed_twin_fleet(conn: asyncpg.Connection, schema: str) -> None:
+async def _seed_twin_fleet(conn: asyncpg.Connection, schema: str) -> tuple[UUID, ...]:
     """A deterministic fleet whose every rendered figure is jitter-proof
     (ages sit far from a humanize boundary), seeded IDENTICALLY into both
-    engines — the byte-identical HTML claim's input.  The metacharacter
+    engines - the byte-identical HTML claim's input.  The metacharacter
     names ride here too, so both engines' escaping is also compared."""
     await _seed_config(conn, schema, actor="twin_a", queue="twin_q", max_concurrent=4)
-    await _seed_worker(conn, schema, queues=["twin_q"])
-    await _seed_worker(conn, schema, queues=["twin_q"])
+    w1 = await _seed_worker(conn, schema, queues=["twin_q"])
+    w2 = await _seed_worker(conn, schema, queues=["twin_q"])
     for _ in range(2):
         await _seed_active_job(
             conn,
@@ -306,6 +310,7 @@ async def _seed_twin_fleet(conn: asyncpg.Connection, schema: str) -> None:
     await _seed_terminal_job(
         conn, schema, queue=_XSS_QUEUE, actor=_XSS_ACTOR, wait_s=3.0, finished_age_s=90.0
     )
+    return (w1, w2)
 
 
 # ── The lab: two schemas per mode, one pool each ─────────────────────────
@@ -316,6 +321,7 @@ class _Mounted:
     schema: str
     app: FastAPI
     pool: asyncpg.Pool
+    live_worker_ids: tuple[UUID, ...] = ()
 
 
 @dataclass
@@ -326,12 +332,12 @@ class _Lab:
     ts_twin: _Mounted
 
 
-def _mount(pool: asyncpg.Pool, schema: str) -> _Mounted:
+def _mount(pool: asyncpg.Pool, schema: str, live_worker_ids: tuple[UUID, ...] = ()) -> _Mounted:
     bundle = create_router(pool, schema=schema, base_path="/admin")
     app = FastAPI()
     setup_admin_state(app, bundle)
     app.include_router(bundle.router, prefix="/admin")
-    return _Mounted(schema=schema, app=app, pool=pool)
+    return _Mounted(schema=schema, app=app, pool=pool, live_worker_ids=live_worker_ids)
 
 
 @pytest.fixture(scope="module")
@@ -349,6 +355,7 @@ async def lab(plain_dsn: str, timescale_dsn: str) -> AsyncIterator[_Lab]:
             "ts_twin": f"insights_boundary_ht_twin_{run_tag}",
         }
         pools: dict[str, asyncpg.Pool] = {}
+        live_workers_by_key: dict[str, tuple[UUID, ...]] = {}
         try:
             for dsn_key, dsn in (("plain", plain_dsn), ("ts", timescale_dsn)):
                 setup_conn = await asyncpg.connect(dsn)
@@ -357,11 +364,12 @@ async def lab(plain_dsn: str, timescale_dsn: str) -> AsyncIterator[_Lab]:
                         ("edges", _seed_edges_fleet),
                         ("twin", _seed_twin_fleet),
                     ):
-                        schema = schemas[f"{dsn_key}_{suffix}"]
+                        key = f"{dsn_key}_{suffix}"
+                        schema = schemas[key]
                         await _migrate(setup_conn, schema)
                         seed_conn = await asyncpg.connect(dsn)
                         try:
-                            await seeder(seed_conn, schema)
+                            live_workers_by_key[key] = await seeder(seed_conn, schema)
                         finally:
                             await seed_conn.close()
                 finally:
@@ -371,10 +379,22 @@ async def lab(plain_dsn: str, timescale_dsn: str) -> AsyncIterator[_Lab]:
                         dsn, min_size=1, max_size=4
                     )
             yield _Lab(
-                plain_edges=_mount(pools["plain_edges"], schemas["plain_edges"]),
-                plain_twin=_mount(pools["plain_twin"], schemas["plain_twin"]),
-                ts_edges=_mount(pools["ts_edges"], schemas["ts_edges"]),
-                ts_twin=_mount(pools["ts_twin"], schemas["ts_twin"]),
+                plain_edges=_mount(
+                    pools["plain_edges"],
+                    schemas["plain_edges"],
+                    live_workers_by_key["plain_edges"],
+                ),
+                plain_twin=_mount(
+                    pools["plain_twin"],
+                    schemas["plain_twin"],
+                    live_workers_by_key["plain_twin"],
+                ),
+                ts_edges=_mount(
+                    pools["ts_edges"], schemas["ts_edges"], live_workers_by_key["ts_edges"]
+                ),
+                ts_twin=_mount(
+                    pools["ts_twin"], schemas["ts_twin"], live_workers_by_key["ts_twin"]
+                ),
             )
         finally:
             for pool in pools.values():
@@ -399,7 +419,7 @@ async def matrix(request: pytest.FixtureRequest, lab: _Lab) -> tuple[_Mounted, _
         else (lab.ts_edges, lab.ts_twin)
     )
     for item in mounted:
-        await refresh_insights_live_workers(item.pool, item.schema)
+        await refresh_insights_live_workers(item.pool, item.schema, item.live_worker_ids)
         item.app.state.taskq_fleet_snapshot_memo.invalidate()
     return mounted
 
@@ -758,7 +778,9 @@ async def test_both_engines_render_the_same_page_byte_for_byte(lab: _Lab) -> Non
     window (minus only a per-request token, if one ever appears)."""
     for window in INSIGHTS_WINDOWS:
         for mounted in (lab.plain_twin, lab.ts_twin):
-            await refresh_insights_live_workers(mounted.pool, mounted.schema)
+            await refresh_insights_live_workers(
+                mounted.pool, mounted.schema, mounted.live_worker_ids
+            )
             mounted.app.state.taskq_fleet_snapshot_memo.invalidate()
         plain = await _html(lab.plain_twin, f"/admin/insights?window={window}")
         ts = await _html(lab.ts_twin, f"/admin/insights?window={window}")
@@ -880,7 +902,7 @@ async def test_a_parametrised_page_poll_keeps_its_selections_and_its_transport(
     carry the poll attributes again — the outerHTML self-replacement
     idiom: the transport survives its own swap, tick after tick."""
     schema = lab.plain_twin.schema
-    await refresh_insights_live_workers(lab.plain_twin.pool, schema)
+    await refresh_insights_live_workers(lab.plain_twin.pool, schema, lab.plain_twin.live_worker_ids)
     pool = await asyncpg.create_pool(plain_dsn, min_size=1, max_size=2)
     try:
         bundle = create_router(

@@ -63,6 +63,7 @@ let now = 0;
 let timers = [];
 let nextTimer = 1;
 let pollResolvers = [];
+let pollRejectors = [];
 
 function makeContainer(total, capped) {
     const totalStr = total === null || total === undefined ? null : String(total);
@@ -157,7 +158,9 @@ global.document = {
                     scenario === "focus-on-user-swaps-not-live-poll"
                     || scenario === "stale-poll-after-user-swap"
                     || scenario === "out-of-order-table-polls"
+                    || scenario === "stale-poll-network-error"
                     || scenario === "live-poll-refusal-recovery"
+                    || scenario === "live-poll-client-timeout-recovery"
                     || scenario === "poll-to-empty-container"
                     || scenario === "poll-from-capped-to-exact"
                 )) {
@@ -194,9 +197,11 @@ global.EventSource = class {
     close() { log.push("sse-close"); }
     emit(name, data) { this.handlers[name]({ data: JSON.stringify(data) }); }
 };
-global.setInterval = (fn, ms) => { const id = nextTimer++; timers.push({ id, fn, ms, due: now + ms }); return id; };
+global.setInterval = (fn, ms) => { const id = nextTimer++; timers.push({ id, fn, ms, due: now + ms, repeat: true }); return id; };
 global.clearInterval = (id) => { timers = timers.filter((t) => t.id !== id); };
-global.fetch = (url) => {
+global.setTimeout = (fn, ms) => { const id = nextTimer++; timers.push({ id, fn, ms, due: now + ms, repeat: false }); return id; };
+global.clearTimeout = (id) => { timers = timers.filter((t) => t.id !== id); };
+global.fetch = (url, opts) => {
     log.push("fetch:" + url.split("?")[0]);
     log.push("qs:" + (url.split("?")[1] || ""));
     if (scenario.indexOf("live-poll-401") === 0) {
@@ -242,6 +247,26 @@ global.fetch = (url) => {
         // a proxy refusing it): there is no response to read a status from.
         return Promise.reject(new Error("network down"));
     }
+    if (scenario === "live-poll-client-timeout" || scenario === "live-poll-client-timeout-recovery") {
+        const fetchCount = log.filter((entry) => entry === "fetch:/admin/jobs").length;
+        if (fetchCount === 1) {
+            return new Promise((_resolve, reject) => {
+                if (opts && opts.signal) {
+                    opts.signal.addEventListener("abort", () => {
+                        log.push("fetch-aborted");
+                        const err = new Error("aborted");
+                        err.name = "AbortError";
+                        reject(err);
+                    });
+                }
+            });
+        }
+        return Promise.resolve({
+            status: 200,
+            headers: { get() { return null; } },
+            text: () => Promise.resolve('<div id="job-table-container" tabindex="-1" data-total="9"></div>'),
+        });
+    }
     if (scenario === "poll-to-empty-container" || scenario === "poll-from-capped-to-exact") {
         const total = scenario === "poll-to-empty-container" ? 0 : 37;
         return Promise.resolve({
@@ -275,10 +300,14 @@ global.fetch = (url) => {
     if (
         scenario === "stale-poll-after-user-swap"
         || scenario === "out-of-order-table-polls"
+        || scenario === "stale-poll-network-error"
         || scenario === "stale-live-poll-401"
     ) {
-        const responseTotal = scenario === "out-of-order-table-polls" && pollResolvers.length === 1 ? 7 : 3;
-        return new Promise((resolve) => {
+        const responseTotal = (
+            (scenario === "out-of-order-table-polls" || scenario === "stale-poll-network-error")
+            && pollResolvers.length === 1
+        ) ? 7 : 3;
+        return new Promise((resolve, reject) => {
             pollResolvers.push(() => resolve({
                 status: scenario === "stale-live-poll-401" ? 401 : 200,
                 headers: { get(name) {
@@ -288,6 +317,7 @@ global.fetch = (url) => {
                 } },
                 text: () => Promise.resolve(`<div id="job-table-container" tabindex="-1" data-total="${responseTotal}"></div>`),
             }));
+            pollRejectors.push((err) => reject(err));
         });
     }
     return { then() { return { then() { return { catch() {} }; } }; } };
@@ -340,7 +370,13 @@ function advance(ms) {
     while (true) {
         const due = timers.filter((t) => t.due <= target).sort((a, b) => a.due - b.due)[0];
         if (!due) break;
-        now = due.due; due.due += due.ms; due.fn();
+        now = due.due;
+        if (due.repeat) {
+            due.due += due.ms;
+        } else {
+            timers = timers.filter((t) => t.id !== due.id);
+        }
+        due.fn();
     }
     now = target;
 }
@@ -382,6 +418,12 @@ if (scenario === "capped-total-boot" || scenario === "swap-from-capped-to-uncapp
     jobConfig.totalCount = 1000;
     jobConfig.totalCountCapped = true;
 }
+if (scenario === "capped-total-non-1000") {
+    // A different cap supplied by the server must drive totalDisplay directly.
+    jobConfig.totalRows = 1;
+    jobConfig.totalCount = 250;
+    jobConfig.totalCountCapped = true;
+}
 if (scenario === "exact-total-boot") {
     jobConfig.totalRows = 1;
     jobConfig.totalCount = 1000;
@@ -399,7 +441,7 @@ page.init();
 
 if (scenario === "poll-while-sse-connected") {
     advance(3000);
-} else if (scenario === "capped-total-boot") {
+} else if (scenario === "capped-total-boot" || scenario === "capped-total-non-1000") {
     // The boot state is the report: nothing to drive.
 } else if (scenario === "swap-from-capped-to-uncapped") {
     htmxTableSwap(37);
@@ -536,6 +578,29 @@ if (scenario === "poll-while-sse-connected") {
     // arrives afterwards and must be discarded.
     pollResolvers[1]();
     pollResolvers[0]();
+} else if (scenario === "stale-poll-network-error") {
+    page.refreshTable();
+    page.refreshTable();
+    // The second poll lands a fresh fragment; the older poll then rejects
+    // with a network error and must not raise a stale-data alert.
+    pollResolvers[1]();
+    setImmediate(() => {
+        pollRejectors[0](new Error("network down"));
+        setImmediate(() => setImmediate(finish));
+    });
+} else if (scenario === "live-poll-client-timeout") {
+    page.stopPolling();
+    page.refreshTable();
+    advance(15000);
+} else if (scenario === "live-poll-client-timeout-recovery") {
+    page.stopPolling();
+    page.refreshTable();
+    advance(15000);
+    setImmediate(() => {
+        log.push("after-timeout-pollError:" + page.pollError);
+        page.refreshTable();
+        setImmediate(() => setImmediate(finish));
+    });
 } else if (scenario === "stale-live-poll-401") {
     page.refreshTable();
     const nextLink = makeTableLink("pagination");
@@ -567,8 +632,12 @@ function finish() {
     process.stdout.write(JSON.stringify(log));
 }
 
-if (scenario === "live-poll-refusal-recovery") {
-    // finish() is scheduled after both polls settle above.
+if (
+    scenario === "live-poll-refusal-recovery"
+    || scenario === "stale-poll-network-error"
+    || scenario === "live-poll-client-timeout-recovery"
+) {
+    // finish() is scheduled after the staged promises settle above.
 } else if (
     scenario === "focus-on-user-swaps-not-live-poll"
     || scenario === "stale-poll-after-user-swap"
@@ -582,6 +651,7 @@ if (scenario === "live-poll-refusal-recovery") {
     || scenario === "live-poll-503-timeout"
     || scenario === "live-poll-500-failure"
     || scenario === "live-poll-network-failure"
+    || scenario === "live-poll-client-timeout"
     || scenario.indexOf("live-poll-401") === 0
 ) {
     setImmediate(() => setImmediate(finish));
@@ -650,6 +720,17 @@ def test_a_capped_total_seeds_the_header_as_a_lower_bound() -> None:
     assert "totalCapped:true" in log, log
     assert "rangeText:1\u20131 of 1,000+" in log, log
     assert "announcement:Showing 1\u20131 of 1,000+ results" in log, log
+
+
+@requires_node
+def test_a_capped_total_derives_its_floor_from_the_supplied_count() -> None:
+    """``totalDisplay`` formats the server-supplied ``totalCount`` with a ``+``
+    suffix rather than hardcoding ``1,000+``, so server cap changes stay in sync."""
+    log = _drive("capped-total-non-1000")
+
+    assert "totalCapped:true" in log, log
+    assert "rangeText:1\u20131 of 250+" in log, log
+    assert "announcement:Showing 1\u20131 of 250+ results" in log, log
 
 
 @requires_node
@@ -1203,6 +1284,43 @@ def test_an_unreachable_live_poll_surfaces_a_visible_notice() -> None:
     assert not [entry for entry in log if entry.startswith("table-replaced:")], log
     poll_errors = [entry for entry in log if entry.startswith("pollError:")]
     assert len(poll_errors) == 1 and "could not be reached" in poll_errors[0], log
+
+
+@requires_node
+def test_a_superseded_poll_network_failure_does_not_overwrite_a_newer_table_swap() -> None:
+    """If an older poll fails after a newer poll has already swapped a fresh
+    fragment into the table, the stale rejection must leave ``pollError`` empty
+    and keep the newer fragment installed."""
+    log = _drive("stale-poll-network-error")
+
+    assert "table-replaced:7" in log, log
+    assert "totalCount:7" in log, log
+    assert "pollError:" in log, log
+
+
+@requires_node
+def test_a_stalled_live_poll_aborts_on_timeout_and_surfaces_a_visible_notice() -> None:
+    """A live poll whose fetch hangs indefinitely aborts at the client timeout
+    so a dead proxy or dropped VPN surfaces the stale-data alert."""
+    log = _drive("live-poll-client-timeout")
+
+    assert "fetch-aborted" in log, log
+    assert not [entry for entry in log if entry.startswith("table-replaced:")], log
+    poll_errors = [entry for entry in log if entry.startswith("pollError:")]
+    assert len(poll_errors) == 1 and "timed out" in poll_errors[0], log
+
+
+@requires_node
+def test_a_client_timed_out_live_poll_recovers_on_the_next_refresh() -> None:
+    """After a stalled poll aborts and raises ``pollError``, a subsequent
+    healthy poll installs the fresh fragment and clears the alert."""
+    log = _drive("live-poll-client-timeout-recovery")
+
+    after_timeout = [entry for entry in log if entry.startswith("after-timeout-pollError:")]
+    assert len(after_timeout) == 1 and "timed out" in after_timeout[0], log
+    assert "table-replaced:9" in log, log
+    assert "totalCount:9" in log, log
+    assert "pollError:" in log, log
 
 
 @requires_node

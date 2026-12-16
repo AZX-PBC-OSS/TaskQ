@@ -5,6 +5,29 @@ accepts. Most of them raise nothing, so nothing points you at the call site.
 Audit them explicitly, then check the defaults, the log and metric renames, and
 the recent additions.
 
+## Unreleased
+
+### Admin `/jobs/count` caps at 1,000 and reports `"capped"`
+
+Silent for parsers that read `"count"` as an integer; breaking for thresholds or
+exporters that assumed `"count"` is an unbounded exact total.
+
+`GET /admin/jobs/count` previously ran an unbounded `COUNT(*)` over the filtered
+`jobs` or `jobs_archive` table. It now stops one row past 1,000, clamps `"count"`
+to `1000` when more rows match, and adds an additive boolean `"capped"` field:
+
+- **At or below 1,000 matches:** returns `{"count": <exact>, "capped": false}`.
+- **Above 1,000 matches:** returns `{"count": 1000, "capped": true}`, meaning
+  "at least 1,000 matching jobs" rather than an exact total.
+
+Existing scripts, dashboards, or alerts that compare `"count"` against a
+threshold above 1,000 (for example, alerting when `count > 5000`) will never
+trigger once the filtered set is clamped to `1000`. Update consumers to inspect
+`"capped"` (treat `"capped": true` as `>= 1000`), or monitor backlog depth and
+age from the Prometheus metrics (`taskq_queue_depth` and
+`taskq_jobs_oldest_pending_age_seconds`) instead of scraping the admin UI's
+filtered count route.
+
 ## Job lifecycle changes
 
 ### Terminal outcome writes raise on drift

@@ -22,6 +22,10 @@
     // Up to this many selected statuses render as inline chips; any
     // remainder is counted by the sibling "+N more" badge.
     var MAX_INLINE_CHIPS = 3;
+    // Client-side ceiling on a live-refresh fetch: sits above the server's
+    // bounded-read timeout (so genuine 503 answers arrive intact) while still
+    // surfacing a stale-data notice if a proxy or VPN silently drops packets.
+    var POLL_TIMEOUT_MS = 15000;
 
     // ── The status colors' single client-side source ────────────────────
     // The server renders the maps into the inert #taskq-status-classes JSON
@@ -85,9 +89,9 @@
                 // request exists to race or describe a different filter.
                 totalCount: cfg.totalCount || 0,
                 // Whether totalCount is a lower bound: the server stops
-                // counting at its cap and reports "1,000+" rather than a
-                // figure it did not measure. Seeded from the server render
-                // and re-read from every swapped fragment's
+                // counting at its cap and reports a floor (such as "1,000+")
+                // rather than a figure it did not measure. Seeded from the
+                // server render and re-read from every swapped fragment's
                 // data-total-capped (an absent attribute means an exact
                 // count).
                 totalCountCapped: cfg.totalCountCapped === true,
@@ -151,9 +155,10 @@
                 // about whether the number is a floor. The explicit locale
                 // matches the server's comma grouping under every browser locale.
                 get totalDisplay() {
+                    var formatted = this.totalCount.toLocaleString("en-US");
                     return this.totalCountCapped
-                        ? "1,000+"
-                        : this.totalCount.toLocaleString("en-US");
+                        ? formatted + "+"
+                        : formatted;
                 },
 
                 get rangeText() {
@@ -496,7 +501,26 @@
                         params.set("cursor_id", cursor.id);
                         params.set("cursor_dir", cursor.dir);
                     }
-                    fetch(this.basePath + "/jobs?" + params.toString(), { headers: { "HX-Request": "true" } })
+                    var fetchOptions = { headers: { "HX-Request": "true" } };
+                    var abortController = typeof AbortController === "function"
+                        ? new AbortController()
+                        : null;
+                    var timeoutId = null;
+                    var timedOut = false;
+                    if (abortController) {
+                        fetchOptions.signal = abortController.signal;
+                        timeoutId = setTimeout(function () {
+                            timedOut = true;
+                            abortController.abort();
+                        }, POLL_TIMEOUT_MS);
+                    }
+                    var clearFetchTimeout = function () {
+                        if (timeoutId !== null) {
+                            clearTimeout(timeoutId);
+                            timeoutId = null;
+                        }
+                    };
+                    fetch(this.basePath + "/jobs?" + params.toString(), fetchOptions)
                         .then(function (r) {
                             if (requestSerial !== self.tableRequestSerial) return null;
                             // A live poll cannot complete sign-in itself, and
@@ -542,6 +566,7 @@
                             return r.text();
                         })
                         .then(function (html) {
+                            clearFetchTimeout();
                             if (html === null) return;
                             if (requestSerial !== self.tableRequestSerial) return;
                             // The operator's HTMX swap may have landed while
@@ -571,11 +596,16 @@
                             self.syncPageRows();
                             self.syncTotalFromContainer(el);
                         })
-                        .catch(function () {
-                            // A poll that never reached the server leaves the
-                            // same stale rows a refused one would, so it is
-                            // surfaced rather than swallowed.
+                        .catch(function (err) {
+                            clearFetchTimeout();
+                            // A poll that timed out or never reached the server
+                            // leaves the same stale rows a refused one would,
+                            // so it is surfaced rather than swallowed.
                             if (requestSerial !== self.tableRequestSerial) return;
+                            if (timedOut || (err && err.name === "AbortError")) {
+                                self.pollError = "Live refresh timed out: the admin server did not answer in time. Displayed jobs may be stale; the page retries on the next poll.";
+                                return;
+                            }
                             self.pollError = "Live refresh failed: the admin server could not be reached. Displayed jobs may be stale; the page retries on the next poll.";
                         });
                 },

@@ -720,6 +720,14 @@ def test_a_timed_out_poll_degrades_visibly_and_recovers_on_the_next_tick() -> No
     assert after_network_failure["watchedCell"] == "0 / 0"
     assert "the server did not answer" in after_network_failure["noticeText"]
 
+    assert result["xhrTimeout"] == 15000, (
+        "htmx must apply the client request timeout from _base.html's htmx-config meta"
+    )
+    after_timeout = result["afterTimeout"]
+    assert after_timeout["bodyPresent"] is True
+    assert after_timeout["watchedCell"] == "0 / 0"
+    assert "the request timed out" in after_timeout["noticeText"]
+
     after_swap = result["afterSwap"]
     assert after_swap["noticePresent"] is False, "recovered data removes the stale-data warning"
     assert after_swap["bodyPresent"] is True

@@ -25,6 +25,7 @@ from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Any
+from uuid import UUID
 
 import asyncpg
 import httpx
@@ -126,20 +127,20 @@ async def _migrate(conn: asyncpg.Connection, schema: str) -> None:
 # not a row-scoped one.
 
 
-async def _seed_healthy_fleet(conn: asyncpg.Connection, schema: str) -> None:
+async def _seed_healthy_fleet(conn: asyncpg.Connection, schema: str) -> tuple[UUID, ...]:
     """One balanced queue + one clearing-on-schedule cron schedule.
 
-    * 2 workers on ``healthy_q``, per-actor capacity 4 → effective
-      capacity 8; 2 due pending → utilization 0.25 (no badge).
+    * 2 workers on ``healthy_q``, per-actor capacity 4 -> effective
+      capacity 8; 2 due pending -> utilization 0.25 (no badge).
     * 5 clean terminal jobs + 4 schedule fires, all terminalised inside
-      the window → the drain estimate HAS traffic (eta 2 ÷ (9/3600) =
-      800 s → "13m") and the queue is not overprovisioned (9 ≥ 2).
+      the window -> the drain estimate HAS traffic (eta 2 / (9/3600) =
+      800 s -> "13m") and the queue is not overprovisioned (9 >= 2).
     * The schedule's fires == clearance in the current window and its
-      prior is empty → ``runaway_trending`` false.
+      prior is empty -> ``runaway_trending`` false.
     """
     await _seed_config(conn, schema, actor="healthy_a", queue="healthy_q", max_concurrent=4)
-    await _seed_worker(conn, schema, queues=["healthy_q"])
-    await _seed_worker(conn, schema, queues=["healthy_q"])
+    w1 = await _seed_worker(conn, schema, queues=["healthy_q"])
+    w2 = await _seed_worker(conn, schema, queues=["healthy_q"])
     for _ in range(2):
         await _seed_active_job(
             conn,
@@ -177,28 +178,29 @@ async def _seed_healthy_fleet(conn: asyncpg.Connection, schema: str) -> None:
             finished_age_s=5400.0,
             schedule_id=sid,
         )
+    return (w1, w2)
 
 
-async def _seed_mixed_fleet(conn: asyncpg.Connection, schema: str) -> None:
+async def _seed_mixed_fleet(conn: asyncpg.Connection, schema: str) -> tuple[UUID, ...]:
     """Every pathological shape beside the healthy queue of the same name.
 
-    * ``starve_q``  — due work, no live worker → utilization NULL → the
+    * ``starve_q``  - due work, no live worker -> utilization NULL -> the
       unservable badge.
-    * ``overcap_q`` — 5 due jobs behind capacity 1 x 1 → utilization 5.0 →
+    * ``overcap_q`` - 5 due jobs behind capacity 1 x 1 -> utilization 5.0 ->
       the over-capacity badge.
-    * ``idle_q``    — 2 live workers, zero due depth, zero
-      terminalisations in the window → the idle-fleet badge.
-    * ``quiet_q``   — due depth, no window traffic → the drain section
+    * ``idle_q``    - 2 live workers, zero due depth, zero
+      terminalisations in the window -> the idle-fleet badge.
+    * ``quiet_q``   - due depth, no window traffic -> the drain section
       must say so, never render an eta.
-    * ``runaway_a`` — 6 fires this window (1 cleared) and 3 in the prior
-      hour (0 cleared): fires > cleared in both windows → the runaway
+    * ``runaway_a`` - 6 fires this window (1 cleared) and 3 in the prior
+      hour (0 cleared): fires > cleared in both windows -> the runaway
       badge renders at the 1h window (at the 24h default the prior
-      window is empty, so the verdict is honestly false — pinned too).
+      window is empty, so the verdict is honestly false - pinned too).
     * The healthy queue carries a deferred (snoozed) row and a second
       actor's rows so the wait table's clean/deferred separation and the
       per-actor x queue toggle both have something honest to show.
     """
-    await _seed_healthy_fleet(conn, schema)
+    live_workers: list[UUID] = list(await _seed_healthy_fleet(conn, schema))
 
     # A deferred row: snooze_count > 0 → the deferred segment, wait = final leg only.
     await _seed_terminal_job(
@@ -224,7 +226,7 @@ async def _seed_mixed_fleet(conn: asyncpg.Connection, schema: str) -> None:
         )
 
     await _seed_config(conn, schema, actor="overcap_a", queue="overcap_q", max_concurrent=1)
-    await _seed_worker(conn, schema, queues=["overcap_q"])
+    live_workers.append(await _seed_worker(conn, schema, queues=["overcap_q"]))
     for _ in range(5):
         await _seed_active_job(
             conn,
@@ -235,8 +237,8 @@ async def _seed_mixed_fleet(conn: asyncpg.Connection, schema: str) -> None:
             scheduled_age_s=30.0,
         )
 
-    await _seed_worker(conn, schema, queues=["idle_q"])
-    await _seed_worker(conn, schema, queues=["idle_q"])
+    live_workers.append(await _seed_worker(conn, schema, queues=["idle_q"]))
+    live_workers.append(await _seed_worker(conn, schema, queues=["idle_q"]))
 
     await _seed_config(conn, schema, actor="quiet_a", queue="quiet_q", max_concurrent=4)
     for _ in range(4):
@@ -267,6 +269,7 @@ async def _seed_mixed_fleet(conn: asyncpg.Connection, schema: str) -> None:
             status="pending",
             schedule_id=sid,
         )
+    return tuple(live_workers)
 
 
 # ── The lab: two apps per mode, one pool each ────────────────────────────
@@ -276,6 +279,7 @@ async def _seed_mixed_fleet(conn: asyncpg.Connection, schema: str) -> None:
 class _Mounted:
     schema: str
     app: FastAPI
+    live_worker_ids: tuple[UUID, ...] = ()
 
 
 @dataclass
@@ -286,12 +290,12 @@ class _Lab:
     ts_healthy: _Mounted
 
 
-def _mount(pool: asyncpg.Pool, schema: str) -> _Mounted:
+def _mount(pool: asyncpg.Pool, schema: str, live_worker_ids: tuple[UUID, ...] = ()) -> _Mounted:
     bundle = create_router(pool, schema=schema, base_path="/admin")
     app = FastAPI()
     setup_admin_state(app, bundle)
     app.include_router(bundle.router, prefix="/admin")
-    return _Mounted(schema=schema, app=app)
+    return _Mounted(schema=schema, app=app, live_worker_ids=live_worker_ids)
 
 
 @pytest.fixture(scope="module")
@@ -314,17 +318,19 @@ async def lab(plain_dsn: str, timescale_dsn: str) -> AsyncIterator[_Lab]:
             "ts_healthy": f"insdash_ht_ok_{run_tag}",
         }
         pools: dict[str, asyncpg.Pool] = {}
+        live_workers_by_key: dict[str, tuple[UUID, ...]] = {}
         try:
             for dsn_key, dsn in (("plain", plain_dsn), ("ts", timescale_dsn)):
                 setup_conn = await asyncpg.connect(dsn)
                 try:
                     for suffix in ("mixed", "healthy"):
-                        schema = schemas[f"{dsn_key}_{suffix}"]
+                        key = f"{dsn_key}_{suffix}"
+                        schema = schemas[key]
                         await _migrate(setup_conn, schema)
                         seeder = _seed_mixed_fleet if suffix == "mixed" else _seed_healthy_fleet
                         seed_conn = await asyncpg.connect(dsn)
                         try:
-                            await seeder(seed_conn, schema)
+                            live_workers_by_key[key] = await seeder(seed_conn, schema)
                         finally:
                             await seed_conn.close()
                 finally:
@@ -334,10 +340,24 @@ async def lab(plain_dsn: str, timescale_dsn: str) -> AsyncIterator[_Lab]:
                         dsn, min_size=1, max_size=4
                     )
             yield _Lab(
-                plain_mixed=_mount(pools["plain_mixed"], schemas["plain_mixed"]),
-                plain_healthy=_mount(pools["plain_healthy"], schemas["plain_healthy"]),
-                ts_mixed=_mount(pools["ts_mixed"], schemas["ts_mixed"]),
-                ts_healthy=_mount(pools["ts_healthy"], schemas["ts_healthy"]),
+                plain_mixed=_mount(
+                    pools["plain_mixed"],
+                    schemas["plain_mixed"],
+                    live_workers_by_key["plain_mixed"],
+                ),
+                plain_healthy=_mount(
+                    pools["plain_healthy"],
+                    schemas["plain_healthy"],
+                    live_workers_by_key["plain_healthy"],
+                ),
+                ts_mixed=_mount(
+                    pools["ts_mixed"], schemas["ts_mixed"], live_workers_by_key["ts_mixed"]
+                ),
+                ts_healthy=_mount(
+                    pools["ts_healthy"],
+                    schemas["ts_healthy"],
+                    live_workers_by_key["ts_healthy"],
+                ),
             )
         finally:
             for pool in pools.values():
@@ -362,7 +382,9 @@ async def matrix(request: pytest.FixtureRequest, lab: _Lab) -> tuple[_Mounted, _
         else (lab.ts_mixed, lab.ts_healthy)
     )
     for item in mounted:
-        await refresh_insights_live_workers(item.app.state.taskq_pg_pool, item.schema)
+        await refresh_insights_live_workers(
+            item.app.state.taskq_pg_pool, item.schema, item.live_worker_ids
+        )
         item.app.state.taskq_fleet_snapshot_memo.invalidate()
     return mounted
 
@@ -646,7 +668,7 @@ _PAUSED = 'data-verdict="paused"'
 _PROMOTION_STALLED = 'data-verdict="promotion-stalled"'
 
 
-async def _seed_queue_page_ceiling_fleet(conn: asyncpg.Connection, schema: str) -> None:
+async def _seed_queue_page_ceiling_fleet(conn: asyncpg.Connection, schema: str) -> tuple[UUID, ...]:
     """A healthy fleet past the ceiling, plus the three queues that sort after it.
 
     * ``page_q_000`` .. ``page_q_201``: one live worker subscribed to every one
@@ -718,13 +740,16 @@ async def _seed_queue_page_ceiling_fleet(conn: asyncpg.Connection, schema: str) 
             scheduled_age_s=600.0,
         )
 
+    worker_id = new_uuid()
     await conn.execute(
         f"""INSERT INTO {schema}.workers (id, hostname, pid, queues, started_at, last_seen_at)
-            VALUES (gen_random_uuid(), 'ceiling-host', 4242, $1,
+            VALUES ($1, 'ceiling-host', 4242, $2,
                     statement_timestamp() - interval '1 hour',
                     statement_timestamp() - interval '5 seconds')""",
+        worker_id,
         subscribed,
     )
+    return (worker_id,)
 
 
 @pytest.fixture(scope="module")
@@ -744,11 +769,11 @@ async def ceiling_lab(plain_dsn: str) -> AsyncIterator[_Mounted]:
         setup_conn = await asyncpg.connect(plain_dsn)
         try:
             await _migrate(setup_conn, schema)
-            await _seed_queue_page_ceiling_fleet(setup_conn, schema)
+            live_worker_ids = await _seed_queue_page_ceiling_fleet(setup_conn, schema)
         finally:
             await setup_conn.close()
         pool = await asyncpg.create_pool(plain_dsn, min_size=1, max_size=1)
-        yield _mount(pool, schema)
+        yield _mount(pool, schema, live_worker_ids)
     finally:
         if pool is not None:
             await pool.close()
@@ -765,7 +790,9 @@ async def test_insights_renders_the_verdicts_of_queues_past_the_page_ceiling(
 ) -> None:
     """``/insights`` is uncapped: queues past the fleet page's 200-row ceiling
     still render, each with the verdict its own facts earn."""
-    await refresh_insights_live_workers(ceiling_lab.app.state.taskq_pg_pool, ceiling_lab.schema)
+    await refresh_insights_live_workers(
+        ceiling_lab.app.state.taskq_pg_pool, ceiling_lab.schema, ceiling_lab.live_worker_ids
+    )
     ceiling_lab.app.state.taskq_fleet_snapshot_memo.invalidate()
     html = await _html(ceiling_lab)
 
@@ -804,7 +831,9 @@ async def test_the_fleet_endpoint_carries_the_bounded_queue_page(
     """``/api/fleet`` answers the bounded page: exactly the ceiling's worth of
     queues, the truncation flag, and only the paused queue of the three that
     sort past it."""
-    await refresh_insights_live_workers(ceiling_lab.app.state.taskq_pg_pool, ceiling_lab.schema)
+    await refresh_insights_live_workers(
+        ceiling_lab.app.state.taskq_pg_pool, ceiling_lab.schema, ceiling_lab.live_worker_ids
+    )
     ceiling_lab.app.state.taskq_fleet_snapshot_memo.invalidate()
     response = await _get(ceiling_lab, "/admin/api/fleet")
     assert response.status_code == 200, response.text[:400]
@@ -988,13 +1017,17 @@ async def test_a_stalled_read_times_out_without_caching_or_leaking_the_bound(
         timeout_events = [
             event for event in structlog_capture if event.get("event") == "admin-postgres-timeout"
         ]
-        assert [event["error_type"] for event in timeout_events] == ["QueryCanceledError"], (
+        assert len(timeout_events) == 1, structlog_capture
+        assert timeout_events[0]["error_type"] == "QueryCanceledError", (
             "Postgres's statement bound, not the application's aggregate deadline, "
             "must cancel the blocked read"
         )
-        assert not [
-            event for event in structlog_capture if event.get("event") == "admin-read-timeout"
-        ]
+        assert timeout_events[0]["path"] == "/admin/insights"
+        assert timeout_events[0]["operation"] == "insights-snapshot"
+        assert timeout_events[0]["timeout_kind"] == "statement"
+        assert timeout_events[0]["schema"] == mounted.schema
+        assert timeout_events[0]["window"] == "1h"
+        assert timeout_events[0]["per_actor"] is False
     finally:
         await locker.execute("ROLLBACK")
         await locker.close()
@@ -1018,8 +1051,8 @@ async def test_an_aggregate_deadline_times_out_and_caches_no_failure(
     structlog_capture: list[structlog.types.EventDict],
 ) -> None:
     """Exceeding the aggregate deadline answers the same 503 boundary, logs the
-    deadline with the facts it was reading, and caches nothing, so the next
-    request reads a whole snapshot instead of the failure."""
+    deadline once with request path and read context, and caches nothing, so
+    the next request reads a whole snapshot instead of the failure."""
     mounted = stall_lab.mounted
     mounted.app.state.taskq_fleet_snapshot_memo.invalidate()
     monkeypatch.setattr(insights_route, "PAGE_READ_DEADLINE_S", 0.0)
@@ -1029,9 +1062,14 @@ async def test_an_aggregate_deadline_times_out_and_caches_no_failure(
     assert response.status_code == 503, response.text[:400]
     assert response.headers["retry-after"] == "5"
     assert 'id="insights-body"' not in response.text
-    timeouts = [event for event in structlog_capture if event.get("event") == "admin-read-timeout"]
-    assert len(timeouts) == 1
+    timeouts = [
+        event for event in structlog_capture if event.get("event") == "admin-postgres-timeout"
+    ]
+    assert len(timeouts) == 1, structlog_capture
+    assert timeouts[0]["error_type"] == "TimeoutError"
+    assert timeouts[0]["path"] == "/admin/insights"
     assert timeouts[0]["operation"] == "insights-snapshot"
+    assert timeouts[0]["timeout_kind"] == "deadline"
     assert timeouts[0]["schema"] == mounted.schema
     assert timeouts[0]["window"] == "1h"
     assert timeouts[0]["per_actor"] is False

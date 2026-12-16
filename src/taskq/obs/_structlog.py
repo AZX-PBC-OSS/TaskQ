@@ -636,7 +636,6 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "dispatch-flow-shutdown-release-deadline-exceeded",
         # Admin bounded-read and Postgres timeout surfaces.
         "admin-postgres-timeout",
-        "admin-read-timeout",
         "fleet-snapshot-abandoned-read-failed",
     }
 )

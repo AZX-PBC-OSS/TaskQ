@@ -167,7 +167,9 @@ global.document = {
 };
 
 function fire(name, evt) {
-    (listeners[name] || []).forEach((fn) => fn(evt));
+    const dispatched = evt || {};
+    if (!dispatched.type) dispatched.type = name;
+    (listeners[name] || []).forEach((fn) => fn(dispatched));
 }
 
 require(scriptPath);
@@ -207,7 +209,11 @@ if (scenario.startsWith("icons")) {
 if (scenario.startsWith("refresh-")) {
     // htmx does not swap an error response, so a timed-out poll reaches the
     // page only through these events.
-    fire("htmx:responseError", { detail: { xhr: { status: 503 } } });
+    if (scenario === "refresh-client-timeout" || scenario === "refresh-client-timeout-recovered") {
+        fire("htmx:timeout", { detail: { xhr: { status: 0 } } });
+    } else {
+        fire("htmx:responseError", { detail: { xhr: { status: 503 } } });
+    }
     const first = degradationNotices();
     out.refresh = {
         noticesAfterFailure: first.length,
@@ -224,7 +230,7 @@ if (scenario.startsWith("refresh-")) {
         fire("htmx:sendError", { detail: { xhr: { status: 0 } } });
         out.refresh.textAfterLostConnection = degradationNotices()[0].textContent;
     }
-    if (scenario === "refresh-recovered") {
+    if (scenario === "refresh-recovered" || scenario === "refresh-client-timeout-recovered") {
         fire("htmx:afterSwap", {});
         out.refresh.noticesAfterSwap = degradationNotices().length;
     }
@@ -450,3 +456,23 @@ def test_a_successful_refresh_clears_the_notice() -> None:
     out = _run_chrome("refresh-recovered")["refresh"]
     assert out["noticesAfterFailure"] == 1, out
     assert out["noticesAfterSwap"] == 0, "recovered data must remove the stale-data warning"
+
+
+@requires_node
+def test_a_client_timed_out_htmx_refresh_shows_a_visible_alert() -> None:
+    """When htmx aborts a stalled request at its configured client timeout,
+    ``htmx:timeout`` surfaces a stale-data alert instead of silently leaving
+    old data on screen."""
+    out = _run_chrome("refresh-client-timeout")["refresh"]
+    assert out["noticesAfterFailure"] == 1, out
+    assert out["firstChildIsNotice"] is True, out
+    assert out["role"] == "alert", out
+    assert "the request timed out" in out["text"], out
+    assert "last successful refresh" in out["text"], out
+
+
+@requires_node
+def test_a_client_timeout_notice_clears_after_a_successful_swap() -> None:
+    out = _run_chrome("refresh-client-timeout-recovered")["refresh"]
+    assert out["noticesAfterFailure"] == 1, out
+    assert out["noticesAfterSwap"] == 0, "recovered swap must clear the client timeout notice"

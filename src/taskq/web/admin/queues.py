@@ -187,10 +187,12 @@ GROUP BY r.routing_queue
 ORDER BY stranded_count DESC
 LIMIT {_QUEUE_ROW_CAP}"""
 
-# The orphan banner's display cap and the read's own LIMIT are one constant,
-# so the SQL's overfetch (cap + 1, the page's proof that more rows exist)
-# and the template's notice can never drift apart.
-_ORPHAN_QUEUES_LIMIT: int = 200
+# Tied to _QUEUE_ROW_CAP: both the jobs overview census and this read are
+# ordered by queue name, and every orphan queue with pending jobs is a subset
+# of the jobs census, so keeping the banner cap equal to the table cap
+# guarantees every rendered orphan row carries its Pending badge. The SQL's
+# overfetch (cap + 1) proves more orphans exist and drives the banner notice.
+_ORPHAN_QUEUES_LIMIT: int = _QUEUE_ROW_CAP
 
 _ORPHAN_QUEUES_SQL = (
     "SELECT DISTINCT j.queue "

@@ -1497,10 +1497,13 @@ async def test_an_outer_deadline_during_the_optional_facet_fails_the_page(
     assert not [
         entry for entry in structlog_capture if entry.get("event") == "admin-history-facet-degraded"
     ], "an aggregate cancellation is not a facet-only failure"
-    deadline_logs = [
-        entry for entry in structlog_capture if entry.get("event") == "admin-read-timeout"
+    timeout_logs = [
+        entry for entry in structlog_capture if entry.get("event") == "admin-postgres-timeout"
     ]
-    assert [entry["operation"] for entry in deadline_logs] == ["history-page"]
+    assert len(timeout_logs) == 1, structlog_capture
+    assert timeout_logs[0]["path"] == "/history"
+    assert timeout_logs[0]["operation"] == "history-page"
+    assert timeout_logs[0]["timeout_kind"] == "deadline"
 
 
 class _StatementLoggingPool:
@@ -1961,9 +1964,18 @@ async def test_a_lock_canceled_history_read_answers_the_timeout_surface(
                 "each route must have been ended by its own statement bound "
                 f"(elapsed {elapsed:.1f}s)"
             )
-            assert not [e for e in structlog_capture if e.get("event") == "admin-read-timeout"], (
-                "the statement bound, not the outer deadline, must end these reads"
-            )
+            timeout_logs = [
+                e for e in structlog_capture if e.get("event") == "admin-postgres-timeout"
+            ]
+            assert len(timeout_logs) == 2, structlog_capture
+            assert [e["path"] for e in timeout_logs] == ["/history", "/api/history/stats"]
+            assert [e["operation"] for e in timeout_logs] == ["history-page", "history-stats"]
+            assert [e["timeout_kind"] for e in timeout_logs] == ["statement", "statement"]
+            assert [e["error_type"] for e in timeout_logs] == [
+                "QueryCanceledError",
+                "QueryCanceledError",
+            ]
+            assert [e["schema"] for e in timeout_logs] == [schema, schema]
         finally:
             await locker.execute("ROLLBACK")
             await locker.close()
@@ -2013,15 +2025,43 @@ async def test_an_outer_deadline_overrun_answers_503_and_the_next_request_recove
     else:
         assert "The database query timed out" in overrun.text
 
-    deadline_logs = [e for e in structlog_capture if e.get("event") == "admin-read-timeout"]
-    assert [entry["operation"] for entry in deadline_logs] == [
+    timeout_logs = [e for e in structlog_capture if e.get("event") == "admin-postgres-timeout"]
+    assert len(timeout_logs) == 1, structlog_capture
+    assert timeout_logs[0]["error_type"] == "TimeoutError"
+    assert timeout_logs[0]["path"] == path
+    assert timeout_logs[0]["operation"] == (
         "history-stats" if path.startswith("/api/") else "history-page"
-    ]
-    assert deadline_logs[0]["deadline_s"] == 0.0
-    assert deadline_logs[0]["schema"] == schema
+    )
+    assert timeout_logs[0]["timeout_kind"] == "deadline"
+    assert timeout_logs[0]["deadline_s"] == 0.0
+    assert timeout_logs[0]["schema"] == schema
 
     monkeypatch.setattr(history_module, "PAGE_READ_DEADLINE_S", original_page_deadline)
     monkeypatch.setattr(history_module, "SINGLE_READ_DEADLINE_S", original_single_deadline)
     async with admin_client(admin_app(module_pg_pool, schema)) as client:
         recovered = await client.get(path)
     assert recovered.status_code == 200, recovered.text[:400]
+
+
+def test_history_header_subtitle_matches_applied_status_scope(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The /history subtitle states the actual status scope of the query:
+    terminal-only by default, all statuses when all eight are selected, and
+    filtered otherwise."""
+    from taskq.web.admin._constants import _ALL_STATUSES
+
+    with _build_history_app(_FetchPool(_FetchConn([])), monkeypatch) as client:
+        default_html = client.get("/history").text
+        assert (
+            "Terminal live and archived jobs by default "
+            "(filter status for active jobs), newest first"
+        ) in default_html
+        assert "in every status" not in default_html
+
+        all_params = [("status", s) for s in sorted(_ALL_STATUSES)]
+        all_html = client.get("/history", params=all_params).text
+        assert "Live and archived jobs in all statuses, newest first" in all_html
+
+        filtered_html = client.get("/history", params={"status": "running"}).text
+        assert "Filtered live and archived jobs, newest first" in filtered_html

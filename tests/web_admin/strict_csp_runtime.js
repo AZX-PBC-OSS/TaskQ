@@ -838,6 +838,10 @@ async function htmxPollFailureScenario() {
     );
     domWindow.htmx = require(htmxWrapper);
     require(path.join(STATIC_DIR, "chrome.js"));
+    // JSDOM parses synchronously to readyState === "interactive" before the
+    // scripts are required; firing DOMContentLoaded boots htmx (reading
+    // <meta name="htmx-config">) and chrome.js just as a browser does.
+    domWindow.document.dispatchEvent(new domWindow.Event("DOMContentLoaded"));
 
     // The network is the one boundary doubled here: every answer below is a
     // body the real admin route served, replayed at the transport htmx uses.
@@ -881,6 +885,10 @@ async function htmxPollFailureScenario() {
 
     function loseConnection(xhr) {
         xhr.onerror();
+    }
+
+    function timeOut(xhr) {
+        xhr.ontimeout();
     }
 
     // The page's own poll wiring: the element carrying hx-get names the URL,
@@ -953,8 +961,20 @@ async function htmxPollFailureScenario() {
         watchedCell: watchedCell(),
     };
 
+    const timedOut = poll();
+    const xhrTimeout = pending[2].timeout;
+    timeOut(pending[2]);
+    await timedOut.catch(() => {
+        // htmx rejects ajax() after publishing htmx:timeout.
+    });
+    const afterTimeout = {
+        bodyPresent: domWindow.document.getElementById(bodyId) !== null,
+        noticeText: notice() ? notice().textContent.trim() : null,
+        watchedCell: watchedCell(),
+    };
+
     const recovered = poll();
-    answer(pending[2], 200, PAYLOAD.refreshed);
+    answer(pending[3], 200, PAYLOAD.refreshed);
     await recovered;
     const afterSwap = {
         bodyPresent: domWindow.document.getElementById(bodyId) !== null,
@@ -966,7 +986,7 @@ async function htmxPollFailureScenario() {
     // page does), so the window's timers must go with the scenario or the
     // process never exits.
     dom.window.close();
-    return { before, afterFailure, afterNetworkFailure, afterSwap };
+    return { before, xhrTimeout, afterFailure, afterNetworkFailure, afterTimeout, afterSwap };
 }
 
 // ── admin.js: the page that carries no config island ────────────────────

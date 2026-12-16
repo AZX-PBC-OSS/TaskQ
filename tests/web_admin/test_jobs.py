@@ -17,6 +17,7 @@ from urllib.parse import urlencode
 import asyncpg
 import httpx
 import pytest
+import structlog.testing
 
 pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
@@ -2568,9 +2569,10 @@ async def _assert_stalled_jobs_surfaces_answer_timeouts(
         await locker.execute("BEGIN")
         await locker.execute(f'LOCK TABLE "{schema}".jobs IN ACCESS EXCLUSIVE MODE')
 
-        async with admin_client(app) as client:
-            page = await client.get(f"/jobs?{query}", headers={"Accept": "text/html"})
-            counted = await client.get(f"/jobs/count?{query}")
+        with structlog.testing.capture_logs() as captured:
+            async with admin_client(app) as client:
+                page = await client.get(f"/jobs?{query}", headers={"Accept": "text/html"})
+                counted = await client.get(f"/jobs/count?{query}")
 
         assert page.status_code == 503, page.text[:400]
         assert page.headers["retry-after"] == "5"
@@ -2579,6 +2581,17 @@ async def _assert_stalled_jobs_surfaces_answer_timeouts(
         assert counted.status_code == 503, counted.text[:400]
         assert counted.headers["retry-after"] == "5"
         assert counted.json() == {"detail": "postgres_timeout"}
+        timeout_logs = [e for e in captured if e.get("event") == "admin-postgres-timeout"]
+        assert len(timeout_logs) == 2, captured
+        assert [e["path"] for e in timeout_logs] == ["/jobs", "/jobs/count"]
+        assert [e["operation"] for e in timeout_logs] == ["jobs-page", "jobs-count"]
+        assert [e["timeout_kind"] for e in timeout_logs] == ["statement", "statement"]
+        assert [e["error_type"] for e in timeout_logs] == [
+            "QueryCanceledError",
+            "QueryCanceledError",
+        ]
+        assert [e["schema"] for e in timeout_logs] == [schema, schema]
+        assert [e["tab"] for e in timeout_logs] == ["live", "live"]
         assert await count_granted_access_exclusive_locks(locker, f'"{schema}".jobs') == 1, (
             "only the locker may hold jobs ACCESS EXCLUSIVE when both timeout 503s are answered"
         )

@@ -6,8 +6,9 @@ import os
 import subprocess
 import sys
 import time
-from collections.abc import Callable, Iterator
-from datetime import timedelta
+from collections.abc import AsyncGenerator, Callable, Iterator
+from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
@@ -947,6 +948,81 @@ async def test_clock_offset_probe_failure_is_reported_and_backed_off(
         "the app keeps its own last measurement while the probe backs off"
     )
     assert offset.expires_at > 0
+
+
+async def test_stalled_clock_offset_probe_times_out_bounds_statement_and_prevents_stampede(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A stalled clock probe uses a short READ ONLY transaction with a local
+    statement_timeout and an outer deadline, keeps the previous offset, and
+    advances the back-off window before awaiting so concurrent and follow-up
+    requests do not stampede additional pool slots."""
+    import taskq.web.admin._factory as factory
+    from taskq.web.admin._bounded_read import _SET_STATEMENT_TIMEOUT
+
+    monkeypatch.setattr(factory, "_CLOCK_PROBE_DEADLINE_S", 0.02)
+
+    entered_probe = asyncio.Event()
+    never = asyncio.Event()
+    readonly_flags: list[bool] = []
+    executed_bounds: list[tuple[str, tuple[object, ...]]] = []
+    acquires = 0
+
+    class _Tx:
+        def __init__(self, readonly: bool) -> None:
+            self._readonly = readonly
+
+        async def __aenter__(self) -> None:
+            readonly_flags.append(self._readonly)
+
+        async def __aexit__(self, *_: object) -> None:
+            return None
+
+    class _StallingConn:
+        def transaction(self, *, readonly: bool = False) -> _Tx:
+            return _Tx(readonly)
+
+        async def execute(self, sql: str, *args: object) -> str:
+            executed_bounds.append((sql, args))
+            return "SELECT 1"
+
+        async def fetchval(self, sql: str, *args: object) -> datetime:
+            assert sql == "SELECT clock_timestamp()"
+            entered_probe.set()
+            await never.wait()
+            return datetime.now(UTC)
+
+    class _StallingPool:
+        @asynccontextmanager
+        async def acquire(self) -> AsyncGenerator[_StallingConn]:
+            nonlocal acquires
+            acquires += 1
+            yield _StallingConn()
+
+    offset = factory._DbClockOffset(seconds=12.0)
+    pool = _StallingPool()
+    with structlog.testing.capture_logs() as logs:
+        first = asyncio.create_task(
+            factory.refresh_db_clock_offset(offset, pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        )
+        await entered_probe.wait()
+        # A concurrent request while the first probe is stalled must reuse the
+        # cached offset immediately instead of opening another pool slot.
+        await factory.refresh_db_clock_offset(offset, pool)  # pyright: ignore[reportArgumentType]
+        await first
+        # And a request right after the timeout stays inside the back-off TTL.
+        await factory.refresh_db_clock_offset(offset, pool)  # pyright: ignore[reportArgumentType]
+
+    assert acquires == 1, "concurrent and post-timeout requests must not stampede pool slots"
+    assert readonly_flags == [True], "clock probe must run inside a READ ONLY transaction"
+    assert executed_bounds == [(_SET_STATEMENT_TIMEOUT, (factory._CLOCK_PROBE_STATEMENT_TIMEOUT,))]
+    assert offset.seconds == 12.0, "a timed-out probe must keep its previous offset"
+    assert offset.expires_at > time.monotonic()
+    entries = [log for log in logs if log["event"] == "admin-clock-offset-probe-failed"]
+    assert len(entries) == 1
+    assert entries[0]["log_level"] == "warning"
+    assert entries[0]["error_type"] == "TimeoutError"
+    assert entries[0]["kept_offset_seconds"] == 12.0
 
 
 # ── the router-level cache dependency ──────────────────────────────

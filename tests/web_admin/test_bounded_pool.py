@@ -71,7 +71,7 @@ from taskq.settings import TaskQSettings
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.web._pool import BoundedPool
 from taskq.web.admin import create_router, setup_admin_state
-from taskq.web.admin._bounded_read import bounded_reads
+from taskq.web.admin._bounded_read import bounded_read_context, bounded_reads
 from taskq.web.admin._bulk_cancel import bulk_cancel_review_digest
 from taskq.web.admin._factory import get_backend, get_settings
 from taskq.web.admin._state import (
@@ -224,7 +224,8 @@ async def test_a_fetcher_receives_the_checkout_and_its_keyword_facts() -> None:
 
 async def test_a_read_sequence_that_overruns_its_deadline_fails_loudly() -> None:
     """The aggregate deadline ends the read with a TimeoutError naming the
-    operation and its facts, chains the cause, and logs the context once."""
+    operation and its facts, chains the cause, and attaches structured context
+    for the single boundary timeout log."""
 
     async def yields_to_event_loop(conn: Any) -> None:
         # One scheduling turn lets a zero deadline fire. Without that deadline
@@ -248,11 +249,15 @@ async def test_a_read_sequence_that_overruns_its_deadline_fails_loudly() -> None
     assert "0s" in message, "the error names the budget it overran"
     assert "schema=unit" in message, "the error carries the page's facts"
     assert failure.value.__cause__ is not None, "the deadline keeps its cancellation attached"
-    entries = [entry for entry in logs if entry["event"] == "admin-read-timeout"]
-    assert len(entries) == 1
-    assert entries[0]["operation"] == "unit-reads"
-    assert entries[0]["deadline_s"] == 0.0
-    assert entries[0]["schema"] == "unit"
+    ctx = bounded_read_context(failure.value)
+    assert ctx is not None
+    assert ctx.operation == "unit-reads"
+    assert ctx.timeout_kind == "deadline"
+    assert ctx.deadline_s == 0.0
+    assert ctx.context == {"schema": "unit"}
+    assert logs == [], (
+        "bounded_reads attaches context instead of double-logging before the boundary"
+    )
 
 
 async def test_a_reads_own_timeout_is_not_reported_as_the_aggregate_deadline() -> None:
@@ -264,19 +269,20 @@ async def test_a_reads_own_timeout_is_not_reported_as_the_aggregate_deadline() -
 
     with (
         structlog.testing.capture_logs() as logs,
-        pytest.raises(TimeoutError, match="the driver gave up"),
+        pytest.raises(TimeoutError, match="the driver gave up") as failure,
     ):
         async with bounded_reads(
             bounded(_bounded_read_pool()), operation="unit-reads", deadline_s=5.0
         ) as reads:
             await reads.read(driver_timeout)
 
-    assert not [entry for entry in logs if entry["event"] == "admin-read-timeout"]
+    assert bounded_read_context(failure.value) is None
+    assert logs == []
 
 
 async def test_a_statement_cancellation_propagates_without_being_relabelled() -> None:
-    """Postgres cancelling the statement-bound read stays QueryCanceledError:
-    the admin error boundary uses that type to name the database timeout."""
+    """Postgres cancelling the statement-bound read stays QueryCanceledError
+    and carries structured operation context for the boundary timeout log."""
     pool = _bounded_read_pool()
 
     async def statement_cancelled(conn: Any) -> None:
@@ -284,13 +290,21 @@ async def test_a_statement_cancellation_propagates_without_being_relabelled() ->
 
     with (
         structlog.testing.capture_logs() as logs,
-        pytest.raises(asyncpg.exceptions.QueryCanceledError, match="statement timeout"),
+        pytest.raises(asyncpg.exceptions.QueryCanceledError, match="statement timeout") as failure,
     ):
-        async with bounded_reads(bounded(pool), operation="unit-reads", deadline_s=5.0) as reads:
+        async with bounded_reads(
+            bounded(pool), operation="unit-reads", deadline_s=5.0, schema="unit"
+        ) as reads:
             await reads.read(statement_cancelled)
 
     assert pool.connections[0].transactions[0].exits == 1
-    assert not [entry for entry in logs if entry["event"] == "admin-read-timeout"]
+    ctx = bounded_read_context(failure.value)
+    assert ctx is not None
+    assert ctx.operation == "unit-reads"
+    assert ctx.timeout_kind == "statement"
+    assert ctx.deadline_s == 5.0
+    assert ctx.context == {"schema": "unit"}
+    assert logs == []
 
 
 def test_queue_overview_answers_503_when_the_pool_is_exhausted(

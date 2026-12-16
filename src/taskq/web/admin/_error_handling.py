@@ -35,6 +35,7 @@ from taskq.web.admin._auth_redirect import (
     request_route_path,
     resolve_app_mount_prefix,
 )
+from taskq.web.admin._bounded_read import bounded_read_context
 
 logger = structlog.get_logger("taskq.web.admin")
 
@@ -749,11 +750,12 @@ def _admin_error_handlers(
         )
 
     async def _pg_timeout(request: Request, exc: BaseException) -> Response:
-        logger.warning(
-            "admin-postgres-timeout",
-            error_type=type(exc).__name__,
-            error=str(exc)[:200],
-        )
+        read_ctx = bounded_read_context(exc)
+        log_fields = read_ctx.log_fields() if read_ctx is not None else {}
+        log_fields["path"] = request_route_path(request)
+        log_fields["error_type"] = type(exc).__name__
+        log_fields["error"] = str(exc)[:200]
+        logger.warning("admin-postgres-timeout", **log_fields)
         if not _error_wants_html(request, base_path, index_route_name, mount_prefix_cache):
             return JSONResponse(
                 {"detail": _PG_TIMEOUT_DETAIL},
