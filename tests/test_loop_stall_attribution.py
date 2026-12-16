@@ -15,6 +15,8 @@ name, the kind, a file:line:function frame, the job id when exactly one
 running job matches, and the counter increments with the right labels.
 """
 
+from __future__ import annotations
+
 import asyncio
 import contextlib
 import threading
