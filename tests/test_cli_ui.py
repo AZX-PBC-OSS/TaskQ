@@ -234,6 +234,15 @@ def test_ui_serve_lifespan_mounts_admin_router(
             # metadata, as a real connection answers it.
             return server_version_metadata()
 
+        def transaction(self, *, readonly: bool = False) -> object:
+            del readonly
+
+            @asynccontextmanager
+            async def _tx() -> AsyncGenerator[None]:
+                yield
+
+            return _tx()
+
         async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
             return []
 

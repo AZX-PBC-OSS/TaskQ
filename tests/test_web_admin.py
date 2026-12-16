@@ -20,9 +20,11 @@ pytestmark = [pytest.mark.fastapi]
 
 
 class _FakeConn:
-    def transaction(self) -> Any:
-        # The schedule mutation routes wrap their write and its audit row
-        # in conn.transaction(); the fake only has to be enterable.
+    def transaction(self, *, readonly: bool = False) -> Any:
+        # Operational reads enter readonly transactions and schedule mutations
+        # wrap writes with their audit row; the fake only has to be enterable.
+        del readonly
+
         @asynccontextmanager
         async def _tx() -> AsyncGenerator[None, None]:
             yield
