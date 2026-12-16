@@ -1,19 +1,21 @@
 # Web
 
-Admin UI and progress streaming routers.
+The admin UI router, the progress streaming router, and the health router.
 
-`taskq.web` is an empty module (docstring only); it renders no members. The directives
-below target the concrete submodules instead. See also the [Admin UI guide](../guides/admin-ui.md)
-and [Progress & Streaming guide](../guides/progress.md) for task-oriented walkthroughs.
+`taskq.web` is an empty module with a docstring, so it renders no members. The
+directives below target the concrete submodules. The [Admin UI
+guide](../guides/admin-ui.md) and the [Progress and streaming
+guide](../guides/progress.md) are the task-oriented walkthroughs.
 
 ## Progress SSE router
 
 ::: taskq.web.progress
 
-The rendered `create_router` entry carries the full parameter contract, including the `client=`
-wiring rules and the six resource parameters it makes mutually exclusive. For the rotation
-behaviour an already-open stream follows, see
-[What follows a credential rotation](../guides/progress.md#what-follows-a-credential-rotation).
+The rendered `create_router` entry carries the full parameter contract,
+including the `client=` wiring rules and the six resource parameters it makes
+mutually exclusive. For what an already-open stream does across a credential
+rotation, see [What follows a credential
+rotation](../guides/progress.md).
 
 ## Admin UI router factory
 
@@ -43,7 +45,8 @@ behaviour an already-open stream follows, see
 
 ### Router dependencies and helpers
 
-Additional dependencies and router types in `taskq.web.admin._factory` for hosts adding routes to `bundle.router`:
+Extra dependencies and router types in `taskq.web.admin._factory`, for hosts
+that add routes to `bundle.router`:
 
 ::: taskq.web.admin._factory
     options:

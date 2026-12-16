@@ -1,33 +1,35 @@
 # Rate Limiting
 
-TaskQ provides three rate-limiting primitives backed by Redis, Postgres, or an in-memory store. They compose through a registry and wire to actors by name.
-
-**When to use each primitive:**
+TaskQ has three rate-limiting primitives, backed by Redis, Postgres, or an in-memory
+store, that compose through a registry and attach to actors by name. Use them to
+bound how often an actor calls an external service, and reservations to bound how many
+jobs hold a shared resource at once.
 
 | Primitive | Controls | Typical use |
 |---|---|---|
-| `TokenBucket` | Throughput with burst tolerance | API calls where a short burst is acceptable |
-| `SlidingWindow` | Throughput with a rolling time window | Per-minute/per-hour limits (`"log"` is a hard `<= limit` ceiling; deployed GCRA admits up to `limit + 1` at a window boundary) |
-| `ConcurrencyReservation` | Slot-based concurrency | Limiting how many jobs run simultaneously |
-
----
+| `TokenBucket` | Throughput with burst tolerance | API calls where a short burst is fine |
+| `SlidingWindow` | Throughput over a rolling window | Per-minute or per-hour limits (`"log"` is a hard `<= limit` ceiling; deployed GCRA admits up to `limit + 1` at a window boundary) |
+| `ConcurrencyReservation` | Slot-based concurrency | Limiting how many jobs run at once |
 
 ## Prerequisites
 
-- For Redis backends: install the `taskq-py[redis]` extra (`uv sync --extra redis`).
-- For Postgres backends: run `taskq migrate up` to create the `rate_limit_buckets` and `rate_limit_window_entries` tables.
-- Primitives referenced **by name** must be registered before the worker starts;
-  actor-declared **instances** are registered by the worker at bootstrap. See [Wiring to actors](#wiring-to-actors).
+- Redis backends need the `taskq-py[redis]` extra (`uv sync --extra redis`).
+- Postgres backends need `taskq migrate up`, which creates `rate_limit_buckets` and
+  `rate_limit_window_entries`.
+- Primitives referenced by name must be registered before the worker starts.
+  Instances declared on an actor are registered by the worker at bootstrap. See
+  [Wiring to Actors](#wiring-to-actors).
 
 ---
 
 ## `TokenBucket`
 
-Implements the token-bucket algorithm. The bucket starts full; tokens drain on each `acquire()` and refill continuously at `refill_per_second`. Setting `refill_per_second=0` creates a fixed quota that never refills.
+Starts full, drains on each `acquire()`, and refills continuously at
+`refill_per_second`. `refill_per_second=0` creates a fixed quota that never refills.
 
 ### Constructor
 
-```python no-exec — not executed: excerpt of a larger listing (does not stand alone)
+```python no-exec - excerpt of a larger listing (does not stand alone)
 from taskq.ratelimit import TokenBucket
 from datetime import timedelta
 
@@ -45,29 +47,39 @@ class TokenBucket:
 
 | Parameter | Description |
 |---|---|
-| `name` | Unique bucket name. Used as part of the Redis key and the Postgres `bucket_name` column. |
-| `capacity` | Maximum tokens. Must be a finite number `> 0`. |
-| `refill_per_second` | Token refill rate. Must be a finite number `>= 0`. Use `0` for a fixed daily/window quota. |
-| `backend` | Storage backend. Default `"redis"`. **`"memory"` is per-process only; state is not shared across worker processes. Not suitable for multi-worker deployments.** |
-| `ttl` | Override the Redis key TTL, as a `timedelta` of whole seconds `>= timedelta(seconds=1)` (Redis `EXPIRE` is whole-second; sub-second and fractional-second values are rejected rather than silently clamped or truncated). Default: `ceil(capacity / refill * 2) + 60` seconds. For `refill=0`, defaults to 86 400 s (24 h). |
+| `name` | Unique bucket name, used in the Redis key and the Postgres `bucket_name` column. |
+| `capacity` | Maximum tokens; a finite number `> 0`. |
+| `refill_per_second` | Refill rate; a finite number `>= 0`. Use `0` for a fixed quota. |
+| `backend` | Default `"redis"`. `"memory"` is per-process only and not shared across workers; never use it in a multi-worker deployment. |
+| `ttl` | Redis key TTL as whole seconds `>= 1`. Default: `ceil(capacity / refill * 2) + 60` seconds, or 86 400 s when `refill=0`. |
 
-Raises `ValueError` if `capacity` is not a finite number `> 0` or `refill_per_second` is not a finite number `>= 0`. `bool`, non-numeric, `nan`, and `inf` values are rejected rather than coerced. The keyword-only `keyed: bool = False` parameter is **internal**: it marks keyed-materialised instances as fleet-reclaimable and is not intended for hand-written code.
+Construction raises `ValueError` for a non-finite or non-positive `capacity`, a
+negative or non-finite refill rate, or a bad `ttl`. `bool`, non-numeric, `nan`, and
+`inf` values are rejected rather than coerced. The keyword-only `keyed: bool = False`
+parameter is internal.
 
 ### `acquire(count=1.0, *, redis_client, pg_pool, clock, settings) -> RateLimitDecision`
 
-Attempts to withdraw `count` tokens. Returns a `RateLimitDecision`. All four keyword arguments default to `None`.
+Attempts to withdraw `count` tokens. All four keyword arguments default to `None`.
 
-`clock` drives the memory backend only. The Redis and Postgres backends run on the store's own clock (Redis `TIME` inside the Lua scripts, PG `clock_timestamp()`), so `clock` is accepted but never required there.
+`clock` drives the memory backend only; Redis and Postgres run on the store's own
+clock (Redis `TIME` inside the Lua scripts, Postgres `clock_timestamp()`).
 
-- For `backend="memory"`: only `clock` is required; pass it explicitly.
-- For `backend="redis"`: `redis_client` and `settings` are required. `pg_pool` is only used if `TASKQ_RATE_LIMIT_PG_FALLBACK_ENABLED=true` and Redis is unreachable.
-- For `backend="postgres"`: `pg_pool` and `settings` are required.
+- `backend="memory"`: only `clock` is required.
+- `backend="redis"`: `redis_client` and `settings` are required. `pg_pool` is used
+  only when `TASKQ_RATE_LIMIT_PG_FALLBACK_ENABLED=true` and Redis is unreachable.
+- `backend="postgres"`: `pg_pool` and `settings` are required.
 
-If denied, `decision.retry_after` holds how long to wait before trying again (`None` when `refill_per_second=0`: the quota is exhausted with no automatic recovery).
+On denial, `decision.retry_after` holds how long to wait (`None` when
+`refill_per_second=0`: the quota is exhausted with no automatic recovery).
 
 ### `refund(decision, *, count, redis_client, pg_pool, clock, settings) -> None`
 
-Returns `count` tokens to the bucket. Used on the rollback path only; do not call after the actor completes successfully. Refunds are real for every backend and style (token bucket, log-style sliding window, GCRA, memory): GCRA refunds restore the acquire's `tat` from `decision.previous_state` and log-style refunds delete the entry named by `decision.request_id`, so a decision without the matching field has nothing to refund. Refunds dispatch on `decision.backend` — the store that actually paid — not the primitive's configured backend: an acquire that fell through to the Postgres fallback during a Redis outage is refunded there, not in Redis.
+Returns tokens on the rollback path only; do not call it after an actor succeeds.
+Refunds work for every backend and style: GCRA restores the acquire's `tat` from
+`decision.previous_state`, log-style deletes the entry named by `decision.request_id`.
+Refunds dispatch on `decision.backend`, the store that actually paid, so an acquire
+that fell through to Postgres during a Redis outage is refunded there.
 
 ### Example
 
@@ -102,11 +114,11 @@ asyncio.run(main())
 
 ## `SlidingWindow`
 
-Implements a sliding-window rate limiter. Two algorithms are available via the `style` parameter.
+A sliding-window limiter with two algorithms, chosen with `style`.
 
 ### Constructor
 
-```python no-exec — not executed: excerpt of a larger listing (does not stand alone)
+```python no-exec - excerpt of a larger listing (does not stand alone)
 from taskq.ratelimit import SlidingWindow
 from datetime import timedelta
 
@@ -126,41 +138,64 @@ class SlidingWindow:
 | Parameter | Description |
 |---|---|
 | `name` | Unique bucket name. |
-| `limit` | Maximum requests within `window`. Must be an integer `>= 1`. `style="log"` enforces this as a hard ceiling; deployed Redis and Postgres GCRA admit up to `limit + 1` at a window boundary (see `SlidingWindowStyle` below). |
-| `window` | The rolling time window. Must be a `timedelta` of at least 1 millisecond (the backends' storage resolution). |
-| `backend` | Storage backend. Default `"redis"`. **`"memory"` is per-process only; state is not shared across worker processes. Not suitable for multi-worker deployments.** |
-| `style` | Algorithm. `"log"` tracks individual request timestamps; `"gcra"` uses a single theoretical-arrival-time cell. |
-| `ttl` | Override the Redis key TTL, as a `timedelta` at least as long as `window` (a shorter TTL would let `PEXPIRE` evict admissions still inside the window — silent over-admission — and is rejected at construction). Default for `"log"`: `2 * window + 60 s`. Default for `"gcra"`: `window + 60 s`. |
+| `limit` | Maximum requests per `window`; an integer `>= 1`. `style="log"` enforces it as a hard ceiling; deployed GCRA admits up to `limit + 1` at a boundary. |
+| `window` | Rolling window; at least 1 millisecond (the backends' storage resolution). |
+| `backend` | Default `"redis"`. `"memory"` is per-process only. |
+| `style` | `"log"` tracks request timestamps; `"gcra"` stores one theoretical-arrival-time cell. |
+| `ttl` | Redis key TTL, at least as long as `window` (a shorter TTL would evict admissions still inside the window). Default: `2 * window + 60 s` for log, `window + 60 s` for GCRA. |
 
-Raises `ValueError` if `limit` is not an integer `>= 1`, `window` is not a `timedelta` of at least 1 millisecond, or `style` is not `"log"` or `"gcra"`. `bool`, non-integral, and `nan`/`inf` limits are rejected rather than coerced.
+Construction raises `ValueError` for a bad `limit`, a window shorter than 1 ms, or an
+unknown `style`.
 
 ### `SlidingWindowStyle`: `"log"` vs `"gcra"`
 
-**`"log"` (timestamp log):** Stores a timestamped entry for every accepted request in a Redis sorted set (or Postgres `rate_limit_window_entries` table). On each acquire, entries older than the window boundary are evicted, and the remaining count is checked against `limit`. Exact, but memory scales with request volume. Log-style decisions carry a `request_id` that enables rollback via `refund()` (removes the entry: `ZREM` on Redis, a `DELETE` on Postgres).
+**`"log"`** stores a timestamped entry per accepted request in a Redis sorted set (or
+the Postgres `rate_limit_window_entries` table). Each acquire evicts entries older
+than the boundary and checks the remaining count. It is exact, but memory scales with
+volume. Log decisions carry a `request_id`, which enables `refund()`.
 
-**`"gcra"` (Generic Cell Rate Algorithm):** Stores a single value (the theoretical arrival time, TAT) in Redis or Postgres. No per-request log. More memory-efficient for high-throughput buckets. `refund()` restores the pre-acquire TAT from `decision.previous_state` (a no-op when the decision carries none). The `request_id` field is `None` on GCRA decisions.
+**`"gcra"`** stores one value, the theoretical arrival time, with no per-request log.
+It is more memory-efficient for high throughput. `refund()` restores the pre-acquire
+TAT from `decision.previous_state`; `request_id` is `None`.
 
 !!! note "Window boundary counts differ by style and backend"
+    `style="log"` enforces a hard ceiling: it records a new request only when fewer
+    than `limit` entries are live. After a rolling deploy lowers `limit`, entries
+    recorded under the old limit can remain live above the new ceiling; acquires deny
+    normally until enough age out rather than treating the stored count as
+    corruption. Similarly, shortening `window` or `ttl` on a live Redis GCRA bucket
+    can produce a denial wait longer than the new TTL; TaskQ keeps that denial on
+    Redis and clamps its advisory `retry_after` hint.
 
-    `style="log"` enforces a hard admission ceiling: it records a new request only when fewer than `limit` entries are live. After a rolling deploy lowers `limit`, entries recorded under the old limit can remain live above the new ceiling; acquires deny normally until enough entries age out, rather than treating the stored count as corruption. Similarly, when a rolling deploy shortens `window` or `ttl` on a live Redis GCRA bucket, an existing theoretical arrival time (TAT) written under the older configuration can legitimately produce a denial wait longer than the new key TTL; TaskQ keeps that denial on Redis and clamps its advisory `retry_after` hint instead of treating the reply as store corruption or falling back to Postgres.
+    Deployed Redis and Postgres GCRA intentionally admit up to `limit + 1` requests
+    at a zero-spread boundary: the burst bound is `int((window + arrival spread) /
+    emission_interval) + 1`. Do not assert an exact `limit` ceiling against
+    GCRA-backed buckets in tests or alerts; calibrate to that bound instead.
 
-    Deployed Redis and Postgres pure-GCRA intentionally admit up to `limit + 1` requests at a zero-spread window boundary: the algorithm's burst bound is `int((window + arrival spread) / emission_interval) + 1`, so even at zero arrival spread the boundary cell admits one extra request, and any non-zero arrival spread over a burst adds additional emissions proportionally. Do not assert an exact `limit` ceiling (or an uncalibrated `limit + 1` bound under concurrent or spread-out arrivals) against GCRA-backed buckets in tests or alerting; calibrate the assertion or alert threshold to `int((window + arrival spread) / emission_interval) + 1` (which simplifies to `limit + 1` only when arrival spread is zero).
-
-    `backend="memory"` is a stricter test twin: its GCRA also caps the in-window count at `limit`, so memory-backed runs can deny one request earlier than a deployed Redis or Postgres run at the same boundary.
+    `backend="memory"` is a stricter test twin: its GCRA also caps the in-window
+    count at `limit`, so a memory-backed run can deny one request earlier.
 
 !!! note "Postgres log-style acquire: bounded lock wait, fail-closed denial"
+    The log-style Postgres acquire serialises its per-bucket delete, count, and
+    insert behind a transaction-scoped advisory lock with a bounded wait: 5 s by
+    default, tunable with `TASKQ_SLIDING_WINDOW_LOCK_TIMEOUT_MS` (`0` or less waits
+    indefinitely). An uncontended racer pays one `pg_try_advisory_xact_lock`
+    statement; a contended one queues server-side, with the wait bounded by a
+    `lock_timeout` set inside a savepoint, plus a client-side backstop for a network
+    black hole.
 
-    The log-style Postgres acquire serialises its per-bucket DELETE/count/INSERT behind a transaction-scoped advisory lock, taken with a **bounded** wait: 5 s by default, tunable with `TASKQ_SLIDING_WINDOW_LOCK_TIMEOUT_MS` (`0` or less waits indefinitely). The acquire is two-tier: an uncontended racer pays exactly one `pg_try_advisory_xact_lock` statement, while a contended one queues **server-side**: Postgres' own lock scheduler hands the lock to the next waiter as each holder's transaction ends), with the wait bounded by a `lock_timeout` set inside a savepoint (and restored before the savepoint releases, so nothing leaks to later statements in the transaction), plus a client-side backstop that bounds the network-black-hole case where the server never answers. The window itself is unchanged and exact either way.
-
-    A racer that exhausts the wait budget (a pathologically contended bucket, or a holder whose connection died without releasing the lock) is **denied, never admitted**: it receives `RateLimitDecision(allowed=False)` with `retry_after` set to exactly one more budget. This is fail-closed: a racer that could not check the window must not admit past the limit. The dispatch layer treats it exactly like a window denial (job snoozed, then re-promoted), so a stuck bucket degrades to backpressure instead of stalling dispatch. A lock-timeout denial is *not* an empty bucket: repeated `ratelimit-lock-timeout` warnings in the worker logs are the signal that the bucket (or its lock holder) is contended or sick rather than merely busy. Refunding a lock-timeout denial is a no-op: nothing was admitted, so there is nothing to remove.
+    A racer that exhausts the budget is denied, never admitted: it receives
+    `RateLimitDecision(allowed=False)` with `retry_after` set to one more budget. The
+    dispatch layer treats it like a window denial (the job snoozes and is
+    re-promoted), so a stuck bucket becomes backpressure instead of stalling
+    dispatch. Repeated `ratelimit-lock-timeout` warnings mean the bucket is contended
+    or sick, not merely busy. Refunding a lock-timeout denial is a no-op.
 
 ### `acquire(*, redis_client, pg_pool, clock, settings) -> RateLimitDecision`
 
-All four keyword arguments default to `None`. `clock` drives the memory backend only; the store backends run on the store's own clock (Redis `TIME` in the scripts, PG `clock_timestamp()`). This matches `TokenBucket`'s contract: `clock` is required only for `backend="memory"` and raises `RuntimeError` there if not provided.
-
-- For `backend="memory"`: only `clock` is required.
-- For `backend="redis"`: `redis_client` and `settings` are required.
-- For `backend="postgres"`: `pg_pool` and `settings` are required.
+Same contract as `TokenBucket.acquire`: `clock` is required only for
+`backend="memory"` (and raises `RuntimeError` there if omitted), Redis needs
+`redis_client` and `settings`, Postgres needs `pg_pool` and `settings`.
 
 ### Log-style example
 
@@ -185,7 +220,7 @@ print(result.allowed, result.remaining)
 
 ### GCRA example
 
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec - fragment, names bound by an earlier fence
 sw_gcra = SlidingWindow(
     name="vendor_y_per_min",
     limit=60,
@@ -202,11 +237,13 @@ print(result.allowed, result.remaining)
 
 ## `ConcurrencyReservation`
 
-Controls how many jobs can hold a resource simultaneously using pre-allocated slot rows in Postgres (`taskq.reservation_slots`). Slots are acquired with `FOR UPDATE SKIP LOCKED` and held for a configurable `lease` duration. The worker heartbeat loop extends slot leases automatically.
+Bounds how many jobs hold a resource at once with pre-allocated slot rows in
+`taskq.reservation_slots`. Slots are acquired with `FOR UPDATE SKIP LOCKED` and held
+for a configurable `lease`; the worker heartbeat extends slot leases automatically.
 
 ### Constructor
 
-```python no-exec — not executed: excerpt of a larger listing (does not stand alone)
+```python no-exec - excerpt of a larger listing (does not stand alone)
 from taskq.ratelimit import ConcurrencyReservation
 from datetime import timedelta
 
@@ -226,28 +263,43 @@ class ConcurrencyReservation:
 
 | Parameter | Description |
 |---|---|
-| `name` | Unique reservation name. Must match `[A-Za-z_][A-Za-z0-9_]*`. |
-| `slots` | Number of concurrent slots. Must be an integer `>= 1`. |
-| `lease` | Duration a slot is held. Accepts `timedelta` or seconds as a finite number. Must remain `> 0` after conversion to `timedelta`. |
-| `lock_lease` | If provided and `lease < lock_lease`, a warning is logged. Used to detect misconfiguration with the worker lock lease. |
-| `clock` | Pass a `Clock` (or `FakeClock`) to use the in-memory backend for testing. If `None`, a real Postgres pool must be provided at acquire time. |
-| `schema` | Postgres schema name. Default `"taskq"`. **Must match `TASKQ_SCHEMA_NAME`** when using a non-default schema. Pass `settings.schema_name` from `WorkerSettings.load()`. |
+| `name` | Unique name matching `[A-Za-z_][A-Za-z0-9_]*`. |
+| `slots` | Concurrent slots; an integer `>= 1`. |
+| `lease` | How long a slot is held. Accepts `timedelta` or finite seconds, and must stay `> 0`. |
+| `lock_lease` | When given and `lease < lock_lease`, a warning is logged. |
+| `clock` | Pass a `Clock` (or `FakeClock`) to use the in-memory backend in tests. |
+| `schema` | Postgres schema, default `"taskq"`. Must match `TASKQ_SCHEMA_NAME` when you use a non-default schema; pass `settings.schema_name`. |
 
-Raises `ValueError` if `slots` is not an integer `>= 1` or `lease` is not a positive `timedelta`/finite numeric seconds representable as a positive `timedelta`. `bool`, non-integral, non-numeric, and non-finite values are rejected rather than coerced. Raises `asyncpg.UndefinedTableError` if the `reservation_slots` table has not been created; run `taskq migrate up` first. The keyword-only `keyed: bool = False` parameter is **internal**: it marks keyed-materialised instances as fleet-reclaimable and is not intended for hand-written code.
+Construction raises `ValueError` for a bad `slots` or `lease`, and
+`asyncpg.UndefinedTableError` when `reservation_slots` does not exist (run
+`taskq migrate up`). The keyword-only `keyed: bool = False` parameter is internal.
 
 ### `acquire(job_id, worker_id, pool=None, *, timeout=None) -> SlotLease`
 
-Acquires a slot, returning the `slot_index` as a `SlotLease` — an `int` subclass that also carries the fence token `release()` needs to tell this lease apart from an earlier, expired one on the same slot. Raises `ReservationUnavailable` when all slots are held. The keyword-only `timeout` bounds the pool acquire (forwarded to `asyncpg.Pool.acquire`); `None`, the default, waits unboundedly under pool starvation — callers with their own budget wrapper in hand should pass it. When `pool=None`, uses the in-memory backend (requires `clock=` at construction).
+Returns the `slot_index` as a `SlotLease`, an `int` subclass that also carries the
+fence token `release()` needs to tell this lease from an earlier, expired one on the
+same slot. Raises `ReservationUnavailable` when every slot is held. `timeout` bounds
+the pool checkout and is forwarded to `asyncpg.Pool.acquire`; the default `None` waits
+unboundedly under pool starvation. With `pool=None` it uses the in-memory backend,
+which requires `clock=` at construction.
 
 ### `release(slot_index, worker_id, pool=None) -> None`
 
-Releases a slot. No-op if `worker_id` does not match the held worker (prevents accidental double-release). The release is **fenced** when you pass back the `SlotLease` from `acquire()`: a stale lease whose fence no longer matches the slot row is a no-op, so a zombie attempt (heartbeats stalled, job reclaimed and redispatched) cannot free the slot its live successor holds. A plain `int` releases unfenced.
+No-op when `worker_id` does not match the held worker. The release is fenced when you
+pass back the `SlotLease` from `acquire()`: a stale lease whose fence no longer
+matches is a no-op, so a zombie attempt cannot free the slot its live successor holds.
+A plain `int` releases unfenced.
 
 ### `sync_slots(reservations, pool, *, schema="taskq", timeout=None) -> SyncResult`
 
-Module-level function. Synchronises slot rows in Postgres to match the current `slots` configuration: inserts missing rows, deletes excess free rows, and skips rows held by active jobs. Returns a `SyncResult(inserted, deleted, skipped_held)`. Call this after changing slot counts on a running deployment. The keyword-only `timeout` bounds the whole pass — one connection checkout and one statement per reservation, O(reservations) round trips — and raises `TimeoutError` when it fires; a reservation whose statement already committed stays synced, so the pass is safe to re-run. `None` (the default) keeps the unbounded shape for callers that manage their own deadline. The pass takes no advisory locks or bucket-wide lock sweep, only the ordinary row locks its writes need. A slot an acquire wins mid-shrink survives and is reported in `skipped_held` rather than silently deleted.
+Module-level. Synchronises slot rows to the current `slots` configuration: inserts
+missing rows, deletes excess free rows, and skips rows held by active jobs. Returns
+`SyncResult(inserted, deleted, skipped_held)`. Call it after changing slot counts on a
+running deployment. `timeout` bounds the whole pass and raises `TimeoutError` when it
+fires; a reservation whose statement already committed stays synced, so the pass is
+safe to re-run. A slot won mid-shrink survives and appears in `skipped_held`.
 
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec - fragment, names bound by an earlier fence
 from taskq.ratelimit import sync_slots
 
 result = await sync_slots([gpu_reservation], pool=pg_pool)
@@ -256,36 +308,26 @@ print(result.inserted, result.deleted, result.skipped_held)
 
 !!! warning "A never-synced reservation denies exactly like a saturated one"
     Acquiring a slot reads the `reservation_slots` rows. If no rows were ever
-    materialised for the name: the owned-instance pattern above
-    (a registry you construct and `.register()` on for non-job use) never
-    writes them; only a worker bootstrap (actor-declared instances, queue
-    caps) or an explicit `sync_slots`/`ensure_slots` call does; then **every
-    acquire is denied**, and the denial is indistinguishable from real
-    saturation at the point it bites: same `ReservationUnavailable`, same
-    `retry_after_seconds=5.0` (the default backoff; there is no held lease
-    to derive a hint from), same `reservation-unavailable` log line.
+    materialised for the name (a registry you built and `.register()`ed for non-job
+    use never writes them; only a worker bootstrap or an explicit
+    `sync_slots`/`ensure_slots` call does), every acquire is denied, and the denial is
+    indistinguishable from real saturation: same `ReservationUnavailable`, same
+    `retry_after_seconds=5.0`, same `reservation-unavailable` log line.
 
-    The distinguishing signal is the slot-row count:
+    The distinguishing signal is the row count:
 
     ```sql
     SELECT count(*) FROM "{schema}".reservation_slots
     WHERE bucket_name = 'gpu_slots';
     ```
 
-    `0` rows means **never materialised**: no acquire can ever succeed; fix
-    it by calling `sync_slots` (or passing the reservation through a worker's
-    actor declarations so bootstrap syncs it). `N` rows means the reservation
-    is live and a denial is ordinary contention: wait, or raise `slots` and
-    call `sync_slots` again. The programmatic twin of the row count is
-    `await reservation.slot_rows_exist(pool)`, the same read-only probe the
-    acquire path's own heal uses to tell "rows deleted out from under it"
-    apart from "rows present, all held".
-
-    Note what does **not** discriminate: the `/admin/reservations` page
-    renders a configured-but-never-synced reservation from its declared
-    config (all slots shown free), so the page alone cannot tell
-    "never materialised" from "materialised and idle": the row count is the
-    ground truth.
+    `0` means never materialised: no acquire can succeed. Call `sync_slots`, or
+    declare the reservation on an actor so bootstrap syncs it. `N` rows means the
+    reservation is live and the denial is ordinary contention: wait, or raise `slots`
+    and sync again. The programmatic twin is
+    `await reservation.slot_rows_exist(pool)`. The `/admin/reservations` page renders
+    a configured-but-never-synced reservation as all-free, so the row count is the
+    source of truth.
 
 ### Example
 
@@ -316,47 +358,31 @@ finally:
 
 ### `verify_reservation_slots(reservations, pool, *, schema="taskq", timeout=None) -> None`
 
-Module-level function. Verifies that a bucket's stored `reservation_slots` rows
-can serve its declared cap, and raises `ReservationSlotShapeError` naming every
-violating bucket when they cannot. It is the read-only companion of
-`sync_slots`: `sync_slots` reconciles the rows to the cap (inserting missing
-indices, deleting free excess, marking held excess `draining`), this proves the
-result can serve it.
+Module-level. Proves that a bucket's stored `reservation_slots` rows can serve its
+declared cap, and raises `ReservationSlotShapeError` naming every violating bucket
+when they cannot. It is the read-only companion of `sync_slots`.
 
-A bucket passes iff:
+A bucket passes when every declared index `0..N-1` exists and is not `draining`, no
+row has a negative `slot_index`, and no row at an index `>= N` exists that is not
+`draining`. Occupancy does not matter: a fully held bucket is healthy capacity, and so
+is an active rolling shrink whose excess rows are marked `draining`. What it does not
+tolerate is a bucket whose rows no longer match what a healthy reconcile produces: a
+missing index, a negative one, a desired index still `draining`, or a non-draining
+excess row left by a cap change nobody reconciled. Call `sync_slots` first; an
+`ensure` pass materialises missing rows but never drains a shrink's excess.
 
-- every declared index `0..N-1` exists and is not `draining`,
-- no row has a negative `slot_index`, and
-- no row at an index `>= N` exists that is not `draining`.
+All buckets are verified in one set-based statement: one checkout and one round trip,
+however many reservations you pass. An empty `reservations` does no database work,
+duplicate entries are checked once, and two different `slots` for one bucket name
+raise `ValueError` before the database is touched. `timeout` bounds the whole pass.
 
-Occupancy does not matter: a fully held bucket is healthy capacity. So is an
-**active rolling shrink** — the excess rows `sync_slots` cannot delete because a
-job still holds them are marked `draining`, and this check treats that mark as
-the stash it is. What it does not tolerate is a bucket whose stored rows no
-longer match what a healthy reconcile produces (a missing index, a negative
-one, a desired index still marked `draining`, or a non-draining excess row left
-by a cap change nobody reconciled): those states can deny every acquire, leave
-the bucket a slot short, or admit work above its declared cap. On its own the
-check therefore assumes the bucket has been reconciled — an `ensure` pass materialises missing rows but never drains the
-excess a shrink leaves behind, so call `sync_slots` first.
+The error is a plain `TaskQError`, deliberately not a `WorkerBootError`, so the helper
+is usable outside boot. Its `.violations` carries one
+`ReservationSlotShapeViolation(bucket_name, desired_slots, usable_slots,
+conflicting_slots)` per broken bucket.
 
-All buckets are verified in **one** set-based statement: one connection
-checkout and one round trip, however many reservations are passed. An empty
-`reservations` performs no database work at all; duplicate entries for one
-bucket are checked once, and two different `slots` for one bucket name raise
-`ValueError` before the database is touched. The keyword-only `timeout` bounds
-the whole pass (checkout and statement) and raises `TimeoutError` when it
-fires; `None` keeps the unbounded shape for callers that manage their own
-deadline.
-
-The error is a plain `TaskQError` — deliberately not a `WorkerBootError`,
-because this helper is usable outside worker boot — and its `.violations`
-carries one `ReservationSlotShapeViolation(bucket_name, desired_slots,
-usable_slots, conflicting_slots)` per broken bucket, so callers and probes can
-act on the counts instead of parsing the message.
-
-Set `TASKQ_SCHEMA_NAME` to a **scratch schema** before running this example: it
-writes `gpu_slots` and deliberately adds an invalid row.
+Set `TASKQ_SCHEMA_NAME` to a scratch schema before running this example: it writes
+`gpu_slots` and deliberately adds an invalid row.
 
 ```python
 import asyncio
@@ -410,158 +436,133 @@ asyncio.run(main())
 ```
 
 !!! note "At worker boot"
-    Under `TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY=error` the worker bootstrap
-    reconciles this worker's own declared reservations (vanilla actors and
-    workflow nodes) and then runs this check over them, refusing the boot with
-    `RateLimitSynchronizationError` if it fails. Operator-mutable queue-cap
-    buckets (`taskq:global:queue:<queue>`) are excluded — they are reconciled
-    by the queue-cap pass and refreshed live. See
-    [workers.md: Rate-limit and reservation slot synchronization](workers.md#rate-limit-and-reservation-slot-synchronization).
+    Under `TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY=error` the worker reconciles its own
+    declared reservations (vanilla actors and workflow nodes) and then runs this
+    check, refusing the boot with `RateLimitSynchronizationError` on failure.
+    Operator-mutable queue-cap buckets are excluded. See
+    [workers.md](workers.md#rate-limit-and-reservation-slot-synchronization).
 
 ---
 
 ## Queue-level concurrency cap
 
-`actor_config.max_concurrent` (set via `@actor(max_concurrent=...)`) is a **best-effort**
-per-actor damper, not a hard cap: dispatch reads its `running` count once per round before
-taking row locks, so concurrent dispatchers can over-admit by up to
-`(num_producers - 1) * max_concurrent` (see
-[deployment.md](deployment.md#max_concurrent-and-max_pending)). There was also no way to cap
-"at most N jobs from queue X, fleet-wide" independent of which or how many actors publish to
-that queue.
+`actor_config.max_concurrent` is a best-effort per-actor damper rather than a hard cap:
+dispatch reads its `running` count once per round before taking row locks, so
+concurrent dispatchers can over-admit by up to `(num_producers - 1) * max_concurrent`
+(see [deployment.md](deployment.md#scaling-notes)). There was also no
+way to cap "at most N jobs from queue X, fleet-wide" regardless of which actors publish
+to it.
 
-The queue-level concurrency cap fills both gaps. It is leased-slot based: acquiring a slot
-is a single read-and-write statement against one physical row: so unlike
-`actor_config.max_concurrent` it has no read-then-decide window and **is** a hard cap.
+The queue-level cap fills both gaps. It is leased-slot based, so acquiring a slot is a
+single read-and-write statement against one row, with no read-then-decide window, and
+it is a hard cap.
 
 ### Mechanism
 
-Set the `max_concurrent` column on the `"{schema}".queues` table row for a queue:
+Set `max_concurrent` on the queue's row in `"{schema}".queues`:
 
 ```bash
 taskq queues set-max-concurrent external-api --max-concurrent 20
 ```
 
-Or in SQL. Note the **UPSERT**: nothing in TaskQ ever inserts a `queues` row, so a plain
-`UPDATE ... WHERE name = ...` matches zero rows and silently does nothing on a fresh
-deployment.
+Or in SQL. Note the upsert: nothing in TaskQ inserts a `queues` row, so a plain
+`UPDATE ... WHERE name = ...` matches zero rows on a fresh deployment.
 
 ```sql
 INSERT INTO "taskq".queues (name, max_concurrent) VALUES ('external-api', 20)
 ON CONFLICT (name) DO UPDATE SET max_concurrent = EXCLUDED.max_concurrent, updated_at = clock_timestamp();
 ```
 
-The column is nullable: `NULL` means uncapped. This deliberately diverges from the
-`actor_config.max_concurrent` convention at one point: the actor setting accepts `0`
-as an emergency-drain mode, but a queue cap of `0` is rejected (minimum `1`, maximum
-`10,000`, the practical leased-slot ceiling — every cap materialises one slot row
-per unit, and the reconcile stays inside its statement timeouts at that bound;
-queues needing more concurrent work run uncapped with per-actor controls); for a
-queue, uncapped is `NULL`, and a hard stop belongs at the actor level. This is DB
-configuration, not a decorator argument, deliberately: a per-worker
-settings/env-var approach was considered and rejected because it risks configuration drift
-across a fleet during rolling deploys (two workers disagreeing on a queue's cap would make
-`RateLimitRegistry.register()`'s idempotency check raise `ValueError`). A single
-Postgres-resident value avoids that drift, mirroring how `queues.mode`
-already works for dispatch fairness. A cap stored above `10,000` by an older
-release keeps enforcing on every worker read and can be lowered or cleared
-through the normal seams — the ceiling bounds new writes only.
+The column is nullable, and `NULL` means uncapped. This differs from
+`actor_config.max_concurrent` at one point: the actor setting accepts `0` as a drain
+mode, while a queue cap of `0` is rejected (minimum `1`, maximum `10,000`). For a
+queue, uncapped is `NULL`, and a hard stop belongs at the actor level.
+
+The value lives in Postgres rather than a per-worker setting on purpose: a
+settings-based cap would drift across a rolling deploy, and two workers disagreeing
+about a queue's cap would make `RateLimitRegistry.register()`'s idempotency check
+raise `ValueError`. A cap stored above `10,000` by an older release keeps enforcing;
+the ceiling bounds new writes only.
 
 ### At worker startup
 
-For every queue in `settings.queues` with a non-null `max_concurrent`, the worker registers a
-`ConcurrencyReservation` named via the internal `queue_concurrency_reservation_name(queue)`
-helper (which returns `f"taskq:global:queue:{queue}"`) and pre-allocates its slots, reusing
-the exact same distributed, leased-slot machinery as any other `ConcurrencyReservation`
-(Postgres `FOR UPDATE SKIP LOCKED`, heartbeat-renewed leases), not a new mechanism. It is the
-same pass the live refresh runs (see below), so boot and a live cap change cannot diverge.
+For every queue in `settings.queues` with a non-null `max_concurrent`, the worker
+registers a `ConcurrencyReservation` named by the internal
+`queue_concurrency_reservation_name(queue)` helper (which returns
+`f"taskq:global:queue:{queue}"`) and pre-allocates its slots, reusing the same leased
+slot machinery as any other reservation. It is the same pass the live refresh runs, so
+boot and a live change cannot diverge.
 
-If the slot-sync step fails, **worker startup crashes loudly** rather than continuing: the cap
-is registered before its slot rows are synced, and dispatch has no retry path, so a
-warn-and-continue would leave every dispatch on that queue denied until a manual restart. A
-crashed worker is retried by the process supervisor, and the sync is idempotent: the next boot
-reconciles the rows.
+If the slot sync fails, startup crashes rather than continuing: the cap is registered
+before its rows are synced, dispatch has no retry path, and a warn-and-continue would
+leave every dispatch on that queue denied until a manual restart. The supervisor
+retries the worker, and the sync is idempotent.
 
 ### Live updates (no worker restart)
 
-A cap change reaches running workers through the `queue_control_channel` notification every
-`queues` write already broadcasts. Each worker's queue-cap refresh loop re-reads the stored
-caps for its own `settings.queues` and applies them: a new or resized cap replaces the
-registry's reservation and reconciles the bucket, and a cleared cap retires the reservation and
-drains the bucket. The wake rides the worker's existing NOTIFY connection, so live refresh costs
-no extra PostgreSQL connection; a bounded fallback poll
-(`TASKQ_QUEUE_CAP_REFRESH_INTERVAL`, default 30 s) covers a missed notification and the
-reconnect backfill re-reads immediately after the listener reconnects.
+A cap change reaches running workers through the `queue_control_channel`
+notification every `queues` write broadcasts. Each worker's queue-cap refresh loop
+re-reads the stored caps for its own `settings.queues`: a new or resized cap replaces
+the registry's reservation and reconciles the bucket, and a cleared cap retires the
+reservation and drains the bucket. The wake rides the existing NOTIFY connection, so
+live refresh costs no extra connection; a bounded fallback poll
+(`TASKQ_QUEUE_CAP_REFRESH_INTERVAL`, default 30 s) covers a missed notification, and
+the reconnect backfill re-reads immediately.
 
-For a cap a worker already holds, admission does not depend on that worker having heard the
-latest change. The `reservation_slots` rows are the authority: a shrink marks the surplus
-`draining`, every acquire and every headroom probe skips a marked row, and a marked row is
-deleted when its holder releases. A worker still running the pre-change cap therefore cannot
-serve the retired surplus; a cleared cap whose reservation it has not yet dropped can only
-under-admit. A newly created cap is the propagation boundary: until a worker's first refresh
-learns it, that worker has no reservation to acquire. The notification and fallback poll bound
-that convergence window.
+Admission never depends on a worker having heard the latest change. The
+`reservation_slots` rows are the authority: a shrink marks surplus rows `draining`,
+every acquire and headroom check skips a marked row, and a marked row is deleted when
+its holder releases. A worker still running the pre-change cap cannot serve the retired
+surplus; a cleared cap it has not dropped yet can only under-admit. A newly created
+cap is the propagation boundary: until a worker's first refresh learns it, that worker
+has no reservation to acquire.
 
-The maintenance leader's `leader.queue_caps` loop is the backstop for edits that move no slot
-row: a direct `UPDATE queues SET max_concurrent = ...` notifies the fleet (so workers refresh
-their registries) but reconciles nothing, and a queue no worker consumes has nobody to notice
-either. The leader reconciles every stored queue in bounded rotation batches; see
-[maintenance-sweeps.md](maintenance-sweeps.md#1-what-the-sweeps-are).
+The maintenance leader's `leader.queue_caps` loop is the backstop for edits that move
+no slot row: a direct `UPDATE queues SET max_concurrent = ...` notifies the fleet but
+reconciles nothing, and a queue no worker consumes has nobody to notice. The leader
+reconciles every stored queue in bounded rotation batches; see
+[maintenance-sweeps.md](maintenance-sweeps.md#what-runs).
 
 ### At dispatch time
 
 If a job's claim-time routing queue has a registered cap, the worker prepends that
-reservation to the job's acquire list before running the actor, transparent to actor code,
-no `@actor` argument needed. For a producer-placed row, the routing queue is its `jobs.queue`
-label. For a re-pended row whose actor has moved queues, it is the actor's current assignment;
-the historical label remains on the row and in the job context, logs, and metrics, but its cap
-does not govern admission.
+reservation to the job's acquire list before running the actor, transparent to actor
+code. For a producer-placed row the routing queue is its `jobs.queue` label; for a
+re-pended row whose actor moved, it is the actor's current assignment, and the
+historical label stays on the row, in logs, and in metrics without governing
+admission.
 
-The claim's reservation-headroom gate also reads queue-cap occupancy, scoped to the same
-routing queue: an actor whose running jobs hold a queue's cap slots is admitted nothing **on
-that queue** while the cap bucket is full, while its claims on every other queue flow
-untouched. An actor holding nothing in the cap bucket is never gated by it (the first-claim
-doctrine: post-claim acquire stays the admission authority).
+The claim's reservation-headroom check also reads queue-cap occupancy for the same
+routing queue: an actor whose running jobs hold a queue's cap slots is admitted nothing
+on that queue while the bucket is full, while its claims on other queues flow
+untouched.
 
-#### Workflow rows honor the same cap (the one-mechanism law)
+#### Workflow rows honor the same cap
 
-A workflow row — a step's dispatch, the map's child fan, the loop's advance — claims through
-the SAME fleet dispatch and executes through the workflow intercept. The intercept acquires
-the SAME queue-cap reservation from the SAME registry through the SAME denial-retry helper
-the vanilla pre-flight uses, so a rate-limited queue's flow fires at the limit's cadence,
-never a burst. The slot law is the holds' own: a denial snoozes the row back to the pending
-pool (budget-free — the worker is NOT parked, the consumer loop moves on), the deny bumps the
-same `taskq.ratelimit.denials` counter, and the slot RELEASES when the attempt is over — a
-held node (a human gate) is not occupancy: the queue's capacity is back while the run waits.
-The dispatch SQL's reservation-headroom damper reads a workflow row's held slot exactly as it
-reads a vanilla row's (the `reservation_slots.job_id → jobs.actor` derivation is row
-kind-blind), so one mechanism gates both populations.
+A workflow row claims through the same fleet dispatch and executes through the
+workflow intercept, which acquires the same queue-cap reservation from the same
+registry through the same denial-retry helper. A rate-limited queue's flow therefore
+fires at the limit's cadence, never a burst. A denial snoozes the row back to the
+pending pool budget-free (the worker is not parked, the consumer loop moves on), bumps
+the same `taskq.ratelimit.denials` counter, and the slot releases when the attempt is
+over, so a held node is not occupancy: the queue's capacity returns while the run
+waits.
 
-#### Workflow steps declare their own buckets (the authoring face)
+#### Workflow steps declare their own buckets
 
-A QUEUE cap bounds concurrency ("5 concurrent"). A STEP's own bucket
-bounds CADENCE ("50/min") — the LLM fleet's varying latency makes the
-two different instruments. The workflow authoring surface takes the
-vanilla `rate_limits=` face: on a `step`, on a `route` arm (per-arm
-buckets), and on a `map_source` (its children's buckets).
+A queue cap bounds concurrency ("5 concurrent"); a step's own bucket bounds cadence
+("50/min"), and the two are different instruments. The workflow authoring surface
+takes the vanilla `rate_limits=` face: on a `step`, on a `route` branch, and on a
+`map_source` for its children.
 
-**WHICH DOOR HONORS THE BUCKETS — the two drivers are not the same
-instrument.** The buckets bind at the FLEET's dispatch claim: the
-worker's consumer acquires the row's buckets (the same registry, the
-same denial path as the vanilla pre-flight — a deny snoozes the row
-budget-free and re-promotes it). The IN-PROCESS driver
-(`FlowRunner.drive(..., execute=True)`, the dev-loop door) claims and
-executes nodes directly and runs NO rate-limit acquire — a fence driven
-in-process finishes at full speed with `rate_limit_blocked_count=0` on
-every row, no matter what the buckets declare. That is not the
-rate limiting being broken; it is the gate living at the door the
-in-process driver does not pass through. To see the buckets honored,
-drive the orchestration-only face — `drive(flow_id, execute=False)` —
-and let a real worker execute the rows (`docs/guides/workflows.md`'s
-"the orchestration-only drive"; the worker must register the buckets —
-the boot's registry collection below). The fence below runs as-is
-under the docs-example harness (in-process — it proves the WIRING, the
-stamp and the boot registration, not the throttle):
+The buckets bind at the fleet's dispatch claim: the worker's consumer acquires the
+row's buckets through the same registry and denial path as the vanilla pre-flight. The
+in-process driver (`FlowRunner.drive(..., execute=True)`) claims and executes nodes
+directly and runs no rate-limit acquire, so a run driven in-process finishes at full
+speed with `rate_limit_blocked_count=0` on every row. To see buckets honored, drive the
+orchestration-only face (`drive(flow_id, execute=False)`) and let a real worker execute
+the rows. The fence below runs as-is under the docs-example harness and proves the
+wiring, the stamp, and the boot registration, not the throttle:
 
 ```python
 import asyncio
@@ -593,7 +594,7 @@ class Ingest(BaseModel):
 class Image(BaseModel):
     # The DISTINCT required faces are what the union consumer's
     # discriminator demands: field-identical members decode by
-    # first-match luck downstream — carry the discriminator even when
+    # first-match luck downstream: carry the discriminator even when
     # this page never decodes the union.
     kind: Literal["image"]
     v: int
@@ -609,7 +610,7 @@ class Report(BaseModel):
 
 
 # The buckets: python-llm at 50/min, gpu-ocr at 2 concurrent-equivalents
-# of cadence (2 tokens, refilled at 1/s), the audio arm its own.
+# of cadence (2 tokens, refilled at 1/s), the audio branch its own.
 llm_bucket = TokenBucket("fleet-llm", capacity=50, refill_per_second=50 / 60)
 ocr_bucket = TokenBucket("fleet-ocr", capacity=2, refill_per_second=1.0)
 audio_bucket = TokenBucket("fleet-audio", capacity=10, refill_per_second=1.0)
@@ -659,169 +660,117 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-How it honors them — ONE mechanism, the authoring face added:
+How the buckets reach the rows:
 
-- **The fork stamps the rows.** The map/route fork writes the buckets'
-  NAMES onto each child row's metadata; a static step's row carries its
-  own the same way. The ROW holds its admission terms.
-- **The claim path honors them.** The workflow intercept's rate-limit
-  gate acquires the row's buckets in ONE call with the queue cap — the
-  same registry, the same acquire helper, the same denial path: a deny
-  snoozes the row budget-free (the worker is NOT parked) and bumps the
-  same `taskq.ratelimit.denials` counter.
-- **The boot registers the instances.** The worker's boot collects
-  every workflow-declared bucket instance into the same
-  `RateLimitRegistry` the vanilla actors fill (a same-name/different-
-  config conflict refuses the boot — the bootstrap's own law).
-- **A name nothing registers warns** (`workflow-rate-limit-name-
-  unregistered` — probably a typo, never a refusal; it may be declared
-  on another app the fleet serves). At claim time a row naming an
-  unknown bucket is the FAIL-CLOSED arm: the row parks budget-free,
-  LOUD — never admitted unprotected.
-- **A keyed ref (`KeyedRateLimitRef`) resolves per child.** Declare it
-  on a map/route fan-out (`map_source(src, item,
-  rate_limits=[KeyedRateLimitRef.typed(ItemModel, ...)])`) or on the
-  entry step (the run's own input first, then its data args — two runs,
-  two inputs, two buckets): the fork/static-insert runs each child's
-  `key_fn` against THAT child's own declared payload and stamps the
-  concrete name (`f"{base_name}:{key}"`) onto the child's row. At claim
-  the concrete name resolves back through the boot's collected decls —
-  the per-key bucket materializes on first acquire (lazy registration,
-  the same entry cap — a cap hit is the budget-free park at the gate —
-  and idle-eviction bound the vanilla keyed acquires run), so each
-  tenant's children queue on THEIR OWN bucket. A child whose key cannot
-  resolve fails the fork loudly (the error names the child) — no row
-  lands half-stamped. A keyed term on a node whose args resolve from
-  parent results is refused at the wiring (no payload exists at
-  create). The RESERVATION face is cohort-scoped: a fan-out source's
-  children ride the source row's already-resolved names (one bucket per
-  run), a keyed reservation on a fan-out source must bind the source's
-  declared payload face, and an arm's keyed reservation refuses.
-  The runnable demonstration (two tenants, one keyed rate limit, one
-  `round_robin` queue) is `examples/tenant_fairness_demo/` — its run
-  prints the per-child bucket names, the per-key acquire/deny trace,
-  and both tenants' completion.
+- **The fork stamps the rows.** A map or route fork writes the bucket names onto each
+  child row's metadata; a static step's row carries its own the same way.
+- **The claim path honors them.** The workflow intercept's gate acquires the row's
+  buckets in one call with the queue cap: same registry, same helper, same denial
+  path.
+- **The boot registers the instances.** The worker collects every workflow-declared
+  bucket into the same `RateLimitRegistry` the vanilla actors fill. A same-name,
+  different-config conflict refuses the boot.
+- **An unregistered name warns** (`workflow-rate-limit-name-unregistered`), which is
+  usually a typo and never a refusal. At claim time a row naming an unknown bucket
+  parks budget-free and loud, never admitted unprotected.
+- **A keyed ref resolves per child.** Declare it on a map or route fan-out or on the
+  entry step; the fork runs each child's `key_fn` against that child's own payload and
+  stamps the concrete name (`f"{base_name}:{key}"`). At claim the name resolves back
+  through the collected declarations, and the per-key bucket materializes on first
+  acquire, so each tenant's children queue on their own bucket. A key that cannot
+  resolve fails the fork loudly. The RESERVATION face is cohort-scoped: a fan-out
+  source's children ride the source row's resolved names, and a route branch's keyed
+  reservation is refused. The runnable demonstration is `examples/tenant_fairness_demo/`.
 
-**WHERE THE DENIAL RECEIPT LIVES — read the column for what it
-counts.** The job row's `rate_limit_blocked_count` column is bumped on
-the VANILLA actor's pre-flight denial path only. A WORKFLOW row's
-flow-dispatch denial (the intercept's acquire above) currently writes
-NO row-column receipt: the throttled cadence is proven by the rows'
-`started_at` timestamps, the `taskq.ratelimit.denials` counter, and
-the worker's `dispatch-flow-rate-limit-denied` log event — an operator
-grepping the job rows for denial counts on throttled workflow children
-will find zeros. The honest observability face for a flow's throttling
-is the counter + the worker log; the per-job column answers the
-vanilla actors' contention question (`rate-limiting.md`'s "How it
-works" below), not the flow rows'.
-
-### How it works
-
-The queue-level cap is a fleet-wide limit applied per-queue rather than opted into per
-worker or actor. This ensures consistent behavior across all workers in a deployment without
-requiring per-actor configuration.
+**The denial receipt lives on vanilla rows only.** The job row's
+`rate_limit_blocked_count` column is bumped on the vanilla pre-flight denial path. A
+workflow row's flow-dispatch denial writes no column: the throttled cadence is proven
+by the rows' `started_at` timestamps, the `taskq.ratelimit.denials` counter, and the
+`dispatch-flow-rate-limit-denied` log event. An operator grepping workflow rows for
+denial counts finds zeros.
 
 ---
 
 ## Per-partition concurrency budget
 
-A queue cap bounds the queue. A **per-partition budget** bounds one tenant of a
+A queue cap bounds the queue; a per-partition budget bounds one tenant of a
 `round_robin` queue: at most N jobs for one `fairness_key` at once, fleet-wide. It
-is the answer to "one customer's burst must not consume the whole queue", where
-the queue cap answers "this queue must not consume the whole database".
+answers "one customer's burst must not consume the whole queue".
 
-The budget is stored in the same `queues` row, in `max_concurrent_per_key`:
+The budget lives in the same `queues` row, in `max_concurrent_per_key`:
 
 ```bash
 taskq queues set-max-concurrent-per-key multi --max-concurrent-per-key 4
 taskq queues set-max-concurrent-per-key multi --clear
 ```
 
-It is nullable (`NULL` means no per-partition budget) and only meaningful on a
-`round_robin` queue. Clearing it before switching a queue back to `strict_fifo` is
-the operator's step: setting `strict_fifo` on a queue that still carries a budget
-fails closed with the fix in the message, because a per-partition budget cannot bind
-where claims are arrival-ordered. Setting a budget on a queue that has no row fails
-for the same reason (an absent queue runs `strict_fifo`); clearing one on an absent
-queue is an idempotent no-op.
+It is nullable and only meaningful on a `round_robin` queue. Clearing it before
+switching back to `strict_fifo` is your step: setting `strict_fifo` on a queue that
+still carries a budget fails closed with the fix in the message, because a
+per-partition budget cannot bind where claims are arrival-ordered. Setting a budget on
+a queue with no row fails for the same reason; clearing one on an absent queue is an
+idempotent no-op.
 
 ### Partition identity and `NULL` fairness keys
 
-A partition is identified by `(queue, COALESCE(fairness_key, '__null__'))`. The
-coalescing is the dispatch CTE's own: a row enqueued with **no** fairness key and a
-row enqueued with the literal fairness key `'__null__'` land in the **same**
-partition, so a producer cannot escape the budget by omitting the key. Every
-partition's slot bucket is the reserved-prefix name
-`taskq:global:partition:<queue>:<sha256-hex of the key>`, and the raw key never
-appears in a bucket name, a metric label, or a log line; operator surfaces carry
-the queue plus a truncated digest instead.
+A partition is `(queue, COALESCE(fairness_key, '__null__'))`, the dispatch query's own
+coalescing. A row enqueued with no key and a row enqueued with the literal key
+`'__null__'` land in the same partition, so a producer cannot escape the budget by
+omitting the key. Each partition's slot bucket is named
+`taskq:global:partition:<queue>:<sha256-hex of the key>`; the raw key never appears in
+a bucket name, metric label, or log line, and operator surfaces show the queue plus a
+truncated digest.
 
 ### Lifecycle
 
-Partitions are created lazily, on a job's first admission, and reconciled against
-the stored budget as the worker read it:
+Partitions are created lazily on a job's first admission and reconciled against the
+stored budget as the worker read it:
 
-- **grow**: the next admission to that partition adds the new slots.
-- **shrink**: the next admission to that partition marks surplus slots
-  `draining`, the live holders finish, and the marked rows are deleted when they
-  release. Holders above the new budget keep running; they are the surplus being
-  retired, not a violation.
-- **clear**: the worker's next queue-config refresh removes the partition policy
-  immediately so subsequent claims hold no partition slot, and no synchronous
-  per-tenant `draining` rewrite is performed. Existing slot rows go idle once
-  in-flight holders release and are lazily reclaimed by per-worker idle eviction
-  and the maintenance leader's idle-keyed sweep (after the one-hour idle
-  threshold); restoring a budget later re-materializes or reconciles the bucket
-  on the next admission.
-- a **deleted `queues` row**: follows the same immediate-relaxation lifecycle as
-  clear. Refresh drops the partition policy so subsequent claims hold nothing,
-  and existing slot rows go idle for lazy worker eviction and the fleet
-  idle-keyed sweep. Only a worker racing a clear or delete while reconciling a
-  stale budget enters the fenced zero-slot retirement drain (always authorized
-  when the stored budget is absent).
+- **grow:** the next admission adds the new slots.
+- **shrink:** the next admission marks surplus slots `draining`; holders finish and the
+  marked rows are deleted on release. Holders above the new budget keep running.
+- **clear:** the next queue-config refresh removes the policy so subsequent claims
+  hold no partition slot, with no synchronous per-tenant drain rewrite. Existing rows
+  go idle once holders release and are reclaimed by per-worker idle eviction and the
+  leader's idle-keyed sweep after the one-hour threshold. Restoring a budget
+  re-materializes the bucket on the next admission.
+- **deleted `queues` row:** follows the same immediate relaxation as clear.
 
-Two writes race here: an operator changing the budget and a worker reconciling from
-its last read. The bucket's reconcile is fenced by the `queues` row itself, so a
-sync measured against a stale budget is refused rather than written; the worker
-re-reads the stored value and re-applies. `taskq.queue.partition_capacity_reconciliations`
-counts each outcome (`created`, `grown`, `shrunk`, `unchanged`, `rejected`,
-`retired`).
+Two writes race here: an operator changing the budget and a worker reconciling from its
+last read. The bucket's reconcile is fenced by the `queues` row, so a sync measured
+against a stale budget is refused rather than written; the worker re-reads and
+re-applies. `taskq.queue.partition_capacity_reconciliations` counts each outcome
+(`created`, `grown`, `shrunk`, `unchanged`, `rejected`, `retired`).
 
 ### Claim-time damper and admission authority
 
-Two mechanisms cooperate, and only the second one is an authority:
+Two mechanisms cooperate, and only the second is an authority:
 
 - **The damper** keeps a saturated partition's rows from being claimed at all. The
-claim CTE reads each candidate cohort's live held slots, so an unkeyed or idle
-partition (no slot row at all) has its full budget and its first claim lands
-immediately, while a partition at its budget contributes no candidates that round.
-Its neighbours on the same queue keep flowing. An expired lease, or a row above a
-shrunken budget, is not occupancy.
-- **The admission authority** is the post-claim acquire, exactly as for the queue
-cap: a slot is taken before the actor body runs, and a denial is a capacity
-result, not a failure. `taskq.queue.partition_denials{queue,reason}` separates
-contention (`concurrency`, the budget is fully held, so waiting helps) from this
-worker's own tracked-partition guardrail (`key_capacity`, a new partition waits
-for idle eviction or an operator raising the budget).
+  claim query reads each candidate cohort's live held slots, so an unkeyed or idle
+  partition has its full budget and its first claim lands immediately, while a
+  partition at its budget contributes no candidates that round. Neighbouring
+  partitions keep flowing. An expired lease, or a row above a shrunken budget, is not
+  occupancy.
+- **The admission authority** is the post-claim acquire, exactly as for the queue cap:
+  a slot is taken before the actor body runs, and a denial is a capacity result, not a
+  failure. `taskq.queue.partition_denials{queue,reason}` separates contention
+  (`concurrency`, waiting helps) from this worker's own tracked-partition guardrail
+  (`key_capacity`, a new partition waits for idle eviction or a raised budget).
 
-The claim-time damper is what keeps a saturated tenant's backlog from consuming
-consumer slots: without it, every one of those rows would be claimed, denied and
-rescheduled. The release's isolation SLO pins that behaviour.
+The damper is what keeps a saturated tenant's backlog from consuming consumer slots;
+without it, every one of those rows would be claimed, denied, and rescheduled.
 
-### The two silent footguns, now warned about
+### The two silent footguns
 
-Both mistakes look like a working configuration from the operator's side:
+- A `fairness_key` sent to a `strict_fifo` queue is stored and ignored, so tenants are
+  not isolated at all. The worker logs
+  `queue-fairness-key-ignored-on-strict-fifo` once per queue per window.
+- Rows with no `fairness_key` on a `round_robin` queue all claim in the single
+  `__null__` partition, so a per-partition budget binds them together. The worker logs
+  `queue-round-robin-unkeyed-claims` once per queue per window.
 
-- A `fairness_key` sent to a `strict_fifo` queue is stored and ignored (claims are
-arrival-ordered), so tenants are not isolated at all. The worker logs
-`queue-fairness-key-ignored-on-strict-fifo` at most once per queue per window.
-- Rows with **no** `fairness_key` on a `round_robin` queue all claim in the single
-`__null__` partition, so the queue round-robins over one bucket and a
-per-partition budget binds them all together. The worker logs
-`queue-round-robin-unkeyed-claims` at most once per queue per window.
-
-Neither line carries the fairness key, and both cost the hot path no query: they
-are derived from the claimed row and the queue policy the worker already holds.
+Neither line carries the key, and neither costs the hot path a query.
 
 ### Inspecting the partitions holding work
 
@@ -829,28 +778,24 @@ are derived from the claimed row and the queue policy the worker already holds.
 taskq queues partitions multi --limit 50
 ```
 
-One row per partition holding live leases right now: the digest its log lines
-carry, every live slot it holds, the live slots below the current budget
-(`in_cap`, the occupancy the claim damper charges), and the queue's stored
-budget (`-` when none). The output is keyset-paginated by complete partitions
-and prints the next page's cursor, so a high-cardinality tenant population is
-walked a page at a time. The
-same read backs the Admin UI's queue detail page and
-`taskq.insights.fetch_queue_partitions`; the leader's partition sampler publishes
-the queue-only aggregates `taskq.queue.partition_active_count`,
-`taskq.queue.partition_saturated_count` and `taskq.queue.partition_held_slots`
-(see [observability.md: Metrics reference](observability.md#3-metrics-reference)).
+One row per partition holding live leases right now: the digest its logs carry, every
+live slot it holds, the live slots below the current budget (`in_cap`, the occupancy
+the damper charges), and the queue's stored budget (`-` when none). Output is
+keyset-paginated by complete partitions and prints the next cursor. The same read
+backs the admin UI's queue detail page and `taskq.insights.fetch_queue_partitions`;
+the leader's sampler publishes the aggregates `taskq.queue.partition_active_count`,
+`taskq.queue.partition_saturated_count`, and `taskq.queue.partition_held_slots`.
 
-`taskq.reservation.slots_used{bucket}` deliberately does **not** report partition
-buckets: one series per tenant would be unbounded.
+`taskq.reservation.slots_used{bucket}` deliberately omits partition buckets: one
+series per tenant would be unbounded.
 
 ---
 
 ## `RateLimitDecision`
 
-Returned by every `acquire()` call. Frozen dataclass.
+Returned by every `acquire()`. Frozen dataclass.
 
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec - fragment, names bound by an earlier fence
 @dataclass(frozen=True, slots=True)
 class RateLimitDecision:
     allowed: bool
@@ -865,24 +810,27 @@ class RateLimitDecision:
 
 | Field | Description |
 |---|---|
-| `allowed` | `True` if the request was granted. |
-| `remaining` | Tokens/slots remaining after this call. For GCRA, this is an estimate. |
-| `retry_after` | How long to wait before retrying. `timedelta(0)` on allowed decisions. `None` when `refill_per_second=0` and the quota is exhausted: there is no automatic recovery time. |
-| `bucket_name` | Name of the rate-limit primitive. |
-| `backend` | Which backend processed the request: `"redis"`, `"postgres"`, or `"memory"`. |
-| `request_id` | UUID string set on log-style sliding window decisions. Required for `refund()` on the Redis log-style path. `None` for all other primitives and styles. |
-| `previous_state` | GCRA only: theoretical-arrival-time snapshot carried for refund; `None` otherwise. |
-| `requested` | Tokens this request asked to spend. `1.0` is the fixed-cost default; a keyed rate limit's `cost_fn` sets it per job (`log_decision` emits it only when it differs from `1.0`). |
+| `allowed` | Whether the request was granted. |
+| `remaining` | Tokens or slots left after the call. For GCRA this is an estimate. |
+| `retry_after` | How long to wait. `timedelta(0)` on allowed decisions; `None` when a fixed quota is exhausted with no recovery time. |
+| `bucket_name` | Name of the primitive. |
+| `backend` | `"redis"`, `"postgres"`, or `"memory"`. |
+| `request_id` | UUID string on log-style sliding-window decisions, required for `refund()`. `None` otherwise. |
+| `previous_state` | GCRA only: the TAT snapshot carried for refund. |
+| `requested` | Tokens this request asked to spend (`1.0` by default; a keyed `cost_fn` sets it per job). |
 
-**`retry_after` vs `ReservationUnavailable.retry_after`:** `RateLimitDecision.retry_after` can be `None` (when `refill_per_second=0`). `ReservationUnavailable.retry_after` is always a non-`None` `timedelta`: the registry substitutes `DEFAULT_RESERVATION_BACKOFF = timedelta(seconds=5)` before raising, so callers of `acquire_for_actor` never receive a `None` backoff on the exception.
+`RateLimitDecision.retry_after` can be `None`, while
+`ReservationUnavailable.retry_after` is always a non-`None` `timedelta`: the registry
+substitutes `DEFAULT_RESERVATION_BACKOFF = timedelta(seconds=5)` before raising, so
+callers of `acquire_for_actor` never get a `None` backoff.
 
 ---
 
 ## `RateLimitState` (peek)
 
-Returned by `peek()` on all rate-limit primitives. A read-only snapshot of current bucket state; no tokens are consumed.
+`peek()` returns a read-only snapshot on every primitive without consuming anything:
 
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec - fragment, names bound by an earlier fence
 from taskq.ratelimit.decision import RateLimitState
 
 
@@ -901,87 +849,27 @@ class RateLimitState:
     refill_per_second: float | None  # TB only
 ```
 
-### `peek()` usage
+For Redis backends pass `redis_client=` and `settings=`; for Postgres pass `pg_pool=`
+and `settings=`; the memory backend needs only `clock`.
 
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec - fragment, names bound by an earlier fence
 # Read current bucket state without consuming tokens
 state = await bucket.peek(clock=clock)
 print(state.tokens_remaining, state.is_exhausted)
-```
 
-For Redis backends, pass `redis_client=...` and `settings=...`. For Postgres backends, pass `pg_pool=...` and `settings=...`. For memory backend, only `clock` is required; the store backends run on the store's own clock and ignore it.
+# Reset a bucket to full capacity (single DEL on Redis, DELETE on Postgres)
+await bucket.reset()
 
-### `reset()` usage
-
-Reset a bucket to full capacity instantly:
-
-```python no-exec — not executed: fragment, names bound by an earlier fence
-await bucket.reset()  # or with DI: redis_client=..., pg_pool=..., settings=...
-```
-
-Redis: single `DEL` call. Postgres: `DELETE FROM rate_limit_buckets`. Memory: restore `capacity` and reset timestamp. Idempotent: no error if the bucket doesn't exist.
-
-### Registry-level peek/reset
-
-```python no-exec — not executed: fragment, names bound by an earlier fence
-# Peek all registered rate limits
+# Registry-level access
 states = await registry.peek_all(clock=clock)
-
-# Peek a single bucket by name
 state = await registry.peek("stripe_api", clock=clock)
-
-# Reset a bucket (available programmatically and via admin UI)
 await registry.reset("stripe_api", redis_client=..., settings=...)
 ```
 
-### Admin UI reset
-
-The `/admin/rate-limits` page shows decoded peek state. A **Reset** button per bucket is available when `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true` (default `false`). Resets are CSRF-protected and logged at WARNING level.
-
----
-
-## Testing
-
-Construct a fresh registry per test: isolation by construction, nothing to
-clean up:
-
-```python
-import pytest
-from taskq.ratelimit import RateLimitRegistry
-
-
-@pytest.fixture
-def rl_registry() -> RateLimitRegistry:
-    return RateLimitRegistry()
-```
-
-- Unit tests: `backend="memory"` primitives need no Redis/Postgres: pass a
-  `FakeClock` via `acquire(clock=...)` (`TokenBucket` / `SlidingWindow`) or
-  the `clock=` constructor parameter (`ConcurrencyReservation`).
-- Worker-level tests: pass the fresh instance to
-  `worker_main(..., rate_limit_registry=...)`; actor-declared instances
-  auto-populate it.
-- Calling `acquire_for_actor` directly (no bootstrap) with actor-declared
-  instances? Register them first: registration is the worker's job, not the
-  acquisition path's. Filter to instances: mixed lists may also contain
-  `str` names and keyed refs, which `register()` does not accept:
-
-  ```python no-exec — not executed: excerpt of a larger listing (does not stand alone)
-  from taskq.ratelimit import ConcurrencyReservation, SlidingWindow, TokenBucket
-
-  for entry in actor_ref.rate_limits:
-      if isinstance(entry, TokenBucket | SlidingWindow):
-          rl_registry.register(entry)
-  for entry in actor_ref.reservations:
-      if isinstance(entry, ConcurrencyReservation):
-          rl_registry.register(entry)
-  ```
-
-- If you must use the module singleton, `registry.clear()` resets all state
-  between tests (test aid only; NOT safe to call while a worker runs).
-
-For full `FakeClock` walkthroughs, see
-[Testing Rate Limits](#testing-rate-limits).
+`reset()` is idempotent: no error when the bucket does not exist. The
+`/admin/rate-limits` page shows decoded peek state and offers a Reset button when
+`TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET=true` (default `false`). Resets are
+CSRF-protected and logged at WARNING.
 
 ---
 
@@ -989,30 +877,23 @@ For full `FakeClock` walkthroughs, see
 
 | Backend | Value | Storage | Notes |
 |---|---|---|---|
-| Redis | `"redis"` | Redis sorted set / hash | Fastest. Requires `taskq-py[redis]` extra and `TASKQ_REDIS_URL`. Atomic Lua scripts prevent race conditions. |
-| Postgres | `"postgres"` | `rate_limit_buckets`, `rate_limit_window_entries` | No extra dependencies. Each acquire is a single fused `INSERT … ON CONFLICT DO UPDATE … RETURNING` (token bucket, GCRA) or one CTE statement (log-style window) doing the arithmetic server-side under a bounded lock: 4 round trips in bounded mode (BEGIN + `set_config` + statement + COMMIT), 1 in indefinite mode. Lock waits are bounded (`FOR UPDATE` row lock for token bucket/GCRA, `TASKQ_TOKEN_BUCKET_LOCK_TIMEOUT_MS` / `TASKQ_SLIDING_WINDOW_LOCK_TIMEOUT_MS`; per-bucket advisory lock, log-style, same setting as GCRA). Also serves as fallback when Redis is unavailable. |
-| Memory | `"memory"` | Per-process `asyncio.Lock`-guarded data structure | No external dependencies. State is lost on restart and **not shared across worker processes**. Use in tests and single-process development only. |
+| Redis | `"redis"` | Sorted set or hash | Fastest. Needs `taskq-py[redis]` and `TASKQ_REDIS_URL`; atomic Lua scripts prevent races. |
+| Postgres | `"postgres"` | `rate_limit_buckets`, `rate_limit_window_entries` | No extra dependencies. Each acquire is one fused `INSERT ... ON CONFLICT DO UPDATE ... RETURNING` (token bucket, GCRA) or one CTE statement (log-style), with bounded lock waits (`TASKQ_TOKEN_BUCKET_LOCK_TIMEOUT_MS`, `TASKQ_SLIDING_WINDOW_LOCK_TIMEOUT_MS`). Also the Redis fallback. |
+| Memory | `"memory"` | Per-process, `asyncio.Lock`-guarded | No dependencies, but state is lost on restart and not shared across processes. Tests and single-process development only. |
 
 !!! warning "One bucket name, one Postgres row kind"
-    `TokenBucket` and the GCRA `SlidingWindow` share the `rate_limit_buckets`
-    table on `backend="postgres"` (and on either primitive's Redis-to-Postgres
-    fallback), discriminated by a `kind` column. Give each primitive its own
-    name: a `TokenBucket` acquiring a name a GCRA window already owns, or the
-    reverse, raises `RateLimitBucketKindConflictError` (a `RuntimeError`
-    subclass registered as built-in non-retryable, so affected jobs fail
-    terminally under both `transient` and `indefinite` retry policies) naming
-    the colliding kind instead of touching the other primitive's row.
-    `peek`, `refund`, and `reset` are also scoped to their own `kind` and never
-    read, overwrite, or delete a row of the other kind (so on a collided name,
-    `peek` reports a full bucket and `reset` is a no-op against the foreign
-    row). Existing rows are not automatically rewritten; rename one of the
-    colliding registrations.
+    `TokenBucket` and the GCRA `SlidingWindow` share `rate_limit_buckets` on Postgres
+    (and on the Redis-to-Postgres fallback), discriminated by a `kind` column. Give
+    each primitive its own name: a `TokenBucket` acquiring a name a GCRA window owns,
+    or the reverse, raises `RateLimitBucketKindConflictError` (a `RuntimeError`
+    subclass registered as non-retryable) naming the colliding kind instead of
+    touching the other row. `peek`, `refund`, and `reset` are scoped to their own
+    kind too.
 
 !!! warning "Redis backend without the `[redis]` extra"
     Creating a `TokenBucket(backend="redis")` or `SlidingWindow(backend="redis")`
-    without the `redis` package installed raises `ImportError` at acquire time with
-    a clear install instruction. Use `backend="postgres"` as a zero-dependency
-    alternative, or install the extra:
+    without the `redis` package raises `ImportError` at acquire time with an install
+    instruction. Use `backend="postgres"`, or install the extra:
 
     ```bash
     pip install "taskq-py[redis]"
@@ -1020,21 +901,18 @@ For full `FakeClock` walkthroughs, see
 
 ### Redis PG fallback
 
-When `backend="redis"` and Redis raises `ConnectionError` or `TimeoutError`, TaskQ automatically retries the acquire against Postgres if `TASKQ_RATE_LIMIT_PG_FALLBACK_ENABLED=true` (the default). Set it to `false` to let Redis errors propagate instead.
-
-```
-TASKQ_RATE_LIMIT_PG_FALLBACK_ENABLED=false
-```
-
-The fallback logs a `WARNING` event with `backend="redis"` and `fallback="postgres"` before delegating to Postgres.
+When `backend="redis"` and Redis raises `ConnectionError` or `TimeoutError`, TaskQ
+retries the acquire against Postgres if `TASKQ_RATE_LIMIT_PG_FALLBACK_ENABLED=true`
+(the default). Set it to `false` to let Redis errors propagate. The fallback logs a
+WARNING with `backend="redis"` and `fallback="postgres"` before delegating.
 
 ---
 
 ## `RateLimitRegistry`
 
-The registry holds all registered primitives and exposes AND-composition for actors.
+The registry holds every registered primitive and performs AND-composition for actors.
 
-```python no-exec — not executed: excerpt of a larger listing (does not stand alone)
+```python no-exec - excerpt of a larger listing (does not stand alone)
 class RateLimitRegistry:
     def register(self, primitive: TokenBucket | SlidingWindow | ConcurrencyReservation) -> None: ...
     def get_rate_limit(self, name: str) -> TokenBucket | SlidingWindow: ...
@@ -1044,17 +922,20 @@ class RateLimitRegistry:
     async def reset(self, name: str, **options: Any) -> None: ...
 ```
 
-- `register()` is a debug-logged no-op when a primitive with the same name and identical config (and matching `schema` for `ConcurrencyReservation`) is already registered in the same namespace, and raises `ValueError` naming the differing fields when the config differs. A `ConcurrencyReservation` with identical config but a different `schema` rebinds the stored entry to the incoming copy (last registration wins — embedders should register a settings-bound copy or register before worker bootstrap). `TokenBucket`/`SlidingWindow` and `ConcurrencyReservation` live in separate namespaces, so the same name can be used in both.
-- `get_rate_limit()` and `get_reservation()` raise `KeyError` if the name is not found.
+`register()` is a debug-logged no-op when a primitive with the same name and identical
+config (and matching `schema` for a reservation) is already registered. A differing
+config raises `ValueError` naming the differing fields. A reservation with identical
+config but a different `schema` rebinds the stored entry to the incoming copy (last
+registration wins). `TokenBucket`/`SlidingWindow` and `ConcurrencyReservation` live in
+separate namespaces, so one name can be used in both. `get_rate_limit()` and
+`get_reservation()` raise `KeyError` when the name is unknown.
 
 ### Ownership: where the registry lives
 
-`RateLimitRegistry` is an ordinary object: you can own one:
-
 - **Declare on the actor (primary).** `@actor(rate_limits=[...], reservations=[...])`
-  accepts primitive *instances* alongside names and keyed refs:
+  accepts instances alongside names and keyed refs:
 
-  ```python no-exec — not executed: excerpt of a larger listing (does not stand alone)
+  ```python no-exec - excerpt of a larger listing (does not stand alone)
   from taskq import actor
 
 
@@ -1066,54 +947,35 @@ class RateLimitRegistry:
   async def sync_binding(payload: SyncPayload) -> None: ...
   ```
 
-  At bootstrap the worker collects every instance declared across its actor
-  registry and registers them into its resolved registry before validation
-  runs. Same name + identical config (and matching `schema` for
-  `ConcurrencyReservation`) re-registered = debug-logged no-op; same name +
-  identical config with a differing `ConcurrencyReservation.schema` rebinds the
-  stored entry to the incoming copy (last registration wins — register a
-  settings-bound copy or register before bootstrap); same name + different
-  config = `ValueError` at startup naming the differing fields (fail fast).
+  At bootstrap the worker collects every instance declared across its registry and
+  registers them before validation. Same name and identical config re-registered is a
+  debug no-op; same name and different config is a `ValueError` at startup.
 
-- **Own an instance (shared / non-job use).** Construct a
-  `RateLimitRegistry()`, `.register()` primitives on it, and pass it to
-  `worker_main(..., rate_limit_registry=rl)` and/or
-  `create_router(..., rate_limit_registry=rl)`. Use this when a primitive is
-  shared outside actor dispatch (a non-job `registry.acquire()` in a FastAPI
-  handler, or one primitive referenced by name from many actors). In a
-  multi-process deployment, construct a same-configured instance in EACH
-  process: Python objects cannot cross process boundaries; the underlying
-  limiter state (Redis hashes, PG rows) is shared. A `ConcurrencyReservation`
-  acquired only this way has no worker bootstrap to materialise its slot
-  rows: call `sync_slots` yourself, or every acquire denies (see the warning
-  under [`sync_slots`](#concurrencyreservation)).
+- **Own an instance (shared or non-job use).** Construct a `RateLimitRegistry()`,
+  `.register()` primitives, and pass it to `worker_main(...,
+  rate_limit_registry=rl)` and/or `create_router(..., rate_limit_registry=rl)`. Use
+  this when a primitive is shared outside actor dispatch, such as a non-job
+  `registry.acquire()` in a FastAPI handler. In a multi-process deployment, construct
+  the same-configured instance in each process; the underlying state (Redis hashes,
+  Postgres rows) is shared. A reservation acquired only this way has no bootstrap to
+  materialise its rows: call `sync_slots`, or every acquire denies.
 
-- **Inject via DI (worker bootstrap).** Register the owned instance as a
-  **value** provider at `Scope.LOOP` in your `di_registry`; the worker
-  resolves it at bootstrap, equivalent to the explicit argument. Factory/
-  class providers and non-LOOP scopes raise `TypeError` (dispatch resolves
-  the registry from the LOOP-scope cache only), as does passing both the
-  argument and a DI provider (ambiguous).
+- **Inject through DI.** Register the owned instance as a value provider at
+  `Scope.LOOP` in your `di_registry`; the worker resolves it at bootstrap. Factory or
+  class providers and non-LOOP scopes raise `TypeError`, as does passing both the
+  argument and a DI provider.
 
-- **The default registry (convenience).** `from taskq.ratelimit import registry`
-  is a module-level singleton and remains the default at every entry point:
-  import-time `.register()` plus `worker_main(...)` with no
-  `rate_limit_registry` argument behaves exactly as before. New code should
-  prefer one of the two owned patterns above.
+- **The default registry.** `from taskq.ratelimit import registry` is a module-level
+  singleton and the default at every entry point. New code should prefer an owned
+  registry.
 
-**Decision rule:** default to declaring instances on the actor; use an
-explicit registry + `.register()` when a primitive is shared outside
-dispatch.
-
-**Warning for tests:** use a fresh `RateLimitRegistry()` instance rather
-than the module-level `registry` singleton in tests, to avoid cross-test
-contamination. The singleton is shared across the entire test process.
+**Decision rule:** declare instances on the actor by default; own a registry when the
+primitive is shared outside dispatch. In tests, always use a fresh
+`RateLimitRegistry()` rather than the singleton.
 
 ### `acquire()` context manager (non-job code)
 
-For use outside actor dispatch, e.g. in a FastAPI handler that shares a rate limit with job actors:
-
-```python no-exec — not executed: excerpt of a larger listing (does not stand alone)
+```python no-exec - excerpt of a larger listing (does not stand alone)
 async with registry.acquire(
     "stripe_api",
     count=1.0,
@@ -1126,19 +988,21 @@ async with registry.acquire(
         pass
 ```
 
-All four keyword arguments (`redis_client`, `pg_pool`, `clock`, `settings`) default to `None`. Pass whichever ones the underlying backend requires (see the backend requirements listed under `TokenBucket.acquire()` above).
-
-Cannot be used with `ConcurrencyReservation` names (raises `TypeError`).
+All four keyword arguments default to `None`; pass what the backend requires. It
+cannot be used with reservation names (raises `TypeError`).
 
 ### `acquire_for_actor()` return type
 
-`acquire_for_actor()` returns `list[AcquiredResource]`: a list of handle objects (either `RateLimitHandle` or `ReservationHandle`). It does not return `CompositionResult`. `CompositionResult` is defined in `taskq.ratelimit.composition` as a reserved dataclass for future introspection use; it is not currently returned by any public API.
+`acquire_for_actor()` returns `list[AcquiredResource]`, a list of `RateLimitHandle` or
+`ReservationHandle` objects. It does not return `CompositionResult`, which is defined
+in `taskq.ratelimit.composition` as a reserved dataclass for future introspection and
+is not returned by any public API today.
 
 ---
 
 ## Wiring to Actors
 
-Attach rate limits and reservations to an actor by name:
+Attach rate limits and reservations by name:
 
 ```python
 from taskq.actor import actor
@@ -1156,10 +1020,9 @@ class SendEmailPayload(BaseModel):
 async def send_email(payload: SendEmailPayload) -> None: ...
 ```
 
-You can also declare the primitive **instances** directly, with no separate
-registration step needed; the worker registers them at bootstrap:
+Or declare the instances directly, with no separate registration step:
 
-```python no-exec — not executed: fragment, names bound by an earlier fence
+```python no-exec - fragment, names bound by an earlier fence
 @actor(
     rate_limits=[
         TokenBucket("mailgun_per_minute", capacity=100, refill_per_second=2, backend="redis")
@@ -1169,17 +1032,10 @@ registration step needed; the worker registers them at bootstrap:
 async def send_email(payload: SendEmailPayload) -> None: ...
 ```
 
-Names, instances, and keyed refs may be mixed freely in one list.
-
-The `rate_limits` parameter accepts plain names, `TokenBucket` / `SlidingWindow` instances, and/or
-`KeyedRateLimitRef` entries; `reservations` accepts plain names, `ConcurrencyReservation`
-instances, and/or `KeyedReservationRef` entries. Names are
-resolved against the registry at dispatch time. See
-[`KeyedRateLimitRef`](#keyedratelimitref-dynamic-per-key-token-buckets) and
-[`KeyedReservationRef`](#keyedreservationref-dynamic-per-key-concurrency-caps) for the keyed
-variants.
-
-A mixed list of static names and keyed refs is allowed:
+Names, instances, and keyed refs may be mixed freely. `rate_limits` accepts names,
+`TokenBucket`/`SlidingWindow` instances, and `KeyedRateLimitRef` entries;
+`reservations` accepts names, `ConcurrencyReservation` instances, and
+`KeyedReservationRef` entries.
 
 ```python
 from datetime import timedelta
@@ -1222,18 +1078,36 @@ At dispatch time the worker calls `registry.acquire_for_actor()`:
 
 1. Reservations are acquired first, in declaration order.
 2. Rate limits are acquired next, in declaration order.
-3. If any acquisition is denied, all previously acquired resources are released in reverse order (rollback) and `ReservationUnavailable` is raised. The same rollback runs when the composition is cancelled: `asyncio.CancelledError` is handled explicitly, so every handle recorded before cancellation gets a rollback attempt instead of being abandoned. The whole cleanup — settlement plus every handle release — draws on one shared 5-second envelope per composition (the same bound as a teardown close): the rollback divides whatever remains of it proportionally across the handles still to release, so a hung release consumes at most its slice and the healthy handles behind it keep a real budget; each failure is reported on `ratelimit-rollback-failure` (with the slice it ran under) and `taskq.ratelimit.refund_failures`, and no handle is skipped. The cancellation is then re-raised unchanged; if a cancellation lands while rollback is unwinding an ordinary denial, that cancellation is re-raised rather than swallowed behind the denial. Each store acquire runs in its own task, so a cancellation that arrives while a reservation-slot or rate-limit write is in flight does not abandon a write that commits just before returning: the acquire is settled against the same envelope — all of it when the composition holds no handles yet, half of it (2.5 s at the defaults) when earlier handles must keep the rest for their rollback, so a contended in-flight acquire cannot starve slots and tokens already held — its handle joins the rollback ahead of the earlier ones and its spend is refunded. A denied in-flight acquire yields no handle to roll back; one that settles with an ordinary reservation denial is retrieved quietly, and one that settles with a store error is reported on `ratelimit-cancel-inflight-error` and `taskq.ratelimit.refund_failures` (the store may have committed before the response failed, leaving no decision to refund), with the matching `taskq.ratelimit.acquire_dependency_failures` increment as well when the error is a store-dependency failure. One still running at its settlement bound is cancelled and reported on `ratelimit-cancel-inflight-timeout` plus `taskq.ratelimit.refund_failures` — the honest residual, because an abandoned acquire's committed spend cannot be refunded; its late-arriving outcome, if one lands after abandonment, is retrieved and discarded so asyncio never reports it as never retrieved.
-4. A rate-limited job is rescheduled (not failed and not retried): it goes to `scheduled` with a future `scheduled_at` (the denial's backoff), and is re-promoted to `pending` when that time arrives. There is no `snoozed` job status: query for `scheduled` rows, and read `rate_limit_blocked_count` on the job row to see how many denials the job has met.
-5. After the actor completes, reservation slots are released and rate-limit tokens are consumed permanently (not refunded). Release uses the same bounded, cancellation-safe helper as rollback: each handle gets one bounded attempt, a failure is logged and counted while its siblings still release, and a successful reservation release wakes local retries parked on that bucket.
+3. If any acquisition is denied, everything acquired so far is released in reverse
+   order and `ReservationUnavailable` is raised. The same rollback runs when the
+   composition is cancelled: `asyncio.CancelledError` is handled explicitly, so every
+   handle gets a rollback attempt. The whole cleanup draws on one shared 5-second
+   envelope, divided proportionally across the handles still to release, so a hung
+   release consumes at most its slice. Failures are reported on
+   `ratelimit-rollback-failure` and counted in `taskq.ratelimit.refund_failures`; no
+   handle is skipped, and the cancellation is re-raised unchanged.
+4. A rate-limited job is rescheduled, not failed and not retried: it moves to
+   `scheduled` at the denial's backoff and is re-promoted when that time arrives.
+   There is no `snoozed` status; query `scheduled` rows and read
+   `rate_limit_blocked_count` on the job row.
+5. After the actor completes, reservation slots are released and rate-limit tokens are
+   consumed permanently. Release uses the same bounded, cancellation-safe helper as
+   rollback.
 
-If `RateLimitDecision.retry_after` is `None` (fixed quota with `refill_per_second=0`), the registry substitutes `DEFAULT_RESERVATION_BACKOFF = timedelta(seconds=5)` before raising `ReservationUnavailable`.
+If `RateLimitDecision.retry_after` is `None` (a fixed quota with
+`refill_per_second=0`), the registry substitutes `DEFAULT_RESERVATION_BACKOFF =
+timedelta(seconds=5)` before raising.
 
-**Queue depth under sustained rate limiting:** Jobs accumulate as `scheduled` under sustained rate-limit pressure. They do not consume retry budget. A denial writes no `job_events` and no `job_attempts` row; per-denial rows would grow without bound under sustained contention, so the aggregated `rate_limit_blocked_count` column on the job row is the contention record. Denial is admission control with HTTP-429 semantics: a denied job is rescheduled indefinitely until capacity frees or its `schedule_to_close` deadline expires and the ordinary deadline path fails it; a denial never terminalises a job by itself. There is no built-in backpressure beyond `max_pending` on the actor; monitor queue depth via the admin UI or OTel metrics, and `rate_limit_blocked_count` on the job row for the per-job contention a single job absorbed.
+**Queue depth under sustained rate limiting.** Jobs accumulate as `scheduled` and do
+not consume retry budget. A denial writes no `job_events` and no `job_attempts` row;
+per-denial rows would grow without bound, so the aggregated `rate_limit_blocked_count`
+column is the contention record. Denial is admission control with HTTP 429 semantics:
+a denied job is rescheduled until capacity frees or `schedule_to_close` expires and the
+ordinary deadline path fails it. A denial never terminalises a job by itself. There is
+no built-in backpressure beyond `max_pending` on the actor; monitor queue depth and
+`rate_limit_blocked_count`.
 
-Primitives referenced **by name** must be registered before the worker starts (actor-declared
-**instances** are registered by the worker at bootstrap instead; see
-[Ownership](#ownership-where-the-registry-lives)). Registration on the module-level `registry`
-singleton looks like:
+Primitives referenced by name must be registered before the worker starts:
 
 ```python
 from taskq.ratelimit import registry, TokenBucket, SlidingWindow, ConcurrencyReservation
@@ -1269,7 +1143,7 @@ registry.register(
 
 ## `RateLimitRef` and `ReservationRef`
 
-`RateLimitRef` and `ReservationRef` are typed name-reference helpers defined in `taskq.ratelimit.refs`:
+`RateLimitRef` and `ReservationRef` are typed name helpers in `taskq.ratelimit.refs`:
 
 ```python
 from taskq.ratelimit import RateLimitRef, ReservationRef
@@ -1278,27 +1152,25 @@ ref = RateLimitRef(name="stripe_api", count=2.0)
 res_ref = ReservationRef(name="gpu_slots")
 ```
 
-These are Pydantic models for callers that resolve primitives manually and need structured metadata. The `@actor` decorator takes
-`list[str | KeyedRateLimitRef | TokenBucket | SlidingWindow]` for `rate_limits` and
-`list[str | KeyedReservationRef | ConcurrencyReservation]` for `reservations`; a `RateLimitRef` is not
-accepted by `@actor`, and its `count` field has no effect at dispatch time. The dispatch path charges
-exactly `1.0` token per rate-limit name (a `KeyedRateLimitRef` may charge a per-job `cost_fn`
-instead).
+They are Pydantic models for callers that resolve primitives manually and need
+structured metadata. `@actor` does not accept a `RateLimitRef`, and its `count` field
+has no effect at dispatch: the dispatch path charges exactly `1.0` token per rate-limit
+name (a `KeyedRateLimitRef` may charge a per-job `cost_fn` instead).
 
-`RateLimitRef.count` must be `> 0` while a dynamic `KeyedRateLimitRef.cost_fn` and a direct `TokenBucket.acquire(count=0)` accept `0` as a legitimate no-op spend: a static zero-token declaration would impose no limit and usually hides a configuration mistake, so it fails at construction; a per-job or per-call zero merely means "this one costs nothing".
+`RateLimitRef.count` must be `> 0`, while a keyed `cost_fn` and a direct
+`TokenBucket.acquire(count=0)` accept `0` as a legitimate no-op spend: a static
+zero-token declaration imposes no limit and usually hides a mistake, while a per-job
+zero means "this one costs nothing".
 
 ---
 
 ## `KeyedReservationRef`: dynamic per-key concurrency caps
 
-A static `reservations=["name"]` entry caps concurrency globally: every job that declares it
-competes for the same fixed pool of slots. Some workloads need a cap that is scoped to a value
-computed from the job's own payload, e.g. capping total concurrent calls to an external API
-globally *and* capping concurrent calls per customer session, so that one noisy session can't
-starve every other session even though the global cap has room to spare.
-
-`KeyedReservationRef` (from `taskq.ratelimit`) does this by deriving a concrete reservation name
-per job from the validated payload, layered on top of, not instead of: a static reservation:
+A static `reservations=["name"]` entry caps concurrency globally. Some workloads need
+a cap scoped to a value from the job's payload, such as concurrent calls per customer
+session, so one noisy session cannot starve the rest even while the global cap has
+room. `KeyedReservationRef` derives a concrete reservation name per job from the
+validated payload, layered on top of a static reservation:
 
 ```python
 from datetime import timedelta
@@ -1339,9 +1211,9 @@ async def geocode_address(payload: GeocodeRequest) -> None:
     ...
 ```
 
-`key_fn` receives the actor's validated Pydantic model and must return a non-empty string.
-The model has defaults, aliases, and validation applied. Use the `.typed()` classmethod for
-compile-time type checking of `key_fn` against the payload model:
+`key_fn` receives the validated Pydantic model and must return a non-empty string.
+Defaults, aliases, and validation are applied first. Use `.typed()` for compile-time
+type checking of `key_fn` against the model:
 
 ```python
 from datetime import timedelta
@@ -1362,129 +1234,66 @@ KeyedReservationRef.typed(
 )
 ```
 
-The `payload_type` field (required) declares the model class the registry validates the
-payload against before calling `key_fn`. Pydantic defaults populate fields absent from the
-serialized payload, aliases map wire names to model attributes, and validation errors surface
-as `PayloadValidationError` (a non-retryable payload error) rather than `KeyError` (a limiter fault).
-`base_name` namespaces the derived
-reservations: the concrete name registered for a given key is `f"{base_name}:{key}"`, so
-distinct `KeyedReservationRef` declarations never collide. `slots` and `lease` apply identically
-to every key derived from a given ref; use a separate `KeyedReservationRef` if different keys
-need different caps.
+`payload_type` (required) is the model the registry validates the payload against
+before calling `key_fn`. Validation errors surface as `PayloadValidationError` (a
+non-retryable payload error) rather than `KeyError` (a limiter fault). `base_name`
+namespaces the derived reservations: the concrete name is `f"{base_name}:{key}"`, so
+distinct refs never collide. `slots` and `lease` apply to every key from a ref; use a
+separate ref when keys need different caps.
 
 ### Lazy registration and reuse
 
-The concrete `ConcurrencyReservation` for a given key is registered the first time that key is
-seen, and reused for every subsequent job with the same key; it is not re-created on every
-dispatch. Registration is idempotent for identical config, which every acquisition for a given
-`KeyedReservationRef` always produces (its `slots`/`lease` are fixed).
+The concrete reservation for a key is registered on first use and reused after that.
+Registration is idempotent for identical config, which every acquisition from one ref
+produces.
 
 !!! note "Claim-time admission never gates on keyed buckets"
-    The dispatch claim folds live reservation occupancy into per-actor admission (the
-    `reservation_holdings` / `reservation_headroom` CTEs), but **keyed buckets are excluded from that fold**:
-    their concrete names are payload-derived per job (`f"{base_name}:{key}"`), and the claim
-    cannot know which pending row will need which key. Folding a keyed bucket in would let one
+    Dispatch folds live reservation occupancy into per-actor admission, but keyed
+    buckets are excluded: their names are payload-derived per job, and the claim
+    cannot know which pending row will need which key. Folding one in would let a
     saturated tenant block every other tenant's claims of the same actor.
 
-    The trade: a keyed bucket's saturation never stops the claim from admitting the actor's
-    rows, so a saturated tenant's extra jobs are claimed, denied by the post-claim
-    `acquire_for_actor` (which resolves the key from the validated payload, the admission
-    authority), and rescheduled per the 429 semantics. That bounded claim → deny → snooze
-    cycle is the accepted cost of not gating a whole actor on one tenant's occupancy; the
-    per-key cap itself is enforced exactly where the key is known.
+    The trade: a saturated tenant's extra jobs are claimed, denied by the post-claim
+    `acquire_for_actor` (which resolves the key from the validated payload), and
+    rescheduled per the 429 semantics. The cap is still enforced exactly where the key
+    is known.
 
 !!! warning "Registry growth under high key cardinality"
-    Concrete per-key reservations are registered lazily and, absent eviction, never removed.
-    Under high key cardinality (for example, one reservation per customer session over a
-    long-running worker's lifetime), the in-memory registry entry count would grow without
-    bound.
+    Concrete per-key reservations are registered lazily and, absent eviction, never
+    removed. Every worker's 30-second sweep calls
+    `RateLimitRegistry.evict_idle_keyed_reservations(idle_for=...)` against its own
+    registry with a one-hour threshold, and eviction is process-local and not
+    leader-gated. Call it directly only for a custom window:
 
-    Eviction is scheduled for you: every worker's 30-second sweep calls
-    `RateLimitRegistry.evict_idle_keyed_reservations(idle_for=...)` against its own registry
-    (process-local, not leader-gated) with a 1-hour idle threshold (`_KEYED_IDLE_THRESHOLD`).
-    Call it directly (against the registry your workers use) only for custom eviction
-    windows, e.g. a shorter `idle_for` from your own maintenance code (a scheduled task, an
-    admin CLI command, whatever fits your deployment):
-
-    ```python no-exec — not executed: excerpt of a larger listing (does not stand alone)
+    ```python no-exec - excerpt of a larger listing (does not stand alone)
     from datetime import timedelta
     from taskq.ratelimit import registry
 
-    # e.g. a tighter 15-minute window, run hourly from a cron actor or external
+    # A tighter 15-minute window, run hourly from a cron actor or external
     # scheduler; on your owned instance if you pass one to worker_main().
     evicted = registry.evict_idle_keyed_reservations(idle_for=timedelta(minutes=15))
     ```
 
-    Eviction removes the in-memory registry bookkeeping (the registered
-    `ConcurrencyReservation` object and its last-used timestamp) for keys that have not been
-    acquired within `idle_for`, and records the name so the worker's pending-reclaim drain
-    deletes the underlying Postgres `reservation_slots` rows on the next sweep tick (the
-    maintenance leader's fleet sweep is the backstop for rows a dead process leaves behind).
-    A bucket is only ever reclaimed **whole**: the drain and the sweep both refuse a bucket
-    with any live-held row, any row they could not lock, or any row that does not belong to
-    the keyed lifecycle. Slot materialisation upserts and locks every configured row, so a
-    concurrent grower either changes the reclaim decision or waits and restores the full bucket.
-    A key that is acquired again
-    after eviction is re-registered on next use, so calling
-    `evict_idle_keyed_reservations()` is always safe, including while other keys are
-    mid-acquisition.
-
----
-
-## Migrating from dict `key_fn` (pre-1.0)
-
-If you have existing keyed-ref declarations from before 1.0, update them as follows:
-
-1. **Add `payload_type`**: pass the actor's payload model class as the first argument to `.typed()`:
-
-   ```python no-exec — not executed: excerpt of a larger listing (does not stand alone)
-   from datetime import timedelta
-   from pydantic import BaseModel
-   from taskq.ratelimit import KeyedRateLimitRef
-
-
-   class MyPayload(BaseModel):
-       tenant_id: str
-
-
-   # BEFORE (broken):
-   KeyedRateLimitRef(
-       base_name="api-per-tenant", key_fn=lambda p: p["tenant_id"], capacity=10, refill_per_second=1.0
-   )
-
-   # AFTER:
-   KeyedRateLimitRef.typed(
-       MyPayload,
-       base_name="api-per-tenant",
-       key_fn=lambda p: p.tenant_id,
-       capacity=10,
-       refill_per_second=1.0,
-   )
-   ```
-
-2. **Change dict access to model-attribute access**: `p["tenant_id"]` → `p.tenant_id`. Pydantic defaults, aliases, and validators are now applied before `key_fn` runs.
-
-3. **Aliases are transparent**: `Field(alias="tenantId")` maps the wire name to the model attribute. `key_fn` uses `p.tenant_id`, not `p["tenantId"]`.
-
-4. **Budget reset hazard:** if you change a model default or alias that affects a key-deriving field, existing concrete bucket names in Redis/PG will differ from new ones. Drain affected queues before deploying such changes.
+    Eviction removes the in-memory bookkeeping (the reservation object and its
+    last-used timestamp) for keys idle past `idle_for`, and records the name so the
+    worker's pending-reclaim drain deletes the underlying `reservation_slots` rows on
+    the next sweep; the leader's fleet sweep is the backstop. A bucket is reclaimed
+    whole: the drain and sweep both refuse a bucket with any live-held row, any row
+    they could not lock, or any row outside the keyed lifecycle. A key acquired again
+    after eviction is re-registered, so calling it is always safe.
 
 ---
 
 ## `KeyedRateLimitRef`: dynamic per-key token buckets
 
-A static `rate_limits=["name"]` entry caps request rate globally: every job that declares it
-draws from the same token bucket. Some workloads need a rate limit scoped to a value computed
-from the job's own payload, e.g. capping API calls per tenant so that one noisy tenant can't
-exhaust a shared budget even though the global cap has room to spare.
+A static `rate_limits=["name"]` entry caps request rate globally. To cap calls per
+tenant so one noisy tenant cannot exhaust a shared budget, `KeyedRateLimitRef` derives
+a concrete `TokenBucket` per job from the payload, layered on top of a static limit:
 
-`KeyedRateLimitRef` (from `taskq.ratelimit`) does this by deriving a concrete `TokenBucket`
-per job from the validated payload, layered on top of, not instead of: a static rate limit:
-
-> **Concurrency caps vs. rate limits.** A reservation (`ConcurrencyReservation` /
-> `KeyedReservationRef`) bounds *how many jobs run at once*. A token bucket (`TokenBucket` /
-> `KeyedRateLimitRef`) bounds *how many requests per unit time*. N concurrent slots with fast
-> responses can still burst well past a per-second budget, so the two primitives answer
-> different questions and are often needed together on the same actor.
+> **Concurrency caps vs rate limits.** A reservation bounds how many jobs run at once;
+> a token bucket bounds how many requests per unit time. N concurrent slots with fast
+> responses can still burst past a per-second budget, so the two answer different
+> questions and are often needed together.
 
 ```python
 from pydantic import BaseModel
@@ -1525,9 +1334,8 @@ async def call_external_api(payload: ApiRequest) -> None:
     ...
 ```
 
-`key_fn` receives the actor's validated Pydantic model and must return a non-empty string.
-The model has defaults, aliases, and validation applied. Use the `.typed()` classmethod for
-compile-time type checking of `key_fn` against the payload model:
+`key_fn` receives the validated model and must return a non-empty string. Use
+`.typed()` for compile-time checking:
 
 ```python
 from pydantic import BaseModel, Field
@@ -1547,24 +1355,16 @@ KeyedRateLimitRef.typed(
 )
 ```
 
-The `payload_type` field (required) declares the model class the registry validates the
-payload against before calling `key_fn`. Pydantic defaults populate fields absent from the
-serialized payload, aliases map wire names to model attributes, and validation errors surface
-as `PayloadValidationError` (a non-retryable payload error) rather than `KeyError` (a limiter fault).
-`base_name` namespaces the derived buckets:
-the concrete name registered for a given key is `f"{base_name}:{key}"`, so distinct
-`KeyedRateLimitRef` declarations never collide. `capacity` and `refill_per_second` apply
-identically to every key derived from a given ref; use a separate `KeyedRateLimitRef` if
-different keys need different budgets. The optional `backend` field (default `"redis"`)
-controls which storage backend the materialized `TokenBucket` uses, mirroring the `backend`
-constructor parameter on a static `TokenBucket`: set `backend="postgres"` or
-`backend="memory"` in deployments without Redis configured.
+`base_name` namespaces the derived buckets: the concrete name is
+`f"{base_name}:{key}"`. `capacity` and `refill_per_second` apply to every key from a
+ref. The optional `backend` field (default `"redis"`) controls the materialized
+bucket's storage; set `backend="postgres"` or `"memory"` in deployments without Redis.
 
 ### Per-job variable cost
 
-By default every job spends **one** token. When a job's cost varies with its payload — an LLM
-call billed in tokens-per-minute, a batch sized by its input — pass a `cost_fn` that derives the
-cost from the same validated payload model `key_fn` receives:
+By default every job spends one token. When the cost varies with the payload (an LLM
+call billed in tokens-per-minute, a batch sized by its input), pass a `cost_fn` that
+derives the cost from the same validated model `key_fn` receives:
 
 ```python
 from pydantic import BaseModel
@@ -1586,125 +1386,78 @@ KeyedRateLimitRef.typed(
 )
 ```
 
-The cost is evaluated at dispatch, from the payload the actor is about to receive, and that
-many tokens are charged from the key's bucket. `cost_fn` must return a finite number `>= 0`;
-`bool`, non-numeric, `nan`/`inf`, and negative values raise `RateLimitCostError` (non-retryable)
-without leaking payload values into the message. A cost greater than the bucket's `capacity` can
-never be admitted no matter how long the job waits: it raises `RateLimitCostExceededError`
-(non-retryable, carrying `bucket_name`, `requested`, and `capacity`) before any bucket state
-changes, and any earlier bucket or reservation acquired in the same composition rolls back.
+The cost is evaluated at dispatch from the payload the actor is about to receive, and
+that many tokens are charged. `cost_fn` must return a finite number `>= 0`; a `bool`,
+non-numeric, `nan`/`inf`, or negative value raises `RateLimitCostError`
+(non-retryable) without leaking payload values. A cost above the bucket's `capacity`
+can never be admitted and raises `RateLimitCostExceededError` (non-retryable, carrying
+`bucket_name`, `requested`, and `capacity`) before any state changes; earlier
+acquisitions in the same composition roll back.
 
-Variable cost is an `@actor`-dispatch feature. A `KeyedRateLimitRef` with `cost_fn` declared on a
+Variable cost is an `@actor` dispatch feature. A ref with `cost_fn` declared on a
 workflow (`step`, `map_source`, `RouteArm`, chain policy) is refused at build with
-`WorkflowBuildError`: a workflow row is admitted by its resolved concrete bucket name, and the
-claim path has no payload to re-evaluate the cost against.
-
-Variable cost is supported by keyed token buckets. `SlidingWindow` remains fixed-cost at one
-admission per job.
+`WorkflowBuildError`, because the claim path has no payload to re-evaluate. Only keyed
+token buckets support it; `SlidingWindow` stays fixed-cost.
 
 ### Lazy registration and reuse
 
-The concrete `TokenBucket` for a given key is registered the first time that key is seen, and
-reused for every subsequent job with the same key; it is not re-created on every dispatch.
-Registration is idempotent for identical config, which every acquisition for a given
-`KeyedRateLimitRef` always produces (its `capacity`/`refill_per_second` are fixed).
+The concrete bucket for a key is registered on first use and reused after that. There
+is no slot pre-allocation step: a `TokenBucket` is usable immediately after
+`register()`.
 
-Unlike keyed reservations, there is no PG slot pre-allocation step: a `TokenBucket` is
-immediately usable after `register()` (there is no `ensure_slots` equivalent). The bucket is
-ready as soon as it is registered.
-
-**Admin UI visibility.** Each freshly materialized keyed bucket is also published to the
-`rate_limit_buckets` table (best-effort, idempotent) on first acquisition, so the
-`/admin/rate-limits` page surfaces it alongside statically registered buckets, including in a
-standalone `taskq ui serve` deployment whose in-process registry never dispatches jobs. When
-Redis is configured, the page also fetches the live per-key state (tokens / GCRA TAT) for these
-PG-published rows. A publish failure only logs a warning; it never fails the acquisition.
+**Admin UI visibility.** Each freshly materialized keyed bucket is also published to
+`rate_limit_buckets` (best-effort, idempotent) on first acquisition, so
+`/admin/rate-limits` shows it even in a standalone `taskq ui serve` deployment whose
+registry never dispatches jobs. With Redis configured, the page also fetches live
+per-key state. A publish failure logs a warning and never fails the acquisition.
 
 !!! warning "Concrete-name collisions"
-    Because `:` is an allowed character in keys, one ref's `base_name` can be a prefix of
-    another ref's concrete name: `base_name="a"` with key `"b:c"` and `base_name="a:b"` with
-    key `"c"` both resolve to `a:b:c`. If two refs collide with **identical** configs they
-    silently share the primitive (bounded, but probably not what you meant); with
-    **different** configs the second resolution raises `ValueError` rather than silently
-    over- or under-admitting relative to one ref's declared config. Choose distinct
-    `base_name`s to avoid ambiguity. The same rule applies to `KeyedReservationRef`.
-    A concrete name you registered **statically** (via `registry.register(...)`) is reused
-    as-is when a keyed ref resolves to it, and is never removed by idle-key eviction.
+    `:` is allowed in keys, so one ref's `base_name` can be a prefix of another's
+    concrete name: `base_name="a"` with key `"b:c"` and `base_name="a:b"` with key
+    `"c"` both resolve to `a:b:c`. Identical configs then silently share the primitive;
+    different configs raise `ValueError` rather than silently over- or under-admitting.
+    Choose distinct `base_name`s. A concrete name you registered statically is reused
+    as-is and is never removed by idle-key eviction.
 
 ### Bounding registry growth
 
-Concrete per-key `TokenBucket` instances are registered lazily and, absent eviction, never
-removed. Under high key
-cardinality (for example, one bucket per tenant over a long-running worker's lifetime), the
-in-memory registry dict grows without bound unless pruned. Three distinct, complementary
-mechanisms bound this growth:
+Three independent mechanisms bound growth:
 
 1. **Per-worker sweep eviction.** Every worker's 30-second sweep calls
-   `RateLimitRegistry.evict_idle_keyed_rate_limits(idle_for=...)` against its own registry:
-   eviction is process-local bookkeeping and is deliberately not leader-gated (a non-leader's
-   registry would otherwise receive no periodic eviction), so this always runs in any topology
-   capable of materializing keyed primitives in the first place. The default idle threshold is
-   1 hour (`_KEYED_IDLE_THRESHOLD`).
-
-2. **Opportunistic eviction on the acquisition path.** When `_resolve_rate_limit_name` would
-   otherwise deny a new key because the `max_keyed_rate_limits` cap has been reached, it
-   first attempts an opportunistic eviction of idle entries, so hitting the cap is never
-   purely an artefact of sweep timing. Only if the cap is still exceeded after the
-   opportunistic eviction does the method raise `ReservationUnavailable`. The scan is
-   amortized to at most one per 30 seconds (`_OPPORTUNISTIC_EVICT_MIN_INTERVAL`), so a
-   registry sitting at its cap under sustained denials stays O(1) per request rather than
-   rescanning the whole tracking dict on every denied acquisition.
-
-3. **Redis TTL (self-bounding Redis memory).** Independently of the in-process registry,
-   when the underlying `TokenBucket` uses the Redis backend, each key's Redis hash has its own
-   `EXPIRE` TTL set by the Lua script (computed from `capacity`/`refill_per_second`). Redis
-   memory is therefore self-bounding regardless of the in-process registry dict, even if
-   eviction has not yet run, stale keys expire in Redis on their own schedule.
-
-These are three independent bounds, not one mechanism: the sweep and opportunistic eviction
-bound the Python-process-local registry dict; the Redis TTL bounds Redis memory.
+   `RateLimitRegistry.evict_idle_keyed_rate_limits(idle_for=...)` on its own registry,
+   with a one-hour default threshold. It is deliberately not leader-gated.
+2. **Opportunistic eviction on the acquisition path.** When a new key would otherwise
+   be denied because `max_keyed_rate_limits` is reached, the registry first evicts idle
+   entries, amortized to at most one scan per 30 seconds. Only if the cap is still
+   exceeded does it raise `ReservationUnavailable`.
+3. **Redis TTL.** Each key's Redis hash carries its own `EXPIRE`, so Redis memory is
+   self-bounding regardless of the in-process registry.
 
 !!! note "Memory fixed-quota buckets are exempt from idle eviction"
-    A `backend="memory"` bucket with `refill_per_second=0` that has consumed any of its quota
-    is **not** idle-evicted (neither by the per-worker sweep nor by opportunistic eviction): its
-    token state lives only on the in-process bucket instance, so eviction would silently reset
-    the drained quota to full, whereas the Redis backend deliberately retains that same state
-    for 24h. The trade-off is deliberate: such buckets count against `max_keyed_rate_limits`
-    until their quota returns to full (refund/reset) or the process restarts, so under
-    sustained high-cardinality fixed-quota **memory** keys the cap can fill and deny *new*
-    keys. The cap fails closed rather than silently resetting quotas. Buckets that are full
-    (no quota consumed) and refilling buckets are evicted normally; the latter self-heal
-    because their state converges back toward full on its own.
+    A `backend="memory"` bucket with `refill_per_second=0` that has consumed any quota
+    is not idle-evicted, because its token state lives only on the instance and
+    eviction would silently refill it (the Redis backend deliberately keeps that state
+    for 24 h). Such buckets count against `max_keyed_rate_limits` until their quota is
+    refunded, reset, or the process restarts, so under sustained high-cardinality
+    fixed-quota memory keys the cap can fill and deny new keys. The cap fails closed
+    rather than resetting quotas. Full and refilling buckets are evicted normally.
 
-    `backend="postgres"` fixed-quota buckets are evicted normally (they are *not* exempt):
-    their quota state lives in the `rate_limit_buckets` row, and eviction of the registry
-    entry cannot lose it. Both row-deletion paths (the per-worker pending-reclaim drain and
-    the maintenance leader's fleet sweep) refuse to delete a row whose fixed quota is partly
-    spent, and a re-materialized bucket resumes from the surviving row (the acquire preseeds
-    `ON CONFLICT DO NOTHING` and reads the existing state under the row lock). Recycling the
-    registry entry is what keeps `max_keyed_rate_limits` from filling with never-again-used
-    fixed-quota keys and refusing every new key past the cap.
+    `backend="postgres"` fixed-quota buckets are evicted normally: their state lives
+    in the row, and both deletion paths refuse a partly spent fixed quota, so a
+    re-materialized bucket resumes from the surviving row.
 
 !!! note "Independent caps for keyed reservations and keyed rate limits"
-    `settings.max_keyed_reservations` (default `10_000`) governs keyed
-    **reservations** only, and `settings.max_keyed_rate_limits` (default
-    `10_000`) governs keyed **rate limits** only. Each kind is tracked
-    against its own independent counter and cap, so a high cardinality of
-    one kind cannot starve the other.
+    `settings.max_keyed_reservations` (default `10_000`) governs keyed reservations
+    only, and `settings.max_keyed_rate_limits` (default `10_000`) governs keyed rate
+    limits only, so a high cardinality of one kind cannot starve the other.
 
-!!! note "Redis-unavailable behavior is identical to a static bucket"
-    A keyed bucket is a plain `TokenBucket` under the hood: `_resolve_rate_limit_name`
-    constructs it with the `backend` from the `KeyedRateLimitRef` (default `"redis"`) and calls
-    its normal `.acquire()`. The existing `with_pg_fallback` path in
-    `token_bucket._acquire_redis_wrapped` (see `src/taskq/ratelimit/_redis_utils.py`) is
-    therefore inherited automatically: on Redis `ConnectionError`/`TimeoutError`, the acquire
-    falls back to the PG `rate_limit_buckets` table governed by
-    `settings.rate_limit_pg_fallback_enabled`. No second fallback mechanism is built or needed:
-    a keyed bucket behaves identically to a static bucket when Redis is unavailable, with zero
-    special-casing. In a deployment without Redis configured at all, set
-    `backend="postgres"` or `backend="memory"` on the `KeyedRateLimitRef` to avoid the
-    Redis-required failure mode (a `"redis"` backend with no `redis_client` raises
-    `RuntimeError` on acquire, which is not caught by `with_pg_fallback`).
+!!! note "Redis-unavailable behavior matches a static bucket"
+    A keyed bucket is a plain `TokenBucket` under the hood, so it inherits the
+    `with_pg_fallback` path automatically: on Redis `ConnectionError` or
+    `TimeoutError` the acquire falls back to `rate_limit_buckets`, governed by
+    `settings.rate_limit_pg_fallback_enabled`. In a deployment with no Redis at all,
+    set `backend="postgres"` or `"memory"` on the ref: a `"redis"` backend with no
+    client raises `RuntimeError`, which the fallback does not catch.
 
 ---
 
@@ -1765,7 +1518,7 @@ async def charge_card(payload: ChargePayload) -> None:
     ...
 ```
 
-```python no-exec — not executed: continues the user-local module the guide is building
+```python no-exec - continues the user-local module the guide is building
 # worker.py
 from taskq.worker import worker_main
 from taskq.settings import WorkerSettings
@@ -1782,7 +1535,42 @@ exit_code = worker_main(
 
 ## Testing Rate Limits
 
-Use `backend="memory"` and `FakeClock` for fully deterministic tests with no external dependencies.
+Use `backend="memory"` and `FakeClock` for deterministic tests with no external
+dependencies. Build a fresh registry per test: isolation by construction, nothing to
+clean up.
+
+```python
+import pytest
+from taskq.ratelimit import RateLimitRegistry
+
+
+@pytest.fixture
+def rl_registry() -> RateLimitRegistry:
+    return RateLimitRegistry()
+```
+
+- Unit tests: memory primitives need no Redis or Postgres. Pass a `FakeClock` through
+  `acquire(clock=...)` (`TokenBucket`, `SlidingWindow`) or the `clock=` constructor
+  parameter (`ConcurrencyReservation`).
+- Worker-level tests: pass the fresh instance to
+  `worker_main(..., rate_limit_registry=...)`; actor-declared instances auto-populate
+  it.
+- Calling `acquire_for_actor` directly with actor-declared instances? Register them
+  first, because registration is the worker's job:
+
+  ```python no-exec - excerpt of a larger listing (does not stand alone)
+  from taskq.ratelimit import ConcurrencyReservation, SlidingWindow, TokenBucket
+
+  for entry in actor_ref.rate_limits:
+      if isinstance(entry, TokenBucket | SlidingWindow):
+          rl_registry.register(entry)
+  for entry in actor_ref.reservations:
+      if isinstance(entry, ConcurrencyReservation):
+          rl_registry.register(entry)
+  ```
+
+- If you must use the module singleton, `registry.clear()` resets all state between
+  tests. It is a test aid only: never call it while a worker runs.
 
 ```python
 from datetime import UTC, datetime, timedelta
@@ -1816,9 +1604,10 @@ async def test_token_bucket_refill() -> None:
     assert r.allowed
 ```
 
-`FakeClock` is importable from `taskq` (canonical) and re-exported by `taskq.clock` and `taskq.testing`; `clock.advance(delta)` moves the clock forward without sleeping. Backward steps are safe; the implementation clamps elapsed time to zero — see [Testing API reference](../api-reference/testing.md#fakeclock-one-class-four-import-paths).
-
-For sliding window tests:
+`FakeClock` is importable from `taskq` (canonical) and re-exported by `taskq.clock`
+and `taskq.testing`; `clock.advance(delta)` moves it forward without sleeping.
+Backward steps are safe; elapsed time is clamped to zero. See
+[Testing API reference](../api-reference/testing.md#fakeclock-one-class-four-import-paths).
 
 ```python
 from taskq.ratelimit import SlidingWindow
@@ -1848,17 +1637,17 @@ async def test_sliding_window_deny_then_allow() -> None:
 ```
 
 For the denial side against real Redis, the fleet demo
-(`examples/fleet_demo/`; run with
-`uv run python -m examples.fleet_demo.run_demo`) hammers two Redis-backed
-limiters and shows what a denial does to the job row: the dispatch rolls
-back, the row re-pends as `scheduled` at `now + retry_after_seconds`, and no
-retry budget is consumed (act 2 of its README).
+(`uv run python -m examples.fleet_demo.run_demo`) hammers two Redis-backed limiters
+and shows what a denial does to the job row: the dispatch rolls back, the row
+re-pends as `scheduled` at `now + retry_after_seconds`, and no retry budget is
+consumed.
 
 ---
 
 ## `ReservationUnavailable`
 
-Raised by `ConcurrencyReservation.acquire()` and `RateLimitRegistry.acquire_for_actor()` when a slot or rate-limit token cannot be acquired.
+Raised by `ConcurrencyReservation.acquire()` and `RateLimitRegistry.acquire_for_actor()`
+when a slot or token cannot be acquired.
 
 ```python
 from taskq.exceptions import ReservationUnavailable
@@ -1868,6 +1657,17 @@ from taskq.constants import DEFAULT_RESERVATION_BACKOFF
 | Attribute | Type | Description |
 |---|---|---|
 | `bucket_name` | `str` | Name of the primitive that denied the request. |
-| `retry_after` | `timedelta` | How long to wait. Always a non-`None` `timedelta >= timedelta(0)`. |
+| `retry_after` | `timedelta` | How long to wait; always a non-`None` `timedelta >= timedelta(0)`. |
 
-`DEFAULT_RESERVATION_BACKOFF` is `timedelta(seconds=5)`. The registry substitutes it when `RateLimitDecision.retry_after` is `None` (fixed quota exhausted with `refill_per_second=0`). Do not use a truthiness coalesce (`x or DEFAULT_RESERVATION_BACKOFF`) to compute the backoff: `timedelta(0)` is falsy and would be incorrectly replaced.
+`DEFAULT_RESERVATION_BACKOFF` is `timedelta(seconds=5)`. The registry substitutes it
+when `RateLimitDecision.retry_after` is `None` (a fixed quota exhausted with
+`refill_per_second=0`). Do not compute it with a truthiness coalesce
+(`x or DEFAULT_RESERVATION_BACKOFF`): `timedelta(0)` is falsy and would be replaced
+incorrectly.
+
+## See also
+
+- [Actors](actors.md): `@actor` decorator, concurrency controls
+- [Workers](workers.md): queue caps, per-queue capacity budgets, boot guards
+- [Retries](retries.md): rate-limit-aware retry classification
+- [API reference: rate limiting](../api-reference/ratelimit.md)

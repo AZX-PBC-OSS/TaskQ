@@ -1,48 +1,56 @@
-# The pattern catalog — the feature-parity map
+# Pattern catalog
 
-The adopter's question is "does it have what I'm leaving?" — this page
-answers it per feature, honestly: **the pattern (as the ecosystem's
-orchestrators name it) → the face here → the runnable example**. Where
-the honest answer is "not built", that is said in the same row, with the
-current answer named. Every claim links its guide section and its example.
+If you are moving from another orchestrator, the first question is whether
+TaskQ has the feature you rely on. This page maps each well-known pattern to
+the API here, or says plainly that it is not built and names the current
+answer.
 
-## The headline: one hold row, five mechanisms
+## Human-in-the-loop patterns
 
-Five patterns that the ecosystem builds as FIVE separate mechanisms —
-the Temporal signal, the Argo suspend, the Airflow deferrable, the
-Airflow sensor, the LangGraph interrupt — reduce here to **one row
-shape**: CAS'd on delivery, idempotent, slot-releasing, deadline-bearing.
+Five patterns that other systems build as five mechanisms reduce here to one
+row: a hold. It is delivered by a compare-and-set, releases the worker slot,
+carries a deadline, and is idempotent.
 
-| Pattern | As the systems name it | The face here | Where to see it |
-|---|---|---|---|
-| **signal-and-wait** | Temporal-style signals — typed, mid-run delivery | `ctx.wait_signal((Approval, ...), timeout_s=...)`; the outcome is the closed union `Payload \| Expired`; delivery is ONE CAS by hold id, idempotent (the second resolve is the defined no-op) | [Agent fleets](agent-fleet.md) §the minimal gate (the runnable fence) |
-| **suspend-resume** | Argo's suspend — the run parks, a separate door resumes it | the HOLD: a `wf_signals` row; `HitlClient.resolve(hold_id, decision)` validates the payload against the gate's declared models BY SHAPE | the same fence; a second resolve is a defined no-op |
-| **deferrable-open-slot** | Airflow-style deferrable — the slot is never parked | the held node's `locked_by_worker` is NULL — the worker moved on; resume consumes NO retry attempt (awaited ≠ failed) | [Workflows — HITL](workflows.md#hitl-humans-are-rows); `taskq flows status` shows the held row |
-| **poll-until-true** | Airflow-style sensor — check until poke-true, with a deadline | the same row carries the deadline: the expiry sweep owns the timeout arm, the `pg_notify` broadcast is the knock, the row is the poll's truth | [Workflows — HITL](workflows.md#hitl-humans-are-rows) |
-| **checkpoint-interrupt** | LangGraph-style interrupt + resume | the body replays from the top on wake; the step ledger's memo returns the SAME results (side effects once across attempts); delivered answers consumed in epoch order | [Agent fleets](agent-fleet.md) §the kill storm; [Workflows — HITL](workflows.md#hitl-humans-are-rows) |
+| Pattern | How other systems name it | The API here | Where to read more |
+| --- | --- | --- | --- |
+| Signal and wait | Temporal signals | `ctx.wait_signal((Approval, ...), timeout_s=...)` returns the declared models plus `Expired`; delivery is one resolve by hold id, and the second resolve is a no-op | [Human approvals](workflows/hitl-and-timers.md#waiting-on-a-signal) |
+| Suspend and resume | Argo's suspend | The hold is a `wf_signals` row; `HitlClient.resolve(hold_id, decision)` validates the payload against the declared models | [Waiting on a signal](workflows/hitl-and-timers.md#waiting-on-a-signal) |
+| Deferrable with a free slot | Airflow deferrable operators | A held node's `locked_by_worker` is NULL, so the worker moves on; the resume consumes no retry attempt | [Human approvals](workflows/hitl-and-timers.md#human-approvals-and-external-signals) |
+| Poll until true | Airflow sensors | The same row carries the deadline; the expiry sweep owns the timeout, and a notification is only an accelerator because the row is the truth | [Expiry](workflows/hitl-and-timers.md#expiry) |
+| Interrupt and resume | LangGraph interrupts | The body replays from the top on wake; substeps return the recorded results, and delivered answers are consumed in epoch order | [The resume contract](workflows/hitl-and-timers.md#the-resume-contract) |
 
-A declared gate (`GateDecl`) makes the hold compile-visible: it renders
-as a graph node, the admin's Resolve form knows the payload's shape, and
-an eternal wait is the W1 validate WARNING at build (declare the
-deadline explicitly), not a production surprise.
+Declaring a `GateDecl` in the wiring makes a hold visible at compile time: it
+renders on the graph and the admin's Resolve form knows the payload. A wait
+with no deadline is a `W1` build warning, not a production surprise.
 
-## The rest of the parity table
+## Pipeline patterns
 
-| Pattern | As the systems name it | The face here | Where to see it |
-|---|---|---|---|
-| **map-reduce** | Prefect-style dynamic map (runtime fan-out cardinality) | `map_source(source, body)` — forks at the source's finalize; the derived `<key>.join` collects `list[R]` and fires EXACTLY ONCE (the transactional outbox) | [Event pipelines](event-pipeline.md) §fan-out with a join; [Workflows — fan-out & reduce](workflows.md#fan-out-reduce-the-one-flow-shape) |
-| **typed graph wiring** | Dagster-style op/job split — the unit typed, the placement separate | `@app.workflow` + `step(...)`: the promise arguments ARE the edges; `actor=`/`queue=` place them; the E-rules refuse the wrong shapes at COMPILE (both pinned checkers) | [Task stacks](task-stacks.md) §the wiring; [Workflows — the type contract](workflows.md#the-type-contract) |
-| **router / dead-letter-route** | the content router with a dead-letter arm | the chain's `Route`: typed enum outcomes, `DONE`, the dead-letter arm; an outcome with no arm is the loud `RouterNotTotal` at compile | [Event pipelines](event-pipeline.md) §the typed route (verified fence: record `b` dead-letters, nothing drops) |
-| **retry-ladder** | Prefect-style retries — per unit, not per flow | per-node `max_attempts` + the PER-ITEM ISOLATION: a map child re-runs alone (siblings and succeeded items never re-run); infra fault never burns the ladder (the reschedule rule) | [Task stacks](task-stacks.md) §retries; a resumed hold replays the memo — the operator is never asked twice |
-| **saga / compensation** | Temporal's saga samples — the undo walk on failure | **NOT BUILT as a typed surface** — the honest state: the step ledger records every terminal outcome a compensator needs, and the cancel cascade already walks REVERSE edges; compensation steps are hand-rolled today. A typed verb is not shipped API | [Agent fleets](agent-fleet.md) §where the limits are |
-| **deterministic-replay recovery** | Temporal's deterministic replay | DIVERGENT BY DESIGN — no orchestrator process exists to replay: recovery RE-DERIVES the status from rows alone, and bodies may use `random`, wall-clock, threads (no determinism contract, no SDK sandbox) | [Workflows — the audit recipe](workflows.md#the-audit-recipe-what-did-this-run-actually-do) |
-| **the trigger-idempotent run** | Temporal's cron workflow (one run per slot) | `create_flow(run_key=...)` / `run(..., key=...)`: the typed `RunClaim` — `created` / `existing-running` / `existing-terminal` (the refused-to-reuse verdict, stated loudly) | [Task stacks](task-stacks.md) §the two-claims law (the runnable fence) |
-| **the exactly-once sink** | Flink/Kafka's exactly-once semantics | the transactional outbox trio: the UNIQUE join fire, the outbox drained with idempotent consumer inserts, the step-ledger memo | [Workflows — the sweep arms](workflows.md#the-sweep-arms-wired); `wf_join_fire` is UNIQUE per join |
-| **cursor-paged streaming** | the Kafka consumer's committed offset | `ctx.emit_batch(children, cursor=...)` — children + edges + the cursor commit as ONE transaction; a crash re-emits exactly the lost page | [Event pipelines](event-pipeline.md) §the cursor |
-| **the stuck-running ghost** | Prefect's stuck-`running` class (the row that never resolves) | STRUCTURALLY IMPOSSIBLE here — a property, not a feature request: the status is DERIVED from rows on the DATABASE clock (a +1h-skewed app clock cannot fire or unfire a budget), and lease expiry re-claims | [Task stacks](task-stacks.md) law 2 |
-| **human-in-the-loop gate** | the LangGraph interrupt behind a UI | the same hold row — the budget PAUSES while held (a human's thinking time is not the run's spend); the faces: the admin's Resolve form, the per-user SSE board, `HitlClient`, the CLI's `flows resolve` | [Agent fleets](agent-fleet.md) (the whole worked pattern); `examples/deep_research.py` |
-| **backpressured fan-out** | the credit-based backpressure (Flink) | the declared `max_in_flight=` per workflow: the admission fence (in-tx advisory lock), the wide-page refusal, and a no-fit page raises `EmitBackpressure` immediately — the runner parks the source (never a ladder failure) until a promotion intent wakes it. Observability degrades FIRST (coalesced emissions, the drop on the record); correctness never | [Event pipelines](event-pipeline.md) §backpressure |
-| **windowed aggregation** | Flink/Kafka's event-time windows | **DECLINED, deliberately**: one clock domain (the database's) — the loop + `gather` + the read-side `aggregate=` recipe covers the real cases; a stream processor composes beside | [Event pipelines](event-pipeline.md) §the windows |
-| **the asset graph** | Dagster's versioned, materialized assets | DIVERGENT: data moves as typed payloads riding job rows; the lineage is `wf_edge`, the backfill safety is the run key; no catalog, no partitioned materializations — a documented trade | [Task stacks](task-stacks.md) §where the limits are |
-| **subflows / cross-flow triggers** | Prefect-style subflows, Airflow's dataset-triggered DAGs | `await ctx.spawn_flow(name, input=..., result=OutputModel)` returns a typed `ChildHandle[OutputModel]`; `await handle.wait()` joins the child's decoded result (or `Expired` / failure) with lineage recorded in `jobs` and bounded nesting depth (`max_depth`) | [Workflows — Child flows](workflows.md#child-flows-a-step-spawns-a-sub-flow-and-joins-its-result) |
-| **named query handlers** | Temporal's queries (typed read handlers) | **NOT BUILT**: the rows answer everything raw (`flows status`, the run explorer, `HitlClient`); no registered typed query surface | [Task stacks](task-stacks.md) §the operator's day |
+| Pattern | How other systems name it | The API here | Where to read more |
+| --- | --- | --- | --- |
+| Map and reduce | Prefect dynamic mapping | `map_source(source, body)` forks at the source's finalize; the derived `<key>.join` collects `list[R]` and fires once | [Fan-out and reduce](workflows/building-flows.md#fan-out-and-reduce) |
+| Typed graph wiring | Dagster ops and jobs | `@app.workflow` plus `step(...)`: promise arguments are edges, `actor=` and `queue=` place nodes, and the type rules refuse mismatches at compile | [The wiring](task-stacks.md#the-wiring), [Typing](workflows/building-flows.md#typing-and-build-time-validation) |
+| Router with a dead-letter path | Content-based routing | A chain's `Route` maps typed enum outcomes to steps or `DONE`; a missing outcome is refused at declaration and fails as `RouterNotTotal` at run time | [The typed route](event-pipeline.md#the-typed-route) |
+| Per-item retries | Prefect retries | Per-node `max_attempts`, with per-item isolation: a failed map child re-runs alone, and infrastructure faults never spend the ladder | [Retries and per-item isolation](task-stacks.md#retries-and-per-item-isolation) |
+| Saga and compensation | Temporal sagas | Not built as a typed surface. The ledger records every terminal outcome a compensator needs and the cancel cascade walks the reverse edges, so compensation steps are hand-rolled today | [Where the limits are](agent-fleet.md#where-the-limits-are) |
+| Deterministic replay recovery | Temporal replay | Divergent by design: no orchestrator process exists to replay. Recovery re-derives status from rows, and bodies may use `random`, wall-clock time, and threads | [Auditing a run](workflows/operations.md#auditing-a-run-from-the-rows) |
+| One run per slot | Temporal cron workflows | `create_flow(run_key=...)` or `run(..., key=...)` returns a typed `RunClaim`: `created`, `existing-running`, or `existing-terminal` | [Run keys and idempotency](workflows/reliability.md#run-keys-and-idempotency) |
+| Exactly-once sink | Flink and Kafka exactly-once | The outbox trio: a unique join-fire row, an outbox drained with idempotent consumer inserts, and a step ledger that replays completed work | [Maintenance sweeps](workflows/operations.md#maintenance-sweeps) |
+| Cursor-paged streaming | A consumer's committed offset | `ctx.emit_batch(children, cursor=...)` commits children, edges, and the cursor in one transaction, so a crash re-emits exactly the lost page | [The cursor](event-pipeline.md#the-cursor-one-page-one-transaction) |
+| Stuck `running` rows | Prefect's stuck-running class | No cached status to go stale: the run status is derived from the node rows on the database clock, and a lapsed lease is reclaimed | [Execution model](workflows/reliability.md#execution-model) |
+| Human approval gate in a UI | LangGraph interrupt behind a UI | The hold row, with the budget paused while held; the surfaces are the admin Resolve form, a per-user SSE board, `HitlClient`, and `taskq flows resolve` | [Agent fleets](agent-fleet.md) |
+| Backpressured fan-out | Credit-based backpressure | A declared `max_in_flight` per workflow: a page wider than the bound is refused, and a page that does not fit raises `EmitBackpressure` and parks the source | [Backpressure](event-pipeline.md#backpressure) |
+| Event-time windowing | Flink and Kafka windows | Declined deliberately: one clock domain (the database's). The loop, `gather`, and the read-side `aggregate=` cover the common cases, and a stream processor composes beside | [Progress and aggregates](event-pipeline.md#progress-and-aggregates) |
+| Asset graph | Dagster materialized assets | Divergent: data moves as typed payloads on job rows, lineage lives in `wf_edge`, and the run key provides backfill safety. No catalog and no partitioned materializations | [Where the limits are](task-stacks.md#where-the-limits-are) |
+| Subflows and cross-flow triggers | Prefect subflows | `await ctx.spawn_flow(name, input=..., result=Model)` returns a typed `ChildHandle[Model]`, and `await handle.wait()` joins the result or the failure | [Child flows](workflows/building-flows.md#child-flows) |
+| Typed query handlers | Temporal queries | Not built: the rows answer everything (`taskq flows status`, the run explorer, `HitlClient`), and there is no registered typed query surface | [Auditing a run](workflows/operations.md#auditing-a-run-from-the-rows) |
+| Cross-run memoization | Workflow result reuse | `step(..., cache=True)` reuses an earlier run's result for the same body source and wired input, subject to a TTL | [The cross-run step cache](workflows/reliability.md#the-cross-run-step-cache) |
+
+## Reading the table
+
+Every row names real API. Where the answer is "not built", the same row says
+what people do instead, so an evaluation does not have to guess.
+
+The two patterns most often assumed but absent are event-time windows and a
+typed compensation verb. Both are deliberate. Event-time semantics need a clock
+domain and a watermark model that a durable job queue does not have, and a
+compensation surface needs an undo contract that application code owns.

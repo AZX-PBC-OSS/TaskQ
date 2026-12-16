@@ -1,0 +1,1404 @@
+# Migration notes
+
+This page covers how the migration runner applies a schema change, which
+migrations cannot run inside a transaction, how to watch a run, how to recover
+when one fails, and the lock profile of each recent migration round.
+
+Run `taskq migrate status` before you apply anything. It lists every discovered
+migration, whether it has been applied, which ones run without a transaction, and
+any invalid indexes in the schema.
+
+## How the runner applies a migration
+
+The runner discovers the `*.sql` files bundled under `taskq.migrations`, ordered
+by version with `pre` before `post` (`{ver}_{nn}_{pre|post}_{description}.sql`),
+and applies any migration not already recorded in `{schema}.schema_migrations`.
+After each successful apply it records a SHA-256 checksum of the rendered SQL.
+
+- **The ledger decides.** `taskq migrate up` is idempotent: recorded migrations
+  are skipped, so re-running after a failure retries only what did not record.
+- **The checksum is binding.** A recorded checksum that no longer matches the
+  bundled bytes, in any variant, refuses the run. See [shipped migration files
+  are immutable](../upgrading.md).
+- **Phases order a rolling deploy.** `pre` migrations are additive and safe
+  while old workers still run. `post` migrations are applied once, by hand,
+  after the last worker is on the new release.
+- **One applier at a time.** Concurrent appliers serialize on a non-blocking
+  `pg_try_advisory_lock` poll loop, so a waiting migrator sits `idle` with no
+  open transaction or snapshot. That avoids `WaitForOlderSnapshots` deadlocks.
+- **Lock waits are bounded.** Every transactional migration runs under
+  `SET LOCAL lock_timeout` of `ddl_lock_timeout`, 30 seconds by default. See
+  [the lock-timeout failure](../upgrading.md).
+
+## Non-transactional migrations
+
+By default every migration file runs inside its own transaction, so a failure
+rolls the whole file back. PostgreSQL forbids some statements inside a
+transaction block, notably `CREATE INDEX CONCURRENTLY` and `DROP INDEX
+CONCURRENTLY`, which are the only forms that build or drop an index without
+blocking writes on the table. On hot tables such as `jobs` and `job_events`, a
+plain `CREATE INDEX` takes a `SHARE` lock that blocks `INSERT`, `UPDATE`, and
+`DELETE` for the duration of a full-table scan and stalls the worker fleet.
+
+A migration file opts out of the transaction wrapper with a leading
+`-- taskq:no-transaction` comment:
+
+```sql
+-- taskq:no-transaction
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_queue_idx
+    ON "{schema}".jobs (queue);
+```
+
+If a concurrent index migration may target a TimescaleDB hypertable or a native
+PostgreSQL partitioned table, both of which reject `CONCURRENTLY`, opt into the
+blocking fallback in the leading comment block:
+
+```sql
+-- taskq:no-transaction
+-- taskq:hypertable-fallback=blocking
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_archive_actor_idx
+    ON "{schema}".jobs_archive (actor);
+```
+
+Without `-- taskq:hypertable-fallback=blocking`, targeting a hypertable or
+partitioned table fails closed before any DDL runs, with
+`HypertableConcurrentIndexError`. With it, a single-statement `CREATE INDEX
+CONCURRENTLY IF NOT EXISTS` still runs a true non-blocking build on vanilla
+PostgreSQL tables, while hypertables and partitioned tables log
+`migration-concurrently-downgraded` and run a lock-bounded transactional plain
+`CREATE INDEX`. That downgraded run records the identical ledger checksum and
+`use_transaction = false`, and rolls back cleanly if a lock timeout aborts the
+build.
+
+For a multi-statement `DROP INDEX CONCURRENTLY` file that mixes hypertable or
+partitioned-table indexes with regular-table drops, opting into
+`-- taskq:hypertable-fallback=blocking` downgrades the whole file to one
+lock-bounded transactional plain `DROP INDEX` block, so all drops succeed or
+roll back together.
+
+The runner executes a `-- taskq:no-transaction` file statement by statement,
+each in its own implicit transaction. This matches Alembic's `autocommit_block`
+and Rails' `disable_ddl_transaction!`.
+
+Rules and protections:
+
+- **The migration must be idempotent and re-runnable.** Nothing rolls back on
+  autocommit statements. If one fails, earlier statements stay applied and the
+  migration is not recorded in `schema_migrations`, so the next `migrate up`
+  re-executes the file. When a hypertable or partitioned fallback downgrades to
+  a transactional block, that transaction rolls back on failure and reports
+  `rolled_back = true`.
+- **The runner recovers invalid indexes and verifies the result.** Before running
+  `CREATE [UNIQUE] INDEX CONCURRENTLY IF NOT EXISTS`, it inspects `pg_class` and
+  `pg_index`:
+  - For a single-statement create, an already-valid index on the target table is
+    preserved untouched, with the same `pg_class.oid` and never dropped.
+  - For a legacy two-statement `DROP INDEX CONCURRENTLY IF EXISTS ...; CREATE
+    INDEX CONCURRENTLY IF NOT EXISTS ...` pair, an absent or invalid index is
+    dropped and rebuilt cleanly, while an already-valid target index fails
+    closed before any DDL runs (`ValueError`), because a combined drop and
+    create cannot safely tell "preserve a pre-built index" from "redefine it".
+  - For any concurrent create, an in-flight build in
+    `pg_stat_progress_create_index` fails closed before any DDL, so the runner
+    never drops another session's live build. An orphaned invalid index on the
+    target table is logged (`migration-dropping-invalid-index`) and dropped
+    before the rebuild. A same-named index on a different table, or a non-index
+    relation with that name, fails loudly before anything is dropped.
+  - After the build completes, the runner verifies `indisvalid AND indisready
+    AND indislive` in a fresh catalog read, raising
+    `InvalidIndexAfterMigrationError` if not, and records `schema_migrations` in
+    the same transaction.
+- **Pre-execution guards.** Transaction-control statements (`BEGIN`, `COMMIT`,
+  `ROLLBACK`, `SAVEPOINT`, `SET LOCAL`, `SET TRANSACTION`) and unsafe concurrent
+  index definitions are rejected before any statement executes. Unsafe means
+  unnamed, missing `IF NOT EXISTS`, `ON ONLY`, the wrong schema, or more than
+  one concurrent create in one file. The statement splitter assumes the server
+  default `standard_conforming_strings=on`.
+- **The caller-transaction check fails fast.** Calling `apply_pending` inside an
+  open caller-owned transaction, when any pending migration carries
+  `-- taskq:no-transaction`, raises `ValueError` before running any migration or
+  writing the ledger.
+
+**Recovering a frozen migration.** A migration can freeze when the process dies
+after a concurrent build finished but before its `schema_migrations` row was
+recorded, or when someone pre-built the index out of band. Inspect the index,
+confirm it is safe to recreate, drop it online, and re-run:
+
+```sql
+SELECT pg_get_indexdef('"<schema>"."<index>"'::regclass);
+DROP INDEX CONCURRENTLY "<schema>"."<index>";
+```
+
+Then `taskq migrate up` rebuilds the index and records the ledger row cleanly.
+Do not edit a shipped migration, and do not hand-edit `schema_migrations`.
+
+**If you author migrations**, use a single-statement `CREATE INDEX CONCURRENTLY
+IF NOT EXISTS` for a new index, or replace an existing index definition through
+separate migrations: a new index name in one, a separate drop in another.
+
+**What operators can see.** `taskq migrate status` annotates non-transactional
+migrations with `(no transaction)` and lists any invalid indexes in the schema.
+The `{schema}.schema_migrations` ledger records each file's declared mode in its
+`use_transaction` column, where `false` means the file declares
+`-- taskq:no-transaction`. A hypertable or partitioned-table blocking fallback
+still records `use_transaction = false`, to keep ledger and checksum parity with
+regular-table runs. To tell whether a particular execution actually ran
+transactionally, read the `migration-concurrently-downgraded` warning event and
+the branch-aware failure state (`MigrationLockTimeoutError.rolled_back` and
+`ApplyFailureDiagnosis.ran_in_transaction`). The runner adds the column when it
+records the next migration, so an upgraded deployment needs no manual step, and
+rows applied before the column existed read `true`.
+
+Shipped migrations `01.00.00` through `01.00.52` stay byte-identical for ledger
+checksum stability; only the four shipped `DROP INDEX CONCURRENTLY` migrations in
+that history carry `-- taskq:no-transaction`. Their header comments say that no
+`lock_timeout` applies to no-transaction files, and the current runner
+supersedes that: regular-table `CONCURRENTLY` index statements apply
+`ddl_lock_timeout` (default 30 seconds), and `--ddl-lock-timeout 0` requests an
+unlimited wait. For older transactional `CREATE INDEX` migrations on large
+tables, pre-building the index with `CREATE INDEX CONCURRENTLY` out of band still
+works seamlessly through `IF NOT EXISTS`.
+
+## Watching a migration run
+
+Before the first statement of every migration it actually executes, the runner
+emits a structured INFO event on the `taskq.migrate` logger:
+
+| Field | Meaning |
+|---|---|
+| `key` | Ledger identity, `{version}:{phase}` |
+| `filename` | The migration file now running |
+| `schema` | The schema being migrated |
+| `phase` | `pre` or `post` |
+| `transactional` | The file's declared mode, `Migration.use_transaction`, the same value the ledger records. For the effective runtime mode of a hypertable or partitioned fallback, read `migration-concurrently-downgraded` and `ApplyFailureDiagnosis.ran_in_transaction`. |
+
+Example stderr output with `TASKQ_LOG_FORMAT=console`, one unwrapped line per
+event:
+
+```text
+2026-12-09T09:14:02.123456Z [info     ] migration-starting             [taskq.migrate] filename=01.00.53_01_pre_dead_letter_isolated_poison_classes.sql key=01.00.53_01:pre phase=pre schema=taskq transactional=True
+```
+
+The event fires for every migration that enters execution, transactional and
+non-transactional alike. It never fires for a migration that is already applied
+or excluded by `--phase`, `--target`, or `--max-steps`, and never for a file
+refused by a pre-execution guard. Because `migration-starting` is emitted before
+`on_migration_start` runs, a raising callback still leaves the start line in the
+stream even though that migration's SQL never runs.
+
+The event is deliberately unclassified for `TASKQ_LOG_EVENTS_LEVEL`, like
+`migration-concurrent-index-started`, so `TASKQ_LOG_EVENTS_LEVEL=warning` and
+`off` preserve it. The independent root log-level gate still applies:
+`TASKQ_LOG_LEVEL=WARNING` drops INFO events, including this one. With INFO
+enabled, a deploy that dies mid-migration leaves the name of the running
+migration as the last line in the stream.
+
+Programmatic callers can hook the same point synchronously by passing
+`on_migration_start=` to `apply_pending` or `apply_pending_locked`. The hook
+receives the `Migration` about to run, after the `migration-starting` line and
+before its first statement. It must be fast and nonblocking: it is a plain
+synchronous callback for recording progress or emitting a metric, not a place to
+await I/O or offload work. If it raises, the run stops with
+`MigrationStartCallbackError`, public on `taskq.migrate`. The error's
+`.migration` identifies the affected migration, and its message states that no
+SQL ran for it. Migrations applied earlier in the same run stay applied, and the
+cause chain is preserved on `__cause__`. `apply_pending_locked` lets that error
+escape instead of converting it to the startup `migration failed` report, and
+still closes an owned connection and releases the advisory lock.
+
+Long concurrent builds can be monitored through `pg_stat_progress_create_index`
+and the runner's structured events. `taskq migrate up` configures structured
+logging on stderr at `TASKQ_LOG_LEVEL`, default `INFO`, and emits
+`migration-concurrent-index-started` and `migration-concurrent-index-completed`
+at INFO, `migration-concurrent-index-failed` at WARNING with error context, and
+`migration-advisory-lock-waiting` when contended.
+
+## Recovering from a failed migration
+
+### Transactional migration
+
+The whole file rolled back automatically, so the schema is exactly as it was
+before the attempt. Fix the cause of the error, then re-run `taskq migrate up`.
+
+### The migration gave up waiting for a table lock
+
+The migration rolled back and nothing was applied. Each transactional migration
+waits at most `ddl_lock_timeout`, 30 seconds by default, and then fails with
+`MigrationLockTimeoutError`, naming the migration, the bound, and the remedy.
+Find the lock holder in `pg_stat_activity` and `pg_locks`, end it or wait for it,
+then re-run. To wait longer, pass `--ddl-lock-timeout SECS`, or `0` to wait
+indefinitely. The [upgrading guide](../upgrading.md)
+covers why the wait is bounded and what the bound does and does not interrupt.
+
+### Non-transactional migration
+
+Nothing rolls back. Statements before the failure remain applied, and the
+migration is not recorded. Re-run `taskq migrate up`: the migration is
+idempotent, and both `taskq migrate status` and the failure report list any
+invalid indexes an interrupted attempt left behind. On the re-run, the runner
+drops invalid indexes on the target table before rebuilding and preserves any
+already-valid index.
+
+Pin `taskq-py` back to the previous version only if the migration SQL itself is
+wrong and you need time to ship a correction.
+
+### A migration applied successfully but broke older workers
+
+This is the case a backup is for: the migration succeeded, but not-yet-upgraded
+workers cannot run against the new schema. Stop the workers pointed at the
+affected schema, restore the pre-migration backup, and pin `taskq-py` back until
+every worker is upgraded.
+
+### Rolling back with live workflows: the quarantine step
+
+A code rollback, pinning `taskq-py` back to a pre-workflows version while
+workflow rows are live, is not workflow-safe unless the workflow queues are
+quarantined first. The v1 workers' dispatch will claim workflow rows whose
+`(actor, queue)` collides with their own registry, and those processes never
+imported the workflow definitions, so the claimed row parks at the snooze
+cadence as actor-not-found: budget-free, unrunnable, and wedging the run for as
+long as the v1 fleet keeps claiming it.
+
+Before pinning workers back, stop or move the workers that would claim the
+workflow cohorts, or exclude the workflows' queues from the v1 fleet's
+subscription list (`TASKQ_QUEUES`). The rows are safe to leave in place: they are
+ordinary `jobs` rows, and the upgraded fleet resumes them.
+
+## Migration notes by version
+
+These notes describe the lock profile and the rollout order for each recent
+round. Apply `pre` migrations before rolling workers, and `post` migrations once
+the fleet is uniform unless a note says otherwise.
+
+### Verifying a pre-built index
+
+`CREATE INDEX IF NOT EXISTS` matches by name only, so a hand-built index with a
+different definition is kept and the migration believes it built what the engine
+needs. Before a round that pre-builds indexes, compare each index against the
+migration file, which is the source of truth:
+
+```sql
+SELECT c.relname, pg_get_indexdef(i.indexrelid) AS definition, i.indisvalid
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '{schema}'
+  AND c.relname IN ('{index_name}', '{index_name_2}')
+ORDER BY c.relname;
+```
+
+A missing index, an index with `indisvalid = false`, and an index whose definition
+differs all need to be built or rebuilt, with `DROP INDEX CONCURRENTLY` then
+`CREATE INDEX CONCURRENTLY`, before the migration runs.
+
+### Workflow run-scoped strict reservations (workflow schema 3)
+
+`run_reservations=` ships with no migration. The seats reuse `reservation_slots`
+as nullable-lease rows, and the run's rows only gain a new
+`required_worker_schema` minimum. What changes is the worker contract: a worker
+that predates this release ignores `root.metadata.run_reservations` entirely, so
+a guarded run it claimed would execute with no exclusion at all.
+
+The minimum is physical, and the rollout is workers first:
+
+1. Upgrade every worker that serves a guarded workflow's queues. A worker's boot
+   stamps its capability into its own `workers` row
+   (`metadata.workflow_execution_schema`), and the claim trigger refuses a
+   workflow row whose `required_worker_schema` is above the claimant's.
+2. Wait until no pre-upgrade worker claims those queues, reading each worker
+   row's `metadata.workflow_execution_schema` from the database. Until then,
+   guarded runs are simply not claimable: their rows stay `pending` and the
+   stranded-work detectors surface them. That is the fail-closed outcome, not a
+   fault.
+3. Only then create guarded runs.
+
+Do not repair a waiting run by manufacturing worker metadata or relaxing
+`required_worker_schema`: both hand-edit the fence that keeps an old worker out.
+
+Two behavior notes apply to the same upgrade. The in-process driver refuses
+guarded runs: `FlowRunner.drive(execute=True)` and the packaged `run(...,
+execute=True)` raise `WorkflowWorkerCapabilityError` for a run that declares
+`run_reservations`, because the direct path cannot honor the fleet's admission
+gate. Drive such a run with `execute=False` behind real workers. Ordinary runs
+keep driving directly. Also, `ctx.spawn_flow` raises
+`RunReservationAncestorConflictError` when a child would acquire a bucket a live
+ancestor already holds, and the same class fails a child node at run time when
+its bucket only resolves while the ancestor holds it. Check the workflow's
+declarations rather than retrying the run.
+
+### Workflow terminal effects and run incarnation (01.00.38 and 01.00.41)
+
+Apply all three `pre` files, in this order, before deploying authors or workers
+that declare `RetrySpec.on_exhaustion`:
+
+1. `01.00.38_01_pre_wf_worker_capability.sql` adds the nullable
+   `required_worker_schema` column on `jobs` and `jobs_archive` plus the claim
+   trigger. Every effect-producing root's create transaction names this column,
+   so it must exist before such a run is created.
+2. `01.00.41_01_pre_wf_run_epoch.sql` adds nullable, legacy-compatible root
+   `run_epoch` storage. New roots begin at 1, and only an explicit locked reopen
+   advances it.
+3. `01.00.41_02_pre_wf_terminal_effect_intents.sql` adds the stable physical
+   intent arbiter.
+
+Existing rows keep NULL epochs and requirements, and existing outbox rows are
+unchanged. Applying the two `01.00.41` files without `01.00.38_01` fails at
+`FlowRunner.create_flow()` with `column "required_worker_schema" of relation
+"jobs" does not exist`, because the create path stamps the requirement on the
+root and its rows.
+
+Guarded effect-producing workflows stamp the worker schema requirement and
+refuse direct in-process execution. Upgrade every fleet worker serving their
+queues before creating such runs. A missing or insufficient boot capability
+fails at the claim trigger before body execution. Do not manufacture worker
+metadata or treat queue membership as an upgrade assertion.
+
+### Slot-free emit backpressure and the per-claim ledger (01.00.42_01)
+
+Apply `01.00.42_01_pre_wf_step_ledger_claim_epoch.sql` after the `01.00.38` and
+`01.00.41` files, and before the corrected bounded-emit and executor binaries.
+It installs the derived-capacity intent and rotation records, the exact-park
+guard and indexes, and the claim-epoch arbiter in one migration transaction.
+
+Storage: one `wf_emit_capacity` row per bounded run, plus one singleton rotation
+row for the whole schema. The run's own retention deletes its record, and only
+when the run's root is terminal-aged and no live node of the run still exists.
+
+Operational ceilings are fixed and not caller-tunable:
+
+- A flow drain commits at most 200 winning promotions and notifications per
+  transaction, and a full chunk continues into a fresh one.
+- The global pending-intent selection reads at most 100 distinct flows per pass
+  under a persistent rotation cursor.
+- The normal event wake target is under one second from the committing
+  terminal's database commit to the woken source's next claim, on a competent
+  fleet with a supported session `LISTEN` configuration. Crash and
+  notification-loss recovery is bounded by the leader lease, the maintenance
+  interval, and ordinary dispatch, never by a time guarantee on a stalled
+  database.
+
+The migration's lock profile is one transaction, with the cross-table order
+`wf_step_ledger` before `jobs`:
+
+- On `wf_step_ledger`: `ADD COLUMN claim_epoch` takes `ACCESS EXCLUSIVE` for a
+  metadata-only change; the arbiter rebuild's `DROP INDEX` takes
+  `ACCESS EXCLUSIVE` (subsumed by the lock already held); the non-concurrent
+  replacement `CREATE UNIQUE INDEX` takes `SHARE`, which is the stop-accepting
+  window on a populated ledger; and `COMMENT ON COLUMN` takes `SHARE UPDATE
+  EXCLUSIVE`.
+- On `jobs`: the non-concurrent `jobs_wf_emit_park_idx` build takes `SHARE`, so
+  writes block and reads proceed. The guard trigger install, last, takes
+  `SHARE ROW EXCLUSIVE`, again blocking writes while reads proceed. That grant is
+  immediate against writers, because every conflicting mode also conflicts with
+  the `SHARE` already held, but it can queue behind a concurrent reader holding
+  `SHARE` on `jobs`. The jobs-side outage is one write-block window from `SHARE`
+  acquisition through commit, and ordinary `SELECT`s proceed throughout.
+
+Drain the producer first, which means stopping new bounded-flow production and
+emission, then drain every writer role: old maintenance leaders, direct
+producers and runners, executors, and cancel-serving binaries. Wait for every
+in-flight `jobs` and `wf_step_ledger` application transaction to finish, then
+close or prove idle the old writer pools. A residual writer using the opposite
+lock order can deadlock against the file's `wf_step_ledger` to `jobs` order, and
+PostgreSQL's choice of victim is nondeterministic (SQLSTATE `40P01`). Either the
+migration aborts, in which case rollback is fail-closed with no migration record
+and you re-apply after completing the drain, or the residual writer aborts, in
+which case it rolls back and retries its whole transaction. Never reorder locks
+or blindly retry a failed apply.
+
+### Widened record identity: `map_index` as bigint (01.00.42_02)
+
+`01.00.42_02_post_wf_map_index_bigint.sql` is a `post` file. It widens
+`map_index` from `smallint` to `bigint` on all five identity columns (`jobs`,
+`jobs_archive`, `wf_step_ledger`, `wf_outbox`, `wf_signals`) and recreates the
+two identity arbiters in the same transaction: `wf_step_ledger_claim_uniq` on
+`(flow_id, step_key, COALESCE(map_index, -1), attempt, claim_epoch)` and
+`wf_signals_hold_identity_uniq` on `(workflow_id, node_key, signal_name,
+COALESCE(map_index, -1), hold_epoch)` where the hold is unresolved.
+
+Apply it only after every process that can emit, finalize, directly drive, or
+lead workflow maintenance runs the release with the bigint binds and the
+schema-derived identity gate. An older binary's explicit `smallint` binds cannot
+finalize, memoize, count, fence, collect, or drain a high identity, and an old
+elected leader's `smallint[]` outbox bind rejects the whole drain batch. Do not
+assume old workers are safe above 32767. Until this `post` file applies, the new
+gate still refuses identities above 32767 on the old schema, so a mixed old and
+new wave is supported only inside that window.
+
+Each `ALTER COLUMN ... TYPE bigint` takes `ACCESS EXCLUSIVE` and rewrites its
+table, rebuilding every index on it, including unrelated ones. The single
+migration transaction holds every acquired lock until commit, so all five tables
+block reads and writes for their rewrite and for every later statement in the
+file. `ddl_lock_timeout` bounds lock acquisition only. Plan an operator-approved
+maintenance window sized from `jobs`, `jobs_archive`, and `wf_step_ledger`.
+Existing `smallint` values and NULLs are already in range and need no backfill.
+
+Diagnostics you may see:
+
+- On a pre-`post` schema, a candidate identity above 32767 raises
+  `MapIndexExhaustedError`.
+- A candidate above 32767 against a schema whose five columns are mixed,
+  missing, `NOT NULL`, or of an unsupported type raises `MapIndexSchemaError`
+  before any row is written. That is a deployment error.
+- An ordinary unbounded page at or below 32767 takes the no-catalog-read path,
+  so it writes rather than detecting a broken column set. Inspect the five
+  columns yourself before relying on low-identity writes against a schema you
+  have not verified.
+- Unbounded is the explicit opt-out (`max_in_flight=None`). Bounded emit is the
+  default, and both of its paths re-read the five columns on every call, so a
+  bounded low page refuses a broken set with `WorkflowWorkerCapabilityError`
+  before any write.
+- A hand-run `ALTER` that widened the column without recreating the claim
+  arbiter leaves the stored `int4` coercion in place; the ledger's `ON CONFLICT`
+  then fails with PostgreSQL `42P10`, and the bounded-emit preflight refuses
+  with a remedy naming this file.
+
+### Chain-barrier indexes build under a write-blocking lock (01.00.45)
+
+`01.00.45_01` through `01.00.45_04` are `pre` files that build four partial
+indexes on `jobs`: `jobs_wf_chain_barrier_idx`, `jobs_wf_chain_barrier_walk_idx`,
+`jobs_wf_active_step_idx`, and `jobs_wf_static_step_idx`. Each file holds
+nothing but its own build, so exactly one `CREATE INDEX` runs per migration
+transaction and takes a `SHARE` lock on `jobs`. That blocks every insert, update,
+and delete, which means the whole worker fleet, for one table scan and never for
+the sum of four.
+
+On a large `jobs` table, pre-build them concurrently so the migration finds them
+already present:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_chain_barrier_idx
+    ON "{schema}".jobs (((metadata->>'flow_id')::uuid), id)
+    WHERE status = 'pending'
+      AND deps_pending > 0
+      AND metadata @> '{"blocking_reason": "chain_barrier"}'::jsonb;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_chain_barrier_walk_idx
+    ON "{schema}".jobs (id) INCLUDE (created_at)
+    WHERE status = 'pending'
+      AND deps_pending > 0
+      AND metadata @> '{"blocking_reason": "chain_barrier"}'::jsonb;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_active_step_idx
+    ON "{schema}".jobs (((metadata->>'flow_id')::uuid), step_key, id)
+    WHERE status IN ('pending', 'scheduled', 'running')
+      AND step_key IS NOT NULL
+      AND metadata ? 'flow_id';
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_static_step_idx
+    ON "{schema}".jobs (((metadata->>'flow_id')::uuid), step_key, id)
+    WHERE map_index IS NULL
+      AND step_key IS NOT NULL
+      AND metadata ? 'flow_id';
+```
+
+`CREATE INDEX IF NOT EXISTS` matches by name only, so a pre-built index whose
+definition differs, by a different expression or partial predicate, is kept
+silently. Verify the definitions and validity before running `taskq migrate up
+--phase pre`, as [verifying a pre-built index](#verifying-a-pre-built-index)
+describes, and drop and rebuild anything invalid or different. An interrupted
+`CREATE INDEX CONCURRENTLY` leaves an invalid index with the right name, which
+`IF NOT EXISTS` accepts the same way.
+
+`taskq migrate up` reports invalid indexes only for a failed non-transactional
+migration, because a file that fails inside its own transaction rolls back
+entirely. This inventory read, not the migrate output, is what proves a fleet
+that pre-built its indexes by hand is ready.
+
+### Workflow indexes build under a write-blocking lock (01.00.46)
+
+`01.00.46_01` through `01.00.46_04` are `pre` files that build four partial
+indexes on `jobs`, one per file, each scoped to workflow root rows only
+(`step_key = '__flow__'`). Vanilla jobs and workflow step, map, and chain nodes
+carry zero entries and zero write amplification.
+
+| File | Index | What it serves |
+|---|---|---|
+| `01.00.46_01_pre_wf_active_roots_scope_index.sql` | `jobs_wf_active_roots_scope_idx` on `(idempotency_scope)` where the root is active | The `max_active_runs` admission count, taken under the workflow's advisory lock on the producer's hot path |
+| `01.00.46_02_pre_wf_root_identity_index.sql` | `jobs_wf_root_identity_idx` on `(idempotency_scope, identity_key, created_at DESC, id)` including `(status, required_worker_schema)` | The `unique_for` window preflight, which turns the window into an index range condition |
+| `01.00.46_03_pre_wf_on_terminal_pending_index.sql` | `jobs_wf_on_terminal_pending_idx` on `(finished_at, id)` where the root is terminal and its hook is unsettled | The `on_terminal` settlement backstop and the retention hold-back |
+| `01.00.46_04_pre_wf_on_terminal_pending_status_index.sql` | `jobs_wf_on_terminal_pending_status_idx` on `(status, finished_at, id)` over the same unsettled population | The per-status slices of the hook-backlog gauges every worker samples |
+
+The four are pure additions over existing columns: no `ALTER TABLE`, no row
+rewrite, no backfill. Each file holds nothing but its own build, so exactly one
+`CREATE INDEX` runs per migration transaction under a `SHARE` lock on `jobs`,
+blocking writes for one build and never for the sum of four.
+
+On a large `jobs` table, pre-build them concurrently so each file becomes a
+no-op:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_active_roots_scope_idx
+    ON "{schema}".jobs (idempotency_scope)
+    WHERE step_key = '__flow__'
+      AND status IN ('pending', 'scheduled', 'running');
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_root_identity_idx
+    ON "{schema}".jobs (idempotency_scope, identity_key, created_at DESC, id)
+    INCLUDE (status, required_worker_schema)
+    WHERE step_key = '__flow__'
+      AND identity_key IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_on_terminal_pending_idx
+    ON "{schema}".jobs (finished_at, id)
+    WHERE step_key = '__flow__'
+      AND status IN ('succeeded', 'failed', 'cancelled', 'crashed', 'abandoned')
+      AND metadata @> '{"wf_on_terminal_pending":true}'::jsonb;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_wf_on_terminal_pending_status_idx
+    ON "{schema}".jobs (status, finished_at, id)
+    WHERE step_key = '__flow__'
+      AND status IN ('succeeded', 'failed', 'cancelled', 'crashed', 'abandoned')
+      AND metadata @> '{"wf_on_terminal_pending":true}'::jsonb;
+```
+
+Check validity and definition before applying, as [verifying a pre-built
+index](#verifying-a-pre-built-index) describes, and drop and rebuild any missing,
+invalid, or definitionally different index first.
+
+### Insert wakes fire only for claimable rows (01.00.47)
+
+`01.00.47_01_pre_notify_job_insert_filter.sql` replaces `notify_job_insert()`, so
+an insert into `jobs` notifies the schema wake channel only when the new row is
+claimable right now: `status = 'pending'`, `deps_pending = 0`, and `step_key IS
+DISTINCT FROM '__flow__'`. Before it, every pending insert woke its queue,
+including dependency-blocked rows and the workflow run's `__flow__` root, which
+no worker can claim, so creating a workflow graph woke every worker serving the
+queues of its blocked steps and roots. Each of those wakes bought a claim round
+that returned zero rows.
+
+The channel and payload are unchanged. No claimability is lost, because the
+trigger is `AFTER INSERT` and never saw the updates that clear `deps_pending`.
+Rows that become claimable by update keep the wake sources they had before:
+scheduled promotion, lock reclaim, operator retry, and chain-barrier release
+notify their own queues, while workflow join decrements and re-queues were already
+left to the owning worker's slot-freed loop and every worker's fallback poll.
+
+The migration is a lock-free `CREATE OR REPLACE FUNCTION`, a catalog-only update
+on `pg_proc`, so it takes no lock on `jobs` and the fleet keeps inserting while
+it applies. The trigger, its `WHEN` clause, and the invoker-rights contract are
+untouched. Workers refuse to boot with a pending `pre` migration, so no new
+worker runs against the old function.
+
+### Dead-letter table, triggers, and retention (01.00.48)
+
+`01.00.48_01_pre_dead_letter_entries.sql` creates
+`{schema}.dead_letter_entries`, and `01.00.48_02_pre_dead_letter_trigger.sql`
+installs two row triggers on `{schema}.jobs`. Both are `pre` migrations: apply
+them before the roll. The round alters nothing on `jobs` and has no `post` phase.
+
+An entry is one row per unresolved terminal-failure episode: the source job's id
+and attempt, its actor, queue, and error class, an `owner_kind` (`vanilla` or
+`workflow_node`), the `flow_id` and `step_key` of a workflow node, a
+`has_batch_id` flag, and the structural `dlq_reason` (`poison`, then
+`deadline_exceeded`, `crashed`, `non_retryable`, `retries_exhausted`, `failed`,
+first match wins). It is a reference, not a copy: the payload, traceback, and
+result stay in the job row, so there is one source of truth for job data. A
+partial unique index keeps one open entry per source. A failure after an
+operator retry opens a fresh episode, and the retry itself closes the old one as
+`source_reopened`.
+
+Triggers exist because every terminal writer in the release, and every binary of
+the previous release still running during the roll, writes `jobs` directly.
+Capturing at the table is the only layer that sees all of them, and it keeps the
+capture atomic with the status change it describes. So this round needs no
+capability fence and no two-stage rollout: an old worker's failed job opens an
+episode that the new CLI, Admin UI, and `JobsClient` can read, and the old worker
+ignores the table.
+
+The new table is a plain rowstore table, deliberately not a Timescale
+hypertable, so `TASKQ_TIMESCALEDB_HYPERTABLES=true` still converts only
+`job_events`, `jobs_archive`, and `job_attempts_archive`. Its six indexes are
+built on that brand-new relation, so no existing row is rewritten or scanned,
+and nothing locks `jobs`. Installing the two triggers is a catalog write:
+`CREATE TRIGGER` takes a brief lock on `jobs` that neither scans nor rewrites it.
+After commit, each captured transition into `failed` or `crashed` costs one
+extra insert.
+
+The round also brings:
+
+- `taskq dlq list`, `show`, `redrive`, and `discard`
+  ([CLI](../cli.md)), the five dead-letter methods on `JobsClient` and
+  `TaskQ` ([clients](../jobs-clients.md)), and the Admin UI's
+  `/dead-letters` pages ([admin UI](../admin-ui.md)).
+- `TASKQ_DLQ_CLOSED_RETENTION_PERIOD`, default 90 days. The leader's `dlq_prune`
+  sweep deletes closed episodes older than it in bounded committed batches. Open
+  episodes are never age-deleted, and `0` disables the sweep
+  ([configuration](../configuration.md)). A later round narrows
+  what "closed" means; see the `01.00.52` notes below.
+- `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE`, default `false`, the second gate the Admin
+  UI's redrive routes need on top of `TASKQ_ADMIN_ACTIONS_ENABLED`. Discard stays
+  on the actions gate alone because it never runs work. The audit vocabulary
+  gains `dlq.redrive` and `dlq.discard` with target type `dead_letter`, and no
+  existing action value changed.
+- Two gauges (`taskq.jobs.dead_letter_depth` and
+  `taskq.jobs.dead_letter_oldest_age_seconds`) and the bundled alerts
+  `TaskQDeadLetterDepthHigh` and `TaskQDeadLetterAgeHigh`. Import the updated rule
+  files. `TaskQSweepTimeouts` also gains the `dead_letter` sampler name and the
+  `dlq_prune` sweep name.
+
+If the round has not landed, the new binary degrades instead of crashing, but
+one alert reports it. The leader's DLQ gauge sampler fails each tick, clears both
+gauges, and counts
+`taskq.maintenance_leader.sweep_timeouts{sweep_name="dead_letter"}`, so
+`TaskQSweepTimeouts` fires for as long as the table is missing. The `dlq_prune`
+sweep tolerates the missing table with a per-tick warning, and `/dead-letters`
+renders a "not installed" notice instead of a 500. Capture cannot backfill: a
+failure recorded before the trigger existed has no episode, and its `jobs` row
+remains the record. Apply the round before rolling the workers to keep the alert
+quiet.
+
+### Run-level terminal hook (workflow schema 4)
+
+`on_terminal=`, a workflow's run-level terminal hook, requires no table change.
+The hook reuses `wf_outbox`, the run-epoch column, and the existing terminal
+effect arbiter, and the release only adds the four `01.00.46` indexes above.
+What changes is the worker and leader contract:
+
+- A run that declares a hook stamps `required_worker_schema = 4` on its root and
+  graph rows, and the claim trigger refuses those rows to any worker whose boot
+  capability is below 4. A schema-3 worker, the `run_reservations` minimum,
+  cannot claim them.
+- The retention hold-back that protects an unsettled root, and the isolated
+  `wf_terminal_hook_settle` leader sweep that recovers it, exist only in a leader
+  running this release or later.
+
+The rollout is two-stage, fleet first. Apply the `01.00.46` `pre` migrations
+before either stage. They are additive, but each ordinary build blocks writes on
+`jobs`, so on a large or live table use the concurrent pre-build path above
+rather than treating the migration as non-blocking.
+
+1. Deploy schema-4-capable workers and leaders everywhere: every process that can
+   claim a workflow row, and every process that can be elected maintenance
+   leader. The leader matters as much as the workers, because it owns the
+   settlement backstop, the outbox drain, and the retention hold-back. Confirm
+   each worker row's `metadata.workflow_execution_schema` reads at least 4 before
+   moving on. A mixed fleet fails closed rather than executing a hook
+   incorrectly: old workers cannot claim hooked rows, whose node rows stay
+   `pending` and are surfaced by the stranded-work detectors. That is a safety
+   fence, not a steady state.
+2. Only then enable `on_terminal` declarations.
+
+Creating hooked runs before stage 1 completes leaves their node rows pending
+behind the capability fence, and an old leader provides neither the settlement
+backstop nor the retention hold-back. Do not repair a waiting hooked run by
+manufacturing worker metadata or lowering `required_worker_schema`. Workflows
+that declare only `on_exhaustion` keep their schema-2 requirement, and workflows
+that declare only `run_reservations` keep schema 3, so this upgrade changes
+nothing for them.
+
+### Per-queue pause and resume (01.00.49)
+
+Two `pre` migrations add operator pause, both forward-only:
+`01.00.49_01_pre_queue_paused_at.sql` adds the nullable `queues.paused_at`, and
+`01.00.49_02_pre_queue_control_notify_trigger.sql` replaces
+`notify_queue_control()` and its trigger.
+
+`ADD COLUMN` with no default is metadata-only and takes `ACCESS EXCLUSIVE` on
+`queues` for the catalog update only. `CREATE TRIGGER` takes
+`SHARE ROW EXCLUSIVE` on `queues`. `queues` holds one row per declared queue and
+has no hot-path writer, but the dispatch statement reads it on every admission
+for the pause gate, so the column addition makes in-flight dispatch rounds wait
+rather than fail. The trigger's `SHARE ROW EXCLUSIVE` blocks queue-configuration
+writes but not dispatch reads, which take `ACCESS SHARE`. Both catalog
+operations are brief, though they can queue behind existing holders, so apply
+during a quiet moment on a very busy fleet.
+
+Rolling deploy order:
+
+1. Apply the migrations first. The runner refuses to boot a worker with a pending
+   `pre` migration, so no new worker runs against the old schema.
+2. Pause and resume take effect only on workers running this release. A pod on a
+   pre-`01.00.49` build has no pause gate in its claim statement and no
+   queue-control listener, so it keeps claiming from a paused queue until it is
+   replaced. Treat a pause during the roll as taking effect pod by pod.
+3. Rolling back is code first: revert the worker image and leave the column and
+   trigger in place. They are inert for an older worker, which never reads
+   `paused_at` and never listens to the control channel. Dropping them would
+   also lose the pause state of any queue still held.
+
+`taskq queues get <queue>` shows the pause instant, and `SELECT name, paused_at
+FROM taskq.queues` is the raw value the dispatch gate reads.
+
+### Live queue caps and slot draining (01.00.50)
+
+`01.00.50_01_pre_reservation_slots_draining.sql` adds
+`reservation_slots.draining boolean NOT NULL DEFAULT false`. Because the default
+is a constant, PostgreSQL 11 and later stores it in the catalog instead of
+rewriting rows. The `ADD COLUMN` takes `ACCESS EXCLUSIVE` on `reservation_slots`
+for that catalog update only; no index is built and no table is rewritten.
+
+The table is hot: every dispatch round folds cap headroom over it, every acquire
+and release writes a row, and heartbeats extend leases. The risk is the wait to
+acquire the lock, because the request queues behind in-flight holders and every
+later statement queues behind it. `ddl_lock_timeout`, 30 seconds by default,
+bounds that wait and fails the migration loudly with nothing applied. The abort
+does not retry itself: find the lock holder in `pg_stat_activity` and `pg_locks`,
+end it or wait, then re-run `taskq migrate up`, or raise the wait with
+`--ddl-lock-timeout`. A worker on this release refuses to boot against a schema
+missing the migration, so treat the failure as retry, not skip.
+
+At runtime, a queue's `max_concurrent` becomes live. The operator setters, in the
+CLI and Admin UI, write the `queues` row and reconcile its slot bucket in one
+transaction, publish on the queue-control channel, and mark the surplus slots of
+a shrink or clear as `draining`. A draining slot is never re-acquired, never
+offered as capacity, and retired when its holder finishes or its lease expires.
+A worker on this release that has not heard about the change still cannot serve
+the retired surplus, so no rolling-restart dance is needed to make a cap change
+land. Anything that told you to restart workers after `taskq queues
+set-max-concurrent` no longer applies.
+
+Persisted caps above the new ceiling keep working. The operator surfaces now
+refuse a cap above 10,000, because each cap materializes one slot row per unit
+and the reconcile stays inside its statement timeouts at that bound. The ceiling
+is a write boundary only: a cap stored above 10,000 by an older release keeps
+enforcing on every worker read, and can be lowered to any value in 1 to 10,000,
+or cleared to unlimited.
+
+Rolling deploy: apply the migration first, roll the fleet, and make cap changes
+after the roll completes. The column is inert for an older worker, so a mixed
+fleet keeps working, but a pre-release worker's acquire statement has no
+`draining` filter and can still take a retired surplus row if that row is free.
+The exact shrink and clear guarantee therefore holds once every worker serving
+the queue runs this release, the same pod-by-pod pattern as the pause gate. Confirm
+fleet uniformity with your rollout status: all replicas on the new image digest
+and none in `CrashLoopBackOff`. The Admin UI's workers page can cross-check queue
+subscriptions and heartbeat liveness, but it does not report a worker's release
+version.
+
+Rollback order is binaries first. A binary built after this release names
+`draining` in its acquire, release, and sweep statements, so dropping the column
+first breaks every new worker. Revert the application image, then leave the
+column in place; an older worker ignores it. Do not drop the column while
+`01.00.50_01:pre` is still recorded in `schema_migrations`: the ledger says the
+migration is applied, so a later `taskq migrate up` sees nothing to re-add, while
+the next release's binaries fail on every statement that names a column that no
+longer exists. Restoring from backup is the other safe path, because it takes the
+ledger with it. This is the expand phase of an expand and contract change, not
+something to contract in the same deploy.
+
+`taskq queues get <queue>` shows the stored cap, and this query is the raw
+value:
+
+```sql
+SELECT bucket_name,
+       count(*) FILTER (WHERE job_id IS NOT NULL) AS held,
+       count(*) FILTER (WHERE job_id IS NOT NULL AND draining) AS draining
+FROM taskq.reservation_slots
+GROUP BY bucket_name;
+```
+
+The Admin UI's `/admin/queues` page renders the same two numbers per queue. Free
+marked rows are not capacity and belong to neither count.
+
+### Admin triage indexes (01.00.51)
+
+Six `pre` migrations, forward-only, add the access paths behind the Admin UI's
+exact-match `error_class` filters, the worker detail page, and retire the index
+they supersede:
+
+- `01.00.51_01` builds `jobs_error_class_created_idx` on `(error_class,
+  created_at DESC, id DESC)` where `error_class IS NOT NULL`, for the live Jobs
+  tab.
+- `01.00.51_02` builds `jobs_archive_error_class_finished_idx` on `(error_class,
+  finished_at DESC NULLS LAST, id DESC)` where `error_class IS NOT NULL`, for
+  the Archived tab. `NULLS LAST` is spelled out because `jobs_archive.finished_at`
+  is nullable and a bare `DESC` means `NULLS FIRST`, which would make every page
+  sort.
+- `01.00.51_03` builds `job_attempts_worker_started_idx` on `(worker_id,
+  started_at DESC)` where `worker_id IS NOT NULL`, for the worker detail page's
+  recent attempts.
+- `01.00.51_04` drops the superseded `job_attempts_worker_id_idx`. Its leading
+  `worker_id` key and partial predicate are contained in `01.00.51_03`, so the
+  foreign-key check stays index-served.
+- `01.00.51_05` builds `jobs_error_class_seam_idx` on `(error_class,
+  (COALESCE(finished_at, '9999-12-31 23:59:59+00'::timestamptz)) DESC,
+  created_at DESC, id DESC)` where `error_class IS NOT NULL`, for the history
+  walk's live branch.
+- `01.00.51_06` builds `jobs_archive_error_class_seam_idx`, the same key on
+  `jobs_archive`, for the walk's archive branch.
+
+The `COALESCE` literal in `01.00.51_05` and `_06` must stay byte-for-byte
+identical to the one in `01.00.20_01` and to the literal `history.py` uses in its
+`ORDER BY` and keyset cursor. The planner matches an index to that `ORDER BY`
+only when the indexed expression is the same constant fold, so a future change to
+the ceiling must change all three together.
+
+Write cost: with this round, `jobs` carries three ordering indexes over terminal
+and error-classified rows, and `jobs_archive` carries two error-class-leading
+ones beside its page indexes. That means extra index entries, maintenance, and
+WAL per error-classified write, all off the dispatch path, since no dispatch
+statement orders by these tuples and archive rows only arrive through the archive
+sweep.
+
+Lock window: `01.00.51_01` through `_03`, `_05`, and `_06` are plain
+transactional `CREATE INDEX` statements, one build per file. Each takes `SHARE`
+on its table, so reads proceed and writes queue for that file's build until
+commit. On a very large table, pre-build the same definition with `CREATE INDEX
+CONCURRENTLY` out of band and the migration's `IF NOT EXISTS` becomes a no-op, on
+vanilla PostgreSQL only. `jobs_archive` becomes a Timescale hypertable when
+`TASKQ_TIMESCALEDB_HYPERTABLES=true`, and Timescale rejects `CREATE INDEX
+CONCURRENTLY` on a hypertable, so the transactional form is what builds the
+parent and every chunk, compressed chunks included, atomically. On a Timescale
+fleet with a large `jobs_archive`, schedule the archive builds inside a
+maintenance window instead.
+
+The dispatch timeout cliff: the `SHARE` lock on `jobs` (`01.00.51_01` and `_05`)
+queues writes for the build's duration. Worse, the dispatch claim runs on the
+dispatcher pool under `dispatcher_command_timeout`, 5.0 seconds by default, so a
+build longer than that budget makes the fleet's dispatch iterations error until
+the migration commits. On a large, hot `jobs` table, apply the bundle inside a
+maintenance window, or when the table is small or quiescent, for example right
+after a prune sweep. `ddl_lock_timeout` bounds only the wait for the lock, never
+the build's hold.
+
+Pre-build DDL for a vanilla PostgreSQL fleet, with the schema substituted:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_error_class_created_idx
+    ON "{schema}".jobs (error_class, created_at DESC, id DESC)
+    WHERE error_class IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_archive_error_class_finished_idx
+    ON "{schema}".jobs_archive (error_class, finished_at DESC NULLS LAST, id DESC)
+    WHERE error_class IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS job_attempts_worker_started_idx
+    ON "{schema}".job_attempts (worker_id, started_at DESC)
+    WHERE worker_id IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_error_class_seam_idx
+    ON "{schema}".jobs (
+        error_class,
+        (COALESCE(finished_at, '9999-12-31 23:59:59+00'::timestamptz)) DESC,
+        created_at DESC,
+        id DESC
+    )
+    WHERE error_class IS NOT NULL;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_archive_error_class_seam_idx
+    ON "{schema}".jobs_archive (
+        error_class,
+        (COALESCE(finished_at, '9999-12-31 23:59:59+00'::timestamptz)) DESC,
+        created_at DESC,
+        id DESC
+    )
+    WHERE error_class IS NOT NULL;
+```
+
+`CREATE INDEX IF NOT EXISTS` matches by name only, and with the `COALESCE`
+expression above, a hand-transcribed literal off by one character is exactly the
+failure this hides. Verify each index against the migration file, as [verifying a
+pre-built index](#verifying-a-pre-built-index) describes, and drop and rebuild
+anything invalid or different. An interrupted `CREATE INDEX CONCURRENTLY` also
+leaves an invalid index with the right name.
+
+Revert DDL, one index at a time, concurrent where the table allows it and plain
+for the hypertable-eligible archive:
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_error_class_created_idx;
+DROP INDEX IF EXISTS "{schema}".jobs_archive_error_class_finished_idx;
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".job_attempts_worker_started_idx;
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_error_class_seam_idx;
+DROP INDEX IF EXISTS "{schema}".jobs_archive_error_class_seam_idx;
+```
+
+`01.00.51_04` runs outside a transaction, because the file carries
+`-- taskq:no-transaction`. `DROP INDEX CONCURRENTLY` takes
+`ShareUpdateExclusive` instead of `ACCESS EXCLUSIVE`, never blocks writers, and
+waits only for transactions holding a lock on the table or index rather than on
+old snapshots. That is why it does not carry the deadlock risk that rules out a
+bundled concurrent create. Its wait is unbounded on the locks it needs, but it
+never stalls writes and a restart re-executes the file.
+
+Rolling deploy: all six files are additive or retire an index no code names at
+runtime. Older workers name neither the new nor the dropped indexes in SQL, and
+the planner can use whichever valid indexes are present, so no fleet ordering is
+needed beyond applying `pre` before rolling. To revert `01.00.51_04` by hand,
+recreate `job_attempts_worker_id_idx` with the definition in the file's header.
+
+Verify with an inventory query:
+
+```sql
+SELECT indexname, indexdef
+FROM pg_indexes
+WHERE schemaname = '<schema>'
+  AND (indexname LIKE '%error_class%' OR indexname LIKE 'job_attempts_worker%')
+ORDER BY indexname;
+```
+
+It should show the five indexes this round builds, and
+`job_attempts_worker_id_idx` must be absent.
+
+### Dead-letter redrive exclusion and prune readiness (01.00.52)
+
+A redriven dead-letter episode owns its source job's re-run. Before this round,
+nothing stopped `retry_job` from re-pending the source as well, so a redrive
+followed by, or racing with, an operator retry of the source executed the same
+non-idempotent work twice. The round also keeps the guard alive for as long as it
+is needed without letting the retention prune starve behind it. Five `pre`
+migrations and one `post` migration, none altering data.
+
+What the round installs:
+
+- `01.00.52_01` builds `dead_letter_entries_redriven_source_idx` on
+  `(source_job_id)` where `state = 'redriven'`, so the guard's redriven branch is
+  served by a small partial index instead of walking the closed history.
+- `01.00.52_02` installs both halves of the exclusion.
+  `dead_letter_source_retry_guard` is a `BEFORE UPDATE OF status` trigger on
+  `{schema}.jobs` with its function `guard_redriven_source_retry()`. It fires
+  when a terminal row leaves its resting state, suppresses the update
+  (`RETURN NULL`) when the row has a redriven episode, so `Backend.retry_job`
+  matches no row and reports its existing `False`.
+  `dead_letter_redriven_hot_delete_guard` is a `BEFORE DELETE` trigger on
+  `{schema}.dead_letter_entries` with its function
+  `guard_redriven_hot_delete()`, which suppresses the delete while the episode's
+  source row is still in hot `jobs`. The two ship in one file because neither is
+  safe alone: a retry refusal whose episode the prune may delete re-opens the
+  double execution the moment it ages out. Arbitrating at the table covers every
+  writer, every legacy redriven row already in an estate, and every pre-`01.00.52`
+  binary still running during the roll.
+- `01.00.52_03` adds the nullable `source_in_hot_jobs boolean` column, with a
+  comment recording the tri-state contract: NULL unverified, TRUE source in hot
+  `jobs`, FALSE source gone. Prune readiness is then recorded on the episode
+  rather than checked per candidate.
+- `01.00.52_04` builds the prune's two candidate indexes:
+  `dead_letter_entries_closed_ready_prune_idx` on `(closed_at)` where `state IN
+  ('discarded', 'source_reopened') OR (state = 'redriven' AND source_in_hot_jobs
+  IS FALSE)`, and `dead_letter_entries_redriven_unverified_prune_idx` on
+  `(closed_at)` where `state = 'redriven' AND source_in_hot_jobs IS NULL`.
+- `01.00.52_05` (`pre`) installs two catalog-only triggers.
+  `dead_letter_redriven_hot_source_stamp` stamps the verdict the moment an
+  episode becomes redriven, and `dead_letter_source_deleted_unblock` flips it to
+  FALSE when the source leaves hot `jobs`, by archive move or delete. It also
+  narrows the delete guard from `01.00.52_02`, whose `WHEN` clause becomes
+  `state = 'redriven' AND source_in_hot_jobs IS DISTINCT FROM FALSE`, so a
+  verified-FALSE row is prune-ready and never reaches the guard.
+- `01.00.52_05` (`post`) drops the superseded
+  `dead_letter_entries_closed_prune_idx` with `DROP INDEX CONCURRENTLY`. The
+  `post` file is paired at `01.00.52_05`, so `taskq migrate up --phase post` is
+  refused until `01.00.52_05:pre`'s whole round has applied.
+
+The operator-visible change is the retry contract, not a new verb. Retrying a
+source that already has a redriven episode is refused: `TaskQ.retry_job` returns
+`False`, `POST /admin/jobs/{id}/retry` answers 409 and records no `job.retry`
+audit row, and `taskq job retry` exits 1. The redrive clone is an ordinary job,
+so if it fails, retrying it succeeds. Redrive refusals (`not_open`,
+`source_unavailable`, `skipped_*`) are untouched. The `dlq_prune` sweep now
+deletes only prune-ready closed episodes, meaning discarded and source-reopened
+rows plus redriven rows whose source has left hot `jobs`, oldest closed first, in
+bounded committed batches
+([maintenance sweeps](../maintenance-sweeps.md)).
+
+Rollout: apply `--phase pre` before and during the worker roll, and `--phase
+post` once after the last worker is on this release
+([deployment](../deployment.md)). During `pre`, the old index stays live and the
+delete guard protects the new contract. A pre-`01.00.52` leader still runs the
+`01.00.48` prune statement, which fails closed against any hot-source redriven
+row, including legacy rows whose verdict is still NULL, so a mixed fleet cannot
+drop a guard it cannot see. That old leader's window can also fill with retained
+rows, so its prune reports 0 and its drain stops until those sources leave hot
+`jobs` or it is upgraded: it stays index-served and safe, but only a `01.00.52`
+leader gets the starvation-free ready window. A worker on this release cannot run
+against a schema that has not applied the round at all, because boot refuses to
+start while any `pre` migration is pending. If schema drift or a broken
+half-revert produces a missing table or column after boot, the `dlq_prune` sweep
+counts it toward the deliberately fatal unexpected-error streak instead of
+warning per tick with pruning silently disabled.
+
+Lock behavior. Every object this round adds lives on `dead_letter_entries`, a
+plain rowstore table that is never a Timescale hypertable, or is a catalog-only
+trigger install:
+
+- `01.00.52_01` and `01.00.52_04` are transactional `CREATE INDEX` files. Each
+  takes `SHARE` on `dead_letter_entries`, so reads proceed and writes queue for
+  the build until commit. `01.00.52_04` builds both of its indexes in one
+  transaction, so its write-block window is the two builds summed.
+- `01.00.52_03` adds a nullable column with no default, a catalog-only
+  `ACCESS EXCLUSIVE` on the table: no row is rewritten, no index built, no table
+  scanned.
+- `01.00.52_02` and `01.00.52_05`'s `pre` file create or replace functions and
+  install triggers. Both are catalog writes. Each file first runs `DROP TRIGGER
+  IF EXISTS` on the triggers it reinstalls, and a `DROP TRIGGER` takes a brief
+  `ACCESS EXCLUSIVE` lock on the target table, `jobs` for the retry guard and
+  `dead_letter_entries` for the episode triggers, in the same transaction as the
+  following `CREATE TRIGGER` (`SHARE ROW EXCLUSIVE`). The whole wait is bounded
+  by `ddl_lock_timeout`, and neither table is scanned or rewritten.
+- `01.00.52_05`'s `post` file carries `-- taskq:no-transaction`, because `DROP
+  INDEX CONCURRENTLY` takes `ShareUpdateExclusive`, never blocks writers, and
+  waits only on transactions holding a lock on the table or index. It is a single
+  statement, and `IF EXISTS` makes a re-run after an interrupted drop idempotent.
+
+One of these locks is durable rather than a one-time migration cost.
+`dead_letter_source_deleted_unblock` fires on every row delete from `jobs` that
+leaves a terminal status, for the lifetime of the round. Each firing runs one
+bounded `BitmapOr` index read on `dead_letter_entries`, over the open and
+redriven partial indexes, and stamps matching episodes. Terminal-row deletes,
+including every row of an archive or prune batch, therefore carry that small
+per-row cost permanently, and a row with no episode pays the read and matches
+nothing. `TRUNCATE jobs` fires no row triggers and bypasses this maintenance
+entirely.
+
+Pre-build DDL for a large live `dead_letter_entries`, with the schema
+substituted. Run it out of band and each migration's `IF NOT EXISTS` becomes a
+no-op. Every predicate must match the file character for character, because a
+partial index serves a query only when the planner can prove the query's
+conditions imply its predicate.
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS dead_letter_entries_redriven_source_idx
+    ON "{schema}".dead_letter_entries (source_job_id)
+    WHERE state = 'redriven';
+```
+
+The two `01.00.52_04` definitions read `01.00.52_03`'s new column, so they can
+only be pre-built after it exists. On a large table, apply the round up to that
+file (`taskq migrate up --phase pre --target 01.00.52_03`), pre-build both, then
+apply the rest. Keep the fleet on the previous release from the `01.00.52_03`
+commit until `01.00.52_05` has installed the unblock trigger, including across
+that pause and the file boundary in an ordinary apply. A `01.00.52` leader
+pruning in that interval parks a hot episode's verdict at TRUE, and only
+`01.00.52_05`'s unblock trigger can clear it once the source leaves, so the row
+would outlive its reason for being retained.
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS dead_letter_entries_closed_ready_prune_idx
+    ON "{schema}".dead_letter_entries (closed_at)
+    WHERE state IN ('discarded', 'source_reopened')
+       OR (state = 'redriven' AND source_in_hot_jobs IS FALSE);
+CREATE INDEX CONCURRENTLY IF NOT EXISTS dead_letter_entries_redriven_unverified_prune_idx
+    ON "{schema}".dead_letter_entries (closed_at)
+    WHERE state = 'redriven' AND source_in_hot_jobs IS NULL;
+```
+
+An interrupted `CREATE INDEX CONCURRENTLY` leaves an invalid index that `IF NOT
+EXISTS` would accept by name, so check for one before retrying.
+
+Revert DDL, per migration; each file's header repeats it. Run these statements
+individually in autocommit mode, never wrapped in `psql -1` or an explicit
+`BEGIN` and `COMMIT`, because the block contains `CREATE INDEX CONCURRENTLY` and
+`DROP INDEX CONCURRENTLY`, which refuse to run inside a transaction. For a
+whole-round revert, use this dependency order; dropping the column before its
+dependent triggers or indexes would fail:
+
+```sql
+-- 01.00.52_05:post
+CREATE INDEX CONCURRENTLY IF NOT EXISTS dead_letter_entries_closed_prune_idx
+    ON "{schema}".dead_letter_entries (closed_at)
+    WHERE state <> 'open';
+
+-- 01.00.52_05:pre
+DROP TRIGGER IF EXISTS dead_letter_redriven_hot_source_stamp ON "{schema}".dead_letter_entries;
+DROP TRIGGER IF EXISTS dead_letter_source_deleted_unblock ON "{schema}".jobs;
+DROP FUNCTION IF EXISTS "{schema}".stamp_redriven_source_hot();
+DROP FUNCTION IF EXISTS "{schema}".unblock_dead_letter_source_delete();
+-- The delete guard stays with 01.00.52_02; this file only narrowed it.
+DROP TRIGGER IF EXISTS dead_letter_redriven_hot_delete_guard ON "{schema}".dead_letter_entries;
+CREATE TRIGGER dead_letter_redriven_hot_delete_guard
+    BEFORE DELETE ON "{schema}".dead_letter_entries
+    FOR EACH ROW
+    WHEN (OLD.state OPERATOR(pg_catalog.=) 'redriven')
+    EXECUTE FUNCTION "{schema}".guard_redriven_hot_delete();
+
+-- 01.00.52_04:pre
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".dead_letter_entries_closed_ready_prune_idx;
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".dead_letter_entries_redriven_unverified_prune_idx;
+
+-- 01.00.52_03:pre
+ALTER TABLE "{schema}".dead_letter_entries DROP COLUMN IF EXISTS source_in_hot_jobs;
+
+-- 01.00.52_02:pre
+DROP TRIGGER IF EXISTS dead_letter_source_retry_guard ON "{schema}".jobs;
+DROP TRIGGER IF EXISTS dead_letter_redriven_hot_delete_guard ON "{schema}".dead_letter_entries;
+DROP FUNCTION IF EXISTS "{schema}".guard_redriven_source_retry();
+DROP FUNCTION IF EXISTS "{schema}".guard_redriven_hot_delete();
+
+-- 01.00.52_01:pre
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".dead_letter_entries_redriven_source_idx;
+```
+
+Reverting `01.00.52_04` while `01.00.52_05:post` has already dropped the old
+index leaves the prune with no candidate index. Recreate
+`dead_letter_entries_closed_prune_idx`, the first statement above, before the
+prune runs again, or revert the whole round together.
+
+Legacy rows: an episode closed before this round has `source_in_hot_jobs IS
+NULL`. Each prune call resolves at most `batch_size` of them, deleting the ones
+whose source is already gone and stamping the rest TRUE, which takes them out of
+both candidate indexes until the source leaves hot `jobs`. Each call is bounded.
+When it deletes rows, the leader's bounded drain can classify another batch in
+the same tick, while a classification-only call returns zero deleted rows and
+ends that tick's drain.
+
+Verify the indexes:
+
+```sql
+SELECT c.relname, pg_get_indexdef(i.indexrelid) AS definition, i.indisvalid
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '{schema}'
+  AND c.relname IN (
+    'dead_letter_entries_redriven_source_idx',
+    'dead_letter_entries_closed_ready_prune_idx',
+    'dead_letter_entries_redriven_unverified_prune_idx',
+    'dead_letter_entries_closed_prune_idx'
+)
+ORDER BY c.relname;
+```
+
+After `--phase post`, the retired `dead_letter_entries_closed_prune_idx` must be
+absent and the other three valid. This schema-scoped query shows the four
+triggers:
+
+```sql
+SELECT t.tgname
+FROM pg_trigger t
+JOIN pg_class c ON c.oid = t.tgrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '{schema}'
+  AND t.tgname IN (
+    'dead_letter_source_retry_guard',
+    'dead_letter_redriven_hot_source_stamp',
+    'dead_letter_source_deleted_unblock',
+    'dead_letter_redriven_hot_delete_guard'
+)
+ORDER BY t.tgname;
+```
+
+### Archived failure history index (01.00.56)
+
+`01.00.56_01` is a `pre` migration that builds
+`jobs_archive_status_finished_at_idx` on `(status, finished_at)`:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS jobs_archive_status_finished_at_idx
+    ON "{schema}".jobs_archive (status, finished_at);
+```
+
+Why: failure counts read `jobs UNION ALL jobs_archive` over a bounded
+`finished_at` window, for the current window against the prior one, so up to
+twice the selected window. The live table is already served by
+`jobs_finished_at_idx` on `(status, finished_at)` including `(id)` from
+`01.00.17_01`. The archive's existing `jobs_archive_finished_at_idx` on
+`(finished_at)` carries no status, so every windowed read walked that index over
+the window and fetched each archived row it covered, succeeded rows included, to
+discard them. A success-heavy archive, the normal case, paid for the whole
+terminal history of the window on every refresh.
+
+The new index gives the archive the same access form the live table has:
+equality on the status with the window as the range, both columns in the key, so
+vacuumed windowed counts can stay inside the index and never visit the archive's
+succeeded rows. It is deliberately not a partial index over the failure class. A
+predicate would embed literals of the schema's `job_status` enum, and the
+hypertable disable path moves this table between schemas and retypes that column
+from the staging schema's enum to this schema's. PostgreSQL rebuilds the index by
+re-evaluating its predicate and finds no equality operator between the two enum
+types, so the restore fails. The enum-to-text conversion is stable rather than
+immutable, so it cannot be used in a predicate either. The accepted cost is size:
+the index carries an entry for every archived row, so its one-time concurrent
+build and its per-row write amplification scale with the whole archive rather
+than the failure population.
+
+The file is a single `CREATE INDEX CONCURRENTLY` statement, so it takes only
+`ShareUpdateExclusive` on `jobs_archive`: reads, writes, and the archive sweep
+proceed while it builds, and `ddl_lock_timeout` bounds the wait for that lock. An
+interrupted build leaves only an invalid index, which the runner drops and
+rebuilds on the next run.
+
+`jobs_archive` is one of the tables a Timescale deployment converts to a
+hypertable, and a hypertable rejects `CONCURRENTLY`, so the file declares
+`-- taskq:hypertable-fallback=blocking`. On an already-converted schema the apply
+builds the index on the parent and every chunk inside one transaction instead of
+failing the upgrade. That build queues writes to the archive for its duration, so
+schedule the `pre` phase for a quiet period if the archive is large. The run logs
+`migration-concurrently-downgraded` naming the table and index, and the ledger
+row keeps `use_transaction = false`.
+
+The change is additive and no code path names the index, so no fleet ordering is
+needed beyond applying `pre` before rolling. A vanilla PostgreSQL fleet that
+pre-builds indexes out of band can run the definition above with `CREATE INDEX
+CONCURRENTLY` before the migration, then verify the definition and `indisvalid`
+rather than trusting the name.
+
+Verify:
+
+```sql
+SELECT c.relname, pg_get_indexdef(i.indexrelid) AS definition, i.indisvalid
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '{schema}'
+  AND c.relname = 'jobs_archive_status_finished_at_idx';
+```
+
+Revert:
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_archive_status_finished_at_idx;
+```
+
+On a converted hypertable use plain `DROP INDEX` instead, because the concurrent
+form is refused there.
+
+### `BackendSettings.lock_lease`
+
+The `BackendSettings` protocol gained `lock_lease`, the claim lease the reclaim
+sweep grants a caller-held page and the one deferred lease the sweep's deferral
+branch stamps. If you implement `BackendSettings` outside this repository's
+settings classes, add the field. Until you do, the backend reads it with a
+fallback to `DEFAULT_CLAIM_LEASE` (60 seconds), exactly as it does for the
+enqueue lock-timeout knobs, so an older implementation keeps working and your
+configured value flows through as soon as the field appears.
+
+### Migration `01.00.17_01` holds ACCESS EXCLUSIVE for the whole index rebuild
+
+`01.00.17_01_pre_archive_candidate_index_composite.sql` rebuilds
+`jobs_finished_at_idx` as `(status, finished_at)` including `(id)`: a `DROP
+INDEX` then a `CREATE INDEX`, sharing the runner's one transaction. The
+migration file's header, which is frozen text because the ledger records a
+SHA-256 of every bundled file, calls the rebuild instant with metadata-only lock
+windows. Measured through the real runner, it is neither:
+
+- The `DROP INDEX` takes `ACCESS EXCLUSIVE` on `jobs` within about a millisecond
+  and, because it shares the transaction with the `CREATE INDEX`, holds it until
+  commit, which means for the whole build. Measured: about 0.03 seconds at 100k
+  rows (36 MB), 0.37 seconds at 1M (305 MB), and 3.1 seconds at 10M (2980 MB).
+  For that window every enqueue, every dispatch update, and even a plain
+  `count(*)` queue behind it, because the lock blocks reads and writes alike.
+- `ddl_lock_timeout` bounds the wait for the lock, not the hold. Once the drop
+  holds `jobs`, a build that runs long runs long inside the lock.
+- A build longer than `dispatcher_command_timeout`, 5.0 seconds by default, is
+  worse than a latency stall: the dispatch claim runs on the dispatcher pool
+  under that per-query budget, so past it the fleet's dispatch iterations error
+  until the migration commits.
+- The transaction is still the right form on the abort side: a `lock_timeout`
+  abort rolls back cleanly, the old index survives, the ledger stays empty, and
+  no invalid index is left behind. Exactly one index changes hands, so a moment
+  of concurrent prune and retry sees the old query plan rather than an error.
+
+The scale is modest at defaults: the shipped 30-day `prune_retention_succeeded`
+keeps the hot `jobs` table at roughly a month of terminal throughput, so 10M rows
+and a 3-second stall is reachable without being typical. Apply during a
+maintenance window, or when `jobs` is small or quiescent, for example right after
+a prune sweep.
+
+### Migration `01.00.13_03` adds the batch open-members index
+
+`01.00.13_03_pre_jobs_batch_open_members_index.sql` adds
+`jobs_batch_open_members_idx`, a partial index over the non-terminal members of
+every batch keyed by `batch_id`. It serves the member check every batched job's
+terminal write runs, which is `complete_batch`'s guard and the `remaining` count
+the failure-counter writes return, as one index range over the members still
+open. The previous `metadata @>` containment form walked the batch's whole
+membership on every write.
+
+The change is `pre`-phase and rolling-safe: the previous release's statements
+never reference the index, and this release's run without it, losing only the
+cost bound. Like every sibling index migration it is a plain `CREATE INDEX`, so
+the build takes a write-blocking lock on `jobs`. On a large `jobs` table, build
+it `CONCURRENTLY` by hand first, with the statement from the migration file, and
+let the migration no-op. The wait for the lock is bounded by `ddl_lock_timeout`,
+and a held `jobs` fails the migration cleanly rather than stalling the fleet. The
+build itself, once it holds the lock, is not bounded.
+
+### Migration `01.00.06_01` takes write-blocking index locks
+
+`01.00.06_01_pre_cancel_and_cascade_indexes.sql` adds the indexes that serve the
+bounded bulk-cancel and deregistration drains and the stale-worker cleanup
+fan-out. It uses plain transactional `CREATE INDEX`, so each build takes a
+write-blocking lock on its table for its duration, and `jobs` is the hottest
+table in the system: enqueue, dispatch, and heartbeat all write it. Build time
+scales with the row count, so on a large, busy production `jobs` table the apply
+can stall the worker fleet's writes for a noticeable window.
+
+- Apply during a maintenance window, or when `jobs` is small or quiescent, for
+  example right after a prune sweep. Most deployments see momentary builds,
+  because the bounded maintenance sweeps keep steady-state `jobs` small.
+- The wait for the lock is bounded by `ddl_lock_timeout`, so a session holding
+  `jobs` open fails the migration cleanly instead of parking the fleet behind
+  it. The bound never interrupts a build that already holds its lock.
+- It is transactional for shipped-history stability. When the file shipped, it
+  predated the runner's non-blocking `pg_try_advisory_lock` poll loop, and under
+  the earlier blocking `pg_advisory_lock`, `CREATE INDEX CONCURRENTLY` deadlocked
+  against waiting sessions' snapshots. Shipped migrations are checksummed and
+  frozen, so the file stays transactional. Pre-building the indexes
+  `CONCURRENTLY` out of band still works through `IF NOT EXISTS`, and the file's
+  header carries the historical derivation.
+
+### The assignment-routed marker round (01.00.12_05, _07, _08, _09)
+
+The marker round originally shipped as one migration whose single transaction
+held `ACCESS EXCLUSIVE` on `jobs`, taken by the `ADD COLUMN`, across the re-pend
+backfill and two full-table index builds. Every read, heartbeat, and claim on the
+table queued behind it long enough to burn a live fleet's heartbeat budget. It is
+now four single-purpose migrations, each holding the narrowest lock its work
+allows:
+
+- `01.00.12_05`: only the two metadata-only `ALTER TABLE ... ADD COLUMN`
+  statements. The `ACCESS EXCLUSIVE` window is the catalog writes plus the
+  commit: milliseconds, independent of table size.
+- `01.00.12_07`: only the backfill `UPDATE`. An update holds `ROW EXCLUSIVE`,
+  which blocks neither readers nor other writers, so a deep re-pend backlog
+  backfills for as long as it needs without parking the fleet.
+- `01.00.12_08` and `01.00.12_09`: only the `CREATE INDEX` builds. Each takes a
+  `SHARE` lock, so writes queue while reads keep flowing. The runner wraps each
+  file in one transaction, not each statement, so a file's builds share one
+  write-block window whose duration is the sum of those builds.
+  `01.00.12_08`'s two builds run back to back with no drain between them;
+  measured, a writer insert blocked 1.04 seconds behind both versus 0.49 seconds
+  behind a single-build file. PostgreSQL's first-come-first-served lock queue
+  grants the writes that queued behind a file when it commits, before the next
+  file asks for the table, so the fleet sees one write-block window per file and
+  reads never block.
+
+Build time is proportional to the `jobs` row count, so on a deployment where a
+single build would outrun the workers' heartbeat budget, the statements to
+pre-build `CONCURRENTLY` are in each migration file's operations note, and the
+migration then no-ops through `IF NOT EXISTS`. The wait for each lock is bounded
+by `ddl_lock_timeout`.
+
+Two cleanups ship alongside these indexes:
+
+- The dead pair of check indexes is gone. The unreleased stack built
+  `jobs_repended_probe_idx` in `01.00.11_01` and dropped it again in
+  `01.00.12_05:post`, and no shipped code ever read its predicate, so every
+  upgrade paid one write-blocking full-table build for nothing. Neither file
+  ships now. A database that ran a development checkout of the unreleased stack
+  carries the index only if its `01.00.12_05:post` never ran. If it does, drop it
+  by hand with `DROP INDEX IF EXISTS "{schema}".jobs_repended_probe_idx;`;
+  nothing reads it. Released deployments never had it.
+- Such a database also logs a `migration-checksum-drift` warning on every future
+  `migrate up` for `01.00.12_05:pre` and `01.00.13_03:pre`. The warning means the
+  ledger's recorded checksum no longer matches the bundled file. The runner
+  compares them, warns, and skips the file because the ledger key is already
+  recorded. It is permanent for as long as that ledger lives, and harmless but
+  expected for pre-release checkouts: nothing fails, nothing re-applies, and
+  every new migration applies normally. Released deployments never see it.
+- `01.00.12_09` adds the producer-placed population's two check indexes,
+  `jobs_unrouted_actor_dispatch_idx` and `jobs_unrouted_round_robin_probe_idx`,
+  partial on `status = 'pending' AND NOT assignment_routed`. Without them, every
+  claim check walked the re-pended rows ahead of the rows it could admit, so
+  claim cost grew linearly in re-pend depth, exactly on the crash-reclaim tails a
+  fleet-wide restart produces. The re-pended population keeps its own index,
+  `jobs_assignment_routed_probe_idx`, in `01.00.12_08`, so each branch stops at
+  its own population's rows.
+
+### The 01.00.44 round
+
+The round's twelve files change storage, defaults, and indexes, and none of them
+rewrites row data. Three lock classes decide the window you run it in:
+
+- Four `ShareUpdateExclusive` storage-parameter files (`_01`, `_04`, `_05`,
+  `_06`): `ALTER TABLE ... SET (...)` touches catalog metadata only and does not
+  block ordinary DML. `_04` and `_06` are separate files on purpose, because on a
+  Timescale hypertable the setting propagates to every chunk, and that chunk walk
+  must not hold the live tables' locks while it runs.
+- Six `ACCESS EXCLUSIVE` metadata-only files: `_03` (server-side `uuidv7()`
+  defaults on the child and workflow tables), `_07` through `_09` (per-column LZ4
+  TOAST compression, where existing rows keep their current representation until
+  the row is next rewritten), `_11` (the transactional archive-index drop), and
+  `_12` (the queue's own default, isolated so the `jobs` lock is never held while
+  queueing for a child table).
+- Two non-transactional `DROP INDEX CONCURRENTLY` files (`_02` and `_10`, both
+  carrying `-- taskq:no-transaction`), which take no `ACCESS EXCLUSIVE` lock at
+  all.
+
+Run the `ACCESS EXCLUSIVE` files in a quiet window. Each lock is brief, but a
+queued `ACCESS EXCLUSIVE` request stalls every later statement on that table
+behind it, so one long-running transaction turns a millisecond of DDL into a
+queue-wide wait. If a transactional file fails on the lock timeout or a deadlock,
+it rolled back whole: drain the holder and re-run `taskq migrate up`. The two
+concurrent drops are re-run the same way, and the failure report names any
+invalid index an interrupted attempt left behind.

@@ -1,9 +1,11 @@
-# Microsoft Entra ID (AAD)
+# Microsoft Entra ID (Azure)
 
-`EntraIdProvider` / `EntraIdPgProvider` / `EntraIdRedisProvider` and the raw
-token fetchers, backed by `azure.identity` / `azure.identity.aio`. Part of the
-`taskq-py[aad]` extra (includes `aiohttp`). See the
-[Managed Identities guide](../guides/managed-identities.md) for prerequisites
-and a full worker example.
+`EntraIdProvider`, `EntraIdPgProvider`, `EntraIdRedisProvider`, and the raw
+token fetchers acquire Microsoft Entra ID tokens for Postgres and Redis. They
+ship in the optional `taskq-py[aad]` extra, which includes `aiohttp`, and use
+`azure.identity` and `azure.identity.aio`.
+
+The [Managed identities guide](../guides/managed-identities.md) covers the
+role assignment, the Postgres role precedence rules, and a full worker example.
 
 ::: taskq.aad
