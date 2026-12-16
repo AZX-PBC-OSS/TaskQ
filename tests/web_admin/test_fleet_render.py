@@ -900,7 +900,8 @@ def test_an_aggregate_snapshot_deadline_returns_503_without_caching(
 
     monkeypatch.setattr(fleet_mod, "PAGE_READ_DEADLINE_S", 0.0)
     base_pool = _fleet_pool()
-    mounted = _Mounted(_BlockedOncePool(scripts=base_pool.scripts))
+    blocked_pool = _BlockedOncePool(scripts=base_pool.scripts)
+    mounted = _Mounted(blocked_pool)
 
     timed_out = mounted.fleet()
     assert timed_out.status_code == 503, timed_out.text[:200]
@@ -919,7 +920,7 @@ def test_an_aggregate_snapshot_deadline_returns_503_without_caching(
     assert len(admin_timeout_logs) == 1
     assert admin_timeout_logs[0]["error_type"] == "TimeoutError"
     assert "0s" in str(admin_timeout_logs[0]["error"])
-    assert mounted.pool.releases == 1, "the timed-out read returned its checkout"
+    assert blocked_pool.releases == 1, "the timed-out read returned its checkout"
 
     recovered = mounted.fleet()
     assert recovered.status_code == 200, recovered.text[:400]
@@ -927,7 +928,7 @@ def test_an_aggregate_snapshot_deadline_returns_503_without_caching(
     assert len(mounted.pool.connections) == 2, (
         "a timed-out snapshot must not be cached: the next request reads fresh"
     )
-    assert mounted.pool.releases == 2, "the recovered read returned its checkout too"
+    assert blocked_pool.releases == 2, "the recovered read returned its checkout too"
 
 
 @pytest.mark.parametrize(

@@ -16,6 +16,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -258,7 +259,7 @@ process.stdout.write(JSON.stringify(out));
 """
 
 
-def _run_chrome(scenario: str, *, theme: str | None = None) -> dict[str, object]:
+def _run_chrome(scenario: str, *, theme: str | None = None) -> dict[str, Any]:
     node = shutil.which("node")
     assert node is not None, "node is not on PATH: chrome.js behaviour is driven under Node"
     prefix = f"global.__storedTheme = {json.dumps(theme)};\n" if theme is not None else ""
