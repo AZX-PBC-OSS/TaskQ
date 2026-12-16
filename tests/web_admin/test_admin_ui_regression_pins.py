@@ -1255,13 +1255,14 @@ async def test_jobs_header_shows_the_range_with_the_total(
     over the same filters the rows came from) instead of a bare page-row
     number the footer duplicated."""
     schema = module_pg_schema.schema_name
+    await _seed_pending_job(clean_pg_conn, schema)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=_make_history_app(module_pg_pool, schema)),
         base_url="http://test",
     ) as c:
         resp = await c.get("/jobs", headers={"Accept": "text/html"})
     assert resp.status_code == 200
-    assert "1\u20130 of 0" in resp.text, "the header must carry the 1-N of M range from the count"
+    assert "1\u20131 of 1" in resp.text, "the header must carry the 1-N of M range from the count"
 
 
 async def test_jobs_footer_no_longer_duplicates_the_count(
@@ -1273,13 +1274,14 @@ async def test_jobs_footer_no_longer_duplicates_the_count(
     (the header owns the count; two numbers read as two contradicting
     counts)."""
     schema = module_pg_schema.schema_name
+    await _seed_pending_job(clean_pg_conn, schema)
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=_make_history_app(module_pg_pool, schema)),
         base_url="http://test",
     ) as c:
         resp = await c.get("/jobs", headers={"Accept": "text/html"})
     assert resp.status_code == 200
-    assert "Showing 0 results" not in resp.text
+    assert "Showing 1 results" not in resp.text
 
 
 async def test_jobs_count_route_applies_the_tag_filter(
@@ -1320,7 +1322,7 @@ const tableContainer = { outerHTML: "" };
 
 // The served poll response: the real fragment shape, carrying the filtered
 // total the server computed for those rows.
-const SERVED_FRAGMENT = '<div id="job-table-container" tabindex="-1" data-total="3210"></div>';
+const SERVED_FRAGMENT = '<div id="job-table-container" tabindex="-1" data-total="37"></div>';
 
 global.window = { htmx: {} };
 const statusIsland = { textContent: JSON.stringify({ chip: {}, text: {}, badgeBase: "" }) };
@@ -1406,8 +1408,8 @@ def test_admin_js_refreshes_the_total_from_the_swapped_fragment() -> None:
     assert "tab=" in log[log.index("fetch:/admin/jobs") + 1], (
         "the table poll must carry the same filters"
     )
-    assert out["total"] == 3210, "the fragment's total must land on the component"
-    assert out["range"] == "1\u20130 of 3,210", out["range"]
+    assert out["total"] == 37, "the fragment's total must land on the component"
+    assert out["range"] == "1\u20130 of 37", out["range"]
 
 
 # ── rate-limit buckets outside this process's registry render read-only ─────

@@ -363,9 +363,9 @@ RENDER_ONLY_SCRIPTS: dict[str, object] = {
     "SELECT ac.actor, ac.max_concurrent": [],
     # the workers EXISTS probe (the polling badge's live-worker check)
     "SELECT EXISTS (": False,
-    # the exact status-count scalar probe (the templates' badge counters)
-    'SELECT COUNT(*) FROM "taskq".jobs WHERE status = ANY($1)': 0,
-    'SELECT COUNT(*) FROM "taskq".jobs_archive WHERE status = ANY($1)': 0,
+    # the jobs page's capped filtered count (the header's "of N" and the
+    # /jobs/count route read the same statement)
+    "SELECT count(*) FROM (SELECT 1 FROM": 0,
     # job detail's lookup: the render tier's default row set is empty -
     # the detail page's 404 shape; a render test scripting its own row
     # overrides this fragment with the record.

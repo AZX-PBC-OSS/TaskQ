@@ -544,7 +544,7 @@ def test_admin_sidecar_shows_the_completed_jobs_and_counts_agree(
                 params={"status": "succeeded", "actor": actor_name},
             )
             assert counts.status_code == 200
-            assert counts.json() == {"count": len(ids)}, actor_name
+            assert counts.json() == {"count": len(ids), "capped": False}, actor_name
 
 
 @pytest.mark.integration

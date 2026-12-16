@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
 import subprocess
 from collections.abc import Callable
@@ -23,15 +22,13 @@ from urllib.parse import parse_qs
 
 import pytest
 
+from . import ServedPage
+
 pytestmark = [pytest.mark.fastapi]
 
 pytest.importorskip("fastapi")
 
 ADMIN_JS = Path(__file__).resolve().parents[2] / "src" / "taskq" / "web" / "static" / "admin.js"
-
-_JOB_CONFIG_RE = re.compile(
-    r'<script id="taskq-job-config" type="application/json">(.*?)</script>', re.S
-)
 
 
 def _node_or_skip() -> str:
@@ -67,8 +64,9 @@ let timers = [];
 let nextTimer = 1;
 let pollResolvers = [];
 
-function makeContainer(total) {
+function makeContainer(total, capped) {
     const totalStr = total === null || total === undefined ? null : String(total);
+    const cappedStr = capped === undefined || capped === null ? null : (capped ? "true" : "false");
     return {
         id: "job-table-container",
         tabIndex: -1,
@@ -76,16 +74,21 @@ function makeContainer(total) {
         get outerHTML() { return this._outerHTML; },
         set outerHTML(html) {
             this._outerHTML = html;
-            log.push("table-replaced:" + this.getAttribute("data-total"));
             // Assigning outerHTML replaces a connected element in the DOM.
             if (currentTableContainer === this) {
                 const match = html.match(/data-total="(\d+)"/);
-                currentTableContainer = makeContainer(match ? Number(match[1]) : null);
+                log.push("table-replaced:" + (match ? match[1] : "missing"));
+                const cappedMatch = html.match(/data-total-capped="([^"]*)"/);
+                currentTableContainer = makeContainer(
+                    match ? Number(match[1]) : null,
+                    cappedMatch ? cappedMatch[1] === "true" : undefined
+                );
             }
         },
         dataset: totalStr === null ? {} : { total: totalStr },
         getAttribute(name) {
             if (name === "data-total") return totalStr;
+            if (name === "data-total-capped") return cappedStr;
             if (name === "tabindex") return "-1";
             return null;
         },
@@ -112,7 +115,7 @@ global.window = {
         reload() { log.push("reload"); },
     },
 };
-// The page's config island, seeded from the same 13 fields jobs.html
+// The page's config island, seeded from the same 14 fields jobs.html
 // renders - the components' only configuration source.
 const jobConfig = {
     tab: "live", basePath: "/admin", pollIntervalMs: 1000,
@@ -151,9 +154,15 @@ global.document = {
                     || scenario === "stale-poll-after-user-swap"
                     || scenario === "out-of-order-table-polls"
                     || scenario === "live-poll-refusal-recovery"
+                    || scenario === "poll-to-empty-container"
+                    || scenario === "poll-from-capped-to-exact"
                 )) {
                     const match = this.innerHTML.match(/data-total="(\d+)"/);
-                    const parsed = makeContainer(match ? Number(match[1]) : null);
+                    const cappedMatch = this.innerHTML.match(/data-total-capped="([^"]*)"/);
+                    const parsed = makeContainer(
+                        match ? Number(match[1]) : null,
+                        cappedMatch ? cappedMatch[1] === "true" : undefined
+                    );
                     parsed._outerHTML = this.innerHTML;
                     return parsed;
                 }
@@ -205,6 +214,37 @@ global.fetch = (url) => {
             status: 403,
             headers: { get() { return null; } },
             text: () => Promise.resolve("<html><body>Access denied</body></html>"),
+        });
+    }
+    if (scenario === "live-poll-503-timeout") {
+        // The admin error boundary answers a timed-out poll with its 503 page,
+        // which carries no table for the poll to swap in.
+        return Promise.resolve({
+            status: 503,
+            headers: { get() { return null; } },
+            text: () => Promise.resolve("<html><body>The database query timed out</body></html>"),
+        });
+    }
+    if (scenario === "live-poll-500-failure") {
+        return Promise.resolve({
+            status: 500,
+            headers: { get() { return null; } },
+            text: () => Promise.resolve("<html><body>Internal Server Error</body></html>"),
+        });
+    }
+    if (scenario === "live-poll-network-failure") {
+        // The request never reaches the server at all (a dropped connection,
+        // a proxy refusing it): there is no response to read a status from.
+        return Promise.reject(new Error("network down"));
+    }
+    if (scenario === "poll-to-empty-container" || scenario === "poll-from-capped-to-exact") {
+        const total = scenario === "poll-to-empty-container" ? 0 : 37;
+        return Promise.resolve({
+            status: 200,
+            headers: { get() { return null; } },
+            text: () => Promise.resolve(
+                `<div id="job-table-container" tabindex="-1" data-total="${total}" data-total-capped="false"></div>`
+            ),
         });
     }
     if (scenario === "live-poll-refusal-recovery") {
@@ -260,9 +300,9 @@ function htmxRequest(params, elt) {
     if (fn) fn({ target: trigger, detail: { elt: trigger, target: pendingHtmxTarget, requestConfig: { path: "/admin/jobs" + (qs ? "?" + qs : ""), elt: trigger, target: pendingHtmxTarget } } });
 }
 
-function htmxTableSwap(newTotal, triggerElt) {
+function htmxTableSwap(newTotal, triggerElt, capped) {
     const oldTarget = pendingHtmxTarget || currentTableContainer;
-    const newTarget = newTotal === undefined ? oldTarget : makeContainer(newTotal);
+    const newTarget = newTotal === undefined ? oldTarget : makeContainer(newTotal, capped);
     if (oldTarget === currentTableContainer) currentTableContainer = newTarget;
     pendingHtmxTarget = null;
     const fn = listeners["htmx:afterSwap"];
@@ -330,6 +370,22 @@ if (
 if (scenario === "switch-archived-to-live-while-paused") {
     jobConfig.liveOn = false;
 }
+if (scenario === "capped-total-boot" || scenario === "swap-from-capped-to-uncapped") {
+    // The server stopped counting at its cap: the island says the total is a
+    // floor rather than the figure it would have been.
+    jobConfig.totalRows = 1;
+    jobConfig.totalCount = 1000;
+    jobConfig.totalCountCapped = true;
+}
+if (scenario === "exact-total-boot") {
+    jobConfig.totalRows = 1;
+    jobConfig.totalCount = 1000;
+}
+if (scenario === "poll-to-empty-container" || scenario === "poll-from-capped-to-exact") {
+    jobConfig.totalRows = 1;
+    jobConfig.totalCount = 1000;
+    jobConfig.totalCountCapped = true;
+}
 jobConfigIsland.textContent = JSON.stringify(jobConfig);
 new Function(src)();
 listeners["alpine:init"]();
@@ -338,6 +394,17 @@ page.init();
 
 if (scenario === "poll-while-sse-connected") {
     advance(3000);
+} else if (scenario === "capped-total-boot") {
+    // The boot state is the report: nothing to drive.
+} else if (scenario === "swap-from-capped-to-uncapped") {
+    htmxTableSwap(37);
+} else if (scenario === "swap-from-uncapped-to-capped") {
+    htmxTableSwap(1000, undefined, true);
+} else if (scenario === "poll-to-empty-container" || scenario === "poll-from-capped-to-exact") {
+    page.refreshTable();
+} else if (scenario === "live-poll-503-timeout" || scenario === "live-poll-500-failure"
+    || scenario === "live-poll-network-failure") {
+    page.refreshTable();
 } else if (scenario === "poll-preserves-cursor") {
     htmxRequest({ cursor_at: "2026-09-16T12:00:00", cursor_id: "j9", cursor_dir: "next" });
     htmxTableSwap(3);
@@ -487,6 +554,8 @@ if (scenario === "poll-while-sse-connected") {
 function finish() {
     log.push("pageRows:" + page.pageRows);
     log.push("totalCount:" + page.totalCount);
+    log.push("totalCapped:" + page.totalCountCapped);
+    log.push("rangeText:" + page.rangeText);
     log.push("announcement:" + page.statusAnnouncement);
     log.push("pollError:" + page.pollError);
     log.push("polling:" + (page.pollTimer !== null) + " sse:" + (page.eventSource !== null));
@@ -503,6 +572,11 @@ if (scenario === "live-poll-refusal-recovery") {
     || scenario === "out-of-order-table-polls"
     || scenario === "stale-live-poll-401"
     || scenario === "live-poll-403-refusal"
+    || scenario === "poll-to-empty-container"
+    || scenario === "poll-from-capped-to-exact"
+    || scenario === "live-poll-503-timeout"
+    || scenario === "live-poll-500-failure"
+    || scenario === "live-poll-network-failure"
     || scenario.indexOf("live-poll-401") === 0
 ) {
     setImmediate(() => setImmediate(finish));
@@ -512,7 +586,7 @@ if (scenario === "live-poll-refusal-recovery") {
 """
 
 
-def _drive(scenario: str) -> list[str]:
+def _drive(scenario: str, *, locale: str | None = None) -> list[str]:
     node = _node_or_skip()
     # No per-spawn wall-clock deadline on purpose. The harness is fully
     # virtual (scripted fetches, stubbed timers, a synchronous log), so the
@@ -528,6 +602,7 @@ def _drive(scenario: str) -> list[str]:
         [node, "-e", _HARNESS, "--", str(ADMIN_JS), scenario],
         capture_output=True,
         text=True,
+        env=(dict(os.environ, LANG=locale, LC_ALL=locale) if locale is not None else None),
     )
     if result.returncode != 0:
         # Surface the child's stderr: a harness crash (a stub drift, a
@@ -550,6 +625,92 @@ def test_htmx_table_swap_refreshes_the_archived_count_and_page_rows() -> None:
     assert "pageRows:1" in log, log
     assert "totalCount:14" in log, log
     assert "announcement:Showing 1\u20131 of 14 results" in log, log
+
+
+# ── The filtered total's cap ───────────────────────────────────────────
+#
+# Above its cap the server reports a floor, and the component has to say so
+# wherever it repeats the number: the visible range and the polite
+# announcement both spell "1,000+" while the total is capped, and an exact
+# count once a swap or poll installs one.
+
+
+@requires_node
+def test_a_capped_total_seeds_the_header_as_a_lower_bound() -> None:
+    """The boot state comes from the island, and both views of the number - the
+    visible range and the polite announcement - state the cap, so the no-JS
+    render and the component's first paint agree."""
+    log = _drive("capped-total-boot")
+
+    assert "totalCapped:true" in log, log
+    assert "rangeText:1\u20131 of 1,000+" in log, log
+    assert "announcement:Showing 1\u20131 of 1,000+ results" in log, log
+
+
+@requires_node
+def test_an_empty_total_seeds_zero_without_a_phantom_range() -> None:
+    """The empty page boots to the same zero its server render displays."""
+    log = _drive("empty-total-boot")
+
+    assert "rangeText:0" in log, log
+    assert "announcement:Showing 0 results" in log, log
+
+
+@requires_node
+def test_an_exact_total_boot_matches_the_servers_number_format() -> None:
+    """A browser locale cannot make Alpine rewrite the server's exact total."""
+    log = _drive("exact-total-boot", locale="de_DE.UTF-8")
+
+    assert "rangeText:1\u20131 of 1,000" in log, log
+    assert "announcement:Showing 1\u20131 of 1,000 results" in log, log
+
+
+@requires_node
+def test_a_swap_to_an_exact_total_replaces_the_lower_bound() -> None:
+    """A fragment whose total is exact clears the cap: the header stops saying
+    "1,000+" once the server has actually counted the set."""
+    log = _drive("swap-from-capped-to-uncapped")
+
+    assert "totalCapped:false" in log, log
+    assert "rangeText:1\u20131 of 37" in log, log
+    assert "announcement:Showing 1\u20131 of 37 results" in log, log
+
+
+@requires_node
+def test_a_swap_to_a_capped_total_renders_the_lower_bound() -> None:
+    """And a fragment that hit the cap turns the exact figure back into a
+    floor, so a growing result set never reads as a precise count."""
+    log = _drive("swap-from-uncapped-to-capped")
+
+    assert "totalCapped:true" in log, log
+    assert "rangeText:1\u20131 of 1,000+" in log, log
+    assert "announcement:Showing 1\u20131 of 1,000+ results" in log, log
+
+
+@requires_node
+def test_a_poll_that_empties_the_table_clears_the_total_and_the_cap() -> None:
+    """An empty fragment after the filtered set drains is an exact zero,
+    not a stale cap: the header must fall back to "0"."""
+    log = _drive("poll-to-empty-container")
+
+    assert "table-replaced:0" in log, log
+    assert "totalCount:0" in log, log
+    assert "totalCapped:false" in log, log
+    assert "rangeText:0" in log, log
+    assert "announcement:Showing 1\u20131 of 1,000+ results" in log, log
+
+
+@requires_node
+def test_a_poll_to_an_exact_total_replaces_the_lower_bound() -> None:
+    """A background poll can shrink a capped set to an exact nonzero total."""
+    log = _drive("poll-from-capped-to-exact")
+
+    assert "table-replaced:37" in log, log
+    assert "totalCount:37" in log, log
+    assert "totalCapped:false" in log, log
+    assert "rangeText:1\u20131 of 37" in log, log
+    # Background refreshes deliberately leave the polite region untouched.
+    assert "announcement:Showing 1\u20131 of 1,000+ results" in log, log
 
 
 @requires_node
@@ -624,9 +785,10 @@ def test_poll_preserves_a_nullable_sort_cursor() -> None:
 
 def _job_config(html: str) -> dict[str, Any]:
     """The jobs page's inert config island, parsed as the browser does."""
-    match = _JOB_CONFIG_RE.search(html)
-    assert match is not None, "the jobs page must embed its config island"
-    return json.loads(match.group(1))
+    page = ServedPage()
+    page.feed(html)
+    page.close()
+    return json.loads(page.island("taskq-job-config"))
 
 
 def test_jobs_page_supplies_the_deep_linked_sort_to_live_refresh(
@@ -1004,6 +1166,41 @@ def test_a_403_live_poll_surfaces_an_access_denied_notice_without_touching_the_t
 
 
 @requires_node
+def test_a_timed_out_live_poll_surfaces_a_visible_notice() -> None:
+    """A poll that answers 503 carries the admin error page, which has no table
+    to swap. Ignoring it would leave rows from before the outage on screen
+    looking live, so the refusal notice names the failure instead."""
+    log = _drive("live-poll-503-timeout")
+
+    assert not [entry for entry in log if entry.startswith("table-replaced:")], log
+    poll_errors = [entry for entry in log if entry.startswith("pollError:")]
+    assert len(poll_errors) == 1 and "503" in poll_errors[0], log
+
+
+@requires_node
+def test_any_other_failed_live_poll_surfaces_its_status() -> None:
+    """Every other non-OK answer is surfaced the same way: a background read
+    that failed must never pass for a live table."""
+    log = _drive("live-poll-500-failure")
+
+    assert not [entry for entry in log if entry.startswith("table-replaced:")], log
+    poll_errors = [entry for entry in log if entry.startswith("pollError:")]
+    assert len(poll_errors) == 1 and "500" in poll_errors[0], log
+
+
+@requires_node
+def test_an_unreachable_live_poll_surfaces_a_visible_notice() -> None:
+    """A poll that never reaches the server has no response to inspect, so its
+    rejection carries the same notice: an unreachable admin must not leave old
+    rows on screen looking live."""
+    log = _drive("live-poll-network-failure")
+
+    assert not [entry for entry in log if entry.startswith("table-replaced:")], log
+    poll_errors = [entry for entry in log if entry.startswith("pollError:")]
+    assert len(poll_errors) == 1 and "could not be reached" in poll_errors[0], log
+
+
+@requires_node
 def test_a_poll_refusal_notice_clears_after_a_successful_refresh() -> None:
     """Once a subsequent live poll succeeds and swaps the table, the refusal
     notice clears so the operator sees live status again."""
@@ -1011,7 +1208,7 @@ def test_a_poll_refusal_notice_clears_after_a_successful_refresh() -> None:
 
     after_refusal = [entry for entry in log if entry.startswith("after-refusal-pollError:")]
     assert len(after_refusal) == 1 and "403" in after_refusal[0], log
-    assert "table-replaced:0" in log, log
+    assert "table-replaced:5" in log, log
     assert "totalCount:5" in log, log
     assert "pollError:" in log, log
 

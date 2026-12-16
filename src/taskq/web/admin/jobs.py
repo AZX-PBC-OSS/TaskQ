@@ -59,6 +59,12 @@ from taskq.web.admin._audit import (
     record_admin_action,
     record_admin_action_safe,
 )
+from taskq.web.admin._bounded_read import (
+    PAGE_READ_DEADLINE_S,
+    SINGLE_READ_DEADLINE_S,
+    BoundedReader,
+    bounded_reads,
+)
 from taskq.web.admin._bulk_cancel import (
     BULK_CANCEL_FILTER_PARAMS,
     BULK_CANCEL_FORM_FIELDS,
@@ -241,6 +247,20 @@ _ARCHIVE_COLS = (
     # error_message: not selected, same bound as _LIVE_COLS above.
     # error_class: selected for the same triage badge/filter reason.
     "error_class, archived_at, tags"
+)
+
+# ── The filtered-total contract ──────────────────────────────────────────
+# Both the page header's "of N" and /jobs/count answer from one capped count.
+# A whole-table ``COUNT(*)`` over an unindexed ILIKE filter is unbounded work at
+# this page's cadence (every render, HTMX swap, poll tick, and scripted count),
+# so the statement stops one row past the cap and the total is reported as a
+# lower bound: at or below the cap it is exact, above it the page renders
+# ``1,000+`` and the JSON says ``capped: true``.
+_TOTAL_CAP: int = 1000
+_TOTAL_COUNT_LIMIT: int = _TOTAL_CAP + 1
+
+_CAPPED_COUNT_SQL = (
+    f"SELECT count(*) FROM (SELECT 1 FROM {{table}} WHERE {{where}} LIMIT {_TOTAL_COUNT_LIMIT}) sub"
 )
 
 _TRACEBACK_DISPLAY_LIMIT: int = 2000
@@ -697,6 +717,46 @@ def _normalize_row(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
+@dataclass(frozen=True)
+class _FilteredTotal:
+    """One filtered set's size, bounded at :data:`_TOTAL_CAP`.
+
+    ``count`` is the exact size when the count saw the whole set and the cap
+    otherwise; ``capped`` says which, so no reader has to infer a lower bound
+    from a suspiciously round number.
+    """
+
+    count: int
+    capped: bool
+
+    @property
+    def display(self) -> str:
+        """The total as an operator reads it: exact, or an explicit lower bound."""
+        return f"{_TOTAL_CAP:,}+" if self.capped else f"{self.count:,}"
+
+
+def _jobs_table(schema: str, tab: str) -> str:
+    """The table one tab's rows and its total both read."""
+    return f'"{schema}".jobs' if tab == "live" else f'"{schema}".jobs_archive'
+
+
+async def _filtered_total(
+    reads: BoundedReader, table: str, where: str, params: Sequence[Any]
+) -> _FilteredTotal:
+    """Count one filtered set, never reading more than one row past the cap.
+
+    The single definition of the jobs total: the page header and the JSON
+    count route both read it, so the two surfaces cannot disagree about what
+    the number means or where it stops.
+    """
+    raw = int(
+        await reads.fetchval(_CAPPED_COUNT_SQL.format(table=table, where=where), *params) or 0
+    )
+    if raw > _TOTAL_CAP:
+        return _FilteredTotal(count=_TOTAL_CAP, capped=True)
+    return _FilteredTotal(count=raw, capped=False)
+
+
 def _cursor_field(value: Any) -> str:
     """Render a row value as the ``cursor_at`` query parameter.
 
@@ -988,15 +1048,23 @@ def register(router: AdminRouter) -> None:
                 order,
             )
 
-        count_table = f'"{schema}".jobs' if tab == "live" else f'"{schema}".jobs_archive'
-        count_sql = f"SELECT COUNT(*) FROM {count_table} WHERE {where}"
-        async with pool.acquire() as conn:
-            rows = await conn.fetch(query_sql, *query_params)
-            # The header's "of N": the whole filtered set's size, from the
-            # same where the page's rows came from (the /jobs/count route
-            # builds its count from this same resolver - one filter parse,
-            # one truth). One extra query per page view, the admin cadence.
-            total_count = int(await conn.fetchval(count_sql, *params) or 0)
+        # The row page and the header's total are separate statements, each in
+        # its own READ ONLY transaction under the 2 s statement bound, and both
+        # under this page's one aggregate deadline: a plan that goes wrong
+        # answers 503 instead of pinning a pooled connection.
+        async with bounded_reads(
+            pool,
+            operation="jobs-page",
+            deadline_s=PAGE_READ_DEADLINE_S,
+            schema=schema,
+            tab=tab,
+        ) as reads:
+            rows = await reads.fetch(query_sql, *query_params)
+            # The header's "of N": the filtered set's size, from the same
+            # where the page's rows came from (the /jobs/count route builds
+            # its total from this same resolver and helper - one filter
+            # parse, one count contract).
+            total = await _filtered_total(reads, _jobs_table(schema, tab), where, params)
 
         # The walk direction resolves once, before the display truncation,
         # because the truncation itself is direction-aware -- see
@@ -1102,7 +1170,12 @@ def register(router: AdminRouter) -> None:
             "sort": sort,
             "order": order,
             "total_rows": len(display_rows),
-            "total_count": total_count,
+            "total_count": total.count,
+            # The header, the fragment's data attribute, and the JSON island
+            # all carry whether that total is a lower bound; the no-JS render
+            # and the component both spell it the same way from this.
+            "total_count_capped": total.capped,
+            "total_display": total.display,
             "realtime_mode": realtime_mode,
             "mode_label": mode_label,
             "suppress_refresh": True,
@@ -1180,11 +1253,19 @@ def register(router: AdminRouter) -> None:
             raw_tags=tags,
             raw_error_class=error_class,
         )
-        table = f'"{schema}".jobs' if tab == "live" else f'"{schema}".jobs_archive'
-        count_sql = f"SELECT COUNT(*) FROM {table} WHERE {where}"
-        async with pool.acquire() as conn:
-            cnt = await conn.fetchval(count_sql, *params)
-        return {"count": int(cnt) if cnt else 0}
+        # One statement, so the outer budget is the single-read deadline: the
+        # count itself is already bounded to one row past the cap.
+        async with bounded_reads(
+            pool,
+            operation="jobs-count",
+            deadline_s=SINGLE_READ_DEADLINE_S,
+            schema=schema,
+            tab=tab,
+        ) as reads:
+            total = await _filtered_total(reads, _jobs_table(schema, tab), where, params)
+        # ``count`` stays the integer a script already reads; ``capped`` is
+        # what tells it the number is a floor rather than the whole set.
+        return {"count": total.count, "capped": total.capped}
 
     # ── Bulk cancel ───────────────────────────────────────────────────
     # Both routes are registered before /jobs/{job_id}: FastAPI matches in

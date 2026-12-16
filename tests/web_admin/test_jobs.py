@@ -4,6 +4,7 @@
 # identifier, and every value is $-bound (the tests/web_admin/test_batch_detail_pg.py
 # header's own rule for the real-PG seeding this file carries).
 
+import json
 import re
 import uuid
 from collections.abc import AsyncGenerator, Callable
@@ -25,12 +26,13 @@ from fastapi import FastAPI  # Why: importorskip guard must precede.
 from taskq._ids import new_uuid
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin import jobs as jobs_module
 from taskq.web.admin._constants import (
     _PAGE_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the seed is one page over the production page size, so the page turn is exercised rather than asserted twice.
 )
 from taskq.web.admin.jobs import _FILTER_PARAMS, _normalize_row, _truncate_traceback
 
-from . import StubConnection, StubRecord, _StubPool
+from . import ServedPage, StubConnection, StubRecord, _StubPool
 from ._fixtures import admin_app, admin_client
 
 #: The marker, with its optional own-line separator. The separator counts
@@ -1509,6 +1511,8 @@ class _StatementRecordingPool:
     def __init__(self, pool: asyncpg.Pool) -> None:
         self._pool = pool
         self.fetched_queries: list[str] = []
+        #: The ``readonly`` flag of every transaction block the route opened.
+        self.transactions: list[bool] = []
 
     @asynccontextmanager
     async def acquire(self, **kwargs: object) -> AsyncGenerator[Any, None]:
@@ -1530,6 +1534,12 @@ class _StatementRecordingPool:
                 async def fetchval(self, sql: str, *args: object) -> Any:
                     outer.fetched_queries.append(sql)
                     return await self._inner.fetchval(sql, *args)
+
+                def transaction(
+                    self, *, readonly: bool = False, isolation: str | None = None
+                ) -> Any:
+                    outer.transactions.append(readonly)
+                    return self._inner.transaction(readonly=readonly, isolation=isolation)
 
                 def __getattr__(self, name: str) -> Any:
                     return getattr(self._inner, name)
@@ -1987,8 +1997,8 @@ async def test_error_class_count_matches_the_header_and_the_count_route(
         filtered = await client.get(f"/jobs/count?tab={tab}&{filters}")
         blank_filters = urlencode({**filter_params, "error_class": ""})
         blank = await client.get(f"/jobs/count?tab={tab}&{blank_filters}")
-    assert filtered.json() == {"count": expected_count}
-    assert blank.json() == {"count": len(plan)}
+    assert filtered.json() == {"count": expected_count, "capped": False}
+    assert blank.json() == {"count": len(plan), "capped": False}
 
 
 @pytest.mark.parametrize("tab", _ERROR_CLASS_TABS)
@@ -2068,6 +2078,20 @@ def test_jobs_filter_actor_and_queue_inputs_have_explicit_labels(
     )
 
 
+def _container_attributes(html: str) -> dict[str, str | None]:
+    """The attributes ``#job-table-container`` rendered with."""
+    found: dict[str, str | None] = {}
+
+    class _ContainerParser(HTMLParser):
+        def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+            attribute_map = dict(attrs)
+            if tag == "div" and attribute_map.get("id") == "job-table-container":
+                found.update(attribute_map)
+
+    _ContainerParser().feed(html)
+    return found
+
+
 async def test_htmx_job_table_fragment_carries_filtered_total_count_attribute(
     clean_pg_conn: asyncpg.Connection,
     module_pg_pool: asyncpg.Pool,
@@ -2076,23 +2100,12 @@ async def test_htmx_job_table_fragment_carries_filtered_total_count_attribute(
     """HTMX fragments for both populated and empty results must carry the
     server-computed filtered total on #job-table-container (data-total) so
     pagination and sort swaps update the header coherently without firing a
-    duplicate /jobs/count query."""
+    duplicate /jobs/count query, and say that the total is exact rather than
+    a cap's lower bound."""
     schema = module_pg_schema.schema_name
     plan = await _seed_error_class_corpus(clean_pg_conn, schema, "archived")
     expected_count = len(_matching_ids_in_order(plan))
     app = admin_app(module_pg_pool, schema)
-
-    def _container_attrs(html: str) -> dict[str, str | None]:
-        found: dict[str, str | None] = {}
-
-        class _ContainerParser(HTMLParser):
-            def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-                attr_map = dict(attrs)
-                if tag == "div" and attr_map.get("id") == "job-table-container":
-                    found.update(attr_map)
-
-        _ContainerParser().feed(html)
-        return found
 
     async with admin_client(app) as client:
         populated = await client.get(
@@ -2106,8 +2119,12 @@ async def test_htmx_job_table_fragment_carries_filtered_total_count_attribute(
 
     assert populated.status_code == 200
     assert empty.status_code == 200
-    assert _container_attrs(populated.text).get("data-total") == str(expected_count)
-    assert _container_attrs(empty.text).get("data-total") == "0"
+    populated_attributes = _container_attributes(populated.text)
+    assert populated_attributes.get("data-total") == str(expected_count)
+    assert populated_attributes.get("data-total-capped") == "false"
+    empty_attributes = _container_attributes(empty.text)
+    assert empty_attributes.get("data-total") == "0"
+    assert empty_attributes.get("data-total-capped") == "false"
 
 
 def test_jobs_page_exposes_polite_status_region_and_focusable_table_container(
@@ -2167,6 +2184,20 @@ def test_jobs_page_exposes_polite_status_region_and_focusable_table_container(
     )
     assert showing_regions[0].get("role") == "status"
     assert showing_regions[0].get("aria-live") == "polite"
+
+
+def test_an_empty_jobs_page_renders_zero_without_a_phantom_range(
+    make_app: Callable[..., Any],
+) -> None:
+    """Zero matches have no phantom range, and no-JS text is Alpine's boot text."""
+    html = make_app().get("/jobs").text
+
+    assert '<span x-text="rangeText">0</span> results' in html
+    assert (
+        '<span class="sr-only" role="status" aria-live="polite" '
+        'x-text="statusAnnouncement">Showing 0 results</span>' in html
+    )
+    assert "1\u20130" not in html
 
 
 def test_live_refresh_switch_is_named_by_its_visible_label(
@@ -2303,7 +2334,330 @@ async def test_the_count_route_accepts_every_rendered_job_filter(
         response = await client.get("/jobs/count", params=query)
 
     assert response.status_code == 200, response.text
-    assert response.json() == {"count": 1}
+    assert response.json() == {"count": 1, "capped": False}
+
+
+# ── The filtered total's cap ─────────────────────────────────────────────
+#
+# A whole-table COUNT(*) is unbounded work at this page's cadence (every
+# render, HTMX swap, poll tick, and scripted count), so the header and
+# /jobs/count stop counting at the cap and report the total as a lower bound:
+# exact at or below it, "1,000+" above it. Every surface carries which one it
+# is, so a script and an operator read the same number the same way.
+
+#: The documented cap. Deliberately restated rather than imported from the
+#: route: the number is a published contract (the header renders "1,000+",
+#: ``docs/guides/admin-ui.md`` documents it), so changing it must fail here and
+#: be a deliberate decision, not a drift the tests follow along with.
+_TOTAL_CAP = 1000
+#: The two sides of the cap, and the last exact count under it.
+_TOTAL_BOUNDARIES = (999, 1000, 1001)
+_COUNT_ACTOR = "cap_boundary"
+_COUNT_BASE = datetime(2026, 9, 21, 12, 0, tzinfo=UTC)
+#: Identifies the capped count statement among everything else a page reads.
+#: The render tier's shared scripts answer it with an empty set; a test that
+#: needs a populated total overwrites this entry.
+_CAPPED_COUNT_FRAGMENT = "SELECT count(*) FROM (SELECT 1 FROM"
+_NO_MATCH_SEARCH = "no_job_actor_matches_this_search"
+
+
+def _job_config_island(html: str) -> dict[str, Any]:
+    """The jobs page's inert config island, parsed as the browser does."""
+    page = ServedPage()
+    page.feed(html)
+    page.close()
+    return json.loads(page.island("taskq-job-config"))
+
+
+def _total_display(rows: int) -> str:
+    """How *rows* matching rows render: exact, or the cap's lower bound."""
+    return f"{_TOTAL_CAP:,}+" if rows > _TOTAL_CAP else f"{rows:,}"
+
+
+def test_a_capped_total_renders_as_a_lower_bound_on_the_page(
+    make_app: Callable[..., Any], stub_pool: _StubPool
+) -> None:
+    """Above the cap the header states a floor, not a figure it did not count.
+
+    The island and the swapped fragment both carry the flag, so the no-JS
+    render, the component's boot state, and every later swap spell the total
+    the same way; at or below the cap the count is exact and says so.
+    """
+    app = make_app()
+    stub_pool.scripts["SELECT id, actor, queue, status, created_at, scheduled_at"] = [
+        _render_job_table_row()
+    ]
+    stub_pool.scripts[_CAPPED_COUNT_FRAGMENT] = _TOTAL_CAP + 1
+
+    capped_html = app.get("/jobs").text
+    capped_config = _job_config_island(capped_html)
+    capped_attributes = _container_attributes(capped_html)
+
+    assert capped_config["totalCount"] == _TOTAL_CAP
+    assert capped_config["totalCountCapped"] is True
+    assert "1\u20131 of 1,000+</span> results" in capped_html, (
+        "the visible range must render the lower bound, not the capped figure"
+    )
+    assert "Showing 1\u20131 of 1,000+ results" in capped_html, (
+        "the polite announcement must carry the same lower bound"
+    )
+    assert capped_attributes["data-total"] == str(_TOTAL_CAP)
+    assert capped_attributes["data-total-capped"] == "true"
+
+    stub_pool.scripts[_CAPPED_COUNT_FRAGMENT] = 37
+    exact_html = app.get("/jobs").text
+    exact_config = _job_config_island(exact_html)
+    exact_attributes = _container_attributes(exact_html)
+
+    assert exact_config["totalCount"] == 37
+    assert exact_config["totalCountCapped"] is False
+    assert "of 37</span> results" in exact_html
+    assert "1,000+" not in exact_html
+    assert exact_attributes["data-total"] == "37"
+    assert exact_attributes["data-total-capped"] == "false"
+
+
+def test_the_table_fragment_reports_whether_its_total_is_a_lower_bound(
+    stub_pool: _StubPool,
+) -> None:
+    """Both containers a swap can install carry the flag: a populated capped
+    table and an empty exact one, from the same partial."""
+    capped = _container_attributes(
+        _render_job_table(stub_pool, total_count=_TOTAL_CAP, total_count_capped=True)
+    )
+    empty = _container_attributes(
+        _render_job_table(stub_pool, jobs=[], total_count=0, total_count_capped=False)
+    )
+
+    assert (capped["data-total"], capped["data-total-capped"]) == (str(_TOTAL_CAP), "true")
+    assert (empty["data-total"], empty["data-total-capped"]) == ("0", "false")
+
+
+async def _seed_counted_jobs(
+    conn: asyncpg.Connection, schema: str, tab: str, total_rows: int
+) -> None:
+    """Bulk-seed *total_rows* rows carrying the count test's actor."""
+    if tab == "live":
+        await conn.execute(
+            f"""INSERT INTO "{schema}".jobs (
+                    id, actor, queue, payload, max_attempts, retry_kind, status,
+                    attempt, metadata, created_at, scheduled_at, started_at, finished_at)
+                SELECT gen_random_uuid(), $1, 'default', '{{}}'::jsonb, 3, 'transient',
+                    'failed', 1, '{{}}'::jsonb,
+                    $2::timestamptz - n * interval '1 second',
+                    $2::timestamptz - n * interval '1 second',
+                    $2::timestamptz - n * interval '1 second',
+                    $2::timestamptz - n * interval '1 second'
+                FROM generate_series(1, $3::int) AS n""",
+            _COUNT_ACTOR,
+            _COUNT_BASE,
+            total_rows,
+        )
+        return
+    await conn.execute(
+        f"""INSERT INTO "{schema}".jobs_archive (
+                id, actor, queue, payload, max_attempts, retry_kind, status,
+                attempt, metadata, created_at, scheduled_at, started_at, finished_at,
+                archived_at, expire_at)
+            SELECT gen_random_uuid(), $1, 'default', '{{}}'::jsonb, 3, 'transient',
+                'failed', 1, '{{}}'::jsonb,
+                $2::timestamptz - n * interval '1 second',
+                $2::timestamptz - n * interval '1 second',
+                $2::timestamptz - n * interval '1 second',
+                $2::timestamptz - n * interval '1 second',
+                $2::timestamptz, $2::timestamptz + interval '365 days'
+            FROM generate_series(1, $3::int) AS n""",
+        _COUNT_ACTOR,
+        _COUNT_BASE,
+        total_rows,
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("tab", _ERROR_CLASS_TABS)
+@pytest.mark.parametrize("rows", _TOTAL_BOUNDARIES)
+async def test_the_filtered_total_stops_at_the_cap_and_says_so_everywhere(
+    tab: str,
+    rows: int,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """At the cap the total is exact; one row past it, it is a floor.
+
+    The page header, the swapped fragment, the JSON island, and /jobs/count
+    agree at every boundary on both tabs: one number with one meaning, so an
+    operator and a script reading the same filter never see two answers.
+    """
+    schema = module_pg_schema.schema_name
+    await _seed_counted_jobs(clean_pg_conn, schema, tab, rows)
+    capped = rows > _TOTAL_CAP
+    expected_count = _TOTAL_CAP if capped else rows
+    display = _total_display(rows)
+    shown_rows = min(rows, _PAGE_SIZE)
+    app = admin_app(module_pg_pool, schema)
+    query = urlencode({"tab": tab, "actor": _COUNT_ACTOR})
+
+    html = await _get_page(app, f"/jobs?{query}")
+    async with admin_client(app) as client:
+        counted = await client.get("/jobs/count", params={"tab": tab, "actor": _COUNT_ACTOR})
+
+    assert counted.status_code == 200, counted.text
+    assert counted.json() == {"count": expected_count, "capped": capped}
+    config = _job_config_island(html)
+    assert config["totalCount"] == expected_count
+    assert config["totalCountCapped"] is capped
+    assert f"Showing 1\u2013{shown_rows} of {display} results" in html, (
+        "the header must render the same total the count route reports"
+    )
+    attributes = _container_attributes(html)
+    assert attributes["data-total"] == str(expected_count)
+    assert attributes["data-total-capped"] == ("true" if capped else "false")
+
+
+@pytest.mark.integration
+async def test_both_jobs_surfaces_count_within_the_cap_in_a_read_only_transaction(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The cap is enforced by Postgres, not by arithmetic afterwards.
+
+    Both surfaces send the same capped count statement - one row past the cap
+    over the filtered set - and each statement runs inside its own READ ONLY
+    transaction, so a whole-table count can never be issued by either route no
+    matter what the result is then reported as.
+    """
+    schema = module_pg_schema.schema_name
+    await _seed_counted_jobs(clean_pg_conn, schema, "live", 3)
+    recording = _StatementRecordingPool(module_pg_pool)
+    app = admin_app(recording, schema)  # pyright: ignore[reportArgumentType]  # Why: the recording proxy satisfies the pool surface the router uses.
+
+    async with admin_client(app) as client:
+        page = await client.get(f"/jobs?{urlencode({'tab': 'live', 'actor': _COUNT_ACTOR})}")
+        counted = await client.get("/jobs/count", params={"tab": "live", "actor": _COUNT_ACTOR})
+
+    assert page.status_code == 200, page.text[:400]
+    assert counted.status_code == 200, counted.text[:400]
+    count_statements = [q for q in recording.fetched_queries if _CAPPED_COUNT_FRAGMENT in q]
+    assert len(count_statements) == 2, (
+        f"the page and the count route must each send the capped count: {recording.fetched_queries}"
+    )
+    for statement in count_statements:
+        assert f"LIMIT {_TOTAL_CAP + 1}" in statement, statement
+        assert "actor ILIKE" in statement, statement
+    assert recording.transactions and all(recording.transactions), (
+        f"every bounded read must open a READ ONLY transaction: {recording.transactions}"
+    )
+
+
+async def _assert_stalled_jobs_surfaces_answer_timeouts(
+    app: FastAPI,
+    schema: str,
+    pg_dsn: str,
+    pool: asyncpg.Pool,
+    query: str,
+) -> None:
+    """Hold the live jobs table, then prove both surfaces answer their own
+    503 while the read is still blocked, and that nothing leaked afterwards."""
+    async with pool.acquire() as conn:
+        session_bound = await conn.fetchval("SHOW statement_timeout")
+
+    locker = await asyncpg.connect(pg_dsn)
+    try:
+        await locker.execute("BEGIN")
+        await locker.execute(f'LOCK TABLE "{schema}".jobs IN ACCESS EXCLUSIVE MODE')
+
+        async with admin_client(app) as client:
+            page = await client.get(f"/jobs?{query}", headers={"Accept": "text/html"})
+            counted = await client.get(f"/jobs/count?{query}")
+
+        assert page.status_code == 503, page.text[:400]
+        assert page.headers["retry-after"] == "5"
+        assert "text/html" in page.headers["content-type"]
+        assert "The database query timed out" in page.text
+        assert counted.status_code == 503, counted.text[:400]
+        assert counted.headers["retry-after"] == "5"
+        assert counted.json() == {"detail": "postgres_timeout"}
+        assert (
+            await locker.fetchval(
+                "SELECT count(*) FROM pg_locks WHERE relation = $1::regclass "
+                "AND mode = 'AccessExclusiveLock' AND granted",
+                f'"{schema}".jobs',
+            )
+            == 1
+        ), (
+            "both responses arrived while the read was still blocked, so only their own bound ended them"
+        )
+    finally:
+        await locker.execute("ROLLBACK")
+        await locker.close()
+
+    async with pool.acquire() as conn:
+        assert await conn.fetchval("SHOW statement_timeout") == session_bound, (
+            "the transaction-local bound must not outlive the aborted read"
+        )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("extra_filters", "expected_count"),
+    [({}, 3), ({"search": _NO_MATCH_SEARCH}, 0)],
+    ids=["stalled", "zero-match-search"],
+)
+async def test_a_stalled_jobs_read_answers_each_surfaces_timeout_and_recovers(
+    extra_filters: dict[str, str],
+    expected_count: int,
+    pg_dsn: str,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A blocked read is cancelled by its own statement bound, so each surface
+    answers its own 503 instead of hanging, the pooled connection keeps no
+    session-wide bound, and the next request succeeds.
+
+    The zero-match `search` run drives the same stall through the unindexed
+    leading-wildcard ILIKE the capped count cannot stop early on: the
+    predicate that makes counting expensive is the one under test.
+    """
+    schema = module_pg_schema.schema_name
+    await _seed_counted_jobs(clean_pg_conn, schema, "live", 3)
+    app = admin_app(module_pg_pool, schema)
+    query = urlencode({"tab": "live", "actor": _COUNT_ACTOR, **extra_filters})
+
+    await _assert_stalled_jobs_surfaces_answer_timeouts(app, schema, pg_dsn, module_pg_pool, query)
+
+    async with admin_client(app) as client:
+        recovered = await client.get(f"/jobs/count?{query}")
+    assert recovered.status_code == 200, recovered.text
+    assert recovered.json() == {"count": expected_count, "capped": False}
+
+
+@pytest.mark.integration
+async def test_a_tiny_outer_deadline_answers_503_on_both_jobs_surfaces(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The aggregate deadline is a real bound, not a comment: with it expired
+    the page and the count route both answer 503 rather than reading on."""
+    schema = module_pg_schema.schema_name
+    await _seed_counted_jobs(clean_pg_conn, schema, "live", 3)
+    app = admin_app(module_pg_pool, schema)
+    monkeypatch.setattr(jobs_module, "PAGE_READ_DEADLINE_S", 0.0)
+    monkeypatch.setattr(jobs_module, "SINGLE_READ_DEADLINE_S", 0.0)
+
+    async with admin_client(app) as client:
+        page = await client.get("/jobs", headers={"Accept": "text/html"})
+        counted = await client.get("/jobs/count")
+
+    assert page.status_code == 503
+    assert page.headers["retry-after"] == "5"
+    assert "The database query timed out" in page.text
+    assert counted.status_code == 503
+    assert counted.json() == {"detail": "postgres_timeout"}
 
 
 async def test_jobs_list_queries_never_read_the_error_text(

@@ -12,8 +12,10 @@ Endpoints asserted (verified in ``src/taskq/web/admin/``):
   ``{schema}.jobs`` and falls back to ``{schema}.jobs_archive``, so it
   resolves whether or not the prune sweep archived the row. The template
   (templates/job_detail.html) renders the full job UUID and the actor name.
-- ``GET /admin/jobs/count?actor=...`` (jobs.py:412-435): JSON ``{"count": N}``
-  over the live ``jobs`` table; the default live tab spans all statuses
+- ``GET /admin/jobs/count?actor=...`` (jobs.py:412-435): JSON
+  ``{"count": N, "capped": false}`` over the live ``jobs`` table; the count
+  stops one row past its 1,000-row cap and reports the total as a lower bound
+  (``capped`` says which). The default live tab spans all statuses
   including ``succeeded`` (``_constants.py`` ``_ALL_STATUSES``). A completed
   job is not archived mid-test: ``prune_terminal_jobs`` only moves rows with
   ``finished_at < now() - retention`` (worker/_leader_shared.py:317-324) and
@@ -240,7 +242,7 @@ async def test_admin_ui_serves_real_job_data(
 
     count = await admin_server.get("/admin/jobs/count", params={"actor": "send_welcome_email"})
     assert count.status_code == 200
-    assert count.json() == {"count": 1}
+    assert count.json() == {"count": 1, "capped": False}
 
     async with httpx.AsyncClient(base_url=str(admin_server.base_url)) as anonymous:
         denied = await anonymous.get("/admin/jobs/count")

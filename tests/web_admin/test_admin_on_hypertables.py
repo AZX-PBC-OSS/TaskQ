@@ -1784,7 +1784,9 @@ async def test_jobs_count_endpoints_are_correct_on_hypertables(lab: _Lab) -> Non
         van = await _json(lab.vanilla.app, path)
         ht = await _json(lab.ht.app, path)
         _diff(f"count {path}", van, ht)
-        assert ht == {"count": expected}, f"count shape {path} is wrong on the hypertable"
+        assert ht == {"count": expected, "capped": False}, (
+            f"count shape {path} is wrong on the hypertable"
+        )
 
 
 # ── 5. The ops/sweep-side pages on the converted schema ──────────────────
@@ -2945,7 +2947,7 @@ async def test_archive_walk_carries_the_time_window_through_page_turns(lab: _Lab
                 await _json(lab.vanilla.app, count_path),
                 await _json(lab.ht.app, count_path),
             )
-            assert await _json(lab.ht.app, count_path) == {"count": len(van)}
+            assert await _json(lab.ht.app, count_path) == {"count": len(van), "capped": False}
     finally:
         await _cleanup_archive_rows(lab, [r.id for r in planted])
 
@@ -3123,7 +3125,9 @@ async def test_jobs_count_honors_error_class_and_refuses_unknown_params(lab: _La
         van = await _json(lab.vanilla.app, path)
         ht = await _json(lab.ht.app, path)
         _diff(f"count {path}", van, ht)
-        assert ht == {"count": expected}, f"count shape {path} is wrong on the hypertable"
+        assert ht == {"count": expected, "capped": False}, (
+            f"count shape {path} is wrong on the hypertable"
+        )
 
     # The fail-closed contract: an undeclared parameter (a mistyped
     # filter, or the table-only live toggle) is a clean 400 on both

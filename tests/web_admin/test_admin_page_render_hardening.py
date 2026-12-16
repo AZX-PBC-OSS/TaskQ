@@ -480,6 +480,7 @@ def test_jobs_config_island_carries_the_component_contract(
         "allStatuses",
         "totalRows",
         "totalCount",
+        "totalCountCapped",
     }
 
 

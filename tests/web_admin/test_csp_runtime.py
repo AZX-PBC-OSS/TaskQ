@@ -366,6 +366,34 @@ def test_the_jobs_tab_and_live_controls_work_under_the_no_codegen_ban(
     assert controls["liveInputWhilePaused"] == "off"
 
 
+def test_the_jobs_capped_total_resolves_to_the_servers_lower_bound(
+    strict_csp_admin_app: FastAPI,
+) -> None:
+    """A capped island makes the header's range a lower bound, not a figure.
+
+    The page binds the range as a CSP dot path, so the capped spelling has to
+    resolve through the real evaluator rather than an expression: this run boots
+    the component from an island whose total stopped at the server's cap. The
+    polite announcement's boot text and the swap and poll transitions are the
+    behavioural half, driven in ``test_admin_js_live_refresh.py``.
+    """
+    page = _served_url(strict_csp_admin_app, "/jobs")
+    config = json.loads(page.island("taskq-job-config"))
+    config["totalRows"] = 1
+    config["totalCount"] = 1000
+    config["totalCountCapped"] = True
+    payload = {
+        "statusClasses": page.island("taskq-status-classes"),
+        "jobConfig": json.dumps(config),
+        "directives": _directive_payload(page),
+    }
+
+    result = _report("alpine", json.dumps(payload))["result"]
+
+    assert result["directives"]["unresolved"] == []
+    assert result["page"]["rangeText"] == "1\u20131 of 1,000+"
+
+
 def test_the_status_combobox_selection_works_under_the_no_codegen_ban(
     strict_csp_admin_app: FastAPI,
 ) -> None:

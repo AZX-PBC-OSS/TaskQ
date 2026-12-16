@@ -169,7 +169,19 @@ tags. Sorting covers created time, start time, actor, queue, status, and
 attempt. Live results refresh by polling. With the live toggle on, the jobs
 list also opens an SSE stream on `/admin/sse/jobs`, which brings a refresh
 forward when a cancel event arrives. Polling remains the source of truth;
-terminal writes and dispatch do not notify that channel.
+terminal writes and dispatch do not notify that channel. A failed live poll
+(`401`, `403`, `503`, or a network failure) leaves the previous rows on screen
+and raises the page's `role="alert"` stale-data notice rather than letting stale
+rows read as live.
+
+The jobs page caps its filtered count at 1,000 rows (reading one extra row to
+detect overflow). At or below 1,000 matches, the header count is exact; above
+1,000, the header renders `1,000+` and carries `data-total` and
+`data-total-capped` on the table fragment so every swap and poll stays aligned
+without a separate count request. The page's row read and count read each run in
+their own `READ ONLY` transaction with a transaction-local `statement_timeout =
+'2000ms'` under one 6 s aggregate deadline; a timeout answers `503` with
+`Retry-After: 5`, and ordinary SQL errors stay `500`.
 
 `GET /admin/jobs/{job_id}` shows the job, its attempts, and its event log.
 Tracebacks are truncated at 2000 characters. An archived job loads from
@@ -222,7 +234,13 @@ degrades to no suggestions rather than failing the page. `GET
 with `statement_timeout = '2000ms'` inside a 2.5 s deadline, answering `503
 {"detail": "postgres_timeout"}` with `Retry-After: 5` on timeout.
 
-`GET /admin/jobs/count` returns the same total the jobs page header shows.
+`GET /admin/jobs/count` returns `{"count": <int>, "capped": <bool>}` for the same
+`tab` and filter parameters as `GET /admin/jobs`. At or below 1,000 matching
+rows, `count` is exact and `capped` is `false`; above 1,000, `count` is `1000`
+and `capped` is `true` (a lower bound rendered as `1,000+` on the page). The
+read runs in its own `READ ONLY` transaction with `statement_timeout = '2000ms'`
+inside a 2.5 s outer deadline, answering `503 {"detail": "postgres_timeout"}`
+with `Retry-After: 5` on timeout and `500` on ordinary SQL errors.
 
 ### Insights
 

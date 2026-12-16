@@ -81,8 +81,8 @@ class _ClockConn:
             # The queue-detail page's has-alive-worker probe: no workers
             # row exists in the scripted world.
             return False
-        if "SELECT COUNT(*)" in norm and ".jobs" in norm:
-            # The jobs pages' header count: an empty filtered set.
+        if "count(*) FROM (SELECT 1 FROM" in norm and ".jobs" in norm:
+            # The jobs pages' capped filtered total: an empty filtered set.
             return 0
         if "jobs_archive" in norm and "batch_id" in norm:
             # The batch drilldown's archived-member count: none.

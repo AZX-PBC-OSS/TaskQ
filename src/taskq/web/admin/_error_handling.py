@@ -867,7 +867,7 @@ def _is_machine_route(
     """Whether *request* targets one of the admin's own machine-readable routes.
 
     The API-ish routes the admin surface ships (the API and progress bridges,
-    the ``/jobs/count`` feed the header wires to, the SSE endpoints) always
+    the ``/jobs/count`` JSON count route, the SSE endpoints) always
     answer JSON - a script's error must stay machine-readable. The route is
     classified below the mount prefix, so a host prefix such as ``/api/admin``
     does not turn every page below it into a machine endpoint.

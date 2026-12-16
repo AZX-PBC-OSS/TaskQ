@@ -242,12 +242,12 @@ async def test_client_wired_admin_serves_the_assembled_host_from_real_services(
 
             empty = await client.get("/admin/jobs/count")
             assert empty.status_code == 200
-            assert empty.json() == {"count": 0}
+            assert empty.json() == {"count": 0, "capped": False}
 
             await tq.enqueue(_assembled_actor, _AssembledPayload(value=1))
             counted = await client.get("/admin/jobs/count")
             assert counted.status_code == 200
-            assert counted.json() == {"count": 1}, (
+            assert counted.json() == {"count": 1, "capped": False}, (
                 "the page's live pool must see the job the same client enqueued"
             )
 
@@ -746,7 +746,7 @@ async def test_host_render_pool_serves_reads_and_survives_a_client_rotation(
             await tq.enqueue(_assembled_actor, _AssembledPayload(value=1))
             counted = await client.get("/admin/jobs/count")
             assert counted.status_code == 200, counted.text[:200]
-            assert counted.json() == {"count": 2}, (
+            assert counted.json() == {"count": 2, "capped": False}, (
                 "the render pool must see the seeded job and the job the client enqueued"
             )
 

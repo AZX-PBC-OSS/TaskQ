@@ -84,6 +84,13 @@
                 // computed for exactly those rows, so no second count
                 // request exists to race or describe a different filter.
                 totalCount: cfg.totalCount || 0,
+                // Whether totalCount is a lower bound: the server stops
+                // counting at its cap and reports "1,000+" rather than a
+                // figure it did not measure. Seeded from the server render
+                // and re-read from every swapped fragment's
+                // data-total-capped (an absent attribute means an exact
+                // count).
+                totalCountCapped: cfg.totalCountCapped === true,
                 // The CURRENT page's row count, synced from the swapped
                 // table after every refresh (the range's upper bound).
                 pageRows: cfg.totalRows || 0,
@@ -109,8 +116,8 @@
                 // navigation supersedes a poll already in flight. A late
                 // poll must not restore older rows or an older total.
                 tableRequestSerial: 0,
-                // Set when a live poll is refused (401 without a same-origin
-                // redirect, or 403); cleared when a subsequent refresh lands.
+                // Set when a poll cannot install a fresh fragment; cleared
+                // when a subsequent refresh lands.
                 pollError: "",
                 eventSource: null,
                 pollTimer: null,
@@ -128,8 +135,7 @@
                     // early return on purpose - the archived page's region
                     // must carry the same initial range, and only an
                     // operator swap ever changes it.
-                    this.statusAnnouncement = "Showing 1\u2013" + this.pageRows
-                        + " of " + this.totalCount.toLocaleString() + " results";
+                    this.statusAnnouncement = "Showing " + this.rangeText + " results";
                     this.trackPagination();
                     this.trackTableSwaps();
                     if (this.tab !== "live") return;
@@ -139,9 +145,20 @@
                     if (this.liveOn) this.startLive();
                 },
 
+                // The header's total as the page spells it: an exact count,
+                // or the cap's lower bound. Both the visible range and the
+                // polite announcement read it, so the two cannot disagree
+                // about whether the number is a floor. The explicit locale
+                // matches the server's comma grouping under every browser locale.
+                get totalDisplay() {
+                    return this.totalCountCapped
+                        ? "1,000+"
+                        : this.totalCount.toLocaleString("en-US");
+                },
+
                 get rangeText() {
                     if (!this.totalCount) return "0";
-                    return "1\u2013" + this.pageRows + " of " + this.totalCount.toLocaleString();
+                    return "1\u2013" + this.pageRows + " of " + this.totalDisplay;
                 },
 
                 // The template's zero-argument views. The tagged
@@ -204,14 +221,18 @@
                 syncTotalFromContainer: function (container) {
                     // The swapped fragment carries the filtered total the
                     // server already computed for exactly those rows
-                    // (data-total). A fragment without the attribute (or an
-                    // unparsable value) keeps the last known total rather
-                    // than zeroing the header.
+                    // (data-total) and whether that number is a lower bound
+                    // (data-total-capped). A fragment without data-total (or
+                    // an unparsable value) keeps the last known total rather
+                    // than zeroing the header; an absent capped flag means
+                    // the total is exact.
                     if (!container) return;
                     var raw = container.getAttribute("data-total");
                     if (raw === null || raw === undefined) return;
                     var parsed = parseInt(raw, 10);
                     if (!isNaN(parsed) && parsed >= 0) this.totalCount = parsed;
+                    this.totalCountCapped =
+                        container.getAttribute("data-total-capped") === "true";
                 },
 
                 startLive: function () {
@@ -504,6 +525,20 @@
                                 self.pollError = "Live refresh refused (403): access denied. Displayed jobs may be stale.";
                                 return null;
                             }
+                            // A timed-out or unavailable read answers 503 with
+                            // the error page, which carries no table to swap:
+                            // without this the operator would read rows from
+                            // before the outage as if they were live.
+                            if (r.status === 503) {
+                                self.pollError = "Live refresh timed out (503): the database did not answer in time. Displayed jobs may be stale; the page retries on the next poll.";
+                                return null;
+                            }
+                            // Any other refusal or failure is surfaced for the
+                            // same reason: stale rows must never look live.
+                            if (r.status >= 400) {
+                                self.pollError = "Live refresh failed (" + r.status + "): displayed jobs may be stale. The page retries on the next poll.";
+                                return null;
+                            }
                             return r.text();
                         })
                         .then(function (html) {
@@ -531,7 +566,13 @@
                             self.syncPageRows();
                             self.syncTotalFromContainer(el);
                         })
-                        .catch(function () {});
+                        .catch(function () {
+                            // A poll that never reached the server leaves the
+                            // same stale rows a refused one would, so it is
+                            // surfaced rather than swallowed.
+                            if (requestSerial !== self.tableRequestSerial) return;
+                            self.pollError = "Live refresh failed: the admin server could not be reached. Displayed jobs may be stale; the page retries on the next poll.";
+                        });
                 },
 
                 destroy: function () {
