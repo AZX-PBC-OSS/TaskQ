@@ -1771,11 +1771,17 @@ class JobFilter:
 
     For ``cancel_where``, the ``limit``, ``cursor``, and ``order_by``
     fields are ignored, a bulk cancel is not paginated. It is still not
-    paginated in outcome, every matching row is cancelled, but the
-    write executes as internally bounded committed batches, so a
+    paginated in outcome: the write targets every eligible matching row,
+    but executes as internally bounded committed batches, so a
     mid-operation failure leaves partial progress rather than rolling
     back everything (re-running continues; already-cancelled rows are
-    skipped). Use :meth:`has_predicates` to check whether the filter has
+    skipped). Convergence across those batches is a bounded fixpoint:
+    the drain re-scans the match set for a bounded number of rounds
+    (currently at most three) to catch rows a concurrent re-pend moved
+    behind the scan cursor. Under sustained re-pends a residual may
+    remain after a normal return; re-probe or re-run when no eligible
+    matching row may remain (see :meth:`Backend.cancel_where`). Use
+    :meth:`has_predicates` to check whether the filter has
     at least one predicate before passing it to ``cancel_where``.
 
     Heads-up: ``unfinished=True`` means 'not yet finished', a superset of
@@ -3591,11 +3597,28 @@ class Backend(Protocol):
 
         The filter's ``limit``, ``cursor``, and ``order_by`` fields are
         ignored, this is a bulk write, not a paginated read. The write is
-        still not paginated in outcome, every cancellable matching row is
-        cancelled, but it executes as internally bounded committed batches,
+        still not paginated in outcome: it targets every cancellable matching
+        row, but executes as internally bounded committed batches,
         so a mid-operation failure leaves partial progress rather than
         rolling back everything (re-running continues; already-cancelled
         rows are skipped).
+
+        Convergence across those batches is a bounded fixpoint, not
+        absolute. The drain re-walks the match set for a bounded number
+        of rounds (currently at most three) so a matching row re-pended
+        mid-drain behind the scan cursor, by a snooze denial, a shutdown
+        interrupt, or a reclaim, is still picked up by a later round's
+        fresh scan. Under sustained concurrent re-pends the rounds can
+        end with a residual still matching the filter after a normal
+        return: the result counts what this call wrote, not what still
+        matches. To confirm that no eligible matching row remains,
+        re-probe it (for example with :meth:`list_cancel_candidates`).
+        To drain a residual, re-run this call until it reports nothing
+        affected; each re-run skips rows earlier calls already cancelled
+        or requested, so repeated calls converge once concurrent churn
+        subsides. A zero-affected result does not prove that the original
+        filter is empty: terminal rows, running rows with a cancel already
+        requested, and workflow-owned rows are outside the write set.
 
         *max_affected* caps the WRITE: at most that many rows are written by
         this call, and :attr:`BulkCancelResult.cap_reached` says whether the

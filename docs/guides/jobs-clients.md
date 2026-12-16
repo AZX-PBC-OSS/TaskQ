@@ -1179,8 +1179,8 @@ else:
 
 ## `cancel_where()`
 
-`cancel_where()` cancels every job matching a filter with set-based SQL, drained
-in bounded committed batches:
+`cancel_where()` targets every eligible job matching a filter with set-based SQL,
+drained in bounded committed batches:
 
 ```python no-exec - fragment, names bound by an earlier fence
 async def cancel_where(
@@ -1189,7 +1189,6 @@ async def cancel_where(
     reason: str | None = None,
     *,
     allow_empty_filter: bool = False,
-    max_affected: int | None = None,
 ) -> BulkCancelResult: ...
 ```
 
@@ -1201,7 +1200,7 @@ its next tick.
 - **An empty filter is refused** with `EmptyFilterError` unless
   `allow_empty_filter=True`, which prevents accidental full-table cancels.
 - **Filter fields used:** `queue`, `status`, `actor`, `identity_key`, `batch_id`,
-  `tags`, and `unfinished`. `limit`, `cursor`, and `order_by` are ignored,
+  `tags`, `created_before`, and `unfinished`. `limit`, `cursor`, and `order_by` are ignored,
   because a bulk cancel is not paginated.
 - **Snapshot boundary.** The drain re-runs its driving statement per batch under
   a fresh snapshot, so a job enqueued mid-drain can be picked up by a later
@@ -1210,6 +1209,17 @@ its next tick.
 - **Partial progress is durable.** A mid-operation failure leaves already
   committed batches cancelled, and a re-run continues where it stopped. Already
   cancelled rows are skipped.
+- **Convergence is bounded, not absolute.** The drain re-scans the match set
+  for a bounded number of rounds (currently at most three) so a job re-pended
+  mid-drain behind the scan cursor, by a snooze denial, a shutdown interrupt,
+  or a reclaim, is still caught. Under sustained concurrent re-pends a residual
+  can outlive the call: it returns normally, but a matching job may remain.
+  When no eligible matching job may remain, re-run `cancel_where()` until it
+  reports zero affected jobs. Each re-run skips jobs earlier calls already
+  cancelled or requested, so repeated calls converge once concurrent churn
+  subsides. Zero affected does not prove the original filter is empty:
+  terminal jobs, already-requested running jobs, and workflow-owned rows are
+  outside the write set.
 
 ```python no-exec - fragment, names bound by an earlier fence
 from taskq import JobFilter
@@ -1226,8 +1236,10 @@ print(
 
 `BulkCancelResult` carries `cancelled_directly`, `cancel_requested`,
 `cancelled_ids`, `cancel_requested_ids`, `cap_reached`, and the `total_affected`
-property. `cap_reached` is `True` when a `max_affected`-capped call wrote exactly
-`max_affected` jobs, so more matches may remain.
+property. `cap_reached` reports a `max_affected` cap, which only
+`Backend.cancel_where` accepts (see
+[Cancelling a cohort](ops.md#cancelling-a-cohort)); the client path is
+uncapped, so it is always `False` here.
 
 For very large match sets the drain makes progress batch by batch, so no single
 transaction holds locks on more than `event_writer_batch_size` rows. Cancel

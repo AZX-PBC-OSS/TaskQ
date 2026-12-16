@@ -552,9 +552,18 @@ to Postgres during a Redis outage. See [Rate limiting](rate-limiting.md).
 
 ### Cancelling a cohort
 
-`JobsClient.cancel_where` and `Backend.cancel_where` cancel every job matching
-a `JobFilter` in bounded committed batches. Pending and scheduled rows go
-terminal `cancelled`; running rows are asked to stop. `Backend.cancel_where`
+`JobsClient.cancel_where` and `Backend.cancel_where` target every eligible job
+matching a `JobFilter` in bounded committed batches. Pending and scheduled rows go
+terminal `cancelled`; running rows are asked to stop. Convergence across the
+batches is a bounded fixpoint, not absolute: the drain re-scans the match set
+for a bounded number of rounds (currently at most three) to catch rows
+re-pended mid-operation behind the scan cursor, and under sustained re-pends a
+residual may remain after a normal return. To drain a residual, re-run the
+cancel until it reports zero affected once concurrent churn subsides. To confirm
+that no eligible matching row remains, re-probe with
+`Backend.list_cancel_candidates`. Zero affected does not prove the original
+filter is empty: terminal rows, already-requested running rows, and
+workflow-owned rows are outside the write set. `Backend.cancel_where`
 accepts `max_affected`, and the admin bulk-cancel flow uses
 `TASKQ_ADMIN_BULK_CANCEL_MAX` after a review. Rehearse the filter first.
 Workflow nodes and `__flow__` roots are skipped; cancel a run with

@@ -58,10 +58,18 @@ result = await client.cancel_where(
 )
 ```
 
-`cancel_where()` cancels every job matching a `JobFilter` with set-based SQL drained in
-bounded committed batches. Pending and scheduled jobs go straight to `cancelled`;
+`cancel_where()` targets every eligible job matching a `JobFilter` with set-based SQL
+drained in bounded committed batches. Pending and scheduled jobs go straight to `cancelled`;
 running jobs get `cancel_phase=1`. It returns a `BulkCancelResult` with counts and
-affected ids. See [jobs-clients.md](jobs-clients.md#cancel_where).
+affected ids. Convergence across the batches is a bounded fixpoint, not absolute: the
+drain re-scans the match set for a bounded number of rounds (currently at most three)
+to catch jobs re-pended mid-drain behind the scan cursor, and under sustained
+concurrent re-pends a residual may remain after a normal return. When no eligible
+matching job may remain, re-run the call until it reports zero affected jobs.
+Re-runs skip jobs already cancelled or requested, so they converge once
+concurrent churn subsides. Zero affected does not prove the original filter is
+empty: terminal jobs, already-requested running jobs, and workflow-owned rows
+are outside the write set. See [jobs-clients.md](jobs-clients.md#cancel_where).
 
 ### Effect by prior status
 
