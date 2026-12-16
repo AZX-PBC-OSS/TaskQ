@@ -44,6 +44,7 @@ from . import StubConnection, StubRecord, _StubPool
 from ._fixtures import (
     QUEUE_DRAINING_BADGE_RE,
     admin_app,
+    admin_client,
     queue_cap_cell_markup,
     render_queues_page,
 )
@@ -739,6 +740,47 @@ def test_queue_overview_sql_caps_its_rows() -> None:
     )
 
 
+def test_queue_overview_runs_one_read_only_transaction_per_statement(
+    monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any], stub_pool: _StubPool
+) -> None:
+    """Every statement the overview runs gets its own READ ONLY transaction,
+    each preceded by a transaction-local 2 s statement_timeout: the reads are
+    never grouped into one long transaction, and no bound outlives its
+    statement on the pooled connection."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    stub_pool.scripts["SELECT queue, count(*) FILTER (WHERE status"] = [
+        StubRecord(
+            queue="default",
+            pending_count=1,
+            scheduled_count=0,
+            running_count=0,
+            failed_count=0,
+        )
+    ]
+    client = make_app()
+    response = client.get("/queues")  # pyright: ignore[reportUnknownVariableType, reportUnknownMemberType]
+
+    assert response.status_code == 200  # pyright: ignore[reportUnknownMemberType]
+    # One connection minted per checkout; the request's own is the last.
+    assert stub_pool.connections, "the overview must check out a connection"
+    connection = stub_pool.connections[-1]
+    # A rendered queue makes all seven reads run: overview, configured census,
+    # stored state, cap-slot occupancy, orphans, live workers, and stranded.
+    statements = 7
+    assert len(connection.transactions) == statements, (
+        "one READ ONLY transaction per statement, never one grouped "
+        "transaction over the whole read sequence"
+    )
+    assert all(transaction.readonly for transaction in connection.transactions)
+    assert [transaction.exits for transaction in connection.transactions] == [1] * statements
+    timeouts = [
+        args
+        for query, args in connection.executed_calls
+        if "set_config('statement_timeout'" in query
+    ]
+    assert timeouts == [("2000ms",)] * statements
+
+
 def test_queue_overview_page_uses_exactly_one_refresh_transport_per_mode(
     monkeypatch: pytest.MonkeyPatch, make_app: Callable[..., Any]
 ) -> None:
@@ -836,7 +878,10 @@ async def test_queue_overview_renders_truncation_notice_when_the_cap_bites(
         [(new_uuid(), f"queue-{i:03d}") for i in range(_QUEUE_ROW_CAP)],
     )
     html = await _render_queues_page(module_pg_pool, schema)
-    assert "Showing the" in html, "a capped overview must tell the operator the cap bit"
+    assert f"Showing the first {_QUEUE_ROW_CAP} queues" in html, (
+        "a capped overview must tell the operator the cap bit (the table "
+        "roll-up's own notice, not the orphan banner's)"
+    )
 
 
 async def test_queue_overview_no_truncation_notice_under_the_cap(
@@ -848,7 +893,7 @@ async def test_queue_overview_no_truncation_notice_under_the_cap(
     schema = module_pg_schema.schema_name
     await _seed_pending_job(clean_pg_conn, schema, queue="default")
     html = await _render_queues_page(module_pg_pool, schema)
-    assert "Showing the" not in html
+    assert "Showing the first" not in html
 
 
 # ── unknown filter params are refused, not silently dropped ───────────────
@@ -2140,3 +2185,220 @@ async def test_set_max_concurrent_per_key_post_rolls_back_when_the_audit_write_f
         assert await _stored_per_key_cap(clean_pg_conn, schema, "tenants") == 2, (
             "the budget change survived its failed audit transaction"
         )
+
+
+# ── Bounded reads: real-PostgreSQL regressions ───────────────────────
+#
+# Every /queues read now runs under the shared bounded-read contract (one
+# READ ONLY transaction per statement with a transaction-local 2 s
+# statement_timeout, one aggregate 6 s deadline), and the orphan banner
+# names at most 200 queues with a visible truncation notice. These
+# heavyweight regressions prove the bounds on a live database: a lock that
+# only a statement timeout can break, an aggregate deadline that fires at
+# the driver, and the 200/201 orphan boundary, seeded over real rows.
+
+
+def _orphan_notice() -> str:
+    """The orphan banner's truncation notice, as the template renders it."""
+    from taskq.web.admin.queues import _ORPHAN_QUEUES_LIMIT
+
+    return f"Showing the first {_ORPHAN_QUEUES_LIMIT} orphaned queues"
+
+
+def _orphan_banner_names(html: str) -> list[str]:
+    """The queue names the orphan warning banner lists, in display order."""
+    banner = re.search(r"<strong>Warning:</strong>(.*?)</div>", html, re.S)
+    assert banner is not None, "the page must render the orphan warning banner"
+    return re.findall(r"<em>([^<]+)</em>", banner.group(1))
+
+
+async def _seed_orphan_queues(conn: asyncpg.Connection, schema: str, count: int) -> list[str]:
+    """One pending job on each of *count* distinct queue labels, with no
+    worker anywhere in the schema, so every label is an orphan."""
+    names = [f"orphan-{i:03d}" for i in range(count)]
+    await conn.executemany(
+        f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, payload_schema_ver, max_attempts,
+                retry_kind, status, priority, attempt, metadata,
+                created_at, scheduled_at)
+            VALUES ($1, 'test_actor', $2, '{{}}'::jsonb, 1, 3, 'transient',
+                'pending', 0, 0, '{{}}'::jsonb, now(), now())""",
+        [(new_uuid(), name) for name in names],
+    )
+    return names
+
+
+@pytest.mark.integration
+async def test_a_lock_canceled_read_answers_503_and_leaves_no_bound_behind(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A lock only a statement timeout can break answers the 503 timeout
+    surface, and the pooled connection comes back with its session bound
+    intact so the next request reads normally.
+
+    A second session holds ``jobs`` under an ACCESS EXCLUSIVE lock, so the
+    overview's first read cannot complete while the request is in flight;
+    only the read's own transaction-local 2 s statement_timeout can end it.
+    A leaked bound (a session-wide ``SET`` instead of the transaction-local
+    one) would make every later request on that connection fail instead."""
+    schema = module_pg_schema.schema_name
+    await _seed_pending_job(clean_pg_conn, schema, queue="default")
+    # One physical session makes the post-timeout GUC check exact: a larger
+    # pool could answer it through a connection the request never used.
+    pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
+    try:
+        async with pool.acquire() as conn:
+            session_bound = await conn.fetchval("SHOW statement_timeout")
+
+        locker = await asyncpg.connect(module_pg_schema.pg_dsn)
+        try:
+            await locker.execute("BEGIN")
+            await locker.execute(f'LOCK TABLE "{schema}".jobs IN ACCESS EXCLUSIVE MODE')
+
+            with structlog.testing.capture_logs() as captured:
+                async with httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=admin_app(pool, schema)),
+                    base_url="http://test",
+                    headers={"accept": "text/html,application/xhtml+xml"},
+                ) as client:
+                    response = await client.get("/queues")
+
+            assert response.status_code == 503, (
+                "a stalled read must answer the timeout 503, not hang or render: "
+                f"{response.status_code}"
+            )
+            assert response.headers["retry-after"] == "5"
+            assert "The database query timed out" in response.text, (
+                "the direct HTML navigation must render the branded timeout page"
+            )
+            timeout_logs = [e for e in captured if e.get("event") == "admin-postgres-timeout"]
+            assert [e.get("error_type") for e in timeout_logs] == ["QueryCanceledError"], (
+                "the lock must be ended by Postgres's statement timeout, not the "
+                "application's later aggregate deadline"
+            )
+            assert not [e for e in captured if e.get("event") == "admin-read-timeout"]
+            granted = await locker.fetchval(
+                "SELECT count(*) FROM pg_locks WHERE relation = $1::regclass "
+                "AND mode = 'AccessExclusiveLock' AND granted",
+                f'"{schema}".jobs',
+            )
+            assert granted == 1, "the 503 arrived while the read was still blocked on the lock"
+        finally:
+            await locker.execute("ROLLBACK")
+            await locker.close()
+
+        async with pool.acquire() as conn:
+            assert await conn.fetchval("SHOW statement_timeout") == session_bound, (
+                "the canceled read must leave no session-wide statement_timeout "
+                "on the pooled connection"
+            )
+
+        html = await _render_queues_page(pool, schema)
+        assert "default" in html, "the next request must read normally after the lock clears"
+    finally:
+        await pool.close()
+
+
+@pytest.mark.integration
+async def test_an_outer_deadline_overrun_answers_503_and_the_next_request_recovers(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """An aggregate deadline that fires mid-read answers the 503 timeout
+    envelope, and the next request (deadline restored) reads normally.
+
+    A zero deadline can never be met, so every read it covers is canceled
+    at the first checkpoint: the page must fail as a timeout, never as a
+    half-rendered document or a different error class."""
+    schema = module_pg_schema.schema_name
+    await _seed_pending_job(clean_pg_conn, schema, queue="default")
+    import taskq.web.admin.queues as queues_module
+
+    original_deadline = queues_module.PAGE_READ_DEADLINE_S
+    monkeypatch.setattr(queues_module, "PAGE_READ_DEADLINE_S", 0.0)
+
+    with structlog.testing.capture_logs() as captured:
+        async with admin_client(admin_app(module_pg_pool, schema)) as client:
+            response = await client.get("/queues")
+    assert response.status_code == 503, (
+        f"an aggregate deadline overrun must answer 503: {response.status_code}"
+    )
+    assert response.headers["retry-after"] == "5"
+    assert response.json() == {"detail": "postgres_timeout"}, (
+        "the overrun must be classified as a timeout, not a connectivity outage"
+    )
+    deadline_logs = [e for e in captured if e.get("event") == "admin-read-timeout"]
+    assert len(deadline_logs) == 1
+    assert deadline_logs[0]["operation"] == "queues-overview"
+    assert deadline_logs[0]["deadline_s"] == 0.0
+    assert deadline_logs[0]["schema"] == schema
+
+    monkeypatch.setattr(queues_module, "PAGE_READ_DEADLINE_S", original_deadline)
+    html = await _render_queues_page(module_pg_pool, schema)
+    assert "default" in html, "the next request must read normally once the deadline is sane"
+
+
+@pytest.mark.integration
+async def test_an_htmx_poll_timeout_answers_the_503_timeout_boundary(
+    monkeypatch: pytest.MonkeyPatch,
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A poll tick whose reads overrun answers the shared 503 timeout
+    surface (chrome.js renders the visible degradation notice on it), so
+    a timed-out poll is never a 200 the operator reads as fresh."""
+    schema = module_pg_schema.schema_name
+    await _seed_pending_job(clean_pg_conn, schema, queue="default")
+    import taskq.web.admin.queues as queues_module
+
+    monkeypatch.setattr(queues_module, "PAGE_READ_DEADLINE_S", 0.0)
+    async with admin_client(admin_app(module_pg_pool, schema)) as client:
+        response = await client.get("/queues", headers={"HX-Request": "true"})
+
+    assert response.status_code == 503, (
+        f"a timed-out poll must answer the 503 boundary, not a stale 200: {response.status_code}"
+    )
+    assert response.headers["retry-after"] == "5"
+    assert "The database query timed out" in response.text
+
+
+@pytest.mark.integration
+async def test_orphan_banner_at_200_queues_lists_all_without_a_notice(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """At exactly the orphan cap every orphaned queue is named and no
+    truncation notice renders: the page must not cry wolf."""
+    schema = module_pg_schema.schema_name
+    names = await _seed_orphan_queues(clean_pg_conn, schema, 200)
+
+    html = await _render_queues_page(module_pg_pool, schema)
+
+    banner_names = _orphan_banner_names(html)
+    assert banner_names == sorted(names), "the banner must name every orphaned queue, in name order"
+    assert _orphan_notice() not in html, "200 orphans fit: no truncation notice"
+
+
+@pytest.mark.integration
+async def test_orphan_banner_at_201_queues_truncates_to_200_with_a_notice(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """One orphan past the cap: the banner names the first 200 in name
+    order and says so, never showing a partial list as complete."""
+    schema = module_pg_schema.schema_name
+    names = await _seed_orphan_queues(clean_pg_conn, schema, 201)
+
+    html = await _render_queues_page(module_pg_pool, schema)
+
+    banner_names = _orphan_banner_names(html)
+    assert banner_names == sorted(names)[:200], (
+        "the banner must name the first 200 orphans in name order, and only those"
+    )
+    assert _orphan_notice() in html, "a truncated orphan list must say it is truncated"

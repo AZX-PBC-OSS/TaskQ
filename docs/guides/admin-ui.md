@@ -133,6 +133,20 @@ sampler (`TASKQ_ADMIN_WORKER_LIVENESS_SECONDS`). The **Stranded** column counts
 the two routing reasons only: no actor config, or no live worker on the routing
 queue.
 
+The orphan warning banner names at most 200 queues with pending or scheduled
+work that no live worker subscribes to, sorted by name (reading one extra row
+to detect overflow). Above 200, it lists the first 200 and appends an explicit
+notice that more orphaned queues exist, so a partial list never reads as
+complete.
+
+All seven overview reads (queue roll-up, configured queues, stored queue state,
+cap-slot occupancy, orphaned queues, live workers, and stranded work) run on one
+connection checkout, each inside its own `READ ONLY` transaction with a
+transaction-local `statement_timeout = '2000ms'` under a 6 s aggregate deadline.
+A statement or aggregate overrun answers `503` with `Retry-After: 5` (the
+branded non-retrying timeout page on browser navigation, or the `role="alert"`
+stale-data notice on an htmx poll tick); ordinary SQL errors stay `500`.
+
 Queue writes:
 
 | Route | Effect |
