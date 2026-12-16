@@ -7,6 +7,7 @@ downstream modules (schedule CRUD, cron loop, admin ops).
 """
 
 import asyncio
+import contextlib
 import functools
 import importlib
 import inspect
@@ -23,6 +24,7 @@ from zoneinfo import ZoneInfo
 from pydantic import BaseModel
 
 from taskq._json import check_no_nul_str, loads
+from taskq._reaper import reap_cancelled_child
 from taskq._validation import validate_actor_payload
 from taskq.actor import ActorRef
 from taskq.backend._protocol import (
@@ -346,18 +348,23 @@ class _DaemonFactoryExecutor(Executor):
             if item is None:
                 return
             future, work = item
-            if not future.set_running_or_notify_cancel():
-                # The waiter gave up while this call was still queued (its
-                # deadline cut it, or it was cancelled). Run nothing: a call
-                # nobody waits for must never enter user code, and must never
-                # occupy a thread a waiting call could have had.
-                continue
+            result: object = None
             try:
-                result = work()
-            except BaseException as exc:  # Why: attached to the future, never re-raised, so the worker survives a factory's SystemExit.
-                future.set_exception(exc)
-            else:
-                future.set_result(result)
+                if not future.set_running_or_notify_cancel():
+                    # The waiter gave up while this call was still queued (its
+                    # deadline cut it, or it was cancelled). Run nothing: a call
+                    # nobody waits for must never enter user code, and must never
+                    # occupy a thread a waiting call could have had.
+                    continue
+                try:
+                    result = work()
+                except BaseException as exc:  # Why: attached to the future, never re-raised, so the worker survives a factory's SystemExit.
+                    future.set_exception(exc)
+                else:
+                    future.set_result(result)
+            finally:
+                # Do not carry the last call or its result into a blocking queue wait.
+                del future, work, item, result
 
     def _next_work_item(self) -> _WorkItem | None:
         """The next queued call, or None once this generation is retired.
@@ -401,7 +408,7 @@ class _FactoryCall:
 _factory_pool: _DaemonFactoryExecutor | None = None
 _factory_pool_generations = 0
 _factory_pool_lock = threading.Lock()
-"""Guards the live generation, its replacement, and both call registries.
+"""Guards the live generation, its replacement, and the call registries.
 
 The payload-factory pool is process-global: the cron tick and the admin
 "run now" action share it, so a hung factory can only ever hold one
@@ -410,6 +417,9 @@ under this lock. The executor's own lock is a leaf taken only for its queue
 admission and never held while this one is acquired elsewhere, so the two
 cannot deadlock.
 """
+
+_live_factory_calls: set[_FactoryCall] = set()
+"""Admitted calls until their future completes, whether queued or running."""
 
 _running_factory_calls: set[_FactoryCall] = set()
 """Calls holding a factory thread right now, parked ones included."""
@@ -445,6 +455,28 @@ def _abandoned_call_count(pool: _DaemonFactoryExecutor | None = None) -> int:
     """Calls parked on an abandoned thread of *pool*, or of the whole process
     when *pool* is None. Caller holds ``_factory_pool_lock``."""
     return sum(1 for call in _abandoned_factory_calls if pool is None or call.pool is pool)
+
+
+def _potential_factory_thread_count(extra_pool: _DaemonFactoryExecutor | None = None) -> int:
+    """Threads that live calls can occupy, including one call to *extra_pool*.
+
+    A generation can run at most four calls, but its queued live calls can
+    replace completed ones and become residue later. Charging min(live, four)
+    per generation therefore bounds future occupancy without bounding the
+    queue itself. Caller holds ``_factory_pool_lock``.
+    """
+    by_pool: dict[_DaemonFactoryExecutor, int] = {}
+    for call in _live_factory_calls:
+        by_pool[call.pool] = by_pool.get(call.pool, 0) + 1
+    if extra_pool is not None:
+        by_pool[extra_pool] = by_pool.get(extra_pool, 0) + 1
+    return sum(min(count, _FACTORY_POOL_SIZE) for count in by_pool.values())
+
+
+def _finish_factory_call(call: _FactoryCall, _future: Future[Any]) -> None:
+    """Release the call's process-wide occupancy allowance when it settles."""
+    with _factory_pool_lock:
+        _live_factory_calls.discard(call)
 
 
 def _run_factory_call(call: _FactoryCall, factory: Callable[[], Any]) -> Any:
@@ -492,10 +524,10 @@ def _submit_factory_call(
             refusal recorded against the schedule.
 
     Raises:
-        RuntimeError: the live generation's queue is full, or the process is
-            already at :data:`_FACTORY_POOL_RESIDUE_LIMIT` abandoned calls
-            and so cannot afford another generation. Either way the factory
-            never ran.
+        RuntimeError: the live generation's queue is full, or admitting the
+            call could let live and abandoned calls exceed
+            :data:`_FACTORY_POOL_RESIDUE_LIMIT` factory threads. Either way the
+            factory never ran.
     """
     retired: _DaemonFactoryExecutor | None = None
     retired_occupied = 0
@@ -508,14 +540,16 @@ def _submit_factory_call(
             pool = _factory_pool = _new_factory_pool()
         elif _abandoned_call_count(pool) >= _FACTORY_POOL_SIZE:
             # Every thread of the live generation is parked on work nobody
-            # waits for, so it can never serve new work.
-            abandoned_total = _abandoned_call_count()
-            if abandoned_total + _FACTORY_POOL_SIZE > _FACTORY_POOL_RESIDUE_LIMIT:
+            # waits for, so it can never serve new work. A replacement adds
+            # one potential thread; live calls in older generations count too,
+            # because their waiters can abandon them after this swap.
+            potential = _potential_factory_thread_count() + 1
+            if potential > _FACTORY_POOL_RESIDUE_LIMIT:
                 raise RuntimeError(
-                    f"cron payload factory {name!r} was not started: {abandoned_total} "
-                    f"of the {_FACTORY_POOL_RESIDUE_LIMIT} factory threads this "
-                    "process may abandon are parked in factories that never "
-                    "returned, so the pool residue ceiling refused a "
+                    f"cron payload factory {name!r} was not started: "
+                    f"{potential - 1} of the {_FACTORY_POOL_RESIDUE_LIMIT} "
+                    "factory-thread slots are already occupied or reserved by "
+                    "live calls, so the pool residue ceiling refused a "
                     "replacement generation"
                 )
             retired = pool
@@ -525,8 +559,18 @@ def _submit_factory_call(
             # Non-blocking close, inside the swap: a parked factory thread
             # cannot be joined, and the idle ones exit on the retire sentinels.
             retired.shutdown(wait=False)
+        potential = _potential_factory_thread_count(pool)
+        if potential > _FACTORY_POOL_RESIDUE_LIMIT:
+            raise RuntimeError(
+                f"cron payload factory {name!r} was not started: admitting it "
+                f"would reserve {potential} of the {_FACTORY_POOL_RESIDUE_LIMIT} "
+                "factory threads this process may abandon, so the pool residue "
+                "ceiling refused the call"
+            )
         call = _FactoryCall(pool)
         future = pool.submit(_run_factory_call, call, factory)
+        _live_factory_calls.add(call)
+        future.add_done_callback(functools.partial(_finish_factory_call, call))
     if retired is not None:
         _log.warning(
             "cron-factory-pool-saturated-retired",
@@ -557,32 +601,47 @@ def _loop_clock() -> float:
     return asyncio.get_running_loop().time()
 
 
-def _close_unawaited(result: object) -> None:
-    """Close *result* if it is a coroutine nobody will ever await.
+def _reclaim_unawaited(result: object) -> None:
+    """Take back a factory result nobody will ever await.
 
     A sync factory may return a coroutine (the published contract), and the
-    caller can leave before it arrives. An unawaited coroutine holds its frame
+    caller can leave before it arrives.  An unawaited coroutine holds its frame
     and makes Python report ``coroutine ... was never awaited`` against a
     factory that only did what its contract allows, so it is closed the moment
     it is known to be orphaned.  Closing an unstarted coroutine throws
     ``GeneratorExit`` into it and touches no event loop, so this is safe from
     the worker thread that completes an abandoned call.
+
+    A Task or Future result owns work that is already running on a loop:
+    dropping it would leave that work alive behind the timeout or
+    cancellation the waiter already received, outside the one budget the
+    factory was granted.  It is therefore cancelled on the loop that owns
+    it, because ``Future.cancel`` is not thread-safe and this runs on the
+    worker thread.  A result whose owning loop is already closed can be
+    scheduled nowhere, and its loop's pending tasks die with that loop, so
+    the reclaim is complete either way.
     """
     if inspect.iscoroutine(result):
         result.close()
+    elif isinstance(result, asyncio.Future):
+        # The owning loop being closed is not an error to surface: nothing
+        # can be scheduled on it, and its pending tasks already die with it.
+        with contextlib.suppress(RuntimeError):
+            result.get_loop().call_soon_threadsafe(result.cancel)
 
 
-def _close_abandoned_awaitable(future: Future[object]) -> None:
+def _reclaim_abandoned_result(future: Future[object]) -> None:
     """Done-callback for a payload-factory call whose waiter already left.
 
     The call keeps running on its worker thread after the deadline cut its
-    waiter, and it may still return a coroutine nothing will attend to; this
-    closes that coroutine as it arrives instead of retaining its frame until
-    the garbage collector reaches the abandoned future.
+    waiter, and it may still return a coroutine nothing will attend to or a
+    Task nobody will wait for; this reclaims that result as it arrives
+    instead of leaving it running (or retaining its frame) until the garbage
+    collector reaches the abandoned future.
     """
     if future.cancelled() or future.exception() is not None:
         return
-    _close_unawaited(future.result())
+    _reclaim_unawaited(future.result())
 
 
 async def _await_factory_bounded(
@@ -611,13 +670,29 @@ async def _await_factory_bounded(
     reason keeps that reason, "pool exhausted" is the diagnosis, "hung for
     5s" would be a lie.  The type stays ``TimeoutError`` so every
     classification and catch site downstream is unchanged.
+
+    An exhausted budget refuses to await the factory's result, so that
+    result is reclaimed instead of dropped: a returned coroutine is closed,
+    and a returned Task or Future is cancelled with its cancellation
+    awaited to land, the same settling ``asyncio.wait_for`` would have
+    done, so no factory work outlives the grant that just ran out.
     """
     remaining = deadline_at - _loop_clock()
     if remaining <= 0:
-        # The earlier phase spent the budget. Nothing may be awaited now, so
-        # close the coroutine the factory just returned before raising, or
-        # Python reports it as never awaited.
-        _close_unawaited(work)
+        # The earlier phase spent the budget, so nothing may be awaited now:
+        # a returned coroutine is closed (or Python reports it as never
+        # awaited), and a returned Task or Future is cancelled with the
+        # cancellation awaited to land, so no work outlives the grant.
+        if isinstance(work, asyncio.Future):
+            work.cancel()
+            # A result that already failed on its own is discarded (the await
+            # also retrieves it, so it is never reported as an unretrieved
+            # exception): the spent budget is the diagnosis this branch
+            # exists to raise.
+            with contextlib.suppress(Exception):
+                await reap_cancelled_child(work)
+        else:
+            _reclaim_unawaited(work)
         raise TimeoutError(
             f"cron payload factory {payload_factory!r} timed out after {budget_s:g}s: "
             "its whole budget was spent before this phase could run"
@@ -653,7 +728,11 @@ async def resolve_payload(
     caller's whole-tick deadline alike) while the tick holds the cron
     advisory lock.  A factory that RETURNS an awaitable keeps loop
     affinity: the awaitable is awaited back on the loop under the SAME
-    per-factory deadline, not a second one.  ``BaseModel`` results are
+    per-factory deadline, not a second one, and when the budget is
+    exhausted or the waiter leaves before that await finishes, the result
+    is reclaimed rather than dropped: a returned coroutine is closed, and a
+    returned Task or Future is cancelled on the loop that owns it, so no
+    factory work outlives the grant.  ``BaseModel`` results are
     converted via ``.model_dump(mode="json")``, the same JSON-safe
     projection :meth:`~taskq.client.JobsClient.enqueue` stores, so a
     ``Decimal``, an enum, or a custom serialiser round-trips through the job
@@ -676,9 +755,8 @@ async def resolve_payload(
             returned; the message names the factory and the budget.
         ImportError / AttributeError: propagated from :func:`_resolve_factory`.
         RuntimeError: the factory pool refused the call without running it:
-            every thread is stranded on factories that never returned and
-            the process-wide residue ceiling is reached, or the pool's queue
-            is full.
+            its queue is full, or admitting the call would let live and
+            abandoned calls exceed the process-wide residue ceiling.
     """
     if payload_factory is not None:
         factory = _resolve_factory(payload_factory)
@@ -713,6 +791,10 @@ async def resolve_payload(
             except SystemExit as exc:
                 raise SystemExitCarrierError(exc, source="cron payload factory") from exc
             except (Exception, asyncio.CancelledError):
+                # Cancel the original future synchronously: cancellation of the
+                # asyncio wrapper reaches it only through a later loop callback,
+                # which can let a newly freed worker start the abandoned call.
+                future.cancel()
                 # The waiter is leaving (the per-factory deadline cut the
                 # call, the caller's own deadline cancelled it, or the
                 # factory raised). A call already parked on a thread, a
@@ -728,7 +810,7 @@ async def resolve_payload(
                         _abandoned_factory_calls.add(call)
                 # The call keeps running after this waiter leaves, and a sync
                 # factory may still return an awaitable nobody will await.
-                future.add_done_callback(_close_abandoned_awaitable)
+                future.add_done_callback(_reclaim_abandoned_result)
                 raise
         if inspect.isawaitable(result):
             # An awaitable-returning factory keeps loop affinity: its body

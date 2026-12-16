@@ -798,11 +798,11 @@ class WorkflowApp:
             policy terms and the one-name law. Returns the resolved
             run_reservations declaration (the term the compile consumes)."""
             # The placement's declaration-site guard: the placement
-            # names a real actor and a real queue — a non-str (or empty)
+            # names a real actor and a real queue; a non-str (or empty)
             # value is the refused declaration, never a silent anything.
             for field_name, value in (("actor", actor), ("queue", queue)):
                 if value is not None and (
-                    not isinstance(value, str) or not value.strip()  # pyright: ignore[reportUnnecessaryIsInstance] — runtime guard against callers that bypass the type checker.
+                    not isinstance(value, str) or not value.strip()  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker.
                 ):
                     raise ValueError(
                         f"the workflow {workflow_name!r}'s {field_name}= must be a "

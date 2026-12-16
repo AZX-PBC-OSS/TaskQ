@@ -16,7 +16,7 @@ by path and pins the operator-visible count for each:
    cannot re-emit;
 3. leader failover mid-tick — the old leader's rollback reports nothing,
    the new leader's committed re-fire counts once;
-4. budget deferral, committed or rolled back — no skip count while the owed
+4. budget deferral, committed or rolled back: no skip count while the owed
    slots remain owed; the later committed fire counts them once;
 5. the auto-disable boundary — a failing schedule's strikes count
    NOTHING (its UPDATE never advances ``next_fire_at``, the slots are

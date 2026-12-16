@@ -733,8 +733,8 @@ class CtxSpawnOps(_SpawnHost):
         ``child_app.workflow`` decorated (the typed spelling: a helper taking
         a ``WorkflowSymbol`` cannot pass a same-named child by accident). A
         decorated symbol resolves to the name it registered under; anything
-        else that is not a workflow symbol is refused as unregistered before
-        any row is read or written.
+        else that is not a workflow symbol is refused as
+        ``SpawnTargetNotAWorkflowError`` before any row is read or written.
 
         ``result=`` is the child's typed result contract (type[BaseModel])
         — the join's hold schema is rendered from it and ``ChildOk.result``
@@ -827,7 +827,7 @@ class CtxSpawnOps(_SpawnHost):
                 compiled_obj = get_compiled_workflow(workflow_name)
             except KeyError:
                 raise ChildWorkflowUnknownError(
-                    f"workflow {_display_spawn_name(workflow_name)} is not registered — the spawn "
+                    f"workflow {_display_spawn_name(workflow_name)} is not registered: the spawn "
                     "resolves the child from the compile registry (the registration door: "
                     "app.get(name); the definitions must be imported in THIS process)"
                 ) from None

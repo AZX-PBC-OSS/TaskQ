@@ -21,6 +21,7 @@ property test - compute_next_fire_after always returns a datetime
 
 import asyncio
 import contextlib
+import gc
 import importlib
 import inspect
 import os
@@ -28,6 +29,7 @@ import subprocess
 import sys
 import textwrap
 import threading
+import weakref
 from collections.abc import Awaitable, Callable, Coroutine, Iterator
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime
@@ -800,6 +802,9 @@ class _TwoPhaseFactoryState:
         self.clock = _SteppableClock(0.0)
         self.call_phase_spend = 0.0
         self.awaitable: Coroutine[Any, Any, object] | None = None
+        # Why Future[Any]: the tests publish running Tasks here, and Future's
+        # type parameter is invariant, so Future[object] would refuse them.
+        self.task: asyncio.Future[Any] | None = None
         self.second_phase_ran = False
 
 
@@ -842,6 +847,34 @@ def _two_phase_slow_call_factory() -> Awaitable[_InvoicePayload]:  # pyright: ig
     return coroutine
 
 
+def _two_phase_task_factory() -> asyncio.Future[object]:  # pyright: ignore[reportUnusedFunction]  # Why: resolved at runtime via its dotted path (payload_factory), never imported; pyright cannot see the string reference.
+    """Sync factory that spends ``call_phase_spend`` and returns a running Task.
+
+    The Task is loop work that already exists when the resolve reads it, so an
+    exhausted budget cannot merely decline to await it: whatever cuts the wait
+    owns the duty to stop the body the factory set running.
+    """
+    _two_phase_state.clock.advance(_two_phase_state.call_phase_spend)
+    task = _two_phase_state.task
+    assert task is not None, "the test must publish the Task before the resolve"
+    return task
+
+
+def _two_phase_slow_call_task_factory() -> asyncio.Future[object]:  # pyright: ignore[reportUnusedFunction]  # Why: resolved at runtime via its dotted path (payload_factory), never imported; pyright cannot see the string reference.
+    """Sync factory whose CALL phase outlives its waiter and then returns a Task.
+
+    Blocked on the test's release event rather than a sleep, so the waiter is
+    gone before the Task arrives: the reclaim that runs on the worker thread
+    must stop it through the Task's own loop.  The wait is bounded so a failing
+    test cannot park this pool thread for the process's life.
+    """
+    _two_phase_call_started.set()
+    _two_phase_call_release.wait(timeout=10.0)
+    task = _two_phase_state.task
+    assert task is not None, "the test must publish the Task before the resolve"
+    return task
+
+
 def _arm_two_phase_factory(monkeypatch: pytest.MonkeyPatch, *, spend_s: float) -> None:
     """Point the factories at a fresh steppable clock and reset their state."""
     clock = _SteppableClock(100.0)
@@ -852,6 +885,7 @@ def _arm_two_phase_factory(monkeypatch: pytest.MonkeyPatch, *, spend_s: float) -
     _two_phase_state.clock = clock
     _two_phase_state.call_phase_spend = spend_s
     _two_phase_state.awaitable = None
+    _two_phase_state.task = None
     _two_phase_state.second_phase_ran = False
     _two_phase_call_release.clear()
     _two_phase_call_started.clear()
@@ -921,13 +955,25 @@ async def test_a_coroutine_arriving_after_its_waiter_left_is_closed(
     eventually reports it as never awaited.
     """
     _arm_two_phase_factory(monkeypatch, spend_s=0.0)
-
+    resolution = asyncio.create_task(
+        resolve_payload(f"{__name__}._two_phase_slow_call_factory", {}, timeout_s=0.05)
+    )
     try:
+        # The factory's start is observed before its cut is consumed: under
+        # load a queued call can take longer than its own 0.05s budget to be
+        # claimed, and the abandoned branch then cancels it unstarted, so the
+        # awaitable this test exists to reclaim would never arrive.
+        await wait_for_condition(
+            _two_phase_call_started.is_set,
+            description="the synchronous factory to start before its waiter is cut",
+        )
         with pytest.raises(TimeoutError, match=r"timed out after 0\.05s"):
-            await resolve_payload(f"{__name__}._two_phase_slow_call_factory", {}, timeout_s=0.05)
+            await resolution
     finally:
         # Do not strand the factory thread when the timeout assertion fails.
         _two_phase_call_release.set()
+        resolution.cancel()
+        await asyncio.gather(resolution, return_exceptions=True)
     # The awaitable it returns arrives with nobody to await it.
 
     async def _awaitable_closed() -> bool:
@@ -983,6 +1029,146 @@ async def test_cancelling_the_waiter_closes_an_awaitable_returned_afterwards(
         _two_phase_call_release.set()
         resolution.cancel()
         await asyncio.gather(resolution, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_an_exhausted_budget_cancels_a_returned_task(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A budget spent in the call phase cancels the Task the factory returns.
+
+    The coroutine sibling of this test is closed without ever being started; a
+    Task differs in exactly one way: its body is already running on the loop,
+    so declining to await it leaves that body alive behind the ``TimeoutError``
+    the schedule records.  The refuse-to-await branch therefore cancels the
+    Task and lets that cancellation land before raising, the same ownership
+    the ``asyncio.wait_for`` one line below it would have exercised.
+    """
+    _arm_two_phase_factory(monkeypatch, spend_s=1.5)
+    task = asyncio.create_task(asyncio.sleep(60))
+    _two_phase_state.task = task
+    try:
+        with pytest.raises(
+            TimeoutError, match=r"timed out after 1s: its whole budget was spent"
+        ) as exc_info:
+            await resolve_payload(f"{__name__}._two_phase_task_factory", {}, timeout_s=1.0)
+
+        assert f"{__name__}._two_phase_task_factory" in str(exc_info.value)
+        assert task.cancelled(), (
+            "the caller received its TimeoutError while the factory's Task kept "
+            "running: work the budget never covered outlived the refusal"
+        )
+    finally:
+        # Never strand the 60s sleeper, whatever the assertion above says.
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_cancelling_the_waiter_cancels_a_task_returned_afterwards(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Outer-scope cancellation also reclaims a late Task result.
+
+    The abandoned call finishes on its worker thread after the waiter is gone,
+    and a Task it hands back keeps running on the loop unless something stops
+    it there.  The reclaim runs on that worker thread, so the cancellation it
+    owes must be scheduled on the Task's own loop: ``Future.cancel`` is not
+    thread-safe to call from the executor thread that completed the call.
+    """
+    _arm_two_phase_factory(monkeypatch, spend_s=0.0)
+    task = asyncio.create_task(asyncio.sleep(60))
+    _two_phase_state.task = task
+    resolution = asyncio.create_task(
+        resolve_payload(f"{__name__}._two_phase_slow_call_task_factory", {}, timeout_s=30.0)
+    )
+    try:
+        await wait_for_condition(
+            _two_phase_call_started.is_set,
+            description="the synchronous factory to start before its waiter is cancelled",
+        )
+        resolution.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await resolution
+
+        _two_phase_call_release.set()
+
+        await wait_for_condition(
+            task.cancelled,
+            description="the Task returned by the abandoned call to be cancelled",
+        )
+    finally:
+        _two_phase_call_release.set()
+        resolution.cancel()
+        await asyncio.gather(resolution, return_exceptions=True)
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_a_failed_future_returned_after_its_waiter_left_is_reaped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Release a late failed Future without an asyncio exception report.
+
+    An idle worker must not retain the completed call's result. Once the
+    factory's waiter is gone, cancellation owns the failure and the last
+    reference can disappear without asyncio reporting it as unretrieved.
+    """
+    _arm_two_phase_factory(monkeypatch, spend_s=0.0)
+    loop = asyncio.get_running_loop()
+    failed = asyncio.Future[object]()
+    failed.set_exception(RuntimeError("late factory failure"))
+    failed_ref = weakref.ref(failed)
+    failed_id = id(failed)
+    _two_phase_state.task = failed
+    reclaimed = asyncio.Event()
+    reports: list[object] = []
+    previous_handler = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _loop, context: reports.append(context.get("message")))
+
+    cron_module = importlib.import_module("taskq.cron")
+    real_reclaim = cron_module._reclaim_unawaited
+
+    def observe_reclaim(result: object) -> None:
+        real_reclaim(result)
+        if id(result) == failed_id:
+            # The real reclaim schedules cancellation first. This second
+            # callback therefore proves the cancellation attempt has run.
+            loop.call_soon_threadsafe(reclaimed.set)
+
+    monkeypatch.setattr(cron_module, "_reclaim_unawaited", observe_reclaim)
+    resolution = asyncio.create_task(
+        resolve_payload(f"{__name__}._two_phase_slow_call_task_factory", {}, timeout_s=30.0)
+    )
+    try:
+        await wait_for_condition(
+            _two_phase_call_started.is_set,
+            description="the synchronous factory to start before its waiter is cancelled",
+        )
+        resolution.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await resolution
+        _two_phase_call_release.set()
+        await asyncio.wait_for(reclaimed.wait(), timeout=5.0)
+
+        _two_phase_state.task = None
+        del failed
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(previous_handler)
+        _two_phase_call_release.set()
+        resolution.cancel()
+        await asyncio.gather(resolution, return_exceptions=True)
+        remaining = failed_ref()
+        if remaining is not None:
+            remaining.cancel()
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                remaining.exception()
+
+    assert failed_ref() is None, "the idle worker retained the completed call's result"
+    assert "Future exception was never retrieved" not in reports, reports
 
 
 # ── register_cron adds to registry; get_registered_crons returns it ──
@@ -1705,14 +1891,15 @@ async def testresolve_payload_hung_factories_never_strand_actor_pool_threads() -
     default_executor = loop._default_executor  # type: ignore[attr-defined]  # Why: no public accessor; this is exactly what to_thread submits to.
 
     dotted = f"{_hung_sync_factory.__module__}.{_hung_sync_factory.__qualname__}"
+    probes = [asyncio.create_task(resolve_payload(dotted, {}, timeout_s=30.0)) for _ in range(3)]
     try:
-        for _ in range(3):
-            with pytest.raises(TimeoutError):
-                await resolve_payload(dotted, {}, timeout_s=0.05)
-
-        assert len(_HUNG_PARKED_THREADS) == 3, (
-            "vacuous run: the factory never reached a thread, so nothing here "
-            f"says which pool it stranded; saw {_HUNG_PARKED_THREADS}"
+        # Concurrent probes with the parks observed directly: a 0.05s cut
+        # races the worker's claim of a queued call, and the abandoned
+        # branch then cancels it so the factory never runs - a lazily
+        # started pool thread can boot slower than such a cut.
+        await wait_for_condition(
+            lambda: len(_HUNG_PARKED_THREADS) == 3,
+            description="every hung factory to reach a thread before the pool is judged",
         )
         default_threads = set(default_executor._threads)  # type: ignore[attr-defined]  # Why: no public accessor for a pool's worker threads.
         stranded_from_actor_pool = [t for t in _HUNG_PARKED_THREADS if t in default_threads]
@@ -1724,6 +1911,9 @@ async def testresolve_payload_hung_factories_never_strand_actor_pool_threads() -
             "unrelated work until the pool is exhausted"
         )
     finally:
+        for probe in probes:
+            probe.cancel()
+        await asyncio.gather(*probes, return_exceptions=True)
         await _release_hung_factories()
 
 
@@ -1749,15 +1939,27 @@ async def testresolve_payload_healthy_factory_survives_a_saturated_cron_pool() -
     _HUNG_FACTORY_RELEASE.clear()
     _HUNG_PARKED_THREADS.clear()
     dotted = f"{_hung_sync_factory.__module__}.{_hung_sync_factory.__qualname__}"
+    pool_size = _FACTORY_POOL_SIZE
+    probes = [
+        asyncio.create_task(resolve_payload(dotted, {}, timeout_s=30.0)) for _ in range(pool_size)
+    ]
     try:
         # Saturate the dedicated cron factory pool with _FACTORY_POOL_SIZE
-        # hung calls -- each one permanently strands its worker thread.
-        pool_size = _FACTORY_POOL_SIZE
-        for _ in range(pool_size):
-            with pytest.raises(TimeoutError):
-                await resolve_payload(dotted, {}, timeout_s=0.05)
-        assert len(_HUNG_PARKED_THREADS) == pool_size
+        # hung calls: each parks its worker thread until released. The
+        # probes run concurrently with the parks observed directly, because
+        # a 0.05s cut races the worker's claim of a queued call and the
+        # abandoned branch then cancels it before the factory ever runs.
+        await wait_for_condition(
+            lambda: len(_HUNG_PARKED_THREADS) == pool_size,
+            description="every hung factory to strand its own pool thread",
+        )
         retired_generation_threads = list(_HUNG_PARKED_THREADS)
+        # The waiters leave (cancelled here rather than by a deadline): the
+        # parked calls are now abandoned residue, the shape retirement
+        # exists to recognize.
+        for probe in probes:
+            probe.cancel()
+        await asyncio.gather(*probes, return_exceptions=True)
 
         # A completely healthy, instantaneous factory must now resolve -
         # the saturated pool was retired instead of queueing this call
@@ -1786,6 +1988,10 @@ async def testresolve_payload_healthy_factory_survives_a_saturated_cron_pool() -
         )
         assert retired[0]["abandoned"] == pool_size
     finally:
+        for probe in probes:
+            if not probe.done():
+                probe.cancel()
+        await asyncio.gather(*probes, return_exceptions=True)
         await _release_hung_factories()
 
     # The retired generation's threads leave as soon as their factories
@@ -1941,6 +2147,48 @@ def test_executor_skips_a_queued_call_whose_waiter_cancelled() -> None:
     )
 
 
+@pytest.mark.asyncio
+async def test_an_exhausted_budget_cancels_a_factory_still_queued() -> None:
+    """A call that has not started must not run after its waiter times out.
+
+    Submission and the first clock read are separate steps. If the budget is
+    already gone at that read, the wrapped executor future still needs the same
+    cancellation ``wait_for`` would have applied, or a queued factory runs when
+    a thread eventually frees despite its caller already receiving TimeoutError.
+    """
+    dotted_slow = f"{_slow_sync_factory.__module__}.{_slow_sync_factory.__qualname__}"
+    dotted_recording = f"{_recording_factory.__module__}.{_recording_factory.__qualname__}"
+    dotted_trivial = f"{_trivial_sync_factory.__module__}.{_trivial_sync_factory.__qualname__}"
+    _SLOW_FACTORY_RELEASE.clear()
+    _SLOW_FACTORY_STARTED.clear()
+    _FACTORY_BODY_RUNS.clear()
+    slow = [
+        asyncio.create_task(resolve_payload(dotted_slow, {}, timeout_s=30.0))
+        for _ in range(_FACTORY_POOL_SIZE)
+    ]
+    try:
+        await wait_for_condition(
+            lambda: len(_SLOW_FACTORY_STARTED) == _FACTORY_POOL_SIZE,
+            description="every factory pool thread to be occupied before the timed-out call",
+        )
+
+        with pytest.raises(TimeoutError, match="whole budget"):
+            await resolve_payload(dotted_recording, {}, timeout_s=0.0)
+
+        _SLOW_FACTORY_RELEASE.set()
+        await asyncio.gather(*slow)
+        # FIFO draining followed by another resolved call proves the executor
+        # has passed the timed-out call's queue position.
+        assert await resolve_payload(dotted_trivial, {}, timeout_s=5.0) == {}
+        assert _FACTORY_BODY_RUNS == [], (
+            "the queued factory ran after its caller timed out: the early "
+            "deadline branch never cancelled the executor future"
+        )
+    finally:
+        _SLOW_FACTORY_RELEASE.set()
+        await asyncio.gather(*slow, return_exceptions=True)
+
+
 def test_executor_refuses_a_call_when_its_queue_is_full() -> None:
     """Admission is bounded and refused immediately, never blocked.
 
@@ -2067,20 +2315,31 @@ async def test_systemexit_from_a_sync_factory_reaches_its_waiter_and_spares_the_
     assert isinstance(exc_info.value.original, SystemExit)
 
     # A dead worker would leave the pool one thread short, which shows up as
-    # the last of a full generation's hung calls never reaching a thread.
+    # one of a full generation's hung calls never reaching a thread.
     _HUNG_FACTORY_RELEASE.clear()
     _HUNG_PARKED_THREADS.clear()
     dotted_hung = f"{_hung_sync_factory.__module__}.{_hung_sync_factory.__qualname__}"
+    probes = [
+        asyncio.create_task(resolve_payload(dotted_hung, {}, timeout_s=30.0))
+        for _ in range(_FACTORY_POOL_SIZE)
+    ]
     try:
-        for _ in range(_FACTORY_POOL_SIZE):
-            with pytest.raises(TimeoutError):
-                await resolve_payload(dotted_hung, {}, timeout_s=0.05)
-        assert len(set(_HUNG_PARKED_THREADS)) == _FACTORY_POOL_SIZE, (
-            f"only {len(set(_HUNG_PARKED_THREADS))} of {_FACTORY_POOL_SIZE} hung "
-            "calls reached a thread: the worker that ran the SystemExit factory "
-            "died and the generation is permanently one thread short"
+        # Concurrent probes with the parks observed directly: a 0.05s cut
+        # races the worker's claim of a queued call, and the abandoned
+        # branch then cancels it so the factory never runs - a lazily
+        # started pool thread can boot slower than such a cut.
+        await wait_for_condition(
+            lambda: len(set(_HUNG_PARKED_THREADS)) == _FACTORY_POOL_SIZE,
+            description=(
+                "each hung call to reach its own thread of the generation the "
+                "SystemExit factory ran on: a worker that died there leaves the "
+                "generation permanently one thread short"
+            ),
         )
     finally:
+        for probe in probes:
+            probe.cancel()
+        await asyncio.gather(*probes, return_exceptions=True)
         await _release_hung_factories()
 
 
@@ -2179,12 +2438,30 @@ async def test_abandoned_factory_threads_stop_at_the_process_residue_ceiling() -
     refused: RuntimeError | None = None
     try:
         while True:
-            try:
-                with pytest.raises(TimeoutError):
-                    await resolve_payload(dotted_hung, {}, timeout_s=0.05)
-            except RuntimeError as exc:
-                refused = exc
-                break
+            resolution = asyncio.create_task(resolve_payload(dotted_hung, {}, timeout_s=30.0))
+            await wait_for_condition(
+                lambda hung=hung, resolution=resolution: (
+                    len(_HUNG_PARKED_THREADS) > hung or resolution.done()
+                ),
+                description="the next factory to park or the residue ceiling to refuse it",
+            )
+            if resolution.done():
+                # A refusal happens before the factory starts. Any other early
+                # outcome is not evidence that another thread was parked.
+                try:
+                    await resolution
+                except RuntimeError as exc:
+                    refused = exc
+                    break
+                raise AssertionError(
+                    "a factory resolution finished before its body started, "
+                    "without reaching the expected residue-ceiling refusal"
+                )
+            # The body is now parked. Abandoning its waiter, rather than merely
+            # timing out a still-queued call, is what adds one thread of residue.
+            resolution.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await resolution
             hung += 1
             assert hung <= _FACTORY_POOL_RESIDUE_LIMIT, (
                 f"{hung} hung factories each still got a thread: nothing bounds "
@@ -2234,3 +2511,103 @@ async def test_abandoned_factory_threads_stop_at_the_process_residue_ceiling() -
     # back under it, healthy work runs again instead of being refused for the
     # rest of the process's life.
     assert await resolve_payload(dotted_trivial, {}, timeout_s=5.0) == {}
+
+
+_INDIVIDUAL_FACTORY_GATES: list[threading.Event] = []
+_INDIVIDUAL_FACTORY_ACTIVE: list[threading.Event] = []
+
+
+def _individually_gated_factory() -> dict[str, object]:
+    """Park one factory call behind its own release gate."""
+    gate = threading.Event()
+    _INDIVIDUAL_FACTORY_GATES.append(gate)
+    _INDIVIDUAL_FACTORY_ACTIVE.append(gate)
+    try:
+        gate.wait(60.0)
+        return {}
+    finally:
+        _INDIVIDUAL_FACTORY_ACTIVE.remove(gate)
+
+
+@pytest.mark.asyncio
+async def test_live_calls_in_retired_generations_respect_the_residue_ceiling() -> None:
+    """A retired generation's live queue must not later bypass the ceiling.
+
+    Retirement can leave queued calls with live waiters behind its four
+    abandoned workers. When those workers return, the queued calls take their
+    threads and can themselves be abandoned. The process bound must account for
+    that later residue when deciding whether another generation is affordable.
+    """
+    _INDIVIDUAL_FACTORY_GATES.clear()
+    _INDIVIDUAL_FACTORY_ACTIVE.clear()
+    dotted = f"{_individually_gated_factory.__module__}._individually_gated_factory"
+    tasks: list[asyncio.Task[dict[str, object]]] = []
+
+    def start_call() -> asyncio.Task[dict[str, object]]:
+        task = asyncio.create_task(resolve_payload(dotted, {}, timeout_s=30.0))
+        tasks.append(task)
+        return task
+
+    async def wait_for_starts(count: int) -> None:
+        await wait_for_condition(
+            lambda: len(_INDIVIDUAL_FACTORY_GATES) >= count,
+            description=f"{count} individually gated factories to start",
+        )
+
+    async def abandon(task_group: list[asyncio.Task[dict[str, object]]]) -> None:
+        for task in task_group:
+            task.cancel()
+        outcomes = await asyncio.gather(*task_group, return_exceptions=True)
+        assert all(isinstance(outcome, asyncio.CancelledError) for outcome in outcomes), (
+            f"every parked call's waiter must be cancelled; got {outcomes!r}"
+        )
+
+    try:
+        # The first generation has four abandoned workers and four queued calls
+        # whose waiters remain live. Three later generations are fully parked.
+        first_generation = [start_call() for _ in range(2 * _FACTORY_POOL_SIZE)]
+        await wait_for_starts(_FACTORY_POOL_SIZE)
+        await abandon(first_generation[:_FACTORY_POOL_SIZE])
+        for _ in range(3):
+            started = len(_INDIVIDUAL_FACTORY_GATES)
+            current = [start_call() for _ in range(_FACTORY_POOL_SIZE)]
+            await wait_for_starts(started + _FACTORY_POOL_SIZE)
+            await abandon(current)
+
+        # Release the first generation's abandoned calls. Their replacements
+        # start with live waiters, leaving only the three later generations,
+        # twelve abandoned threads, currently counted as residue.
+        for gate in _INDIVIDUAL_FACTORY_GATES[:_FACTORY_POOL_SIZE]:
+            gate.set()
+        await wait_for_starts(5 * _FACTORY_POOL_SIZE)
+
+        # The next generation is created while the old live calls are not yet
+        # residue. Whether it starts or is refused, abandoning those old calls
+        # afterwards must never leave more than the declared number parked.
+        candidate = start_call()
+        await wait_for_condition(
+            lambda: len(_INDIVIDUAL_FACTORY_GATES) > 5 * _FACTORY_POOL_SIZE or candidate.done(),
+            description="the next factory to start or the residue ceiling to refuse it",
+        )
+        if candidate.done():
+            with pytest.raises(RuntimeError, match="residue ceiling"):
+                await candidate
+        else:
+            await abandon([candidate])
+        await abandon(first_generation[_FACTORY_POOL_SIZE:])
+
+        assert len(_INDIVIDUAL_FACTORY_ACTIVE) <= _FACTORY_POOL_RESIDUE_LIMIT, (
+            f"{len(_INDIVIDUAL_FACTORY_ACTIVE)} factories are parked past the "
+            f"{_FACTORY_POOL_RESIDUE_LIMIT}-thread ceiling: calls queued in a "
+            "retired generation became residue after a replacement was admitted"
+        )
+    finally:
+        for task in tasks:
+            task.cancel()
+        for gate in _INDIVIDUAL_FACTORY_GATES:
+            gate.set()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await wait_for_condition(
+            lambda: not _INDIVIDUAL_FACTORY_ACTIVE,
+            description="individually gated factories to finish",
+        )

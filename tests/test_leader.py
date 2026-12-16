@@ -7109,7 +7109,11 @@ async def test_capacity_drain_loop_ignores_a_stale_demotion_edge_when_rearmed(
 
         # The same re-arm can land while a live subscription is waiting: that
         # waiter may complete and run one transition drain, but the discarded
-        # edge must not keep waking it.
+        # edge must not keep waking it.  Settle the loop back at its
+        # subscription wait first: re-arming before its waiter is registered
+        # discards the edge unseen, and the transition drain below never runs.
+        for _ in range(8):
+            await asyncio.sleep(0)
         deps.stop_leading()
         deps.is_leader.set()
         for _ in range(8):
