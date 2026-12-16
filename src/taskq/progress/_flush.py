@@ -514,9 +514,12 @@ async def _flush_dirty_set(
                     # A pool acquire failure/exhaustion loses this batch's jobs
                     # this tick, exactly like the loop-level pool_getter failure
                     # , hence the pool event/kind and stage, never the statement
-                    # ones. One line per batch, not per job: the batch is the
-                    # unit that failed, and a saturated pool would otherwise
-                    # turn every tick into a log flood. Later batches still get
+                    # ones. The log counts incidents, one line per failed
+                    # batch, so a saturated pool cannot flood the log every
+                    # tick; the counter counts losses, one per job in the
+                    # batch, the unit the getter-failure and batch-statement
+                    # arms already use, so one pool-stage increment always
+                    # means one job's lost flush. Later batches still get
                     # their own checkout.
                     _log.error(
                         "progress-flush-pool-error",
@@ -529,6 +532,7 @@ async def _flush_dirty_set(
                     record_progress_flush_failure(
                         stage="pool",
                         error_type=type(exc).__name__,
+                        count=len(batch_job_ids),
                     )
                     continue
 

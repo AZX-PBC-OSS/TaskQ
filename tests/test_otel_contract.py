@@ -924,13 +924,21 @@ async def test_progress_flush_failures_carry_the_stage_split(
     assert points[0].attributes == {"stage": expected_stage, "error_type": expected_error_type}
 
 
-async def test_flush_tick_pool_failures_count_once_per_batch(meter_reader: Any) -> None:
-    """A saturated pool in a tick counts per failed batch, not per job.
+async def test_flush_tick_pool_failures_log_once_per_batch_and_count_every_lost_flush(
+    meter_reader: Any,
+) -> None:
+    """A saturated pool in a tick logs one pool-error per failed batch while
+    the counter still counts every lost flush.
 
-    The counter measures incidents: 33 dirty jobs over two row-batches are two
-    failed batches, so one series carrying the pool stage and the timeout's
-    class name must read 2. Counting per job would turn a pool outage into 33
-    alerts inside one coalesce window.
+    The two channels count different units on purpose: the log is the incident
+    record (33 dirty jobs over two row-batches are two failed batches, and one
+    ERROR line per batch keeps a saturated pool from flooding the log every
+    coalesce window), while the counter keeps the per-flush unit the
+    pool-getter arm and the batch statement arm already use, so one
+    ``stage="pool"`` increment always means one job's lost flush and an alert
+    baseline tuned to that unit neither under- nor over-triggers. A checkout
+    that times out loses every job in its batch, so the accurate count of
+    lost flushes is 33, not 2.
     """
     from taskq.progress._buffer import _ProgressBuffer  # pyright: ignore[reportPrivateUsage]
     from taskq.progress._flush import (  # pyright: ignore[reportPrivateUsage]
@@ -948,18 +956,24 @@ async def test_flush_tick_pool_failures_count_once_per_batch(meter_reader: Any) 
         buf.dirty = True
         buffers[job_id] = buf
 
-    await _flush_dirty_set(
-        RecordingCheckoutPool(times_out=True),  # pyright: ignore[reportArgumentType]  # Why: only acquire(timeout=...) is reached on the saturated path.
-        "taskq",
-        new_uuid(),
-        buffers,
-        list(buffers.items()),
+    with structlog.testing.capture_logs() as logs:
+        await _flush_dirty_set(
+            RecordingCheckoutPool(times_out=True),  # pyright: ignore[reportArgumentType]  # Why: only acquire(timeout=...) is reached on the saturated path.
+            "taskq",
+            new_uuid(),
+            buffers,
+            list(buffers.items()),
+        )
+
+    records = [entry for entry in logs if entry.get("event") == "progress-flush-pool-error"]
+    assert sorted(entry["job_count"] for entry in records) == [1, _FLUSH_BATCH_ROWS], (
+        f"one incident log per failed batch, got {records}"
     )
 
     [point] = counter_data_points(meter_reader, "taskq.progress.flush_failures")
     assert point.attributes == {"stage": "pool", "error_type": "TimeoutError"}
-    assert point.value == 2, (
-        f"one increment per failed batch (2), not per job ({len(buffers)}): {point.value}"
+    assert point.value == len(buffers), (
+        f"every lost flush counts ({len(buffers)}), not one per failed batch (2): {point.value}"
     )
 
 

@@ -2439,7 +2439,7 @@ def record_progress_publish_failure(channel: str, error_type: str) -> None:
     _progress_publish_failures.add(1, {"channel": channel, "error_type": error_type})
 
 
-def record_progress_flush_failure(stage: str, error_type: str) -> None:
+def record_progress_flush_failure(stage: str, error_type: str, count: int = 1) -> None:
     """Bump the progress.flush_failures counter.
 
     ``stage`` names the unit that lost the flush, and each is a materially
@@ -2464,6 +2464,11 @@ def record_progress_flush_failure(stage: str, error_type: str) -> None:
         a workflow node's ``ProgressEmitter`` flush or close wait/drain
         failed, losing that node's buffered progress.
 
+    One increment is one lost flush attempt, so a failure that loses a
+    whole unit at once (a tick batch's failed checkout loses every job in
+    the batch) passes ``count`` at that size: N lost flushes record N,
+    not 1. The ``tick`` stage is the exception, one increment per
+    timed-out tick, because the tick itself is the incident there.
     ``error_type`` is the exception class name (``'TimeoutError'`` for
     the ``tick`` stage, which has no exception of its own).
     Respects ``_otel_enabled``, no-op when False.
@@ -2473,11 +2478,13 @@ def record_progress_flush_failure(stage: str, error_type: str) -> None:
     _lazy_counter(
         "taskq.progress.flush_failures",
         description=(
-            "Progress flush failures, by stage. Attributes: stage "
+            "Progress flush failures, by stage; each counted unit is one "
+            "lost flush attempt, except the tick stage which counts "
+            "timed-out flush ticks. Attributes: stage "
             "('per_job' | 'batch' | 'pool' | 'tick' | 'workflow_node'), error_type "
             "(exception class name)."
         ),
-    ).add(1, {"stage": stage, "error_type": error_type})
+    ).add(count, {"stage": stage, "error_type": error_type})
 
 
 def record_sub_enqueue_failure(actor: str, count: int, error_type: str | None = None) -> None:

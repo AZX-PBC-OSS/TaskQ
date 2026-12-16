@@ -2179,6 +2179,44 @@ def test_flush_loop_without_liveness_bounds_the_tick_and_reopens_later_batches()
     run_virtual(scenario)
 
 
+def test_flush_loop_reports_a_pool_checkout_expiring_at_the_tick_deadline() -> None:
+    """A real checkout budget expires at the same instant as the tick budget.
+
+    The driver-facing timeout must not win that race and hide the whole-tick
+    timeout behind an ordinary per-batch pool failure.
+    """
+    coalesce_interval = 0.5
+    acquire_timeout = 1.0
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        pool = StarvableCheckoutPool()
+        buffers = {_JOB_ID: _make_dirty_buffer()}
+        shutdown = asyncio.Event()
+        loop.call_later(coalesce_interval + 0.01, shutdown.set)
+
+        with structlog.testing.capture_logs() as logs:
+            await progress_flush_loop(
+                lambda: pool,  # type: ignore[arg-type]  # Why: only acquire(timeout=...) is reached on the starved path.
+                "taskq_test",
+                _WORKER_ID,
+                buffers,
+                coalesce_interval,
+                shutdown,
+                acquire_timeout=acquire_timeout,
+            )
+
+        timeouts = [e for e in logs if e.get("event") == "progress-flush-tick-timeout"]
+        assert len(timeouts) == 1, (
+            "the checkout and tick share one deadline, so the tick must report its timeout; "
+            f"got {logs} with checkout bounds {pool.acquire_timeouts}"
+        )
+        assert timeouts[0]["tick_budget"] == acquire_timeout
+        assert pool.acquire_timeouts == [acquire_timeout]
+
+    run_virtual(scenario)
+
+
 def test_flush_loop_clamps_to_the_floor_when_the_staleness_window_is_narrow() -> None:
     """A tight staleness budget clamps the tick to its 0.1 s floor.
 
