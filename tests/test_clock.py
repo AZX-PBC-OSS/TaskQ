@@ -72,21 +72,6 @@ class TestRuntimeCheckable:
         assert not isinstance(object(), Clock)
 
 
-# ── Static type compatibility ──────────────────────────────────────────
-
-
-class TestStaticTypeCompatibility:
-    def test_annotated_function_accepts_system_clock(self) -> None:
-        """Demonstrates that SystemClock satisfies the Clock protocol
-        at the static-type level - pyright verifies this call site."""
-
-        def accept_clock(c: Clock) -> float:
-            return c.monotonic()
-
-        result = accept_clock(SystemClock())
-        assert isinstance(result, float)
-
-
 # ── Import surface ─────────────────────────────────────────────────────
 
 

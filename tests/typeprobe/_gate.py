@@ -177,6 +177,13 @@ _CORPUS: tuple[str, ...] = (
     # refusing a plain callable; the bare and empty-call forms keep the typed
     # builder door, and the spawn keeps ``result=`` mandatory and model-bounded.
     "wf_symbol_ergonomics_types.py",
+    # the Backend/Clock ports' conformance faces: the production
+    # ``PostgresBackend``/``SystemClock`` pair and the test-double
+    # ``InMemoryBackend``/``FakeClock`` pair each fill a ``Backend``/``Clock``
+    # parameter (the clock face through ``monotonic()``) — the root pyproject's
+    # ``tests`` executionEnvironment sets ``reportArgumentType = false``, so
+    # the unit suite's own call sites cannot hold this line.
+    "backend_protocol_types.py",
 )
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 
