@@ -60,7 +60,9 @@ async def machinery_statement[T](statement: Awaitable[T], *, operation: str) -> 
     The exact width for a seat that also carries author code (the child join,
     the wait hold), where :func:`machinery_region` would be too wide: an
     unmarked expiry would surface in the author's frames and the ladder would
-    charge the body for the stall.
+    charge the body for the stall. The awaitable was created by the caller, so
+    its arguments were already computed and only the statement's own execution
+    is marked.
     """
     try:
         return await statement
