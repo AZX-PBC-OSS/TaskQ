@@ -31,7 +31,7 @@ reservation denied, generic) live in :mod:`taskq.worker._handlers`.
 
 import asyncio
 import contextlib
-from collections.abc import Awaitable, Callable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Sequence
 from datetime import timedelta
 from time import monotonic
 from typing import TYPE_CHECKING, Any, Final, Literal, Protocol, cast
@@ -148,6 +148,7 @@ from taskq.worker._watchdog import (  # pyright: ignore[reportPrivateUsage]  # W
 )
 from taskq.worker.cancel import ActiveJobRegistry, _ActiveJob
 from taskq.worker.deps import (
+    ReloadGate,
     WorkerDeps,
     _track_detached_body,  # pyright: ignore[reportPrivateImportUsage]  # Why: the deadline detachment is the workflow pool gate's designated task-lifetime writer; the gate itself lives beside WorkerDeps.
 )
@@ -257,6 +258,64 @@ def _denial_retry_attempts(settings: WorkerSettings | None) -> int:
     return 2 * mc
 
 
+def _live_worker_pool(
+    deps: WorkerDeps | None, fallback: "asyncpg.Pool | None"
+) -> "asyncpg.Pool | None":
+    """The pool the worker's next PG operation must use.
+
+    ``deps`` is authoritative whenever it is present: the credential reload
+    swaps ``deps.worker_pool`` in place and closes the pool it replaced, so a
+    handle the caller captured before the swap points at a closing pool. The
+    explicit fallback covers the direct runners and tests that carry no deps.
+    """
+    if deps is not None:
+        return deps.worker_pool
+    return fallback
+
+
+def _live_redis_client(
+    deps: WorkerDeps | None, fallback: "redis_async.Redis | None"
+) -> "redis_async.Redis | None":
+    """The Redis client the worker's next fan-out must use.
+
+    Same live contract as :func:`_live_worker_pool`, and the same ``deps``
+    authority: a user-registered DI ``redis.asyncio.Redis`` provider serves
+    rate limiters without reaching ``WorkerDeps.redis_client``, so a
+    ``None`` there means the worker's own progress/terminal fan-out is off.
+    """
+    if deps is not None:
+        return deps.redis_client
+    return fallback
+
+
+@contextlib.asynccontextmanager
+async def _claim_live_worker_pool(
+    deps: WorkerDeps | None,
+    fallback: "asyncpg.Pool | None",
+) -> AsyncGenerator["asyncpg.Pool | None", None]:
+    """Hold the live worker pool for one short PG acquire or release.
+
+    The pool read and the ``reload_gate.claim`` entry run with no suspension
+    point between them, so a concurrent :func:`~taskq.worker.deps._drain_old_pool`
+    cannot swap and close the pool in the gap: it waits for the claims
+    admitted on the pool it is about to close. Callers pass the yielded pool
+    to the store call and never re-read ``deps.worker_pool`` inside the block.
+
+    One claim spans one round trip, never a job body and never the denial
+    retry's backoff wait: ``reload_credentials()`` must be able to drain
+    while a denied consumer waits for capacity. A deps double (``MagicMock``,
+    ``SimpleNamespace``) carries no real gate, and its placeholder attribute
+    must never be entered as one.
+    """
+    pool = _live_worker_pool(deps, fallback)
+    reload_gate = getattr(deps, "reload_gate", None) if deps is not None else None
+    if pool is not None and isinstance(reload_gate, ReloadGate):
+        async with reload_gate.claim(pool) as held_pool:
+            yield cast("asyncpg.Pool", held_pool)
+    else:
+        yield pool
+
+
 async def _acquire_for_actor_with_denial_retry(
     registry: RateLimitRegistry,
     *,
@@ -272,6 +331,7 @@ async def _acquire_for_actor_with_denial_retry(
     clock: Clock,
     settings: WorkerSettings | None,
     job_log: structlog.stdlib.BoundLogger,
+    deps: WorkerDeps | None = None,
 ) -> list[AcquiredResource]:
     """Acquire the actor's rate-limit composition, re-probing a
     reservation denial locally before accepting its hint-priced snooze.
@@ -297,20 +357,31 @@ async def _acquire_for_actor_with_denial_retry(
     immediate retry cannot reclaim an entry for a new key), and every
     non-denial exception keep their existing routing.
     """
+    # The built-in worker Redis rotates with ``deps`` across retries; a
+    # distinct user-DI client (and the workflow gate's deliberate ``None``)
+    # is the caller's own and stays untouched.
+    track_deps_redis = (
+        deps is not None and redis_client is not None and redis_client is deps.redis_client
+    )
+
     last_attempt = _denial_retry_attempts(settings)
     for attempt in range(last_attempt + 1):
         try:
-            return await registry.acquire_for_actor(
-                rate_limits=rate_limits,
-                reservations=reservations,
-                job_id=job_id,
-                worker_id=worker_id,
-                payload=payload,
-                redis_client=redis_client,
-                pg_pool=pg_pool,
-                clock=clock,
-                settings=settings,
+            attempt_redis = (
+                deps.redis_client if track_deps_redis and deps is not None else redis_client
             )
+            async with _claim_live_worker_pool(deps, pg_pool) as attempt_pool:
+                return await registry.acquire_for_actor(
+                    rate_limits=rate_limits,
+                    reservations=reservations,
+                    job_id=job_id,
+                    worker_id=worker_id,
+                    payload=payload,
+                    redis_client=attempt_redis,
+                    pg_pool=attempt_pool,
+                    clock=clock,
+                    settings=settings,
+                )
         except ReservationUnavailable as exc:
             if (
                 exc.source != "reservation"
@@ -734,7 +805,7 @@ async def _acquire_rate_limits_or_route_denial(
                 job,
                 worker_id,
                 log=job_log,
-                redis_client=deps.redis_client if deps is not None else redis_client,
+                redis_client=_live_redis_client(deps, redis_client),
                 settings=deps.settings if deps is not None else settings,
                 progress_buffers=deps.progress_buffers if deps is not None else None,
                 disowned_jobs=deps.disowned_jobs if deps is not None else None,
@@ -753,6 +824,7 @@ async def _acquire_rate_limits_or_route_denial(
                 clock=clock,
                 settings=settings,
                 job_log=job_log,
+                deps=deps,
             )
         except ReservationUnavailable as e:
             # The handler owns the outcome tri-state (a snooze, a
@@ -787,9 +859,9 @@ async def _acquire_rate_limits_or_route_denial(
                             job=job,
                             worker_id=worker_id,
                             progress_buffers=deps.progress_buffers if deps is not None else None,
-                            worker_pool=deps.worker_pool if deps is not None else worker_pool,
+                            worker_pool=_live_worker_pool(deps, worker_pool),
                             settings=deps.settings if deps is not None else settings,
-                            redis_client=deps.redis_client if deps is not None else redis_client,
+                            redis_client=_live_redis_client(deps, redis_client),
                             disowned_jobs=deps.disowned_jobs if deps is not None else None,
                             job_log=job_log,
                             handler=_handle_reservation_class_denied,
@@ -872,9 +944,9 @@ async def _acquire_rate_limits_or_route_denial(
                             job=job,
                             worker_id=worker_id,
                             progress_buffers=deps.progress_buffers if deps is not None else None,
-                            worker_pool=deps.worker_pool if deps is not None else worker_pool,
+                            worker_pool=_live_worker_pool(deps, worker_pool),
                             settings=deps.settings if deps is not None else settings,
-                            redis_client=deps.redis_client if deps is not None else redis_client,
+                            redis_client=_live_redis_client(deps, redis_client),
                             disowned_jobs=deps.disowned_jobs if deps is not None else None,
                             job_log=job_log,
                             handler=_handle_reservation_class_denied,
@@ -1430,9 +1502,10 @@ async def consume_one_job(
     # ── Buffer registration ────────────────────────────────────────────────
     # Resolved before the denial return below: the acquire-time denial's
     # cancel fall-through is as much a terminal write as the shutdown seam's.
-    _effective_pool = deps.worker_pool if deps is not None else worker_pool
+    # The pool and the Redis client are deliberately NOT captured here: the
+    # credential reload swaps and closes them, so every post-acquire I/O site
+    # below resolves them live through _live_worker_pool/_live_redis_client.
     _effective_settings = deps.settings if deps is not None else settings
-    _effective_redis = deps.redis_client if deps is not None else redis_client
     _progress_buffers = deps.progress_buffers if deps is not None else None
     # The buffer-write wake signal, supplied by the same deps shell that
     # supplies the buffers. Read with the same tolerance as the fields
@@ -1527,7 +1600,7 @@ async def consume_one_job(
                     job,
                     worker_id,
                     log=job_log,
-                    redis_client=_effective_redis,
+                    redis_client=_live_redis_client(deps, redis_client),
                     settings=_effective_settings,
                     progress_buffers=_progress_buffers,
                     disowned_jobs=_disowned_jobs,
@@ -1604,7 +1677,8 @@ async def consume_one_job(
             _progress_event_loop=(
                 asyncio.get_running_loop() if _progress_dirty_event is not None else None
             ),
-            _redis_client=_effective_redis,
+            _redis_client=redis_client,
+            _redis_client_getter=(lambda: deps.redis_client) if deps is not None else None,
             _worker_settings=_effective_settings,
             _pending_publish_tasks=_pending_publish_tasks,
         )
@@ -1650,9 +1724,10 @@ async def consume_one_job(
                     routing_queue=job.claimed_routing_queue or job.queue,
                 )
 
-            if _effective_redis is not None and _effective_settings is not None:
+            _running_redis = _live_redis_client(deps, redis_client)
+            if _running_redis is not None and _effective_settings is not None:
                 await _publish_state_change_event(
-                    _effective_redis,
+                    _running_redis,
                     _effective_settings,
                     job.id,
                     job.actor,
@@ -1696,9 +1771,9 @@ async def consume_one_job(
                             consumer_span,
                             job_log,
                             progress_buffers=_progress_buffers,
-                            redis_client=_effective_redis,
+                            redis_client=redis_client,
                             settings=_effective_settings,
-                            worker_pool=_effective_pool,
+                            worker_pool=worker_pool,
                             error_reporter=error_reporter,
                             fallback_result_ttl=fallback_result_ttl,
                             disowned_jobs=_disowned_jobs,
@@ -1726,9 +1801,9 @@ async def consume_one_job(
                             actor_config,
                             deps=deps,
                             progress_buffers=_progress_buffers,
-                            redis_client=_effective_redis,
+                            redis_client=redis_client,
                             settings=_effective_settings,
-                            worker_pool=_effective_pool,
+                            worker_pool=worker_pool,
                             fallback_result_ttl=fallback_result_ttl,
                             prepare_execution=prepare_execution,
                         )
@@ -1801,7 +1876,7 @@ async def consume_one_job(
                     snooze_for=timedelta(seconds=5),
                     metadata_update={"released_reason": event_prefix},
                     log=job_log,
-                    redis_client=_effective_redis,
+                    redis_client=_live_redis_client(deps, redis_client),
                     settings=_effective_settings,
                     progress_buffers=_progress_buffers,
                     disowned_jobs=_disowned_jobs,
@@ -1966,9 +2041,10 @@ async def consume_one_job(
                         to_state=_interrupted_status,
                         reason="interrupted",
                     )
-                    if _effective_redis is not None and _effective_settings is not None:
+                    _interrupted_redis = _live_redis_client(deps, redis_client)
+                    if _interrupted_redis is not None and _effective_settings is not None:
                         await _publish_state_change_event(
-                            _effective_redis,
+                            _interrupted_redis,
                             _effective_settings,
                             job.id,
                             job.actor,
@@ -2052,9 +2128,10 @@ async def consume_one_job(
                     actor_config.on_cancel_timeout,
                     log=job_log,
                 )
-                if _effective_redis is not None and _effective_settings is not None:
+                _cancelled_redis = _live_redis_client(deps, redis_client)
+                if _cancelled_redis is not None and _effective_settings is not None:
                     await _publish_state_change_event(
-                        _effective_redis,
+                        _cancelled_redis,
                         _effective_settings,
                         job.id,
                         job.actor,
@@ -2131,9 +2208,9 @@ async def consume_one_job(
                 consumer_span=consumer_span,
                 log=job_log,
                 progress_buffers=_progress_buffers,
-                worker_pool=_effective_pool,
+                worker_pool=_live_worker_pool(deps, worker_pool),
                 settings=_effective_settings,
-                redis_client=_effective_redis,
+                redis_client=_live_redis_client(deps, redis_client),
                 error_reporter=error_reporter,
                 text=attempt_text,
                 disowned_jobs=_disowned_jobs,
@@ -2156,10 +2233,11 @@ async def consume_one_job(
                 # its attempt epoch and no-ops against the row.
                 if _progress_buffers.get(job.id) is _buf:
                     del _progress_buffers[job.id]
-                if _effective_pool is not None and _effective_settings is not None and _buf.dirty:
+                _crash_flush_pool = _live_worker_pool(deps, worker_pool)
+                if _crash_flush_pool is not None and _effective_settings is not None and _buf.dirty:
                     await shield_with_retrieval(
                         _flush_buffer(
-                            _effective_pool,
+                            _crash_flush_pool,
                             _effective_settings.schema_name,
                             job.id,
                             worker_id,
@@ -2193,7 +2271,11 @@ async def consume_one_job(
                 # The registry owns bounded, cancellation-safe release. Awaiting it
                 # directly keeps this consumer (and therefore pool teardown) behind
                 # the release; shielding it here would detach that work on cancel.
-                await rate_limit_registry.release_for_actor(acquired, pg_pool=worker_pool)
+                # The pool is claimed for exactly this round trip: a reload that
+                # swaps and drains it must wait for this release to finish rather
+                # than close the pool mid-statement.
+                async with _claim_live_worker_pool(deps, worker_pool) as release_pool:
+                    await rate_limit_registry.release_for_actor(acquired, pg_pool=release_pool)
             except Exception as exc:
                 _log.warning(
                     "rate_limit_release_failed",
@@ -2657,13 +2739,14 @@ async def _consume_transactional(
                 # cooperative-cancel contract dictates: a job that returns
                 # after a stop or cancel request completes keeps its
                 # result.
+                _tx_flush_pool = _live_worker_pool(deps, worker_pool)
                 if (
                     progress_buffers is not None
-                    and worker_pool is not None
+                    and _tx_flush_pool is not None
                     and settings is not None
                 ):
                     await _flush_buffer_immediate(
-                        worker_pool,
+                        _tx_flush_pool,
                         settings.schema_name,
                         job.id,
                         worker_id,
@@ -2844,11 +2927,12 @@ async def _consume_transactional(
             actor_config.on_success_timeout,
             log=log,
         )
-        if redis_client is not None and settings is not None:
+        _tx_redis = _live_redis_client(deps, redis_client)
+        if _tx_redis is not None and settings is not None:
             _tx_pbuf = progress_buffers.get(job.id) if progress_buffers is not None else None
             _tx_pseq, _tx_pstate = _seq_and_state_after_flush_attempt(_tx_pbuf)
             await _publish_state_change_event(
-                redis_client,
+                _tx_redis,
                 settings,
                 job.id,
                 job.actor,
@@ -2940,9 +3024,9 @@ async def _consume_transactional(
             consumer_span=consumer_span,
             log=log,
             progress_buffers=progress_buffers,
-            worker_pool=worker_pool,
+            worker_pool=_live_worker_pool(deps, worker_pool),
             settings=settings,
-            redis_client=redis_client,
+            redis_client=_live_redis_client(deps, redis_client),
             pre_handler=enqueuer.discard_buffer,
             error_reporter=error_reporter,
             disowned_jobs=disowned_jobs,
@@ -2977,18 +3061,12 @@ async def _consume_autonomous(
     and a later attempt owns the row, nothing here terminated it).
 
     ``fallback_result_ttl`` is forwarded to ``mark_succeeded``, see
-    ``consume_one_job``.
+    ``consume_one_job``. The pool and the Redis client are resolved live at
+    each use after the actor returns, never captured before it starts: a
+    credential reload swaps and closes both while the body runs.
     """
-    _auto_redis = (
-        redis_client
-        if redis_client is not None
-        else (deps.redis_client if deps is not None else None)
-    )
     _auto_settings = (
         settings if settings is not None else (deps.settings if deps is not None else None)
-    )
-    _auto_pool = (
-        worker_pool if worker_pool is not None else (deps.worker_pool if deps is not None else None)
     )
 
     if prepare_execution is not None:
@@ -3007,7 +3085,9 @@ async def _consume_autonomous(
     # over completed work on a terminal row nothing re-runs, and reported
     # a different outcome than the caller was handed.
 
-    _pbuf = await _pre_terminal_flush(job, worker_id, progress_buffers, _auto_pool, _auto_settings)
+    _pbuf = await _pre_terminal_flush(
+        job, worker_id, progress_buffers, _live_worker_pool(deps, worker_pool), _auto_settings
+    )
     _pseq, _pstate = _seq_and_state_after_flush_attempt(_pbuf)
 
     max_result_bytes = (
@@ -3071,6 +3151,7 @@ async def _consume_autonomous(
         actor_config.on_success_timeout,
         log=log,
     )
+    _auto_redis = _live_redis_client(deps, redis_client)
     if _auto_redis is not None and _auto_settings is not None:
         await _publish_state_change_event(
             _auto_redis,

@@ -10,6 +10,7 @@ private progress wiring - so one builder here keeps them on one shape.
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import Any, Literal
 from uuid import UUID
@@ -52,6 +53,7 @@ def make_progress_context(
     backend: InMemoryBackend | None = None,
     settings: WorkerSettings | None = None,
     redis_client: Any = None,
+    redis_client_getter: Callable[[], Any] | None = None,
     pending_publish_tasks: set[asyncio.Task[None]] | None = None,
     dirty_event: asyncio.Event | None = None,
 ) -> JobContext[PassthroughPayload]:
@@ -63,7 +65,9 @@ def make_progress_context(
     settings (and a *redis_client*) to exercise publishing; ``None``
     *buffers* is a context with no progress wiring at all. *dirty_event*
     is the flush loop's wake signal, the field the worker's consumer
-    fills from ``WorkerDeps.progress_dirty_event``.
+    fills from ``WorkerDeps.progress_dirty_event``. *redis_client_getter*
+    is the live client lookup the worker wires from ``WorkerDeps``, the
+    field a credential reload makes meaningful.
     """
     if job_id is None:
         job_id = new_job_id()
@@ -94,6 +98,7 @@ def make_progress_context(
         _progress_dirty_event=dirty_event,
         _progress_event_loop=asyncio.get_running_loop() if dirty_event is not None else None,
         _redis_client=redis_client,
+        _redis_client_getter=redis_client_getter,
         _worker_settings=settings,
         _pending_publish_tasks=pending_publish_tasks,
     )

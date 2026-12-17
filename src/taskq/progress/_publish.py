@@ -26,6 +26,8 @@ from taskq.progress._buffer import _ProgressBuffer
 from taskq.progress._events import ProgressEvent
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     import redis.asyncio as redis_async
 
     from taskq.backend._protocol import JobId
@@ -262,6 +264,7 @@ async def _publish_progress_event_coalesced(
     detail: str | None,
     data: dict[str, object] | None,
     seq: int,
+    redis_client_getter: "Callable[[], redis_async.Redis | None] | None" = None,
 ) -> None:
     """Publish one progress event under the per-job in-flight gate.
 
@@ -273,6 +276,15 @@ async def _publish_progress_event_coalesced(
     ``pending_publish`` (set by the caller, see ``JobContext.progress``),
     and the in-flight task re-publishes the latched event when its round
     trip lands, draining the latch until it stays empty.
+
+    ``redis_client_getter`` is the worker's live client lookup: every
+    round trip in this task - the initial publish and each latched drain
+    iteration - resolves through it rather than reusing a client captured
+    at dispatch time, because the credential reload swaps and closes
+    ``WorkerDeps.redis_client`` while the body runs. ``redis_client`` is
+    the fallback for callers with no such owner. A lookup answering
+    ``None`` (fan-out switched off, or no owner) skips that best-effort
+    publish; the latch is still drained and the gate still clears.
 
     The latch is the no-lost-final guarantee: a trailing progress call
     always reaches the channel, either directly (gate free) or through
@@ -288,28 +300,40 @@ async def _publish_progress_event_coalesced(
     The lineage fields describe the publishing job, not the individual
     call, so the latched drain re-publishes them unchanged.
     """
+
+    def _current_client() -> "redis_async.Redis | None":
+        """The client this round trip publishes through, resolved on every use."""
+        if redis_client_getter is not None:
+            return redis_client_getter()
+        return redis_client
+
     try:
-        await _publish_progress_event(
-            redis_client,
-            settings,
-            actor,
-            job_id,
-            parent_id=parent_id,
-            root_job_id=root_job_id,
-            step=step,
-            percent=percent,
-            detail=detail,
-            data=data,
-            seq=seq,
-        )
+        current_client = _current_client()
+        if current_client is not None:
+            await _publish_progress_event(
+                current_client,
+                settings,
+                actor,
+                job_id,
+                parent_id=parent_id,
+                root_job_id=root_job_id,
+                step=step,
+                percent=percent,
+                detail=detail,
+                data=data,
+                seq=seq,
+            )
         while buffer.pending_publish is not None:
             # Read, clear, then publish: a progress call landing during the
             # round trip below latches a newer event on the buffer, and the
             # next iteration publishes that one.
             pending = buffer.pending_publish
             buffer.pending_publish = None
+            current_client = _current_client()
+            if current_client is None:
+                continue
             await _publish_progress_event(
-                redis_client,
+                current_client,
                 settings,
                 actor,
                 job_id,

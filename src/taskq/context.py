@@ -329,10 +329,31 @@ class JobContext[P: BaseModel]:
     _tx_rollback_collision_window: bool = False
     _progress_dirty_event: asyncio.Event | None = None
     _progress_event_loop: asyncio.AbstractEventLoop | None = None
+    #: The live lookup for the client progress publishes through, when the
+    #: worker owns one (the credential reload swaps and closes
+    #: ``WorkerDeps.redis_client`` while the body runs, so a client captured at
+    #: dispatch time can be a closing one). ``None`` means the context has no
+    #: such owner: ``_redis_client`` is then the whole answer. Last field on
+    #: purpose: appending keeps every earlier field's positional slot.
+    _redis_client_getter: Callable[[], redis_async.Redis | None] | None = field(
+        default=None, repr=False, compare=False
+    )
 
     @property
     def cancellation_requested(self) -> bool:
         return self.cancel_event.is_set()
+
+    def _live_redis_client(self) -> redis_async.Redis | None:  # type: ignore[type-arg]  # Why: redis-py stubs expose Redis as an unparameterised generic; type arg cannot be supplied without a stubs update.
+        """The Redis client progress publishes through right now.
+
+        Resolved per publish, never cached: the worker's credential reload
+        swaps ``WorkerDeps.redis_client`` and closes the client it replaced,
+        so a context that captured the dispatch-time client would publish to
+        a closed one for the rest of the body.
+        """
+        if self._redis_client_getter is not None:
+            return self._redis_client_getter()
+        return self._redis_client
 
     @property
     def cancel_origin(self) -> CancelOrigin:
@@ -661,6 +682,11 @@ class JobContext[P: BaseModel]:
         the latched latest event. See
         :func:`taskq.progress._publish._publish_progress_event_coalesced`
         for the full residual.
+
+        The Redis client is resolved through :meth:`_live_redis_client` on
+        every call, including the in-flight task's latched drain: a
+        credential reload that swaps ``WorkerDeps.redis_client`` mid-body
+        redirects the next publish instead of writing to the closed client.
         """
         _validate_progress_args(step=step, percent=percent, detail=detail)
 
@@ -776,7 +802,8 @@ class JobContext[P: BaseModel]:
 
         seq = buffer.base_seq + buffer.pending_seq_delta
 
-        if self._redis_client is not None and self._worker_settings is not None:
+        redis_client = self._live_redis_client()
+        if redis_client is not None and self._worker_settings is not None:
             if self._pending_publish_tasks is not None:
                 # The in-flight gate: at most one publish task per job at a
                 # time. An uncoalesced publish per call is one Redis round
@@ -806,7 +833,7 @@ class JobContext[P: BaseModel]:
                 buffer.publish_in_flight = True
                 task = asyncio.create_task(
                     _publish_progress_event_coalesced(
-                        self._redis_client,
+                        redis_client,
                         self._worker_settings,
                         self.actor,
                         self.job_id,
@@ -818,6 +845,7 @@ class JobContext[P: BaseModel]:
                         detail=detail,
                         data=data,
                         seq=seq,
+                        redis_client_getter=self._redis_client_getter,
                     ),
                     name=f"taskq-progress-publish-{self.job_id}",
                 )
@@ -832,7 +860,7 @@ class JobContext[P: BaseModel]:
                 # publish to completion before the next progress call can
                 # start, so no second publish can ever race one.
                 coro = _publish_progress_event(
-                    self._redis_client,
+                    redis_client,
                     self._worker_settings,
                     self.actor,
                     self.job_id,

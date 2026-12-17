@@ -17,9 +17,12 @@ implementation - see ``test_falls_back_to_blocking_without_a_tracking_set``.
 """
 
 import asyncio
+import json
+from collections.abc import Callable
 from unittest.mock import AsyncMock
 
 import pytest
+import structlog
 
 from taskq.context import JobContext
 from taskq.progress._buffer import _ProgressBuffer
@@ -32,6 +35,7 @@ def _make_ctx(
     *,
     redis_client: object,
     pending_publish_tasks: set["asyncio.Task[None]"] | None = None,
+    redis_client_getter: Callable[[], object] | None = None,
 ) -> tuple[JobContext[PassthroughPayload], _ProgressBuffer]:
     from taskq._ids import new_job_id, new_uuid
 
@@ -51,6 +55,7 @@ def _make_ctx(
         worker_id=new_uuid(),
         settings=settings,
         redis_client=redis_client,
+        redis_client_getter=redis_client_getter,
         pending_publish_tasks=pending_publish_tasks,
     )
     return ctx, buf
@@ -203,3 +208,101 @@ async def test_multiple_rapid_progress_calls_coalesce_into_one_in_flight_task() 
         await asyncio.sleep(0)
 
     assert len(pending) == 0
+
+
+# ── Live Redis resolution across credential hot-reload ──────────────────
+
+
+class _PublishRecorder:
+    """Redis client double recording each publish, optionally parking the first.
+
+    ``block_first`` holds the first round trip open so a test can rotate the
+    live client while a publish is genuinely in flight.
+    """
+
+    def __init__(self, *, block_first: bool = False) -> None:
+        self.published: list[str] = []
+        self.publish_entered = asyncio.Event()
+        self.release = asyncio.Event()
+        self._block_first = block_first
+
+    async def publish(self, channel: str, payload: str) -> int:
+        self.published.append(payload)
+        if self._block_first and len(self.published) == 1:
+            self.publish_entered.set()
+            await self.release.wait()
+        return 1
+
+    def steps(self) -> list[int | None]:
+        """The ``step`` field of each event this client was sent."""
+        return [json.loads(payload)["step"] for payload in self.published]
+
+
+async def test_latched_drain_publishes_on_the_redis_client_the_getter_now_answers() -> None:
+    """A credential reload swaps the worker's Redis client mid-flight: the
+    round trip already in flight keeps the client it started on, and the
+    latched drain re-publishes on the replacement, so the job's trailing
+    progress event still reaches subscribers."""
+    old_client = _PublishRecorder(block_first=True)
+    new_client = _PublishRecorder()
+    live: list[object] = [old_client]
+    pending: set[asyncio.Task[None]] = set()
+    ctx, buf = _make_ctx(
+        redis_client=old_client,
+        pending_publish_tasks=pending,
+        redis_client_getter=lambda: live[0],
+    )
+
+    await ctx.progress(step=1)
+    await old_client.publish_entered.wait()
+    live[0] = new_client
+    await ctx.progress(step=2)
+    old_client.release.set()
+
+    await asyncio.gather(*pending)
+
+    assert old_client.steps() == [1]
+    assert new_client.steps() == [2]
+    assert buf.pending_publish is None
+    assert buf.publish_in_flight is False
+
+
+async def test_a_getter_answering_none_skips_the_publish_but_drains_the_latch() -> None:
+    """When the live lookup answers ``None`` mid-flight (the worker's fan-out
+    went away with the client it retired), that best-effort publish is
+    skipped, the latched event is still consumed, and the in-flight gate is
+    released so the next progress call publishes on the returned client."""
+    old_client = _PublishRecorder(block_first=True)
+    new_client = _PublishRecorder()
+    live: list[object | None] = [old_client]
+    pending: set[asyncio.Task[None]] = set()
+    ctx, buf = _make_ctx(
+        redis_client=old_client,
+        pending_publish_tasks=pending,
+        redis_client_getter=lambda: live[0],
+    )
+
+    await ctx.progress(step=1)
+    await old_client.publish_entered.wait()
+    await ctx.progress(step=2)
+    latched = buf.pending_publish
+    assert latched is not None and latched.step == 2, (
+        "the second event must be latched before the live client disappears"
+    )
+    live[0] = None
+    with structlog.testing.capture_logs() as logs:
+        old_client.release.set()
+        await asyncio.gather(*pending)
+
+    assert old_client.steps() == [1]
+    assert buf.pending_publish is None
+    assert buf.publish_in_flight is False, "a skipped publish must never leave the gate shut"
+    assert [event for event in logs if event["event"] == "progress-publish-failure"] == [], (
+        "a None lookup must skip the round trip, not attempt it and log a failure"
+    )
+
+    live[0] = new_client
+    await ctx.progress(step=3)
+    await asyncio.gather(*pending)
+
+    assert new_client.steps() == [3]

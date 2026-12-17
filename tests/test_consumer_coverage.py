@@ -477,7 +477,7 @@ async def test_autonomous_cooperative_cancel_keeps_the_actors_result() -> None:
     )
 
 
-# ── _consume_autonomous: explicit params override deps (no pool) ─────────
+# ── _consume_autonomous: no pool wired (no crash flush) ─────────────────
 
 
 async def test_autonomous_no_pool_pops_buffer_without_flush() -> None:

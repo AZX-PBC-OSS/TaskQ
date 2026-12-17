@@ -6,8 +6,13 @@ reservation acquire-release integration.
 """
 
 import asyncio
+import json
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 from uuid import UUID
 
 import asyncpg
@@ -21,7 +26,7 @@ from taskq._ids import new_uuid
 from taskq.backend._protocol import EnqueueArgs, ErrorInfo, JobRow
 from taskq.backend.clock import Clock
 from taskq.client._enqueuer import SubJobEnqueuer
-from taskq.context import JobContext
+from taskq.context import CancelOrigin, JobContext
 from taskq.exceptions import (
     PayloadValidationError,
     ReservationUnavailable,
@@ -44,6 +49,8 @@ from taskq.testing.clock import FakeClock
 from taskq.testing.jobs import make_job_row
 from taskq.testing.otel import setup_tracer
 from taskq.worker._consumer import consume_one_job
+from taskq.worker.cancel import ActiveJobRegistry
+from taskq.worker.deps import ReloadGate, _drain_old_pool  # pyright: ignore[reportPrivateUsage]  # Why: the close-race pin drives the reload side's own drain helper, the counterpart of the consumer's claim.
 from tests._ratelimit_pool_doubles import RecordingCheckoutPool
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
@@ -270,12 +277,17 @@ class _StubRateLimitRegistry:
         self,
         *,
         acquire_side_effect: BaseException | None = None,
+        release_gate: asyncio.Event | None = None,
     ) -> None:
         self.acquire_calls: list[dict[str, object]] = []
         self.release_calls: list[dict[str, object]] = []
+        self.release_entered = asyncio.Event()
         self._acquire_side_effect = acquire_side_effect
         self._acquired: list[object] = [_STUB_HANDLE]
         self._release_event = asyncio.Event()
+        # When set, the release parks until the test frees it, so a reload
+        # can be driven against a release that is provably still in flight.
+        self._release_gate = release_gate
 
     async def acquire_for_actor(
         self,
@@ -297,6 +309,8 @@ class _StubRateLimitRegistry:
                 "job_id": job_id,
                 "worker_id": worker_id,
                 "payload": payload,
+                "redis_client": redis_client,
+                "pg_pool": pg_pool,
             }
         )
         if self._acquire_side_effect is not None:
@@ -318,6 +332,9 @@ class _StubRateLimitRegistry:
                 "pg_pool": pg_pool,
             }
         )
+        self.release_entered.set()
+        if self._release_gate is not None:
+            await self._release_gate.wait()
 
 
 _STUB_HANDLE = object()
@@ -2153,57 +2170,641 @@ async def test_deps_parameter_enables_buffer_registration() -> None:
     assert dirty_event.is_set()
 
 
-# ── Regression: _consume_autonomous respects explicit params over deps ────
+# ── Live deps resolution across credential hot-reload ────────────────────
+#
+# A credential reload swaps ``deps.worker_pool`` and ``deps.redis_client`` in
+# place and then drains and closes what it replaced. A job body that outlives
+# the reload must therefore resolve both at each use, never capture them
+# before the body starts, and its short PG acquire/release round trips must
+# hold the pool under ``deps.reload_gate`` so the drain cannot close it
+# mid-statement.
 
 
-async def test_autonomous_explicit_params_override_deps() -> None:
-    """Regression for findings-4 Warning: _consume_autonomous uses explicit
-    redis_client/settings/worker_pool when provided, falling back to deps
-    only when they are None."""
-    from unittest.mock import MagicMock
+def _worker_settings() -> WorkerSettings:
+    # Single-channel publishes keep the recording client's surface to
+    # ``publish`` alone; the pipelined multi-channel fan-out is pinned in
+    # tests/test_progress_publish.py.
+    return WorkerSettings.load_from_dict(
+        {"TASKQ_SCHEMA_NAME": "taskq_test", "TASKQ_PROGRESS_PUBLISH_GLOBAL": "false"}
+    )
 
-    from taskq.progress._buffer import _ProgressBuffer
-    from taskq.worker.deps import WorkerDeps
 
+def _reloadable_deps(
+    *,
+    worker_pool: object,
+    redis_client: object,
+    settings: WorkerSettings,
+    reload_gate: ReloadGate | None = None,
+) -> SimpleNamespace:
+    """A ``WorkerDeps`` shell whose pool and Redis client a test can swap.
+
+    The consumer reads these fields through ``_live_worker_pool`` /
+    ``_live_redis_client``, so a namespace models the reloadable surface
+    without a second bootstrap; ``_swap`` below plays the reload.
+    """
+    return SimpleNamespace(
+        worker_pool=worker_pool,
+        redis_client=redis_client,
+        settings=settings,
+        progress_buffers={},
+        disowned_jobs=set(),
+        reload_gate=reload_gate,
+    )
+
+
+def _swap(deps: SimpleNamespace, **fields: object) -> None:
+    """Model a credential reload swapping the deps' live resources in place."""
+    for name, value in fields.items():
+        setattr(deps, name, value)
+
+
+class _RecordingRedis:
+    """Redis client double recording every publish it is asked to make."""
+
+    def __init__(self) -> None:
+        self.publishes: list[tuple[str, str]] = []
+
+    async def publish(self, channel: str, payload: str) -> int:
+        self.publishes.append((channel, payload))
+        return 1
+
+    def state_changes(self) -> list[str]:
+        """The status of each state-change event this client was sent."""
+        statuses: list[str] = []
+        for _channel, payload in self.publishes:
+            event = json.loads(payload)
+            if event["kind"] == "state_change":
+                statuses.append(event["status"])
+        return statuses
+
+    def progress_steps(self) -> list[int | None]:
+        """The step of each progress event this client was sent."""
+        steps: list[int | None] = []
+        for _channel, payload in self.publishes:
+            event = json.loads(payload)
+            if event["kind"] == "progress":
+                steps.append(event["step"])
+        return steps
+
+
+class _RecordingFlushPool(RecordingCheckoutPool):
+    """Worker-pool double recording every progress-flush checkout it serves.
+
+    The checkout contract (healthy, or ``times_out`` for a saturated pool) is
+    :class:`RecordingCheckoutPool`'s; this only supplies the healthy
+    connection's row, so the pre-terminal and crash flushes complete and
+    retire their delta.
+    """
+
+    def __init__(self, *, times_out: bool = False) -> None:
+        conn = AsyncMock()
+        conn.fetchrow.return_value = {"progress_seq": 1}
+        super().__init__(conn, times_out=times_out)
+
+
+class _RecordingClosePool:
+    """Pool double whose close() the reload drain is expected to reach."""
+
+    def __init__(self) -> None:
+        self.close_started = asyncio.Event()
+
+    async def close(self) -> None:
+        self.close_started.set()
+
+    def terminate(self) -> None:
+        raise AssertionError("the drain terminated a pool whose claims settled")
+
+
+class _RecordingReloadGate(ReloadGate):
+    """A real reload gate that reports what it held and where a drain waits.
+
+    ``await_quiet_entered`` fires as a drain enters the gate and
+    ``await_quiet_done`` once its answer is computed, so a test can prove the
+    drain was *parked inside* the gate (the claim is held) rather than merely
+    having reached it.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.claimed: list[object] = []
+        self.await_quiet_entered = asyncio.Event()
+        self.await_quiet_done = asyncio.Event()
+
+    @asynccontextmanager
+    async def claim(self, pool: object) -> AsyncGenerator[object, None]:
+        self.claimed.append(pool)
+        async with super().claim(pool) as held_pool:
+            yield held_pool
+
+    async def await_quiet(self, pool: object, *, drain_timeout: float) -> bool:
+        self.await_quiet_entered.set()
+        quiet = await super().await_quiet(pool, drain_timeout=drain_timeout)
+        self.await_quiet_done.set()
+        return quiet
+
+
+class _RotatingDenialRegistry:
+    """Registry double that denies one admission and rotates deps in the gap.
+
+    The release event the retry waits on is already set, so the retry wakes
+    without the backoff cadence elapsing, and every attempt's
+    ``(pg_pool, redis_client)`` is recorded so a test can see what the woken
+    attempt used.
+    """
+
+    def __init__(self, rotate: Callable[[], None]) -> None:
+        self._rotate = rotate
+        self.attempts: list[tuple[object, object]] = []
+        self._release_event = asyncio.Event()
+        self._release_event.set()
+
+    async def acquire_for_actor(self, **kwargs: object) -> list[object]:
+        self.attempts.append((kwargs["pg_pool"], kwargs["redis_client"]))
+        if len(self.attempts) == 1:
+            self._rotate()
+            raise ReservationUnavailable(
+                bucket_name="queue-cap",
+                retry_after=timedelta(seconds=5),
+                source="reservation",
+            )
+        return [_STUB_HANDLE]
+
+    def bucket_release_event(self, bucket_name: str) -> asyncio.Event:
+        return self._release_event
+
+
+class _TransactionConn:
+    """Minimal asyncpg.Connection stand-in with the tx path's two faces."""
+
+    class _Transaction:
+        async def __aenter__(self) -> "_TransactionConn._Transaction":
+            return self
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+    def transaction(self) -> "_TransactionConn._Transaction":
+        return self._Transaction()
+
+    async def execute(self, query: str, *args: object) -> str:
+        return ""
+
+
+async def test_release_after_a_pool_rotation_uses_the_live_pool() -> None:
+    """A job that outlives a credential reload acquires and releases through
+    the pool deps carries at each round trip, not the pool it started on, and
+    holds each under the reload gate so the drain cannot close it mid-call."""
+    rl_reg = _StubRateLimitRegistry()
     backend = _FakeBackend()
-    clk: Clock = FakeClock(_NOW)
-    cfg = default_actor_config()
     job = make_job_row()
-    buffers: dict[UUID, _ProgressBuffer] = {}
+    old_pool, new_pool = object(), object()
+    gate = _RecordingReloadGate()
+    deps = _reloadable_deps(
+        worker_pool=old_pool, redis_client=None, settings=_worker_settings(), reload_gate=gate
+    )
+    actor_entered, release_actor = asyncio.Event(), asyncio.Event()
 
-    settings = WorkerSettings.load_from_dict({"TASKQ_SCHEMA_NAME": "taskq_test"})
-
-    deps = MagicMock(spec=WorkerDeps)
-    deps.progress_buffers = buffers
-    deps.worker_pool = None
-    deps.settings = settings
-    deps.redis_client = None
-    deps.disowned_jobs = set()
-
-    progress_called = False
-
-    async def actor(_job: object, ctx: JobContext[BaseModel]) -> dict[str, object]:
-        nonlocal progress_called
-        assert isinstance(ctx, JobContext)
-        await ctx.progress(step=1)
-        progress_called = True
+    async def actor(_job: object, _ctx: JobContext[BaseModel]) -> dict[str, object]:
+        actor_entered.set()
+        await release_actor.wait()
         return {"ok": True}
 
-    result = await consume_one_job(
-        as_backend(backend),
-        job,
-        _WORKER_ID,
-        deps=deps,
-        run_actor=actor,
-        actor_config=cfg,
-        payload_type=EmptyPayload,
-        clock=clk,
-        worker_pool=None,
-        settings=settings,
-        redis_client=None,
+    task = asyncio.create_task(
+        consume_one_job(
+            as_backend(backend),
+            job,
+            _WORKER_ID,
+            deps=deps,
+            run_actor=actor,
+            actor_config=default_actor_config(),
+            payload_type=EmptyPayload,
+            clock=FakeClock(_NOW),
+            rate_limit_registry=rl_reg,
+            rate_limits=["tb"],
+            worker_pool=old_pool,
+        )
     )
-    assert result == "succeeded"
-    assert progress_called
+    await actor_entered.wait()
+    _swap(deps, worker_pool=new_pool)
+    release_actor.set()
+
+    assert await task == "succeeded"
+    assert [call["pg_pool"] for call in rl_reg.acquire_calls] == [old_pool]
+    assert [call["pg_pool"] for call in rl_reg.release_calls] == [new_pool]
+    assert gate.claimed == [old_pool, new_pool], (
+        "both the acquire and the release must hold the pool they use"
+    )
+
+
+async def test_release_without_deps_uses_the_pool_the_caller_passed() -> None:
+    """A direct caller carrying no deps releases through the pool it passed,
+    the documented fallback the live resolution falls back to."""
+    rl_reg = _StubRateLimitRegistry()
+    pool = object()
+
+    async def actor(_job: object, _ctx: JobContext[BaseModel]) -> dict[str, object]:
+        return {"ok": True}
+
+    assert (
+        await consume_one_job(
+            as_backend(_FakeBackend()),
+            make_job_row(),
+            _WORKER_ID,
+            run_actor=actor,
+            actor_config=default_actor_config(),
+            payload_type=EmptyPayload,
+            clock=FakeClock(_NOW),
+            rate_limit_registry=rl_reg,
+            rate_limits=["tb"],
+            worker_pool=pool,
+        )
+        == "succeeded"
+    )
+    assert [call["pg_pool"] for call in rl_reg.release_calls] == [pool]
+
+
+async def test_old_pool_close_waits_for_an_in_flight_release_claim() -> None:
+    """The reload drain cannot close the pool under a release still running.
+
+    The consumer's outer ``finally`` claims the live pool for its release
+    round trip; ``_drain_old_pool`` waits for that claim before calling
+    ``close()``, so a rotation mid-release lands after the statement instead
+    of closing the pool underneath it.
+    """
+    allow_release = asyncio.Event()
+    rl_reg = _StubRateLimitRegistry(release_gate=allow_release)
+    old_pool = _RecordingClosePool()
+    gate = _RecordingReloadGate()
+    deps = _reloadable_deps(
+        worker_pool=old_pool,
+        redis_client=None,
+        settings=_worker_settings(),
+        reload_gate=gate,
+    )
+    actor_entered, release_actor = asyncio.Event(), asyncio.Event()
+
+    async def actor(_job: object, _ctx: JobContext[BaseModel]) -> dict[str, object]:
+        actor_entered.set()
+        await release_actor.wait()
+        return {"ok": True}
+
+    task = asyncio.create_task(
+        consume_one_job(
+            as_backend(_FakeBackend()),
+            make_job_row(),
+            _WORKER_ID,
+            deps=deps,
+            run_actor=actor,
+            actor_config=default_actor_config(),
+            payload_type=EmptyPayload,
+            clock=FakeClock(_NOW),
+            rate_limit_registry=rl_reg,
+            rate_limits=["tb"],
+        )
+    )
+    await actor_entered.wait()
+    release_actor.set()
+    await rl_reg.release_entered.wait()
+
+    # The gate's graceful bound, far larger than this test needs: the claim,
+    # never the timeout, must be what keeps the drain waiting.
+    _drain_old_pool(old_pool, "worker", 30.0, gate=gate)
+    await gate.await_quiet_entered.wait()
+    try:
+        assert not gate.await_quiet_done.is_set(), (
+            "the drain's gate wait answered while a release still held the pool"
+        )
+        assert not old_pool.close_started.is_set(), (
+            "the reload closed the pool while an in-flight release still held it"
+        )
+    finally:
+        # Released on every path so a failing assertion above cannot leave the
+        # consumer parked inside its release past the end of the test.
+        allow_release.set()
+
+    assert await task == "succeeded"
+    await old_pool.close_started.wait()
+
+
+async def test_autonomous_success_flushes_and_publishes_on_the_rotated_clients() -> None:
+    """The autonomous success path flushes and publishes through the pool and
+    Redis client deps carries after a mid-body reload - the same live
+    resolution ``JobContext.progress()`` makes for its own publishes. The
+    dispatch-time arguments deliberately name the retired objects too: live
+    deps remain authoritative rather than merely filling in absent arguments."""
+    backend = _FakeBackend()
+    job = make_job_row()
+    settings = _worker_settings()
+    old_pool, new_pool = _RecordingFlushPool(), _RecordingFlushPool()
+    old_redis, new_redis = _RecordingRedis(), _RecordingRedis()
+    deps = _reloadable_deps(worker_pool=old_pool, redis_client=old_redis, settings=settings)
+
+    async def actor(_job: object, ctx: JobContext[BaseModel]) -> dict[str, object]:
+        await ctx.progress(step=1)
+        _swap(deps, worker_pool=new_pool, redis_client=new_redis)
+        await ctx.progress(step=2)
+        return {"ok": True}
+
+    assert (
+        await consume_one_job(
+            as_backend(backend),
+            job,
+            _WORKER_ID,
+            deps=deps,
+            run_actor=actor,
+            actor_config=default_actor_config(),
+            payload_type=EmptyPayload,
+            clock=FakeClock(_NOW),
+            worker_pool=old_pool,
+            redis_client=old_redis,
+        )
+        == "succeeded"
+    )
+
+    assert old_pool.acquire_timeouts == [], (
+        "the pre-terminal flush used the pool the reload replaced"
+    )
+    assert new_pool.acquire_timeouts == [settings.dispatcher_command_timeout]
+    assert old_redis.state_changes() == ["running"]
+    assert new_redis.state_changes() == ["succeeded"]
+    assert old_redis.progress_steps() == [1]
+    assert new_redis.progress_steps() == [2], (
+        "the consumer must wire the live deps getter into the actor's JobContext"
+    )
+
+
+@pytest.mark.parametrize("transactional", [False, True], ids=["autonomous", "transactional"])
+async def test_failure_path_flushes_and_publishes_on_the_rotated_clients(
+    transactional: bool,
+) -> None:
+    """The exception dispatch path resolves the live pool for its
+    pre-terminal flush and the live Redis client for its terminal publish."""
+    job = make_job_row(attempt=3, max_attempts=3)
+    settings = _worker_settings()
+    old_pool, new_pool = _RecordingFlushPool(), _RecordingFlushPool()
+    old_redis, new_redis = _RecordingRedis(), _RecordingRedis()
+    deps = _reloadable_deps(worker_pool=old_pool, redis_client=old_redis, settings=settings)
+
+    async def actor(_job: object, ctx: JobContext[BaseModel]) -> dict[str, object]:
+        await ctx.progress(step=1)
+        _swap(deps, worker_pool=new_pool, redis_client=new_redis)
+        raise RuntimeError("actor blew up")
+
+    assert (
+        await consume_one_job(
+            as_backend(_FakeBackend()),
+            job,
+            _WORKER_ID,
+            deps=deps,
+            run_actor=actor,
+            actor_config=default_actor_config(),
+            payload_type=EmptyPayload,
+            clock=FakeClock(_NOW),
+            transaction_conn=_TransactionConn() if transactional else None,  # pyright: ignore[reportArgumentType]  # Why: the double models the asyncpg connection faces the transactional path uses.
+        )
+        == "failed"
+    )
+
+    assert old_pool.acquire_timeouts == []
+    assert new_pool.acquire_timeouts == [settings.dispatcher_command_timeout]
+    assert old_redis.state_changes() == ["running"]
+    assert new_redis.state_changes() == ["failed"]
+
+
+async def test_cancel_publishes_through_the_rotated_redis_client() -> None:
+    """A cancellation that arrives after a reload publishes its terminal
+    state change through the live Redis client and crash-flushes through the
+    live pool."""
+    settings = _worker_settings()
+    old_pool, new_pool = _RecordingFlushPool(), _RecordingFlushPool()
+    old_redis, new_redis = _RecordingRedis(), _RecordingRedis()
+    deps = _reloadable_deps(worker_pool=old_pool, redis_client=old_redis, settings=settings)
+
+    async def actor(_job: object, ctx: JobContext[BaseModel]) -> dict[str, object]:
+        await ctx.progress(step=1)
+        _swap(deps, worker_pool=new_pool, redis_client=new_redis)
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await consume_one_job(
+            as_backend(_FakeBackend()),
+            make_job_row(),
+            _WORKER_ID,
+            deps=deps,
+            run_actor=actor,
+            actor_config=default_actor_config(),
+            payload_type=EmptyPayload,
+            clock=FakeClock(_NOW),
+        )
+
+    assert old_pool.acquire_timeouts == []
+    assert new_pool.acquire_timeouts == [settings.dispatcher_command_timeout]
+    assert old_redis.state_changes() == ["running"]
+    assert new_redis.state_changes() == ["cancelled"]
+
+
+async def test_interrupt_publishes_through_the_rotated_redis_client() -> None:
+    """A shutdown interruption resolves the replacement Redis client for its
+    non-terminal state change and the replacement pool for its crash flush."""
+    settings = _worker_settings()
+    old_pool, new_pool = _RecordingFlushPool(), _RecordingFlushPool()
+    old_redis, new_redis = _RecordingRedis(), _RecordingRedis()
+    deps = _reloadable_deps(worker_pool=old_pool, redis_client=old_redis, settings=settings)
+    active_jobs = ActiveJobRegistry()
+    backend = _FakeBackend()
+
+    async def actor(running: JobRow, ctx: JobContext[BaseModel]) -> dict[str, object]:
+        await ctx.progress(step=1)
+        entry = active_jobs.get(running.id)
+        assert entry is not None
+        entry.cancel_origin = CancelOrigin.SHUTDOWN
+        _swap(deps, worker_pool=new_pool, redis_client=new_redis)
+        raise asyncio.CancelledError
+
+    with pytest.raises(asyncio.CancelledError):
+        await consume_one_job(
+            as_backend(backend),
+            make_job_row(),
+            _WORKER_ID,
+            deps=deps,
+            run_actor=actor,
+            actor_config=default_actor_config(),
+            payload_type=EmptyPayload,
+            clock=FakeClock(_NOW),
+            active_jobs=active_jobs,
+        )
+
+    assert len(backend.mark_interrupted_calls) == 1
+    assert backend.mark_cancelled_calls == []
+    assert old_pool.acquire_timeouts == []
+    assert new_pool.acquire_timeouts == [settings.dispatcher_command_timeout]
+    assert old_redis.state_changes() == ["running"]
+    assert new_redis.state_changes() == ["pending"]
+
+
+async def test_crash_flush_after_a_pool_rotation_uses_the_live_pool() -> None:
+    """When the pre-terminal flush and the terminal write both fail, the
+    crash flush still resolves the pool deps carries now, never the pool the
+    attempt started on."""
+    settings = _worker_settings()
+    old_pool = _RecordingFlushPool()
+    new_pool = _RecordingFlushPool(times_out=True)
+    deps = _reloadable_deps(worker_pool=old_pool, redis_client=None, settings=settings)
+
+    async def actor(_job: object, ctx: JobContext[BaseModel]) -> dict[str, object]:
+        await ctx.progress(step=1, detail="halfway")
+        _swap(deps, worker_pool=new_pool)
+        raise RuntimeError("actor blew up")
+
+    with structlog.testing.capture_logs():
+        await consume_one_job(
+            as_backend(_UndeliverableTerminalWriteBackend()),
+            make_job_row(),
+            _WORKER_ID,
+            deps=deps,
+            run_actor=actor,
+            actor_config=default_actor_config(),
+            payload_type=EmptyPayload,
+            clock=FakeClock(_NOW),
+        )
+
+    assert old_pool.acquire_timeouts == [], (
+        "a post-rotation flush used the pool the reload replaced"
+    )
+    assert new_pool.acquire_timeouts == [settings.dispatcher_command_timeout] * 2, (
+        "both the pre-terminal and the crash flush must resolve the live pool"
+    )
+
+
+async def test_transactional_success_flushes_and_publishes_on_the_rotated_clients() -> None:
+    """The transactional success path flushes and publishes through the live
+    pool and Redis client while the transaction stays attempt-scoped."""
+    settings = _worker_settings()
+    old_pool, new_pool = _RecordingFlushPool(), _RecordingFlushPool()
+    old_redis, new_redis = _RecordingRedis(), _RecordingRedis()
+    deps = _reloadable_deps(worker_pool=old_pool, redis_client=old_redis, settings=settings)
+
+    async def actor(_job: object, ctx: JobContext[BaseModel]) -> dict[str, object]:
+        await ctx.progress(step=1)
+        _swap(deps, worker_pool=new_pool, redis_client=new_redis)
+        return {"ok": True}
+
+    assert (
+        await consume_one_job(
+            as_backend(_FakeBackend()),
+            make_job_row(),
+            _WORKER_ID,
+            deps=deps,
+            run_actor=actor,
+            actor_config=default_actor_config(),
+            payload_type=EmptyPayload,
+            clock=FakeClock(_NOW),
+            transaction_conn=_TransactionConn(),  # pyright: ignore[reportArgumentType]  # Why: the double models the two asyncpg.Connection faces the tx path uses (transaction(), execute()).
+        )
+        == "succeeded"
+    )
+
+    assert old_pool.acquire_timeouts == []
+    assert new_pool.acquire_timeouts == [settings.dispatcher_command_timeout]
+    assert old_redis.state_changes() == ["running"]
+    assert new_redis.state_changes() == ["succeeded"]
+
+
+async def test_denial_retry_rotates_to_the_live_worker_pool_and_redis() -> None:
+    """A consumer woken from a reservation denial acquires through the pool
+    and built-in Redis client deps carries then: the reload ran while it
+    waited, so the wait must not pin the retired clients."""
+    from taskq.worker._consumer import (  # pyright: ignore[reportPrivateUsage]  # Why: the pin drives the retry helper directly, the seam the acquire boundary and the workflow gate share.
+        _acquire_for_actor_with_denial_retry,
+    )
+
+    settings = _worker_settings()
+    old_pool, new_pool = object(), object()
+    old_redis, new_redis = object(), object()
+    gate = _RecordingReloadGate()
+    deps = _reloadable_deps(
+        worker_pool=old_pool, redis_client=old_redis, settings=settings, reload_gate=gate
+    )
+
+    class _RetryClaimRegistry(_RotatingDenialRegistry):
+        async def acquire_for_actor(self, **kwargs: object) -> list[object]:
+            if self.attempts:
+                assert await gate.await_quiet(old_pool, drain_timeout=0.0), (
+                    "the denied attempt's pool claim must end before the retry wait"
+                )
+            return await super().acquire_for_actor(**kwargs)
+
+    registry = _RetryClaimRegistry(
+        lambda: _swap(deps, worker_pool=new_pool, redis_client=new_redis)
+    )
+
+    acquired = await _acquire_for_actor_with_denial_retry(
+        registry,  # pyright: ignore[reportArgumentType]  # Why: the double models the registry surface this helper uses (acquire_for_actor, bucket_release_event).
+        rate_limits=["tb"],
+        reservations=(),
+        job_id=make_job_row().id,
+        worker_id=_WORKER_ID,
+        payload=None,
+        redis_client=old_redis,  # pyright: ignore[reportArgumentType]  # Why: an identity token stands in for the client; only identity is under test.
+        pg_pool=old_pool,  # pyright: ignore[reportArgumentType]  # Why: an identity token stands in for the pool; only identity is under test.
+        clock=FakeClock(_NOW),
+        settings=settings,
+        job_log=structlog.get_logger("test_consumer"),
+        deps=deps,  # pyright: ignore[reportArgumentType]  # Why: the namespace carries exactly the fields the helper's live resolution reads.
+    )
+
+    assert acquired == [_STUB_HANDLE]
+    assert registry.attempts == [(old_pool, old_redis), (new_pool, new_redis)]
+    assert gate.claimed == [old_pool, new_pool], "each attempt claims the pool it acquires on"
+    assert await gate.await_quiet(new_pool, drain_timeout=0.0), (
+        "the acquire claim must be released before the retry waits again"
+    )
+
+
+_DEPS_OWNED_REDIS = object()
+_USER_DI_REDIS = object()
+
+
+@pytest.mark.parametrize(
+    ("deps_redis", "caller_redis"),
+    [
+        pytest.param(_DEPS_OWNED_REDIS, _USER_DI_REDIS, id="distinct-user-di-client"),
+        pytest.param(None, _USER_DI_REDIS, id="deps-redis-off"),
+        pytest.param(_DEPS_OWNED_REDIS, None, id="workflow-gate-passes-none"),
+    ],
+)
+async def test_denial_retry_keeps_a_callers_own_redis_client(
+    deps_redis: object | None,
+    caller_redis: object | None,
+) -> None:
+    """Only the worker's own built-in Redis client follows deps across
+    retries: a user-registered DI provider, and the workflow gate's
+    deliberate None, belong to the caller and survive the reload."""
+    from taskq.worker._consumer import (  # pyright: ignore[reportPrivateUsage]  # Why: the pin drives the retry helper directly, the seam the acquire boundary and the workflow gate share.
+        _acquire_for_actor_with_denial_retry,
+    )
+
+    rotated = object()
+    settings = _worker_settings()
+    deps = _reloadable_deps(worker_pool=object(), redis_client=deps_redis, settings=settings)
+    registry = _RotatingDenialRegistry(lambda: _swap(deps, redis_client=rotated))
+
+    await _acquire_for_actor_with_denial_retry(
+        registry,  # pyright: ignore[reportArgumentType]  # Why: the double models the registry surface this helper uses (acquire_for_actor, bucket_release_event).
+        rate_limits=["tb"],
+        reservations=(),
+        job_id=make_job_row().id,
+        worker_id=_WORKER_ID,
+        payload=None,
+        redis_client=caller_redis,  # pyright: ignore[reportArgumentType]  # Why: an identity token stands in for the client; only identity is under test.
+        pg_pool=None,
+        clock=FakeClock(_NOW),
+        settings=settings,
+        job_log=structlog.get_logger("test_consumer"),
+        deps=deps,  # pyright: ignore[reportArgumentType]  # Why: the namespace carries exactly the fields the helper's live resolution reads.
+    )
+
+    assert [redis for _pool, redis in registry.attempts] == [caller_redis, caller_redis]
 
 
 # ── TimeoutError subclass: span/log error_class agreement ─────────────
