@@ -191,7 +191,6 @@ _SHIPPED_TESTING_ENV_VARS = frozenset(
     {
         # Read by the shipped test harness and documented testing helpers, not by
         # a settings model, so the field registries below cannot see them.
-        "TASKQ_TEST_DRAIN_CHUNK_PAUSE_S",
         "TASKQ_TEST_PG_DSN",
         "TASKQ_TEST_PG_IMAGE",
         "TASKQ_TEST_RUN_TOKEN",

@@ -87,15 +87,20 @@ async def _stop(proc: Any) -> None:
 
 
 async def _spawn(
-    conn: asyncpg.Connection, pg_dsn: str, schema: str, log_dir: Any, tag: str, *, hook: bool
+    conn: asyncpg.Connection,
+    pg_dsn: str,
+    schema: str,
+    log_dir: Any,
+    tag: str,
+    *,
+    pause_second_chunk: bool,
 ) -> Any:
     from tests.system_e2e._harness import spawn_joined_worker
 
     extra_env: dict[str, str] = {"TASKQ_QUEUES": _QUEUES, "TASKQ_MAX_CONCURRENCY": "32"}
-    if hook:
-        # THE CONTRACT'S TEST-ONLY FAULT-INJECTION POINT (never a
-        # production default; documented in taskq.workflows._emit).
-        extra_env["TASKQ_TEST_DRAIN_CHUNK_PAUSE_S"] = "45"
+    if pause_second_chunk:
+        # The pod's own test-only pause, installed by the entry module's proxy.
+        extra_env[entry.SECOND_CHUNK_PAUSE_ENV] = "45"
     return await spawn_joined_worker(
         conn,
         pg_dsn,
@@ -130,19 +135,19 @@ async def test_rotation_ceiling_kill_recovers_all_600_waiters(
     pg_dsn: str, module_pg_schema: ModulePgSchema, log_dir: Any
 ) -> None:
     """The 600-waiter estate: the real drain over real OS workers chunks at
-    the 200-win per-transaction ceiling, the test-only hook freezes the
-    SECOND chunk's transaction at the root position of the
-    root(admission) -> intent -> node order, the SIGKILL there leaves the
-    committed chunks and the pending generation durable, and the
-    replacement PID completes the estate from real rows with full
+    the 200-win per-transaction ceiling, the entry module's test-only
+    second-chunk pause freezes the SECOND chunk's transaction at the root
+    position of the root(admission) -> intent -> node order, the SIGKILL
+    there leaves the committed chunks and the pending generation durable, and
+    the replacement PID completes the estate from real rows with full
     coverage.
 
     THE DETERMINISTIC CONSTRUCTION: the control holds the flow's own
     session admission lock from BEFORE the victim's spawn, so every drain
     arm queues before any chunk runs; the victim's dispatcher pool is
     pinned to 2 connections, so at most two 200-win chunks interleave
-    before a queued chunk-2 transaction acquires the lock and freezes on
-    the hook (the hook fires only after a FULL 200-win chunk of the same
+    before a queued chunk-2 transaction acquires the lock and pauses
+    (the pause fires only after a FULL 200-win chunk of the same
     invocation committed — its firing is itself the ceiling's proof). The
     freeze position is therefore exactly 600 - 200*k parked rows with k
     in (1, 2) — the trajectory is densely polled and every observation
@@ -214,10 +219,10 @@ async def test_rotation_ceiling_kill_recovers_all_600_waiters(
         # included) queues here; no chunk can run until the release.
         await conn.execute("SELECT pg_advisory_lock(hashtext($1::text))", flow_id)
 
-        # THE VICTIM: the test-only hook (never a production default) and
+        # THE VICTIM: the entry module's test-only second-chunk pause and
         # the pinned 2-connection dispatcher pool (at most two drains run
         # concurrently, so at most two chunk-1s interleave before a
-        # chunk-2 freezes).
+        # chunk-2 pauses).
         from tests.system_e2e._harness import spawn_joined_worker
 
         victim = await spawn_joined_worker(
@@ -231,7 +236,7 @@ async def test_rotation_ceiling_kill_recovers_all_600_waiters(
                 "TASKQ_QUEUES": _QUEUES,
                 "TASKQ_MAX_CONCURRENCY": "32",
                 "TASKQ_DISPATCHER_POOL_SIZE": "2",
-                "TASKQ_TEST_DRAIN_CHUNK_PAUSE_S": "45",
+                entry.SECOND_CHUNK_PAUSE_ENV: "45",
             },
         )
 
@@ -300,8 +305,8 @@ async def test_rotation_ceiling_kill_recovers_all_600_waiters(
         # transaction holds ONLY the flow's admission advisory lock — no
         # jobs tuple locks, no wf_emit_capacity row locks — the ROOT
         # position of the root(admission) -> intent -> node order (the
-        # hook sits after the admission lock and before the intent's
-        # FOR UPDATE read).
+        # pause sits after the admission lock and before the intent's FOR
+        # UPDATE read).
         locks = await pool.fetch(
             """SELECT l.pid, l.locktype, c.relname AS rel, l.locktype
                FROM pg_locks l LEFT JOIN pg_class c ON c.oid = l.relation
@@ -354,7 +359,7 @@ async def test_rotation_ceiling_kill_recovers_all_600_waiters(
         assert after["failed"] == 0 and after["crashed"] == 0, after
 
         replacement = await _spawn(
-            conn, pg_dsn, schema, log_dir, "rotation-ceiling-replacement", hook=False
+            conn, pg_dsn, schema, log_dir, "rotation-ceiling-replacement", pause_second_chunk=False
         )
         assert replacement.proc.pid != victim_pid
 

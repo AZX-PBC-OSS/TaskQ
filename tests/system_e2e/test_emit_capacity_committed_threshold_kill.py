@@ -209,16 +209,15 @@ async def _spawn_pod(
     log_dir: Any,
     tag: str,
     *,
-    chunk_pause: bool = False,
+    second_chunk_pause: bool = False,
 ) -> WorkerProc:
     extra_env = {
         "TASKQ_QUEUES": _QUEUES,
-        "TASKQ_MAX_CONCURRENCY": "8" if not chunk_pause else "32",
+        "TASKQ_MAX_CONCURRENCY": "8" if not second_chunk_pause else "32",
     }
-    if chunk_pause:
-        # THE CONTRACT'S TEST-ONLY FAULT INJECTION POINT (the mid-chunk
-        # window's seam): never a production default.
-        extra_env["TASKQ_TEST_DRAIN_CHUNK_PAUSE_S"] = "45"
+    if second_chunk_pause:
+        # The pod's own test-only pause, installed by the entry module's proxy.
+        extra_env[entry.SECOND_CHUNK_PAUSE_ENV] = "45"
     return await spawn_joined_worker_from_pool(
         pool,
         pg_dsn,
@@ -814,9 +813,10 @@ async def test_mid_chunk_kill_completes_from_committed_wins_and_real_rows(
 
     Four hundred width-1 waiters use bound 800, leaving a 201st candidate
     fitting after the first 200-win transaction. Chunk 1 therefore commits
-    with work remaining, and the test-only pause hook holds chunk 2 open with
-    the generation pending. Seeding the intent pending prevents a competing
-    source-terminal drain from consuming that stable window.
+    with work remaining, and the entry module's test-only second-chunk pause
+    holds chunk 2 open with the generation pending. Seeding the intent pending
+    prevents a competing source-terminal drain from consuming that stable
+    window.
 
     The replacement reconciles from the durable rows: every waiter succeeds
     exactly once, every promotion counter is one, the intent is handled, and
@@ -935,21 +935,21 @@ async def test_mid_chunk_kill_completes_from_committed_wins_and_real_rows(
         # 45s mid-chunk freeze window before the test begins polling.
         await conn.execute(_admission_lock_sql(), flow_id)
         try:
-            # THE VICTIM carries the test-only chunk-pause hook (the seam the
-            # product lacked; documented in taskq.workflows._emit).
+            # THE VICTIM carries the entry module's test-only second-chunk
+            # pause: the window exists only in this suite's own worker entry.
             victim = await _spawn_pod(
                 pool,
                 pg_dsn,
                 schema,
                 log_dir,
                 "mid-chunk-drain-victim",
-                chunk_pause=True,
+                second_chunk_pause=True,
             )
         finally:
             await conn.execute(_admission_unlock_sql(), flow_id)
 
         # THE FREEZE: the estate's real drain runs chunk 1 (200 wins) to
-        # COMMIT, then the hook pauses inside chunk 2 holding ONLY the
+        # COMMIT, then the test-owned pause holds chunk 2 open holding ONLY the
         # flow's admission lock — the parked count freezes at exactly 200
         # (chunk 1's wins), the intent stays pending, and the promoted
         # A's claims and terminals proceed untouched.
@@ -963,7 +963,7 @@ async def test_mid_chunk_kill_completes_from_committed_wins_and_real_rows(
             )
 
         await _wait_for(_frozen, 0.1, 240, "the mid-chunk freeze never landed")
-        await asyncio.sleep(1.0)  # the freeze is stable: the hook holds the lock
+        await asyncio.sleep(1.0)  # the freeze is stable: the pause holds the lock
         after = await _flow_counts(pool, schema, flow_id)
         assert after["parked"] == 200, after
         assert after["succeeded"] >= 1, after
