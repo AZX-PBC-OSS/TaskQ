@@ -95,6 +95,7 @@ def clone_accepts_typed_options_and_clearing_values() -> ActorRef[Payload, Resul
         on_cancel=None,
         on_cancel_timeout=1.0,
         priority=1,
+        tags=["alpha", "tenant:acme"],
     )
 
 
@@ -122,6 +123,16 @@ async def clone_enqueues_a_handle_of_the_result_model(client: JobsClient) -> Res
 # ── Invalid usage ────────────────────────────────────────────────────────
 
 
+def declaration_rejects_non_string_tags() -> None:
+    """Red face: the parameterised decorator accepts tag strings, not arbitrary elements."""
+
+    @actor(
+        tags=[1, 2]
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): tags is Sequence[str] | None, not Sequence[int]
+    async def invalid_tags(payload: Payload) -> Result:
+        return Result(total=payload.value)
+
+
 def clone_rejects_a_positional_option() -> None:
     """Red face: every override is keyword-only."""
     produce.with_options(
@@ -134,6 +145,13 @@ def clone_rejects_a_wrongly_typed_option() -> None:
     produce.with_options(
         max_concurrent="many"
     )  # MUST_ERROR(reportArgumentType, invalid-argument-type): max_concurrent is int | Unset | KeepOption | None, not str
+
+
+def clone_rejects_non_string_tags() -> None:
+    """Red face: ``tags`` accepts tag strings, not arbitrary elements."""
+    produce.with_options(
+        tags=[1, 2]
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): tags is Sequence[str] | KeepOption | None, not Sequence[int]
 
 
 def clone_rejects_wrong_payload_specialization() -> None:

@@ -13,7 +13,6 @@ extras carries — takes ``created_at`` from its caller.
 
 import contextlib
 import inspect
-import re
 import warnings
 from collections.abc import Generator, Mapping, Sequence
 from dataclasses import replace
@@ -28,6 +27,7 @@ from opentelemetry.trace import Span, SpanKind, StatusCode
 from pydantic import BaseModel
 
 from taskq._ids import new_job_id
+from taskq._tags import TAG_RE, validate_and_dedup_tags
 from taskq._validation import validate_actor_payload
 from taskq.actor import ActorRef
 from taskq.backend._protocol import (
@@ -40,7 +40,6 @@ from taskq.backend._protocol import (
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical queue-name validator; redefining it here would let the enqueue and actor chokepoints drift.
 )
 from taskq.constants import (
-    _MAX_TAG_LENGTH,  # pyright: ignore[reportPrivateUsage]  # Why: the shared tag length bound; constants is its home so the admin package can read it without importing the client.
     MAX_IDEMPOTENCY_KEY_BYTES,
     ROOT_JOB_ID_METADATA_KEY,
     check_priority_domain,
@@ -115,54 +114,13 @@ class UniqueForNoIdentityWarner:
         )
 
 
-_TAG_RE: re.Pattern[str] = re.compile(r"\A\w(?:[\w\-:]*\w)?\Z")
-"""Tag validation regex: word chars and interior hyphens/colons, one char or longer.
-
-A tag starts and ends with a word character (``[A-Za-z0-9_]`` plus
-Unicode letters/digits) and may carry hyphens and colons between them;
-whitespace, other punctuation and a leading/trailing hyphen or colon are
-rejected. Interior colons admit the standard namespace-delimited
-convention (``tenant:acme``, ``env:us-east:1``): the tag column is an
-unbounded ``text[]`` bound with exact-match overlap filtering on every
-backend, so a colon is stored and compared as an opaque character — no
-downstream surface splits on it (the Admin UI's tag filter is
-comma-delimited, the CLI's ``--tag`` is a repeatable option). The
-optional ``(?:...)?`` group is what admits a single-character tag: the
-previous ``[\\w][\\w\\-]+[\\w]`` imposed a three-character minimum that
-rejected ``ci``, ``qa``, ``v1`` and ``p0`` for no storage reason;
-``_MAX_TAG_LENGTH`` is the only real bound.
-
-``\\A``/``\\Z``, not ``^``/``$``: Python's ``$`` also matches immediately
-before a trailing newline, so ``"tag\\n"`` satisfied ``^...$`` (see
-``_IDENT_RE``'s docstring in taskq.constants, same trap, same fix).
-"""
-
-
-def _validate_and_dedup_tags(tags: list[str] | None) -> tuple[str, ...]:
-    """Validate and deduplicate a list of tag strings.
-
-    Returns a deduplicated tuple preserving first-occurrence order.
-    Raises ValueError for invalid tags.
-    """
-    if tags is None:
-        return ()
-    seen: set[str] = set()
-    result: list[str] = []
-    for tag in tags:
-        if not tag:
-            raise ValueError("tag must not be empty")
-        if len(tag) > _MAX_TAG_LENGTH:
-            raise ValueError(f"tag exceeds {_MAX_TAG_LENGTH} characters: {tag!r}")
-        if not _TAG_RE.match(tag):
-            raise ValueError(
-                f"invalid tag {tag!r}: must match pattern {_TAG_RE.pattern} "
-                "(word chars plus interior hyphens/colons only, no "
-                "leading/trailing hyphen or colon)"
-            )
-        if tag not in seen:
-            seen.add(tag)
-            result.append(tag)
-    return tuple(result)
+# Compatibility re-exports of the shared tag rules in :mod:`taskq._tags`:
+# existing internal callers and tests import these private names from the
+# client argument builder, while the grammar itself lives in one stdlib-only
+# leaf module so the actor declaration and admin package can import it without
+# pulling in the client.
+_TAG_RE = TAG_RE
+_validate_and_dedup_tags = validate_and_dedup_tags
 
 
 def validate_idempotency(

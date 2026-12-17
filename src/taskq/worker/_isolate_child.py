@@ -290,6 +290,9 @@ def actor_declaration_fingerprint(ref: ActorRef[Any, Any]) -> str:
         else None
     )
     material = {
+        # Enqueue-time metadata (``priority``, ``tags``) is deliberately absent:
+        # a deployment clone may override either through ``with_options``
+        # without changing the handler declaration the child executes.
         "name": ref.name,
         "module": getattr(fn, "__module__", ""),
         "qualname": getattr(fn, "__qualname__", ""),

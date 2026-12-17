@@ -102,6 +102,11 @@ class TestTagValidation:
         for tag in invalid_tags:
             assert not _TAG_RE.match(tag), f"tag {tag!r} should be invalid"
 
+    def test_tag_at_max_length_is_accepted(self) -> None:
+        """The 255-character bound is inclusive."""
+        tag = "a" * 255
+        assert _validate_and_dedup_tags([tag]) == (tag,)
+
     def test_tag_exceeds_max_length_raises(self) -> None:
         """Tags over 255 chars raise ValueError."""
         long_tag = "a" * 256
@@ -457,6 +462,18 @@ class TestBuildEnqueueArgs:
             _TagPayload(value="test"),
         )
         assert args.tags == ()
+
+    @pytest.mark.parametrize(
+        "bare", ["ci", b"ci", bytearray(b"ci")], ids=["str", "bytes", "bytearray"]
+    )
+    def test_build_enqueue_args_rejects_bare_string_like_tags(self, bare: object) -> None:
+        """The enqueue boundary refuses string-like values instead of iterating them."""
+        with pytest.raises(TypeError, match="sequence of tag strings"):
+            build_enqueue_args(
+                _tag_actor,
+                _TagPayload(value="test"),
+                tags=bare,  # type: ignore[arg-type]  # Why: deliberately exercising runtime rejection of a wrongly typed public argument.
+            )
 
 
 # ── backend_pair tests (integration) ─────────────────────────────────────
