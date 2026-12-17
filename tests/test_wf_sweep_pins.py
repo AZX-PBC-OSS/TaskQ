@@ -2,9 +2,9 @@
 
 Driven against a live Postgres through the REAL engine; the shared seed
 helpers + fixtures live in ``tests/_wf_fixtures.py`` (the composed-fixture
-home), the red-output sink flushes to ``.measurements/pin-reds.json`` (a
-file that gets READ — BUILD-PROTOCOL §2), the shipped invariants green,
-the unfenced variants kept in this file forever as the rejected shapes.
+home), rejected variants leave run-scoped scratch captures, the shipped
+invariants green, the unfenced variants kept in this file forever as the
+rejected shapes.
 """
 
 # Why: every f-string SQL below interpolates only the module fixture's own throwaway schema identifier (validated against _IDENT_RE) or renders the engine's own named constants with a named mutation; all values are $n-bound.
@@ -363,7 +363,7 @@ async def test_pin_2_dispatch_fence_refuses_post_cancel_claim(
     # ``true`` — the mutation, composed on the rendered statement (the same
     # shape the production dispatch runs). The unregistered worker then claims
     # the still-pending ``live2`` row: the leg is load-bearing, the damage
-    # observed and recorded to the red sink. (The external source-level
+    # observed and recorded in a scratch capture. (The external source-level
     # scenario — the mutation in ``_WF_EXEC_CAPABLE_CTE`` itself, this pin red
     # at the refusal above — is captured in
     # ``.measurements/attack/R2-red-exec-capable-leg.txt``.)
@@ -396,8 +396,7 @@ async def test_pin_2_dispatch_fence_refuses_post_cancel_claim(
 
     # the fenced claim's shape (the fence's EXISTS rides as a per-row subplan
     # that vanilla rows never evaluate) — the full plan, every row of it,
-    # recorded to the red sink (a file that gets read; the async-safe path — no
-    # blocking file IO in the event loop). ``fetchval`` returns only the first
+    # recorded in a scratch capture. ``fetchval`` returns only the first
     # plan line — the bare top-level ``Update`` summary proves nothing about
     # plan shape; the subplan's shape lives in the deeper rows.
     plan_rows = await wf_conn.fetch(

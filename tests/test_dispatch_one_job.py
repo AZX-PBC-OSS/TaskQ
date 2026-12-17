@@ -77,7 +77,7 @@ class _TransDep:
 
 # Why the alias: this suite's historical name for the shared
 # dispatch-admission double. The local call sites and the downstream
-# importers (tests/test_audit_cov_worker_arms.py,
+# importers (tests/test_worker_execution_boundaries.py,
 # tests/test_review_terminal_batches_pg.py) reach it by this name.
 _FakeWorkerDeps = FakeWorkerDeps
 

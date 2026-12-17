@@ -31,9 +31,9 @@ touches terminal rows only), and greened G7 on a dead run.
   one-pass heal itself and reds when the reported state still disagrees
   (the corpse-stays-green blind spot, closed).
 
-The rejected shape (the mutation red, captured in
-``.measurements/wedge-pin-reds.json``): the reconstruction derives
-``running``; the maintenance pass leaves the root ``running``).
+The rejected shape (the mutation red) leaves a run-scoped scratch capture:
+the reconstruction derives ``running`` and the maintenance pass leaves the
+root ``running``.
 """
 
 from __future__ import annotations

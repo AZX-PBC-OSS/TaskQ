@@ -1,8 +1,8 @@
 """In-process workflow engine unit tests: seam-only UUID generation, redact-before-persist, canonical and exact persisted hashes, deadlock-retry budget, and body-from-definition resolution.
 
 All tests in this module run hermetically in-process without Postgres; the
-shared seed helpers and fixtures live in ``tests/_wf_fixtures.py`` and the
-red-output sink flushes to ``.measurements/pin-reds.json``.
+shared seed helpers and fixtures live in ``tests/_wf_fixtures.py`` and rejected
+variants leave run-scoped scratch captures for diagnosis.
 """
 
 # Why: every f-string SQL below interpolates only the module fixture's own throwaway schema identifier (validated against _IDENT_RE) or renders the engine's own named constants with a named mutation; all values are $n-bound.
@@ -16,6 +16,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -30,7 +31,28 @@ from taskq.workflows.engine import (
     DeadlockRetriesExhaustedError,
     _deadlock_retry,  # pyright: ignore[reportPrivateUsage]  # Why: the pin drives the retry helper directly; it is the module-private seam by design (the public entry is finalize_node).
 )
-from tests._wf_fixtures import RedLog
+from tests._wf_fixtures import REDLOG_CAPTURES_DIR_ENV, RedLog
+
+
+def test_redlog_persists_scratch_capture_payload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Rejected variants retain their diagnostic payload in a run-scoped capture."""
+    monkeypatch.setenv(REDLOG_CAPTURES_DIR_ENV, str(tmp_path))
+    log = RedLog()
+    observed = {"derived": ["blocked"], "unmapped": ["blocked"]}
+
+    log.red("taxonomy/drift", "missing root mapping", observed)
+
+    captures = list(tmp_path.glob("*/*.json"))
+    assert len(captures) == 1
+    capture = captures[0]
+    payload = json.loads(capture.read_text())
+    assert payload["pin"] == "taxonomy/drift"
+    assert payload["mutation"] == "missing root mapping"
+    assert payload["observed"] == observed
+    assert payload["run"] == capture.parent.name
+
 
 # ── Pin 11: redact-before-persist (the canary never lands) ──────────────
 

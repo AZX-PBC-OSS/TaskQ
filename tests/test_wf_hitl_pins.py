@@ -2,8 +2,8 @@
 the cancel cascade, the reply handle.
 
 Each pin asserts the shipped behavior and names the rejected variant in
-its body; where the variant is a guard-flip, the mutation's red is
-captured to ``.measurements/t10-pin-reds.json``.
+its body; where the variant is a guard-flip, the mutation leaves a run-scoped
+scratch capture for diagnosis.
 """
 
 from __future__ import annotations

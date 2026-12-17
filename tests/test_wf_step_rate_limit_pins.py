@@ -27,8 +27,8 @@ SHAPE (one mechanism, the authoring face added)
   budget-free, LOUD — never a silent pass-through, the admitted-never-
   limited lie).
 
-The rejected shape (the mutation red, captured
-in ``.measurements/cons-cure2-reds.json``.
+The rejected shape (the mutation red) leaves a run-scoped scratch capture
+for diagnosis.
 """
 
 from __future__ import annotations
@@ -72,9 +72,8 @@ pytestmark = pytest.mark.integration
 
 @pytest.fixture
 def cons2_redlog() -> RedLog:
-    """The red sink for the consumer-face lane's FIX 2 pins."""
-    log = RedLog("cons-cure2-reds.json")
-    return log
+    """The scratch recorder for the consumer-face lane's rate-limit pins."""
+    return RedLog()
 
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)

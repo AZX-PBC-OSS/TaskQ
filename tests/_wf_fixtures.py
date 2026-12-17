@@ -7,7 +7,7 @@ nested conftest's fixtures for a file revisited non-adjacently in the
 argument list (pytest-dev/pytest#14971). The workflow pins span four files
 (the engine's finalize/sweep/fork families, the schema's structural +
 band families, the ledger family), so the seed helpers and the red-log
-sink live here once.
+recorder live here once.
 
 Every helper drives the REAL engine surfaces (``taskq.workflows``); the
 seed shapes are the flow-row/join-row/running-node representations the
@@ -21,10 +21,9 @@ import json
 import os
 import tempfile
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
-from hashlib import sha256
 from pathlib import Path
 from typing import Any, Final, NoReturn, cast
 from uuid import (
@@ -335,16 +334,14 @@ TERMINAL_SQL = "('succeeded','failed','cancelled','crashed','abandoned')"
 
 
 class RedLog:
-    """Append-only run-scoped sink for workflow test diagnostics."""
+    """Run-scoped scratch-capture recorder for workflow test diagnostics."""
 
-    def __init__(self, filename: str) -> None:
-        self._filename = filename
+    def __init__(self) -> None:
         self._run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{uuid4().hex[:8]}"
         self._captures_root = redlog_captures_root()
-        self.entries: list[dict[str, str]] = []
 
     def red(self, pin: str, mutation: str, observed: Any) -> None:
-        """Record one rejected variant entry and write its scratch capture."""
+        """Record one rejected variant and write its scratch capture."""
         self._captures_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         capture_dir = self._captures_root / self._run_id
         capture_dir.mkdir(parents=True, exist_ok=True)
@@ -358,132 +355,84 @@ class RedLog:
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
         capture.write_text(json.dumps(payload, indent=2, default=str, sort_keys=True))
-        digest = sha256(capture.read_bytes()).hexdigest()
-        self.entries.append(
-            {
-                "pin": pin,
-                "mutation": mutation,
-                "red": json.dumps(observed, default=str),
-                "run": self._run_id,
-                "capture": f"redlog-captures/{self._run_id}/{sanitized}.json",
-                "sha256": digest,
-            }
-        )
-
-    def flush(self) -> None:
-        MEASUREMENTS.mkdir(exist_ok=True)
-        record = {
-            "run": self._run_id,
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "entries": self.entries,
-            "captures_root": str(self._captures_root),
-        }
-        with (MEASUREMENTS / self._filename).open("a") as sink:
-            sink.write(json.dumps(record) + "\n")
 
 
 @pytest.fixture
-def engine_redlog() -> Iterator[RedLog]:
-    """The red sink for the engine pins (one file, read by the gate)."""
-    log = RedLog("pin-reds.json")
-    yield log
-    log.flush()
+def engine_redlog() -> RedLog:
+    """The scratch recorder for the engine pins."""
+    return RedLog()
 
 
 @pytest.fixture
-def ledger_redlog() -> Iterator[RedLog]:
-    """The red sink for the ledger pins."""
-    log = RedLog("ledger-pin-reds.json")
-    yield log
-    log.flush()
+def ledger_redlog() -> RedLog:
+    """The scratch recorder for the ledger pins."""
+    return RedLog()
 
 
 @pytest.fixture
-def hitl_redlog() -> Iterator[RedLog]:
-    """The red sink for the hold machinery's pins (the rejected variants)."""
-    log = RedLog("t10-pin-reds.json")
-    yield log
-    log.flush()
+def hitl_redlog() -> RedLog:
+    """The scratch recorder for the hold machinery's rejected variants."""
+    return RedLog()
 
 
 @pytest.fixture
-def loop_redlog() -> Iterator[RedLog]:
-    """The red sink for the loop drive bound loop pins (the mutation tests' reds)."""
-    log = RedLog("t19-pin-reds.json")
-    yield log
-    log.flush()
+def loop_redlog() -> RedLog:
+    """The scratch recorder for the loop-drive bound's rejected variants."""
+    return RedLog()
 
 
 @pytest.fixture
-def propagation_redlog() -> Iterator[RedLog]:
-    """The red sink for the failed-parent propagation's pins (the cascade family)."""
-    log = RedLog("t06-propagation-reds.json")
-    yield log
-    log.flush()
+def propagation_redlog() -> RedLog:
+    """The scratch recorder for the failed-parent propagation pins."""
+    return RedLog()
 
 
 @pytest.fixture
-def redlog() -> Iterator[RedLog]:
-    """The red sink for the streaming source's pins (the rejected variants)."""
-    log = RedLog("pin-reds.json")
-    yield log
-    log.flush()
+def redlog() -> RedLog:
+    """The scratch recorder for the streaming source's rejected variants."""
+    return RedLog()
 
 
 @pytest.fixture
-def progress_redlog() -> Iterator[RedLog]:
-    """The red sink for the progress reporting's pins (the rejected variants)."""
-    log = RedLog("t21-pin-reds.json")
-    yield log
-    log.flush()
+def progress_redlog() -> RedLog:
+    """The scratch recorder for the progress reporting's rejected variants."""
+    return RedLog()
 
 
 @pytest.fixture
-def createseam_redlog() -> Iterator[RedLog]:
-    """The red sink for the create-seam pins (the create's atomicity, the
-    run-key claim's honesty, the root-marker fence, the reap belt, the
+def createseam_redlog() -> RedLog:
+    """The scratch recorder for the create-seam pins (the create's atomicity,
+    the run-key claim's honesty, the root-marker fence, the reap belt, the
     packaged run)."""
-    log = RedLog("createseam-pin-reds.json")
-    yield log
-    log.flush()
+    return RedLog()
 
 
 @pytest.fixture
-def wedge_redlog() -> Iterator[RedLog]:
-    """The red sink for the crashed-terminal wedge pins (the
+def wedge_redlog() -> RedLog:
+    """The scratch recorder for the crashed-terminal wedge pins (the
     corpse-green shapes: the reconstruction's running, the maintenance
     pass's non-heal, the G7 blind spot)."""
-    log = RedLog("wedge-pin-reds.json")
-    yield log
-    log.flush()
+    return RedLog()
 
 
 @pytest.fixture
-def timer_redlog() -> Iterator[RedLog]:
-    """The red sink for the child flows durable-timer pins (the
-    rejected variants)."""
-    log = RedLog("t28-timer-pin-reds.json")
-    yield log
-    log.flush()
+def timer_redlog() -> RedLog:
+    """The scratch recorder for the child flows' durable-timer pins."""
+    return RedLog()
 
 
 @pytest.fixture
-def versioning_redlog() -> Iterator[RedLog]:
-    """The red sink for the versioning-contract pins (the redeploy
-    face's reds)."""
-    log = RedLog("t29-versioning-pin-reds.json")
-    yield log
-    log.flush()
+def versioning_redlog() -> RedLog:
+    """The scratch recorder for the versioning-contract pins."""
+    return RedLog()
 
 
 @pytest.fixture
-def timer_cures_redlog() -> Iterator[RedLog]:
-    """The red sink for the timer-fixes pins (the reds:
-    the trojan prefix, the broadcast leak, the explorer's template, the
-    10k tail, the versioning wedge's surface, the naive-datetime doc)."""
-    log = RedLog("timer-fixes-pin-reds.json")
-    yield log
-    log.flush()
+def timer_cures_redlog() -> RedLog:
+    """The scratch recorder for the timer-fixes pins (the trojan prefix,
+    the broadcast leak, the explorer's template, the 10k tail, the
+    versioning wedge's surface, the naive-datetime doc)."""
+    return RedLog()
 
 
 #: The G7 always-on assertion's mapping: the §17.5 derivation's workflow

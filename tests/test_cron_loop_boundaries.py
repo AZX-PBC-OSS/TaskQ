@@ -1,40 +1,20 @@
-"""Audit-coverage pins: the cron tick's attribution and telemetry arms.
+"""Boundary pins for the cron loop's violation attribution and telemetry arms.
 
-Every test here was written against a specific uncovered line
-(the audit-cov census, branch feat/audit-coverage); each documents the
-arm it closes, and each was mutation-proven (flipping the target line
-makes the test fail).
-
-Closed arms:
+Covered arms:
   - ``_attributable_violation``: the bounded cause-chain walk answers None
-    past depth 8 (cron_loop.py:1039).
-  - ``_attribute_violation``: the detail's value that is not a UUID
-    (cron_loop.py:1090-1091) and the detail's column list naming a column
-    TaskQ's own indexes never key (cron_loop.py:1103) are unattributable
-    on purpose — a strike follows only a verified colliding plan.
-  - ``tick_cron``: the schema identifier guard (cron_loop.py:1312).
+    past its depth limit.
+  - ``_attribute_violation``: the detail's value that is not a UUID, and
+    the detail's column list naming a column TaskQ's own indexes never
+    key, are unattributable on purpose — a strike follows only a verified
+    colliding plan.
+  - ``tick_cron``: the schema identifier guard.
   - ``_actor_failure_totals``: the absent-row and non-dict-aggregate
     decode arms answer the reconcile's "true zero" contract.
   - ``fetch_cron_disabled_counts``: empty result and missing contracted column
     fail loudly rather than fabricating zero.
   - ``_emit_on_commit``: a connection that cannot NOTIFY (a
     transaction-pooling proxy) retires exactly its own armed emission and
-    falls back to the inline emit (cron_loop.py:579).
-
-AUDIT CLASSIFICATION (c) — defensive-unreachable, left documented in
-code (each carries its own Why comment at the site):
-  - cron_loop.py:949-950 — the max-pending DST overlap's non-scheduled
-    defer arm: "Unreachable today: only the DST ``allof`` pair produces
-    more than one args and its extras are always future-scheduled."
-  - cron_loop.py:1908, 2001 — the monotonicity belt breaks: the
-    computation is pinned to answer strictly after its seed; the break is
-    the regression backstop that must not turn a hop into a loop.
-  - cron_loop.py:1245 — the per-plan landing's transient re-raise: the
-    transient-classification predicate it re-raises under is pinned
-    exhaustively at the loop boundary by tests/test_attack_loop_liveness
-    (every member of TRANSIENT_PG_ERRORS drives the real loop); hitting
-    THIS arm requires a PG-injected transient mid-landing inside a live
-    tick transaction — chaos-tier reach.
+    falls back to the inline emit.
 """
 
 from datetime import UTC, datetime, timedelta

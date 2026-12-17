@@ -1,9 +1,9 @@
 """The loop pins: the two walls, the carry, the ladder classes.
 
 The rejected shape: each pin's REJECTED VARIANT was run against the mutated guard
-(the mutation test — BUILD-PROTOCOL §2), the observed red captured to
-``.measurements/t19-pin-reds.json``; the unfenced CONSUME-BUDGET variant
-stays RED FOREVER (it is the dragon, not a bug to fix).
+(the mutation test — BUILD-PROTOCOL §2) and leaves a run-scoped scratch capture;
+the unfenced CONSUME-BUDGET variant stays RED FOREVER (it is the dragon, not a
+bug to fix).
 
 Pins (the ticket's numbering, the ones this suite carries):
   #1  the CONSUME-BUDGET dragon — recorded via the mutation test (the
@@ -838,7 +838,7 @@ async def test_consume_budget_dragon_red_forever(
         {
             "held_loop_killed_mid_hold": True,
             "operator_approval_refused": "deliver -> False",
-            "recorded finding": "the shipped arm carries AND NOT budget_paused; the scenario red is in t19-pin-reds.json",
+            "recorded finding": "the shipped arm carries AND NOT budget_paused",
         },
     )
     # The shipped arm's paused-row refusal (the green side of the scenario):
@@ -887,8 +887,7 @@ async def test_carry_optimistic_apply_dragon_red_forever(
             "carry_double_applied_on_resume": True,
             "iterations_run_for_one_work_unit": 2,
             "recorded finding": "the shipped law: the carry advances EXACTLY ONCE per "
-            "iteration, in the ADVANCE STATEMENT, one atomic write shared with "
-            "the cap guard; the scenario red is in t19-pin-reds.json",
+            "iteration, in the ADVANCE STATEMENT, one atomic write shared with the cap guard",
         },
     )
     # The shipped arm's single-apply law (the green side of the scenario):

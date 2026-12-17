@@ -25,8 +25,8 @@ terminal — the fan-in/cascade happens only at exhaustion, strictly after
 the last ladder attempt (the ts-ordered pin).
 
 Driven against a live Postgres through the REAL engine; the seed helpers
-live in ``tests/_wf_fixtures.py``; the red sink flushes to
-``.measurements/t06-propagation-reds.json`` (a file that gets READ).
+live in ``tests/_wf_fixtures.py`` and rejected variants leave run-scoped
+scratch captures for diagnosis.
 """
 
 from __future__ import annotations

@@ -25,8 +25,8 @@ dedup):
   truth).
 
 The rejected shape (the mutation red: no notify, no
-listener, no ``listener=`` param); the reds are captured in
-``.measurements/cons-cure3-reds.json``.
+listener, no ``listener=`` param) leaves a run-scoped scratch capture for
+diagnosis.
 """
 
 from __future__ import annotations
@@ -52,9 +52,8 @@ pytestmark = pytest.mark.integration
 
 @pytest.fixture
 def cons3_redlog() -> RedLog:
-    """The red sink for the push pins."""
-    log = RedLog("cons-cure3-reds.json")
-    return log
+    """The scratch recorder for the push pins."""
+    return RedLog()
 
 
 class Ingest(BaseModel):

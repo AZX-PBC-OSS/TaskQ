@@ -3,8 +3,8 @@ contract, driven against a live Postgres through the REAL engine.
 
 Method: every pin's rejected variant is made to manifest its dragon (the
 double-run, the two-transaction claim, the replay that launches a second
-run), the red output recorded to ``.measurements/ledger-pin-reds.json``,
-the shipped shape green. The contract the pins state: EXACTLY-once for
+run) and leaves a run-scoped scratch capture; the shipped shape stays green.
+The contract the pins state: EXACTLY-once for
 DB-local effects (the ledger claim + the ON CONFLICT path), AT-LEAST-once
 for external effects with the ledger dedup. The FIRES themselves are
 exactly-once: the ``wf_join_fire`` UNIQUE makes a re-derived join fire once,

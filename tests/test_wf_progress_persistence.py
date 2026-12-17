@@ -5,8 +5,8 @@ pinned here against the built surface.
 
 The evidence: each pin's REJECTED VARIANT (the spike's dragons)
 is named in the docstring and — where the variant is observable — exercised
-with the red captured to ``.measurements/t21-pin-reds.json``. The unfenced
-variants stay RED FOREVER (they are the dragons, not bugs).
+with a run-scoped scratch capture left for diagnosis. The unfenced variants
+stay RED FOREVER (they are the dragons, not bugs).
 
 * the STATE channel — ``wf_node_progress``: one row per (node, channel),
   upserted latest-wins + the honest occurrence counter. The row count is

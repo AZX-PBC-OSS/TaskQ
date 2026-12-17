@@ -1,9 +1,9 @@
 """The CLI pins: ``taskq flows`` — one question, one surface.
 
 The evidence: the taxonomy-drift pin is collected with its REJECTED VARIANT —
-it scenarios the mutated vocabulary and captures the observed red to
-``.measurements/t12-pin-reds.json``. The surface-walk + output-contract
-pins ride the REAL engine (a live run on the migrated schema): every
+it scenarios the mutated vocabulary and leaves a run-scoped scratch capture.
+The surface-walk + output-contract pins ride the REAL engine (a live run on
+the migrated schema): every
 command's exit code + output shape is pinned against a run the FlowRunner
 drove, not a canned fixture. The read verbs' read-only contract is proven
 against a PostgreSQL session that refuses every write.
@@ -1906,7 +1906,7 @@ def test_taxonomy_drift_pin(engine_redlog: RedLog) -> None:
     from tests._wf_fixtures import G7_DERIVED_TO_ROOT
 
     derived = set(typing.get_args(WorkflowStatus))
-    # a new derived status without a root-row mapping row = the drift. . The
+    # A new derived status without a root-row mapping row is the drift. The
     # rejected variant: drop one mapping row → this assert reds.
     if derived != set(G7_DERIVED_TO_ROOT):
         engine_redlog.red(
@@ -1914,7 +1914,6 @@ def test_taxonomy_drift_pin(engine_redlog: RedLog) -> None:
             "a derived status without its G7 root mapping",
             sorted(derived ^ set(G7_DERIVED_TO_ROOT)),
         )
-        engine_redlog.flush()
         pytest.fail(f"taxonomy drift: {sorted(derived ^ set(G7_DERIVED_TO_ROOT))}")
     # The node statuses the CLI counts are the statemachine's own
     # vocabulary (the CLI never invents a status name; 'skipped' is the
@@ -1934,7 +1933,6 @@ def test_taxonomy_drift_pin(engine_redlog: RedLog) -> None:
         "a node status outside the statemachine"
     )
     assert node_vocab >= TERMINAL_STATUSES
-    engine_redlog.flush()
 
 
 # ── the read-only pin (3) ─────────────────────────────────────
