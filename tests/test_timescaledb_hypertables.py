@@ -4725,7 +4725,10 @@ async def test_archive_failure_index_applies_to_a_converted_hypertable_and_answe
 
         with structlog.testing.capture_logs() as captured:
             applied = await apply_pending(conn, schema=schema)
-        assert [migration.key for migration in applied] == ["01.00.56_01:pre"]
+        assert [migration.key for migration in applied] == [
+            "01.00.56_01:pre",
+            "01.00.57_01:pre",
+        ]
         assert any(
             entry.get("event") == "migration-concurrently-downgraded"
             and entry.get("reason") == "timescaledb_hypertable"

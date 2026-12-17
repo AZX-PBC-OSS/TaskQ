@@ -595,6 +595,31 @@ def test_archive_failure_index_migration_is_one_online_build() -> None:
     assert plan.create.table_name == "jobs_archive"
 
 
+def test_batches_completed_at_index_migration_is_one_online_build() -> None:
+    """01.00.57_01 builds ``batches_completed_at_idx`` CONCURRENTLY, as the
+    file's only statement, with no blocking fallback.
+
+    The daily prune seeks this index while batches keep completing, so a
+    transactional build would hold a write-blocking lock for the whole scan.
+    ``batches`` is never a TimescaleDB hypertable or a native partitioned
+    table, so the concurrent form is always available here and the fallback
+    must stay off: opting in would only invite the lock-bounded scan this table
+    never needs.
+    """
+    (migration,) = [m for m in migrate.discover() if m.key == "01.00.57_01:pre"]
+    assert migration.use_transaction is False
+    assert migration.hypertable_fallback_blocking is False
+
+    statements = migrate.split_statements(migration.render("taskq"))
+    assert len(statements) == 1, statements
+    plan = validate_no_transaction_index_statements(migration, statements, schema="taskq")
+    assert plan.has_concurrently is True
+    assert plan.create is not None
+    assert plan.create.index_name == "batches_completed_at_idx"
+    assert plan.create.table_schema == "taskq"
+    assert plan.create.table_name == "batches"
+
+
 def test_discover_marks_directive_in_leading_comment_block(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
