@@ -233,6 +233,9 @@ async def test_client_wired_admin_serves_the_assembled_host_from_real_services(
             assert app.state.taskq_client is tq
             assert app.state.taskq_stream_pool is None, "no dedicated stream pool was wired"
             assert len(built) == 1
+            assert await tq.ping_redis() is True, (
+                "warm the lazy Redis connection before get_realtime_mode()'s 0.5s badge probe"
+            )
 
             queues = await client.get("/admin/queues")
             assert queues.status_code == 200, queues.text[:200]
@@ -735,6 +738,7 @@ async def test_host_render_pool_serves_reads_and_survives_a_client_rotation(
             assert app.state.taskq_stream_pool is stream_pool
             assert app.state.taskq_client is tq
             assert render_pool.get_size() == 0, "the host render pool starts with no connections"
+            assert await tq.ping_redis() is True
 
             page = await client.get("/admin/queues")
             assert page.status_code == 200, page.text[:200]
@@ -768,6 +772,7 @@ async def test_host_render_pool_serves_reads_and_survives_a_client_rotation(
             assert app.state.taskq_stream_pool is stream_pool
             assert not render_pool.is_closing()
             assert not stream_pool.is_closing()
+            assert await tq.ping_redis() is True
 
             rotated_page = await client.get("/admin/queues")
             assert rotated_page.status_code == 200, rotated_page.text[:200]
