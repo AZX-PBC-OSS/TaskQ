@@ -220,6 +220,17 @@ What a reload does:
 - Coalesces SIGHUP signals during a reload into one follow-up.
 - Skips reloads while shutdown is in progress.
 
+Reservation admission follows the rotation too, for the queue's concurrency
+cap and actor-declared reservations. A job that took a slot before a reload
+releases it through the replacement worker pool, and an admission that starts
+afterwards acquires there as well. Both reservation round trips read
+`deps.worker_pool` and hold that pool under `deps.reload_gate`, so the old
+pool's drain waits for them (up to `drain_timeout`) instead of closing the
+connection out from under the statement. Without this, a job that completes
+after its credential reload would fail to release its slot, and that bucket's
+capacity would stay held until the reservation lease expired
+(`TASKQ_LOCK_LEASE` for queue caps).
+
 Each resource reloads independently. A failed factory call leaves that
 resource on its current pool and the rest still rotate. The
 `credentials-reloaded` log line lists `resources` and `failed`.

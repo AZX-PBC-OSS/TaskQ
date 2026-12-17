@@ -16,17 +16,64 @@ supposed to be transparent.
 
 from __future__ import annotations
 
-import pytest
+import asyncio
+from datetime import timedelta
 
+import asyncpg
+import pytest
+import structlog
+
+import taskq.worker.deps as worker_deps
 from taskq._ids import new_base62
 from taskq.backend._protocol import JobId
+from taskq.connections import PoolFactory
+from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
+from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.worker.deps import reload_credentials
+from taskq.worker.queue_ops import set_queue_max_concurrent
 from tests._fleet import Fleet, FleetPayload, fleet_actor_config, open_fleet
 
 pytestmark = pytest.mark.integration
 
 _QUEUE = "fleet_reload_q"
 _ACTOR = "fleet_reload_actor"
+
+
+def _reloadable_worker_pool(pg_dsn: str) -> PoolFactory:
+    """A worker-pool factory the reload can re-invoke, one fresh pool per call.
+
+    ``reload_credentials`` only rotates factory-backed resources, so a pod
+    whose worker pool was DSN-built has nothing to swap and cannot exercise
+    the credential-rotation shape at all.
+    """
+
+    async def _create() -> asyncpg.Pool:
+        return await asyncpg.create_pool(pg_dsn, min_size=1, max_size=4)
+
+    return _create
+
+
+async def _await_pool_closed(old_pool: asyncpg.Pool) -> None:
+    """Wait for the reload's background drain to close *old_pool*.
+
+    ``reload_credentials`` closes each retired resource on its own task (the
+    drain is what waits for that pool's admitted claims), so joining the
+    module's drain registry is the deterministic signal instead of a timing
+    assumption about how soon the close will happen. A drain that already
+    finished before this call is gone from the registry by design - the pool
+    answers ``is_closing()`` for that case.
+    """
+    if not old_pool.is_closing():
+        # Why: the drain registry is the only completion signal a caller can await;
+        # the close itself is background by design. Filtered to this test's loop so
+        # another module's lingering drain can never be joined across loops.
+        loop = asyncio.get_running_loop()
+        drains = [
+            task for task in worker_deps._drain_tasks if not task.done() and task.get_loop() is loop
+        ]
+        assert drains, "the reload left the retired pool open with no drain pending"
+        await asyncio.gather(*drains)
+    assert old_pool.is_closing(), "the reload did not close the pool it retired"
 
 
 async def _status_of(fleet: Fleet, job_id: JobId) -> str:
@@ -143,4 +190,108 @@ async def test_a_reload_request_is_observable_to_the_pod(pg_dsn: str) -> None:
             "asking a pod to reload left it unaware of the request. The rotation never "
             "happens, and the first symptom is authentication failures from a pod still "
             "presenting a credential that was supposed to have been replaced."
+        )
+
+
+async def test_a_reserved_job_returns_its_slot_after_the_reload_closes_the_old_pool(
+    pg_dsn: str,
+) -> None:
+    """A job admitted through the queue's cap keeps its slot across a reload.
+
+    The job is parked mid-body while the pod rotates its worker pool and the
+    retired pool is closed underneath it. It is the job's own release - a
+    separate round trip from the body - that must find the replacement pool:
+    releasing on the retired one fails on a closed pool, logs
+    ``ratelimit-rollback-failure`` and strands the queue's only slot until the
+    reservation lease expires, so the queue silently stops admitting work
+    after a routine secret rotation.
+    """
+    schema = f"fleet_reload_slot_{new_base62()}".lower()
+    entered, allow_finish = asyncio.Event(), asyncio.Event()
+
+    async with open_fleet(
+        pg_dsn,
+        schema=schema,
+        pods=("pod-1",),
+        actors=((_ACTOR, _QUEUE),),
+        worker_pool_factory=_reloadable_worker_pool(pg_dsn),
+    ) as fleet:
+        pod = fleet.pod("pod-1")
+        bucket = queue_concurrency_reservation_name(_QUEUE)
+        async with pod.deps.dispatcher_pool.acquire() as conn:
+            await set_queue_max_concurrent(conn, _QUEUE, 1, schema=schema)
+        reservation = ConcurrencyReservation(
+            name=bucket, slots=1, lease=timedelta(seconds=30), schema=schema
+        )
+        registry = RateLimitRegistry()
+        registry.register_queue_cap_reservation(reservation)
+
+        await fleet.enqueue(2, actor=_ACTOR, queue=_QUEUE)
+        claimed = await pod.claim([_QUEUE], 1)
+        assert claimed, "setup invariant: the capped queue has a job to admit"
+        first = claimed[0]
+
+        async def _parked_work(_payload: FleetPayload, _ctx: object) -> str:
+            entered.set()
+            await allow_finish.wait()
+            return "done"
+
+        with structlog.testing.capture_logs() as logs:
+            task = pod.start(
+                first,
+                _parked_work,
+                actor_config=fleet_actor_config(),
+                rate_limit_registry=registry,
+                reservations=[reservation],
+            )
+            try:
+                await entered.wait()
+                assert await reservation.peek(pod.deps.worker_pool) == {
+                    "free_count": 0,
+                    "total_slots": 1,
+                    "held_count": 1,
+                }, "setup invariant: the running job holds the queue's only slot"
+
+                old_pool = pod.deps.worker_pool
+                await reload_credentials(pod.deps)
+                # Closed BEFORE the body finishes, so the release below is genuinely a
+                # release against the pool the reload retired.
+                await _await_pool_closed(old_pool)
+                assert pod.deps.worker_pool is not old_pool, "the reload never rotated the pool"
+
+                allow_finish.set()
+                outcome = await task
+            finally:
+                # A failed reload assertion must not leave the actor parked on this
+                # module-scoped loop while later tests run.
+                allow_finish.set()
+                await asyncio.gather(task, return_exceptions=True)
+
+        assert outcome == "succeeded"
+        assert [event for event in logs if event["event"] == "ratelimit-rollback-failure"] == [], (
+            "the completed job's slot release ran against the pool the reload already "
+            "closed; the queue's capacity is stranded until the lease expires"
+        )
+        assert await reservation.peek(pod.deps.worker_pool) == {
+            "free_count": 1,
+            "total_slots": 1,
+            "held_count": 0,
+        }, "the completed job must hand the queue's slot back immediately"
+
+        second_claimed = await pod.claim([_QUEUE], 1)
+        assert second_claimed, "the second queued job must still be waiting to run"
+        second = second_claimed[0]
+
+        async def _next_work(_payload: FleetPayload, _ctx: object) -> str:
+            return "done"
+
+        second_outcome = await pod.run(
+            second,
+            _next_work,
+            actor_config=fleet_actor_config(),
+            rate_limit_registry=registry,
+            reservations=[reservation],
+        )
+        assert second_outcome == "succeeded", (
+            "the slot the first job released must admit the next job immediately"
         )

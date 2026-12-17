@@ -39,6 +39,9 @@ from taskq._ids import new_uuid
 from taskq.backend._protocol import EnqueueArgs, JobId, JobRow
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
+from taskq.connections import PoolFactory, WorkerConnections
+from taskq.ratelimit.registry import RateLimitRegistry
+from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
 from taskq.testing.actor import StubActorConfig
@@ -99,8 +102,16 @@ class Pod:
         handler: Callable[[FleetPayload, Any], Awaitable[object]],
         *,
         actor_config: StubActorConfig,
+        rate_limit_registry: RateLimitRegistry | None = None,
+        reservations: Sequence[ConcurrencyReservation] | None = None,
     ) -> object:
-        """Execute one claimed job through the production attempt path."""
+        """Execute one claimed job through the production attempt path.
+
+        ``rate_limit_registry`` and ``reservations`` are the knobs the
+        production dispatch passes for a capped queue (its queue-cap
+        reservation is prepended to ``reservations``); a scenario measuring
+        admission supplies them the same way.
+        """
 
         async def _run_actor(_row: JobRow, ctx: Any) -> object:
             payload = FleetPayload.model_validate(job.payload)
@@ -116,6 +127,9 @@ class Pod:
             payload_type=FleetPayload,
             clock=SystemClock(),
             active_jobs=self.deps.active_jobs,
+            rate_limit_registry=rate_limit_registry,
+            reservations=reservations,
+            settings=self.deps.settings,
         )
 
     def start(
@@ -124,6 +138,8 @@ class Pod:
         handler: Callable[[FleetPayload, Any], Awaitable[object]],
         *,
         actor_config: StubActorConfig,
+        rate_limit_registry: RateLimitRegistry | None = None,
+        reservations: Sequence[ConcurrencyReservation] | None = None,
     ) -> asyncio.Task[object]:
         """Start one claimed job through the production attempt path without
         awaiting it to completion.
@@ -138,7 +154,15 @@ class Pod:
         running actor in a fleet scenario. The caller owns the task's
         lifecycle: join or cancel it once the scenario's pod is stopped.
         """
-        return asyncio.create_task(self.run(job, handler, actor_config=actor_config))
+        return asyncio.create_task(
+            self.run(
+                job,
+                handler,
+                actor_config=actor_config,
+                rate_limit_registry=rate_limit_registry,
+                reservations=reservations,
+            )
+        )
 
 
 @dataclass(slots=True)
@@ -148,6 +172,14 @@ class Fleet:
     schema: str
     dsn: str
     settings: WorkerSettings
+    worker_pool_factory: PoolFactory | None = None
+    """Rebuilds each pod's worker pool when set - the reloadable role.
+
+    ``reload_credentials`` only rotates factory-backed resources, so a pod
+    whose worker pool was DSN-built has nothing to swap. A scenario that
+    reloads brings its own factory, exactly as an operator's
+    credential-backed deployment does.
+    """
     pods: list[Pod] = field(default_factory=list)
     _stack: AsyncExitStack | None = None
 
@@ -182,7 +214,12 @@ class Fleet:
         """
         assert self._stack is not None, "fleet used outside its context manager"
         stack = AsyncExitStack()
-        deps: WorkerDeps = await stack.enter_async_context(open_worker_deps(self.settings))
+        deps: WorkerDeps = await stack.enter_async_context(
+            open_worker_deps(
+                self.settings,
+                connections=WorkerConnections(worker_pool_factory=self.worker_pool_factory),
+            )
+        )
         try:
             backend = PostgresBackend(
                 deps,
@@ -297,12 +334,15 @@ async def open_fleet(
     pods: Sequence[str],
     actors: Sequence[tuple[str, str]],
     settings_overrides: dict[str, str] | None = None,
+    worker_pool_factory: PoolFactory | None = None,
     migrate: bool = True,
 ) -> AsyncGenerator[Fleet, None]:
     """Open a migrated schema with *actors* registered and *pods* running.
 
     ``actors`` is a sequence of ``(actor, queue)`` pairs; every actor a
     fleet dispatches needs its ``actor_config`` row, uncapped or not.
+    ``worker_pool_factory`` makes each pod's worker pool reloadable (see
+    :attr:`Fleet.worker_pool_factory`).
     Teardown closes each pod's pools and drops the schema, so a scenario
     that leaves a pod deliberately abandoned still cleans up.
 
@@ -333,7 +373,12 @@ async def open_fleet(
     finally:
         await conn.close()
 
-    fleet = Fleet(schema=schema, dsn=pg_dsn, settings=settings)
+    fleet = Fleet(
+        schema=schema,
+        dsn=pg_dsn,
+        settings=settings,
+        worker_pool_factory=worker_pool_factory,
+    )
     stack = AsyncExitStack()
     fleet._stack = stack  # Why: the fleet owns this stack; the attribute is private to the pair.
     try:

@@ -94,6 +94,7 @@ from taskq.worker._consumer import (
     _RATE_LIMIT_DEPENDENCY_EXCEPTIONS,
     UnstartedReleaseOutcome,
     _acquire_for_actor_with_denial_retry,
+    _claim_live_worker_pool,
     _interrupted_actor_hold,
     _release_unstarted_row,
 )
@@ -1771,6 +1772,7 @@ async def _flow_rate_limit_gate(
             clock=clock,
             settings=deps.settings,
             job_log=job_log,
+            deps=deps,
         )
     except ReservationUnavailable as exc:
         record_ratelimit_denial("postgres")
@@ -2194,9 +2196,16 @@ async def _dispatch_flow_job(
     flow_execute = flow_seam.execute_flow_job
 
     async def _release_slot() -> None:
-        if flow_slot is not None:
-            acquired_slot, slot_registry = flow_slot
-            await slot_registry.release_for_actor(acquired_slot)
+        if flow_slot is None:
+            return
+        acquired_slot, slot_registry = flow_slot
+        # A credential reload can swap ``deps.worker_pool`` and close the pool
+        # this step was admitted on while its body still runs; the body's own
+        # claim held that pool, this release is a separate round trip and must
+        # use the live one, held under the reload gate so the drain cannot
+        # close it mid-statement.
+        async with _claim_live_worker_pool(deps, None) as release_pool:
+            await slot_registry.release_for_actor(acquired_slot, pg_pool=release_pool)
 
     _shutdown_started = getattr(deps, "shutdown_started_at", None)
     if isinstance(_shutdown_started, float):
