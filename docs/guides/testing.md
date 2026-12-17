@@ -1743,7 +1743,7 @@ settings = make_integration_settings(
 | `setup_running_job(conn, schema, *, worker_id=None, ...)` | Insert worker and running job, returning `(worker_id, job_id)`. |
 | `create_workered_running_job(conn, schema, *, worker_id=None, ...)` | The same helper, accepting any `create_running_job` option. |
 | `create_worker(conn, schema, worker_id, *, queues=None, last_seen_at=None)` | Insert a worker row; `queues` defaults to `["default"]`, and a bare string is rejected rather than split. |
-| `seed_actors(conn, schema, *, actors=None)` | Seed `actor_config` rows for names or `ActorRef`s. `None` seeds `DEFAULT_ACTORS`; an empty sequence seeds nothing. Existing rows are never overwritten. |
+| `seed_actors(conn, schema, *, actors=None)` | Seed `actor_config` rows for names or `ActorRef`s. `None` seeds `DEFAULT_ACTORS`; an empty sequence seeds nothing. An `ActorRef` persists every column it declares, including its `priority` and `tags` defaults. Existing rows are never overwritten. |
 | `reset_schema(conn, schema, *, actors=None)` | Truncate all tables and re-seed with the same `actors` contract. |
 | `truncate_schema(conn, schema)` | Truncate all tables. |
 | `enqueue_and_dispatch_pg(backend, worker_id=None, *, actor="test_actor", ...)` | Enqueue and claim one job through `PostgresBackend.dispatch_batch`, creating a worker row and returning `(job_id, worker_id)`. The `(actor, queue)` pair needs an `actor_config` row. |
@@ -1790,6 +1790,10 @@ clone is already migrated and, when requested, seeded.
 The fingerprint, chaining, multi-role ownership, `extra_setup`, lock scope, and WAL
 considerations are covered in
 [Advanced testing: PostgreSQL template databases](testing/advanced-testing.md#postgresql-template-databases).
+A template that seeds `ActorRef`s is named from every persisted column those
+refs declare — including `default_priority` and `actor_tags` — so changing a
+seeded actor's declared defaults derives a different template instead of
+reusing one whose rows disagree.
 
 ```python no-exec - not executed: fragment, names bound by an earlier fence
 from taskq.testing.template import migration_fingerprint, template_db_name

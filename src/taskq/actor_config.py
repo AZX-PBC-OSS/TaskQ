@@ -4,6 +4,10 @@ from dataclasses import dataclass, field
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, Final, Literal
 
+from taskq._json import dumps_str
+from taskq._tags import validate_and_dedup_tags
+from taskq.constants import check_priority_domain
+
 if TYPE_CHECKING:
     from taskq.actor import ActorRef
 
@@ -44,7 +48,7 @@ CAPACITY_OWNER_CODE: Final[CapacityOwner] = "code"
 _CAPACITY_OWNERS: Final[tuple[str, ...]] = (CAPACITY_OWNER_OPERATOR, CAPACITY_OWNER_CODE)
 CAPACITY_FIELDS: Final[tuple[str, ...]] = ("max_concurrent", "max_pending", "result_ttl")
 
-#: The twelve declared ``actor_config`` columns in statement/bind order,
+#: The fourteen declared ``actor_config`` columns in statement/bind order,
 #: omitting server-stamped ``updated_at`` and dispatch-maintained
 #: ``last_claimed_at``. Shared by the worker startup upsert and test seeding
 #: so their column and bind lists cannot drift apart.
@@ -61,31 +65,60 @@ ACTOR_CONFIG_INSERT_COLUMNS: Final[tuple[str, ...]] = (
     "retry_jitter",
     "max_attempts",
     "retry_kind",
+    "default_priority",
+    "actor_tags",
 )
 
-#: Shared twelve-column ``INSERT ... SELECT ... FROM unnest(...)`` statement
+#: Shared fourteen-column ``INSERT ... SELECT ... FROM unnest(...)`` statement
 #: body, ordered by ``actor COLLATE "C"`` for deadlock-free lock acquisition.
 #: Callers append their own ``ON CONFLICT`` clause (worker startup updates
-#: metadata, retry contract, and any code-owned capacity columns; test seeding
-#: uses ``ON CONFLICT (actor) DO NOTHING``).
+#: metadata, retry contract, actor defaults, and any code-owned capacity
+#: columns; test seeding uses ``ON CONFLICT (actor) DO NOTHING``).
+#:
+#: The tag column travels as JSON text (``$14``), not as a ``text[][]``: a
+#: per-actor tag list has its own length, so one bind array of arrays is
+#: jagged, which PostgreSQL's array I/O refuses outright. One JSON document
+#: per actor carries ``NULL`` (no declared default), ``[]`` (an authoritative
+#: empty list) and the exact element order without ever building a
+#: multidimensional array.
 ACTOR_CONFIG_INSERT_SELECT_SQL: Final[str] = """
 INSERT INTO "{schema}".actor_config (
     actor, max_concurrent, max_pending, queue, result_ttl, metadata,
     retry_base, retry_cap, retry_backoff, retry_jitter,
-    max_attempts, retry_kind
+    max_attempts, retry_kind, default_priority, actor_tags
 )
 SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata::jsonb,
        retry_base, retry_cap, retry_backoff, retry_jitter,
-       max_attempts, retry_kind
+       max_attempts, retry_kind, default_priority,
+       CASE
+           WHEN actor_tags_json IS NULL THEN NULL
+           ELSE ARRAY(
+               SELECT elem
+                 FROM jsonb_array_elements_text(actor_tags_json::jsonb)
+                      WITH ORDINALITY AS j(elem, ord)
+                ORDER BY j.ord
+           )
+       END
   FROM unnest(
       $1::text[], $2::int[], $3::int[], $4::text[], $5::float8[], $6::text[],
       $7::interval[], $8::interval[], $9::text[], $10::float8[],
-      $11::smallint[], $12::text[]
+      $11::smallint[], $12::text[], $13::smallint[], $14::text[]
   ) AS t(actor, max_concurrent, max_pending, queue, result_ttl, metadata,
          retry_base, retry_cap, retry_backoff, retry_jitter,
-         max_attempts, retry_kind)
+         max_attempts, retry_kind, default_priority, actor_tags_json)
  ORDER BY actor COLLATE "C"
 """.strip()
+
+
+def encode_actor_tags_json(tags: tuple[str, ...] | None) -> str | None:
+    """The JSON text ``ACTOR_CONFIG_INSERT_SELECT_SQL`` binds for one actor's tags.
+
+    The single encoder both the worker boot sync and the test seeding hand to
+    the shared statement, so the transit format cannot drift between them.
+    ``None`` stays SQL ``NULL`` (no declared default); an empty tuple becomes
+    ``[]`` (an authoritative empty list).
+    """
+    return None if tags is None else dumps_str(list(tags))
 
 
 def validate_capacity_owner(value: object, what: str) -> None:
@@ -176,10 +209,30 @@ class ActorConfig:
     # (``CapacityOwner``) plus their shared runtime validation; the carrier
     # just carries.
     capacity_owner: str = "operator"
+    # The actor's declared enqueue defaults. ``None`` is the honest "this
+    # carrier has no declaration to record" state that synthetic carriers
+    # (workflow sub-jobs, harness seeds) leave in place, so the boot sync's
+    # COALESCE never erases a stored default; a real ``ActorRef`` always
+    # projects a non-None value (including ``0`` and ``()``).
+    default_priority: int | None = None
+    actor_tags: tuple[str, ...] | None = None
 
     def __post_init__(self) -> None:
         if "retention_days" in self.metadata:
             normalize_retention_days(self.metadata["retention_days"])
+        if self.default_priority is not None:
+            check_priority_domain(
+                self.default_priority, what=f"actor {self.actor!r} default_priority"
+            )
+        if self.actor_tags is not None:
+            # Normalized onto the frozen carrier: the row this projects is the
+            # validator's deduplicated, order-preserving tuple, so a stored row
+            # and a re-declared one compare equal.
+            object.__setattr__(
+                self,
+                "actor_tags",
+                validate_and_dedup_tags(self.actor_tags, what=f"actor {self.actor!r} actor_tags"),
+            )
 
 
 def actor_config_from_ref(ref: "ActorRef[Any, Any]") -> ActorConfig:
@@ -204,4 +257,9 @@ def actor_config_from_ref(ref: "ActorRef[Any, Any]") -> ActorConfig:
         retry_jitter=ref.retry.jitter,
         max_attempts=ref.retry.max_attempts,
         retry_kind=ref.retry.kind,
+        # Unconditional, unlike the capacity fields: a ref always declares both
+        # (``priority`` defaults to ``0``, ``tags`` to ``()``), so a code change
+        # to either converges every stored row on the next boot.
+        default_priority=ref.priority,
+        actor_tags=ref.tags,
     )

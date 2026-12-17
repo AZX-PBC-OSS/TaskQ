@@ -127,6 +127,8 @@ _TEMPLATE_CONFIG_ACTOR = _default_queue_actor.with_options(
     max_pending=3,
     result_ttl=timedelta(minutes=1),
     metadata={"tier": "gold", "nested": {"a": 1, "b": 2}},
+    priority=7,
+    tags=("tier:gold", "team:platform"),
     retry=RetryPolicy(
         kind="indefinite",
         max_attempts=5,
@@ -156,6 +158,8 @@ _CONFLICTING_CHAIN_SEEDS: tuple[tuple[str, ActorRef[Any, Any]], ...] = (
         _TEMPLATE_CONFIG_ACTOR.with_options(result_ttl=timedelta(minutes=2)),
     ),
     ("metadata", _TEMPLATE_CONFIG_ACTOR.with_options(metadata={"tier": "silver"})),
+    ("default_priority", _TEMPLATE_CONFIG_ACTOR.with_options(priority=9)),
+    ("actor_tags", _TEMPLATE_CONFIG_ACTOR.with_options(tags=("tier:silver",))),
     ("retry_base", _retry_variant("base", timedelta(seconds=6))),
     ("retry_cap", _retry_variant("cap", timedelta(minutes=30))),
     ("retry_backoff", _retry_variant("backoff", "fixed")),
@@ -237,7 +241,8 @@ async def _actor_config_row(admin_dsn: str, schema: str, actor_name: str) -> dic
     try:
         row = await conn.fetchrow(
             f"SELECT max_concurrent, max_pending, queue, result_ttl, metadata, "  # noqa: S608  # Why: schema is a fixture-owned validated identifier; the actor name is $1-bound.
-            "retry_base, retry_cap, retry_backoff, retry_jitter, max_attempts, retry_kind "
+            "retry_base, retry_cap, retry_backoff, retry_jitter, max_attempts, retry_kind, "
+            "default_priority, actor_tags "
             f'FROM "{schema}".actor_config WHERE actor = $1',
             actor_name,
         )
@@ -491,6 +496,26 @@ def test_actor_fingerprint_tracks_every_persisted_row_column() -> None:
         assert migration_fingerprint(actors=[variant]) != baseline, (
             f"a changed {field} persists a different row, so it must derive a different template"
         )
+
+
+@pytest.mark.parametrize(
+    "variant",
+    [
+        pytest.param(_TEMPLATE_CONFIG_ACTOR.with_options(priority=0), id="zero-priority"),
+        pytest.param(_TEMPLATE_CONFIG_ACTOR.with_options(tags=()), id="empty-tags"),
+        pytest.param(
+            _TEMPLATE_CONFIG_ACTOR.with_options(tags=tuple(reversed(_TEMPLATE_CONFIG_ACTOR.tags))),
+            id="reordered-tags",
+        ),
+    ],
+)
+def test_actor_fingerprint_distinguishes_empty_and_reordered_defaults(
+    variant: ActorRef[Any, Any],
+) -> None:
+    """Empty defaults and tag order are persisted state, not declaration noise."""
+    baseline = migration_fingerprint(actors=[_TEMPLATE_CONFIG_ACTOR])
+
+    assert migration_fingerprint(actors=[variant]) != baseline
 
 
 def test_actor_fingerprint_depends_on_persisted_values_not_declaration_shape() -> None:
@@ -2078,6 +2103,10 @@ async def test_chained_base_rejects_a_seed_differing_in_any_persisted_column(
     assert row["metadata"] == {"nested": {"a": 1, "b": 2}, "tier": "gold"}
     assert row["retry_base"] == timedelta(seconds=4)
     assert row["max_attempts"] == 5
+    assert row["default_priority"] == 7
+    assert row["actor_tags"] == ["tier:gold", "team:platform"], (
+        "the seeded row keeps the declaration order of the actor's tags"
+    )
 
     # A JSON boolean is not a JSON number: jsonb keeps them distinct even
     # though Python's == says True equals 1, so the guard must still refuse.

@@ -11,10 +11,12 @@ from typing import Any
 import asyncpg
 import pytest
 import structlog.types
+from pydantic import BaseModel
 
 from taskq._ids import new_base62
 from taskq._json import dumps_str, loads
-from taskq.actor_config import CAPACITY_FIELDS, ActorConfig
+from taskq.actor import actor
+from taskq.actor_config import CAPACITY_FIELDS, ActorConfig, actor_config_from_ref
 from taskq.exceptions import ActorConfigDriftList
 from taskq.testing.assertions import wait_for_condition
 from taskq.worker.startup import sync_actor_config
@@ -56,10 +58,31 @@ class FakeAsyncpgConnection:
             # rows this fake was told already exist, the same answer the
             # real statement's ``OLD.actor IS NULL`` gives.
             self._execute_calls.append((query, list(params)))
-            known = {row["actor"] for row in self._select_rows}
-            return [
-                FakeRecord({"created": actor not in known, "actor": actor}) for actor in params[0]
-            ]
+            known = {row["actor"]: row for row in self._select_rows}
+            returned: list[FakeRecord] = []
+            for index, actor_name in enumerate(params[0]):
+                existing = known.get(actor_name)
+                stored_priority = None if existing is None else existing["default_priority"]
+                stored_tags = None if existing is None else existing["actor_tags"]
+                declared_priority = params[12][index]
+                declared_tags = params[13][index]
+                returned.append(
+                    FakeRecord(
+                        {
+                            "created": existing is None,
+                            "actor": actor_name,
+                            "stored_default_priority": stored_priority,
+                            "registered_default_priority": (
+                                stored_priority if declared_priority is None else declared_priority
+                            ),
+                            "stored_actor_tags": stored_tags,
+                            "registered_actor_tags": (
+                                stored_tags if declared_tags is None else loads(declared_tags)
+                            ),
+                        }
+                    )
+                )
+            return returned
         return list(self._select_rows)
 
     async def execute(self, query: str, *params: Any) -> str:
@@ -96,6 +119,8 @@ def _make_record(
     metadata: dict[str, object] | None = None,
     max_attempts: int = 3,
     retry_kind: str = "transient",
+    default_priority: int | None = None,
+    actor_tags: list[str] | None = None,
 ) -> FakeRecord:
     md = metadata if metadata is not None else {}
     return FakeRecord(
@@ -108,6 +133,8 @@ def _make_record(
             "metadata": dumps_str(md),
             "max_attempts": max_attempts,
             "retry_kind": retry_kind,
+            "default_priority": default_priority,
+            "actor_tags": actor_tags,
         }
     )
 
@@ -119,6 +146,8 @@ def _make_config(
     queue: str = "default",
     result_ttl: float | None = None,
     metadata: dict[str, object] | None = None,
+    default_priority: int | None = None,
+    actor_tags: tuple[str, ...] | None = None,
 ) -> ActorConfig:
     return ActorConfig(
         actor=actor,
@@ -127,10 +156,21 @@ def _make_config(
         queue=queue,
         result_ttl=result_ttl,
         metadata=metadata if metadata is not None else {},
+        default_priority=default_priority,
+        actor_tags=actor_tags,
     )
 
 
 # ── Helpers for integration tests ────────────────────────────────────────────
+
+
+class _Payload(BaseModel):
+    key: str = "value"
+
+
+@actor(name="declared_actor", priority=5, tags=["tenant:acme", "billing"])
+async def _declared_actor(payload: _Payload) -> None:
+    del payload
 
 
 async def _ensure_schema(conn: asyncpg.Connection, schema: str) -> None:
@@ -150,14 +190,16 @@ async def _ensure_schema(conn: asyncpg.Connection, schema: str) -> None:
             retry_base     interval,
             retry_cap      interval,
             retry_backoff  text,
-            retry_jitter   float8
+            retry_jitter   float8,
+            default_priority smallint,
+            actor_tags     text[]
         )
     """)
 
 
 async def _select_configs(conn: asyncpg.Connection, schema: str) -> list[dict[str, object]]:
     rows = await conn.fetch(
-        f'SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata, max_attempts, retry_kind FROM "{schema}".actor_config ORDER BY actor'
+        f'SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata, max_attempts, retry_kind, default_priority, actor_tags FROM "{schema}".actor_config ORDER BY actor'
     )
     return [dict(row) for row in rows]
 
@@ -756,6 +798,94 @@ async def test_retry_contract_convergence_is_quiet_on_the_next_boot(
     )
 
 
+# ── The declared enqueue defaults (priority, tags) ─────────────────────
+
+
+@pytest.mark.asyncio
+async def test_defaults_change_warns_only_when_overwriting_a_stored_declaration(
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """Overwriting a stored non-NULL default logs one warning per changed
+    field, carrying the pre-write values it is about to erase."""
+    fake_conn = FakeAsyncpgConnection()
+    fake_conn.set_select_rows([_make_record("X", default_priority=1, actor_tags=["old"])])
+
+    await sync_actor_config(
+        fake_conn,  # pyright: ignore[reportArgumentType] Why: FakeAsyncpgConnection is a unit-test double; real asyncpg.Connection subtyping would require protocol-level mocking
+        [_make_config("X", default_priority=2, actor_tags=("new",))],
+    )
+
+    changes = {
+        event["field"]: event
+        for event in structlog_capture
+        if event["event"] == "actor-config-defaults-change"
+    }
+    assert set(changes) == {"default_priority", "actor_tags"}
+    assert changes["default_priority"]["registered"] == 2
+    assert changes["default_priority"]["stored"] == 1
+    assert tuple(changes["actor_tags"]["registered"]) == ("new",)
+    assert tuple(changes["actor_tags"]["stored"]) == ("old",), (
+        "the warning must describe the stored value it is about to overwrite"
+    )
+
+
+@pytest.mark.asyncio
+async def test_defaults_backfill_on_a_first_upgrade_boot_is_silent(
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """A stored NULL is the unsynced state, not a declaration to change:
+    the boot that backfills it must not warn."""
+    fake_conn = FakeAsyncpgConnection()
+    fake_conn.set_select_rows([_make_record("X")])
+
+    await sync_actor_config(
+        fake_conn,  # pyright: ignore[reportArgumentType] Why: FakeAsyncpgConnection is a unit-test double; real asyncpg.Connection subtyping would require protocol-level mocking
+        [_make_config("X", default_priority=4, actor_tags=("backfilled",))],
+    )
+
+    assert not [
+        event for event in structlog_capture if event["event"] == "actor-config-defaults-change"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_a_converged_boot_does_not_warn_about_the_defaults(
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """The boot after a change reads the values it wrote and stays quiet."""
+    fake_conn = FakeAsyncpgConnection()
+    fake_conn.set_select_rows([_make_record("X", default_priority=4, actor_tags=["converged"])])
+
+    await sync_actor_config(
+        fake_conn,  # pyright: ignore[reportArgumentType] Why: FakeAsyncpgConnection is a unit-test double; real asyncpg.Connection subtyping would require protocol-level mocking
+        [_make_config("X", default_priority=4, actor_tags=("converged",))],
+    )
+
+    assert not [
+        event for event in structlog_capture if event["event"] == "actor-config-defaults-change"
+    ]
+
+
+@pytest.mark.asyncio
+async def test_an_undeclared_carrier_is_silent_about_stored_defaults(
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """A synthetic carrier (workflow sub-jobs, harness seeds) declares no
+    defaults; the boot neither warns nor (via the COALESCE) writes them."""
+    fake_conn = FakeAsyncpgConnection()
+    fake_conn.set_select_rows([_make_record("X", default_priority=4, actor_tags=["stored"])])
+
+    await sync_actor_config(
+        fake_conn,  # pyright: ignore[reportArgumentType] Why: FakeAsyncpgConnection is a unit-test double; real asyncpg.Connection subtyping would require protocol-level mocking
+        [_make_config("X")],
+    )
+
+    assert len(fake_conn._execute_calls) == 1
+    assert not [
+        event for event in structlog_capture if event["event"] == "actor-config-defaults-change"
+    ]
+
+
 # ═══════════════════════════════════════════════════════════════════════════════
 # Integration-tier tests (real PG via pg_conn fixture)
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1163,3 +1293,299 @@ async def test_integration_boot_line_stays_exact_when_a_peer_registers_under_it(
 
     rows = await _select_configs(pg_conn, schema)
     assert sorted(row["actor"] for row in rows) == ["a", "b"]
+
+
+# ── Declared defaults persist, converge, and backfill ──────────────────
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_integration_a_real_declaration_reaches_its_stored_row(
+    pg_conn: asyncpg.Connection,
+) -> None:
+    """The real producer-to-row path: an ``@actor(priority=..., tags=...)``
+    declaration projects through ``actor_config_from_ref`` — the exact carrier
+    the worker bootstrap syncs — and lands on the row."""
+    schema = f"tacs_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+
+    await sync_actor_config(pg_conn, [actor_config_from_ref(_declared_actor)], schema=schema)
+
+    row = (await _select_configs(pg_conn, schema))[0]
+    assert row["default_priority"] == 5
+    assert row["actor_tags"] == ["tenant:acme", "billing"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_integration_boot_writes_declared_defaults_including_zero_and_empty(
+    pg_conn: asyncpg.Connection,
+) -> None:
+    """The row carries the declared priority and tags verbatim: an authoritative
+    ``0`` and an authoritative empty tag list are values, not absences, and a
+    multi-element list keeps its declaration order."""
+    schema = f"tacs_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+
+    await sync_actor_config(
+        pg_conn,
+        [
+            _make_config("plain", default_priority=0, actor_tags=()),
+            _make_config(
+                "tagged",
+                default_priority=-2,
+                actor_tags=("tenant:acme", "billing", "tier:gold"),
+            ),
+        ],
+        schema=schema,
+    )
+
+    rows = {row["actor"]: row for row in await _select_configs(pg_conn, schema)}
+    assert rows["plain"]["default_priority"] == 0
+    assert rows["plain"]["actor_tags"] == []
+    assert rows["tagged"]["default_priority"] == -2
+    assert rows["tagged"]["actor_tags"] == ["tenant:acme", "billing", "tier:gold"], (
+        "the JSONB transit must preserve the declaration order of the tag list"
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_integration_a_jagged_tag_batch_round_trips_per_actor(
+    pg_conn: asyncpg.Connection,
+) -> None:
+    """One statement carries actors with zero, one, and three tags: each row
+    gets its own array, which a ``text[][]`` bind could not express."""
+    schema = f"tacs_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+
+    await sync_actor_config(
+        pg_conn,
+        [
+            _make_config("none", actor_tags=None),
+            _make_config("empty", actor_tags=()),
+            _make_config("one", actor_tags=("solo",)),
+            _make_config("three", actor_tags=("a", "b", "c")),
+        ],
+        schema=schema,
+    )
+
+    rows = {row["actor"]: row for row in await _select_configs(pg_conn, schema)}
+    assert rows["none"]["actor_tags"] is None
+    assert rows["empty"]["actor_tags"] == []
+    assert rows["one"]["actor_tags"] == ["solo"]
+    assert rows["three"]["actor_tags"] == ["a", "b", "c"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_integration_a_backfill_boot_is_silent_and_converges(
+    pg_conn: asyncpg.Connection,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """A row written before the columns existed reads NULL; the first boot that
+    declares defaults backfills it without a change warning, and the next boot
+    reads its own values."""
+    schema = f"tacs_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',
+        "X",
+        "default",
+    )
+
+    configs = [_make_config("X", default_priority=3, actor_tags=("alpha",))]
+    await sync_actor_config(pg_conn, configs, schema=schema)
+
+    assert not [
+        event for event in structlog_capture if event["event"] == "actor-config-defaults-change"
+    ], "the first upgrade boot backfills NULL rows; it must not report a change"
+    row = (await _select_configs(pg_conn, schema))[0]
+    assert row["default_priority"] == 3
+    assert row["actor_tags"] == ["alpha"]
+
+    structlog_capture.clear()
+    await sync_actor_config(pg_conn, configs, schema=schema)
+    assert not [
+        event for event in structlog_capture if event["event"] == "actor-config-defaults-change"
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_integration_changed_defaults_converge_and_warn_once_per_field(
+    pg_conn: asyncpg.Connection,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """A later boot carrying changed declarations overwrites the stored row —
+    including a cleared tag list — and announces each changed field once."""
+    schema = f"tacs_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+
+    await sync_actor_config(
+        pg_conn,
+        [_make_config("X", default_priority=1, actor_tags=("old",))],
+        schema=schema,
+    )
+    structlog_capture.clear()
+
+    await sync_actor_config(
+        pg_conn,
+        [_make_config("X", default_priority=0, actor_tags=())],
+        schema=schema,
+    )
+
+    row = (await _select_configs(pg_conn, schema))[0]
+    assert row["default_priority"] == 0, "an explicit 0 converges the stored priority"
+    assert row["actor_tags"] == [], "an explicit empty list converges the stored tags"
+
+    changes = [
+        event for event in structlog_capture if event["event"] == "actor-config-defaults-change"
+    ]
+    assert {event["field"] for event in changes} == {"default_priority", "actor_tags"}
+    assert len(changes) == 2, f"one warning per changed field per boot; got {changes!r}"
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_integration_each_default_converges_and_warns_independently(
+    pg_conn: asyncpg.Connection,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """Changing one default neither rewrites nor announces the other."""
+    schema = f"tacs_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+    await sync_actor_config(
+        pg_conn,
+        [
+            _make_config("priority", default_priority=1, actor_tags=("same",)),
+            _make_config("tags", default_priority=1, actor_tags=("old",)),
+        ],
+        schema=schema,
+    )
+    structlog_capture.clear()
+
+    await sync_actor_config(
+        pg_conn,
+        [
+            _make_config("priority", default_priority=0, actor_tags=("same",)),
+            _make_config("tags", default_priority=1, actor_tags=()),
+        ],
+        schema=schema,
+    )
+
+    rows = {row["actor"]: row for row in await _select_configs(pg_conn, schema)}
+    assert (rows["priority"]["default_priority"], rows["priority"]["actor_tags"]) == (
+        0,
+        ["same"],
+    )
+    assert (rows["tags"]["default_priority"], rows["tags"]["actor_tags"]) == (1, [])
+    changes = [
+        event for event in structlog_capture if event["event"] == "actor-config-defaults-change"
+    ]
+    assert {(event["actor"], event["field"]) for event in changes} == {
+        ("priority", "default_priority"),
+        ("tags", "actor_tags"),
+    }
+    assert len(changes) == 2
+    assert all(event["log_level"] == "warning" for event in changes)
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_integration_an_undeclared_carrier_never_erases_stored_defaults(
+    pg_conn: asyncpg.Connection,
+) -> None:
+    """A synthetic carrier (``default_priority=None``, ``actor_tags=None``)
+    that boots after a real worker leaves the stored declarations intact."""
+    schema = f"tacs_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+
+    await sync_actor_config(
+        pg_conn,
+        [_make_config("X", default_priority=6, actor_tags=("keep", "these"))],
+        schema=schema,
+    )
+    await sync_actor_config(pg_conn, [_make_config("X")], schema=schema)
+
+    row = (await _select_configs(pg_conn, schema))[0]
+    assert row["default_priority"] == 6
+    assert row["actor_tags"] == ["keep", "these"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_integration_concurrent_backfill_warns_for_the_later_non_null_change(
+    pg_dsn: str,
+    pg_conn: asyncpg.Connection,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """Two boots can both read NULL before either upsert commits.
+
+    The first write is a silent backfill, but the second then changes a
+    non-NULL stored declaration and must emit the usual per-field warnings.
+    """
+    schema = f"tacs_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',
+        "X",
+        "default",
+    )
+
+    locker = await asyncpg.connect(pg_dsn)
+    peer = await asyncpg.connect(pg_dsn)
+    try:
+        tx = locker.transaction()
+        await tx.start()
+        await locker.execute(
+            f'UPDATE "{schema}".actor_config SET queue = queue WHERE actor = $1',
+            "X",
+        )
+        tasks = [
+            asyncio.create_task(
+                sync_actor_config(
+                    pg_conn,
+                    [_make_config("X", default_priority=2, actor_tags=("first",))],
+                    schema=schema,
+                )
+            ),
+            asyncio.create_task(
+                sync_actor_config(
+                    peer,
+                    [_make_config("X", default_priority=3, actor_tags=("second",))],
+                    schema=schema,
+                )
+            ),
+        ]
+        try:
+
+            async def both_upserts_are_waiting() -> bool:
+                waiting = await locker.fetchval(
+                    "SELECT count(*) FROM pg_stat_activity "
+                    "WHERE datname = current_database() "
+                    "AND pid <> pg_backend_pid() AND wait_event_type = 'Lock'"
+                )
+                return waiting == 2
+
+            await wait_for_condition(
+                both_upserts_are_waiting,
+                description="both boots to read NULL and park on the row lock",
+                timeout=10.0,
+            )
+            await tx.commit()
+            await asyncio.wait_for(asyncio.gather(*tasks), timeout=10.0)
+        except BaseException:
+            for task in tasks:
+                task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+            raise
+    finally:
+        await peer.close()
+        await locker.close()
+
+    changes = [
+        event for event in structlog_capture if event["event"] == "actor-config-defaults-change"
+    ]
+    assert {event["field"] for event in changes} == {"default_priority", "actor_tags"}
+    assert len(changes) == 2

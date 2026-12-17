@@ -134,6 +134,8 @@ def _make_record(
     metadata: dict[str, object] | None = None,
     max_attempts: int = 3,
     retry_kind: str = "transient",
+    default_priority: int | None = None,
+    actor_tags: list[str] | None = None,
 ) -> FakeRecord:
     md = metadata if metadata is not None else {}
     return FakeRecord(
@@ -146,6 +148,8 @@ def _make_record(
             "metadata": dumps_str(md),
             "max_attempts": max_attempts,
             "retry_kind": retry_kind,
+            "default_priority": default_priority,
+            "actor_tags": actor_tags,
         }
     )
 
@@ -160,6 +164,8 @@ def _make_config(
     capacity_owner: str = "operator",
     max_attempts: int = 3,
     retry_kind: str = "transient",
+    default_priority: int | None = None,
+    actor_tags: tuple[str, ...] | None = None,
 ) -> ActorConfig:
     return ActorConfig(
         actor=actor,
@@ -171,6 +177,8 @@ def _make_config(
         capacity_owner=capacity_owner,
         max_attempts=max_attempts,
         retry_kind=retry_kind,
+        default_priority=default_priority,
+        actor_tags=actor_tags,
     )
 
 
@@ -465,10 +473,9 @@ def test_the_wf_surface_rejects_the_wrong_shapes(bad: object) -> None:
 # ═══════════════════════════════════════════════════════════════════════════════
 
 
-def test_the_projection_carries_the_code_owner() -> None:
-    """The wf face: the handle's declaration rides the wiring into the
-    decl and the projection's ``ActorConfig`` — the cohort the sync
-    consumes is marked code-owned; a bare cohort stays "operator"."""
+def test_the_projection_carries_the_code_owner_without_declaring_defaults() -> None:
+    """The wf face carries its capacity owner while its synthetic carrier
+    leaves actor defaults undeclared, so its sync cannot erase stored values."""
     from pydantic import BaseModel
 
     from taskq.workflows import Promise, StepContext, WorkflowApp, build, step
@@ -505,6 +512,9 @@ def test_the_projection_carries_the_code_owner() -> None:
         "a cohort with no owner declaration projects the default — the operator-owns law, unchanged"
     )
     assert rows["wf-bare"].max_pending is UNSET
+    for config in rows.values():
+        assert config.default_priority is None
+        assert config.actor_tags is None
 
 
 def test_the_code_owner_participates_in_the_one_cap_law() -> None:
@@ -568,7 +578,7 @@ async def _ensure_schema(conn: asyncpg.Connection, schema: str) -> None:
 async def _read_row(conn: asyncpg.Connection, schema: str, actor: str) -> dict[str, object]:
     row = await conn.fetchrow(
         f"SELECT actor, max_concurrent, max_pending, queue, result_ttl, "  # noqa: S608  # Why: the schema identifier is the fixture's own (module_pg_schema); asyncpg cannot bind identifiers.
-        f"metadata, max_attempts, retry_kind "
+        f"metadata, max_attempts, retry_kind, default_priority, actor_tags "
         f'FROM "{schema}".actor_config WHERE actor = $1',
         actor,
     )
@@ -1223,3 +1233,59 @@ async def test_overlapping_boots_with_swapped_faces_commit_without_deadlock(
     row_y = await _read_row(pg_conn, schema, "y")
     assert (row_x["max_concurrent"], row_x["max_pending"]) == (5, 20)
     assert (row_y["max_concurrent"], row_y["max_pending"]) == (5, 20)
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+@pytest.mark.parametrize("capacity_owner", ["operator", "code"])
+async def test_declared_defaults_converge_under_either_capacity_owner(
+    pg_conn: asyncpg.Connection,
+    structlog_capture: list[structlog.types.EventDict],
+    capacity_owner: str,
+) -> None:
+    """``capacity_owner`` governs the capacity columns only.
+
+    The actor's declared priority and tags are code-owned on every boot for
+    both owners: a changed literal rewrites the stored row and announces the
+    change, including a change to an authoritative ``0`` or empty tag list.
+    """
+    schema = f"tacs_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+
+    await sync_actor_config(
+        pg_conn,
+        [
+            _make_config(
+                "defaults",
+                capacity_owner=capacity_owner,
+                default_priority=1,
+                actor_tags=("first", "tenant:acme"),
+            )
+        ],
+        schema=schema,
+    )
+    seeded = await _read_row(pg_conn, schema, "defaults")
+    assert seeded["default_priority"] == 1
+    assert seeded["actor_tags"] == ["first", "tenant:acme"]
+
+    structlog_capture.clear()
+    await sync_actor_config(
+        pg_conn,
+        [
+            _make_config(
+                "defaults", capacity_owner=capacity_owner, default_priority=0, actor_tags=()
+            )
+        ],
+        schema=schema,
+    )
+
+    converged = await _read_row(pg_conn, schema, "defaults")
+    assert converged["default_priority"] == 0
+    assert converged["actor_tags"] == []
+    changes = [
+        event for event in structlog_capture if event["event"] == "actor-config-defaults-change"
+    ]
+    assert {event["field"] for event in changes} == {"default_priority", "actor_tags"}, (
+        f"both changed defaults must be announced under capacity_owner={capacity_owner!r}; "
+        f"got {changes!r}"
+    )

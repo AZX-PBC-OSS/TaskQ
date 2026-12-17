@@ -15,6 +15,7 @@ from taskq.actor_config import (
     CAPACITY_OWNER_CODE,
     ActorConfig,
     Unset,
+    encode_actor_tags_json,
 )
 from taskq.backend._protocol import ConnLike
 from taskq.constants import (
@@ -27,34 +28,38 @@ logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
 _SELECT_ACTOR_CONFIG_SQL = """
 SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata,
-       max_attempts, retry_kind
+       max_attempts, retry_kind, default_priority, actor_tags
   FROM "{schema}".actor_config
  WHERE actor = ANY($1::text[])
 """.strip()
 
 # ── The upserts' shared body ────────────────────────────────────────────
-# ONE INSERT…SELECT…unnest statement (the 12-position bind list included)
+# ONE INSERT…SELECT…unnest statement (the 14-position bind list included)
 # with a ``{capacity_set}`` slot for the ``DO UPDATE SET`` clause's
 # capacity assignments: all rendered statements below share this body,
 # so their bind lists cannot drift. The slot is filled by token replacement
 # (the house convention, never ``.format``): the body keeps ``{schema}``
 # for the caller's ``.format(schema=schema)`` at the boot-time call.
 #
-# Its ``RETURNING (OLD.actor IS NULL) AS created, NEW.actor`` is the only
-# authoritative created-vs-updated answer: PG 18 projects the row the
-# conflict arm replaced (OLD) beside the row it wrote (NEW), so a fresh
-# registration is OLD.actor IS NULL, decided by the statement that did the
-# write. A pre-read cannot tell the two apart when a peer's startup races
-# this one — both see no row, one inserts, the other updates.
+# Its RETURNING projects PG 18's pre-update OLD row beside the NEW row it
+# wrote. ``OLD.actor IS NULL`` is the authoritative created-vs-updated answer
+# when a peer's startup races this one, and the OLD/NEW defaults are the
+# authoritative change-warning values when that peer commits after our SELECT.
 _ACTOR_CONFIG_UPSERT_BODY_SQL = (
     ACTOR_CONFIG_INSERT_SELECT_SQL
     + """
 ON CONFLICT (actor) DO UPDATE SET
     metadata       = EXCLUDED.metadata,
-{capacity_set}    max_attempts   = EXCLUDED.max_attempts,
+{capacity_set}    default_priority = COALESCE(EXCLUDED.default_priority, actor_config.default_priority),
+    actor_tags       = COALESCE(EXCLUDED.actor_tags, actor_config.actor_tags),
+    max_attempts   = EXCLUDED.max_attempts,
     retry_kind     = EXCLUDED.retry_kind,
     updated_at     = clock_timestamp()
-RETURNING (OLD.actor IS NULL) AS created, NEW.actor AS actor
+RETURNING (OLD.actor IS NULL) AS created, NEW.actor AS actor,
+       OLD.default_priority AS stored_default_priority,
+       NEW.default_priority AS registered_default_priority,
+       OLD.actor_tags AS stored_actor_tags,
+       NEW.actor_tags AS registered_actor_tags
 """
 )
 
@@ -256,6 +261,16 @@ async def sync_actor_config(
            ``EnqueueArgs`` from the stored row), so the declaration of
            record must win on every boot, and no operator surface can
            write them.
+         - **The declared enqueue defaults** (``default_priority``,
+           ``actor_tags``) are code-owned the same way, independently of
+           ``capacity_owner``: the UPSERT writes them from the registered
+           value whenever it declares one (``0`` and ``()`` included), so a
+           code change converges the stored row on the next boot. A carrier
+           that declares neither (``None``, the synthetic workflow sub-job
+           shape) leaves the stored value untouched. The write's OLD/NEW
+           projection logs ``actor-config-defaults-change`` (warning level)
+           when it actually changes a non-NULL stored value; the initial
+           backfill of an unsynced (``NULL``) row is silent.
          - **A ``capacity_owner="code"`` actor's** declared capacity joins
            the retry contract's family: ``result_ttl`` always converges on
            boot, and ``max_concurrent`` / ``max_pending`` converge whenever
@@ -487,6 +502,13 @@ async def sync_actor_config(
                 # family differs from capacity under the default owner).
                 attempts_array: list[int] = [cfg.max_attempts for cfg in configs]
                 kind_array: list[str] = [cfg.retry_kind for cfg in configs]
+                # The declared enqueue defaults: rewritten on every boot
+                # (COALESCE keeps a stored value when the carrier declares
+                # none), tags through the shared JSON transit encoder.
+                priority_array: list[int | None] = [cfg.default_priority for cfg in configs]
+                tags_array: list[str | None] = [
+                    encode_actor_tags_json(cfg.actor_tags) for cfg in configs
+                ]
                 names_array: list[str] = [cfg.actor for cfg in configs]
                 run_arrays: tuple[object, ...] = (
                     names_array,
@@ -501,13 +523,58 @@ async def sync_actor_config(
                     jitter_array,
                     attempts_array,
                     kind_array,
+                    priority_array,
+                    tags_array,
                 )
                 rows = await conn.fetch(sql.format(schema=schema), *run_arrays)
+                declared_default_actors = {
+                    cfg.actor
+                    for cfg in configs
+                    if cfg.default_priority is not None or cfg.actor_tags is not None
+                }
                 for row in rows:
                     if row["created"]:
                         created_actors.append(row["actor"])
                     else:
                         updated_actors.append(row["actor"])
+                    if row["actor"] not in declared_default_actors:
+                        continue
+                    # The SELECT above can be stale when another boot commits
+                    # between it and this UPSERT. OLD/NEW describe the row this
+                    # statement actually replaced and wrote, so a concurrent
+                    # backfill warns only for the later non-NULL change and a
+                    # boot that converges behind its peer does not warn twice.
+                    registered_tags = (
+                        None
+                        if row["registered_actor_tags"] is None
+                        else tuple(row["registered_actor_tags"])
+                    )
+                    stored_tags = (
+                        None
+                        if row["stored_actor_tags"] is None
+                        else tuple(row["stored_actor_tags"])
+                    )
+                    actual_defaults: tuple[tuple[str, object, object], ...] = (
+                        (
+                            "default_priority",
+                            row["registered_default_priority"],
+                            row["stored_default_priority"],
+                        ),
+                        ("actor_tags", registered_tags, stored_tags),
+                    )
+                    for field, registered_value, stored_value in actual_defaults:
+                        if (
+                            registered_value is not None
+                            and stored_value is not None
+                            and registered_value != stored_value
+                        ):
+                            logger.warning(
+                                "actor-config-defaults-change",
+                                actor=row["actor"],
+                                field=field,
+                                registered=registered_value,
+                                stored=stored_value,
+                            )
 
         # Sort globally by actor name (UTF-8 codepoint order = PG COLLATE "C")
         # and batch only consecutive runs with the same upsert statement so

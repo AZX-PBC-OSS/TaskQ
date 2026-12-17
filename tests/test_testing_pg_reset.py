@@ -63,6 +63,8 @@ _RICH_RETRY = RetryPolicy(
     max_pending=9,
     result_ttl=timedelta(minutes=15),
     metadata={"tenant": "acme", "nested": {"b": 2, "a": 1}},
+    priority=6,
+    tags=("tenant:acme", "team:platform"),
     retry=_RICH_RETRY,
 )
 async def _rich_actor(payload: _SeedPayload) -> None:
@@ -83,6 +85,8 @@ _CONFLICTING_FIELD_CASES: tuple[tuple[str, ActorRef[Any, Any]], ...] = (
     ("max_pending", _CONFLICT_BASE.with_options(max_pending=10)),
     ("result_ttl", _CONFLICT_BASE.with_options(result_ttl=timedelta(seconds=30))),
     ("metadata", _CONFLICT_BASE.with_options(metadata={"tenant": "other"})),
+    ("default_priority", _CONFLICT_BASE.with_options(priority=3)),
+    ("actor_tags", _CONFLICT_BASE.with_options(tags=("tenant:other",))),
     (
         "retry_base",
         _CONFLICT_BASE.with_options(
@@ -633,7 +637,7 @@ async def test_actor_seeding_helpers_persist_every_declared_actor_ref_column_pg(
     clean_pg_conn: asyncpg.Connection,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """Both seeding entry points persist all twelve columns, retry curve included."""
+    """Both seeding entry points persist every declared ActorRef column."""
     schema = module_pg_schema.schema_name
     await truncate_schema(clean_pg_conn, schema)
 
@@ -655,6 +659,27 @@ async def test_actor_seeding_helpers_persist_every_declared_actor_ref_column_pg(
     assert row["retry_jitter"] == 0.35
     assert row["max_attempts"] == 7
     assert row["retry_kind"] == "indefinite"
+    assert row["default_priority"] == 6
+    assert row["actor_tags"] == ["tenant:acme", "team:platform"], (
+        "a seeded ActorRef persists its declared tags in declaration order"
+    )
+
+
+@pytest.mark.integration
+async def test_seed_actors_persists_zero_priority_and_empty_tags_pg(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Falsey declarations persist as values, distinct from a bare name's NULLs."""
+    schema = module_pg_schema.schema_name
+    declared = _rich_actor.with_options(name="empty_defaults_actor", priority=0, tags=())
+    await truncate_schema(clean_pg_conn, schema)
+
+    await seed_actors(clean_pg_conn, schema, actors=[declared])
+
+    row = await _actor_config_row(clean_pg_conn, schema, declared.name)
+    assert row["default_priority"] == 0
+    assert row["actor_tags"] == []
 
 
 @pytest.mark.integration
@@ -680,6 +705,8 @@ async def test_seed_actors_persists_the_legacy_row_for_a_bare_name_pg(
     assert row["retry_jitter"] is None
     assert row["max_attempts"] == 3
     assert row["retry_kind"] == "transient"
+    assert row["default_priority"] is None, "a bare name declares no defaults"
+    assert row["actor_tags"] is None, "a bare name declares no tags"
 
 
 @pytest.mark.integration
@@ -712,6 +739,7 @@ async def test_seeded_actor_ref_needs_no_overrides_on_a_real_worker_boot_pg(
             "actor-config-capacity-override",
             "actor-config-queue-override",
             "actor-config-retry-contract-change",
+            "actor-config-defaults-change",
         }
     ]
     assert override_events == [], (
@@ -724,6 +752,8 @@ async def test_seeded_actor_ref_needs_no_overrides_on_a_real_worker_boot_pg(
     assert row["max_pending"] == 9
     assert row["result_ttl"] == 900.0
     assert loads(row["metadata"]) == {"tenant": "acme", "nested": {"a": 1, "b": 2}}
+    assert row["default_priority"] == 6, "the boot must not rewrite a seeded default"
+    assert row["actor_tags"] == ["tenant:acme", "team:platform"]
 
 
 @pytest.mark.integration

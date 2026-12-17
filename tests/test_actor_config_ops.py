@@ -39,7 +39,9 @@ async def _ensure_schema(conn: asyncpg.Connection, schema: str) -> None:
             retry_base     interval,
             retry_cap      interval,
             retry_backoff  text,
-            retry_jitter   float8
+            retry_jitter   float8,
+            default_priority smallint,
+            actor_tags     text[]
         )
     """)
 
