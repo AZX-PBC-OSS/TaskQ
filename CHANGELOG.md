@@ -5,6 +5,47 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.3.1...v0.4.0) (2026-12-17)
+
+
+### ⚠ BREAKING CHANGES
+
+* **config,workflows:** Removed the unused example_host (TASKQ_EXAMPLE_HOST) and example_port (TASKQ_EXAMPLE_PORT) fields from TaskQSettings. Any leftover TASKQ_EXAMPLE_HOST or TASKQ_EXAMPLE_PORT environment variables are ignored by settings loading and flagged as unknown settings by taskq doctor. Remove them from your environment and configuration files.
+
+### Features
+
+* **admin:** add Fleet Overview Console (/ and /api/fleet) with archive failure index (01.00.56) ([#1060](https://github.com/AZX-PBC-OSS/TaskQ/issues/1060)) ([c179024](https://github.com/AZX-PBC-OSS/TaskQ/commit/c1790245b20a1de201547115526951d384d6d859))
+* **admin:** allow host-declared extra_form_fields on strict bulk routes ([#1061](https://github.com/AZX-PBC-OSS/TaskQ/issues/1061)) ([f198ebb](https://github.com/AZX-PBC-OSS/TaskQ/commit/f198ebb6ce4947dd5b7e649a70a14a541f83cee3)), closes [#1059](https://github.com/AZX-PBC-OSS/TaskQ/issues/1059)
+* **cron,workflows,client:** typed symbol ergonomics, daemon factory executor, and single-clock tick deadlines ([f7b7145](https://github.com/AZX-PBC-OSS/TaskQ/commit/f7b71455a1fdfa1445845e0dd76f3da475e40658))
+* **queues,ratelimit:** add tenant-partitioned round-robin queues with per-partition concurrency budgets ([#1057](https://github.com/AZX-PBC-OSS/TaskQ/issues/1057)) ([d8e0301](https://github.com/AZX-PBC-OSS/TaskQ/commit/d8e03012c8d366cda85ca5282ca825e652f61050))
+
+
+### Bug Fixes
+
+* **admin:** bound operational SQL reads, memoize insights, and cap history and jobs counts ([03b6ac3](https://github.com/AZX-PBC-OSS/TaskQ/commit/03b6ac376bb7bd8d8e5cb4d49860fc1fa3c2a4de))
+* **backend,worker,client:** transactional plain sub-batch parity, PG 18 batch pop-race recovery, bounded batch pruning, and unified terminal failure reporting ([#1070](https://github.com/AZX-PBC-OSS/TaskQ/issues/1070)) ([7163962](https://github.com/AZX-PBC-OSS/TaskQ/commit/7163962bfa1a33414564b7e4800a8f65e0538487))
+* **dispatch,worker:** pin skewed round-robin index, guard workgroup restart budget, and harden NOTIFY wakes ([#1062](https://github.com/AZX-PBC-OSS/TaskQ/issues/1062)) ([380457f](https://github.com/AZX-PBC-OSS/TaskQ/commit/380457f5aecc96a4753d8592f80c2b19aa845a8a))
+* **timescale:** preflight parentless archive attempts before disabling hypertables ([4c8a44f](https://github.com/AZX-PBC-OSS/TaskQ/commit/4c8a44f4baa92a90be84c5c6ecbb969d0f940233))
+* **web:** reconcile single-job SSE terminals on keepalive and centralize session verifier logging ([#1069](https://github.com/AZX-PBC-OSS/TaskQ/issues/1069)) ([6b75838](https://github.com/AZX-PBC-OSS/TaskQ/commit/6b75838f53e69c58fd4c5a02fb1319cc8e4fd5d9))
+* **worker,ratelimit,progress:** bound hot-path Postgres pool checkouts, progress flush ticks, and release handling ([#1071](https://github.com/AZX-PBC-OSS/TaskQ/issues/1071)) ([a6be64b](https://github.com/AZX-PBC-OSS/TaskQ/commit/a6be64b58d369d1d68820b000a46c3e347a75c95))
+* **workflows,worker:** bound workflow pool checkouts and classify machinery timeouts for reclaim ([#1072](https://github.com/AZX-PBC-OSS/TaskQ/issues/1072)) ([371bb5e](https://github.com/AZX-PBC-OSS/TaskQ/commit/371bb5ed45cd04442270cb0411ea3b3d30c581ac))
+* **workflows:** exhaust failing loop until predicates, re-arm progress cadence, scope emitter close, and exclude pending orphans ([#1063](https://github.com/AZX-PBC-OSS/TaskQ/issues/1063)) ([88a15b3](https://github.com/AZX-PBC-OSS/TaskQ/commit/88a15b3d5bf62f6fc87f177ca3aa39909007097a))
+
+
+### Performance Improvements
+
+* **migrations,backend:** add partial covering index on batches(completed_at) for bounded batch pruning ([#1074](https://github.com/AZX-PBC-OSS/TaskQ/issues/1074)) ([98490ec](https://github.com/AZX-PBC-OSS/TaskQ/commit/98490ec56ae50fc090c3a3f6d5857c681cdc032e))
+
+
+### Documentation
+
+* reorganize documentation navigation and rewrite guides in plain language ([#1064](https://github.com/AZX-PBC-OSS/TaskQ/issues/1064)) ([b8168be](https://github.com/AZX-PBC-OSS/TaskQ/commit/b8168be7ec1ff15d90dc756c9612217787366c7a))
+
+
+### Code Refactoring
+
+* **config,workflows:** remove dead example settings, unused reducer cache, and production test hooks ([#1073](https://github.com/AZX-PBC-OSS/TaskQ/issues/1073)) ([6fd1621](https://github.com/AZX-PBC-OSS/TaskQ/commit/6fd1621a3c9ef563e592ad12409837e7cef0d80e))
+
 ## [0.3.1](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.3.0...v0.3.1) (2026-12-15)
 
 
