@@ -1,7 +1,7 @@
 # Configuration Reference
 
 Every TaskQ setting is an environment variable with the `TASKQ_` prefix. This
-page lists all 196 of them: what each one changes, its default, and the bounds
+page lists all 194 of them: what each one changes, its default, and the bounds
 the loader enforces. Use it when you need a specific knob;
 [Configuration](../configuration.md) explains how the loader combines files,
 the process environment, and defaults.
@@ -69,10 +69,10 @@ client reads, but each client takes its configuration differently:
   schema name. It accepts no settings object and reads no variable.
 
 The remaining settings belong to the worker, the CLI, the admin UI, the
-workgroup supervisor, or a migrations command. Three belong to the example
-trigger app: `TASKQ_EXAMPLE_HOST` and `TASKQ_EXAMPLE_PORT` set its bind
-address in `examples/docker-compose.yml` and `examples/.env.example`, and
-`TASKQ_ADMIN_URL` builds the redirect URLs `examples/app.py` returns. The
+workgroup supervisor, or a migrations command. One belongs to the example
+trigger app: `TASKQ_ADMIN_URL` builds the redirect URLs `examples/app.py`
+returns, while the trigger app's bind address and port come directly from
+its uvicorn command in `examples/docker-compose.yml`. The
 worker still validates every setting it loads, including the admin ones, but
 it takes no action on them.
 
@@ -351,8 +351,6 @@ The admin UI has its own bind address, action switches, and safety gates.
 | `TASKQ_ADMIN_UI_FRAME_ANCESTORS` | `admin_ui_frame_ancestors` | enum | `none` | `none` or `self` | Who may frame admin pages: nobody, or the admin UI's own origin for a host app that embeds it. |
 | `TASKQ_ADMIN_UI_SECURE_COOKIES` | `admin_ui_secure_cookies` | bool | `true` | | Sets the `Secure` flag on the CSRF cookie. It is a configured value because a TLS-terminating edge makes the app see plain HTTP. |
 | `TASKQ_MIGRATE_ON_START` | `migrate_on_start` | bool | `false` | | Applies pending migrations before the admin UI accepts its first request. |
-| `TASKQ_EXAMPLE_HOST` | `example_host` | str | `0.0.0.0` | | Bind address for the example trigger app. The worker and admin UI ignore it. |
-| `TASKQ_EXAMPLE_PORT` | `example_port` | int | `8000` | `1` to `65535` | Bind port for the example trigger app. |
 
 ## Progress and Results
 

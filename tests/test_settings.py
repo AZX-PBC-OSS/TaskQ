@@ -1265,51 +1265,6 @@ def test_admin_url_inherited_by_worker_settings() -> None:
     assert s.admin_url == "http://sidecar:8001"
 
 
-# ── example_host / example_port (TaskQSettings) ───────────────────────────────
-
-
-def test_example_host_default() -> None:
-    """example_host defaults to '0.0.0.0'."""
-    s = TaskQSettings.load_from_dict({})
-    assert s.example_host == "0.0.0.0"  # noqa: S104
-
-
-def test_example_port_default() -> None:
-    """example_port defaults to 8000."""
-    s = TaskQSettings.load_from_dict({})
-    assert s.example_port == 8000
-
-
-def test_example_host_via_dict() -> None:
-    """TASKQ_EXAMPLE_HOST=127.0.0.1 is loaded by load_from_dict."""
-    s = TaskQSettings.load_from_dict({"TASKQ_EXAMPLE_HOST": "127.0.0.1"})
-    assert s.example_host == "127.0.0.1"
-
-
-def test_example_port_via_dict() -> None:
-    """TASKQ_EXAMPLE_PORT=8000 is loaded by load_from_dict."""
-    s = TaskQSettings.load_from_dict({"TASKQ_EXAMPLE_PORT": "8000"})
-    assert s.example_port == 8000
-
-
-def test_example_port_out_of_range_raises() -> None:
-    """example_port=0 violates ge=1 constraint."""
-    with pytest.raises(ConstraintViolationError):
-        TaskQSettings.load_from_dict({"TASKQ_EXAMPLE_PORT": "0"})
-
-
-def test_example_host_inherited_by_worker_settings() -> None:
-    """WorkerSettings inherits example_host from TaskQSettings."""
-    s = _load(TASKQ_EXAMPLE_HOST="127.0.0.1")
-    assert s.example_host == "127.0.0.1"
-
-
-def test_example_port_inherited_by_worker_settings() -> None:
-    """WorkerSettings inherits example_port from TaskQSettings."""
-    s = _load(TASKQ_EXAMPLE_PORT="8000")
-    assert s.example_port == 8000
-
-
 # ── Pruning schedule defaults ─────────────────────────────────────────
 
 

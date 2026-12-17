@@ -103,8 +103,6 @@ services:
       TASKQ_PG_DSN: postgresql://taskq:taskq@postgres/taskq
       TASKQ_REDIS_URL: redis://redis:6379
       TASKQ_ENVIRONMENT: dev
-      TASKQ_EXAMPLE_HOST: "0.0.0.0"
-      TASKQ_EXAMPLE_PORT: "8000"
       TASKQ_ADMIN_URL: http://localhost:8001
       TASKQ_MIGRATE_ON_START: "true"
       # THE DEMO'S CENTRAL PROPERTY (the demo dead-resolve attack's
