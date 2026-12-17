@@ -115,6 +115,12 @@ class ActorConfigRow:
     result_ttl: float | None
     metadata: dict[str, object]
     updated_at: str
+    # The actor's synced enqueue defaults. ``None`` is SQL ``NULL``, "no boot
+    # that declares defaults has synced this row", which is a different state
+    # from an authoritative ``0`` priority or empty tag tuple: those are real
+    # declarations a ``TASKQ_ACTOR_DEFAULTS=stored`` enqueue path applies.
+    default_priority: int | None = None
+    actor_tags: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,6 +144,7 @@ class DeregisterResult:
 
 _LIST_ACTOR_CONFIG_SQL = """
 SELECT actor, max_concurrent, max_pending, queue, result_ttl,
+       default_priority, actor_tags,
        metadata::text AS metadata, updated_at::text AS updated_at
   FROM "{schema}".actor_config
  ORDER BY actor
@@ -145,6 +152,7 @@ SELECT actor, max_concurrent, max_pending, queue, result_ttl,
 
 _GET_ACTOR_CONFIG_SQL = """
 SELECT actor, max_concurrent, max_pending, queue, result_ttl,
+       default_priority, actor_tags,
        metadata::text AS metadata, updated_at::text AS updated_at
   FROM "{schema}".actor_config
  WHERE actor = $1
@@ -162,6 +170,7 @@ UPDATE "{schema}".actor_config
        updated_at     = clock_timestamp()
  WHERE actor = $1
 RETURNING actor, max_concurrent, max_pending, queue, result_ttl,
+          default_priority, actor_tags,
           metadata::text AS metadata, updated_at::text AS updated_at
 """.strip()
 
@@ -175,6 +184,8 @@ def _row_to_dataclass(row: asyncpg.Record) -> ActorConfigRow:
         result_ttl=row["result_ttl"],
         metadata=loads(row["metadata"]),
         updated_at=row["updated_at"],
+        default_priority=row["default_priority"],
+        actor_tags=tuple(row["actor_tags"]) if row["actor_tags"] is not None else None,
     )
 
 

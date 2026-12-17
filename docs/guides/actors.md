@@ -1445,8 +1445,11 @@ On success, `deregister()` returns a `DeregisterResult`:
 | `queue_purged` | `bool` | Whether the queue row was deleted |
 
 The read methods on `tq.actors` (`get`, `list`) return `ActorConfigRow`:
-`actor`, `max_concurrent`, `max_pending`, `queue`, `result_ttl`, `metadata`, and
-`updated_at`. Both types live in `taskq.actor_config_ops`.
+`actor`, `max_concurrent`, `max_pending`, `queue`, `result_ttl`, `metadata`,
+`updated_at`, `default_priority`, and `actor_tags`. The two actor-default
+fields are `None` until a defaults-declaring worker boot syncs the row, which is
+a different state from an authoritative `0` priority or empty tag tuple. Both
+types live in `taskq.actor_config_ops`.
 
 ### Enqueue after deregistration
 

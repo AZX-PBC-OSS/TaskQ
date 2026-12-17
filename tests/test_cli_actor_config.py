@@ -51,6 +51,10 @@ async def _omitted_cap_actor(payload: _DiffPayload) -> None: ...
 async def _cleared_cap_actor(payload: _DiffPayload) -> None: ...
 
 
+@actor(name="defaults_actor", priority=5, tags=["billing", "critical"])
+async def _defaults_actor(payload: _DiffPayload) -> None: ...
+
+
 _REGISTRY: Mapping[str, ActorRef[Any, Any]] = {"diff_actor": _diff_actor}
 _REGISTRY_PATH = "tests.test_cli_actor_config:_REGISTRY"
 
@@ -59,6 +63,9 @@ _UNDECLARED_CAP_REGISTRY: Mapping[str, ActorRef[Any, Any]] = {
     "cleared_cap_actor": _cleared_cap_actor,
 }
 _UNDECLARED_CAP_REGISTRY_PATH = "tests.test_cli_actor_config:_UNDECLARED_CAP_REGISTRY"
+
+_DEFAULTS_REGISTRY: Mapping[str, ActorRef[Any, Any]] = {"defaults_actor": _defaults_actor}
+_DEFAULTS_REGISTRY_PATH = "tests.test_cli_actor_config:_DEFAULTS_REGISTRY"
 
 
 def _patch_db(
@@ -223,6 +230,41 @@ def test_list_prints_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "max_pending=10" in plain_cli_output(result.output)
 
 
+@pytest.mark.parametrize(
+    ("default_priority", "actor_tags", "expected"),
+    [
+        (None, None, "default_priority=<unsynced> actor_tags=<unsynced>"),
+        (0, (), "default_priority=0 actor_tags=()"),
+        (3, ("billing", "critical"), "default_priority=3 actor_tags=('billing', 'critical')"),
+    ],
+    ids=["unsynced", "authoritative_zero_and_empty", "tagged"],
+)
+@pytest.mark.parametrize("verb", ["list", "get"])
+def test_read_verbs_render_stored_actor_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+    verb: str,
+    default_priority: int | None,
+    actor_tags: tuple[str, ...] | None,
+    expected: str,
+) -> None:
+    """An unsynced SQL ``NULL`` must not render like an authoritative ``0`` or
+    ``()``: under ``TASKQ_ACTOR_DEFAULTS=stored`` the two states resolve to
+    different enqueue defaults, so an operator reading the row must be able to
+    tell which one the boot actually synced."""
+    row = replace(_ROW, default_priority=default_priority, actor_tags=actor_tags)
+    if verb == "list":
+        _patch_db(monkeypatch, list_result=[row])
+        argv = ["actor-config", "list"]
+    else:
+        _patch_db(monkeypatch, get_result=row)
+        argv = ["actor-config", "get", "diff_actor"]
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert expected in plain_cli_output(result.output)
+
+
 # ── diff ─────────────────────────────────────────────────────────────────
 
 # Same capacity values as _ROW but with queue/metadata matching the
@@ -237,6 +279,69 @@ _CAPACITY_DRIFT_ROW = ActorConfigRow(
     metadata={},
     updated_at="2026-01-01 00:00:00+00",
 )
+
+
+_DEFAULTS_ROW = ActorConfigRow(
+    actor="defaults_actor",
+    max_concurrent=None,
+    max_pending=None,
+    queue="default",
+    result_ttl=None,
+    metadata={},
+    updated_at="2026-01-01 00:00:00+00",
+    default_priority=0,
+    actor_tags=(),
+)
+
+
+def test_diff_reports_the_declaration_as_effective_under_literal_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stored ``0`` / ``()`` against declared ``5`` / two tags: ``literal`` mode
+    (the default) applies the declaration, so the stored values are reported
+    as drift from the row but not as the enforced default."""
+    _patch_db(monkeypatch, list_result=[_DEFAULTS_ROW])
+
+    result = runner.invoke(app, ["actor-config", "diff", "--actors", _DEFAULTS_REGISTRY_PATH])
+
+    out = plain_cli_output(result.output)
+    assert result.exit_code == 0, f"stderr: {result.stderr}\n{out}"
+    assert "default_priority literal=5 stored=0 effective=5 (literal)" in out
+    assert "literal=('billing', 'critical') stored=() effective=('billing', 'critical')" in out
+
+
+def test_diff_reports_the_stored_defaults_as_effective_under_stored_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``TASKQ_ACTOR_DEFAULTS=stored`` makes the stored ``0`` / ``()`` the
+    enforced default, so the diff must say so: an operator debugging a priority
+    or tag that took effect needs the source, not just the literal."""
+    monkeypatch.setenv("TASKQ_ACTOR_DEFAULTS", "stored")
+    _patch_db(monkeypatch, list_result=[_DEFAULTS_ROW])
+
+    result = runner.invoke(app, ["actor-config", "diff", "--actors", _DEFAULTS_REGISTRY_PATH])
+
+    out = plain_cli_output(result.output)
+    assert result.exit_code == 0, f"stderr: {result.stderr}\n{out}"
+    assert "default_priority literal=5 stored=0 effective=0 (stored)" in out
+    assert "literal=('billing', 'critical') stored=() effective=() (stored)" in out
+
+
+def test_diff_falls_back_to_the_declaration_for_an_unsynced_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A row synced before the actor-default columns existed reads SQL ``NULL``:
+    under ``stored`` mode enqueue paths still apply the declaration."""
+    monkeypatch.setenv("TASKQ_ACTOR_DEFAULTS", "stored")
+    unsynced_row = replace(_DEFAULTS_ROW, default_priority=None, actor_tags=None)
+    _patch_db(monkeypatch, list_result=[unsynced_row])
+
+    result = runner.invoke(app, ["actor-config", "diff", "--actors", _DEFAULTS_REGISTRY_PATH])
+
+    out = plain_cli_output(result.output)
+    assert result.exit_code == 0, f"stderr: {result.stderr}\n{out}"
+    assert "stored=<unsynced> effective=5 (literal)" in out
+    assert "stored=<unsynced> effective=('billing', 'critical') (literal)" in out
 
 
 def test_diff_shows_literal_stored_and_effective(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -325,7 +430,8 @@ def test_diff_remedy_preserves_the_selected_credential_provider(
     ) in plain_cli_output(result.output)
 
 
-def test_diff_marks_actor_without_stored_row(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("mode", ["literal", "stored"])
+def test_diff_marks_actor_without_stored_row(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     """An actor the registry declares but no worker has synced yet.
 
     max_concurrent must not show the literal as effective: the dispatch
@@ -335,6 +441,7 @@ def test_diff_marks_actor_without_stored_row(monkeypatch: pytest.MonkeyPatch) ->
     back to it. Blocking dispatch blocks the run, so the exit is
     non-zero even though the next worker startup would seed the row.
     """
+    monkeypatch.setenv("TASKQ_ACTOR_DEFAULTS", mode)
     _patch_db(monkeypatch, list_result=[])
     result = runner.invoke(app, ["actor-config", "diff", "--actors", _REGISTRY_PATH])
     assert result.exit_code != 0
@@ -342,6 +449,11 @@ def test_diff_marks_actor_without_stored_row(monkeypatch: pytest.MonkeyPatch) ->
     assert "DOES NOT DISPATCH" in plain_cli_output(result.output)
     assert "max_concurrent literal=4 effective=0 (no stored row" in plain_cli_output(result.output)
     assert "max_pending literal=100 effective=100 (literal)" in plain_cli_output(result.output)
+    # No row is unsynced too: both columns resolve to the declaration in
+    # either mode, and the report still carries all three values.
+    output = plain_cli_output(result.output)
+    assert "default_priority literal=0 stored=<unsynced> effective=0 (literal)" in output
+    assert "actor_tags literal=() stored=<unsynced> effective=() (literal)" in output
 
 
 def test_diff_marks_leftover_row_not_in_registry(monkeypatch: pytest.MonkeyPatch) -> None:

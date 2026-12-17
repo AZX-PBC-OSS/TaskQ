@@ -186,6 +186,7 @@ from taskq.obs._exporter import neutralize_prometheus_pull_env
 from taskq.obs._structlog import configure_cli_logging_if_unconfigured
 from taskq.settings import (
     SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS,
+    ActorDefaultsMode,
     TaskQSettings,
     WorkerSettings,
 )
@@ -1365,11 +1366,27 @@ async def _disable_hypertables(
         typer.echo("  restored archive foreign key: job_attempts_archive_job_id_fkey")
 
 
+_UNSYNCED_ACTOR_DEFAULT: Final[str] = "<unsynced>"
+
+
+def _format_actor_default(value: object) -> object:
+    """Render SQL ``NULL`` distinctly from an authoritative ``0`` / ``()``.
+
+    Every row synced before the actor-default columns existed carries ``NULL``
+    in both, while an empty tag tuple or a zero priority is a real declaration
+    the stored mode applies, so the two states must not print alike.
+    """
+    return _UNSYNCED_ACTOR_DEFAULT if value is None else value
+
+
 def _print_actor_config_row(row: ActorConfigRow) -> None:
     typer.echo(
         f"  {row.actor}: max_concurrent={row.max_concurrent} "
         f"max_pending={row.max_pending} queue={row.queue} "
-        f"result_ttl={row.result_ttl} updated_at={row.updated_at}"
+        f"result_ttl={row.result_ttl} "
+        f"default_priority={_format_actor_default(row.default_priority)} "
+        f"actor_tags={_format_actor_default(row.actor_tags)} "
+        f"updated_at={row.updated_at}"
     )
 
 
@@ -1846,6 +1863,19 @@ def _format_literal(literal: object) -> object:
     return "<unset>" if isinstance(literal, Unset) else literal
 
 
+#: ``(stored column, @actor(...) declaration attribute)`` for each actor
+#: default, in the order `diff` reports them. The names differ: the columns are
+#: named for their role on the row, the declaration for the enqueue argument.
+_ACTOR_DEFAULT_FIELDS: Final[tuple[tuple[str, str], ...]] = (
+    ("default_priority", "priority"),
+    ("actor_tags", "tags"),
+)
+
+#: Label column width for the `diff` report: the longest field name it prints
+#: (``default_priority``), so every line's values start in the same column.
+_DIFF_LABEL_WIDTH: Final[int] = 16
+
+
 def _effective_capacity(field: str, literal: object, row: ActorConfigRow) -> tuple[object, str]:
     """The value the engine enforces for one capacity field, and its source.
 
@@ -1865,11 +1895,52 @@ def _effective_capacity(field: str, literal: object, row: ActorConfigRow) -> tup
     return (fallback, "literal")
 
 
+def _effective_actor_default(
+    stored: object, literal: object, actor_defaults: ActorDefaultsMode
+) -> tuple[object, str]:
+    """The actor default client enqueue paths apply, and its source.
+
+    Mirrors :meth:`taskq.client._capacity.ActorCapacityCache.peek_actor_defaults`:
+    ``literal`` always applies the ``@actor(...)`` declaration; ``stored``
+    prefers a non-NULL stored value (including ``0`` and ``()``) and falls back
+    to the declaration on SQL ``NULL`` or a missing row.
+    """
+    if actor_defaults == "stored" and stored is not None:
+        return (stored, "stored")
+    return (literal, "literal")
+
+
+def _print_actor_default_diff(
+    ref: ActorRef[Any, Any], row: ActorConfigRow | None, *, actor_defaults: ActorDefaultsMode
+) -> None:
+    """Print one actor's ``default_priority`` / ``actor_tags`` diff lines.
+
+    A differing non-NULL stored value is not gate-failing drift: startup
+    converges both columns from the declaration on every boot, so the line
+    just names the convergence and the event it logs.
+    """
+    for column, declared in _ACTOR_DEFAULT_FIELDS:
+        literal = getattr(ref, declared)
+        stored = None if row is None else getattr(row, column)
+        effective, source = _effective_actor_default(stored, literal, actor_defaults)
+        convergence = (
+            "  drift, the next worker boot converges it (actor-config-defaults-change)"
+            if stored is not None and stored != literal
+            else ""
+        )
+        typer.echo(
+            f"  {column:<{_DIFF_LABEL_WIDTH}} literal={literal}  "
+            f"stored={_format_actor_default(stored)}  "
+            f"effective={effective} ({source}){convergence}"
+        )
+
+
 def _print_actor_diff(
     name: str,
     ref: ActorRef[Any, Any] | None,
     row: ActorConfigRow | None,
     *,
+    actor_defaults: ActorDefaultsMode,
     pg_provider_ref: str | None = None,
 ) -> bool:
     """Print one actor's diff; return whether its state fails the gate.
@@ -1880,11 +1951,11 @@ def _print_actor_diff(
     the move or the deploy completes), a metadata mismatch (the next worker
     startup raises ActorConfigDriftList), and a registry actor with no
     stored row (the dispatch capacity gate reads only actor_config rows, so
-    the actor does not dispatch until a row is seeded). Capacity-only
-    differences never fail (under ``capacity_owner="operator"`` stored
-    capacity is operator-owned by design; under ``capacity_owner="code"`` the
-    next boot converges declared fields), and neither does a leftover row for
-    an actor that is no longer registered: it only serves already-queued jobs.
+    the actor does not dispatch until a row is seeded). Capacity and
+    actor-default differences never fail (stored capacity is operator-owned,
+    and both actor-default columns are code-owned: the next boot converges
+    them), and neither does a leftover row for an actor that is no longer
+    registered: it only serves already-queued jobs.
     """
     typer.echo(f"{name}:")
     if row is None:
@@ -1900,21 +1971,23 @@ def _print_actor_diff(
             "worker startup. Until then the actor DOES NOT DISPATCH (the "
             "dispatch capacity gate reads only actor_config rows)."
         )
-        typer.echo(f"  {'capacity_owner':<15} {ref.capacity_owner}")
+        typer.echo(f"  {'capacity_owner':<{_DIFF_LABEL_WIDTH}} {ref.capacity_owner}")
         for field in CAPACITY_FIELDS:
             literal = _literal_for_field(ref, field)
             literal_display = _format_literal(literal)
             if field == "max_concurrent":
                 typer.echo(
-                    f"  {field:<15} literal={literal_display}  effective=0 (no stored row, "
-                    "actor cannot dispatch)"
+                    f"  {field:<{_DIFF_LABEL_WIDTH}} literal={literal_display}  effective=0 "
+                    "(no stored row, actor cannot dispatch)"
                 )
             else:
                 effective = None if isinstance(literal, Unset) else literal
                 typer.echo(
-                    f"  {field:<15} literal={literal_display}  effective={effective} (literal)"
+                    f"  {field:<{_DIFF_LABEL_WIDTH}} literal={literal_display}  "
+                    f"effective={effective} (literal)"
                 )
-        typer.echo(f"  {'queue':<15} literal={ref.queue}")
+        _print_actor_default_diff(ref, None, actor_defaults=actor_defaults)
+        typer.echo(f"  {'queue':<{_DIFF_LABEL_WIDTH}} literal={ref.queue}")
         return True
     if ref is None:
         typer.echo(
@@ -1923,16 +1996,17 @@ def _print_actor_diff(
         )
         _print_actor_config_row(row)
         return False
-    typer.echo(f"  {'capacity_owner':<15} {ref.capacity_owner}")
+    typer.echo(f"  {'capacity_owner':<{_DIFF_LABEL_WIDTH}} {ref.capacity_owner}")
     for field in CAPACITY_FIELDS:
         literal = _literal_for_field(ref, field)
         literal_display = _format_literal(literal)
         stored = getattr(row, field)
         effective, source = _effective_capacity(field, literal, row)
         typer.echo(
-            f"  {field:<15} literal={literal_display}  stored={stored}  "
+            f"  {field:<{_DIFF_LABEL_WIDTH}} literal={literal_display}  stored={stored}  "
             f"effective={effective} ({source})"
         )
+    _print_actor_default_diff(ref, row, actor_defaults=actor_defaults)
     queue_mismatch = ref.queue != row.queue
     if queue_mismatch:
         move_command = append_shell_option(
@@ -1941,24 +2015,25 @@ def _print_actor_diff(
             pg_provider_ref,
         )
         typer.echo(
-            f"  {'queue':<15} literal={ref.queue}  stored={row.queue}  MISMATCH, assignment "
-            "drift: boot adopts the stored queue (actor-config-queue-override) and "
-            "cron fires follow it while producers enqueue by their own literal. "
-            f"Reconcile with `{move_command}` or "
+            f"  {'queue':<{_DIFF_LABEL_WIDTH}} literal={ref.queue}  stored={row.queue}  "
+            "MISMATCH, assignment drift: boot adopts the stored queue "
+            "(actor-config-queue-override) and cron fires follow it while producers "
+            f"enqueue by their own literal. Reconcile with `{move_command}` or "
             "deploy the matching literal."
         )
     else:
-        typer.echo(f"  {'queue':<15} {row.queue} (match)")
+        typer.echo(f"  {'queue':<{_DIFF_LABEL_WIDTH}} {row.queue} (match)")
     registered_metadata = normalize_jsonb_value(dict(ref.metadata))
     metadata_mismatch = not jsonb_values_equal(registered_metadata, row.metadata)
     if metadata_mismatch:
         typer.echo(
-            f"  {'metadata':<15} literal={dict(ref.metadata)}  stored={row.metadata}  MISMATCH, "
-            "structural drift; the next worker startup raises ActorConfigDriftList unless run "
-            "with --force-update-actor-config"
+            f"  {'metadata':<{_DIFF_LABEL_WIDTH}} literal={dict(ref.metadata)}  "
+            f"stored={row.metadata}  MISMATCH, structural drift; the next worker "
+            "startup raises ActorConfigDriftList unless run with "
+            "--force-update-actor-config"
         )
     else:
-        typer.echo(f"  {'metadata':<15} (match)")
+        typer.echo(f"  {'metadata':<{_DIFF_LABEL_WIDTH}} (match)")
     return queue_mismatch or metadata_mismatch
 
 
@@ -1989,12 +2064,19 @@ def actor_config_diff(
     actor-config move-queue`. A metadata mismatch still refuses the next
     worker startup with ActorConfigDriftList.
 
+    `default_priority` and `actor_tags` are reported the same way, with a
+    stored SQL NULL rendered `<unsynced>` and an empty tag tuple `()`; the
+    effective value for client enqueue paths follows `TASKQ_ACTOR_DEFAULTS`,
+    and a stored row that differs from the literal converges on the next
+    worker boot.
+
     Exit codes: 0 no gate-failing drift; 1 at least one actor fails the
     gate, a registry actor with no stored row (it does not dispatch until
     one is seeded), a queue assignment mismatch (producer literals and
     cron routing disagree), or a metadata mismatch (startup-blocking).
-    Capacity-only differences never affect the exit code: capacity
-    convergence is non-blocking under either owner, so these are reportable
+    Capacity-only and actor-defaults-only differences never affect the
+    exit code: capacity convergence is non-blocking under either owner and
+    both actor-default columns are code-owned, so these are reportable
     differences, not gate-failing drift.
     """
     registry = _load_actor_registry(actors)
@@ -2028,6 +2110,7 @@ async def _actor_config_diff(
             name,
             registry.get(name),
             stored_by_actor.get(name),
+            actor_defaults=settings.actor_defaults,
             pg_provider_ref=effective_provider_ref,
         ):
             blocking = True

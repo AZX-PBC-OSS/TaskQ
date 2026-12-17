@@ -272,6 +272,20 @@ taskq actor-config diff --actors myapp.actors:registry
 `list` shows every stored row. `get` shows one. `diff` compares stored rows
 with the code literals in a registry and reports the owner and each field.
 
+Both read verbs print the actor's synced enqueue defaults beside capacity, and
+`diff` reports `literal`, `stored`, and `effective` (with its source) for them.
+A row no defaults-declaring boot has synced yet carries SQL `NULL`, which prints
+as `<unsynced>`; an authoritative empty tag list prints `()` and a zero priority
+prints `0`. The three states are deliberately distinct: on client enqueue
+paths under `TASKQ_ACTOR_DEFAULTS=stored`, a stored `0` or `()` wins over the
+declaration, while `NULL` falls back to it.
+
+`diff` exits `1` only on gate-failing drift: a registry actor with no stored
+row, a queue assignment mismatch, or a metadata mismatch. Capacity-only and
+actor-defaults-only differences exit `0`: capacity differences are non-blocking
+under either capacity owner, and both actor-default columns are code-owned,
+converging at the next worker boot (`actor-config-defaults-change`).
+
 ```sh
 taskq actor-config set my_actor --max-concurrent 10
 taskq actor-config set my_actor --max-pending 500 --result-ttl 24h
@@ -280,7 +294,9 @@ taskq actor-config set my_actor --clear-max-concurrent
 
 `set` changes capacity fields on an existing row. It does not create a row; a
 worker registration does. `--clear-max-concurrent` stores `NULL`, which means
-uncapped.
+uncapped. `set` never writes `default_priority` or `actor_tags`: both columns
+are code-owned and converge from the `@actor(...)` declaration at the next
+worker boot.
 
 ```sh
 taskq actor-config deregister my_actor
