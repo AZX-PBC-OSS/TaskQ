@@ -332,6 +332,7 @@ async def _acquire_for_actor_with_denial_retry(
     settings: WorkerSettings | None,
     job_log: structlog.stdlib.BoundLogger,
     deps: WorkerDeps | None = None,
+    redis_client_is_worker_owned: bool = False,
 ) -> list[AcquiredResource]:
     """Acquire the actor's rate-limit composition, re-probing a
     reservation denial locally before accepting its hint-priced snooze.
@@ -359,9 +360,14 @@ async def _acquire_for_actor_with_denial_retry(
     """
     # The built-in worker Redis rotates with ``deps`` across retries; a
     # distinct user-DI client (and the workflow gate's deliberate ``None``)
-    # is the caller's own and stays untouched.
+    # is the caller's own and stays untouched. Dispatch supplies the ownership
+    # bit because identity alone misclassifies a retired built-in client when
+    # a direct reload has swapped deps but not the DI cache; the identity
+    # fallback covers direct callers without dispatch's registration metadata.
     track_deps_redis = (
-        deps is not None and redis_client is not None and redis_client is deps.redis_client
+        deps is not None
+        and redis_client is not None
+        and (redis_client_is_worker_owned or redis_client is deps.redis_client)
     )
 
     last_attempt = _denial_retry_attempts(settings)
@@ -742,6 +748,7 @@ async def _acquire_rate_limits_or_route_denial(
     clock: Clock,
     settings: WorkerSettings | None,
     deps: WorkerDeps | None,
+    redis_client_is_worker_owned: bool,
     backend: Backend,
     consumer_span: trace.Span,
     actor_config: ActorConfigLike,
@@ -825,6 +832,7 @@ async def _acquire_rate_limits_or_route_denial(
                 settings=settings,
                 job_log=job_log,
                 deps=deps,
+                redis_client_is_worker_owned=redis_client_is_worker_owned,
             )
         except ReservationUnavailable as e:
             # The handler owns the outcome tri-state (a snooze, a
@@ -1390,6 +1398,7 @@ async def consume_one_job(
     ]
     | None = None,
     redis_client: "redis_async.Redis | None" = None,
+    redis_client_is_worker_owned: bool = False,
     worker_pool: asyncpg.Pool | None = None,
     settings: WorkerSettings | None = None,
     error_reporter: ErrorReporter | None = None,
@@ -1493,6 +1502,7 @@ async def consume_one_job(
         clock=clock,
         settings=settings,
         deps=deps,
+        redis_client_is_worker_owned=redis_client_is_worker_owned,
         backend=backend,
         consumer_span=consumer_span,
         actor_config=actor_config,

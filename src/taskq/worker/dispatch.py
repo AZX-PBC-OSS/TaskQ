@@ -972,6 +972,10 @@ async def dispatch_one_job(
                             rate_limits=actor_ref.rate_limits,
                             reservations=effective_reservations,
                             redis_client=redis_client,
+                            redis_client_is_worker_owned=getattr(
+                                deps, "redis_client_registered_in_di", False
+                            )
+                            is True,
                             worker_pool=deps.worker_pool,
                             settings=deps.settings,
                             error_reporter=error_reporter,

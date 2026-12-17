@@ -136,6 +136,7 @@ class FakeWorkerDeps:
         )
         self.settings.worker_group = "default"
         self.redis_client: Any | None = None
+        self.redis_client_registered_in_di = False
         self.progress_buffers: dict[UUID, Any] = {}
         self.disowned_jobs: set[UUID] = set()
 

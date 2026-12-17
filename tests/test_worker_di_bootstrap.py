@@ -1981,6 +1981,7 @@ async def test_bootstrap_user_redis_provider_takes_precedence_over_deps_redis_cl
     registry = ProviderRegistry()
     registry.register_value(redis_async.Redis, Scope.LOOP, user_redis)
     captured_loop_scopes: list[LoopScope] = []
+    captured_deps: list[WorkerDeps] = []
     coordinator_kwargs: list[dict[str, object]] = []
 
     async def _capture_coordinator(*args: object, **kwargs: object) -> None:
@@ -2002,9 +2003,11 @@ async def test_bootstrap_user_redis_provider_takes_precedence_over_deps_redis_cl
             actor_registry={},
             redis_client=deps_redis,
             captured_loop_scopes=captured_loop_scopes,
+            captured_deps=captured_deps,
         )
 
     assert result == 0
+    assert captured_deps[0].redis_client_registered_in_di is False
     assert registry.get(redis_async.Redis).impl is user_redis
     assert captured_loop_scopes
     assert captured_loop_scopes[0].get(redis_async.Redis) is user_redis
@@ -2253,6 +2256,7 @@ async def test_main_reload_replaces_redis_loop_di_binding_from_first_to_second_c
     try:
         await asyncio.wait_for(started.wait(), timeout=10.0)
         deps = captured_deps[0]
+        assert deps.redis_client_registered_in_di is True
         # ``started`` fires on the first fake loop (heartbeat); the loop
         # that carries ``loop_scope`` is a later sibling, so wait for its
         # capture rather than racing the TaskGroup's spawn order.

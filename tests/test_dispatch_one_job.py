@@ -1823,6 +1823,110 @@ async def test_dispatch_one_job_actor_declared_tokenbucket_instance_consumed() -
         assert state.tokens_remaining == 4.0
 
 
+@pytest.mark.parametrize("worker_owns_client", [True, False], ids=["worker-owned", "user-provided"])
+async def test_rate_limit_admission_tracks_only_worker_owned_redis_after_direct_reload(
+    worker_owns_client: bool,
+) -> None:
+    """Admission follows a worker-owned Redis client after a direct reload.
+
+    ``reload_credentials(deps)`` swaps the deps client synchronously; unlike
+    the worker's reload coordinator, it does not refresh the LOOP DI cache.
+    The cache therefore legitimately holds the retired client on the next
+    dispatch. That retired object must still follow deps when bootstrap owns
+    the binding, while a user-provided binding in the same state stays put.
+    """
+    import fakeredis.aioredis
+    import redis.asyncio as redis_async
+
+    from taskq.ratelimit._provider import register_rate_limit_registry
+    from taskq.ratelimit.composition import AcquiredResource
+    from taskq.ratelimit.registry import RateLimitRegistry
+    from taskq.worker._di_guards import register_worker_loop_providers
+
+    class _RecordingRegistry(RateLimitRegistry):
+        def __init__(self) -> None:
+            super().__init__()
+            self.redis_clients: list[object] = []
+
+        async def acquire_for_actor(
+            self,
+            rate_limits: Any,
+            reservations: Any,
+            *,
+            job_id: Any,
+            worker_id: Any,
+            payload: Any = None,
+            redis_client: Any = None,
+            pg_pool: Any = None,
+            clock: Any = None,
+            settings: Any = None,
+        ) -> list[AcquiredResource]:
+            self.redis_clients.append(redis_client)
+            return []
+
+    old_redis = fakeredis.aioredis.FakeRedis()
+    new_redis = fakeredis.aioredis.FakeRedis()
+    try:
+        fake_backend = FakeBackend()
+        fake_deps = _FakeWorkerDeps()
+        # The direct reload has published its replacement, but no coordinator
+        # has refreshed the DI value registered with the retired client.
+        fake_deps.redis_client = new_redis
+        rl_registry = _RecordingRegistry()
+        di_registry = ProviderRegistry()
+        register_rate_limit_registry(di_registry, rl_registry)
+        if not worker_owns_client:
+            di_registry.register_value(redis_async.Redis, Scope.LOOP, old_redis)
+        registrations = register_worker_loop_providers(
+            di_registry,
+            worker_pool=fake_deps.worker_pool,
+            rate_limit_registry=rl_registry,
+            redis_client=old_redis,
+        )
+        fake_deps.redis_client_registered_in_di = registrations.redis_client_registered
+
+        async def my_actor(payload: _Payload, ctx: JobContext[_Payload]) -> None:
+            return None
+
+        actor_ref = ActorRef(
+            name="test_actor",
+            queue="default",
+            fn=my_actor,
+            wants_ctx=True,
+            dependencies={},
+            payload_type=_Payload,
+            result_adapter=None,  # type: ignore[arg-type]  # Why: test-only; the dispatch path never reads the adapter.
+            retry=RetryPolicy(),
+            result_ttl=None,
+            rate_limits=["recorded"],
+        )
+        async with _ScopeStack(di_registry) as scopes:
+            assert scopes.loop_scope.get(redis_async.Redis) is old_redis
+            await dispatch_one_job(
+                backend=as_backend(fake_backend),
+                deps=_as_deps(fake_deps),
+                job=make_job_row(payload={"value": 42}),
+                worker_id=_WORKER_ID,
+                registry=scopes.registry,
+                process_scope=scopes.process_scope,
+                thread_scope=scopes.thread_scope,
+                loop_scope=scopes.loop_scope,
+                actor_ref=actor_ref,  # type: ignore[arg-type]  # Why: same ActorRef generic-widening pattern as the tests above.
+                actor_config=StubActorConfig(retry=RetryPolicy()),
+                clock=FakeClock(_NOW),
+                active_jobs=fake_deps.active_jobs,
+                enqueuer=SubJobEnqueuer(
+                    backend=as_backend(fake_backend), loop_scope_resolved=None, worker_pool=None
+                ),
+            )
+
+        expected_client = new_redis if worker_owns_client else old_redis
+        assert rl_registry.redis_clients == [expected_client]
+    finally:
+        await old_redis.aclose()
+        await new_redis.aclose()
+
+
 # ── PayloadValidationError structured attributes ────────────────────
 
 

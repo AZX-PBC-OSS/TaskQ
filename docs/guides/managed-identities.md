@@ -211,7 +211,8 @@ What a reload does:
 - Re-invokes every factory-backed pool, connection, and Redis client. Each
   factory call is bounded by `TASKQ_RELOAD_FACTORY_TIMEOUT` (30 s default).
 - Swaps atomically: new acquisitions use the new pool immediately.
-- Refreshes DI bindings for the worker pool and Redis client.
+- The worker's reload coordinator refreshes worker-owned DI bindings for the
+  worker pool and Redis client.
 - Drains the old pool for `drain_timeout` (5 s default), then terminates it.
   An actor that outlives the drain sees its next acquire fail and the job
   retries on the new pool.
@@ -255,6 +256,10 @@ from taskq.worker.deps import reload_credentials
 
 await reload_credentials(deps, drain_timeout=10.0, factory_timeout=30.0)
 ```
+
+A direct call swaps the resources on `deps` but does not refresh the worker's
+LOOP-scope DI cache. To rotate actor-injected pool or Redis bindings as well,
+use `deps.request_reload()` so the worker's coordinator performs that refresh.
 
 ## Provider examples
 

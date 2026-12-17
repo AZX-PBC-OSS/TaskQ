@@ -737,6 +737,13 @@ class WorkerDeps:
     cancel controller while it still owns unsettled cancels, and by the
     heartbeat loop on its first beat, after a failed one, and when a cancel
     wake arrives."""
+    redis_client_registered_in_di: bool = False
+    """Whether bootstrap, rather than the application, registered the Redis DI value.
+
+    Dispatch uses this ownership bit to rotate rate-limit admission after a
+    direct reload, whose DI cache can still hold the retired worker client.
+    Last field on purpose: appending preserves every earlier positional slot.
+    """
 
     def lead(self, term: LeaderTerm) -> None:
         """Take the leader role for *term*.
