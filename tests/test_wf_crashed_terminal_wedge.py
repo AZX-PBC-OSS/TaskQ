@@ -19,21 +19,21 @@ terminal) is the state an operator must notice FOREVER; an honest
 terminal is the runbook's resumable-by-rerun. A corpse that reports
 ``running`` is the worst of both: it wedges the root (the maintenance
 leg's liveness predicates held it forever), holds retention (the prune
-touches terminal rows only), and greened G7 on a dead run.
+touches terminal rows only), and left status-truth checks green on a dead run.
 
 * the derivation folds the terminal-crash class into the failed-class
   terminal (the corpse derives ``failed`` — never ``running``);
 * the maintenance leg's liveness predicates exclude the terminal-crash
   class and its failed arm INCLUDES it (the wedged root heals on one
   sweep pass);
-* the G7 assertion can RED a wedge: a live root whose rows reconstruct
+* the status-truth assertion can RED a wedge: a live root whose rows reconstruct
   a TERMINAL verdict contradicts the rows — the assertion runs the
   one-pass heal itself and reds when the reported state still disagrees
   (the corpse-stays-green blind spot, closed).
 
-The rejected shape (the mutation red, captured in
-``.measurements/wedge-pin-reds.json``): the reconstruction derives
-``running``; the maintenance pass leaves the root ``running``).
+The rejected shape (the mutation red) leaves a run-scoped scratch capture:
+the reconstruction derives ``running`` and the maintenance pass leaves the
+root ``running``.
 """
 
 from __future__ import annotations
@@ -103,7 +103,7 @@ async def test_the_wedged_corpse_derives_terminal(
     """The wedge's derivation face: {succeeded, crashed} derives
     ``failed`` — the terminal-crash class is the failed-class terminal,
     never liveness. RED (the rejected shape): the corpse derives
-    ``running`` — G7 green on a dead run, retention held forever."""
+    ``running`` — status-truth green on a dead run, retention held forever."""
     flow_id = await seed_flow(wf_conn, wf_schema)
     ok = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="enrich")
     await wf_conn.execute(
@@ -117,7 +117,7 @@ async def test_the_wedged_corpse_derives_terminal(
         "crashed-terminal-derivation",
         "the derivation's row-1 liveness (running/crashed/abandoned) reading "
         "the terminal-crash class: the corpse derives 'running' forever — "
-        "G7 green on a dead run, retention held forever",
+        "status-truth green on a dead run, retention held forever",
         {"reconstructed": reconstructed},
     )
     assert reconstructed == "failed", (
@@ -170,8 +170,8 @@ async def test_the_wedged_root_heals_on_one_sweep_pass(
         "the maintenance stamp names the reason (the operator's why)"
     )
 
-    # G7's two faces cannot drift. the healed root's status is what the rows
-    # alone derive.
+    # The root status and row-derived status cannot drift: the healed root's
+    # status is what the rows alone derive.
     reconstructed = await reconstruct_workflow_status(wf_conn, wf_sql, flow_id)
     assert reconstructed == "failed"
 
@@ -183,9 +183,8 @@ async def test_g7_reds_a_wedge_the_corpse_stays_green_blind_spot(
     wf_sql: WorkflowSql,
     wedge_redlog: RedLog,
 ) -> None:
-    """The G7 mutation-pin (the mutation's proof): G7 stayed green ON the
-    CORPSE — the anti-drift assertion could not fail on a wedged run.
-    A live root whose rows reconstruct a TERMINAL
+    """Status-truth regression test: previously the anti-drift assertion could
+    stay green on a wedged run. A live root whose rows reconstruct a TERMINAL
     verdict contradicts the rows; the assertion runs the one-pass heal
     and REDS when the reported state still disagrees. The scenario disables
     the heal (the maintenance statement's no-op mutant — the wedging
@@ -213,10 +212,9 @@ async def test_g7_reds_a_wedge_the_corpse_stays_green_blind_spot(
     )
     root_after = await root_row(wf_conn, wf_schema, flow_id)
     wedge_redlog.red(
-        "g7-corpses-cannot-hide",
-        "the G7 assertion WITHOUT the terminal-contradiction leg: a live "
-        "root over a terminal reconstruction greens the dead run (the "
-        "the mutation's proof: G7 stayed green on the corpse) — the scenario "
+        "status-truth-corpses-cannot-hide",
+        "the status-truth assertion WITHOUT the terminal-contradiction leg: a live "
+        "root over a terminal reconstruction greens the dead run — the scenario "
         "ran the mutant check and read the corpse after it",
         {
             "raised": str(scenario.value)[:300],

@@ -904,8 +904,8 @@ class _CancelController:
                     # completes here. Same first-delivery-only shape as
                     # the applied arm below, and no second write: the
                     # attempt row is the first one's. The delivery and
-                    # the deregister are scoped to the queued entry
-                    # (issue 461), the same fence the applied arm
+                    # the deregister are scoped to the queued entry,
+                    # the same fence the applied arm
                     # applies: a bare-id get() here could hand back a
                     # live attempt's re-registered entry and cancel it
                     # for an abandon this attempt never queued.
@@ -933,7 +933,7 @@ class _CancelController:
             # second cancellation from the drain.
             #
             # Both the delivery and the deregister are scoped to the
-            # entry the tick queued (issue 461), not to a fresh bare-id
+            # entry the tick queued, not to a fresh bare-id
             # get(): between the queueing tick and this drain, the same
             # worker can re-claim the lapsed lease and re-register the
             # key with the live attempt's entry. The bare-id shape would
@@ -957,7 +957,7 @@ async def _deliver_abandon(
     First delivery only: a task already cancelling (the staggered path's
     phase-2 arm cancelled it a tick earlier) or already done takes no
     second cancellation. The delivery and the deregister are scoped to
-    the queued entry (issue 461), not to a fresh bare-id get(): between
+    the queued entry, not to a fresh bare-id get(): between
     the queueing tick and this drain, the same worker can re-claim the
     lapsed lease and re-register the key with the live attempt's entry.
     The bare-id shape would cancel the live attempt's task and evict its
@@ -971,7 +971,7 @@ async def _deliver_abandon(
     then resolves the REGISTRY's current entry, so a claim->register
     handoff that completed between the queueing tick and the drain still
     takes its cancellation (identity-scoped: the entry the registry holds
-    IS the live attempt's, exactly what the issue-461 fence wants). Still
+    IS the live attempt's, exactly what this identity-scoped fence wants). Still
     None, there is nothing to deliver and nothing registered to drop -
     mark_abandoned was the whole job.
     """
@@ -1201,7 +1201,7 @@ class ClaimIntent:
 
     Identity: one instance per ``mark_claimed`` call, held by the loop
     iteration that took the row and returned to ``resolve_claim`` at exit,
-    so the resolver drops only ITS own claim (the issue-461 class: the same
+    so the resolver drops only ITS own claim (the same
     key can be re-marked by a later generation's take before the stale
     generation unwinds). Object identity alone is what ``resolve_claim``
     scopes to; ``claim_epoch`` is what every hand-back pass scopes its SQL
@@ -1278,7 +1278,7 @@ class ActiveJobRegistry:
         # cleanup can yield first, so ``mark_claimed`` also refuses to let a
         # delayed stale take replace a newer claim's intent. Keyed by id
         # to a claim token, not a bare set: the token is what makes
-        # ``resolve_claim`` identity-scoped (the issue-461 class). A
+        # ``resolve_claim`` identity-scoped. A
         # stale attempt's loop iteration can unwind after a same-worker
         # re-claim took the row again (the re-claim's own
         # ``mark_claimed`` overwrote the key); a bare-id discard would
@@ -1549,7 +1549,7 @@ class ActiveJobRegistry:
         (the later attempt's), so a stale attempt's exit removes only its
         own registration and the live attempt's survives. The bare-id pop
         this replaces evicted the live attempt's registration behind every
-        defence that reads ``held_ids()`` (issue 461). This is the same
+        defence that reads ``held_ids()``. This is the same
         fence ``taskq.progress._flush._drop_fenced_out_buffer`` applies to
         the progress buffers, the one other same-keyed map whose entries
         are per-attempt.

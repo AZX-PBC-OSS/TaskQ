@@ -833,7 +833,7 @@ class LoopOps(_LoopHost):
                     # timed-out hold — is a body exception exactly like this.)
                     # A deterministic refusal wrapped in an ExceptionGroup is
                     # recorded from its own leaf, so the message names the
-                    # class and the colliding name the remedy needs (#743 W-1).
+                    # class and the colliding name the remedy needs.
                     # Otherwise an ``EmitBackpressure`` leaf — raised directly or
                     # carried by a group / ``__cause__`` — is the emit face's
                     # authoring refusal: a loop body owns no emit claim view and
@@ -1323,7 +1323,7 @@ class LoopOps(_LoopHost):
                             loop=row["step_key"],
                             run_id=str(flow_id),
                             why="the escalation policy declared but the workflow's "
-                            "escalation step is not registered in this process (D1) — "
+                            "escalation step is not registered in this process — "
                             "the named state stands, no outbox row is written",
                         )
                     else:

@@ -861,21 +861,6 @@ class TaskQSettings(DotEnvConfig):
         "racing to migrate is the concurrent-migration hazard migrations are "
         "supposed to avoid. Migrate from a pre-deploy job or init container.",
     )
-    example_host: str = Field(
-        default="0.0.0.0",  # noqa: S104  # Why: default bind address for the example trigger app; production deployments override via TASKQ_EXAMPLE_HOST env var.
-        description="TASKQ_EXAMPLE_HOST. Bind address for the example trigger "
-        "app (uvicorn). Only consumed by the example app; ignored by the "
-        "worker and admin UI.",
-    )
-    example_port: int = Field(
-        default=8000,
-        ge=1,
-        le=65535,
-        description="TASKQ_EXAMPLE_PORT. Bind port for the example trigger "
-        "app (uvicorn). Only consumed by the example app; ignored by the "
-        "worker and admin UI.",
-    )
-
     # -- Idempotency ------------------------------------------------------
     idempotency_key_max_bytes: int = Field(
         default=MAX_IDEMPOTENCY_KEY_BYTES,

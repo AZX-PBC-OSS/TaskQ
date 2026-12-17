@@ -2086,7 +2086,6 @@ async def test_doctor_is_silent_on_a_first_in_flight_fire_with_no_clearance_hist
         "TASKQ_TEST_PG_IMAGE",
         "TASKQ_TEST_RUN_TOKEN",
         "TASKQ_TEST_TMPFS_SIZE",
-        "TASKQ_TEST_DRAIN_CHUNK_PAUSE_S",
         "TASKQ_TEST_TIMESCALEDB_IMAGE",
         "TASKQ_TEST_PG_DSN",
     ],
@@ -2103,7 +2102,6 @@ def test_doctor_does_not_report_a_shipped_testing_variable_as_a_typo(env_var: st
     [
         ("TASKQ_TEST_PG_DSNN", "TASKQ_TEST_PG_DSN"),
         ("TASKQ_TEST_RUN_TOKE", "TASKQ_TEST_RUN_TOKEN"),
-        ("TASKQ_TEST_DRAIN_CHUNK_PAUSE", "TASKQ_TEST_DRAIN_CHUNK_PAUSE_S"),
     ],
 )
 def test_doctor_suggests_the_matching_shipped_testing_variable_for_a_typo(

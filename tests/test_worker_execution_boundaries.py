@@ -1,30 +1,23 @@
-"""Audit-coverage pins: the worker hot paths' arms the suite never ran.
+"""Boundary pins for the worker hot paths' dispatch and consume arms.
 
-Every test here was written against a specific uncovered line
-(the audit-cov census, branch feat/audit-coverage); each documents the
-arm it closes, and each was mutation-proven (flipping the target line
-makes the test fail).
-
-Closed arms:
+Covered arms:
   - ``dispatch._redis_client_type``: the ``[redis]``-extra ImportError
-    guard (dispatch.py:105-106).
+    guard.
   - ``dispatch._ensure_registered_init_on_slot_conn``: the pool-already-
-    carries-the-hook early return (dispatch.py:389).
+    carries-the-hook early return.
   - ``dispatch_one_job``: the LOOP-scope ``asyncpg.Connection`` cache hit
-    that selects the transaction connection (dispatch.py:502, 689) and the
-    metadata batch_id stamp branch.
-  - ``dispatch_one_job``: the batch-policy hook failing on the cancelled
-    (dispatch.py:879-880), post-consume (dispatch.py:934-935) and
-    failure-handler arms — a hook failure is logged, never an outcome.
+    that selects the transaction connection, and the metadata batch_id
+    stamp branch.
+  - ``dispatch_one_job``: the batch-policy hook failing on the cancelled,
+    post-consume and failure-handler arms — a hook failure is logged,
+    never an outcome.
   - ``consume_one_job``: the shutdown seam's release failing with an infra
-    error → warn + disown (consumer 991-997), the release answering
-    ``noop`` (consumer 1002), and the rate-limit release's failure warning
-    (consumer 1568-1569).
+    error → warn + disown, the release answering ``noop``, and the
+    rate-limit release's failure warning.
   - ``consume_one_job``: a cancellation landing ON the interrupted release
-    write disowns and re-raises (consumer 1326-1328).
+    write disowns and re-raises.
   - ``_consume_transactional``: the actor's ``KeyboardInterrupt`` keeps
-    its operator-intent semantics on the transactional path too
-    (consumer 2185) — documented as defensive-unreachable, see the test.
+    its operator-intent semantics on the transactional path too.
 """
 
 import asyncio
@@ -62,7 +55,7 @@ from tests.test_dispatch_one_job import _FakeWorkerDeps, _make_actor_ref, _Scope
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _WORKER_ID = new_uuid()
-_LOG = structlog.get_logger("audit_cov_worker_arms")
+_LOG = structlog.get_logger("worker_execution_boundaries")
 
 
 class _Payload(BaseModel):
@@ -353,7 +346,7 @@ async def _noop_actor(payload: _Payload, ctx: JobContext[_Payload]) -> dict[str,
 class _FailingSnoozeBackend(FakeBackend):
     """mark_snoozed fails with the infra family: the release write dies."""
 
-    async def mark_snoozed(self, *args: Any, **kwargs: Any) -> str:  # type: ignore[override]  # Why: the double widens the literal union to str; the mutation-proven arm reads the value it returns
+    async def mark_snoozed(self, *args: Any, **kwargs: Any) -> str:  # type: ignore[override]  # Why: the double widens the literal union to str; the code under test reads the value it returns
         raise asyncpg.InterfaceError("pool is closing")
 
 

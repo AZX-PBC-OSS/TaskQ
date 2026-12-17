@@ -3,7 +3,8 @@
 Covers ``src/taskq/testing/in_memory.py``:
 - BACKEND_PROTOCOL_VERSION, bool-returning terminal writes
 - heartbeat_jobs with wrong worker_id returns 0
-- isinstance(InMemoryBackend, Backend) - xfail until - Terminal-write happy-path and no-op (False return) tests
+- isinstance(InMemoryBackend(...), Backend) returns True
+- Terminal-write happy-path and no-op (False return) tests
 - write_cancel_request three cases (a)/(b)/(c)
 - Sweep methods: scheduled_to_pending, deadline_sweep, reclaim_expired_locks
 - isolation: two InMemoryBackend instances do not share state
@@ -1501,17 +1502,6 @@ class TestRuntimeCheckable:
         """
         backend = _make_backend()
         assert isinstance(backend, Backend)
-
-    async def test_static_type_compatibility(self) -> None:
-        """InMemoryBackend satisfies Backend at the static type level.
-
-        pyright verifies this call site.
-        """
-
-        def takes_backend(b: Backend) -> None:
-            pass
-
-        takes_backend(_make_backend())
 
 
 # ── Single-threaded guard ──────────────────────────────────────────────

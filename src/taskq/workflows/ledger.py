@@ -22,7 +22,7 @@ prior TERMINAL ledger row for the step; ``attempt`` is not in that key — a
 retried child claims a NEW attempt row, but the replay returns the recorded
 result).
 
-RUN-LEVEL IDEMPOTENCY (G2): ``workflows.run(flow, input, key=…)`` claims
+RUN-LEVEL IDEMPOTENCY: ``workflows.run(flow, input, key=…)`` claims
 against the same composite arbiter with ``scope = 'workflow-run'``: a
 conflict RETURNS the EXISTING RUN (its id + status), never a second silent
 run. The pin's origin is the founding incident (a stale fixed key silently
@@ -30,7 +30,7 @@ returned a PRIOR run's id with a 202 and launched nothing — "the dedup
 lives in whoever remembers the key"): the run key makes the ARBITER the
 rememberer.
 
-CRON x WORKFLOW COMPOSITION (G3 — the rule's one home): a cron entry fires
+CRON x WORKFLOW COMPOSITION: a cron entry fires
 ``wf.run`` with the CRON-SLOT KEY as the run key (the run-key arbiter's arbiter —
 ``scope='workflow-run', key='<flow>:<slot-timestamp>'``), so the two dedup
 regimes COMPOSE instead of racing: same slot twice → one run.
@@ -38,8 +38,9 @@ regimes COMPOSE instead of racing: same slot twice → one run.
 Exactly-once
 for DB-LOCAL effects (steps share the enqueue connection pattern; the ledger
 PK physically blocks double-recording); AT-LEAST-once for external effects,
-with the ledger dedup. Join/reducer BODIES are covered by the same boundary:
-a raising reducer rolls tx2 back and the body RE-RUNS on re-fire.
+with the ledger dedup. The FIRES themselves are exactly-once: the
+``wf_join_fire`` UNIQUE makes a re-derived join fire once, so the outbox rows
+that deliver its consumers are written once.
 """
 
 from __future__ import annotations
@@ -78,7 +79,7 @@ __all__ = [
     "step_idempotency_scope",
 ]
 
-#: The run-key arbiter's scope (G2). The step-level scope is
+#: The run-key arbiter's scope. The step-level scope is
 #: ``workflow:{flow_id}`` (one flow run namespaces its own step keys).
 #: :func:`run_idempotency_scope` composes ``workflow-run:<flow name>`` — the
 #: bare constant is the pre-fix shape, a global scope in which two different
@@ -104,8 +105,8 @@ class FlowEntry(Protocol):
     ``actor`` is where the run's root row is written. Dispatch's root-cap
     subtraction scopes to the literal ``'wf'`` (``capped_running`` in
     ``backend/_dispatch_sql.py``), so a root written on any other actor is
-    never subtracted and fills that actor's ``max_concurrent`` — the #747
-    shape for that actor. The engine's own runner writes every root on
+    never subtracted and fills that actor's ``max_concurrent`` — starving
+    that actor. The engine's own runner writes every root on
     ``wf`` (``FlowEntryShim``'s default); this protocol accepts any actor
     because it is an exported ledger API, not because a non-``wf`` root is
     supported."""
@@ -311,7 +312,7 @@ async def claim_step_ledger(
     attempt: int,
     claim_epoch: int,
 ) -> LedgerClaim:
-    """The step-ledger claim: one round trip (P1 FINAL's idempotent-claim
+    """The step-ledger claim: one round trip (the idempotent-claim
     shape — ``INSERT … ON CONFLICT DO UPDATE … RETURNING``, never
     check-then-insert; verified 30 reps x 10 concurrent).
 
@@ -473,7 +474,7 @@ async def memoized_substep_result(
     legacy_iteration_key: str | None = None,
 ) -> LedgerClaim | None:
     """The ``ctx.substep`` memo: the latest TERMINAL row of *job_id* under
-    ``step_keys[0]`` (the scoped key) or a pre-#743 bare name after it.
+    ``step_keys[0]`` (the scoped key) or a legacy bare name after it.
     *legacy_iteration_key* (``<loop>.iter<n>``) attributes a bare row to
     the loop iteration that recorded it. The claim's ``step_key`` is the
     key of the row that answered; its ``ledger_id`` is that row's own id,
@@ -545,10 +546,9 @@ async def insert_flow_run(
     retry_kind = declared_retry_kind(entry.retry_kind, what="flow retry_kind")
     flow_id = new_uuid()
     # the root's metadata names the workflow whose registered definition
-    # carries the run's step bodies — the sweep's fire arm resolves a healed
-    # join's reducer from that definition (D1, body-from- definition), in
-    # whatever process heals. Schema-level, not process-level: the memo in
-    # workflows/_reducers.py is a cache only.
+    # carries the run's step bodies — the sweep's fire arm checks a healed
+    # join against that definition registry (body-from-definition), in
+    # whatever process heals. Schema-level, not process-level.
     root_metadata: dict[str, object] = {"flow_id": str(flow_id)}
     if entry.name:
         root_metadata["workflow"] = entry.name

@@ -236,7 +236,7 @@ def find_embedded_exception[T: BaseException](
 
 
 def deterministic_failure_leaf(exc: BaseException) -> BaseException:
-    """The error object the terminal record must describe (#743 W-1).
+    """The error object the terminal record must describe.
 
     A deterministic refusal can travel inside an ``ExceptionGroup`` or a
     ``__cause__`` wrapper (the shapes a body's ``asyncio.TaskGroup`` or
@@ -429,7 +429,7 @@ class LadderOps(_LadderHost):
         ledger_id: JobId | None = None,
         ledger_claimed_at: Any = None,
     ) -> Literal["retried", "failed", "cancelled", "fenced", "deferred"]:
-        """The ladder: an attempt failure emits no terminal (P3 rule 7) —
+        """The ladder: an attempt failure emits no terminal —
         the node re-pends with backoff until ``max_attempts``, then
         terminal-fails (the failed-parent propagation takes over). ``permanent`` retry
         kinds fail immediately (the classifier knob). Returns the
@@ -661,7 +661,7 @@ class LadderOps(_LadderHost):
                 {
                     "outcome": final.outcome,
                     "step_key": row["step_key"],
-                    # THE RECORD'S OWN TRUTH, projected (L-2): the same
+                    # THE RECORD'S OWN TRUTH, projected: the same
                     # leaf the terminal write just used — the deterministic
                     # LEAF's own class name (a grouped deterministic error
                     # projects the leaf, never the group's wrapper name).
@@ -931,8 +931,8 @@ class LadderOps(_LadderHost):
           ``NODE_REPEND_SQL_TEMPLATE``, the loop driver's
           ``_reclaim_loop`` shape) — the node stands RECLAIM-ELIGIBLE;
         * the ESCAPE ITSELF IS PRESERVED — the caller re-raises: the
-          fault surfaces to the driver (the worker loop counts it, the
-          F2-2 arm), and the cleared-fault RE-DRIVE completes the step —
+          fault surfaces to the driver (the worker loop counts it),
+          and the cleared-fault RE-DRIVE completes the step —
           via the HIT when the step is cached (the body still never
           runs; the cache's whole point).
 

@@ -15,7 +15,7 @@ The spawn's run key is
 segment is ``{node_key}.iter{i}`` (the iteration's ledger key), and on a
 map item it is ``{node_key}.item{m}`` (the sibling's ``map_index``; map
 items share one ``step_key``) — under the child's own
-``workflow-run:<child name>`` scope — the G2 arbiter is the rememberer.
+``workflow-run:<child name>`` scope — the run-key arbiter is the rememberer.
 The SLOT is the spawn site's identity, STABLE ACROSS RETRIES: the body
 re-executes from the top (the hold's resume, the retry's reclaim) and
 re-derives the same keys — the arbiter conflict ADOPTS the same child,
@@ -61,7 +61,7 @@ the top; the join site reads the CHILD ROW first (the row is the truth)
 and returns the CLOSED UNION member:
 
 * ``ChildOk(result=…)`` — the child's typed result decoded into the
-  parent's body (R3's face at the flow boundary);
+  parent's body (the typed result face at the flow boundary);
 * ``ChildFailed`` — the child terminal-failed (or its rows are GONE —
   the fail-close face; never a silent swallow, never a raised error:
   the body's own arm decides);
@@ -149,7 +149,7 @@ _BARE_DECIMAL_KEY_RE: Final = re.compile(r"[0-9]+")
 class ChildWorkflowUnknownError(RuntimeError):
     """``ctx.spawn_flow`` named a workflow the registry does not carry —
     the typed refusal (the registration door — ``app.get(name)`` — is
-    the only body source, D1).
+    the only body source).
 
     Raised directly for an unregistered NAME, and the base of the more
     specific target refusals, so ``except ChildWorkflowUnknownError:``
@@ -274,8 +274,8 @@ DEFAULT_SPAWN_MAX_DEPTH: Final[int] = 32
 @dataclass(frozen=True, slots=True)
 class ChildOk[G: BaseModel]:
     """The child terminal-SUCCEEDED: ``result`` is the child's typed
-    result — decoded from the child's terminal node row (R3's face at
-    the flow boundary). The members are IN-MEMORY verdicts (never rows —
+    result — decoded from the child's terminal node row (the typed
+    result face at the flow boundary). The members are IN-MEMORY verdicts (never rows —
     dataclasses, not pydantic: nothing here round-trips the wire)."""
 
     flow_id: str
@@ -580,7 +580,8 @@ class ChildHandle[G: BaseModel]:
     async def _ok_result(self, conn: ConnLike) -> ChildOk[G]:
         """The child's typed result read: the terminal node's decoded
         row result re-validated into the declared model (the decode
-        once, typed end to end — the R3 face at the flow boundary).
+        once, typed end to end — the typed result face at the flow
+        boundary).
 
         A terminal that is a JOIN reads through THE one detail re-read
         (:func:`taskq.workflows.api._runner_codec.decode_result_with_detail`)
@@ -1301,7 +1302,7 @@ SELECT fid FROM tree WHERE fid <> $1
 """
 
 #: The child root's workflow name (the descendant runner's resolution —
-#: the D1 registry's key stamped on the root at create).
+#: the registry's key stamped on the root at create).
 FLOW_WORKFLOW_NAME_SQL_TEMPLATE = """
 SELECT metadata->>'workflow' AS workflow FROM {schema}.jobs
 WHERE id = $1 AND step_key = '__flow__'

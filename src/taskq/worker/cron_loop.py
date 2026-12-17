@@ -1,7 +1,6 @@
 """Cron tick loop: firing due schedules with advisory lock and miss-handling.
 
-Extracted from :mod:`taskq.worker.leader` per file-size ceiling.  The
-leader's ``_cron_loop`` method delegates to :func:`tick_cron` each second;
+The leader's ``_cron_loop`` method delegates to :func:`tick_cron` each second;
 one tick selects a bounded batch of due schedules, plans every fire in
 memory (:func:`resolve_payload` resolves each schedule's payload) and
 writes the enqueues plus the schedule advances as a handful of batched
@@ -439,9 +438,9 @@ than the connection object because a pooled connection is a proxy that
 cannot be weak-referenced, and a strong key would pin it past its
 checkout; the nonce distinguishes the current tick's notification from
 one a rolled-back tick left unanswered. The hook identity rides in the
-value because a pid does not identify a session (issue #292: two
-Postgres servers in one process, or a server restarted under a
-long-lived worker, hand different connections the same pid): the
+value because a pid does not identify a session (two Postgres servers in one
+process, or a server restarted under a long-lived worker, can hand different
+connections the same pid): the
 connection-death retirement below must remove only the dead session's
 own armed emission, never a live session's, so a retired session's exit
 is scoped to the entry its own connection armed.
@@ -476,7 +475,7 @@ _termination_hooked: set[int] = set()
 to) whose connection carries the termination listener that retires this
 module's per-pid gate state (:func:`_forget_commit_gate_session`).
 
-Keyed by CONNECTION identity, not by backend pid (issue #292): the hook
+Keyed by connection identity, not by backend pid: the hook
 guards one connection's lifetime, and a pid does not identify one -- two
 Postgres servers in one process (testcontainers restart pids per
 container) or a PG restart under a long-lived worker hand different
@@ -619,7 +618,7 @@ async def _emit_on_commit(
             # One hook per connection: retire this session's gate state when
             # the connection dies, so the maps track live sessions only and a
             # recycled pid never inherits a dead session's proof. Keyed by
-            # the connection the listener attaches to, not pid (issue #292):
+            # the connection the listener attaches to, not pid:
             # two connections can report the same backend pid (different PG
             # servers in one process, a server restarted under a long-lived
             # worker), and each must carry its own hook -- and not by the
@@ -2174,7 +2173,7 @@ async def _skip_already_delivered_overlap_twins(
         # (cancelled/abandoned - the cancel paths terminalise exactly the
         # rows a bare pending/scheduled filter matches, so an
         # operator-refused twin drops out of the covered prefix and the
-        # schedule re-fires it; gh issue #462).  Counting a claimed twin
+        # schedule would re-fire it).  Counting a claimed twin
         # is safe against over-coverage: a holder that dies with retry
         # budget is re-pended by the reclaim sweep with its delivery
         # obligation intact, and one that dies without it terminalises to

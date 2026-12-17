@@ -1,22 +1,17 @@
-"""Audit-coverage pins: the remaining >5-line uncovered blocks.
+"""Failure-path pins for client serialization, dependency-injection scopes,
+CLI migration reporting, and shared-container reuse.
 
-Every test here was written against a specific uncovered block
-(the audit-cov census, branch feat/audit-coverage); each documents the
-block it closes, and each was mutation-proven (flipping a target line
-makes the test fail).
-
-Closed blocks:
+Covered failure paths:
   - ``client._jobs._nul_rejected_field``: the metadata and tags arms of
     the NUL-attribution re-serialization (the streaming boundary's
-    per-item locator, _jobs.py:202-210).
+    per-item locator).
   - ``_di.scopes``: the CLASS factory arm's generator-lifecycle
-    invariant tripwire (scopes.py:255-260) — reachable through a directly
+    invariant tripwire — reachable through a directly
     constructed ProviderEntry, which is how a registration bug surfaces.
-  - ``cli``: the ``migrate disable-hypertables`` success report
-    (cli.py:881-892).
+  - ``cli``: the ``migrate disable-hypertables`` success report.
   - ``testing._shared_containers.services_have_live_owner``: the
     label-vet reuse decision (unlabeled containers kept, docker hiccups
-    fail open, live owners keep) (567-579).
+    fail open, live owners keep).
 """
 
 import asyncio

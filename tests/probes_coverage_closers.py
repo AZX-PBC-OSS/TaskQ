@@ -22,8 +22,7 @@ baseline re-measurement shows the same lines). What each region IS:
   delivered-payload reader + its unavailable refusal);
 * ``engine.py`` — finalize's fenced-out ledger writes (by-id +
   by-attempt), the terminal-by-id leg, the join fire's winner-None
-  guard, the reducer body's execution at the fire, the finalize's
-  reducer registration.
+  guard.
 
 The not-closed (named, per the brief's "or name why"): the partial
 BRANCH arcs (``583->596`` et al.) that exist only as doubled guard
@@ -231,7 +230,7 @@ _HELD_APP_STATE: dict[str, Any] = {}
 
 @pytest.fixture
 async def held_app(module_pg_pool: Any, module_pg_schema: ModulePgSchema) -> Any:
-    """The D1 registry registers the workflow once per process (a second
+    """The workflow registry registers each workflow once per process (a second
     registration is the refused shadow) — the app lives in module state;
     each test seeds its own flow from the same runner."""
     schema = module_pg_schema.schema_name
@@ -769,15 +768,11 @@ async def test_the_finalize_fence_writes_the_ledger_by_claim_identity(
     map_index, attempt, claim_epoch, status='running')`` with the epoch
     bound from the claim view and the row's ``updated_at`` threaded as
     ``ledger_claimed_at`` — exactly what ``claim_step_ledger`` RETURNs
-    and every production caller threads to the finalize. The pre-#718
-    seed omitted the epoch (it matched only because
-    ``seed_running_node`` stamps epoch 0 and the column defaults to 0)
-    and threaded no instant (main's fence tolerated a NULL instant; the
-    #718 re-keying made the guard strict — a NULL instant is the DESIGNED
-    stale refusal).
+    and every production caller threads to the finalize. A NULL claim
+    instant is refused as stale by the strict ledger fence.
 
-    The by-attempt fence leg of the pre-#718 probe is gone with the #718
-    ledger re-keying (the epoch arbiter can carry several rows per
+    The old by-attempt fence fallback was removed when the ledger was
+    re-keyed by claim epoch (the epoch arbiter can carry several rows per
     (flow, step, attempt), and an update keyed on those four alone
     rewrote the parked attempt's 'awaited' history beside the current
     row) — there is no four-expression fallback in current production,
@@ -921,7 +916,7 @@ async def test_the_finalize_fence_writes_the_ledger_by_claim_identity(
     # id would leave the claim's history row 'running' beside the
     # terminal node — the split state the ledger-terminal-atomic rule
     # forbids — and no by-attempt fallback may key a write it cannot pin
-    # to its own claim row (the #718 re-keying deleted the fallback).
+    # to its own claim row (epoch-keyed ledger rows have no fallback).
     # Every production caller threads its claim's RETURNING id; the
     # refusal is the identity-less caller's shape only. ──
     node2 = await seed_running_node(clean_pg_conn, schema, flow_id, step_key="fenced2")
@@ -968,8 +963,8 @@ async def test_the_join_fire_winner_none_writes_nothing(
     module_pg_pool: Any, module_pg_schema: ModulePgSchema, clean_pg_conn: Any
 ) -> None:
     """The fire's guard: a (join, fire_id) that matches no row (already
-    consumed / never existed) → ``None`` — no outbox row, no body, the
-    PK/legs did their job."""
+    consumed / never existed) → ``None`` — no outbox row, the PK/legs did
+    their job."""
     from taskq.backend._protocol import JobId
     from taskq.workflows._sql import WorkflowSql
     from taskq.workflows.engine import _fire_and_deliver  # pyright: ignore[reportPrivateUsage]
@@ -987,70 +982,5 @@ async def test_the_join_fire_winner_none_writes_nothing(
         join_id=JobId("018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4c"),
         fire_id=ghost_fire,
         fired_by="attack4",
-        reducers=None,
     )
     assert out is None, f"a ghost fire won: {out!r}"
-
-
-async def test_the_finalize_registers_the_flow_reducers_for_the_cold_process(
-    module_pg_pool: Any, module_pg_schema: ModulePgSchema, clean_pg_conn: Any
-) -> None:
-    """A finalize with reducer bodies registers them (the durable leg's
-    process cache) — a fenced-out finalize registers nothing harmful (the
-    registry keys by the join's step key; a body that never fires is
-    never run)."""
-    from taskq.workflows._reducers import resolve_flow_reducer
-    from taskq.workflows._sql import WorkflowSql
-    from taskq.workflows.engine import finalize_node
-    from tests._wf_fixtures import (
-        claim_view,
-        seed_edge,
-        seed_flow,
-        seed_join,
-        seed_ledger_claim,
-        seed_running_node,
-    )
-
-    schema = module_pg_schema.schema_name
-    wsql = WorkflowSql.build(schema)
-
-    async def the_reducer() -> None:
-        return None
-
-    flow_id = await seed_flow(clean_pg_conn, schema, workflow="attack4_reducer_reg")
-    join_id = await seed_join(clean_pg_conn, schema, flow_id, step_key="reg_join")
-    node_id = await seed_running_node(clean_pg_conn, schema, flow_id, step_key="child")
-    await seed_edge(clean_pg_conn, schema, join_id, node_id, flow_id)
-
-    worker, attempt, epoch = await claim_view(clean_pg_conn, schema, node_id)
-    ledger_id, claimed_at = await seed_ledger_claim(
-        clean_pg_conn,
-        schema,
-        flow_id=flow_id,
-        job_id=node_id,
-        step_key="child",
-        attempt=attempt,
-        epoch=epoch,
-    )
-    await finalize_node(
-        module_pg_pool,
-        wsql,
-        flow_id=flow_id,
-        job_id=node_id,
-        step_key="child",
-        worker_id=worker,
-        attempt=attempt,
-        claim_epoch=epoch,
-        outcome="succeeded",
-        result={"n": 1},
-        reducers={"reg_join": the_reducer},
-        ledger_id=ledger_id,
-        ledger_claimed_at=claimed_at,
-    )
-    # The registration is visible to the reducer resolution (the same
-    # process's registry, keyed by the run's JobId): the memo answers for
-    # an anonymous flow (no stamped workflow name).
-    resolved = resolve_flow_reducer(flow_id, "reg_join", workflow_name=None)
-    assert resolved.body is the_reducer, (
-        "the finalize did not register the reducer for the fire's arm"
-    )

@@ -3,7 +3,7 @@ entry — ``@app.actor`` / ``@app.workflow``, and the compiled workflow.
 
 ``@app.actor`` is a DIFFERENT decorator from ``taskq.actor`` but composes
 with the same machinery: the decorated function is registered into the
-workflow definition registry (D1, the fleet's body source), and
+workflow definition registry (the fleet's body source), and
 :meth:`WorkflowActor.actor_config` projects it into the estate's
 ``ActorConfig`` carrier so the config-sync, the drift guards, the
 deregistration guards, the admin's actors page and ``TASKQ_QUEUES_STRICT``'s
@@ -193,7 +193,7 @@ class WorkflowActor:
     # Callable-preserving: the direct (unit-test) call has the body's own
     # signature — (ctx, *data). The wiring never calls this; it goes
     # through the recorder's verbs (wf.step(...)), which resolve bodies
-    # from the definition registry (D1).
+    # from the definition registry.
     async def __call__(self, ctx: object, /, *args: object) -> object:
         return await self._fn(ctx, *args)
 
@@ -267,7 +267,7 @@ class CompiledWorkflow:
     # rather than hardcoded in the runner.
     capture: Literal["none", "errors-only", "all"] = "errors-only"
     redact: Callable[[str], str] | None = None
-    #: the escalation consumer rows' address (D1) and the loop node's fallback
+    #: the escalation consumer rows' address and the loop node's fallback
     #: placement. The current defaults ("workflow"/ "default") for non-adopters
     #: — no behavior change.
     def_actor: str = "workflow"
@@ -371,7 +371,7 @@ class CompiledWorkflow:
 
 class WorkflowApp:
     """The authoring surface: one app, many workflows; the definitions'
-    registry is shared with the engine (D1 — no second registry).
+    registry is shared with the engine (no second registry).
 
     ``WorkflowApp(deps=…)`` binds one deps instance at the door — the
     app's bodies that declare the deps parameter (``(ctx, params,
@@ -446,7 +446,7 @@ class WorkflowApp:
         #: the fail-fast's fix).
         self._actor_queues: set[str] = set()
         # the app registers weakly, so the boot projection can find every
-        # imported app — the projection compiles their workflows (the D1
+        # imported app — the projection compiles their workflows (the
         # registry's population in the worker's process) and projects the
         # (actor, queue) cohorts the estate's actor_config sees (the visibility
         # law's call site). The lazy import keeps the seam's module graph out
@@ -514,7 +514,7 @@ class WorkflowApp:
         start_to_close: timedelta | None = None,
     ) -> WorkflowActor | Callable[[Callable[..., Awaitable[object]]], WorkflowActor]:
         """``@app.actor`` — the workflow step decorator: registers the
-        body into the workflow definition registry (D1) and projects the
+        body into the workflow definition registry and projects the
         actor-config carrier.
         ``priority=`` is the actor's declared enqueue DEFAULT for its
         nodes' rows (the vanilla ``@actor(priority=)`` face; the step's
@@ -690,7 +690,7 @@ class WorkflowApp:
         ``actor=``/``queue=`` declare the WORKFLOWDEF's own (actor,
         queue) pair — the address of the rows addressed by the
         DEFINITION rather than by a node decl: the loop's ESCALATION
-        consumer rows (D1: ``escalation_bindings`` reads the definition)
+        consumer rows (``escalation_bindings`` reads the definition)
         and the LOOP NODE's fallback placement (the loop's own rows fall
         back to the workflow's declared cohort instead of the hardcoded
         ``("wf", "default")``). The values ride the same one-queue law
@@ -950,7 +950,7 @@ class WorkflowApp:
     def workflow_names(self) -> list[str]:
         """The app's declared workflow names (the boot projection's
         enumeration face — the projection compiles every declared
-        workflow to populate the D1 registry and the cohort set)."""
+        workflow to populate the registry and the cohort set)."""
         return list(self._workflows)
 
     def get(self, name: str | WorkflowSymbol[Any]) -> CompiledWorkflow:
@@ -1089,7 +1089,7 @@ class WorkflowApp:
 
 
 def _register_bodies(compiled: CompiledWorkflow) -> None:
-    """D1: the compiled nodes' bodies go into the DEFINITION REGISTRY —
+    """The compiled nodes' bodies go into the DEFINITION REGISTRY —
     the dispatch resolves them from there, never from a per-call map.
     The map's CHILDREN resolve under their own step keys
     (``<map>.item`` — the fork's per-item identity): the alias is the
@@ -1099,7 +1099,7 @@ def _register_bodies(compiled: CompiledWorkflow) -> None:
     ``on_exhausted="escalate"`` registers ITS escalation body under the
     ``loop.escalation`` step key — the author's ``escalates_to=`` body,
     or the framework default. The outbox's consumer job resolves its
-    body from here (D1) at claim, so the escalation is never a
+    body from here at claim, so the escalation is never a
     dead letter. one escalation step per workflow: two loops
     declaring DIFFERENT escalation bodies is the refused shadow."""
     from taskq.workflows.api._loop import (
@@ -1129,7 +1129,8 @@ def _register_bodies(compiled: CompiledWorkflow) -> None:
             # the typed route's arms resolve under their own derived keys
         # (``<source>.item:<type-tag>`` - the row's step_key names its
         # arm): each arm's body registered under the key its child rows carry
-        # (the same D1 doctrine, one arm per key — the arms' bodies are
+        # (the same body-from-registry doctrine, one arm per key — the
+        # arms' bodies are
         # distinct by the route's own totality).
         if node.map_arms is not None:
             for tag, arm in node.map_arms.items():
@@ -1159,7 +1160,7 @@ def _register_bodies(compiled: CompiledWorkflow) -> None:
             aggregates[node.key] = node.map_aggregate
     if escalation_body is not None:
         bodies[ESCALATION_STEP_KEY] = escalation_body
-        # registered under their own step keys (D1 — the emitted + fork-spawned
+        # registered under their own step keys (the emitted + fork-spawned
     # chain rows resolve their bodies from the registry; the chain's steps have
     # no compiled NodeDecl).
 
@@ -1183,7 +1184,7 @@ def _register_bodies(compiled: CompiledWorkflow) -> None:
                 name=compiled.name,
                 bodies=bodies,
                 # the decorator's declared (actor, queue) — the escalation
-                # consumer rows' address (D1: escalation_bindings reads this),
+                # consumer rows' address (escalation_bindings reads this),
                 # defaulted to the current values for the non-adopter.
                 actor=compiled.def_actor,
                 queue=compiled.def_queue,

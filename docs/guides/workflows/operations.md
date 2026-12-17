@@ -348,8 +348,8 @@ The vocabularies the surfaces use:
   join-wait), `failed_parent` (a parent failed for good, with
   `metadata.failed_parent` and `metadata.failed_step` beside it),
   `orphan_parent` (a join with no edges), `flow_dead` (the flow ended and the
-  join can never fire), or `body_unavailable` (a fired join whose body no
-  worker could resolve).
+  join can never fire), or `body_unavailable` (a fired join whose workflow
+  definition is absent from the healing worker's registry).
 
 ### The queries
 

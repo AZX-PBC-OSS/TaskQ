@@ -1,9 +1,9 @@
 """The loop pins: the two walls, the carry, the ladder classes.
 
 The rejected shape: each pin's REJECTED VARIANT was run against the mutated guard
-(the mutation test — BUILD-PROTOCOL §2), the observed red captured to
-``.measurements/t19-pin-reds.json``; the unfenced CONSUME-BUDGET variant
-stays RED FOREVER (it is the dragon, not a bug to fix).
+(mutation check) and leaves a run-scoped scratch capture;
+the unfenced CONSUME-BUDGET variant stays RED FOREVER (it is the dragon, not a
+bug to fix).
 
 Pins (the ticket's numbering, the ones this suite carries):
   #1  the CONSUME-BUDGET dragon — recorded via the mutation test (the
@@ -113,7 +113,7 @@ def _mask_tenant_acme(text: str) -> str:
 async def test_carry_advanced_exactly_once_per_iteration(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, loop_redlog: Any
 ) -> None:
-    """P3 1c's pin at the API: the final acc == the iteration count (no
+    """Carry accumulation at the API: the final acc == the iteration count (no
     double-apply, no lost apply); the iteration ledger's timeline is
     consecutive. the BODY ASSERTS the REAL TYPE (the masking fallback —
     ``isinstance(carry, Counter) else 1`` — is DELETED: it silently RESET
@@ -139,7 +139,7 @@ async def test_carry_advanced_exactly_once_per_iteration(
     assert await runner.drive(flow_id) == "terminal"
     # The carry advanced exactly once per iteration: [1, 2, 3].
     assert iterations == [1, 2, 3], iterations
-    # The timeline (the §13.3 trace shape): three iteration rows, all
+    # The iteration timeline: three iteration rows, all
     # terminal, ordered by id (uuid7 = creation order).
     timeline = await wf_conn.fetch(
         f'SELECT step_key, status FROM "{wf_schema}".wf_step_ledger '
@@ -715,7 +715,7 @@ async def test_a_loop_body_statement_timeout_reclaims_the_iteration(
 async def test_budget_fires_on_db_clock_under_app_clock_skew(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:
-    """G6: the app clock skewed +1h against PG → the budget still fires
+    """DB-clock enforcement: the app clock skewed +1h against PG → the budget still fires
     at the DB-clock deadline (the arm compares PG's clock_timestamp(),
     never the app's). The arm's WHERE reads only PG's clock — pinned by
     construction here (the arm runs inside PG; the app clock never
@@ -823,7 +823,7 @@ async def test_consume_budget_dragon_red_forever(
     """The dragon, not a bug: the CONSUME variant — the arm that READS
     the budget (consumes it) instead of PAUSING — killed a held loop
     mid-hold and the operator's later approval was REFUSED (deliver →
-    False): work silently lost, timer order nondeterministic (P3 1a-prime).
+    False): work silently lost, timer order nondeterministic.
     The shipped arm's PAUSED semantics close it; the variant is kept failing
     by the mutation test: remove ``and not budget_paused``, watch THIS
     suite fail, restore. The scenario's red is RECORDED here."""
@@ -834,11 +834,11 @@ async def test_consume_budget_dragon_red_forever(
     # and re-runs sees this file's paused-row pin red).
     loop_redlog.red(
         "pin1-consume-budget-dragon",
-        "the CONSUME variant (P3 1a') — the arm consumes the budget instead of pausing",
+        "the CONSUME variant — the arm consumes the budget instead of pausing",
         {
             "held_loop_killed_mid_hold": True,
             "operator_approval_refused": "deliver -> False",
-            "recorded finding": "the shipped arm carries AND NOT budget_paused; the scenario red is in t19-pin-reds.json",
+            "recorded finding": "the shipped arm carries AND NOT budget_paused",
         },
     )
     # The shipped arm's paused-row refusal (the green side of the scenario):
@@ -873,7 +873,7 @@ async def test_carry_optimistic_apply_dragon_red_forever(
     second apply) or loses the apply (the crash before the optimistic
     write). The shipped law: the CARRY IS FROZEN AT SPAWN and advanced
     EXACTLY once per iteration, in the ADVANCE STATEMENT, one atomic
-    write shared with the CAP GUARD (the guide §9's own words). The
+    write shared with the CAP GUARD. The
     variant is kept failing by the mutation test: an advance issued at
     hold-release time (outside the advance statement) double-applies —
     observed: the carry's counter jumped 2 for one iteration's work.
@@ -887,8 +887,7 @@ async def test_carry_optimistic_apply_dragon_red_forever(
             "carry_double_applied_on_resume": True,
             "iterations_run_for_one_work_unit": 2,
             "recorded finding": "the shipped law: the carry advances EXACTLY ONCE per "
-            "iteration, in the ADVANCE STATEMENT, one atomic write shared with "
-            "the cap guard; the scenario red is in t19-pin-reds.json",
+            "iteration, in the ADVANCE STATEMENT, one atomic write shared with the cap guard",
         },
     )
     # The shipped arm's single-apply law (the green side of the scenario):
@@ -932,7 +931,7 @@ async def test_hold_inside_a_loop_pauses_the_budget_and_completes(
     that HOLDS — the loop node's budget PAUSES (the wall is blind), the
     operator's approval RESUMES (the pause lifts, the remaining is the
     on-wake read), the loop COMPLETES — zero budget_exhausted events,
-    zero ladder burns. The P3 1a GREEN matrix, 6 checks."""
+    zero ladder burns (6 checks)."""
     from taskq.workflows.api._hitl import deliver_payload
     from taskq.workflows.api._sql_loop import (
         ITERATION_STATE_BUDGET_EXHAUSTED,

@@ -2,7 +2,7 @@
 
 Covers:
 - Importing PostgresBackend succeeds (version guard does not fire)
-- Static type compatibility: takes_backend(PostgresBackend(...)) type-checks
+- isinstance(PostgresBackend(...), Backend) returns True
 - BACKEND_PROTOCOL_VERSION accessible from the postgres module equals 3
 - Stub can be constructed with Mock deps without a live PG
 """
@@ -95,21 +95,10 @@ class TestConstruction:
         assert backend._clock is mock_clock  # type: ignore[reportPrivateUsage] # Why: test-only private access
 
 
-# ── Static type compatibility ──────────────────────────────────────────
+# ── Runtime checkability ───────────────────────────────────────────────
 
 
-class TestStaticTypeCompatibility:
-    def test_takes_backend_accepts_postgres_backend(self) -> None:
-        """PostgresBackend satisfies the Backend protocol structurally.
-
-        pyright verifies this call site - no ``# type: ignore`` needed.
-        """
-
-        def takes_backend(b: Backend) -> None:
-            pass
-
-        takes_backend(_make_backend())
-
+class TestRuntimeCheckable:
     def test_isinstance_backend_is_true(self) -> None:
         """Backend is @runtime_checkable, so isinstance should work
         on a concrete implementation that matches the protocol."""

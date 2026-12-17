@@ -1717,8 +1717,8 @@ def decide_after_failure(
         # registered policy instead of re-validating it per failure
         # (~1.5µs per reconstruction measured). Trust boundary: the
         # cap>=base check preserves the fail-loud contract for a
-        # registration that bypassed validation (model_construct; pinned
-        # by B-TG-11), and an unknown row retry_kind fails the equality
+        # registration that bypassed validation (model_construct), and an
+        # unknown row retry_kind fails the equality
         # check against a valid registered kind, landing on the
         # constructor path, which still raises ValidationError.
         reconstructed_policy = registered

@@ -90,7 +90,7 @@ async def test_log_acquire_non_sequence_reply_raises_the_sentinel() -> None:
     """A script reply that is not a list/tuple (a proxy collapsing the
     3-element contract to a bare int) raises the corrupt-store sentinel —
     the acquire boundary's first shape check."""
-    sw = SlidingWindow(name="audit_lie_seq", limit=5, window=timedelta(seconds=10))
+    sw = SlidingWindow(name="lie_seq", limit=5, window=timedelta(seconds=10))
     with pytest.raises(RateLimitStoreCorrupt, match="3-element contract"):
         await _acquire_redis_log(
             sw,  # type: ignore[arg-type]
@@ -102,7 +102,7 @@ async def test_log_acquire_non_sequence_reply_raises_the_sentinel() -> None:
 
 async def test_log_acquire_truncated_reply_raises_the_sentinel() -> None:
     """A 2-element reply (a truncated EVALSHA answer) raises the sentinel."""
-    sw = SlidingWindow(name="audit_lie_trunc", limit=5, window=timedelta(seconds=10))
+    sw = SlidingWindow(name="lie_trunc", limit=5, window=timedelta(seconds=10))
     with pytest.raises(RateLimitStoreCorrupt, match="3-element contract"):
         await _acquire_redis_log(
             sw,  # type: ignore[arg-type]
@@ -116,9 +116,7 @@ async def test_gcra_acquire_impossible_verdict_raises_the_sentinel() -> None:
     """A reply whose allowed verdict is neither 0 nor 1 (a proxy answering
     a count where a verdict belongs) raises the sentinel — the acquire
     boundary's verdict-domain check."""
-    sw = SlidingWindow(
-        name="audit_lie_verdict", limit=5, window=timedelta(seconds=10), style="gcra"
-    )
+    sw = SlidingWindow(name="lie_verdict", limit=5, window=timedelta(seconds=10), style="gcra")
     with pytest.raises(RateLimitStoreCorrupt, match="impossible verdict"):
         await _acquire_redis_gcra(
             sw,  # type: ignore[arg-type]
@@ -130,7 +128,7 @@ async def test_gcra_acquire_impossible_verdict_raises_the_sentinel() -> None:
 async def test_log_acquire_out_of_range_count_raises_the_sentinel() -> None:
     """A count above the limit (a reply that skipped the script's own
     ZADD gate) is a lie; the sentinel, not a phantom allowance."""
-    sw = SlidingWindow(name="audit_lie_count", limit=5, window=timedelta(seconds=10))
+    sw = SlidingWindow(name="lie_count", limit=5, window=timedelta(seconds=10))
     with pytest.raises(RateLimitStoreCorrupt, match="outside"):
         await _acquire_redis_log(
             sw,  # type: ignore[arg-type]
@@ -167,7 +165,7 @@ async def test_log_peek_negative_zcount_raises_the_sentinel() -> None:
     the peek fails closed with the sentinel."""
     with pytest.raises(RateLimitStoreCorrupt, match="negative count"):
         await _peek_redis_log(
-            SlidingWindow("audit_neg", limit=5, window=timedelta(seconds=10), style="log"),
+            SlidingWindow("neg", limit=5, window=timedelta(seconds=10), style="log"),
             redis_client=_PeekRedis(time_reply=[1767225600, 0], zcount_reply=-5),
             settings=_settings(),
         )
@@ -192,7 +190,7 @@ async def test_gcra_peek_non_finite_tat_raises_the_sentinel() -> None:
     closed: every window comparison downstream runs in that domain."""
     with pytest.raises(RateLimitStoreCorrupt, match="non-finite TAT"):
         await _peek_redis_gcra(
-            SlidingWindow("audit_nan", limit=5, window=timedelta(seconds=10), style="gcra"),
+            SlidingWindow("nan", limit=5, window=timedelta(seconds=10), style="gcra"),
             redis_client=_GcraPeekRedis(time_reply=[1767225600, 0], get_reply=float("nan")),
             settings=_settings(),
         )
@@ -224,7 +222,7 @@ async def test_refund_script_rebinds_after_a_client_swap() -> None:
     next client: the get() closure's client-identity check misses and the
     script re-registers against the live client — the swap-heal contract
     ensure_redis_script's cache-binding rule exists for."""
-    tb = TokenBucket(name="audit_refund_swap", capacity=5.0, refill_per_second=1.0, backend="redis")
+    tb = TokenBucket(name="refund_swap", capacity=5.0, refill_per_second=1.0, backend="redis")
     first = await tb._ensure_refund_script(_LyingScriptClient("s1"))  # pyright: ignore[reportPrivateUsage, reportArgumentType]
     second = await tb._ensure_refund_script(_LyingScriptClient("s2"))  # pyright: ignore[reportPrivateUsage, reportArgumentType]
     assert first is not second, "a swapped client must re-register, not reuse the dead binding"
@@ -295,7 +293,7 @@ async def test_with_pg_fallback_without_redis_extra_raises_import_error(
         await with_pg_fallback(
             AsyncMock(),  # type: ignore[arg-type]
             AsyncMock(),  # type: ignore[arg-type]
-            bucket_name="audit_import_error",
+            bucket_name="import_error",
             settings=_settings(),
         )
 
@@ -453,12 +451,12 @@ async def test_keyed_bucket_first_pool_bearing_publish_failure_warns_only(
 
     reg = _registry()
     settings = _settings()
-    ref = _pg_ref("audit-pubfail")
+    ref = _pg_ref("pubfail")
     # Materialize with no pool: the materialization arm never publishes.
     first = await reg._resolve_rate_limit_name(
         ref, _TenantPayload(tenant_id="k1"), settings=settings, pg_pool=None
     )
-    assert first == "audit-pubfail:k1"
+    assert first == "pubfail:k1"
     assert first not in reg._keyed_rate_limit_row_schemas
 
     published: list[str] = []

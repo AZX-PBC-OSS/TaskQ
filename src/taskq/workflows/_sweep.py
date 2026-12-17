@@ -4,7 +4,7 @@ the outbox drain, the phantom-ledger reaper, the chain barrier's healer.
 Each arm is its own function on its own statement constants (concerns
 separate: the finalize owns tx1/tx2 in ``engine.py``, the arms own the
 re-derivation and delivery). The arms share the exclusivity law —
-they never touch reclaim-owned rows — and the P3 rule 1 held-row
+they never touch reclaim-owned rows — and the held-row
 inertness invariant: a row whose ``scheduled_at`` is in the future (the
 signal deadline, the only live timer on it) is invisible to every arm.
 
@@ -52,7 +52,6 @@ from taskq.constants import WORKFLOW_NOT_DRAINING_CLASS
 from taskq.obs import get_logger
 from taskq.workflows._policy import declared_retry_kind, row_retry_curve
 from taskq.workflows._progress import PROGRESS_RING_BOUND
-from taskq.workflows._reducers import forget_flow_reducers, resolve_flow_reducer
 from taskq.workflows._sql import (
     BLOCKING_REASON_BODY_UNAVAILABLE,
     BLOCKING_REASON_FAILED_PARENT,
@@ -77,6 +76,7 @@ from taskq.workflows._types import (
     _outbox_binding_doc,
     _row_metadata,
 )
+from taskq.workflows.definitions import get_registry
 
 if TYPE_CHECKING:
     from taskq.connections import CheckoutPool
@@ -225,20 +225,14 @@ async def sweep_join_rederive(
     ``FOR NO KEY UPDATE`` without forming a cycle because the root probe never
     queues behind root-first writers. Contended rows defer to a later pass.
 
-    The fired join's reducer body resolves durably — from the registered
-    definition of the workflow stamped on the flow root's
-    metadata (every process carries the same definitions; the healer is
-    never the finalizer's process — the fire statement returns the stamped
-    name), falling through to the process-local reducer cache (the
-    finalize warmed it — workflows/_reducers.py) only for a flow the
-    registry cannot resolve. The body runs inside this transaction — the
-    same exactly-once boundary the finalize's tx2 states: a raising body
-    rolls this tx back (the fire row and the outbox rows with it), the
-    next pass re-fires, the body re-runs — at-least-once body execution
-    survives the window between the engine's own two transactions. A fired
-    join with no resolvable body delivers its declared consumers — and is
-    stamped ``metadata.blocking_reason='body_unavailable'`` + warned (the
-    delivery continues, the record is loud).
+    The fired join's consumers never depend on the finalizing process's
+    memory: the fire statement returns the workflow name stamped on the flow
+    root's metadata, and every worker process carries the same registered
+    definitions. A fired join whose stamped name is missing or absent from
+    ``definitions.get_registry()`` still delivers its declared consumers —
+    and is stamped ``metadata.blocking_reason='body_unavailable'`` + warned
+    (the delivery continues, the record is loud). A registered name is the
+    healthy face: the fired row's own claim executes the step body.
     """
     async with pool.acquire(timeout=acquire_timeout) as conn, conn.transaction():
         summary = await conn.fetchrow(
@@ -261,35 +255,19 @@ async def sweep_join_rederive(
             winners = await conn.fetch(wsql.sweep_fire, batch_size)
             fired_joins: list[FiredJoin] = []
             for w in winners:
-                # The winner's reducer runs inside this tx (the
-                # exactly-once boundary is the fire's, never the body's —
-                # a raising body rolls the whole pass back and the
-                # re-derive re-fires; at-least-once body execution). The
-                # resolution is durable: the flow root's stamped workflow
-                # name resolves the body from the registered definition —
-                # a flow finalized in another process heals with its real
-                # body (the memo is a cache, never the source).
-                body = resolve_flow_reducer(
-                    JobId(w["flow_id"]),
-                    w["step_key"],
-                    workflow_name=w["workflow_name"],
-                )
-                if body.body is not None:
-                    await body.body()
-                elif body.loud:
-                    # A fired join whose
-                    # resolution went loud (the stamped name resolves to no
-                    # compiled graph here — the deployment-defect class)
-                    # still delivers its declared consumers (the delivery
-                    # contract — never a crash), but the record must not
-                    # look healthy while the work was wrong: the join row is
-                    # stamped ``blocking_reason='body_unavailable'`` and a
-                    # warning names it. An unresolvable name that fails the
-                    # registry resolution is the deployment defect class
-                    # (the definitions not imported in this process — the
-                    # fleet's every worker carries them); an anonymous root
-                    # or a cold memo is the same silence by another door.
-                    # Both are loud here; neither wedges the delivery.
+                # The delivery never waits on a body: the winner's row is the
+                # claim that executes the step. What the fire must report is
+                # an unusable STAMP — a missing or unregistered workflow name
+                # means this process cannot execute the fired row's step, the
+                # deployment-defect class (the definitions not imported
+                # here). The consumers are still delivered (the delivery
+                # contract — never a crash, never a wedged join), but the
+                # record must not look healthy while the work is wrong: the
+                # join row is stamped ``blocking_reason='body_unavailable'``
+                # and a warning names it. An anonymous root is the same
+                # silence by another door — loud, and it never blocks.
+                workflow_name = w["workflow_name"]
+                if not workflow_name or workflow_name not in get_registry():
                     await conn.execute(
                         wsql.join_body_unavailable,
                         w["join_job_id"],
@@ -301,7 +279,7 @@ async def sweep_join_rederive(
                         join_job_id=str(w["join_job_id"]),
                         step_key=w["step_key"],
                         flow_id=str(w["flow_id"]),
-                        workflow_name=w["workflow_name"],
+                        workflow_name=workflow_name,
                     )
                 fired_joins.append(
                     FiredJoin(
@@ -389,7 +367,7 @@ async def sweep_join_rederive(
                 fenced=int(maintain["not_draining_fenced"]),
             )
     # STRICTLY POST-COMMIT: the healer's settle wrote inside the pass's
-    # transaction, and that pass can still roll back (a raising reducer body
+    # transaction, and that pass can still roll back (any failed statement
     # rolls the whole re-derive back), so its counters and log lines are
     # published only now that the commit has returned.
     from taskq.workflows._barrier import record_chain_barrier_settlements
@@ -740,18 +718,9 @@ async def reap_phantom_ledger(
 ) -> int:
     """The fenced-attempt sweep arm: fence every
     'running' ledger row whose FLOW is terminal — the rows-alone
-    reconstruction reconciles (pin 15). Returns the reaped count.
-
-    The reducer memo's bound rides the same pass: a terminal flow's joins can
-    never fire again (the fire's own flow-status leg refuses them), so its
-    reducer-cache entry is dead weight — the reaper drops it
-    (:func:`taskq.workflows._reducers.forget_flow_reducers`), bounding the
-    per-process cache by the live flow runs instead of every flow run
-    ever finalized here."""
+    reconstruction reconciles (pin 15). Returns the reaped count."""
     async with pool.acquire(timeout=acquire_timeout) as conn:
         rows = await conn.fetch(wsql.phantom_reap)
-    for flow_id in {r["flow_id"] for r in rows}:
-        forget_flow_reducers(JobId(flow_id))
     return len(rows)
 
 
@@ -1104,7 +1073,7 @@ async def prune_wf_join_fire(
     rows can carry: the root's age subsumes the row clocks); the
     NULL-stamped terminal root is SKIPPED (never doomed) and the
     observation fires the rate-limited ``wf-retention-null-finished-at``
-    tripwire (the conservative shape, R2). ``retention`` is
+    tripwire (the conservative shape). ``retention`` is
     the zero-means-off sentinel (default off — flow history prunes only
     when the operator opts in). The rootless class is
     :func:`prune_wf_join_fire_rootless`'s own pass."""

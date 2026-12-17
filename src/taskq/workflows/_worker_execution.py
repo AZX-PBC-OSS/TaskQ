@@ -16,7 +16,7 @@ Three faces, one seam:
 
 * **the BOOT PROJECTION (the visibility law's call site)** —
   :func:`project_workflow_actor_configs` compiles every imported app's
-  workflows (which is also what populates the D1 definition registry in
+  workflows (which is also what populates the definition registry in
   THIS process — the intercept's ``resolve_step_body`` answers from
   here) and projects the (actor, queue) cohorts the compiled graphs can
   stamp into ``ActorConfig`` rows, the same surface the vanilla
@@ -31,7 +31,7 @@ Three faces, one seam:
 * **the EXECUTION DOOR** — :func:`execute_flow_job`: a CLAIMED row
   (``dispatch_batch`` claimed it — running, attempt incremented, the
   epoch bumped, the lock held by this worker) resolves its body from
-  the registered definition (D1 — the flow root's stamped
+  the registered definition (the flow root's stamped
   ``metadata.workflow`` name, the same durable leg the leader's fire
   arm uses) and executes it through a worker-hosted :class:`FlowRunner`
   — the runner's own ledger-claim + finalize machinery, the same tx1/
@@ -414,7 +414,7 @@ class WorkflowQueueUnconsumedError(RuntimeError):
 
 class WorkflowBodyUnresolvableError(WorkflowRunError):
     """A claimed flow row whose body cannot resolve in this process: the
-    stamped workflow name is not in the definition registry (D1), or the
+    stamped workflow name is not in the definition registry, or the
     step key is not in the registered definition. The fence makes this
     unconstructible for a capable worker's own projection (it compiled
     every imported app); it names a deployment defect — the definitions
@@ -530,7 +530,7 @@ def _optional_uuid(raw: object) -> UUID | None:
 _apps: weakref.WeakSet[object] = weakref.WeakSet()
 _compiled: dict[str, CompiledWorkflow] = {}
 """The compiled workflows, by their registered name — the SAME global
-namespace the D1 definition registry keys (one name, one graph; the
+namespace the definition registry keys (one name, one graph; the
 compile is deterministic, a re-record of the same name is idempotent by
 the registry's own law)."""
 
@@ -568,7 +568,7 @@ def reset_app_registry_for_tests() -> None:
     survives until the teardown clear) — never another module's import
     residue. The WeakSet clear does not destroy any app object: an owner
     that still holds its app can re-derive everything from the object
-    itself (``app.get`` recompiles idempotently; the D1 registry's
+    itself (``app.get`` recompiles idempotently; the registry's
     absorption guard owns the name collision). The compiled cache clears
     with it: a compiled graph is the projection's input, so a test's
     compile residue must not answer the NEXT test's ``spawn_flow`` lookup
@@ -593,7 +593,7 @@ def iter_imported_apps() -> list[object]:
 
 
 def _compiled_body_map(compiled: CompiledWorkflow) -> dict[str, object]:
-    """The compiled graph's step bodies by node key. This is the map the D1
+    """The compiled graph's step bodies by node key. This is the map the
     registry's ``register()`` compares; the terminal wiring is not on it."""
     return {key: node.body for key, node in compiled.nodes.items() if node.body is not None}
 
@@ -603,7 +603,7 @@ def record_compiled(name: str, compiled: CompiledWorkflow) -> None:
     ``get`` calls this — the door's compiled lookup answers from here).
 
     Idempotent by the compile's own law: same module → same graph, and a
-    differing body map is refused by the D1 registry's register(). That
+    differing body map is refused by the registry's register(). That
     equality check cannot see terminal wiring or producer policy (a
     ``WorkflowDef`` has neither), so those variants are guarded HERE: a
     same-name re-record over an IDENTICAL body map whose terminal wiring or
@@ -659,7 +659,7 @@ def record_compiled(name: str, compiled: CompiledWorkflow) -> None:
 
 
 def get_compiled_workflow(name: str) -> CompiledWorkflow:
-    """The compiled workflow registered under *name* (the door's D1
+    """The compiled workflow registered under *name* (the door's
     face). ``KeyError`` = not compiled in this process."""
     return _compiled[name]
 
@@ -838,7 +838,7 @@ def project_with_failures() -> tuple[list[ActorConfig], list[str]]:
     :func:`project_workflow_actor_configs` runs, returning also the
     compile failures (one string per skipped workflow — the app, the
     workflow, the defect) so the boot gate can name WHY nothing
-    dispatchable projects. The compiles populate the D1 definition
+    dispatchable projects. The compiles populate the definition
     registry in this process (the intercept's body resolution answers
     from these very compiles), and the compiled graphs' (actor, queue)
     cohorts project into ``ActorConfig`` rows — the same carrier, the
@@ -1028,7 +1028,7 @@ def project_with_failures() -> tuple[list[ActorConfig], list[str]]:
 
 def project_workflow_actor_configs() -> list[ActorConfig]:
     """Every imported app's workflows compile here
-    (populating the D1 definition registry in this process — the
+    (populating the definition registry in this process — the
     intercept's body resolution answers from these very compiles) and
     the compiled graphs' cohorts project into ``ActorConfig`` rows —
     the projection :func:`project_with_failures` runs, the failures'
@@ -1886,7 +1886,7 @@ async def execute_flow_job(
     *job* is the row the fleet's dispatch claimed (running, the attempt
     incremented, the epoch bumped, the lock held by *worker_id*). The
     door resolves the body from the REGISTERED definition — the flow
-    root's stamped ``metadata.workflow`` name (D1, the same durable leg
+    root's stamped ``metadata.workflow`` name (the same durable leg
     the leader's fire arm uses), one bounded primary-key read for the
     step identity + the stamp — and runs it through the runner's own
     machinery (:meth:`FlowRunner.run_fleet_claimed_step`): the ledger
@@ -1974,7 +1974,7 @@ async def execute_flow_job(
     if not workflow_name:
         raise WorkflowBodyUnresolvableError(
             f"the flow root of row {job.id} stamps no workflow name — "
-            "the body resolves from the registered definition (D1), and "
+            "the body resolves from the registered definition, and "
             "the stamp is the resolution's durable leg"
         )
     try:
@@ -1983,7 +1983,7 @@ async def execute_flow_job(
         raise WorkflowBodyUnresolvableError(
             f"workflow {workflow_name!r} is not compiled in this process "
             "— the definitions are imported by the projection's compile "
-            "pass (D1); a row stamped with an unimported workflow names "
+            "pass; a row stamped with an unimported workflow names "
             "a deployment defect"
         ) from None
     # The app's factory binding (``WorkflowApp(deps_factory=…)``) resolves

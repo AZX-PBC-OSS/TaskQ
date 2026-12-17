@@ -196,9 +196,10 @@ BLOCKING_REASON_ORPHAN_PARENT: Final[str] = "orphan_parent"
 #: A cancelled parent never stamps it: a cancel resolves nothing, it does not
 #: fail the parent.
 BLOCKING_REASON_FAILED_PARENT: Final[str] = "failed_parent"
-#: The loudness stamp: a fired join whose reducer body resolved
-#: nowhere — the consumers' delivery continues (the delivery contract),
-#: but the record names the defect instead of looking healthy.
+#: The loudness stamp: a fired join whose workflow definition is missing
+#: from the healing process's registry — the consumers' delivery continues (the
+#: delivery contract), but the record names the defect instead of looking
+#: healthy.
 BLOCKING_REASON_BODY_UNAVAILABLE: Final[str] = "body_unavailable"
 #: The flow-fenced join: a never-fired join row
 #: whose resolution the flow's own death fenced — the fire's flow-status

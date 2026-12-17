@@ -1061,7 +1061,7 @@ class TestTC2ThousandItemBatchPerformance:
 # ── Hypothesis batch size invariant ──────────────────────────────
 
 
-class TestTP1HypothesisBatchSizeInvariant:
+class TestBatchSizeInvariant:
     """Hypothesis batch size invariant - size matches input, distinct IDs, same batch_id."""
 
     @given(
@@ -1073,7 +1073,10 @@ class TestTP1HypothesisBatchSizeInvariant:
             max_size=1000,
         )
     )
-    @settings(max_examples=50)
+    # Why deadline=None: examples range 1..1000 items and per-example time
+    # scales with that size, so the fixed 200ms default deadline false-fails
+    # the largest examples under parallel suite load.
+    @settings(max_examples=50, deadline=None)
     async def test_batch_size_invariant(self, items: list[EnqueueItem[None]]) -> None:
         backend = _make_backend()
         client = _make_client(backend)

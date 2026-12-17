@@ -1,8 +1,6 @@
 # ruff: noqa: S608  # Why: every query's schema identifier comes from the fixture-validated schema name and every value is $-bound; only the f-string interpolation of the schema is flagged.
-"""The §6 drain-ceiling controls (RULING_718_DIFF Ruling 2 + correction
-layer 1's C2) and the census's per-transaction D accounting (Ruling 1 /
-A10), driven against real PostgreSQL on the real
-``wake_emit_backpressure`` primitive.
+"""Drain-ceiling controls and per-transaction drain census accounting, driven
+against real PostgreSQL on the real ``wake_emit_backpressure`` primitive.
 
 The controls carry their own independent instruments — a connection-proxy
 JOURNAL that counts actual transaction entries, admission/root/intent lock
@@ -10,16 +8,15 @@ statement executions, per-transaction notifications, and read-point pairs,
 plus a real LISTEN connection that counts delivered queue wakes. Neither
 instrument reads :data:`taskq.workflows._emit.COUNTERS`; the census's own
 numbers are asserted against them, so a census bump in the wrong place
-(the invocation-level D the correction layer forbids) or a ceiling shape
+(invocation-level counting instead of per-transaction) or a ceiling shape
 that hides its work cannot pass.
 
 Red carriers (each preserved as a named control):
 * exactly 200 fitting waiters, no 201st: the fixed shape completes in ONE
   transaction (D=1, 402 = 2*(200+1) read executions, one admission/root
   /intent lock set, the handled mark committed in that same transaction);
-  the pre-ceiling-fix shape (and the no-final-observation mutant) opens a
-  second transaction — journalled, and, once Ruling 1's per-transaction
-  bump has landed, visible in ``flow_drains`` 2 -> 1.
+  the no-final-observation mutant opens a second transaction — journalled
+  and visible in ``flow_drains`` 2 -> 1.
 * 201 fitting waiters: the ceiling transaction commits exactly 200 wins
   (per-transaction notifications [200, 1]) and leaves the intent pending;
   the second transaction grants exactly one and completes from its fresh
@@ -33,6 +30,7 @@ Red carriers (each preserved as a named control):
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json as _json
 from dataclasses import dataclass, field
 from typing import Any, cast
@@ -52,8 +50,7 @@ _DEFERRED_AT = "2026-11-18T09:30:00.123456+00:00"
 
 
 def _park_meta(flow_id: str, *, width: int, bound: int) -> dict[str, Any]:
-    """The exact-park marker metadata (the §2.2 representation's own
-    keys — the same shape the product's park write puts on a row)."""
+    """The exact-park marker metadata matching the product's park write."""
     return {
         "flow_id": flow_id,
         "blocking_reason": "backpressure",
@@ -145,16 +142,36 @@ class _Journal:
     notifications_per_tx: list[int] = field(default_factory=list)
 
 
+@dataclass
+class _ChunkBoundary:
+    """Test-owned synchronization at the real drain chunk boundary.
+
+    ``entered`` is set once the SECOND ``emit_admission_lock`` execution of
+    one drain invocation has returned: the ceiling transaction's 200 wins
+    are committed and the next chunk's transaction is open holding only the
+    flow's admission lock. The drain then waits for ``release`` before its
+    root lock, so the test observes the boundary without polling or
+    sleeping."""
+
+    entered: asyncio.Event = field(default_factory=asyncio.Event)
+    release: asyncio.Event = field(default_factory=asyncio.Event)
+
+
 class _JournalConn:
     """The connection proxy: the full asyncpg surface the drain touches,
     delegating everything except the journalled statement identities."""
 
     def __init__(
-        self, real: asyncpg.Connection, journal: _Journal, sql_names: dict[str, str]
+        self,
+        real: asyncpg.Connection,
+        journal: _Journal,
+        sql_names: dict[str, str],
+        boundary: _ChunkBoundary | None = None,
     ) -> None:
         self._real = real
         self._j = journal
         self._names = sql_names
+        self._boundary = boundary
 
     def transaction(self) -> Any:
         self._j.transactions += 1
@@ -168,7 +185,15 @@ class _JournalConn:
             self._j.notifications += 1
             if self._j.notifications_per_tx:
                 self._j.notifications_per_tx[-1] += 1
-        return await self._real.execute(sql, *args)
+        result = await self._real.execute(sql, *args)
+        if (
+            self._boundary is not None
+            and sql == self._names["admission"]
+            and self._j.admission_locks == 2
+        ):
+            self._boundary.entered.set()
+            await self._boundary.release.wait()
+        return result
 
     async def fetchval(self, sql: str, *args: object) -> Any:
         if sql == self._names["root"]:
@@ -197,17 +222,19 @@ class _JournalAcquire:
         journal: _Journal,
         sql_names: dict[str, str],
         acquire_timeout: float | None,
+        boundary: _ChunkBoundary | None,
     ) -> None:
         self._pool = pool
         self._j = journal
         self._names = sql_names
         self._acquire_timeout = acquire_timeout
+        self._boundary = boundary
         self._held: list[asyncpg.Connection] = []
 
     async def __aenter__(self) -> _JournalConn:
         conn = await self._pool.acquire(timeout=self._acquire_timeout)
         self._held.append(conn)
-        return _JournalConn(conn, self._j, self._names)
+        return _JournalConn(conn, self._j, self._names, self._boundary)
 
     async def __aexit__(self, *exc: object) -> None:
         assert self._held, "the journal acquire exited without its connection"
@@ -217,14 +244,21 @@ class _JournalAcquire:
 class _JournalPool:
     """The pool proxy the drain's own ``pool.acquire()`` enters."""
 
-    def __init__(self, real: asyncpg.Pool, journal: _Journal, sql_names: dict[str, str]) -> None:
+    def __init__(
+        self,
+        real: asyncpg.Pool,
+        journal: _Journal,
+        sql_names: dict[str, str],
+        boundary: _ChunkBoundary | None = None,
+    ) -> None:
         self._real = real
         self._j = journal
         self._names = sql_names
+        self._boundary = boundary
 
     # Why: mirrors asyncpg.Pool.acquire, whose keyword is the checkout bound the drain supplies.
     def acquire(self, *, timeout: float | None = None) -> _JournalAcquire:
-        return _JournalAcquire(self._real, self._j, self._names, timeout)
+        return _JournalAcquire(self._real, self._j, self._names, timeout, self._boundary)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._real, name)
@@ -274,6 +308,13 @@ async def _waiter_facts(pool: asyncpg.Pool, schema: str, flow_id: str) -> list[d
     return [dict(r) for r in rows]
 
 
+#: Safety nets for the boundary control, never timing windows: the barrier
+#: is reached deterministically once chunk 1 commits, so these bounds only
+#: turn a broken drain into a failure instead of a hung test.
+_CHUNK_BOUNDARY_WAIT_S = 60.0
+_DRAIN_COMPLETION_WAIT_S = 120.0
+
+
 class TestDrainCeiling:
     async def test_200_fitting_waiters_complete_in_the_ceiling_transaction(
         self,
@@ -314,7 +355,7 @@ class TestDrainCeiling:
         assert journal.intent_locks == 1, journal
         assert journal.notifications == 200, journal
         assert journal.notifications_per_tx == [200], journal
-        # D IS PER ENTERED TRANSACTION (A10): the census agrees with the
+        # Drain count is per entered transaction: the census agrees with the
         # independent journal.
         assert snap["flow_drains"] == journal.transactions == 1, (snap, journal)
         assert snap["fitted_grants"] == 200, snap
@@ -404,41 +445,65 @@ class TestDrainCeiling:
         module_pg_schema: ModulePgSchema,
         module_pg_pool: asyncpg.Pool,
         drain_sql: WorkflowSql,
-        monkeypatch: pytest.MonkeyPatch,
     ) -> None:
         """The 201-waiter shape, observed AT the chunk boundary: after the
         ceiling transaction commits and while the next chunk's transaction
-        is paused inside the drain (the test-only pause hook), the intent
-        row is STILL PENDING — the ceiling transaction did not mark
-        handled beside a fitting candidate. A mutant that marks handled at
-        the ceiling (before its no-fit read owns that decision) reds
-        here."""
+        is open holding the flow's admission lock, the intent row is STILL
+        PENDING — the ceiling transaction did not mark handled beside a
+        fitting candidate. A mutant that marks handled at the ceiling
+        (before its no-fit read owns that decision) reds here."""
         from taskq.workflows._emit import wake_emit_backpressure
 
         schema = module_pg_schema.schema_name
         async with module_pg_pool.acquire() as conn:
             flow_id = await _seed_drain_estate(conn, schema, waiters=201, width=1, bound=600)
-        monkeypatch.setenv("TASKQ_TEST_DRAIN_CHUNK_PAUSE_S", "3")
+        boundary = _ChunkBoundary()
         journal = _Journal()
-        jpool = cast("asyncpg.Pool", _JournalPool(module_pg_pool, journal, _sql_names(drain_sql)))
+        jpool = cast(
+            "asyncpg.Pool",
+            _JournalPool(module_pg_pool, journal, _sql_names(drain_sql), boundary),
+        )
         drain_task = asyncio.create_task(
             wake_emit_backpressure(jpool, drain_sql, flow_id=JobId(flow_id))
         )
-        # Wait for the chunk boundary: chunk 1 committed (total > 0) and
-        # chunk 2's transaction is paused. Poll the row count of promoted
-        # rows to know chunk 1 landed, then read the intent row.
-        boundary = False
-        for _ in range(200):
-            await asyncio.sleep(0.05)
+        entered = asyncio.create_task(boundary.entered.wait())
+        try:
+            done, _ = await asyncio.wait(
+                (drain_task, entered),
+                timeout=_CHUNK_BOUNDARY_WAIT_S,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if drain_task in done:
+                # A drain that failed or finished without a second chunk owns
+                # the honest cause: surface IT rather than a bare timeout.
+                await drain_task
+                raise AssertionError(f"the drain ended without a second chunk: {journal}")
+            assert entered in done, (
+                f"the drain reached no second chunk within {_CHUNK_BOUNDARY_WAIT_S}s: {journal}"
+            )
+            # THE PENDING BOUNDARY: chunk 1's 200 wins are committed, chunk 2's
+            # transaction holds the flow's admission lock, and the ceiling
+            # transaction left the intent pending.
+            intent = await _intent_row(module_pg_pool, schema, flow_id)
+            assert intent["handled"] < intent["wake"], intent
             facts = await _waiter_facts(module_pg_pool, schema, flow_id)
-            if sum(1 for f in facts if f["status"] == "pending") == 200:
-                boundary = True
-                break
-        assert boundary, "the ceiling transaction never committed its 200 wins"
-        intent = await _intent_row(module_pg_pool, schema, flow_id)
-        # THE PENDING BOUNDARY: the ceiling transaction left the intent
-        # pending (a mutant marking handled before the no-fit read reds).
-        assert intent["handled"] < intent["wake"], intent
-        wake = await drain_task
+            assert len(facts) == 201, facts[:3]
+            assert sum(1 for f in facts if f["status"] == "pending") == 200, facts[:3]
+            assert journal.transactions == 2, journal
+            boundary.release.set()
+            wake = await asyncio.wait_for(drain_task, timeout=_DRAIN_COMPLETION_WAIT_S)
+        finally:
+            # Never strand the parked chunk: release on every exit path and
+            # reap a drain the assertions above did not wait for.
+            boundary.release.set()
+            entered.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await entered
+            if not drain_task.done():
+                drain_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await drain_task
         assert wake.promoted == 201, wake
         assert wake.intent_completed is True, wake
+        intent = await _intent_row(module_pg_pool, schema, flow_id)
+        assert intent["handled"] == intent["wake"], intent

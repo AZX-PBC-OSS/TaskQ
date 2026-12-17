@@ -4,7 +4,8 @@ Covers the Definition of Done items for ``src/taskq/testing/clock.py``:
 - ``move_to`` and ``advance`` mutate ``now()`` correctly
 - ``monotonic()`` is consistent: same wall-clock returns same float; never
   decreases within a test
-- ``FakeClock`` is structurally compatible with ``Clock``
+- ``FakeClock`` passes ``isinstance(..., Clock)`` (the protocol is
+  runtime-checkable)
 - Two ``FakeClock`` instances are isolated (partial)
 - FakeClock(start=...).now() returns the start time
 - advance() updates now(); return value is None
@@ -125,20 +126,10 @@ class TestMonotonic:
         assert after > before
 
 
-# ── Structural compatibility with Clock ────────────────────────────────
+# ── Runtime checkability ───────────────────────────────────────────────
 
 
 class TestClockCompatibility:
-    def test_annotated_function_accepts_fake_clock(self) -> None:
-        """Demonstrates that FakeClock satisfies the Clock protocol
-        at the static-type level - pyright verifies this call site."""
-
-        def accept_clock(c: Clock) -> float:
-            return c.monotonic()
-
-        result = accept_clock(FakeClock(_START))
-        assert isinstance(result, float)
-
     def test_isinstance_clock(self) -> None:
         """Clock is @runtime_checkable; FakeClock should pass isinstance."""
         assert isinstance(FakeClock(_START), Clock)

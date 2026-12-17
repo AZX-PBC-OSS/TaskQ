@@ -12,6 +12,11 @@ narrow method observer records each actual ``EMIT_IN_FLIGHT_SQL`` read in its
 own committed witness row; it does not replace a pool, result, claim, or
 transaction.  The independent witness insert survives a subsequent emit
 rollback, so refused locked admissions cannot disappear from the evidence.
+
+``SECOND_CHUNK_PAUSE_ENV`` is this module's other test-owned instrument: set,
+it holds a drain's second chunk open between committed chunks so the
+kill-window controls can SIGKILL the process parked there.  Unset, nothing is
+installed.
 """
 
 from __future__ import annotations
@@ -24,8 +29,8 @@ import json
 import os
 import signal
 import sys
-from collections.abc import Awaitable, Callable
-from typing import Any, Final
+from collections.abc import AsyncGenerator, Awaitable, Callable
+from typing import TYPE_CHECKING, Any, Final, cast
 
 import asyncpg
 from pydantic import BaseModel
@@ -47,6 +52,11 @@ from taskq.workflows import (
     chain_source,
     chain_start,
 )
+
+if TYPE_CHECKING:
+    from taskq.backend._protocol import JobId
+    from taskq.workflows._emit import EmitWakeResult
+    from taskq.workflows._sql import WorkflowSql
 
 FLOW_NAME: Final = "emit_saturation_stream"
 SOURCE_QUEUE: Final = "emit_saturation_source"
@@ -830,10 +840,105 @@ async def _observed_fetchval(
     return result
 
 
+# ── The test-only second-chunk drain pause ────────────────────────────
+
+SECOND_CHUNK_PAUSE_ENV: Final = "EMIT_SATURATION_CHUNK_PAUSE_S"
+"""Seconds to hold a drain's second chunk open; unset installs no pause."""
+
+
+class _SecondChunkPauseConnection:
+    """Transparent connection proxy that reports each statement's completion."""
+
+    def __init__(self, real: asyncpg.Connection, pool: _SecondChunkPausePool) -> None:
+        self._real = real
+        self._pool = pool
+
+    async def execute(self, sql: str, *args: object) -> object:
+        result = await self._real.execute(sql, *args)
+        await self._pool.statement_executed(sql)
+        return result
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+class _SecondChunkPausePool:
+    """Pool proxy installed for ONE ``wake_emit_backpressure`` invocation.
+
+    The drain opens one transaction per chunk, so the second execution of
+    ``wsql.emit_admission_lock`` on an invocation IS its second chunk: the
+    first chunk's ceiling wins are committed and the generation is still
+    pending. The admission lock is the first lock each chunk takes, so
+    pausing once it returns parks the drain in the exact state the kill
+    window needs, holding only the flow's admission lock.
+    """
+
+    def __init__(self, real: asyncpg.Pool, admission_sql: str, pause_s: float) -> None:
+        self._real = real
+        self._admission_sql = admission_sql
+        self._pause_s = pause_s
+        self._admissions = 0
+
+    @contextlib.asynccontextmanager
+    async def acquire(
+        self, *, timeout: float | None = None
+    ) -> AsyncGenerator[_SecondChunkPauseConnection, None]:
+        async with self._real.acquire(timeout=timeout) as conn:
+            yield _SecondChunkPauseConnection(conn, self)
+
+    async def statement_executed(self, sql: str) -> None:
+        if sql != self._admission_sql:
+            return
+        self._admissions += 1
+        if self._admissions == 2:
+            await asyncio.sleep(self._pause_s)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+
+def _install_second_chunk_pause() -> None:
+    """Pause a drain's second chunk for the kill-window controls, when asked.
+
+    ``SECOND_CHUNK_PAUSE_ENV`` is this proof pod's own switch: unset (every
+    other pod, and production) nothing is installed and the shipped drain
+    runs untouched. When set, each drain invocation gets a fresh pool proxy so
+    the counted chunks are that invocation's own; the pause is bounded by the
+    named seconds, since the control's release is a SIGKILL.
+    """
+    raw = os.environ.get(SECOND_CHUNK_PAUSE_ENV)
+    if not raw:
+        return
+    pause_s = float(raw)
+    if pause_s <= 0:
+        raise RuntimeError(f"{SECOND_CHUNK_PAUSE_ENV} must be a positive number of seconds")
+
+    import taskq.workflows._emit as emit_module
+
+    real_wake = emit_module.wake_emit_backpressure
+
+    async def paused_wake(
+        pool: asyncpg.Pool,
+        wsql: WorkflowSql,
+        *,
+        flow_id: JobId,
+        acquire_timeout: float | None = None,
+    ) -> EmitWakeResult:
+        return await real_wake(
+            cast("asyncpg.Pool", _SecondChunkPausePool(pool, wsql.emit_admission_lock, pause_s)),
+            wsql,
+            flow_id=flow_id,
+            acquire_timeout=acquire_timeout,
+        )
+
+    emit_module.wake_emit_backpressure = paused_wake
+
+
 async def _run() -> int:
     # Instrument only in these owned proof subprocesses.  Production and every
     # other system worker retain the untouched method.
     asyncpg.Connection.fetchval = _observed_fetchval  # type: ignore[method-assign]  # Why: process-local transparent observation only.
+    _install_second_chunk_pause()
     settings = WorkerSettings.load()
     # THE OPERATION CENSUS, logged PERIODICALLY by this proof pod: the counts
     # are cumulative, so the LAST census line in the pod's log is its

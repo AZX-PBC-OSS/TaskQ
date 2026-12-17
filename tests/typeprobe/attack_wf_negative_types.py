@@ -1,34 +1,19 @@
-"""NEGATIVE TYPE PROBES — the workflows public API (pyright 1.1.414 + ty 0.0.85).
+"""Negative type probes for the workflows public API (pyright 1.1.414 + ty 0.0.112).
 
 Run:  uv run --no-sync python tests/typeprobe/_gate.py
       (the CI `type-probes` job's single step; the corpus is checked under
       THIS directory's own pyrightconfig.json — not the root pyproject)
 
-Each ``MUST_ERROR(rules)`` marker names a call the typed-doors law
-(BUILD-PROTOCOL §7b: "the negative probes (wrong-shape inputs RED on both
-checkers) ship WITH the API") requires to be a checker error, PLUS the
-EXACT rule-ids the pinned checkers must emit (the gate asserts the ids —
-a stray unrelated error must not satisfy a probe). A probe the checkers
-do not flag is a finding: the Any leak the probe demonstrates.
+Each ``MUST_ERROR(rules)`` marker names a wrong-shape call that must fail on
+both pinned checkers with one of the declared rule-ids (an unrelated error
+cannot satisfy a marker).
 
-The probes pass WELL-TYPED values everywhere but the asserted violation —
-the noise lines must stay clean on both checkers (the gate fails on any
-unmarked error, so a probe's own sloppiness would red the gate, not the
-probed door).
+The probes pass well-typed values everywhere except the asserted violation:
+any unmarked error fails the gate.
 
-The root pyproject's ``tests``
-executionEnvironment sets ``reportArgumentType = false`` (the suite's
-duck-typed-seam relaxation — 2,339 reportArgumentType sites across the
-tests tree at the strict setting: the fakes, the stub pools, the
-SimpleNamespace seams the suite's idioms run on), so a probe file under
-``tests/`` is MUTE for exactly the violations it asserts when checked by
-the root config. That is WHY this corpus ships with its own
-pyrightconfig.json (this directory) and the CI gate runs it against the
-PINNED checkers — the typed-doors law's enforcement lives here, strict
-and marker-asserted, not in the root config. Narrowing the root
-relaxation to the seam modules is a fixture-typing program of its own
-(the number above is its size); this corpus's strictness does not wait
-on it.
+The root pyproject's ``tests`` executionEnvironment sets
+``reportArgumentType = false`` for duck-typed test seams, so this corpus
+carries its own ``pyrightconfig.json`` with strict argument checking.
 """
 
 from __future__ import annotations
@@ -73,31 +58,6 @@ async def probe_workflow_steps_conn_is_any(conn: asyncpg.Connection) -> None:
 
 async def _body() -> str:
     return "ran"
-
-
-async def probe_sync_reducer_accepted(pool: asyncpg.Pool, wsql: WorkflowSql) -> None:
-    # MUST_ERROR(reportArgumentType, invalid-argument-type): reducers are
-    # ``dict[str, Callable[[], Awaitable[None]]]``; a sync callable is the
-    # wrong shape (the body's await is the tx2-boundary contract). Every
-    # other kwarg is well-typed — only the violation reds (both checkers).
-    await finalize_node(
-        pool,
-        wsql,
-        flow_id=_JID,
-        job_id=_JID,
-        step_key="s",
-        worker_id=_JID,
-        attempt=1,
-        claim_epoch=0,
-        outcome="succeeded",
-        reducers={
-            "join": _sync_body
-        },  # MUST_ERROR(reportArgumentType, invalid-argument-type) (sync, not Awaitable)
-    )
-
-
-def _sync_body() -> None:
-    return None
 
 
 async def probe_bad_outcome(pool: asyncpg.Pool, wsql: WorkflowSql) -> None:

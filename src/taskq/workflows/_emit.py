@@ -41,8 +41,8 @@ Missing, unknown and mixed carrier shapes instead refuse the whole batch as
 not a fan-in counter bound.
 
 ``emit_batch`` accepts ``_window_hook``
-(the attack suite's seam), fired
-after EACH statement with ``emit:{1|2|3}``; the pins terminate the
+(the crash-window fault-injection hook, called after each emit
+statement with ``emit:{1|2|3}``); the pins terminate the
 backend there (a real server-side kill) and prove zero re-emitted, zero
 lost children.
 
@@ -71,7 +71,6 @@ NOTIFY, are authority.
 from __future__ import annotations
 
 import asyncio
-import os
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass
@@ -1696,22 +1695,6 @@ async def wake_emit_backpressure(
 
             await verify_emit_capacity_objects(conn, wsql.schema)
             await conn.execute(wsql.emit_admission_lock, str(flow_id))
-            # TEST-ONLY FAULT-INJECTION POINT (the kill-window control's
-            # mid-chunk seam, documented as test-only and never a
-            # production default): when the env is set AND a previous
-            # chunk of THIS invocation already committed its wins, the
-            # drain PAUSES here — inside the next chunk's transaction,
-            # holding the flow's ADMISSION lock (and ONLY it: every other
-            # drain arm queues behind it, while concurrent terminals'
-            # generation bumps proceed untouched) — after committed wins
-            # and with the generation still pending, so a control can
-            # SIGKILL this process in the exact mid-chunk state. The env
-            # is read per call and never cached; unset (every production
-            # process) the hook is absent and this is dead text.
-            if total > 0:
-                chunk_pause_s = os.environ.get("TASKQ_TEST_DRAIN_CHUNK_PAUSE_S")
-                if chunk_pause_s:
-                    await asyncio.sleep(float(chunk_pause_s))
             # Canonical live root lock: serializes this drain chunk with
             # root-failure and maintenance seats so a root finalize cannot
             # interleave between observations and CAS promotions.
@@ -2029,7 +2012,7 @@ async def fence_not_draining_parked_sources(
                 fenced_ids,
                 WORKFLOW_NOT_DRAINING_CLASS,
             )
-        # THE ONE ATTRIBUTE CONTRACT (M-3's correction): both seats (this
+        # Shared attribute contract: both seats (this
         # cascade seat and the maintenance seat) emit exactly
         # ``error_class`` — the same constant — so an error_class
         # -filtered alert sees every refusal.

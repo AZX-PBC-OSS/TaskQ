@@ -7,7 +7,7 @@ nested conftest's fixtures for a file revisited non-adjacently in the
 argument list (pytest-dev/pytest#14971). The workflow pins span four files
 (the engine's finalize/sweep/fork families, the schema's structural +
 band families, the ledger family), so the seed helpers and the red-log
-sink live here once.
+recorder live here once.
 
 Every helper drives the REAL engine surfaces (``taskq.workflows``); the
 seed shapes are the flow-row/join-row/running-node representations the
@@ -21,10 +21,9 @@ import json
 import os
 import tempfile
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
-from hashlib import sha256
 from pathlib import Path
 from typing import Any, Final, NoReturn, cast
 from uuid import (
@@ -335,16 +334,14 @@ TERMINAL_SQL = "('succeeded','failed','cancelled','crashed','abandoned')"
 
 
 class RedLog:
-    """Append-only run-scoped sink for workflow test diagnostics."""
+    """Run-scoped scratch-capture recorder for workflow test diagnostics."""
 
-    def __init__(self, filename: str) -> None:
-        self._filename = filename
+    def __init__(self) -> None:
         self._run_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{os.getpid()}-{uuid4().hex[:8]}"
         self._captures_root = redlog_captures_root()
-        self.entries: list[dict[str, str]] = []
 
     def red(self, pin: str, mutation: str, observed: Any) -> None:
-        """Record one rejected variant entry and write its scratch capture."""
+        """Record one rejected variant and write its scratch capture."""
         self._captures_root.mkdir(mode=0o700, parents=True, exist_ok=True)
         capture_dir = self._captures_root / self._run_id
         capture_dir.mkdir(parents=True, exist_ok=True)
@@ -358,137 +355,89 @@ class RedLog:
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
         capture.write_text(json.dumps(payload, indent=2, default=str, sort_keys=True))
-        digest = sha256(capture.read_bytes()).hexdigest()
-        self.entries.append(
-            {
-                "pin": pin,
-                "mutation": mutation,
-                "red": json.dumps(observed, default=str),
-                "run": self._run_id,
-                "capture": f"redlog-captures/{self._run_id}/{sanitized}.json",
-                "sha256": digest,
-            }
-        )
-
-    def flush(self) -> None:
-        MEASUREMENTS.mkdir(exist_ok=True)
-        record = {
-            "run": self._run_id,
-            "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
-            "entries": self.entries,
-            "captures_root": str(self._captures_root),
-        }
-        with (MEASUREMENTS / self._filename).open("a") as sink:
-            sink.write(json.dumps(record) + "\n")
 
 
 @pytest.fixture
-def engine_redlog() -> Iterator[RedLog]:
-    """The red sink for the engine pins (one file, read by the gate)."""
-    log = RedLog("pin-reds.json")
-    yield log
-    log.flush()
+def engine_redlog() -> RedLog:
+    """The scratch recorder for the engine pins."""
+    return RedLog()
 
 
 @pytest.fixture
-def ledger_redlog() -> Iterator[RedLog]:
-    """The red sink for the ledger pins."""
-    log = RedLog("ledger-pin-reds.json")
-    yield log
-    log.flush()
+def ledger_redlog() -> RedLog:
+    """The scratch recorder for the ledger pins."""
+    return RedLog()
 
 
 @pytest.fixture
-def hitl_redlog() -> Iterator[RedLog]:
-    """The red sink for the hold machinery's pins (the rejected variants)."""
-    log = RedLog("t10-pin-reds.json")
-    yield log
-    log.flush()
+def hitl_redlog() -> RedLog:
+    """The scratch recorder for the hold machinery's rejected variants."""
+    return RedLog()
 
 
 @pytest.fixture
-def loop_redlog() -> Iterator[RedLog]:
-    """The red sink for the loop drive bound loop pins (the mutation tests' reds)."""
-    log = RedLog("t19-pin-reds.json")
-    yield log
-    log.flush()
+def loop_redlog() -> RedLog:
+    """The scratch recorder for the loop-drive bound's rejected variants."""
+    return RedLog()
 
 
 @pytest.fixture
-def propagation_redlog() -> Iterator[RedLog]:
-    """The red sink for the failed-parent propagation's pins (the cascade family)."""
-    log = RedLog("t06-propagation-reds.json")
-    yield log
-    log.flush()
+def propagation_redlog() -> RedLog:
+    """The scratch recorder for the failed-parent propagation pins."""
+    return RedLog()
 
 
 @pytest.fixture
-def redlog() -> Iterator[RedLog]:
-    """The red sink for the streaming source's pins (the rejected variants)."""
-    log = RedLog("pin-reds.json")
-    yield log
-    log.flush()
+def redlog() -> RedLog:
+    """The scratch recorder for the streaming source's rejected variants."""
+    return RedLog()
 
 
 @pytest.fixture
-def progress_redlog() -> Iterator[RedLog]:
-    """The red sink for the progress reporting's pins (the rejected variants)."""
-    log = RedLog("t21-pin-reds.json")
-    yield log
-    log.flush()
+def progress_redlog() -> RedLog:
+    """The scratch recorder for the progress reporting's rejected variants."""
+    return RedLog()
 
 
 @pytest.fixture
-def createseam_redlog() -> Iterator[RedLog]:
-    """The red sink for the create-seam pins (the create's atomicity, the
-    run-key claim's honesty, the root-marker fence, the reap belt, the
+def createseam_redlog() -> RedLog:
+    """The scratch recorder for the create-seam pins (the create's atomicity,
+    the run-key claim's honesty, the root-marker fence, the reap belt, the
     packaged run)."""
-    log = RedLog("createseam-pin-reds.json")
-    yield log
-    log.flush()
+    return RedLog()
 
 
 @pytest.fixture
-def wedge_redlog() -> Iterator[RedLog]:
-    """The red sink for the crashed-terminal wedge pins (the
+def wedge_redlog() -> RedLog:
+    """The scratch recorder for the crashed-terminal wedge pins (the
     corpse-green shapes: the reconstruction's running, the maintenance
-    pass's non-heal, the G7 blind spot)."""
-    log = RedLog("wedge-pin-reds.json")
-    yield log
-    log.flush()
+    pass's non-heal, the status-truth blind spot)."""
+    return RedLog()
 
 
 @pytest.fixture
-def timer_redlog() -> Iterator[RedLog]:
-    """The red sink for the child flows durable-timer pins (the
-    rejected variants)."""
-    log = RedLog("t28-timer-pin-reds.json")
-    yield log
-    log.flush()
+def timer_redlog() -> RedLog:
+    """The scratch recorder for the child flows' durable-timer pins."""
+    return RedLog()
 
 
 @pytest.fixture
-def versioning_redlog() -> Iterator[RedLog]:
-    """The red sink for the versioning-contract pins (the redeploy
-    face's reds)."""
-    log = RedLog("t29-versioning-pin-reds.json")
-    yield log
-    log.flush()
+def versioning_redlog() -> RedLog:
+    """The scratch recorder for the versioning-contract pins."""
+    return RedLog()
 
 
 @pytest.fixture
-def timer_cures_redlog() -> Iterator[RedLog]:
-    """The red sink for the timer-fixes pins (the reds:
-    the trojan prefix, the broadcast leak, the explorer's template, the
-    10k tail, the versioning wedge's surface, the naive-datetime doc)."""
-    log = RedLog("timer-fixes-pin-reds.json")
-    yield log
-    log.flush()
+def timer_cures_redlog() -> RedLog:
+    """The scratch recorder for the timer-fixes pins (the trojan prefix,
+    the broadcast leak, the explorer's template, the 10k tail, the
+    versioning wedge's surface, the naive-datetime doc)."""
+    return RedLog()
 
 
-#: The G7 always-on assertion's mapping: the §17.5 derivation's workflow
-#: status → the flow root row's job_status (the root's legal vocabulary).
-#: The mapping is the terminal states' expectation; the law is stated in
+#: Always-on status-truth assertion mapping: derived workflow status to the
+#: flow root row's job_status (the root's legal vocabulary). The mapping is
+#: the terminal states' expectation; the invariant is stated in
 #: :func:`g7_check` (the root row is a cache, and each terminal root has
 #: exactly one writer whose semantics decide what it may claim).
 G7_DERIVED_TO_ROOT: dict[str, str] = {
@@ -505,11 +454,11 @@ G7_DERIVED_TO_ROOT: dict[str, str] = {
 async def wf_g7_status_truth(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_sql: WorkflowSql
 ) -> AsyncIterator[None]:
-    """G7, the always-on metamorphic assertion — at test end, the
+    """Always-on metamorphic status-truth assertion: at test end, the
     REPORTED workflow status (the flow root row's own status, the
     linearization point the engine's maintenance leg writes) equals the
-    status RECONSTRUCTED FROM THE COMMITTED NODE ROWS ALONE (the §17.5
-    derivation over the jobs rows; the reconstruction reads no ledger —
+    status RECONSTRUCTED FROM THE COMMITTED NODE ROWS ALONE (derived over
+    the jobs rows; the reconstruction reads no ledger —
     wf_step_ledger is claim/attempt history and replay data, never a
     current-status source). Registered for every
     workflow integration test via the collection hook (tests/conftest.py
@@ -522,12 +471,12 @@ async def wf_g7_status_truth(
 
 
 async def g7_check(wf_conn: asyncpg.Connection, wf_schema: str, wf_sql: WorkflowSql) -> None:
-    """The G7 assertion's body (one home — the fixture and the teeth-scenario
+    """Always-on status-truth check (one home — the fixture and the teeth-scenario
     pin both run THIS, never a re-spelled copy).
 
-    the LAW (the cache's semantics, stated from each terminal root's
-    writer — the phase-2 attack's H4 round made this check always-ON for
-    real, so the law must red lies and never red the flips' windows):
+    Cache semantics stated from each terminal root's writer (always-on
+    across workflow integration tests, so it catches drift without
+    flagging valid transition windows):
 
     * the root row is a CACHE of the derivation;
     * a root claiming 'succeeded' is written by one writer only — the
@@ -548,8 +497,7 @@ async def g7_check(wf_conn: asyncpg.Connection, wf_schema: str, wf_sql: Workflow
       fix heals it in one pass; the maintenance-liveness pin carries
       that teeth).
 
-    the WEDGE LEG (the crashed-terminal wedge's mutation pin — the
-    the hostile caller's proof was G7 staying green ON the CORPSE): a live root
+    The WEDGE leg (the crashed-terminal wedge regression check): a live root
     whose rows reconstruct a TERMINAL verdict contradicts the rows.
     The lag window is one pass, so the check RUNS the maintenance leg
     itself (the same statement the sweep drives) and re-reads: the
@@ -572,15 +520,14 @@ async def g7_check(wf_conn: asyncpg.Connection, wf_schema: str, wf_sql: Workflow
             assert reconstructed == "complete", (
                 f"the reported status drifted from the rows: flow {flow['id']} "
                 f"reports 'succeeded' but the rows reconstruct "
-                f"{reconstructed!r} — the status cache has arrived (G7): a "
-                "prematurely-complete root is written by nothing but a "
-                "cache"
+                f"{reconstructed!r} — a prematurely-complete root is written "
+                "by nothing but a stale status cache"
             )
         elif status == "failed":
             assert reconstructed != "complete", (
                 f"the reported status drifted from the rows: flow {flow['id']} "
                 f"reports 'failed' but the rows reconstruct 'complete' — "
-                "the wrong verdict on a completed run (G7)"
+                "the wrong verdict on a completed run"
             )
         elif status in ("running", "pending") and reconstructed in (
             "failed",
@@ -591,11 +538,11 @@ async def g7_check(wf_conn: asyncpg.Connection, wf_schema: str, wf_sql: Workflow
             # sweep pass — run it, re-read, and the root must agree. (The
             # maintain statement's own derivation re-derives the root from the
             # node rows — a disagreement after the pass is the two derivations'
-            # drift or a wedging sweep.) one honest lag survives the leg: the
-            # §17.5 cancelled/failed precedence derives a terminal verdict over
+            # drift or a wedging sweep.) One honest lag survives the leg:
+            # cancelled/failed precedence derives a terminal verdict over
             # live rows (a fired-but-unclaimed join row is claimable work the
             # derivation's cancelled row outranks) — the root legitimately
-            # waits for it. the wedge is the all-terminal corpse: no live-class
+            # waits for it. The wedge is the all-terminal corpse: no live-class
             # row exists anywhere and the root still reports live — nothing
             # will ever change either side.
             await wf_conn.execute(wf_sql.workflow_root_maintain, 200)
@@ -619,7 +566,7 @@ async def g7_check(wf_conn: asyncpg.Connection, wf_schema: str, wf_sql: Workflow
                 # for them, the law's lag window covers it.
                 continue
             assert healed == expected, (
-                f"THE WEDGE (G7's terminal-contradiction leg): flow "
+                f"THE WEDGE (terminal-contradiction leg): flow "
                 f"{flow['id']} reports {healed!r} while the rows "
                 f"reconstruct {reconstructed!r} with NO live-class row "
                 f"left on the run — a TERMINAL verdict the one-pass heal "
@@ -696,11 +643,10 @@ async def seed_flow(
     """The flow-run row: a jobs row, step_key = the entry marker, the run
     scope. Its status IS the run's status (the linearization point).
     ``workflow`` stamps the root's metadata with the workflow's registered
-    name — the sweep's fire arm resolves a healed join's reducer body from
-    that REGISTERED DEFINITION (the durable, cross-process leg; the
-    process-local memo is a cache). The stamp is what ``insert_flow_run``
-    writes for a named flow; the seed passes it through so the pins drive
-    the shipped shape."""
+    name — the sweep's fire arm checks a healed join's step body against that
+    REGISTERED DEFINITION (the durable, cross-process leg). The stamp is what
+    ``insert_flow_run`` writes for a named flow; the seed passes it through so
+    the pins drive the shipped shape."""
     flow_id = new_uuid()
     metadata: dict[str, object] = {"flow_id": str(flow_id)}
     if workflow:
@@ -729,8 +675,8 @@ async def seed_join(
     consumers: list[dict[str, object]] | None = None,
 ) -> JobId:
     """A join-wait row: pending + deps_pending = deps + blocking_reason
-    join. ``scheduled_in`` seconds in the future makes it a HELD row (P3
-    rule 1's representation: the signal deadline is the only live timer)."""
+    join. ``scheduled_in`` seconds in the future makes it a HELD row (where
+    the signal deadline is the only live timer)."""
     join_id = new_uuid()
     # VALUES expressions cannot reference the row's own columns -- the due
     # case is now() minus an hour, not the column minus an hour.
@@ -912,6 +858,59 @@ async def fire_count(conn: asyncpg.Connection, schema: str, join_id: JobId) -> i
     )
 
 
+async def outbox_count(conn: asyncpg.Connection, schema: str, join_id: JobId) -> int:
+    """How many outbox rows the join's fire delivered (one per declared consumer)."""
+    return int(
+        await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".wf_outbox WHERE join_job_id = $1',
+            join_id,
+        )
+    )
+
+
+class _ObservedConn:
+    """Transparent asyncpg connection proxy shared by recording and faulting pools.
+
+    Covers all five statement methods so every round trip passes through
+    :meth:`StatementRecordingPool._before_statement`, while forwarding
+    ``transaction()`` and all remaining attributes directly to the real
+    connection so asyncpg transaction semantics (including rollback on fault)
+    stay unchanged.
+    """
+
+    def __init__(self, conn: asyncpg.Connection, scope: int, owner: StatementRecordingPool) -> None:
+        self._conn = conn
+        self._scope = scope
+        self._owner = owner
+
+    async def execute(self, sql: str, *args: object, **kwargs: object) -> Any:
+        self._owner._before_statement(self._scope, sql, args)
+        return await self._conn.execute(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+    async def executemany(self, sql: str, args: Any, **kwargs: object) -> Any:
+        batch = tuple(args)
+        self._owner._before_statement(self._scope, sql, batch)
+        return await self._conn.executemany(sql, batch, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+    async def fetch(self, sql: str, *args: object, **kwargs: object) -> Any:
+        self._owner._before_statement(self._scope, sql, args)
+        return await self._conn.fetch(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+    async def fetchrow(self, sql: str, *args: object, **kwargs: object) -> Any:
+        self._owner._before_statement(self._scope, sql, args)
+        return await self._conn.fetchrow(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+    async def fetchval(self, sql: str, *args: object, **kwargs: object) -> Any:
+        self._owner._before_statement(self._scope, sql, args)
+        return await self._conn.fetchval(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+    def transaction(self, *args: object, **kwargs: object) -> Any:
+        return self._conn.transaction(*args, **kwargs)  # type: ignore[arg-type]  # Why: asyncpg.Connection.transaction kwargs forwarded verbatim.
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._conn, name)
+
+
 class StatementRecordingPool:
     """A recording proxy over a REAL pool (count, never answer).
 
@@ -921,47 +920,63 @@ class StatementRecordingPool:
     own round trips and parameters without answering for the database.
     """
 
-    def __init__(self, pool: asyncpg.Pool) -> None:
+    def __init__(
+        self,
+        pool: asyncpg.Pool,
+        *,
+        fault_statement: str | None = None,
+        fault: BaseException | None = None,
+    ) -> None:
         self._pool = pool
         self.scoped_statements: list[tuple[int, str]] = []
         self.statements: list[tuple[str, tuple[object, ...]]] = []
+        #: The statements forwarded so far, in execution order.
+        self.observed: list[str] = []
         #: The checkout bound every acquisition asked for (``None`` = unbounded).
         self.timeouts: list[float | None] = []
+        self.fault_statement: str | None = fault_statement
+        self.fault: BaseException = fault or asyncpg.InterfaceError(
+            "the connection dropped mid-pass"
+        )
+        #: True once the fault has fired (the pass under test saw it).
+        self.faulted = False
+
+    def _before_statement(self, scope: int, sql: str, args: tuple[object, ...]) -> None:
+        self.scoped_statements.append((scope, sql))
+        self.statements.append((sql, args))
+        self.observed.append(sql)
+        if self.fault_statement is not None and not self.faulted and sql == self.fault_statement:
+            self.faulted = True
+            raise self.fault
 
     @asynccontextmanager
     async def acquire(self, **kwargs: object) -> AsyncGenerator[Any]:
-        recorder = self
         self.timeouts.append(cast("float | None", kwargs.get("timeout")))
         async with self._pool.acquire(**kwargs) as conn:  # type: ignore[arg-type]  # Why: asyncpg.Pool.acquire's kwargs forwarded verbatim.
             # The public backend PID identifies the physical connection across
             # pool acquisitions; proxy/object identity would not.
-            scope = conn.get_server_pid()
+            yield _ObservedConn(conn, conn.get_server_pid(), self)
 
-            def _record(sql: str, args: tuple[object, ...]) -> None:
-                recorder.scoped_statements.append((scope, sql))
-                recorder.statements.append((sql, args))
 
-            class _RecordingConn:
-                async def fetch(self, sql: str, *args: object, **kwargs: object) -> Any:
-                    _record(sql, args)
-                    return await conn.fetch(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+class StatementFaultPool(StatementRecordingPool):
+    """A fault-injecting proxy over a REAL pool: one chosen statement fails at
+    the asyncpg boundary instead of a test-only hook inside production code.
 
-                async def fetchval(self, sql: str, *args: object, **kwargs: object) -> Any:
-                    _record(sql, args)
-                    return await conn.fetchval(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+    The fault fires on the FIRST execution of ``fault_statement`` and never
+    again, so a caller's transaction observes a connection failure mid-pass and
+    the retry through the same pool sees the real database. ``observed`` names
+    the statements forwarded before the fault, the evidence that the fault
+    landed after the writes the test expects to be rolled back.
+    """
 
-                async def fetchrow(self, sql: str, *args: object, **kwargs: object) -> Any:
-                    _record(sql, args)
-                    return await conn.fetchrow(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
-
-                async def execute(self, sql: str, *args: object, **kwargs: object) -> Any:
-                    _record(sql, args)
-                    return await conn.execute(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
-
-                def __getattr__(self, name: str) -> object:
-                    return getattr(conn, name)
-
-            yield _RecordingConn()
+    def __init__(
+        self,
+        pool: asyncpg.Pool,
+        *,
+        fault_statement: str,
+        fault: BaseException | None = None,
+    ) -> None:
+        super().__init__(pool, fault_statement=fault_statement, fault=fault)
 
 
 @asynccontextmanager

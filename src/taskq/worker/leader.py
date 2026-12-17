@@ -2022,8 +2022,8 @@ class MaintenanceLeader:
                 self._resign_fence = None
             return False
         self._deps.lead(term)
-        # The takeover half of the stale-auto-disable recovery (issue #460's
-        # deploy window): an old leader's unmarked auto-disable can land
+        # The takeover half of stale-auto-disable recovery during a rolling
+        # deploy: an old leader's unmarked auto-disable can land
         # after every new pod has booted, so the boot pass has already run
         # when it appears. The new leader inherits the cron table at this
         # instant and re-applies the boot pass's ownership predicates, the
@@ -2749,7 +2749,7 @@ class MaintenanceLeader:
             )
 
     async def _wf_emit_capacity_drain_loop(self, shutdown: asyncio.Event) -> None:
-        """The #718 capacity drain's event arm: a committed capacity
+        """The emit-capacity drain's event arm: a committed capacity
         notification arms the drain immediately; leadership assumption
         performs the initial reconciliation backfill. Durable intents, never
         notifications, are the authority — between arms this loop owns no

@@ -20,13 +20,13 @@ observed and recorded).
   partial result; a SKIP fans in with ZERO ledger rows (a skip is not an
   attempt).
 
-The composition invariant (P3 decision 7): ladder retries emit no
+The composition invariant: ladder retries emit no
 terminal — the fan-in/cascade happens only at exhaustion, strictly after
 the last ladder attempt (the ts-ordered pin).
 
 Driven against a live Postgres through the REAL engine; the seed helpers
-live in ``tests/_wf_fixtures.py``; the red sink flushes to
-``.measurements/t06-propagation-reds.json`` (a file that gets READ).
+live in ``tests/_wf_fixtures.py`` and rejected variants leave run-scoped
+scratch captures for diagnosis.
 """
 
 from __future__ import annotations
@@ -546,7 +546,7 @@ async def test_pin5_mid_ladder_emits_no_cascade_and_no_decrement(
     wf_sql: WorkflowSql,
     propagation_redlog: RedLog,
 ) -> None:
-    """The composition invariant (P3 decision 7): a child MID-LADDER (an
+    """The composition invariant: a child MID-LADDER (an
     attempt failed, retries remain — the vanilla mark_retry shape, no
     workflow finalize) triggers NOTHING: no cascade, no decrement, no
     fan-in, no fire. The peers keep running; the join keeps waiting. The
@@ -678,8 +678,7 @@ async def test_pin8_mixed_policy_node_the_fence_is_not_absorption(
     TX — the collect leg's decrement then reads the flow-alive guard and
     is REFUSED. A FENCED DECREMENT IS not ABSORPTION: the edge declared
     the collect POLICY, but the flow's death fenced the resolution — the
-    fan-in never delivered. the TWO LIES THIS PIN FORBIDS (the phase-2
-    attack's H2):
+    fan-in never delivered. Two invariants this pin enforces:
     * the hanging join: joinB must rest blocked-with-reason after one
       sweep pass — never a reconciled-to-0, never-fired, claimable join
       row on a failed flow;

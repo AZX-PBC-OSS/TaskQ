@@ -19,8 +19,8 @@ READ FACE (carries the node's identity)
   collapse N children into one entry (last-wins, the lie).
 
 The rejected shape (the mutation red): the identity keys
-absent → the assert fires; the keyed view absent → ImportError); the
-reds are captured in ``.measurements/cons-cure1-reds.json``.
+absent → the assert fires; the keyed view absent → ImportError. Rejected
+variants leave run-scoped scratch captures for diagnosis.
 """
 
 from __future__ import annotations
@@ -56,9 +56,8 @@ pytestmark = pytest.mark.integration
 
 @pytest.fixture
 def cons_redlog() -> RedLog:
-    """The red sink for the identity pins."""
-    log = RedLog("cons-cure1-reds.json")
-    return log
+    """The scratch recorder for the identity pins."""
+    return RedLog()
 
 
 class Ingest(BaseModel):

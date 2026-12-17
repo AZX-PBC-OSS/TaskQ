@@ -1,13 +1,14 @@
 """The state totality property: the derivation table's
 totality is a tested property — a hypothesis-driven generator over RANDOM
 multisets of node views (including the two derived pending-row shapes —
-join-wait and held — and the ABSORBED-failure class, B2's clause) asserts
+join-wait and held — and the absorbed-failure class) asserts
 the derivation yields EXACTLY one workflow status for every input. A new
 node representation added without a derivation-table row reds the
 property: the totality is the test.
 
 Hypothesis is pinned in pyproject (the property test pattern of
-test_backend_property.py); the profile keeps the CI budget sane.
+test_backend_property.py); the per-test ``@settings`` bounds keep the CI
+budget sane.
 """
 
 from __future__ import annotations
@@ -45,7 +46,7 @@ def _node_views(draw: st.DrawFn) -> NodeView:
             st.sampled_from(_BLOCKING_REASONS) if status == "pending" else st.just(None)
         ),
         held=draw(st.booleans()) if status == "pending" else False,
-        # B2's absorbed-failure class in the generator: the absorbed
+        # Absorbed-failure class in the generator: the absorbed
         # clause's inputs are exercised, not just the plain failed row.
         # The terminal-crash fold's absorption consistency: a
         # crashed/abandoned row with an absorbing edge reads through it
@@ -86,7 +87,7 @@ class TestDerivationTotality:
     def test_the_absorbed_class_never_derives_failed_from_its_parent(
         self, nodes: list[NodeView]
     ) -> None:
-        """B2's clause as a property: a multiset whose only failures are
+        """Absorbed-failure property: a multiset whose only failures are
         ABSORBED (collect/maybe) derives through the parent's outcome —
         never 'failed' (the flip: un-absorb → failed)."""
         unabsorbed_failure = any(

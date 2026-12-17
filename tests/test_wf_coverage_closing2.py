@@ -1,9 +1,8 @@
 # Why: the schema is a fixture-derived test identifier; every value is $-bound.
 """The coverage-closing pins, part 2 (the estate floor): the capture
 module's pure functions (the byte-cap truncation, the redact chain, the
-policy refusal), the reducer resolution's definition fallback, the
-engine's NodeSpec guards, the ctx.step's encode branches. Pure
-functions first (fast, exact), the live paths second."""
+policy refusal), the engine's NodeSpec guards, the ctx.step's encode
+branches. Pure functions first (fast, exact), the live paths second."""
 
 from __future__ import annotations
 
@@ -12,13 +11,6 @@ from typing import Any
 import pytest
 from pydantic import BaseModel
 from tors import utf8_byte_len
-
-from taskq.workflows import Promise
-
-
-class Ingest(BaseModel):
-    doc_id: str
-
 
 # ── _capture.py: the pure capture contract ──────────────────────────────
 
@@ -443,7 +435,7 @@ def test_hold_and_admin_io_use_the_same_compiled_redactor_instance(
     assert _redact_io_doc({"value": "plain"}) == {"shared:value": "shared:plain"}
 
 
-# ── engine.py: the NodeSpec guards + the reducer body ───────────────────
+# ── engine.py: the NodeSpec guards ──────────────────────────────────────
 
 
 async def test_insert_node_the_deps_guard(wf_conn: Any, wf_schema: str) -> None:
@@ -512,60 +504,6 @@ def test_encode_step_result_the_model_and_the_plain_form() -> None:
     assert '"n"' in encoded_model
     encoded_plain = WorkflowSteps._encode_step_result({"n": 1})
     assert '"n"' in encoded_plain
-
-
-# ── _reducers.py: the resolution's verdict (the adapter's fix) ─────────
-
-
-async def test_resolve_reducer_the_definition_fallback(wf_pool: Any, wf_schema: str) -> None:
-    """The adapter's defect, fixed at the source (the wedged-hold fix,
-    2026-10-09): the old adapter called the registry's body with one
-    argument (``definition_body(None)``) — a step body (ctx + params)
-    raised TypeError, the fire's tx rolled back, and the sweep re-fired
-    FOREVER (the wedged arm, the drive's max_ticks). the VERDICT:
-    the registry's bodies are STEP bodies — never reducers — so the
-    resolution returns no body for a graph that resolves (the row's own
-    claim owns the execution, the wired args), and the LOUD face is
-    reserved for the name that resolves NOWHERE (the R2-2 deployment
-    defect). The RED evidence (the pin's own recorded history): the
-    adapter's observed TypeError."""
-
-    del wf_pool, wf_schema  # the registry is process-level; no DB here
-    from taskq.workflows import WorkflowApp, build, step
-
-    ran: dict[str, bool] = {}
-
-    async def join_body(ctx: Any, items: list[str]) -> list[str]:
-        ran["join"] = True
-        return items
-
-    app = WorkflowApp()
-
-    @app.workflow("reducer_fallback_xf")
-    def reducer_fallback() -> Promise[object]:
-        return build(step(join_body, Ingest(doc_id="d"), key="solo"))
-
-    app.get("reducer_fallback_xf")  # the compile registers the bodies (D1)
-
-    from taskq.workflows._reducers import resolve_flow_reducer
-
-    resolved = resolve_flow_reducer(
-        "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f", "solo", workflow_name="reducer_fallback_xf"
-    )
-    # the registered step body is never adapted to the reducer convention — no
-    # body (the claim's own execution), and the graph resolved (the name is
-    # registered here) so the face is the healthy one, never the loud stamp.
-    assert resolved.body is None, (
-        "the resolution adapted a STEP body to the reducer convention — "
-        "the TypeError machine is back"
-    )
-    assert resolved.loud is not True, (
-        "a graph that RESOLVES in this process stamped the loud "
-        "deployment-defect face — the healthy shape's record would lie"
-    )
-    assert ran.get("join") is not True, (
-        "the resolution RAN the step body itself — the claim owns the execution; RE-DERIVE THE PIN"
-    )
 
 
 # ── _capture.py: the failure-persistence fail-closed hook ───────────────

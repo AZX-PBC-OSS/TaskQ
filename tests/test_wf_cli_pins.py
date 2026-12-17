@@ -1,9 +1,9 @@
 """The CLI pins: ``taskq flows`` — one question, one surface.
 
 The evidence: the taxonomy-drift pin is collected with its REJECTED VARIANT —
-it scenarios the mutated vocabulary and captures the observed red to
-``.measurements/t12-pin-reds.json``. The surface-walk + output-contract
-pins ride the REAL engine (a live run on the migrated schema): every
+it scenarios the mutated vocabulary and leaves a run-scoped scratch capture.
+The surface-walk + output-contract pins ride the REAL engine (a live run on
+the migrated schema): every
 command's exit code + output shape is pinned against a run the FlowRunner
 drove, not a canned fixture. The read verbs' read-only contract is proven
 against a PostgreSQL session that refuses every write.
@@ -85,9 +85,9 @@ class Ingest(BaseModel):
 
 @pytest.fixture
 def cli_settings(module_pg_schema: Any, monkeypatch: pytest.MonkeyPatch) -> Any:
-    """The CLI's settings read THIS module's migrated schema (the tests'
-    own env — never a hardcoded DSN; the #668 smoke law): the env is the
-    settings model's own front door."""
+    """The CLI's settings read THIS module's migrated schema from the test
+    environment (never a hardcoded DSN): the env is the settings model's
+    own front door."""
     monkeypatch.setenv("TASKQ_PG_DSN", module_pg_schema.pg_dsn)
     monkeypatch.setenv("TASKQ_SCHEMA_NAME", module_pg_schema.schema_name)
     return module_pg_schema
@@ -884,7 +884,7 @@ async def test_retry_reopens_the_failed_closure_and_the_run_completes(
     cli_settings: Any, wf_pool: Any, wf_schema: str, wf_conn: Any, demo_app_module: Any
 ) -> None:
     """The manual resume: the ladder-exhausted node re-pends, the run
-    completes after the operator's retry (§22.6's manual leg)."""
+    completes after the operator's retry."""
     compiled = sys.modules[MODULE_NAME].app.get("cli_fail_flow")  # type: ignore[attr-defined]
     flow_runner = FlowRunner(compiled, wf_pool, wf_schema)
     flow_id = (await flow_runner.create_flow()).flow_id
@@ -1054,11 +1054,10 @@ async def test_flows_cancel_and_retry_bound_their_pool_checkouts(
 async def test_retry_not_applied_copy_drops_the_impossible_cause_and_names_the_root_law(
     cli_settings: Any, wf_pool: Any, wf_schema: str, wf_conn: Any, demo_app_module: Any
 ) -> None:
-    """H-C9's copy honesty, the CLI's face: the not-applied remedy names
-    only causes the CAS can actually hit — the attempt ceiling is not
-    one (the ordinal continues; no ceiling is consulted) — and the
-    ROOT-KEY law is on the record (the run's root is not a node; H-C1's
-    verb-level guard)."""
+    """CLI copy honesty for not-applied retries: the remedy names only causes
+    the CAS can actually hit — the attempt ceiling is not one (the ordinal
+    continues; no ceiling is consulted) — and records that the run's root
+    is not a retryable node."""
     compiled = sys.modules[MODULE_NAME].app.get("cli_fail_flow")  # type: ignore[attr-defined]
     flow_runner = FlowRunner(compiled, wf_pool, wf_schema)
     flow_id = (await flow_runner.create_flow()).flow_id
@@ -1883,7 +1882,7 @@ def test_parse_decision_contract() -> None:
 
 
 def test_derive_flow_status_is_the_shared_derivation() -> None:
-    """The CLI's derivation IS the §17.5 derivation (one engine): the
+    """The CLI's derivation IS the shared workflow status derivation: the
     same input the engine's NodeViews take yields the same status."""
     assert derive_flow_status([_held_row()]) == "blocked"
     assert derive_flow_status([FlowNodeRow(step_key="a", status="running")]) == "running"
@@ -1896,7 +1895,7 @@ def test_derive_flow_status_is_the_shared_derivation() -> None:
 
 def test_taxonomy_drift_pin(engine_redlog: RedLog) -> None:
     """The CLI's reported vocabulary is the derivation's — adding a
-    status in the derivation without the G7 root mapping (or the
+    status in the derivation without a root-row mapping (or the
     statemachine's vocabulary drifting from the node statuses the CLI
     counts) reds: the pin enumerates the sets against each other."""
     import typing
@@ -1906,15 +1905,14 @@ def test_taxonomy_drift_pin(engine_redlog: RedLog) -> None:
     from tests._wf_fixtures import G7_DERIVED_TO_ROOT
 
     derived = set(typing.get_args(WorkflowStatus))
-    # a new derived status without a root-row mapping row = the drift. . The
+    # A new derived status without a root-row mapping row is the drift. The
     # rejected variant: drop one mapping row → this assert reds.
     if derived != set(G7_DERIVED_TO_ROOT):
         engine_redlog.red(
             "taxonomy-drift",
-            "a derived status without its G7 root mapping",
+            "a derived status without its root-row mapping",
             sorted(derived ^ set(G7_DERIVED_TO_ROOT)),
         )
-        engine_redlog.flush()
         pytest.fail(f"taxonomy drift: {sorted(derived ^ set(G7_DERIVED_TO_ROOT))}")
     # The node statuses the CLI counts are the statemachine's own
     # vocabulary (the CLI never invents a status name; 'skipped' is the
@@ -1934,7 +1932,6 @@ def test_taxonomy_drift_pin(engine_redlog: RedLog) -> None:
         "a node status outside the statemachine"
     )
     assert node_vocab >= TERMINAL_STATUSES
-    engine_redlog.flush()
 
 
 # ── the read-only pin (3) ─────────────────────────────────────

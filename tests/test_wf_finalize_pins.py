@@ -2,9 +2,9 @@
 
 Driven against a live Postgres through the REAL engine; the shared seed
 helpers + fixtures live in ``tests/_wf_fixtures.py`` (the composed-fixture
-home), the red-output sink flushes to ``.measurements/pin-reds.json`` (a
-file that gets READ — BUILD-PROTOCOL §2), the shipped invariants green,
-the unfenced variants kept in this file forever as the rejected shapes.
+home), rejected variants leave run-scoped scratch captures, the shipped
+invariants green, the unfenced variants kept in this file forever as the
+rejected shapes.
 """
 
 # Why: every f-string SQL below interpolates only the module fixture's own throwaway schema identifier (validated against _IDENT_RE) or renders the engine's own named constants with a named mutation; all values are $n-bound.
@@ -233,13 +233,13 @@ async def test_pin_23_tx2_decrement_guard_deps_never_negative(
     # fence does not see — tx1's rowcount gate admitted this worker once).
     async with module_pg_pool.acquire() as tx2_conn:
         first_hits, first_fired = await engine_mod._run_tx2(  # pyright: ignore[reportPrivateUsage]  # Why: the pin drives the tx2 seam directly — the guard under mutation lives here.
-            tx2_conn, wf_sql, flow_id=flow_id, parent_id=parent, reducers=None
+            tx2_conn, wf_sql, flow_id=flow_id, parent_id=parent
         )
         assert first_hits and first_hits[0].deps_pending == 0
         assert len(first_fired) == 1
 
         second_hits, second_fired = await engine_mod._run_tx2(  # pyright: ignore[reportPrivateUsage]
-            tx2_conn, wf_sql, flow_id=flow_id, parent_id=parent, reducers=None
+            tx2_conn, wf_sql, flow_id=flow_id, parent_id=parent
         )
     engine_redlog.red(
         "pin23-decrement-guard",
@@ -408,9 +408,8 @@ async def test_pin_25_concurrent_fire_window_one_row(
     return. the REAL WINDOW: both paths pass their
     WHERE (the join row stays pending with the join marker; neither fire
     flips it), so the belt is the only thing between the race and the
-    double fire — this scenario stages it, and the belt's removal REDS (the
-    in-suite twin below; the source-level capture:
-    ``.measurements/attack/R4-red-fire-belt.txt``)."""
+    double fire — this scenario stages it, and removing the unique-fire
+    constraint fails the companion test below."""
     flow_id = await seed_flow(wf_conn, wf_schema)
     join_id = await seed_join(wf_conn, wf_schema, flow_id, deps=1)
     parent = await seed_running_node(wf_conn, wf_schema, flow_id)
@@ -723,8 +722,8 @@ async def test_pin_fanin_truncated_envelope_unwraps_at_the_consumer_decode(
     HONORED: the runner re-reads the FULL collect off the children's
     own result rows (the same ordered parent read the join packed), so
     the consumer's decoded param is the WHOLE collect, never a silent
-    kept-prefix (the LedgerWatch scenario's own demand — a 272-item
-    silent loss is the C7 family's dead letter wearing the cap's hat).
+    kept-prefix (silently dropping 272 items would lose data under the
+    envelope cap).
     The raw row keeps the bounded
     markers, and the finalize's metadata receipt
     (``wf_collect_truncated``) carries the count where the reads
@@ -781,7 +780,7 @@ async def test_pin_fanin_truncated_envelope_unwraps_at_the_consumer_decode(
     assert int(receipt["count"]) == 700 - spelled, receipt
 
 
-# ── #744/W2: the bounded collect fits in one pass, not per candidate ────
+# ── Bounded collect fits in one pass, not per candidate ─────────────────
 
 
 def test_pin_bounded_collect_fits_without_reserialising_the_prefix(
@@ -832,10 +831,10 @@ def test_pin_bounded_collect_fits_without_reserialising_the_prefix(
     )
 
 
-# ── #744: a map placed DIRECTLY on a truncated join forks every item ────
-# (the F4 read side's fork face: the consumer's decode re-reads the full
-# collect off the child rows; a second map_source on the join is the other
-# reader of the same envelope. Module-level bodies for the body-hints walk.)
+# ── A map placed directly on a truncated join forks every item ──────────
+# (The consumer's decode re-reads the full collect off the child rows; a
+# second map_source on the join is the other reader of the same envelope.
+# Module-level bodies for the body-hints walk.)
 
 
 class _MjSeedsIn(BaseModel):
@@ -890,7 +889,7 @@ async def test_pin_map_on_truncated_join_forks_every_collected_item(
     wf_pool: asyncpg.Pool,
     wf_schema: str,
 ) -> None:
-    """#744: ``map_source`` wired directly on a map's join. The join's
+    """``map_source`` wired directly on a map's join. The join's
     envelope is bounded (``_bounded_collect`` keeps the prefix that fits
     under ``FANIN_FAILURES_BYTE_CAP`` and counts the rest in
     ``__truncated__``); the full collect lives on the child rows. The
@@ -969,7 +968,7 @@ async def test_pin_map_on_truncated_gather_forks_every_flattened_item(
     wf_pool: asyncpg.Pool,
     wf_schema: str,
 ) -> None:
-    """#744, the gather face: ``gather`` packs through the same bounded
+    """Gather face: ``gather`` packs through the same bounded
     collect (flattening one level when every parent returned a list), so
     a map wired directly on it reads the same capped envelope. 2 x 400
     ~100-byte strings overflow the cap; the fork must cover all 800
@@ -1005,7 +1004,7 @@ async def test_pin_map_on_gather_of_truncated_joins_forks_every_item(
     wf_pool: asyncpg.Pool,
     wf_schema: str,
 ) -> None:
-    """#744, the nested face: a gather over two truncated map joins
+    """Nested face: a gather over two truncated map joins
     collects 20 items (its own pack re-reads each truncated parent off
     the child rows), and its row is truncated again. The fork over it
     must see all 20 — the list the gather packed, never the gather row's
@@ -1058,7 +1057,7 @@ async def test_pin_empty_prefix_collect_forks_every_item(
     wf_pool: asyncpg.Pool,
     wf_schema: str,
 ) -> None:
-    """#744, the total-loss face: when the FIRST collected item alone
+    """Total-loss face: when the FIRST collected item alone
     overflows the envelope cap, ``_bounded_collect`` keeps nothing — the
     join row spells ``"value": []`` with the full count in
     ``__truncated__``. The fork reads the collected pack, not the row's
@@ -1098,7 +1097,7 @@ async def test_pin_step_over_two_truncated_joins_receives_both_full_collects(
     wf_pool: asyncpg.Pool,
     wf_schema: str,
 ) -> None:
-    """#744, the author-usable escape: a step that takes two truncated map
+    """Author-usable escape: a step that takes two truncated map
     joins as DIRECT arguments re-reads each join's full collect off its own
     ``.item`` child rows (plain body results, not bounded collects), so it
     receives both 20-item collections rather than the joins' kept
@@ -1140,7 +1139,7 @@ async def test_pin_step_over_two_truncated_joins_receives_both_full_collects(
     assert result.result == {"n_received": 40, "n_flat": 16000}, result.result
 
 
-# ── #744: the fork's bounds count the TRUE total, refused by name ───────
+# ── The fork's bounds count the true total, refused by name ─────────────
 # (the 1000 fan-in bound, the join counter's smallint domain and the
 # resolved map_index bound run on the list the fork reads, so a fork over
 # the full pack can newly cross them; each must terminal-fail the source
@@ -1170,7 +1169,7 @@ async def test_pin_map_on_truncated_gather_counts_the_true_total_against_the_fan
     wf_pool: asyncpg.Pool,
     wf_schema: str,
 ) -> None:
-    """#744: 2 x 600 ~100-byte strings — the gather packs 1200, its row
+    """2 x 600 ~100-byte strings — the gather packs 1200, its row
     spells 634. The fork counts the 1200 against ``MAX_FAN_IN_PER_JOIN``
     and the gather terminal-fails by name on attempt 1, the refused fork
     landing nothing. The pre-fix fork saw the 634 prefix, passed the
@@ -1230,7 +1229,7 @@ async def test_pin_child_driven_map_on_truncated_gather_forks_every_item_past_th
     wf_pool: asyncpg.Pool,
     wf_schema: str,
 ) -> None:
-    """#744, the bound's escape: the same 2 x 600 gather with
+    """Bound escape: the same 2 x 600 gather with
     ``child_driven=True`` on the nested map forks all 1200 items and
     succeeds (the pre-fix fork covered the 634-item prefix)."""
     import taskq.workflows as wf
@@ -1276,7 +1275,7 @@ async def test_pin_child_driven_map_on_gather_past_the_join_counter_fails_by_nam
     wf_pool: asyncpg.Pool,
     wf_schema: str,
 ) -> None:
-    """#744: 34 x 1000 small ints — the gather packs 34,000, past the
+    """34 x 1000 small ints — the gather packs 34,000, past the
     join counter's smallint domain (32767), which ``child_driven`` does
     not lift. The fork's ``FanInBoundExceededError`` names the true
     total and terminal-fails the gather on attempt 1 through the ladder.
@@ -1326,11 +1325,10 @@ async def test_pin_child_driven_map_source_past_the_join_counter_fails_by_name(
     wf_pool: asyncpg.Pool,
     wf_schema: str,
 ) -> None:
-    """A control for main's refusal route (#737) on a step source: a step
+    """Control for the fan-in refusal route on a step source: a step
     returning 32,769 items to its own ``child_driven`` map terminal-fails
     by name on attempt 1, the join counter's ``FanInBoundExceededError``
-    on the record. No join collect is involved, so it passes without
-    #744's fix too."""
+    on the record. No join collect is involved."""
     import taskq.workflows as wf
     from taskq.workflows import Promise, WorkflowApp, WorkflowRunError, build, map_source, step
 
@@ -1369,12 +1367,12 @@ async def test_pin_cache_hit_map_fork_past_the_fan_in_bound_fails_by_name(
     wf_pool: asyncpg.Pool,
     wf_schema: str,
 ) -> None:
-    """A control for main's refusal route (#737) on the cache-hit face:
+    """Control for the fan-in refusal route on the cache-hit face:
     the step cache addresses the body and its args, never the wiring, so
     a 1200-item list cached under a plain wiring replays into a map
     wiring whose fork crosses ``MAX_FAN_IN_PER_JOIN``. The hit
     terminal-fails the source by name on attempt 1, like the miss path.
-    A join is never cached, so this pin passes without #744's fix too."""
+    A join is never cached."""
     import taskq.workflows as wf
     from taskq.workflows import Promise, WorkflowApp, WorkflowRunError, build, map_source, step
 

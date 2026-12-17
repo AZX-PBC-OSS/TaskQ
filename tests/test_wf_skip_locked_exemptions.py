@@ -1,15 +1,12 @@
 # ruff: noqa: S608  # Why: every query's schema identifier comes from the fixture-validated schema name and every value is $-bound; only the f-string interpolation of the schema is flagged.
-"""Round-4 NEW-8(b): the A9.2 SKIP-LOCKED exemption's BEHAVIOURAL
-controls — the two exempt maintenance seats must DEFER (skip) a contended
-row, never wait for it.
+"""Behavioural controls for the SKIP LOCKED maintenance seats: both exempt
+maintenance seats must defer (skip) a contended row, never wait for it.
 
-A9.2's named exemptions (the ruling's N-3, accepted with the lock
-evidence): the root-maintenance seat selects its roots ``FOR UPDATE SKIP
-LOCKED`` and the rederive/fire seat acquires its join rows the same way
-— neither queues behind a root/node a drain, cascade, or park
-transaction already holds, which is the reason they need no root-first
-re-serialization. A comment is not a control: each seat is driven here
-against a row HELD by another open transaction, and the observation is
+The root-maintenance seat selects its roots ``FOR UPDATE SKIP LOCKED`` and
+the rederive/fire seat acquires its join rows the same way — neither queues
+behind a root/node a drain, cascade, or park transaction already holds,
+which is why they need no root-first re-serialization. Each seat is driven
+here against a row HELD by another open transaction, and the observation is
 deterministic in both directions —
 
 * while the holder holds: the seat's real statement completes inside a
@@ -80,7 +77,7 @@ async def _seed_stale_cache_join(conn: asyncpg.Connection, schema: str) -> str:
     """A due join-wait row whose deps_pending cache is STALE-HIGH (2) but
     whose parents resolve to one un-terminal (a succeeded parent, a
     pending one): the rederive seat's reconcile arm corrects the cache
-    to 1 (never firable — no reducer resolution involved). The deferred
+    to 1 (never firable — the fire arm is never reached). The deferred
     work the second phase observes landing."""
     flow_id = str(new_uuid())
     await conn.execute(

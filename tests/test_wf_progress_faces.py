@@ -4,7 +4,7 @@ progress-lie fence, the gauge's cardinality.
 The obligations: the chain, the fan-out
 aggregation, the lie/crash dragons, the bounds — ported onto the BUILT
 surfaces. Each pin's REJECTED VARIANT is named and — where observable —
-exercised with the red captured to ``.measurements/t21-pin-reds.json``.
+exercised with a run-scoped scratch capture left for diagnosis.
 
 FENCE (DH4/DH7, the law of the display): the node's STATUS derives
 from the LEDGER; the progress renders inside the terminal state, never

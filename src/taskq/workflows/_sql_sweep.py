@@ -51,7 +51,7 @@ WITH locked AS (
     WHERE c.status = 'pending'
       AND c.deps_pending > 0
       AND c.metadata @> '{{"blocking_reason": "join"}}'::jsonb
-      -- HELD-ROW EXCLUSIVITY (P3 rule 1, the invariant every sweep arm
+      -- HELD-ROW EXCLUSIVITY (the invariant every sweep arm
       -- obeys): a held row's scheduled_at (the signal deadline) is the only
       -- live timer on it — a row scheduled into the future is invisible to
       -- this arm, whatever its counter says.
@@ -475,7 +475,7 @@ WITH locked AS (
       -- a row the cache says is still waiting cannot fire (the guard),
       -- and a row already fired cannot fire twice (the UNIQUE).
       AND c.metadata @> '{{"blocking_reason": "join"}}'::jsonb
-      -- HELD-ROW EXCLUSIVITY (P3 rule 1): the held row's scheduled_at
+      -- HELD-ROW EXCLUSIVITY: the held row's scheduled_at
       -- (the signal deadline) is the only live timer on it.
       AND c.scheduled_at <= statement_timestamp()
     ORDER BY c.id
@@ -568,12 +568,11 @@ wins AS (
 )
 SELECT w.join_job_id, w.step_key, w.flow_id, w.fire_id, j.trace_id,
        j.metadata->'consumers' AS consumers,
-       -- The workflow name stamp (the reducer resolution's durable leg):
-       -- the flow root's metadata names the workflow whose registered
-       -- definition carries the fired join's reducer body — the healer
-       -- resolves the body from the definition registry via this name,
-       -- whatever process finalized (the memo is a cache, never the
-       -- source). NULL when the root predates the stamp.
+       -- The workflow name stamp: the flow root's metadata names the
+       -- workflow whose registered definition carries the fired join's step
+       -- body — the fire arm checks it against this process's definition
+       -- registry, whatever process finalized. NULL when the root predates
+       -- the stamp.
        root.metadata->>'workflow' AS workflow_name
 FROM wins w
 JOIN {schema}.jobs j ON j.id = w.join_job_id
@@ -713,10 +712,10 @@ RETURNING o.id
 """
 
 
-# The body-unavailable stamp: the fire arm
-# delivers a fired join's consumers even when no reducer body resolves —
-# at-least-once delivery is the contract — but the record must not look
-# healthy while the work was wrong. Keyed single join row; the stamp rides
+# The body-unavailable stamp: the fire arm delivers a fired join's consumers
+# even when this process's definition registry does not carry the fired row's
+# workflow — at-least-once delivery is the contract — but the record must not
+# look healthy while the work was wrong. Keyed single join row; the stamp rides
 # the fire's own transaction (a rolled-back pass rolls it back with it).
 JOIN_BODY_UNAVAILABLE_SQL = """\
 UPDATE {schema}.jobs
@@ -738,7 +737,7 @@ RETURNING id
 PHANTOM_REAP_SQL = """\
 UPDATE {schema}.wf_step_ledger l
 SET status = 'fenced',
-    -- A ctx.substep row (its key starts with its own job id, #743) keeps
+    -- A ctx.substep row (its key starts with its own job id) keeps
     -- its claim instant: the exclusion below reads the OWNING job's lease,
     -- which a substep can outlive (the duplicate refusal's orphan is still
     -- inside fn after its node failed). Its fence is provisional: the
@@ -916,7 +915,7 @@ FROM reaped
 # wedge's own: terminal rows need no fence and running rows are the
 # lease machinery's.
 #
-# The live-hold filter rides the CTE, ahead of the LIMIT (issue #748):
+# The live-hold filter rides the CTE, ahead of the LIMIT:
 # ids are time-ordered, so a batch of older standing holds taking the
 # window would starve every newer dead stamp forever, and the fleet's
 # dispatch fence never claims a stamped row. It is a NOT EXISTS because

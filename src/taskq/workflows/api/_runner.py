@@ -3,7 +3,7 @@ engine's rows and drives them — ``create_flow(spec, input)`` (the
 run carries its input, cross-flow data never dies in a Python closure),
 the dispatch loop whose bodies resolve FROM the REGISTERED DEFINITION
 when an entry exists and from the compiled node on a direct unregistered
-run. A per-call body map is the rejected double-dispatch shape (D1).
+run. A per-call body map is the rejected double-dispatch shape.
 The test/demo driver is
 ``drive(flow_id, until=…)`` (no consumer hand-rolls a
 dispatch-poll loop).
@@ -11,10 +11,10 @@ dispatch-poll loop).
 A claimable node is ``pending`` + ``deps_pending
 = 0`` on a live flow; the claim is one fenced statement (the row goes
 ``running`` under this worker's id, the attempt increments — the only
-grant of work, P3 rule 2); the body runs with the DECODED parent results
+grant of work); the body runs with the DECODED parent results
 (jsonb decoded once); the finalize is the engine's own
 ``finalize_node`` (the two-tx shape unchanged). A body exception ladders:
-attempt failures emit no terminal (P3 rule 7) — the node re-pends with
+attempt failures emit no terminal — the node re-pends with
 backoff until ``max_attempts``, then terminal-fails and the failed-parent propagation
 takes over (the cascade / the collect fan-in, per the edges' declared
 policy).
@@ -632,7 +632,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         self._worker_id = worker_id if worker_id is not None else JobId(new_uuid())
         # the workflow's declared chains — a chain step row (fork-spawned or
         # emitted) has no compiled NodeDecl; its route resolves from here (the
-        # compiled chain), its body from the registry (D1).
+        # compiled chain), its body from the registry.
         self._chain_steps: dict[str, Chain] = {
             step_key: chain for chain in compiled.chains for step_key in chain.steps
         }
@@ -1763,7 +1763,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
 
     async def _runner_for_flow(self, flow_id: JobId) -> FlowRunner | None:
         """The descendant flow's runner: the root row's stamped workflow
-        name resolves through the compile registry (D1 — the same
+        name resolves through the compile registry (the same
         registry the spawn and the fleet door read). ``None`` = the
         name is unregistered in THIS process (loud, logged; the rows
         keep their work for a driver that carries the definition)."""
@@ -1842,8 +1842,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             body = self._resolve_body(node_key, node)
         except WorkflowRunError as exc:
             # the vanished-node wedge's loud terminal: the body resolves
-            # nowhere (the structural redeploy — the registry-is-truth law,
-            # D1). Before this fix the error escaped drive() raw — the row
+            # nowhere (the structural redeploy — the registry-is-truth law).
+            # Before this fix the error escaped drive() raw — the row
             # stayed ``pending``, the root ``running``, NOTHING surfaced on the
             # run (the eternal zombie). Now the node is claimed (the attempt's
             # ledger row exists — the record's truth) and routed through the
@@ -2602,7 +2602,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # the tail's — below — and returns before the miss finalize reads
         # this).
         result: dict[str, object] | None = None
-        collected: list[object] | None = None  # the join's full pack before the cap (#744)
+        collected: list[object] | None = None  # the join's full pack before the cap
         logical_attempt = attempt
         is_chain_source = node is not None and node.kind == "chain_source"
         if is_chain_source:
@@ -2978,7 +2978,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         except _StartToCloseExceededError:
             # the marker is the machinery's own expiry (the enforcement raised
             # it — a body-raised TimeoutError propagates unchanged and takes
-            # the generic catch below, the #791 split). The attempt burns — a
+            # the generic catch below). The attempt burns — a
             # real execution, the retry per the contract, never a deferral (the
             # deadline-deferral's sibling; the vanilla's own race law mirrored:
             # a body converting the deadline's cancellation to a Snooze loses —
@@ -3013,7 +3013,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             )
             if machinery_timeout is not None:
                 raise machinery_timeout from machinery_timeout.__cause__
-            # THE EMBEDDED CONTROL SIGNAL (R3/A9.3): a grouped/wrapped
+            # THE EMBEDDED CONTROL SIGNAL: a grouped/wrapped
             # deterministic authoring failure keeps its N2 precedence (the
             # ladder's own classification below re-finds it), and otherwise
             # an `EmitBackpressure` leaf carried by an `ExceptionGroup` or
@@ -3081,7 +3081,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # unburned, no failure record), the row re-pends (reclaim-eligible
             # — the cleared-fault re-drive completes the step, via the hit when
             # cached: the body still never runs), and the escape is preserved
-            # (the re-raise — the driver's loop counts it, the F2-2 arm).
+            # (the re-raise — the driver's loop counts it).
             # Anything else re-raises unchanged (the loud escape).
             if exit_result is not None:
                 exit_final = await self._finalize_exit(
@@ -3286,7 +3286,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         return None
 
     def _resolve_body(self, node_key: str, node: Any) -> Any:
-        """D1: the body resolves from the REGISTERED DEFINITION when an
+        """The body resolves from the REGISTERED DEFINITION when an
         entry exists, never from a per-call map (the double-dispatch
         guard). A compiled node with no registered entry uses its declared
         body for a direct compiled run. A node that declares no body (the
@@ -3480,12 +3480,12 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         reason: str | None = None,
         principal: Any = None,
     ) -> int:
-        """P3 rule 4's cancel: one transaction per run — the flow
+        """The cancel: one transaction per run — the flow
         flip is the linearization point; every non-terminal node + held
         signal resolves in the same snapshot; running children take the
         existing two-phase cooperative cancel; terminal rows untouched;
         IDEMPOTENT (cancel twice = one cancel — a terminal root updates
-        nothing). the AUDIT (G4): "who cancelled this" is a ROW, not a
+        nothing). Auditability: "who cancelled this" is a ROW, not a
         log line.
 
         the CASCADE IS the ROWS' own (the same walk
@@ -3537,7 +3537,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         fork reads in place of the capped envelope."""
         fork: ForkSpec | None = None
         if node is not None and node.map_item is not None:
-            # the fork covers every item the join packed, never the capped row's prefix (#744)
+            # the fork covers every item the join packed, never the capped row's prefix
             fork_source: dict[str, object] | None = (
                 {"value": collected} if collected is not None else result
             )
@@ -3821,8 +3821,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         one per list element — fresh jobs, per-item ledger identity) +
         the join whose consumers are the wiring's downstream nodes (the
         outbox carries the consumer bindings — the cascade
-        fix), except a nested map's join, which its own fork writes
-        (#745). A body return that is not a list forks ZERO children (the
+        fix), except a nested map's join, which its own fork writes.
+        A body return that is not a list forks ZERO children (the
         map over nothing — the join fires empty, the collect states it).
         The typed route's sibling (``_route_fork``) refuses that shape
         instead: its arm set is a TOTALITY CONTRACT over the source's
@@ -3920,7 +3920,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             )
             for downstream in sorted(self.compiled.nodes)
             if join_key in self.compiled.nodes[downstream].parents
-            # a map on this join: its join is the nested fork's own row (#745)
+            # a map on this join: its join is the nested fork's own row
             and not self.compiled.nodes[downstream].is_fork_spawned_join
         )
         return ForkSpec(
@@ -3998,18 +3998,18 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         sibling): the source's body returned the elements' LIST; each
         element's RUNTIME type tag picks its arm and the fork stamps the
         child's own derived step key (``<source>.item:<type-tag>`` — the
-        row NAMES its arm), the arm's placement (R4: the per-arm
+        row NAMES its arm), the arm's placement (the per-arm
         actor/queue), and the element's jsonb under the item key (the
-        arm body's declared param type is the decode's target — R3).
+        arm body's declared param type is the decode's target).
 
         The join's consumers are the wiring's downstream nodes (the outbox
         carries the consumer bindings — the cascade fix), EXCEPT a nested
-        map's join, which its own fork writes (#745): naming it here would
+        map's join, which its own fork writes: naming it here would
         put a binding for the nested join on the outer join's fire, and the
         drain would mint a second row for one step key. ``_map_fork``'s
         comprehension carries the same exclusion — change both or neither.
 
-        LOUD DOOR (R1 — the skip-silent shape is DEAD): a body return
+        Fail-closed totality (never silently skip): a body return
         that is NOT a list, or an element whose type has no arm, raises
         :class:`RouterNotTotal` before any row is written — the
         deterministic ladder terminal-fails the source on attempt 1 with
@@ -4120,7 +4120,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             )
             for downstream in sorted(self.compiled.nodes)
             if join_key in self.compiled.nodes[downstream].parents
-            # a map on this join: its join is the nested fork's own row (#745)
+            # a map on this join: its join is the nested fork's own row
             and not self.compiled.nodes[downstream].is_fork_spawned_join
         )
         children: list[ChildSpec] = []

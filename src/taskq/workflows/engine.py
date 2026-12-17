@@ -10,7 +10,7 @@ reference this name and no other): a joined node waits as
 unclaimable. When the counter hits 0 the row becomes claimable by the
 claim predicate — no status write.
 
-FINALIZE = TWO TRANSACTIONS (P1 FINAL, verbatim):
+THE FINALIZE = TWO TRANSACTIONS, verbatim:
 * **tx1** — the result write, carrying the TERMINAL-MARK FENCE
   (``status='running' and locked_by_worker=… and attempt=… and
   claim_epoch=…`` — the attempt is the fencing token, the attempt-fencing law). A row
@@ -30,12 +30,10 @@ FINALIZE = TWO TRANSACTIONS (P1 FINAL, verbatim):
   … RETURNING`` over the edge ledger, with the flow-status EXISTS leg
   inside the statement; rows hitting 0 → the guarded fire
   (``INSERT into wf_join_fire … ON CONFLICT DO NOTHING RETURNING``) → only
-  the guard winner (a row actually returned) runs the reducer body (inside
-  tx2 — the exactly-once boundary is the body's boundary; a raising
-  reducer rolls tx2 back and the body RE-RUNS on re-fire: at-least-once
-  body execution) and writes the outbox rows (one per declared consumer).
-  The ``wf_join_fire`` UNIQUE prevents double FIRES; the rowcount gate
-  prevents PREMATURE ones.
+  the guard winner (a row actually returned) writes its outbox rows (one per
+  declared consumer). The fired row is the claim that executes its step body;
+  tx2 never runs user code. The ``wf_join_fire`` UNIQUE prevents double
+  FIRES; the rowcount gate prevents PREMATURE ones.
 
 Derived values are written only by the statement that
 derives them. No carried snapshots; status transitions CAS-only; the
@@ -53,15 +51,15 @@ transaction: the nested map's reduce node finalizes through the same tx2
 decrement — its edges point at the grandparent's join. Nested maps, hence
 sequencing, hence a depth-N DAG, stay expressible.
 
-P3's rules this engine ships: rule 1's held-row inertness invariant (a
+The engine's invariants: the held-row inertness invariant (a
 held row — ``scheduled_at`` in the future, the signal deadline — is
-invisible to every arm; the budget arm itself is the loop's); rule 2's ledger
+invisible to every sweep arm; the budget arm itself is the loop's); the ledger
 discipline (the attempt increments at claim, the only grant of work);
-rule 4's THREE cancel legs (the fire guard's flow-status leg + the
-dispatch fence in the claim + the finalize fence); rule 5 (decrement +
-fire = one transaction, tx2); rule 6 (the finalize CAS IS the shape guard
-— no read-based second guard); rule 7 (ladder retries emit no terminal —
-the decrement happens only at exhaustion).
+the THREE cancel legs (the fire guard's flow-status leg + the
+dispatch fence in the claim + the finalize fence); decrement + fire =
+one transaction (tx2); the finalize CAS IS the shape guard — no
+read-based second guard; ladder retries emit no terminal — the
+decrement happens only at exhaustion.
 
 All ids this engine mints go through ``taskq._ids`` (uuid7, time-ordered)
 — never DB-side or random-UUID generation (the TID251 ban; the seam-only
@@ -94,7 +92,6 @@ from taskq.workflows._policy import (
     row_retry_curve,
 )
 from taskq.workflows._progress import MESSAGE_TERMINAL_MAX
-from taskq.workflows._reducers import register_flow_reducers
 from taskq.workflows._sql import (
     BLOCKING_REASON_FAILED_PARENT,
     WorkflowSql,
@@ -621,14 +618,12 @@ async def _fire_and_deliver(
     join_id: JobId,
     fire_id: JobId,
     fired_by: str,
-    reducers: dict[str, Callable[[], Awaitable[None]]] | None,
 ) -> FiredJoin | None:
     """One guarded fire + its delivery: the fire statement (the rowcount
     gate, the join-wait status, the flow-status EXISTS leg, the UNIQUE's
-    exactly-once) → the winner → the reducer body inside the caller's tx2
-    → one outbox row per declared consumer. ``None`` = the guard refused
-    (another writer fired first, or the flow died): no outbox row, no body
-    — the PK/legs did their job."""
+    exactly-once) → the winner → one outbox row per declared consumer.
+    ``None`` = the guard refused (another writer fired first, or the flow
+    died): no outbox row, no fire — the PK/legs did their job."""
     winner = await conn.fetchrow(wsql.fire, join_id, flow_id, fire_id, fired_by)
     if winner is None:
         return None
@@ -637,15 +632,6 @@ async def _fire_and_deliver(
         step_key=winner["step_key"],
         consumers=_consumer_bindings(winner["consumers"]),
     )
-    if reducers is not None:
-        body = reducers.get(winner["step_key"])
-        if body is not None:
-            # The exactly-once boundary is the fire's boundary, never the
-            # body's: a raising reducer rolls tx2 back (the decrement, the
-            # fire row and the outbox rows all roll back), the re-derivation
-            # re-fires, and the body re-runs — at-least-once body execution,
-            # stated.
-            await body()
     if fired.consumers:
         # the consumer rows' trace_id is the join's own trace when it has one,
         # else the fire's id — every consumer of one fire shares one trace
@@ -674,7 +660,6 @@ async def _run_tx2(
     *,
     flow_id: JobId,
     parent_id: JobId,
-    reducers: dict[str, Callable[[], Awaitable[None]]] | None,
     outcome: Literal["succeeded", "failed", "cancelled", "crashed", "abandoned"] = "succeeded",
     step_key: str | None = None,
     map_index: int | None = None,
@@ -689,8 +674,8 @@ async def _run_tx2(
 ) -> tuple[tuple[DecrementHit, ...], tuple[FiredJoin, ...]]:
     """tx2 in one transaction: the guarded decrement (the edge ledger, the
     flow-status leg, ``deps_pending > 0``); rows hitting 0 → the guarded
-    fire; the winner's reducer body runs inside tx2; the outbox rows ride
-    the same tx.
+    fire → the outbox rows, all in the same tx. No user code runs here: the
+    fired row is the claim that executes its step body.
 
     the FAILED-PARENT PROPAGATION, keyed on the OUTCOME (the
     composition invariant: ladder retries emit no terminal, so tx2 sees a
@@ -770,7 +755,6 @@ async def _run_tx2(
                 join_id=hit.join_job_id,
                 fire_id=JobId(new_uuid()),
                 fired_by="finalize",
-                reducers=reducers,
             )
             if result is not None:
                 fired.append(result)
@@ -1057,7 +1041,6 @@ async def finalize_node(
     error_message: str | None = None,
     error_traceback: str | None = None,
     fork: ForkSpec | None = None,
-    reducers: dict[str, Callable[[], Awaitable[None]]] | None = None,
     capture_policy: str = "errors-only",
     capture_max_bytes: int = 8 * 1024,
     redact: Callable[[str], str] | _Unset | None = _UNSET,
@@ -1128,17 +1111,6 @@ async def finalize_node(
         return FinalizeResult(applied=False, attempt=None)
 
     assert_valid_transition("running", outcome, job_id)
-
-    # the finalize's reducers are resolvable outside this call's stack — the
-    # sweep's healing pass runs the fired join's body from the registered
-    # definition (the flow root's stamped workflow name resolves it in any
-    # process — the durable leg), falling through to this process's cache (the
-    # memo below) only for a flow the registry cannot resolve (see
-    # workflows/_reducers.py). Registered before tx1: a fenced-out finalize
-    # registers nothing harmful (the cache keys by join step key; a body that
-    # never fires is never run).
-    if reducers:
-        register_flow_reducers(flow_id, reducers)
 
     # Failure IO-capture rides tx1 (a row already being updated); the success
     # path writes nothing extra ("all" is reserved and does not capture on
@@ -1233,7 +1205,6 @@ async def finalize_node(
                 wsql,
                 flow_id=flow_id,
                 parent_id=job_id,
-                reducers=reducers,
                 outcome=committed_outcome,
                 step_key=step_key,
                 map_index=map_index,

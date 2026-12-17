@@ -1,8 +1,8 @@
 """In-process workflow engine unit tests: seam-only UUID generation, redact-before-persist, canonical and exact persisted hashes, deadlock-retry budget, and body-from-definition resolution.
 
 All tests in this module run hermetically in-process without Postgres; the
-shared seed helpers and fixtures live in ``tests/_wf_fixtures.py`` and the
-red-output sink flushes to ``.measurements/pin-reds.json``.
+shared seed helpers and fixtures live in ``tests/_wf_fixtures.py`` and rejected
+variants leave run-scoped scratch captures for diagnosis.
 """
 
 # Why: every f-string SQL below interpolates only the module fixture's own throwaway schema identifier (validated against _IDENT_RE) or renders the engine's own named constants with a named mutation; all values are $n-bound.
@@ -16,6 +16,7 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 from decimal import Decimal
 from enum import StrEnum
+from pathlib import Path
 from typing import Any
 from uuid import UUID
 
@@ -30,7 +31,28 @@ from taskq.workflows.engine import (
     DeadlockRetriesExhaustedError,
     _deadlock_retry,  # pyright: ignore[reportPrivateUsage]  # Why: the pin drives the retry helper directly; it is the module-private seam by design (the public entry is finalize_node).
 )
-from tests._wf_fixtures import RedLog
+from tests._wf_fixtures import REDLOG_CAPTURES_DIR_ENV, RedLog
+
+
+def test_redlog_persists_scratch_capture_payload(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Rejected variants retain their diagnostic payload in a run-scoped capture."""
+    monkeypatch.setenv(REDLOG_CAPTURES_DIR_ENV, str(tmp_path))
+    log = RedLog()
+    observed = {"derived": ["blocked"], "unmapped": ["blocked"]}
+
+    log.red("taxonomy/drift", "missing root mapping", observed)
+
+    captures = list(tmp_path.glob("*/*.json"))
+    assert len(captures) == 1
+    capture = captures[0]
+    payload = json.loads(capture.read_text())
+    assert payload["pin"] == "taxonomy/drift"
+    assert payload["mutation"] == "missing root mapping"
+    assert payload["observed"] == observed
+    assert payload["run"] == capture.parent.name
+
 
 # ── Pin 11: redact-before-persist (the canary never lands) ──────────────
 
@@ -40,8 +62,8 @@ def test_pin_11_redact_before_persist(
 ) -> None:
     """A canary in the fixture payload, the ``redact=fn`` hook configured,
     the node fails → the capture row must contain no canary. The hook
-    composes after the chain (chain → hook, unconditional). the NEGATIVE
-    ARM (TORS-REV-0.16 §G1): the hook never receives the raw canary on its
+    composes after the chain (chain → hook, unconditional). Negative
+    invariant: the hook never receives the raw canary on its
     own input, and an identity hook preserves the chain's masks on the
     persisted capture. The hook's own return value persists, so a hook must
     not reintroduce sensitive text from elsewhere. the RED is a real
@@ -229,7 +251,7 @@ def test_code_version_and_cache_address_exact_digests() -> None:
     assert cache_address(code_version, [rehydrated_model]) == expected_model_cache
 
 
-# ── Pin 16: body-from-definition (D1) ───────────────────────────────────
+# ── Pin 16: body-from-definition ────────────────────────────────────────
 
 
 def test_pin_16_body_from_definition(
@@ -240,7 +262,7 @@ def test_pin_16_body_from_definition(
     definition (the claim-CAS loser runs the defined body, never the
     per-call variant). the RED is a real mutation of the shipped resolver:
     the dispatch's body resolution swapped for a per-call MAP lookup (the
-    D1 hazard) — the loser of the claim CAS runs the WRONG body."""
+    double-dispatch hazard) — the loser of the claim CAS runs the WRONG body."""
     import taskq.workflows.definitions as definitions_module
     from taskq.workflows.definitions import (
         WorkflowDef,
@@ -272,12 +294,12 @@ def test_pin_16_body_from_definition(
     monkeypatch.undo()
     engine_redlog.red(
         "pin16-body-from-definition",
-        "per-call body map (the D1 hazard: the CAS loser runs the wrong body)",
+        "per-call body map (double-dispatch hazard: the CAS loser runs the wrong body)",
         {"loser_body": "MUTATED", "shipped": "the registered definition's body"},
     )
     assert loser_mutated is mutated_body, (
         "the per-call-map mutation must hand the dispatch the WRONG body — "
-        "the red comparator is broken (D1's registry resolution is load-bearing)"
+        "the red comparator is broken (registry resolution is load-bearing)"
     )
 
 

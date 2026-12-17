@@ -1675,9 +1675,10 @@ so scrape every worker, not only the admin.
     and `error_class='CancelledByCancelledParent'`; its retained `join` marker
     is a family marker, not a wait. The same marker lands on the converged
     `__flow__` root, so add `step_key != '__flow__'` to see join rows only.
-  - `body_unavailable`: the join fired but its reducer body resolved nowhere.
-    This is a deployment defect: the workflow definitions are not imported in
-    every worker. Make every worker carry the same definitions.
+  - `body_unavailable`: the join fired but this worker cannot find the
+    workflow's registered definition. This is a deployment defect: the workflow
+    definitions are not imported in every worker. Make every worker carry the
+    same definitions.
 - If a run's rows are blocked but its root is `running` with no live nodes, the
   sweep's maintenance step resolves the root at its next tick. A root still
   running past a tick or two is a sweep health problem; see

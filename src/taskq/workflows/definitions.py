@@ -1,4 +1,4 @@
-"""The registered-definition registry (D1 — dispatch resolves bodies
+"""The registered-definition registry (dispatch resolves bodies
 from the REGISTERED definition).
 
 Fleet dispatch resolves bodies from the REGISTERED definition; a direct
@@ -72,15 +72,15 @@ class WorkflowDef:
     redact: Callable[[str], str] | None = None
     #: The loop nodes' declared ``on_exhausted`` policies, keyed by loop
     #: key: the sweep's arm reads the policy from
-    #: the registered definition (D1) — a hand-crafted loop row carries
+    #: the registered definition — a hand-crafted loop row carries
     #: no policy face, and the node row's metadata is the counter's
     #: cache, never the declaration's source.
     loop_policies: dict[str, str] = field(default_factory=dict[str, str])
     #: The maps' declared read-side aggregates, keyed by
     #: the source step key (the children's parent — the read surfaces
     #: resolve by the parent row's own step key), resolved durably at
-    #: read time (the flow root's stamped workflow name → this
-    #: registry), the same doctrine the fired join's body uses.
+    #: read time from the flow root's stamped workflow name through this
+    #: registry.
     aggregates: dict[str, AggregateFn] = field(default_factory=lambda: dict[str, AggregateFn]())
 
     def __post_init__(self) -> None:
@@ -134,11 +134,11 @@ class WorkflowRegistry:
         except KeyError:
             raise KeyError(
                 f"workflow {name!r} is not registered — dispatch resolves bodies "
-                "from the registered definition only (D1)"
+                "from the registered definition only"
             ) from None
 
     def body(self, name: str, step_key: str) -> StepBody:
-        """Resolve one step body from the registered definition (D1)."""
+        """Resolve one step body from the registered definition."""
         definition = self.get(name)
         try:
             return definition.bodies[step_key]
@@ -162,7 +162,7 @@ def get_registry() -> WorkflowRegistry:
 
 def resolve_step_body(name: str, step_key: str) -> StepBody:
     """Resolve one step body from the DEFAULT registry (the dispatch path's
-    entry — per-call body maps must not exist in the public API, D1)."""
+    entry — per-call body maps must not exist in the public API)."""
     return _default_registry.body(name, step_key)
 
 
@@ -263,7 +263,7 @@ def validate_fork(fork: ForkSpec) -> None:
 
 #: The declared maximum fan-in per JOIN (the operational bound): the
 #: join's re-derive cost scales with the edge-ledger row count per join,
-#: and the measured curve's honest reading (P1's three points — 200 →
+#: and the measured curve's honest reading (three points — 200 →
 #: 14.9 ms, 1000 → 23.8 ms, 5000 → 39.3 ms — are not one line: the 1000
 #: point is the outlier; the endpoint fit ~5.1 µs/edge + ~14 ms base) is
 #: that the base term dominates — no fan-in meets a 5 ms-class budget at

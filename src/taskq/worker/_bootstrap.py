@@ -527,7 +527,7 @@ def _slot_pool_factory(
     # The slot pool is dialed from the direct DSN (a per-actor transaction
     # cannot survive a transaction-mode pooler), so its floor follows the
     # static-DSN answer; a provider-backed slot pool re-authenticates on
-    # every replacement, so 'auto' keeps its floor at 0 (#1323).
+    # every replacement, so 'auto' keeps its floor at 0.
     slot_floor = resolve_pool_min_size(
         settings.pool_min_size, provider_backed=pg_credential_provider is not None
     )
@@ -2907,7 +2907,7 @@ async def _main(
         # keeps the import law (a worker that never installed taskq[flows] pays
         # nothing, and is not capable — the fence never hands it a workflow
         # row). The projection runs here too (compiling every imported app's
-        # workflows): its side effect is the D1 definition registry's
+        # workflows): its side effect is the definition registry's
         # population in this process — the dispatch intercept's body resolution
         # answers from it. A cohort conflict (one actor name, two queues)
         # refuses the boot — the drift-guard precedent, the fix named in the
@@ -3010,7 +3010,7 @@ async def _main(
 
         structlog.contextvars.bind_contextvars(worker_id=str(worker_id))
 
-        # Boot-failure deregistration backstop (the dramatiq #441 shape):
+        # Boot-failure deregistration backstop:
         # from here until the TaskGroup's finally takes over, any raise
         # (an actor-config drift refusal, the queues.max_concurrent
         # missing-column refusal, a queue-cap sync failure, a cron

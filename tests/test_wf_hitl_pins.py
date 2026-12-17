@@ -2,8 +2,8 @@
 the cancel cascade, the reply handle.
 
 Each pin asserts the shipped behavior and names the rejected variant in
-its body; where the variant is a guard-flip, the mutation's red is
-captured to ``.measurements/t10-pin-reds.json``.
+its body; where the variant is a guard-flip, the mutation leaves a run-scoped
+scratch capture for diagnosis.
 """
 
 from __future__ import annotations
@@ -73,7 +73,7 @@ async def _held_flow(
     redact: Callable[[str], str] | None = None,
 ) -> tuple[JobId, FlowRunner, JobId]:
     """A flow whose single node HOLDS: created, driven to the hold.
-    ``name`` is UNIQUE PER TEST — the registry is exact (D1): a second
+    ``name`` is UNIQUE PER TEST — the workflow registry is exact: a second
     registration with a DIFFERING body map is the refused shadow.
     ``gates`` is the node's DECLARED gate seat (E14's law — the wait the
     body makes is the declaration's subject; the default declares the
@@ -114,7 +114,7 @@ async def _stored_hold_payload(conn: asyncpg.Connection, schema: str, flow_id: J
 async def test_late_deliver_after_cancel_is_refused_no_zombie_wake(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, hitl_redlog: Any
 ) -> None:
-    """Pin 1 (P3 2b): a deliver against a CANCELLED signal returns the
+    """Pin 1: a deliver against a CANCELLED signal returns the
     typed refusal — no zombie wake, no resume event. The deliver CAS
     requires the unresolved-signal + held-representation predicate."""
 
@@ -918,7 +918,7 @@ async def test_pubsub_knock_is_a_pointer_and_the_consumer_converges(
 async def test_signal_timeout_fires_on_db_clock(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:
-    """Pin 13 (G6): the expiry arm compares PG's clock — the expired
+    """Pin 13: the expiry arm compares PG's clock — the expired
     hold → the DEFINED 'abandoned' state; and the TYPED TIMEOUT FACE IS
     REAL (the vacuous-audit's fix — the shipped pin's docstring claimed
     the face it never exercised). the EXPIRY'S AMENDMENT: the face is a VALUE —
@@ -990,7 +990,7 @@ async def test_signal_timeout_fires_on_db_clock(
 async def test_cancel_workflow_one_transaction_idempotent(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:
-    """P3 rule 4 through the public API: the flip is the linearization;
+    """Workflow cancel through the public API: the flip is the linearization;
     the held signals → cancelled; IDEMPOTENT (cancel twice = one
     cancel); the audit row is a ROW (the principal + the reason)."""
 
@@ -1943,7 +1943,7 @@ async def test_the_deliberate_rewait_after_a_timeout_mints_a_new_hold(
 async def test_the_mixed_attempt_retry_replays_each_site_its_own_row(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:
-    """THE ANSWER THEFT (the red team's exact scenario): the FIRST wait
+    """Answer-isolation regression: the FIRST wait
     call's hold expires (the body matches ``Expired`` and continues),
     the SECOND call mints and the operator answers it, then the retry
     re-executes from the top. The unfiltered delivered queue let the

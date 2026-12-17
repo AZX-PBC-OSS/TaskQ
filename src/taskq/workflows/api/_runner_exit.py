@@ -432,7 +432,7 @@ async def cancel_workflow_run(
     principal: Any = None,
     acquire_timeout: float | None = None,
 ) -> int:
-    """P3 rule 4's cancel: the flow flip is the linearization
+    """The cancel: the flow flip is the linearization
     point; every non-terminal node + held signal resolves in the same
     snapshot; the CASCADE walks the children ITERATIVELY (the worklist
     — depth 1200 cancels clean, no RecursionError) from the
@@ -440,7 +440,7 @@ async def cancel_workflow_run(
     the crash-safe direction is the law, the receipts the accelerator).
     Running children take the existing two-phase cooperative cancel;
     terminal rows untouched; IDEMPOTENT (cancel twice = one cancel — a
-    terminal root updates nothing). the AUDIT (G4): "who cancelled
+    terminal root updates nothing). Auditability: "who cancelled
     this" is a ROW, not a log line.
 
     ``acquire_timeout`` bounds each pool checkout the cancel and its cascade

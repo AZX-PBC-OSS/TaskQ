@@ -3,12 +3,12 @@ contract, driven against a live Postgres through the REAL engine.
 
 Method: every pin's rejected variant is made to manifest its dragon (the
 double-run, the two-transaction claim, the replay that launches a second
-run), the red output recorded to ``.measurements/ledger-pin-reds.json``,
-the shipped shape green. The contract the pins state: EXACTLY-once for
+run) and leaves a run-scoped scratch capture; the shipped shape stays green.
+The contract the pins state: EXACTLY-once for
 DB-local effects (the ledger claim + the ON CONFLICT path), AT-LEAST-once
-for external effects with the ledger dedup — join/reducer bodies covered
-by the same boundary (a raising reducer rolls tx2 back and the body
-RE-RUNS on re-fire).
+for external effects with the ledger dedup. The FIRES themselves are
+exactly-once: the ``wf_join_fire`` UNIQUE makes a re-derived join fire once,
+so the outbox rows that deliver its consumers are written once.
 """
 
 from __future__ import annotations
@@ -219,7 +219,7 @@ async def test_pin_3_concurrent_step_claims_one_winner(
         assert all(c.status == "running" for c in claims)
 
 
-# ── Pin 4: run-key-replay (G2's arbiter is the rememberer) ──────────────
+# ── Pin 4: run-key-replay (the run-key arbiter is the rememberer) ───────
 
 
 @pytest.mark.integration
@@ -235,7 +235,7 @@ async def test_pin_4_run_key_replay_one_run(
     one run row; every caller gets the EXISTING run's id. The '202 + a new
     run' variant (the founding incident's rejected shape) reds."""
     flow = FlowStandIn()
-    key = "nightly:2026-10-07T03:00:00Z"  # the cron-slot key (G3)
+    key = "nightly:2026-10-07T03:00:00Z"  # the cron-slot key
 
     # 10 racing inserts, one key — one run row; every caller gets the same id.
     results = await asyncio.gather(
