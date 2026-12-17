@@ -34,6 +34,29 @@ from . import _SizedPool, _StubPool
 # outlives the real signature stops standing in for anything.
 pytestmark = [pytest.mark.fastapi]
 
+# Generous barrier timeout for in-process ASGI stream setup: healthy runs finish
+# in milliseconds, while a 2-vCPU CI runner under xdist co-tenancy can stall for
+# more than 2s before scheduling two concurrent httpx ASGI tasks.
+_SSE_BARRIER_TIMEOUT_S: float = 10.0
+
+
+async def _drain_stream_tasks(release: asyncio.Event, *tasks: asyncio.Task[Any]) -> None:
+    """Release and settle background stream tasks so failures never leak them."""
+    release.set()
+    pending = [task for task in tasks if not task.done()]
+    if not pending:
+        return
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*pending, return_exceptions=True),
+            timeout=_SSE_BARRIER_TIMEOUT_S,
+        )
+    except TimeoutError:
+        for task in pending:
+            if not task.done():
+                task.cancel()
+        await asyncio.gather(*pending, return_exceptions=True)
+
 
 async def _finite_sse_generator(
     semaphore: asyncio.Semaphore | SlotLease,
@@ -390,18 +413,21 @@ async def test_global_sse_budget_caps_across_topics_and_releases_on_disconnect(
         ) as client:
             t1 = asyncio.create_task(client.get("/sse/queues"))
             t2 = asyncio.create_task(client.get("/sse/jobs"))
-            await asyncio.wait_for(started.wait(), timeout=2.0)
+            try:
+                await asyncio.wait_for(started.wait(), timeout=_SSE_BARRIER_TIMEOUT_S)
 
-            # Third stream on a DIFFERENT topic must fail fast with 503.
-            overflow = await client.get("/sse/workers")
-            assert overflow.status_code == 503
-            assert overflow.headers.get("retry-after") == "2"
+                # Third stream on a DIFFERENT topic must fail fast with 503.
+                overflow = await client.get("/sse/workers")
+                assert overflow.status_code == 503
+                assert overflow.headers.get("retry-after") == "2"
 
-            # Release the two open streams; slots must return cleanly.
-            release_gate.set()
-            r1, r2 = await asyncio.gather(t1, t2)
-            assert r1.status_code == 200
-            assert r2.status_code == 200
+                # Release the two open streams; slots must return cleanly.
+                release_gate.set()
+                r1, r2 = await asyncio.gather(t1, t2)
+                assert r1.status_code == 200
+                assert r2.status_code == 200
+            finally:
+                await _drain_stream_tasks(release_gate, t1, t2)
 
             # Subsequent stream succeeds once slots are released.
             after = await client.get("/sse/history")
@@ -506,25 +532,28 @@ async def test_pool_aware_listen_budget_reserves_capacity_for_page_renders(
         ) as client:
             t1 = asyncio.create_task(client.get("/sse/queues"))
             t2 = asyncio.create_task(client.get("/sse/jobs"))
-            await asyncio.wait_for(two_open.wait(), timeout=2.0)
-            assert otel_mod._sse_listen_cache == {"queues": 1, "jobs": 1}  # pyright: ignore[reportPrivateUsage]  # Why: route-driven proof that admitted streams publish their LISTEN occupancy.
+            try:
+                await asyncio.wait_for(two_open.wait(), timeout=_SSE_BARRIER_TIMEOUT_S)
+                assert otel_mod._sse_listen_cache == {"queues": 1, "jobs": 1}  # pyright: ignore[reportPrivateUsage]  # Why: route-driven proof that admitted streams publish their LISTEN occupancy.
 
-            # Pool max_size=4 reserves 2 slots for page renders: 3rd LISTEN stream 503s.
-            third = await client.get("/sse/workers")
-            assert third.status_code == 503
-            assert third.headers.get("retry-after") == "2"
-            assert rejections == [("admin", "workers", "listen_cap")]
+                # Pool max_size=4 reserves 2 slots for page renders: 3rd LISTEN stream 503s.
+                third = await client.get("/sse/workers")
+                assert third.status_code == 503
+                assert third.headers.get("retry-after") == "2"
+                assert rejections == [("admin", "workers", "listen_cap")]
 
-            # Global SSE semaphore must not have leaked the rejected 3rd permit.
-            global_sem = _sse_limit_mod._semaphore(ADMIN_SSE_BUDGET_KEY, 50)  # pyright: ignore[reportPrivateUsage]
-            assert global_sem._value == 48  # pyright: ignore[reportPrivateUsage]
+                # Global SSE semaphore must not have leaked the rejected 3rd permit.
+                global_sem = _sse_limit_mod._semaphore(ADMIN_SSE_BUDGET_KEY, 50)  # pyright: ignore[reportPrivateUsage]
+                assert global_sem._value == 48  # pyright: ignore[reportPrivateUsage]
 
-            release_gate.set()
-            r1, r2 = await asyncio.gather(t1, t2)
-            assert r1.status_code == 200
-            assert r2.status_code == 200
-            assert global_sem._value == 50  # pyright: ignore[reportPrivateUsage]
-            assert otel_mod._sse_listen_cache == {}  # pyright: ignore[reportPrivateUsage]  # Why: the closed streams must also remove their occupancy series.
+                release_gate.set()
+                r1, r2 = await asyncio.gather(t1, t2)
+                assert r1.status_code == 200
+                assert r2.status_code == 200
+                assert global_sem._value == 50  # pyright: ignore[reportPrivateUsage]
+                assert otel_mod._sse_listen_cache == {}  # pyright: ignore[reportPrivateUsage]  # Why: the closed streams must also remove their occupancy series.
+            finally:
+                await _drain_stream_tasks(release_gate, t1, t2)
 
             # LISTEN slot released cleanly too; new stream succeeds.
             reopened = await client.get("/sse/workers")
@@ -696,10 +725,12 @@ async def test_pre_first_chunk_disconnect_releases_sse_and_listen_slots(
         _open_stream_status(app, "/sse/jobs", hold_until=hold, opened=opened_2)
     )
     try:
-        await asyncio.wait_for(asyncio.gather(opened_1.wait(), opened_2.wait()), timeout=2.0)
+        await asyncio.wait_for(
+            asyncio.gather(opened_1.wait(), opened_2.wait()), timeout=_SSE_BARRIER_TIMEOUT_S
+        )
     finally:
         hold.set()
-        statuses = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=2.0)
+        statuses = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=_SSE_BARRIER_TIMEOUT_S)
     assert statuses == [200, 200], (
         f"pre-first-chunk disconnects leaked SSE or LISTEN capacity: {statuses}"
     )
@@ -735,21 +766,30 @@ async def test_sibling_admin_sse_streams_release_slots_on_pre_first_chunk_abort_
         head_resp = await client.head(f"/api/flow/{run_id}/progress/stream")
         assert head_resp.status_code == 200
 
-    assert await asyncio.wait_for(_open_stream_status(app, "/sse/queues"), timeout=2.0) == 200, (
-        "HEAD on flow_progress_stream leaked global SSE or pool LISTEN capacity"
-    )
+    assert (
+        await asyncio.wait_for(
+            _open_stream_status(app, "/sse/queues"), timeout=_SSE_BARRIER_TIMEOUT_S
+        )
+        == 200
+    ), "HEAD on flow_progress_stream leaked global SSE or pool LISTEN capacity"
 
     # 2. Pre-first-chunk abort on /api/flow/{id}/progress/stream must release both slots.
     await _abort_before_first_chunk(app, f"/api/flow/{run_id}/progress/stream")
-    assert await asyncio.wait_for(_open_stream_status(app, "/sse/queues"), timeout=2.0) == 200, (
-        "pre-first-chunk abort on flow_progress_stream leaked SSE or LISTEN capacity"
-    )
+    assert (
+        await asyncio.wait_for(
+            _open_stream_status(app, "/sse/queues"), timeout=_SSE_BARRIER_TIMEOUT_S
+        )
+        == 200
+    ), "pre-first-chunk abort on flow_progress_stream leaked SSE or LISTEN capacity"
 
     # 3. Pre-first-chunk abort on /api/runs/{id}/stream must release the global SSE slot.
     await _abort_before_first_chunk(app, f"/api/runs/{run_id}/stream")
-    assert await asyncio.wait_for(_open_stream_status(app, "/sse/queues"), timeout=2.0) == 200, (
-        "pre-first-chunk abort on workflow run_stream leaked global SSE capacity"
-    )
+    assert (
+        await asyncio.wait_for(
+            _open_stream_status(app, "/sse/queues"), timeout=_SSE_BARRIER_TIMEOUT_S
+        )
+        == 200
+    ), "pre-first-chunk abort on workflow run_stream leaked global SSE capacity"
 
     # 4. HEAD on the two StreamingResponse endpoints short-circuits the body
     #    (the base class would stream it forever, wedging the permits until
@@ -762,9 +802,12 @@ async def test_sibling_admin_sse_streams_release_slots_on_pre_first_chunk_abort_
         assert head_state_feed.status_code == 200
         head_run_stream = await client.head(f"/api/runs/{run_id}/stream")
         assert head_run_stream.status_code == 200
-    assert await asyncio.wait_for(_open_stream_status(app, "/sse/queues"), timeout=2.0) == 200, (
-        "HEAD on the StreamingResponse endpoints leaked global SSE or pool LISTEN capacity"
-    )
+    assert (
+        await asyncio.wait_for(
+            _open_stream_status(app, "/sse/queues"), timeout=_SSE_BARRIER_TIMEOUT_S
+        )
+        == 200
+    ), "HEAD on the StreamingResponse endpoints leaked global SSE or pool LISTEN capacity"
 
 
 async def test_pool_rotation_preserves_listen_budget_across_live_streams(
@@ -801,7 +844,9 @@ async def test_pool_rotation_preserves_listen_budget_across_live_streams(
         _open_stream_status(app, "/sse/jobs", hold_until=hold, opened=opened_2)
     )
     try:
-        await asyncio.wait_for(asyncio.gather(opened_1.wait(), opened_2.wait()), timeout=2.0)
+        await asyncio.wait_for(
+            asyncio.gather(opened_1.wait(), opened_2.wait()), timeout=_SSE_BARRIER_TIMEOUT_S
+        )
 
         # Rotate the live pool to a replacement with the same max_size (limit=2).
         app.state.taskq_pg_pool = _SizedPool(max_size=4, size=1, idle=1)
@@ -818,11 +863,13 @@ async def test_pool_rotation_preserves_listen_budget_across_live_streams(
             assert overflow.headers.get("retry-after") == "2"
     finally:
         hold.set()
-        statuses = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=2.0)
+        statuses = await asyncio.wait_for(asyncio.gather(t1, t2), timeout=_SSE_BARRIER_TIMEOUT_S)
         assert statuses == [200, 200]
 
     # Once the surviving streams close, the shared LISTEN budget releases cleanly.
-    reopened = await asyncio.wait_for(_open_stream_status(app, "/sse/workers"), timeout=2.0)
+    reopened = await asyncio.wait_for(
+        _open_stream_status(app, "/sse/workers"), timeout=_SSE_BARRIER_TIMEOUT_S
+    )
     assert reopened == 200
 
 
@@ -911,23 +958,26 @@ async def test_a_dedicated_stream_pool_carries_the_admin_listen_budget(
         ) as client:
             t1 = asyncio.create_task(client.get("/sse/queues"))
             t2 = asyncio.create_task(client.get("/sse/jobs"))
-            await asyncio.wait_for(two_open.wait(), timeout=2.0)
+            try:
+                await asyncio.wait_for(two_open.wait(), timeout=_SSE_BARRIER_TIMEOUT_S)
 
-            # The dedicated pool's whole max_size (2) is the LISTEN budget: a
-            # third stream is refused, and the refusal is the LISTEN cap rather
-            # than the saturated primary pool.
-            third = await client.get("/sse/workers")
-            assert third.status_code == 503
-            assert third.headers.get("retry-after") == "2"
+                # The dedicated pool's whole max_size (2) is the LISTEN budget: a
+                # third stream is refused, and the refusal is the LISTEN cap rather
+                # than the saturated primary pool.
+                third = await client.get("/sse/workers")
+                assert third.status_code == 503
+                assert third.headers.get("retry-after") == "2"
 
-            # Page renders keep serving from the saturated primary pool while
-            # the dedicated LISTEN streams are live: the budgets are separate.
-            page = await client.get("/queues")
-            assert page.status_code == 200
+                # Page renders keep serving from the saturated primary pool while
+                # the dedicated LISTEN streams are live: the budgets are separate.
+                page = await client.get("/queues")
+                assert page.status_code == 200
 
-            release.set()
-            r1, r2 = await asyncio.gather(t1, t2)
-            assert (r1.status_code, r2.status_code) == (200, 200)
+                release.set()
+                r1, r2 = await asyncio.gather(t1, t2)
+                assert (r1.status_code, r2.status_code) == (200, 200)
+            finally:
+                await _drain_stream_tasks(release, t1, t2)
 
             # The permits returned: a fresh stream is admitted again.
             reopened = await client.get("/sse/workers")
@@ -981,10 +1031,10 @@ async def test_manual_taskq_stream_pool_wiring_gets_full_listen_budget(
 
         # Switching to the canonical namespaced attribute grants the full max_size (2) budget.
         app.state.taskq_stream_pool = dedicated
+        t1 = asyncio.create_task(client.get("/sse/queues"))
+        t2 = asyncio.create_task(client.get("/sse/jobs"))
         try:
-            t1 = asyncio.create_task(client.get("/sse/queues"))
-            t2 = asyncio.create_task(client.get("/sse/jobs"))
-            await asyncio.wait_for(two_open.wait(), timeout=2.0)
+            await asyncio.wait_for(two_open.wait(), timeout=_SSE_BARRIER_TIMEOUT_S)
 
             third = await client.get("/sse/workers")
             assert third.status_code == 503
@@ -994,7 +1044,7 @@ async def test_manual_taskq_stream_pool_wiring_gets_full_listen_budget(
             r1, r2 = await asyncio.gather(t1, t2)
             assert (r1.status_code, r2.status_code) == (200, 200)
         finally:
-            release.set()
+            await _drain_stream_tasks(release, t1, t2)
 
 
 async def test_the_admin_state_feed_connects_its_listen_transport_to_the_live_stream_pool(
