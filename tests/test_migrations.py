@@ -530,8 +530,9 @@ async def test_queues_has_paused_at_column(
     assert col["data_type"] == "timestamp with time zone"
     assert col["is_nullable"] == "YES"
     assert col["column_default"] is None, (
-        "a column default would rewrite the table on ADD COLUMN and would "
-        "make a fresh queue look paused; NULL is the running state"
+        "a column default would make a fresh queue look paused; NULL is the "
+        "running state, and the metadata-only ADD COLUMN needs no stored "
+        "missing value"
     )
 
 
@@ -658,6 +659,215 @@ async def test_draining_migration_does_not_backfill_existing_reservation_slots(
     assert attribute["atthasmissing"] is True and attribute["missing"] == "{f}", (
         "the default must live in the catalog as the constant false, not be stamped into every row"
     )
+
+
+# ── Actor-declared defaults (01.00.58_01) ─────────────────────────────
+
+
+async def test_actor_config_has_nullable_actor_defaults_columns(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """``01.00.58_01`` adds ``default_priority smallint`` and ``actor_tags
+    text[]`` to ``actor_config``, both nullable with no column default.
+
+    The absent default is the contract, not a detail: NULL is the unsynced
+    state every row written before this migration reads, and a stored default
+    would make those rows read as if their actor had declared one.
+    """
+    await migrate_mod.apply_pending(pg_conn, schema=settings.schema_name)
+
+    rows = await pg_conn.fetch(
+        "SELECT column_name, data_type, is_nullable, column_default "
+        "FROM information_schema.columns "
+        "WHERE table_schema = $1 AND table_name = 'actor_config' "
+        "AND column_name = ANY($2::text[])",
+        settings.schema_name,
+        ["default_priority", "actor_tags"],
+    )
+    columns = {row["column_name"]: row for row in rows}
+    assert set(columns) == {"default_priority", "actor_tags"}, columns
+    assert columns["default_priority"]["data_type"] == "smallint"
+    assert columns["actor_tags"]["data_type"] == "ARRAY"
+    for name, column in columns.items():
+        assert column["is_nullable"] == "YES", name
+        assert column["column_default"] is None, (
+            f"{name} must have no column default: NULL is the unsynced state, "
+            "and a default would make every pre-existing actor row read as "
+            "authoritatively declared"
+        )
+
+
+async def test_actor_config_preserves_authoritative_zero_default_priority(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """An explicit zero priority is authoritative, not the unsynced NULL state."""
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema)
+
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue, default_priority)'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        " VALUES ($1, 'default', 0)",
+        "zero_priority_actor",
+    )
+
+    stored = await pg_conn.fetchval(
+        f'SELECT default_priority FROM "{schema}".actor_config WHERE actor = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "zero_priority_actor",
+    )
+    assert stored == 0
+
+
+async def test_actor_defaults_upgrade_leaves_existing_rows_unsynced(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """Upgrading a populated ``01.00.57`` schema adds both columns in the
+    catalog alone: an actor row written before the upgrade reads NULL for
+    both, and keeps its row version and the table's storage identity.
+    """
+    schema = settings.schema_name
+    actor_name = "pre_upgrade_actor"
+    await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.57_01")
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue, max_concurrent)'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        " VALUES ($1, 'default', 4)",
+        actor_name,
+    )
+    before = await pg_conn.fetchrow(
+        f'SELECT ctid::text AS ctid FROM "{schema}".actor_config WHERE actor = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        actor_name,
+    )
+    assert before is not None
+    relfilenode_before = await pg_conn.fetchval(
+        "SELECT c.relfilenode FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1 AND c.relname = 'actor_config'",
+        schema,
+    )
+    assert relfilenode_before is not None
+
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema, target="01.00.58_01")
+
+    assert [migration.key for migration in applied] == ["01.00.58_01:pre"]
+    after = await pg_conn.fetchrow(
+        f'SELECT ctid::text AS ctid, default_priority, actor_tags FROM "{schema}".actor_config'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        " WHERE actor = $1",
+        actor_name,
+    )
+    assert after is not None
+    assert after["default_priority"] is None
+    assert after["actor_tags"] is None
+    assert after["ctid"] == before["ctid"], (
+        "the upgrade rewrote an existing actor row; a nullable ADD COLUMN with "
+        "no default must leave row versions untouched"
+    )
+    relfilenode_after = await pg_conn.fetchval(
+        "SELECT c.relfilenode FROM pg_class c "
+        "JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "WHERE n.nspname = $1 AND c.relname = 'actor_config'",
+        schema,
+    )
+    assert relfilenode_after == relfilenode_before, (
+        "the table's storage identity changed: the migration rewrote rows "
+        "rather than adding the columns in the catalog"
+    )
+
+
+@pytest.mark.parametrize(
+    ("actor_tags", "expected"),
+    [
+        pytest.param(None, None, id="unsynced"),
+        pytest.param([], [], id="empty"),
+        pytest.param(["a", "b"], ["a", "b"], id="one_dimensional"),
+    ],
+)
+async def test_actor_config_accepts_supported_actor_tags_shapes(
+    pg_conn: asyncpg.Connection,
+    settings: TaskQSettings,
+    actor_tags: list[str] | None,
+    expected: list[str] | None,
+) -> None:
+    """NULL (unsynced), an empty tag list (authoritatively none), and a plain
+    1D list (the stored defaults) all round-trip through the constraint."""
+    schema = settings.schema_name
+    actor_name = "shape_actor"
+    await migrate_mod.apply_pending(pg_conn, schema=schema)
+
+    await pg_conn.execute(
+        f'INSERT INTO "{schema}".actor_config (actor, queue, actor_tags)'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        " VALUES ($1, 'default', $2)",
+        actor_name,
+        actor_tags,
+    )
+
+    stored = await pg_conn.fetchval(
+        f'SELECT actor_tags FROM "{schema}".actor_config WHERE actor = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        actor_name,
+    )
+    assert (None if stored is None else list(stored)) == expected
+
+
+@pytest.mark.parametrize(
+    "actor_tags",
+    [
+        pytest.param([["a"], ["b"]], id="two_dimensional"),
+        pytest.param(["a", None], id="sql_null_element"),
+    ],
+)
+async def test_actor_config_rejects_malformed_actor_tags_shapes(
+    pg_conn: asyncpg.Connection,
+    settings: TaskQSettings,
+    actor_tags: list[object],
+) -> None:
+    """A multidimensional array or an array holding SQL NULL would reach Python
+    as the wrong shape (nested lists, or ``None`` inside a ``tuple[str, ...]``), so
+    the storage boundary refuses both rather than letting a reader discover
+    them."""
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema)
+
+    with pytest.raises(asyncpg.exceptions.CheckViolationError):
+        await pg_conn.execute(
+            f'INSERT INTO "{schema}".actor_config (actor, queue, actor_tags)'  # noqa: S608  # Why: schema is a fixture-provided identifier.
+            " VALUES ($1, 'default', $2)",
+            "malformed_shape_actor",
+            actor_tags,
+        )
+
+
+async def test_actor_defaults_migration_reapplies_over_its_own_result(
+    pg_conn: asyncpg.Connection, settings: TaskQSettings
+) -> None:
+    """A re-apply with no ledger row for the file must converge, not fail.
+
+    ``taskq migrate up`` is the documented heal: the next run re-executes a
+    file the ledger does not record, so a schema whose DDL already landed (a
+    hand-applied column, a ledger row removed during recovery) must come out
+    unchanged. The guarded ``ADD CONSTRAINT`` has to skip, and ``VALIDATE``
+    has to accept a constraint it already validated.
+    """
+    schema = settings.schema_name
+    await migrate_mod.apply_pending(pg_conn, schema=schema)
+    await pg_conn.execute(
+        f'DELETE FROM "{schema}".schema_migrations WHERE version = $1',  # noqa: S608  # Why: schema is a fixture-provided identifier.
+        "01.00.58_01:pre",
+    )
+
+    applied = await migrate_mod.apply_pending(pg_conn, schema=schema)
+
+    assert [migration.key for migration in applied] == ["01.00.58_01:pre"]
+    constraints = await pg_conn.fetch(
+        "SELECT c.conname, c.convalidated FROM pg_constraint c "
+        "JOIN pg_class t ON t.oid = c.conrelid "
+        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "WHERE n.nspname = $1 AND t.relname = 'actor_config' "
+        "AND c.conname = 'actor_config_actor_tags_1d_no_nulls'",
+        schema,
+    )
+    assert len(constraints) == 1, (
+        f"the re-apply landed {len(constraints)} copies of the constraint; the "
+        "ADD CONSTRAINT guard must skip what already exists"
+    )
+    assert constraints[0]["convalidated"] is True
 
 
 # ── The fence-probe index migration's ops NOTE escape hatch ────────────

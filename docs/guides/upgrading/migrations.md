@@ -1292,6 +1292,81 @@ Revert:
 DROP INDEX CONCURRENTLY IF EXISTS "{schema}".batches_completed_at_idx;
 ```
 
+### Actor-declared defaults (01.00.58)
+
+`01.00.58_01_pre_actor_defaults.sql` adds two nullable columns to
+`actor_config`: `default_priority smallint` and `actor_tags text[]`. Neither
+carries a column default. Both are nullable because `NULL` is a state, not a
+missing value: it means the actor's defaults have not been synced yet, and it is
+deliberately distinct from an authoritative `default_priority` of `0` or an
+empty `actor_tags` array. Every row written before this migration reads `NULL`
+for both.
+
+A nullable `ADD COLUMN` with no default is metadata-only: PostgreSQL extends the
+catalog and rewrites no rows, so the cost does not scale with the table. The
+`ALTER TABLE` still takes `ACCESS EXCLUSIVE` on `actor_config`; because the file
+is transactional, the lock is held until commit, including the constraint
+validation below. `actor_config` holds one row per declared actor rather than job
+volume, so the scan is short, but dispatch reads of actor caps queue behind the
+commit. `ddl_lock_timeout`, 30 seconds by default, bounds the wait to acquire the
+lock and fails the migration loudly with nothing applied; the abort does not
+retry itself, so find the holder in `pg_stat_activity` and `pg_locks`, end it or
+wait, then re-run `taskq migrate up`, or raise the wait with
+`--ddl-lock-timeout`.
+
+The file also adds one structural constraint, `actor_config_actor_tags_1d_no_nulls`,
+as `NOT VALID` and then validates it, so it guards new writes immediately and
+proves the existing rows in the same apply. It pins the storage shape the readers
+depend on: `actor_tags` is either `NULL` or a one-dimensional array whose
+elements are never SQL `NULL`. An empty array is accepted, and
+`default_priority` needs no check because `smallint` already refuses anything
+outside its own range. Tag grammar — length and character rules — is the
+application's concern and is deliberately not duplicated in SQL. A malformed
+array is refused by the database rather than surfacing later in application code
+as a nested list or a null element.
+
+Rolling deploy: apply `pre` before rolling. The previous release never names
+either column, and both are nullable, so its writes land as `NULL` exactly like a
+pre-migration row and a mixed fleet keeps working. The release that ships this
+file reads and writes both columns.
+
+Verify the columns:
+
+```sql
+SELECT column_name, data_type, is_nullable, column_default
+FROM information_schema.columns
+WHERE table_schema = '{schema}'
+  AND table_name = 'actor_config'
+  AND column_name IN ('default_priority', 'actor_tags')
+ORDER BY column_name;
+```
+
+Both rows must report `is_nullable = YES` and a null `column_default`. Then
+verify the constraint:
+
+```sql
+SELECT c.conname, c.convalidated, pg_get_constraintdef(c.oid) AS definition
+FROM pg_constraint c
+JOIN pg_class t ON t.oid = c.conrelid
+JOIN pg_namespace n ON n.oid = t.relnamespace
+WHERE n.nspname = '{schema}'
+  AND t.relname = 'actor_config'
+  AND c.conname = 'actor_config_actor_tags_1d_no_nulls';
+```
+
+It must be present with `convalidated = true`.
+
+Revert (forward-only: restoring from backup is the only supported path once the
+columns are in use):
+
+```sql
+ALTER TABLE "{schema}".actor_config
+    DROP CONSTRAINT IF EXISTS actor_config_actor_tags_1d_no_nulls;
+ALTER TABLE "{schema}".actor_config
+    DROP COLUMN IF EXISTS default_priority,
+    DROP COLUMN IF EXISTS actor_tags;
+```
+
 ### `BackendSettings.lock_lease`
 
 The `BackendSettings` protocol gained `lock_lease`, the claim lease the reclaim

@@ -726,10 +726,48 @@ async def _check_reservation_slots_draining_pre(conn: asyncpg.Connection, schema
     )
 
 
+async def _check_actor_defaults_pre(conn: asyncpg.Connection, schema: str) -> None:
+    """After ``01.00.58_01:pre``: every PRE-EXISTING actor_config row reads
+    NULL for both new columns, and the tag-shape constraint is present and
+    validated.
+
+    NULL is the unsynced state the readers distinguish from an authoritative
+    ``0`` or empty tag list, so stamping a concrete default into rows whose
+    actor declarations the migration never saw would make every one of them
+    look authoritative.
+    """
+    total = await conn.fetchval(f'SELECT count(*) FROM "{schema}".actor_config')
+    assert total > 0, "precondition: earlier slices must have seeded actor_config rows"
+    unsynced = await conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".actor_config '
+        "WHERE default_priority IS NULL AND actor_tags IS NULL"
+    )
+    assert unsynced == total, (
+        "actor_config: pre-existing rows must read default_priority IS NULL and "
+        "actor_tags IS NULL after 01.00.58_01:pre - NULL is the unsynced state, "
+        f"distinct from an authoritative 0 or empty tag list; {total - unsynced}/"
+        f"{total} rows arrived synced"
+    )
+    validated = await conn.fetchval(
+        "SELECT c.convalidated FROM pg_constraint c "
+        "JOIN pg_class t ON t.oid = c.conrelid "
+        "JOIN pg_namespace n ON n.oid = t.relnamespace "
+        "WHERE n.nspname = $1 AND t.relname = 'actor_config' "
+        "AND c.conname = 'actor_config_actor_tags_1d_no_nulls'",
+        schema,
+    )
+    assert validated is True, (
+        "actor_config_actor_tags_1d_no_nulls must exist and be validated: an "
+        "unvalidated constraint only guards new writes, leaving every existing "
+        "row's shape unproven"
+    )
+
+
 _MIGRATION_SPECIFIC_CHECKS: dict[str, _MigrationCheck] = {
     "01.00.03_01:post": _check_idempotency_scope_post,
     "01.00.10_02:pre": _check_keyed_row_fleet_reclaim_pre,
     "01.00.50_01:pre": _check_reservation_slots_draining_pre,
+    "01.00.58_01:pre": _check_actor_defaults_pre,
 }
 
 

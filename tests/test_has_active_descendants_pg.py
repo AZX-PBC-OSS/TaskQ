@@ -295,6 +295,7 @@ async def test_root_descendant_index_build_accepts_oversized_legacy_metadata(
             "01.00.55_03:pre",
             "01.00.56_01:pre",
             "01.00.57_01:pre",
+            "01.00.58_01:pre",
         ]
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
