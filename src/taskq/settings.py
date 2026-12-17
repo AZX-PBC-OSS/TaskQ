@@ -91,13 +91,17 @@ from taskq.queue_capacity import (
 )
 
 type ActorDefaultsMode = Literal["literal", "stored"]
-"""Whether enqueue paths read actor-declared defaults from code or storage.
+"""Whether producer enqueue paths read actor-declared defaults from code or storage.
 
 ``"literal"`` (the default) applies ``@actor(priority=..., tags=...)`` and
 ignores stored ``actor_config.default_priority`` / ``actor_config.actor_tags``.
 ``"stored"`` prefers non-NULL stored values (including ``0`` and ``()``) and
 falls back to the declaration when the column is NULL, the row is missing, or
 the capacity cache is cold.
+
+Server-side fires (cron, DST ``allof`` twins, and Admin run-now) do not consult
+this mode: non-NULL stored values always win there, with NULL falling back to
+the declaration the process projected.
 """
 
 type WorkerBootPolicy = Literal["warn", "error"]
@@ -596,16 +600,18 @@ class TaskQSettings(DotEnvConfig):
     actor_defaults: ActorDefaultsMode = Field(
         default="literal",
         validator=_actor_defaults_validator,
-        description="TASKQ_ACTOR_DEFAULTS. Selects where enqueue paths read an "
-        "actor's priority and tag defaults. 'literal' (the default) applies "
-        "the @actor(priority=..., tags=...) declaration and ignores stored "
-        "actor_config columns. 'stored' prefers non-NULL stored "
+        description="TASKQ_ACTOR_DEFAULTS. Selects where producer enqueue paths "
+        "read an actor's priority and tag defaults. 'literal' (the default) "
+        "applies the @actor(priority=..., tags=...) declaration and ignores "
+        "stored actor_config columns. 'stored' prefers non-NULL stored "
         "default_priority and actor_tags (including 0 and ()) and falls back "
         "to the declaration when the column is NULL, the row is missing, or "
         "the capacity cache has no snapshot. 'stored' requires a backend "
         "with get_actor_snapshots and fails fast with TypeError on a "
         "capability-less protocol v3 double; transient or malformed snapshot "
-        "reads fail open to the declaration.",
+        "reads fail open to the declaration. Server-side fires (cron, DST "
+        "allof twins, and Admin run-now) ignore this switch: non-NULL stored "
+        "values always win there, with NULL falling back to the declaration.",
     )
     redis_url: RedisDsn | None = Field(
         default=None,

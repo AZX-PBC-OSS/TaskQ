@@ -296,11 +296,13 @@ and disabled state. Writes:
 | `POST /admin/schedules/{schedule_id}/skip` | skips the next fire |
 | `POST /admin/schedules/{schedule_id}/run` | enqueues a run now |
 
-Run-now uses the stored `actor_config` row when the router has no actor
-registry. With `actor_fire_policies` supplied, the fire inherits the actor's
-declared `singleton`, `max_pending`, `priority`, `start_to_close`, and
-`schedule_to_close_interval`. A registry-less backend-enabled router logs
-`admin-ui-no-actor-fire-policies` at startup.
+Run-now always fires with the stored `actor_config` row, including its
+`default_priority` and `actor_tags`: a non-NULL stored value wins over the
+declaration and a NULL one falls back to it. With `actor_fire_policies`
+supplied, the fire also inherits the actor's declared `singleton`, the
+`max_pending` fallback, `start_to_close`, and `schedule_to_close_interval`. A
+registry-less backend-enabled router logs `admin-ui-no-actor-fire-policies` at
+startup.
 
 ### Rate limits and reservations
 

@@ -1940,7 +1940,7 @@ async def send_order_confirmation(client: JobsClient, order_id: str) -> str:
 
 ## Actor defaults: priority and tags
 
-Every enqueue path resolves an actor's priority and tags from two places:
+Every producer enqueue path resolves an actor's priority and tags from two places:
 
 - the **declaration**, `@actor(priority=..., tags=...)`, carried on the
   `ActorRef`;
@@ -1948,24 +1948,26 @@ Every enqueue path resolves an actor's priority and tags from two places:
   `actor_config.actor_tags`, written by worker startup from the declaration so
   producers do not have to restate it.
 
-`TASKQ_ACTOR_DEFAULTS` selects which source wins. It defaults to `literal`, so
-nothing changes until you opt in:
+`TASKQ_ACTOR_DEFAULTS` selects which source wins for those producer paths. It
+defaults to `literal`, so nothing changes until you opt in:
 
 | Mode | Priority | Tags |
 | --- | --- | --- |
 | `literal` (default) | per-call `priority`, else the declaration's | actor default tags, then inherited parent tags for a sub-job, then per-call tags |
 | `stored` | per-call `priority`, else a non-NULL stored `default_priority`, else the declaration's | a non-NULL stored `actor_tags` (else the declaration's), then inherited parent tags, then per-call tags |
 
-Precedence in one line: an explicit per-call `priority` always wins, including
-`0`; then the stored value; then the declaration. A stored SQL `NULL` means
-*unsynced* and falls back to the declaration, while an authoritative `0` or
-`()` is distinct from `NULL` and does win.
+For priority, an explicit per-call value always wins, including `0`. Under
+`stored`, a non-NULL stored value comes next, then the declaration; under
+`literal`, the declaration follows the per-call value directly. A stored SQL
+`NULL` means *unsynced* and falls back to the declaration, while an
+authoritative `0` or `()` is distinct from `NULL` and does win under `stored`.
 
-Tags are a union, never a replacement. The actor's group leads, then a
-sub-job's inherited parent tags, then the per-call tags, with each tag keeping
-its first occurrence. `None` and `[]` are the union's identity element, so an
-empty list adds nothing and never strips another group;
-`inherit_tags=False` is the way to suppress the parent group.
+Within one producer enqueue, tag groups are unioned rather than replaced by
+later groups. The selected actor default group leads, then a sub-job's
+inherited parent tags, then the per-call tags, with each tag keeping its first
+occurrence. `None` and `[]` are the union's identity element, so an empty list
+adds nothing and never strips another group; `inherit_tags=False` is the way to
+suppress the parent group.
 
 The rule covers every submit surface: `enqueue()`, `enqueue_batch()` (members
 and the finalizer), `enqueue_batch_streaming()` (both the plain chunked arm and
@@ -1994,6 +1996,11 @@ that does not implement `get_actor_snapshots` fails fast with `TypeError` at
 first use rather than silently ignoring stored defaults. The columns arrive in
 schema `01.00.58`, so upgrade the worker fleet (which syncs them) before
 flipping producers to `stored`.
+
+Server-side fires — the cron tick, its DST `allof` twins, and Admin run-now — do
+not consult this switch: they always stamp a non-NULL stored value and fall back
+to the declaration the process projected. See [Cron: singleton and max_pending
+interaction](cron.md#singleton-and-max_pending-interaction).
 
 ## Tags
 

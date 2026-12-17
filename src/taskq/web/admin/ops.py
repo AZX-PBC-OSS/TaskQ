@@ -121,7 +121,8 @@ _SCHEDULE_FETCH_FOR_RUN_SQL = (
 
 _ACTOR_CONFIG_SQL = (
     "SELECT queue, max_attempts, retry_kind, max_pending, retry_base, retry_cap, "
-    'retry_backoff, retry_jitter, result_ttl FROM "{schema}".actor_config WHERE actor = $1'
+    "retry_backoff, retry_jitter, result_ttl, default_priority, actor_tags "
+    'FROM "{schema}".actor_config WHERE actor = $1'
 )
 
 _RATE_LIMITS_SQL = (
@@ -614,6 +615,23 @@ def register(router: APIRouter) -> None:
             # wiring has no namespaced key and can supply its Backend only
             # through app.state.backend, which the factory cannot see; its
             # first fire for the actor must disclose the gap here instead.
+            config = ActorFireConfig(
+                queue=ac_row["queue"],
+                max_attempts=ac_row["max_attempts"],
+                retry_kind=ac_row["retry_kind"],
+                max_pending=ac_row["max_pending"],
+                retry_base=ac_row["retry_base"],
+                retry_cap=ac_row["retry_cap"],
+                retry_backoff=ac_row["retry_backoff"],
+                retry_jitter=ac_row["retry_jitter"],
+                result_ttl_seconds=ac_row["result_ttl"],
+                default_priority=ac_row["default_priority"],
+                # asyncpg hands a text[] back as a list; the fire contract
+                # carries an immutable tuple, and a NULL column stays NULL.
+                actor_tags=(
+                    tuple(ac_row["actor_tags"]) if ac_row["actor_tags"] is not None else None
+                ),
+            )
             policy = fire_policies.get(actor) if fire_policies is not None else None
             if policy is None:
                 mapping_otherwise_unannounced = fire_policies is not None or not hasattr(
@@ -632,7 +650,8 @@ def register(router: APIRouter) -> None:
                             "router's actor_fire_policies mapping is absent "
                             "or omits it), so the run-now fire uses the "
                             "stored actor_config row alone: no declared "
-                            "singleton stamp, priority, or timeouts"
+                            "singleton stamp or timeouts (stored priority and "
+                            "tags still apply when the row carries them)"
                         ),
                         remedy=(
                             "project the actor's declaration into the "
@@ -640,7 +659,7 @@ def register(router: APIRouter) -> None:
                         ),
                     )
             else:
-                defaulted_fields = missing_fire_policy_fields(policy)
+                defaulted_fields = missing_fire_policy_fields(policy, config=config)
                 if defaulted_fields and ("legacy-policy", actor) not in fire_policy_gaps_warned:
                     fire_policy_gaps_warned.add(("legacy-policy", actor))
                     logger.warning(
@@ -661,17 +680,7 @@ def register(router: APIRouter) -> None:
             args = build_fire_enqueue_args(
                 actor=actor,
                 payload=payload,
-                config=ActorFireConfig(
-                    queue=ac_row["queue"],
-                    max_attempts=ac_row["max_attempts"],
-                    retry_kind=ac_row["retry_kind"],
-                    max_pending=ac_row["max_pending"],
-                    retry_base=ac_row["retry_base"],
-                    retry_cap=ac_row["retry_cap"],
-                    retry_backoff=ac_row["retry_backoff"],
-                    retry_jitter=ac_row["retry_jitter"],
-                    result_ttl_seconds=ac_row["result_ttl"],
-                ),
+                config=config,
                 policy=policy,
                 # Why: "run now" is immediate, the server stamps and
                 # decides, immune to app<->DB clock skew.

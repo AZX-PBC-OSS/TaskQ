@@ -209,19 +209,24 @@ async def _insert_actor_config(
     retry_backoff: str | None = None,
     retry_jitter: float | None = None,
     result_ttl: float | None = None,
+    default_priority: int | None = None,
+    actor_tags: tuple[str, ...] | None = None,
 ) -> None:
-    """One stored config row.  The curve columns / ``result_ttl`` default to
-    NULL, the shape of a row that predates them."""
+    """One stored config row.  The curve columns / ``result_ttl`` / the
+    actor-declared defaults default to NULL, the shape of a row that predates
+    them."""
     await conn.execute(
         f'INSERT INTO "{schema}".actor_config (actor, queue, max_attempts, retry_kind, '
-        "max_pending, retry_base, retry_cap, retry_backoff, retry_jitter, result_ttl) "
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) "
+        "max_pending, retry_base, retry_cap, retry_backoff, retry_jitter, result_ttl, "
+        "default_priority, actor_tags) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) "
         "ON CONFLICT (actor) DO UPDATE SET "
         "queue = EXCLUDED.queue, max_attempts = EXCLUDED.max_attempts, "
         "retry_kind = EXCLUDED.retry_kind, max_pending = EXCLUDED.max_pending, "
         "retry_base = EXCLUDED.retry_base, retry_cap = EXCLUDED.retry_cap, "
         "retry_backoff = EXCLUDED.retry_backoff, retry_jitter = EXCLUDED.retry_jitter, "
-        "result_ttl = EXCLUDED.result_ttl, updated_at = now()",
+        "result_ttl = EXCLUDED.result_ttl, default_priority = EXCLUDED.default_priority, "
+        "actor_tags = EXCLUDED.actor_tags, updated_at = now()",
         actor,
         queue,
         max_attempts,
@@ -232,6 +237,8 @@ async def _insert_actor_config(
         retry_backoff,
         retry_jitter,
         result_ttl,
+        default_priority,
+        None if actor_tags is None else list(actor_tags),
     )
 
 
@@ -1491,13 +1498,101 @@ async def test_skip_schedule_fires_a_repeated_hour_only_once(pg_dsn: str) -> Non
 
 
 @pytest.mark.asyncio
+async def test_cron_fire_stamps_stored_actor_defaults_without_a_declared_policy(
+    pg_dsn: str,
+) -> None:
+    """A fire whose actor has no in-process fire policy still carries the
+    priority and tags workers synced into ``actor_config``: the stored row is
+    the one source a leader (or an upgraded fleet's older slice) can reach,
+    and a fire that dropped them would dispatch behind its peers and be
+    invisible to tag-scoped consumers."""
+    schema_name = f"test_cron_{new_base62()}"
+    async with _open_cron_single(pg_dsn, schema_name) as (
+        schema,
+        _stack,
+        deps,
+        backend,
+        worker_id,
+    ):
+        async with deps.dispatcher_pool.acquire() as conn:
+            await _insert_actor_config(
+                conn,
+                schema,
+                "defaults_actor",
+                default_priority=6,
+                actor_tags=("nightly", "billing"),
+            )
+            await _insert_schedule(
+                conn, schema, "defaults_actor", next_fire_at=datetime.now(UTC) - timedelta(hours=2)
+            )
+
+        async with _tick_conn(deps.dispatcher_pool, schema) as conn, conn.transaction():
+            fired = await tick_cron(conn, deps.settings, backend, schema, worker_id)
+
+        assert fired == 1
+        async with deps.dispatcher_pool.acquire() as conn:
+            job = await conn.fetchrow(
+                f'SELECT priority, tags FROM "{schema}".jobs WHERE actor = $1',  # Why: schema is fixture-derived; the actor is $1-bound
+                "defaults_actor",
+            )
+
+        assert job is not None
+        assert job["priority"] == 6
+        assert job["tags"] == ["nightly", "billing"]
+
+
+@pytest.mark.asyncio
+async def test_cron_fire_falls_back_to_the_declared_policy_when_stored_defaults_are_null(
+    pg_dsn: str,
+) -> None:
+    """The other half of the precedence: a row that predates the defaults sync
+    keeps the declaration's priority and tags, so an upgrade boot that has not
+    yet re-synced every actor still fires exactly as before."""
+    schema_name = f"test_cron_{new_base62()}"
+    async with _open_cron_single(pg_dsn, schema_name) as (
+        schema,
+        _stack,
+        deps,
+        backend,
+        worker_id,
+    ):
+        async with deps.dispatcher_pool.acquire() as conn:
+            await _insert_actor_config(conn, schema, "unsynced_actor")
+            await _insert_schedule(
+                conn, schema, "unsynced_actor", next_fire_at=datetime.now(UTC) - timedelta(hours=2)
+            )
+
+        async with _tick_conn(deps.dispatcher_pool, schema) as conn, conn.transaction():
+            fired = await tick_cron(
+                conn,
+                deps.settings,
+                backend,
+                schema,
+                worker_id,
+                actor_policies={"unsynced_actor": ActorFirePolicy(priority=4, tags=("declared",))},
+            )
+
+        assert fired == 1
+        async with deps.dispatcher_pool.acquire() as conn:
+            job = await conn.fetchrow(
+                f'SELECT priority, tags FROM "{schema}".jobs WHERE actor = $1',  # Why: schema is fixture-derived; the actor is $1-bound
+                "unsynced_actor",
+            )
+
+        assert job is not None
+        assert job["priority"] == 4
+        assert job["tags"] == ["declared"]
+
+
+@pytest.mark.asyncio
 async def test_allof_twin_preserves_complete_fire_defaults(pg_dsn: str) -> None:
     """Both rows of a DST ``allof`` overlap carry the actor's complete fire
     contract through real Postgres: the stored retry curve, ``result_ttl`` and
-    attempts, plus the registry's priority, ``start_to_close`` and
+    attempts, plus priority and tags and the registry's ``start_to_close`` and
     schedule-to-close interval. Both occurrences of one repeated hour must
     run under the same contract; a separate twin constructor could otherwise
-    drop the stored curve or the declaration's priority and timeouts.
+    drop the stored curve, the stored actor defaults, or the declaration's
+    timeouts.
     """
     schema_name = f"test_cron_{new_base62()}"
     async with _open_cron_single(pg_dsn, schema_name) as (
@@ -1531,6 +1626,8 @@ async def test_allof_twin_preserves_complete_fire_defaults(pg_dsn: str) -> None:
                 retry_backoff="fixed",
                 retry_jitter=0.0,
                 result_ttl=result_ttl.total_seconds(),
+                default_priority=2,
+                actor_tags=("allof", "nightly"),
             )
             schedule_id = await _insert_schedule(
                 conn,
@@ -1555,7 +1652,11 @@ async def test_allof_twin_preserves_complete_fire_defaults(pg_dsn: str) -> None:
                         # literal, so both occurrences fit one tick; under
                         # the literal the twin would be deferred.
                         max_pending=1,
+                        # The stored priority (2) and tags are authoritative
+                        # over this declaration, so the assertions below
+                        # prove the twin inherits the STORED contract.
                         priority=7,
+                        tags=("declared",),
                         start_to_close=timedelta(minutes=3),
                         schedule_to_close_interval=schedule_to_close_interval,
                     )
@@ -1564,7 +1665,7 @@ async def test_allof_twin_preserves_complete_fire_defaults(pg_dsn: str) -> None:
 
         async with deps.dispatcher_pool.acquire() as conn:
             rows = await conn.fetch(
-                f"SELECT scheduled_at, priority, max_attempts, retry_kind, "  # Why: schema is fixture-derived; every value below is read back, none bound
+                f"SELECT scheduled_at, priority, tags, max_attempts, retry_kind, "  # Why: schema is fixture-derived; every value below is read back, none bound
                 f"retry_base_seconds, retry_cap_seconds, retry_backoff, retry_jitter, "
                 f"start_to_close, schedule_to_close, result_expires_at, metadata "
                 f'FROM "{schema}".jobs WHERE actor = $1 ORDER BY scheduled_at',
@@ -1593,7 +1694,8 @@ async def test_allof_twin_preserves_complete_fire_defaults(pg_dsn: str) -> None:
         statement_clock = max(scheduled_ats)
         deadline_tolerance = timedelta(seconds=1)
         for row in rows:
-            assert row["priority"] == 7
+            assert row["priority"] == 2
+            assert row["tags"] == ["allof", "nightly"]
             assert row["max_attempts"] == 5
             assert row["retry_kind"] == "indefinite"
             assert row["retry_base_seconds"] == 600.0

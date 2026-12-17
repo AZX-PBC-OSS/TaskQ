@@ -3412,8 +3412,8 @@ async def _main(
             # Cron parity: declared fire defaults reach client enqueues via
             # the ActorRef stamps in client/_args.py; the cron
             # tick builds its EnqueueArgs from the shared fire builder, so it
-            # needs the actor's whole declared fire policy (flags, priority and
-            # deadlines) here or its fires silently drop every one of them.
+            # needs the actor's whole declared fire policy (flags, priority, tags
+            # and deadlines) here or its fires silently drop every one of them.
             # Derived once, at the one site holding the registry; None (no
             # registry) keeps the tick's no-stamping behavior.
             actor_fire_policies: Mapping[str, ActorFirePolicy] | None = (

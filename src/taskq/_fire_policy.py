@@ -8,12 +8,13 @@ A cron tick and an Admin run-now enqueue on an actor's behalf long after the
 client path would have built.
 
 Precedence: the stored row is authoritative for the fields the stored-row
-protocol owns (the operator's ``queue`` and ``max_pending`` overrides,
-the capacity-owned ``result_ttl``, the boot-re-synced ``max_attempts`` and
-retry kind, and the first-registration retry curve); the registry policy
-supplies the fields only the declaration carries (``singleton``, the ``max_pending`` fallback,
-``priority``, ``start_to_close`` and the indefinite ``retry.time_budget``
-interval).
+protocol owns (the operator's ``queue`` and ``max_pending`` overrides, the
+boot-re-synced ``default_priority``, ``actor_tags``, ``max_attempts`` and retry
+kind, the capacity-owned ``result_ttl``, and the first-registration retry
+curve); the registry policy supplies the fields only the declaration
+carries (``singleton``, the ``max_pending`` fallback, ``priority`` and ``tags``
+while the stored columns are NULL, ``start_to_close`` and the indefinite
+``retry.time_budget`` interval).
 
 It deliberately sits outside :mod:`taskq.worker` so the Admin package can
 import it without importing the worker (the boundary
@@ -71,7 +72,12 @@ class ActorFirePolicy:
     A cron fire for a singleton actor must carry ``metadata["singleton"]``
     (the ``jobs_singleton_uniq`` partial index keys on exactly that flag) and
     respect ``max_pending`` like any client enqueue; the timeouts and
-    priority decide how long the fired job may run and when it dispatches.
+    priority decide how long the fired job may run and when it dispatches, and
+    the tags ride the row the way a client enqueue's do.
+
+    ``priority`` and ``tags`` are what the declaration supplies while the
+    stored ``actor_config`` columns are NULL; a stored value is authoritative
+    (see :class:`ActorFireConfig`).
     """
 
     singleton: bool = False
@@ -79,6 +85,7 @@ class ActorFirePolicy:
     priority: int = 0
     start_to_close: timedelta | None = None
     schedule_to_close_interval: timedelta | None = None
+    tags: tuple[str, ...] = ()
 
 
 class ActorFirePolicyLike(Protocol):
@@ -86,7 +93,7 @@ class ActorFirePolicyLike(Protocol):
 
     Only ``singleton`` and ``max_pending`` are required: those are the fields
     the original public Admin mapping accepted, so existing host objects keep
-    working. The builder reads ``priority``, ``start_to_close`` and
+    working. The builder reads ``priority``, ``tags``, ``start_to_close`` and
     ``schedule_to_close_interval`` with ``getattr`` defaults when present;
     :class:`ActorFirePolicy` is the full projection this package builds.
 
@@ -116,6 +123,7 @@ def project_actor_fire_policy(ref: ActorRef[Any, Any]) -> ActorFirePolicy:
         priority=ref.priority,
         start_to_close=ref.start_to_close,
         schedule_to_close_interval=time_budget_as_interval(ref.retry),
+        tags=ref.tags,
     )
 
 
@@ -129,8 +137,14 @@ class ActorFireConfig:
     boot-re-synced attempt ceiling and retry kind, and the first-registration
     retry curve.  NULL curve columns are rows
     predating migration 01.00.18 and keep the enqueue defaults (see
-    :func:`_fire_default_curve`); a NULL stored ``max_pending`` leaves the
-    registry literal standing.
+    :func:`_fire_default_curve`); a NULL stored ``max_pending``,
+    ``default_priority`` or ``actor_tags`` (a row that predates the defaults
+    sync, or a deployment that never declared the actor) leaves the registry
+    value standing.
+
+    ``actor_tags`` arrives from asyncpg as a ``list``; the reading call site
+    normalises it to the tuple :attr:`~taskq.backend._protocol.EnqueueArgs.tags`
+    carries.
     """
 
     queue: str
@@ -146,6 +160,10 @@ class ActorFireConfig:
     # multiplies it by ``interval '1 second'``); EnqueueArgs carries a
     # timedelta, so the builder converts once, here.
     result_ttl_seconds: float | None = None
+    # The actor-declared enqueue defaults, synced into ``actor_config`` on
+    # boot; NULL on a row that predates that sync.
+    default_priority: int | None = None
+    actor_tags: tuple[str, ...] | None = None
 
 
 def resolve_max_pending(stored: int | None, literal: int | None) -> int | None:
@@ -159,7 +177,53 @@ def resolve_max_pending(stored: int | None, literal: int | None) -> int | None:
     return stored if stored is not None else literal
 
 
-def missing_fire_policy_fields(policy: ActorFirePolicyLike) -> tuple[str, ...]:
+def _declared_fire_default[T](policy: ActorFirePolicyLike | None, field_name: str, default: T) -> T:
+    """One declared fire default, or *default* when the supplied policy object
+    predates the field.
+
+    :class:`ActorFirePolicyLike` requires only ``singleton`` and ``max_pending``
+    so a host's existing policy objects keep working; a field they cannot know
+    keeps its enqueue default, and :func:`missing_fire_policy_fields` discloses
+    that fallback.
+    """
+    return getattr(policy, field_name, default) if policy is not None else default
+
+
+def _resolve_fire_defaults(
+    config: ActorFireConfig | None, policy: ActorFirePolicyLike | None
+) -> tuple[int, tuple[str, ...], frozenset[str]]:
+    """The priority and tags one fire stamps, and which of them the stored row
+    supplied.
+
+    The stored ``actor_config`` row is authoritative wherever it holds a value,
+    exactly as for every other stored column :func:`build_fire_enqueue_args`
+    reads: a stored ``0`` priority or ``()`` tag tuple is the operator's
+    answer, not an absence.  A NULL column leaves the registry declaration
+    standing, and ``0`` / ``()`` when there is no policy at all.
+
+    The returned field names are the same decision the builder acts on, so the
+    missing-field report cannot claim a fallback the fire did not take (or
+    stay silent about one it did).
+    """
+    stored_priority = config.default_priority if config is not None else None
+    stored_tags = config.actor_tags if config is not None else None
+    supplied = frozenset(
+        field_name
+        for field_name, stored in (("priority", stored_priority), ("tags", stored_tags))
+        if stored is not None
+    )
+    priority = (
+        stored_priority
+        if stored_priority is not None
+        else _declared_fire_default(policy, "priority", 0)
+    )
+    tags = stored_tags if stored_tags is not None else _declared_fire_default(policy, "tags", ())
+    return priority, tags, supplied
+
+
+def missing_fire_policy_fields(
+    policy: ActorFirePolicyLike, *, config: ActorFireConfig | None = None
+) -> tuple[str, ...]:
     """The fire-contract attributes *policy* does not carry, by name.
 
     Derived from :class:`ActorFirePolicy`'s own field list, so a field added
@@ -168,8 +232,19 @@ def missing_fire_policy_fields(policy: ActorFirePolicyLike) -> tuple[str, ...]:
     (``singleton`` and ``max_pending`` only) reports the names
     :func:`build_fire_enqueue_args` silently left at their enqueue defaults,
     so a caller can disclose that fallback instead of leaving it invisible.
+
+    A field the stored row supplies (*config*) is not left at an enqueue
+    default, so it is not reported: a standalone Admin UI deployment warns
+    only about the declaration fields the stored ``actor_config`` row cannot
+    cover, never about priority or tags it already synced.  ``config=None``
+    means no stored row was read, so every field the policy omits is reported.
     """
-    return tuple(field.name for field in fields(ActorFirePolicy) if not hasattr(policy, field.name))
+    _, _, supplied = _resolve_fire_defaults(config, policy)
+    return tuple(
+        field.name
+        for field in fields(ActorFirePolicy)
+        if field.name not in supplied and not hasattr(policy, field.name)
+    )
 
 
 def build_fire_enqueue_args(
@@ -200,6 +275,7 @@ def build_fire_enqueue_args(
     stamped_metadata: dict[str, object] = dict(metadata)
     if policy is not None and policy.singleton:
         stamped_metadata["singleton"] = True
+    priority, tags, _ = _resolve_fire_defaults(config, policy)
     return EnqueueArgs(
         id=new_job_id(),
         actor=actor,
@@ -218,10 +294,11 @@ def build_fire_enqueue_args(
         ),
         retry_jitter=(config.retry_jitter if config.retry_jitter is not None else defaults.jitter),
         scheduled_at=scheduled_at,
-        # The original host-supplied policy shape carried only singleton and
-        # max_pending; its existing objects keep working with the new fields
-        # left at their enqueue defaults.
-        priority=getattr(policy, "priority", 0) if policy is not None else 0,
+        # The stored row is authoritative for the enqueue defaults it syncs;
+        # a NULL column leaves the supplied policy's declaration standing, and
+        # the enqueue defaults when the host supplied no policy object at all.
+        priority=priority,
+        tags=tags,
         max_pending=resolve_max_pending(
             config.max_pending, policy.max_pending if policy is not None else None
         ),

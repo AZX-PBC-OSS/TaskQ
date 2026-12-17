@@ -200,12 +200,12 @@ def resolve_priority(
 ) -> int:
     """Resolve one enqueue's priority: per-call, then effective default, then literal.
 
-    The single expression of the precedence every enqueue path shares. An
-    explicit per-call ``priority`` always wins (``0`` included); otherwise the
-    actor's *effective* default applies (the stored ``default_priority`` under
-    ``TASKQ_ACTOR_DEFAULTS=stored``, else the ``@actor(priority=...)``
-    declaration, which the capacity snapshot already folds together); a
-    ``None`` effective default falls back to the declaration.
+    The single expression of the precedence this client's producer enqueue
+    paths share. An explicit per-call ``priority`` always wins (``0`` included);
+    otherwise the actor's *effective* default applies (the stored
+    ``default_priority`` under ``TASKQ_ACTOR_DEFAULTS=stored``, else the
+    ``@actor(priority=...)`` declaration, which the capacity snapshot already
+    folds together); a ``None`` effective default falls back to the declaration.
     """
     if call_priority is not None:
         return call_priority
@@ -272,9 +272,9 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     (:meth:`taskq.client._capacity.ActorCapacityCache.peek_actor_defaults`):
     the stored ``actor_config`` value when it is non-NULL under
     ``TASKQ_ACTOR_DEFAULTS=stored``, else the actor's own declaration. They
-    compose with the per-call arguments by the one precedence rule every
-    enqueue path shares: an explicit per-call ``priority`` wins, then the
-    default, then ``ref.priority``; tags are unioned
+    compose with the per-call arguments by the one precedence rule this
+    client's producer enqueue paths share: an explicit per-call ``priority``
+    wins, then the default, then ``ref.priority``; tags are unioned
     (``default_tags`` or ``ref.tags`` first, then the per-call ``tags``),
     keeping first-occurrence order. Omitting both keeps the declaration
     semantics (``ref.priority`` / ``ref.tags``), which is what the batch arms

@@ -100,7 +100,11 @@ def _get_csrf_token(client: TestClient) -> str:
 
 
 def _run_now_rows(
-    *, max_pending: int | None = None, result_ttl: float | None = None
+    *,
+    max_pending: int | None = None,
+    result_ttl: float | None = None,
+    default_priority: int | None = None,
+    actor_tags: list[str] | None = None,
 ) -> tuple[StubRecord, StubRecord]:
     schedule_row = StubRecord(actor="cleanup", payload_factory=None, enabled=True, metadata={})
     actor_config_row = StubRecord(
@@ -113,6 +117,10 @@ def _run_now_rows(
         retry_jitter=None,
         max_pending=max_pending,
         result_ttl=result_ttl,
+        default_priority=default_priority,
+        # asyncpg hands a text[] back as a list, so the stub mirrors the real
+        # record and the handler's tuple conversion stays under test.
+        actor_tags=actor_tags,
     )
     return schedule_row, actor_config_row
 
@@ -375,6 +383,7 @@ def test_run_now_missing_actor_in_policy_mapping_warns_once_and_still_enqueues(
     events = [e for e in structlog_capture if e.get("event") == "schedule-run-missing-fire-policy"]
     assert len(events) == 1, "the same (router, actor) gap warns once, not per request"
     assert events[0].get("actor") == "cleanup"
+    assert "stored priority and tags still apply" in str(events[0].get("detail", ""))
     assert len(backend.enqueue_calls) == 2, "the fire proceeds either way"
 
 
@@ -419,7 +428,9 @@ def test_run_now_legacy_policy_object_warns_once_naming_the_defaulted_fields(
     """A legacy two-field policy object keeps working (its singleton and
     capacity behavior intact, the newer fields at their enqueue defaults),
     but the silent fallback is disclosed: one
-    ``schedule-run-legacy-fire-policy`` event naming the defaulted fields."""
+    ``schedule-run-legacy-fire-policy`` event naming the defaulted fields.
+    With nothing synced into the stored row, priority and tags are among
+    them -- nothing else can supply those two."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     schedule_row, actor_config_row = _run_now_rows(max_pending=None)
     conn = StubConnection()
@@ -440,6 +451,8 @@ def test_run_now_legacy_policy_object_warns_once_naming_the_defaulted_fields(
     assert first.status_code == 303  # pyright: ignore[reportUnknownMemberType]
     assert backend.enqueue_calls[0].max_pending == 6
     assert backend.enqueue_calls[0].metadata.get("singleton") is True
+    assert backend.enqueue_calls[0].priority == 0
+    assert backend.enqueue_calls[0].tags == ()
 
     second = client.post(
         f"/schedules/{new_uuid()}/run", data={"csrf_token": token}, follow_redirects=False
@@ -450,6 +463,47 @@ def test_run_now_legacy_policy_object_warns_once_naming_the_defaulted_fields(
     assert len(events) == 1, "the same (router, actor) legacy policy warns once"
     assert sorted(events[0].get("defaulted_fields", [])) == [
         "priority",
+        "schedule_to_close_interval",
+        "start_to_close",
+        "tags",
+    ]
+
+
+def test_run_now_legacy_policy_warning_omits_fields_the_stored_row_supplies(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[dict[str, Any]],
+) -> None:
+    """A standalone Admin UI deployment still syncs priority and tags into
+    ``actor_config``, so a legacy policy object's disclosure must not claim
+    those two were left at their enqueue defaults: the fire stamps the stored
+    values, and warning about them would send the operator chasing a gap that
+    does not exist. The other older fields stay reported."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    schedule_row, actor_config_row = _run_now_rows(
+        max_pending=None, default_priority=5, actor_tags=["nightly", "billing"]
+    )
+    conn = StubConnection()
+    conn.fetchrow = _scripted_fetchrow([schedule_row, actor_config_row])  # type: ignore[method-assign]
+    backend = StubBackend(job_row=_stub_job_row(new_uuid()))
+    client = _make_app(
+        _ScriptedPool(conn),
+        backend=backend,
+        actor_fire_policies={"cleanup": _SingletonCapacityPolicy(singleton=True, max_pending=6)},
+    )
+
+    resp = client.post(
+        f"/schedules/{new_uuid()}/run",
+        data={"csrf_token": _get_csrf_token(client)},
+        follow_redirects=False,
+    )
+
+    assert resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+    enqueued = backend.enqueue_calls[0]
+    assert enqueued.priority == 5
+    assert enqueued.tags == ("nightly", "billing")
+    events = [e for e in structlog_capture if e.get("event") == "schedule-run-legacy-fire-policy"]
+    assert len(events) == 1
+    assert sorted(events[0].get("defaulted_fields", [])) == [
         "schedule_to_close_interval",
         "start_to_close",
     ]

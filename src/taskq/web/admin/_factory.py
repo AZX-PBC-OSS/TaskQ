@@ -1194,10 +1194,11 @@ class AdminBundle:
     rate_limit_registry: RateLimitRegistry | None = None
     # The actor fire policies (``taskq._fire_policy.ActorFirePolicy``,
     # structurally typed) the run-now fire path projects: singleton,
-    # max_pending, priority, start_to_close and the indefinite retry
-    # budget. None keeps the residual: a registry-less host cannot know
-    # the code declaration, so the fire uses the stored row alone (the
-    # admin-ui-no-actor-fire-policies startup warning names it whenever
+    # max_pending, priority and tags while their stored columns are NULL,
+    # start_to_close and the indefinite retry budget. None keeps the residual:
+    # a registry-less host cannot know the code declaration, so the fire uses
+    # the stored row alone (the admin-ui-no-actor-fire-policies startup warning
+    # names it whenever
     # run-now is actually reachable, i.e. a Backend is configured).
     actor_fire_policies: Mapping[str, ActorFirePolicyLike] | None = None
     # The host's WorkflowApp (the authoring surface), when the host
@@ -1339,8 +1340,9 @@ def _warn_if_actor_fire_policies_unwired(bundle: AdminBundle, *, backend_configu
             "this router enables run-now (a Backend is configured) but "
             "carries no actor fire policies, so every run-now fire uses "
             "the stored actor_config row alone: no declared singleton "
-            "stamp, max_pending fallback, priority, start_to_close, or "
-            "schedule_to_close_interval"
+            "stamp, max_pending fallback, start_to_close, or "
+            "schedule_to_close_interval (priority and tags still come from "
+            "the stored row once its actor defaults are synced)"
         ),
         remedy=(
             "project the host's actor registry into the router: "
@@ -2190,11 +2192,13 @@ def create_router(
     :func:`~taskq.project_actor_fire_policy`). The run-now fire path
     projects every one of its fields: the stored ``actor_config`` row stays
     authoritative for the queue, attempts, retry kind and curve, the stored
-    ``max_pending`` cap and ``result_ttl``, while the policy supplies what
-    only the declaration knows -- ``singleton``, the ``max_pending``
-    fallback, ``priority``, ``start_to_close`` and the indefinite retry
-    budget's schedule-to-close interval. ``None`` keeps the residual: a
-    registry-less host cannot know those code-declared values, and its
+    ``max_pending`` cap and ``result_ttl``. Stored ``default_priority`` and
+    ``actor_tags`` are likewise authoritative when non-NULL; the policy
+    supplies what only the declaration knows -- ``singleton``, the
+    ``max_pending`` fallback, priority and tags while those columns are NULL,
+    ``start_to_close`` and the indefinite retry budget's schedule-to-close
+    interval. ``None`` keeps the residual: a registry-less host cannot know
+    those code-declared values, and its
     run-now fires use the stored row alone rather than inventing defaults
     (a backend-enabled router announces exactly that with the
     ``admin-ui-no-actor-fire-policies`` startup warning; with admin actions

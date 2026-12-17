@@ -691,10 +691,19 @@ Cron fires honor the actor's `singleton` and `max_pending` flags exactly like cl
 enqueues: every fire carries the same `metadata["singleton"]` stamp (the partial unique
 index keys on it) and the same `max_pending` cap. The projection goes further: every
 fire, DST `allof` twins included, inherits the actor's full enqueue contract, supplying
-`priority`, `start_to_close`, and the `kind="indefinite"` budget's
-`schedule_to_close_interval` exactly as a client enqueue stamps them, while the stored
-`actor_config` row is authoritative for the queue, `max_attempts`, retry kind and curve,
-and `result_ttl`.
+`start_to_close` and the `kind="indefinite"` budget's `schedule_to_close_interval`
+exactly as a client enqueue stamps them, while the stored `actor_config` row is
+authoritative for the queue, `max_attempts`, retry kind and curve, and `result_ttl`.
+
+`default_priority` and `actor_tags` are synced into `actor_config` from the declaration
+at boot, and a non-NULL stored value is authoritative for fires too — a stored `0` or an
+empty tag array is the stored answer, not an absence. A NULL column (a row that predates
+migration `01.00.58`, or an actor no worker has synced yet) leaves the declaration's
+`priority` and `tags` standing, so a leader with no policy for the actor — an upgraded
+fleet's older slice, or a schedule whose actor the leader's registry lacks — still fires
+with the stored defaults instead of the enqueue defaults. This precedence is not gated
+on `TASKQ_ACTOR_DEFAULTS`: that switch governs producer-side client enqueues, while a
+fire always reads the row workers synced.
 
 Those stored fields follow the three ownership families described in
 [workers.md](workers.md#actorconfig-sync). The queue assignment is always
@@ -744,14 +753,17 @@ Run-now (`POST /schedules/{id}/run`, the "Run now" button) resolves the payload 
 enqueues one immediate job. It builds that fire from the same projection the tick uses,
 so the operator-stored `actor_config.max_pending` cap is honored exactly: a fire refused
 by the cap redirects back with the reason instead of landing a job past the operator's
-drain, and there is no run-now bypass. When the admin process is wired with the actor
-registry (`create_router(..., actor_fire_policies=...)`), the fire also carries the
-declaration's `priority`, `start_to_close`, and `schedule_to_close_interval`, stamps
+drain, and there is no run-now bypass. The stored `default_priority` and `actor_tags`
+apply to every run-now fire, registry or not; the declaration supplies them only while
+those columns are NULL. When the admin process is wired with the actor registry
+(`create_router(..., actor_fire_policies=...)`), the fire also carries the
+declaration's `start_to_close` and `schedule_to_close_interval`, stamps
 `metadata["singleton"]`, and redirects naming a live singleton collision. A
-registry-less host cannot know the code declaration, so its run-now fires use the stored
-row alone: no priority, no declared timeouts, and no singleton stamp. Such a router
-announces the gap at startup (`admin-ui-no-actor-fire-policies`), or on the actor's
-first run-now for legacy manual `app.state.backend` wiring.
+registry-less host cannot know the code declaration, so its run-now fires carry no
+declared timeouts and no singleton stamp. A backend-enabled router without
+`actor_fire_policies` announces that gap at startup
+(`admin-ui-no-actor-fire-policies`); a supplied mapping that omits the actor, or legacy
+manual wiring the factory could not inspect, discloses it on the actor's first run-now.
 
 Run-now never advances `next_fire_at`; the regular fire still happens. The job does carry
 the schedule's `cron_schedule_id`, the same key the tick stamps, so an `allof` coverage
