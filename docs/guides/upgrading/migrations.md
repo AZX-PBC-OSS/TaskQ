@@ -1232,6 +1232,66 @@ DROP INDEX CONCURRENTLY IF EXISTS "{schema}".jobs_archive_status_finished_at_idx
 On a converted hypertable use plain `DROP INDEX` instead, because the concurrent
 form is refused there.
 
+### Completed batch prune index (01.00.57)
+
+`01.00.57_01` is a `pre` migration that builds `batches_completed_at_idx` on
+`completed_at` with `id` included, restricted to completed batches:
+
+```sql
+CREATE INDEX CONCURRENTLY IF NOT EXISTS batches_completed_at_idx
+    ON "{schema}".batches (completed_at) INCLUDE (id)
+    WHERE completed_at IS NOT NULL;
+```
+
+Why: the daily leader sweep calls `prune_old_batches` to delete finished
+batches past retention that hold no member job. Each execution selects a
+bounded window of rows where `completed_at` is older than the cutoff and no
+job's metadata names the batch, then deletes those windowed rows by primary
+key. The backend repeats the statement until a short window drains the eligible
+set. Nothing indexed `completed_at`, so every window previously walked the
+whole `batches` table, including active batches it can never delete and
+completed batches still inside retention. The partial index keys only the
+completed population so the candidate scan stops at the retention boundary, and
+including `id` lets that scan stay inside the index once vacuum has set the
+visibility map. Paired with primary-key deletion of the windowed ids, each
+bounded prune execution scales with the batch window rather than the table size.
+
+PostgreSQL derives `completed_at IS NOT NULL` from the strict cutoff comparison
+(`completed_at < cutoff`), so the partial index applies as long as
+`prune_old_batches` keeps a sargable, null-rejecting comparison that implies
+the index predicate and the index predicate remains implied by the query.
+
+The file is a single `CREATE INDEX CONCURRENTLY` statement, so it takes only
+`ShareUpdateExclusive` on `batches`: reads, writes, and batch completion proceed
+while it builds, and `ddl_lock_timeout` bounds the wait for that lock. An
+interrupted build leaves only an invalid index, which the runner drops and
+rebuilds on the next run. `batches` is never converted to a TimescaleDB
+hypertable and is not partitioned, so the file declares no blocking fallback:
+a concurrent build is always possible here.
+
+The change is additive and no code path names the index, so no fleet ordering is
+needed beyond applying `pre` before rolling. A fleet that pre-builds indexes out
+of band can run the definition above with `CREATE INDEX CONCURRENTLY` before the
+migration, then verify the definition and `indisvalid` rather than trusting the
+name.
+
+Verify:
+
+```sql
+SELECT c.relname, pg_get_indexdef(i.indexrelid) AS definition, i.indisvalid
+FROM pg_index i
+JOIN pg_class c ON c.oid = i.indexrelid
+JOIN pg_namespace n ON n.oid = c.relnamespace
+WHERE n.nspname = '{schema}'
+  AND c.relname = 'batches_completed_at_idx';
+```
+
+Revert:
+
+```sql
+DROP INDEX CONCURRENTLY IF EXISTS "{schema}".batches_completed_at_idx;
+```
+
 ### `BackendSettings.lock_lease`
 
 The `BackendSettings` protocol gained `lock_lease`, the claim lease the reclaim

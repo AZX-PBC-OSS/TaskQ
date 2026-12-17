@@ -1,6 +1,6 @@
 """Index-audit pins for the bounded maintenance/cancel paths (01.00.06_01).
 
-Three pin families, the first two grounded in the SQL/index audit that
+Four pin families, the first two grounded in the SQL/index audit that
 produced migration 01.00.06_01_pre_cancel_and_cascade_indexes.sql and
 the statement_timestamp()/ORDER BY sweep-bound rewrite in
 taskq.backend._sweeps / taskq.worker.cron_loop:
@@ -8,20 +8,24 @@ taskq.backend._sweeps / taskq.worker.cron_loop:
 1. Migration pins - the audited indexes exist, are VALID, the
    retired single-column worker key is absent, and a re-run is a clean
    no-op. The audit set spans the cancel/cascade round (01.00.06_01),
-   the triage round (01.00.51) and the archive failure-history index
-   (01.00.56_01); the transactional 01.00.06_01 ledger
-   record is pinned too (plain CREATE INDEX by deliberate choice: the
-   CONCURRENTLY form deadlocks with the migration advisory lock - see the
-   migration header).
+   the triage round (01.00.51), the archive failure-history index
+   (01.00.56_01) and the completed-batch prune index (01.00.57_01);
+   the transactional 01.00.06_01 ledger record is pinned as shipped
+   (it predates the runner's non-blocking pg_try_advisory_lock poll loop,
+   which keeps waiting sessions transaction- and snapshot-free so newer
+   migrations such as 01.00.56_01 and 01.00.57_01 safely use
+   CREATE INDEX CONCURRENTLY without 40P01 WaitForOlderSnapshots
+   deadlocks).
 2. Plan pins - bulk-seeded (the same discipline as
    test_postgres_max_pending.py: plans are only stable at realistic
    volumes), each audited statement's EXPLAIN names the index it is
    supposed to be served by, and the sweep bounds appear as Index
    Conds (the property that makes them terminate at the range boundary
-   instead of filtering a whole-table walk). The seeds hold the
+   instead of filtering a whole-table walk). The job seeds hold the
    steady-state shape - nothing eligible yet, realistic populations in
    every partial index - because that is the every-second/every-30s
-   tick the audit found to be the costly one.
+   tick the audit found to be the costly one. The batch seeds instead
+   carry an eligible daily-prune backlog beside active and retained rows.
 3. Prune/archive selection-bound pins - the same STABLE-bound property
    for the once-a-day prune/archive/expiry candidate CTEs in
    taskq.worker._leader_shared (their VOLATILE clock_timestamp()
@@ -58,6 +62,9 @@ from taskq._ids import new_base62, new_uuid
 from taskq.actor_config_ops import (
     _MOVE_BACKLOG_BATCH_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: pinning the exact production drain statement, not a copy that could drift from it.
 )
+from taskq.backend._batch_sql import (
+    _PRUNE_OLD_BATCHES_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: pinning the production prune statement, not a copy that could drift from it.
+)
 from taskq.backend._dispatch_sql import DISPATCH_STRICT_FIFO_SQL
 from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Why: pinning the exact production statements is the point of these tests; redefining them here would let the pins drift from the SQL that actually runs.
     _SWEEP_1_DEFERRAL_SQL,
@@ -72,6 +79,7 @@ from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Wh
 )
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the canonical identifier regex rather than redefining
+    DEFAULT_CHUNK_SIZE,
     DEFAULT_CLAIM_LEASE,
     DEFAULT_MAX_RETRY_BACKOFF,
     DEFAULT_PRUNE_BATCH_SIZE,  # pyright: ignore[reportPrivateUsage]  # Why: the production batch/retention the daily prune runs with; the corpus is seeded around them.
@@ -110,6 +118,7 @@ _AUDIT_INDEXES = (
     "jobs_error_class_seam_idx",
     "jobs_archive_error_class_seam_idx",
     "jobs_archive_status_finished_at_idx",
+    "batches_completed_at_idx",
 )
 
 #: Indexes a shipped migration deliberately retires. The migration pins assert
@@ -313,12 +322,11 @@ async def test_audit_migration_is_transactional_and_reapplies_cleanly(pg_dsn: st
         await _drop_schema(conn, schema)
         await migrate_mod.apply_pending(conn, schema=schema)
 
-        # The ledger must record the transactional apply: this file
-        # deliberately uses plain CREATE INDEX inside the per-file
-        # transaction (the no-transaction concurrently form deadlocks
-        # with apply_pending_locked's advisory-lock serialization -
-        # see the migration header); tests/test_migrations_unit.py pins
-        # this file's transactional status and the exact no-transaction allowlist.
+        # The ledger must record the transactional apply: 01.00.06_01 shipped
+        # as plain CREATE INDEX before the runner adopted non-blocking
+        # pg_try_advisory_lock polling and remains checksum-frozen as
+        # transactional; tests/test_migrations_unit.py pins this file's
+        # transactional status and the exact no-transaction allowlist.
         use_txn = await conn.fetchval(
             f'SELECT use_transaction FROM "{schema}".schema_migrations '
             "WHERE version = '01.00.06_01:pre'"
@@ -476,6 +484,58 @@ async def test_archive_failure_index_has_the_planned_shape(pg_dsn: str) -> None:
         await conn.close()
 
 
+async def test_batches_completed_at_index_has_the_planned_shape(pg_dsn: str) -> None:
+    """Migration 01.00.57_01 builds the completed-batch prune's access path as
+    planned.
+
+    The daily prune selects a bounded window of completed batches older than
+    retention, so ``completed_at`` is the range key and ``id`` - the only batch
+    column the window reads once a row is located - rides as an included column
+    so the candidate scan can stay inside the index. PostgreSQL derives
+    ``completed_at IS NOT NULL`` from the strict cutoff comparison
+    (``completed_at < $1``); this pin fails if the migration's key, included
+    column, or predicate drifts so that active rows enter the index or the
+    prune's cutoff comparison no longer implies the partial index predicate.
+    """
+    schema = f"idx_audit_batch_shape_{new_base62()}".lower()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _drop_schema(conn, schema)
+        await migrate_mod.apply_pending(conn, schema=schema)
+
+        row = await conn.fetchrow(
+            """
+            SELECT ix.indisvalid AS valid,
+                   ix.indnkeyatts::int AS key_columns,
+                   ix.indnatts::int AS total_columns,
+                   ARRAY(
+                       SELECT pg_get_indexdef(ix.indexrelid, position, true)
+                       FROM generate_series(1, ix.indnatts::int) AS position
+                   ) AS columns,
+                   pg_get_expr(ix.indpred, ix.indrelid) AS predicate
+            FROM pg_index ix
+            JOIN pg_class i ON i.oid = ix.indexrelid
+            JOIN pg_namespace n ON n.oid = i.relnamespace
+            WHERE n.nspname = $1 AND i.relname = 'batches_completed_at_idx'
+            """,
+            schema,
+        )
+        assert row is not None, "01.00.57_01 did not build batches_completed_at_idx"
+        assert row["valid"] is True, "the completed-batch prune index is INVALID"
+        assert row["key_columns"] == 1
+        assert row["total_columns"] == 2, "the INCLUDE column is part of the planned shape"
+        assert list(row["columns"]) == ["completed_at", "id"]
+        normalized_predicate = re.sub(r"\s+", " ", (row["predicate"] or "").strip().strip("()"))
+        assert normalized_predicate == "completed_at IS NOT NULL", (
+            "the partial index predicate must stay implied by the prune's strict "
+            "cutoff comparison and exclude active rows with NULL completed_at. "
+            f"Predicate: {row['predicate']}"
+        )
+    finally:
+        await _drop_schema(conn, schema)
+        await conn.close()
+
+
 # ── 2. plan pins (bulk-seeded steady state) ──────────────────────────
 
 
@@ -483,10 +543,15 @@ async def test_archive_failure_index_has_the_planned_shape(pg_dsn: str) -> None:
 async def audit_schema(pg_dsn: str) -> Any:
     """Throwaway schema, all migrations applied, bulk-seeded into the
     steady-state shape: sizeable terminal history, live populations in
-    every partial index, and NOTHING eligible for any sweep yet (every
+    every partial index, and nothing eligible for any job sweep yet (every
     lease/stc/scheduled_at/result expiry in the future) - the shape the
     every-second/every-30s ticks see ~always, and the one the audit
-    found seq-scanning before the bound rewrite."""
+    found seq-scanning before the bound rewrite.
+
+    The batches corpus is the exception, because the daily prune's steady
+    state is an eligible backlog: a large active population that is never
+    deletable, a completed population still inside retention, and a
+    memberless completed backlog past it that the bounded window seeks."""
     schema = f"idx_audit_plan_{new_base62()}".lower()
     assert _IDENT_RE.match(schema)
     conn = await asyncpg.connect(pg_dsn)
@@ -812,6 +877,28 @@ async def audit_schema(pg_dsn: str) -> Any:
             columns=["job_id", "attempt", "started_at", "finished_at", "outcome", "worker_id"],
             records=referencing + unreferenceable,
         )
+        # The daily batch prune's corpus: a large active population (never
+        # deletable), a completed population inside retention, and a memberless
+        # completed backlog past it. At a small table the planner prices a whole
+        # scan as its cheapest read and the plan pin would assert nothing about
+        # the index.
+        batches = (
+            [(new_uuid(), "default", "active", None) for _ in range(40_000)]
+            + [
+                (new_uuid(), "default", "complete", now - timedelta(days=1 + d % 29))
+                for d in range(40_000)
+            ]
+            + [
+                (new_uuid(), "default", "complete", now - timedelta(days=45 + d % 5))
+                for d in range(1_000)
+            ]
+        )
+        await conn.copy_records_to_table(
+            "batches",
+            schema_name=schema,
+            columns=["id", "queue", "status", "completed_at"],
+            records=batches,
+        )
         # jobs gets VACUUM (ANALYZE), not bare ANALYZE: a production jobs
         # table is constantly vacuumed (autovacuum trails every bulk
         # write), so its live pages are all-visible and the planner can
@@ -824,6 +911,7 @@ async def audit_schema(pg_dsn: str) -> Any:
         # pins assert Index Cond seeks whose chosen plans do not depend
         # on the visibility map.
         await vacuum_until_all_visible(conn, schema, "jobs")
+        await vacuum_until_all_visible(conn, schema, "batches")
         for table in ("cron_schedules", "job_attempts", "workers"):
             await conn.execute(f'ANALYZE "{schema}".{table}')
         yield schema, stale_worker
@@ -1226,6 +1314,76 @@ async def test_cleanup_stale_workers_bound_is_index_qualified(
             f"staleness bound should be STABLE statement_timestamp():\n{plan}"
         )
     finally:
+        await conn.close()
+
+
+async def test_batch_prune_window_rides_the_completed_at_index(
+    audit_schema: Any, pg_dsn: str
+) -> None:
+    """The daily batch prune seeks batches_completed_at_idx and deletes by key
+    without scanning the whole batches table.
+
+    Each statement deletes at most one bounded window, and the backend repeats
+    it to drain the eligible set. The candidate CTE must stop at the retention
+    boundary via batches_completed_at_idx, and the outer DELETE must probe
+    batches by primary key for only the windowed ids so the complete statement
+    never falls back to a sequential scan of batches.
+    """
+    schema, _ = audit_schema
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        plan = await _explain(
+            conn,
+            _PRUNE_OLD_BATCHES_SQL.format(schema=schema),
+            datetime.now(UTC) - DEFAULT_PRUNE_RETENTION,
+            DEFAULT_CHUNK_SIZE,
+        )
+        _assert_index_scan_with_cond(plan, "batches_completed_at_idx", "completed_at <")
+        assert not re.search(r"Seq Scan on batches\b", plan), (
+            f"batch prune regressed to a sequential scan on batches:\n{plan}"
+        )
+    finally:
+        await conn.close()
+
+
+async def test_batch_prune_prepared_window_stays_on_the_completed_at_index(
+    audit_schema: Any, pg_dsn: str
+) -> None:
+    """The pooled connection's generic prepared plan keeps the cutoff and
+    outer delete index-served.
+
+    asyncpg caches server-side prepared statements, so the daily prune can
+    settle into a generic plan after repeated executions. Force the generic
+    plan inside the transaction (mirroring the failure-window generic-plan pin)
+    and assert the bind parameter ``$1`` remains an Index Cond on
+    batches_completed_at_idx with no sequential scan of batches. The warmups
+    delete inside a transaction that rolls back, leaving the shared corpus
+    unchanged.
+    """
+    schema, _ = audit_schema
+    conn = await asyncpg.connect(pg_dsn)
+    tx = conn.transaction()
+    await tx.start()
+    try:
+        await conn.execute("SET LOCAL plan_cache_mode = force_generic_plan")
+        execute = (
+            "EXECUTE taskq_pin_batch_prune("
+            f"statement_timestamp() - interval '{DEFAULT_PRUNE_RETENTION.days} days', "
+            f"{DEFAULT_CHUNK_SIZE})"
+        )
+        plan = await _explain_prepared(
+            conn,
+            "PREPARE taskq_pin_batch_prune (timestamptz, int) AS "
+            f"{_PRUNE_OLD_BATCHES_SQL.format(schema=schema)}",
+            execute,
+            execute,
+        )
+        _assert_index_scan_with_cond(plan, "batches_completed_at_idx", "completed_at < $1")
+        assert not re.search(r"Seq Scan on batches\b", plan), (
+            f"prepared generic batch prune regressed to a sequential scan on batches:\n{plan}"
+        )
+    finally:
+        await tx.rollback()
         await conn.close()
 
 
