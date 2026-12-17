@@ -7,6 +7,58 @@ the recent additions.
 
 ## Unreleased
 
+### Workflow machinery pool checkouts are bounded, and an expired one reclaims
+
+Silent for runs whose database stays reachable; visible when the pool is
+saturated, where a workflow attempt now fails fast and reclaims instead of
+waiting indefinitely.
+
+Every pool checkout a dispatched workflow attempt makes (its claim, ledger
+writes, step cache, progress flush, waits, emits, finalizes, and the
+`TASKQ_ADMIN_ACQUIRE_TIMEOUT`-bounded `taskq flows cancel` and
+`taskq flows retry` commands) now carries a finite bound:
+`TASKQ_DISPATCHER_COMMAND_TIMEOUT` for the runner, `TASKQ_ADMIN_ACQUIRE_TIMEOUT`
+for the two operator commands. A saturated pool therefore ends the wait with
+`TimeoutError` instead of parking the worker or the command. The one checkout
+with a bound of its own is a `ctx.emit_batch(conn=...)` page's target
+verification: on a cold cache the machinery must confirm the pool's cluster
+identity while the caller holds the pool's connections, so that wait is capped
+at a fixed short bound (one second) rather than the dispatcher timeout.
+
+At a machinery boundary that timeout is now classified like the other transport
+faults: the attempt's ledger row records `crashed`, the node re-pends, and the
+retry budget is untouched, so the next claim completes the work. The same holds
+when the expiry happens while the body is running, in a read the body awaited
+through its own context (a substep's ledger claim, a wait's hold mint, a spawn's
+slot, an emit page, a caller-owned emit's target verification, a parent or
+state read, the step cache): those checkouts are
+machinery, so they reclaim too. A `TimeoutError` raised by a step body, a loop
+body, or a `loop_until` predicate is unchanged and still burns the retry ladder
+as an ordinary body failure. Likewise, because the machinery timeout inherits
+from `TimeoutError`, a body that catches `TimeoutError` around a context helper
+and raises its own exception (with or without `from exc`) is treated as an
+ordinary body failure rather than a reclaim.
+
+The same rule covers a statement, not just a checkout. A pool you supply to
+`WorkerConnections` (or to `FlowRunner` directly) may set asyncpg's
+`command_timeout`, and a query that outlives it raises `TimeoutError`. For the
+machinery's own statements that expiry is a database stall, so it reclaims with
+the same `crashed` row and unspent budget; the runner's default pool sets no
+`command_timeout`, so this only changes behaviour when one is configured.
+
+Best-effort progress flushes, automatic projections, and cache or receipt writes
+keep their existing degradation contract: a bounded failure is logged and the
+node continues rather than reclaiming. The finite wait still prevents those
+optional writes from parking the attempt on a saturated pool.
+
+The boundary is the machinery's own database work, never the author's code the
+machinery calls on the way: an input serializer, a keyed payload or child-result
+model's validator, or a signal payload schema hook that raises `TimeoutError` is
+still the author's failure, never a machinery reclaim. When that hook runs inside
+a step or loop body's await, its `TimeoutError` still spends the retry ladder.
+At a declaration or finalization seat outside that await, it surfaces as the
+existing authoring refusal instead, not as a `crashed` machinery attempt.
+
 ### Plain sub-batch deferred replay runs as one bulk write
 
 Silent for callers that rely on per-item `idempotency_key` deduplication;

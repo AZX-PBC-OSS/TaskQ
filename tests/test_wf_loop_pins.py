@@ -27,11 +27,11 @@ import asyncio
 import json
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
-from typing import Any
+from typing import Any, cast
 
 import asyncpg
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
@@ -50,6 +50,7 @@ from taskq.workflows import (
     step,
 )
 from taskq.workflows._sweep import sweep_loop_budget
+from tests._wf_fixtures import OneShotCheckoutTimeoutPool
 
 
 class Counter(BaseModel):
@@ -388,6 +389,323 @@ async def test_infra_fault_routes_to_reclaim_never_the_ladder(
     assert root3 == "succeeded", (
         f"the machinery kill wedged or failed the flow ({root3!r}) — the "
         "reclaim owns it and the loop completes on the re-claim"
+    )
+
+
+async def test_a_machinery_checkout_timeout_reclaims_the_loop_iteration(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A bounded machinery checkout that expires between the iteration body and
+    its terminal write takes the loop's reclaim route: the iteration records
+    ``crashed``, the loop's retry budget is untouched, the row re-pends, and the
+    re-claim completes the loop."""
+    pool = OneShotCheckoutTimeoutPool(wf_pool)
+    runner_bound = 4.5
+    armed = {"done": False}
+
+    async def saturating_body(ctx: StepContext, carry: Counter) -> Done[Counter]:
+        if not armed["done"]:
+            armed["done"] = True
+            # The pool wedges once the body is done: the iteration's terminal
+            # write is the next bounded machinery checkout.
+            pool.expire_next_bounded_checkout()
+        return Done(Counter(acc=carry.acc + 1))
+
+    app, name = _loop_app(saturating_body, max_iterations=3, initial=Counter())
+    runner = FlowRunner(
+        app.get(name), cast("asyncpg.Pool", pool), wf_schema, acquire_timeout=runner_bound
+    )
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id, max_ticks=20) == "terminal"
+
+    assert pool.expired == [runner_bound], (
+        f"the expired checkout did not carry the runner's settlement bound: {pool.expired}"
+    )
+    crashed = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND status = 'crashed'",
+        flow_id,
+    )
+    failed = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND status = 'failed'",
+        flow_id,
+    )
+    root = await wf_conn.fetchval(f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', flow_id)
+    assert crashed == 1, "the expired machinery checkout did not record 'crashed'"
+    assert failed == 0, "the machinery timeout burned the loop's retry ladder"
+    assert root == "succeeded", f"the loop did not complete after the reclaim ({root!r})"
+
+
+async def test_a_loop_until_timeout_is_a_body_failure_never_a_reclaim(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """The control on the loop's other author boundary: ``loop_until`` is user
+    code, so a ``TimeoutError`` it raises exhausts the loop as a body failure
+    (the named state, the flow terminal) and never records the machinery's
+    ``crashed`` reclaim or re-pends the row."""
+
+    async def until_times_out() -> bool:
+        raise TimeoutError("the predicate's own socket deadline")
+
+    async def never_runs(ctx: StepContext, carry: Counter) -> Done[Counter]:
+        return Done(Counter(acc=carry.acc + 1))
+
+    app, name = _loop_app(
+        never_runs,
+        max_iterations=3,
+        initial=Counter(),
+        until=until_times_out,
+        name="until_timeout",
+    )
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id, max_ticks=20) == "terminal"
+
+    node = await wf_conn.fetchrow(
+        f'SELECT status, error_class FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    assert node["status"] == "failed"
+    assert node["error_class"] == "LoopBodyFailure", (
+        "a loop_until TimeoutError was classified as a machinery fault: the "
+        "author boundary consulted the escape-point classifier"
+    )
+    crashed = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND status = 'crashed'",
+        flow_id,
+    )
+    assert crashed == 0, "a body-boundary TimeoutError took the machinery reclaim"
+    root = await wf_conn.fetchval(f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', flow_id)
+    assert root == "failed"
+
+
+async def test_a_carry_validator_timeout_is_an_author_failure_never_a_reclaim(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """Rehydrating the declared carry invokes the author's model validator.
+
+    That deterministic author failure must surface as a carry contract refusal,
+    never as a crashed machinery attempt the driver can reclaim forever.
+    """
+
+    class DeadlineCarry(BaseModel):
+        acc: int = 0
+
+        @model_validator(mode="after")
+        def _deadline(self) -> DeadlineCarry:
+            raise TimeoutError("the author's carry validation deadline")
+
+    async def never_runs(ctx: StepContext, carry: DeadlineCarry) -> Done[DeadlineCarry]:
+        raise AssertionError("the carry validator must refuse before the body runs")
+
+    app, name = _loop_app(
+        never_runs,
+        max_iterations=3,
+        initial=DeadlineCarry.model_construct(),
+        name="carry_validator_timeout",
+    )
+    from taskq.workflows.api._runner_codec import LoopCarryContractError
+
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    with pytest.raises(LoopCarryContractError, match="declared carry") as exc_info:
+        await runner.drive(flow_id, max_ticks=1)
+    assert isinstance(exc_info.value.__cause__, TimeoutError)
+
+    crashed = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND status = 'crashed'",
+        flow_id,
+    )
+    assert crashed == 0, "an author model's TimeoutError took the machinery reclaim"
+
+
+@pytest.mark.parametrize("grouped", [False, True], ids=["direct", "task_group"])
+async def test_a_loop_body_substep_checkout_timeout_reclaims_the_iteration(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool, grouped: bool
+) -> None:
+    """Whether awaited directly or inside a TaskGroup, a checkout the iteration
+    body reaches through its context is machinery, so its expiry reclaims the
+    loop instead of exhausting it as a body failure. The iteration records
+    ``crashed`` with the machinery's own ``TimeoutError`` class, the ladder is
+    untouched, and the re-drive completes the loop."""
+    pool = OneShotCheckoutTimeoutPool(wf_pool)
+    runner_bound = 4.5
+    armed = {"done": False}
+
+    async def returns_one() -> int:
+        return 1
+
+    async def substep_body(ctx: StepContext, carry: Counter) -> Done[Counter]:
+        if not armed["done"]:
+            armed["done"] = True
+            # The pool wedges as this iteration's body reaches into its own
+            # context: the substep's ledger claim is the next bounded checkout.
+            pool.expire_next_bounded_checkout()
+        if grouped:
+            async with asyncio.TaskGroup() as tasks:
+                task = tasks.create_task(ctx.substep("inner", returns_one))
+            value = task.result()
+        else:
+            value = await ctx.substep("inner", returns_one)
+        return Done(Counter(acc=carry.acc + value))
+
+    app, name = _loop_app(substep_body, max_iterations=3, initial=Counter())
+    runner = FlowRunner(
+        app.get(name), cast("asyncpg.Pool", pool), wf_schema, acquire_timeout=runner_bound
+    )
+    flow_id = (await runner.create_flow()).flow_id
+    # The loop's reclaim is the driver's own disposition: the attempt unwinds as
+    # the loop label and the row re-pends, so the drive itself completes.
+    assert await runner.drive(flow_id, max_ticks=20) == "terminal"
+
+    assert pool.expired == [runner_bound], (
+        f"the expired checkout did not carry the runner's settlement bound: {pool.expired}"
+    )
+    crashed = await wf_conn.fetch(
+        f'SELECT status, error_class FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 ORDER BY id",
+        flow_id,
+    )
+    rows = [dict(row) for row in crashed]
+    assert rows[0] == {"status": "crashed", "error_class": "TimeoutError"}, (
+        f"the body's context checkout was charged to the loop's ladder: {rows}"
+    )
+    assert [row for row in rows if row["status"] == "failed"] == [], (
+        f"the machinery checkout burned the loop's retry budget: {rows}"
+    )
+
+    assert await runner.drive(flow_id, max_ticks=20) == "terminal"
+    root = await wf_conn.fetchval(f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', flow_id)
+    assert root == "succeeded", f"the loop did not complete after the reclaim ({root!r})"
+    assert await runner.result(flow_id) == {"acc": 1}, (
+        "the reclaimed iteration's substep did not carry: the body re-ran from "
+        "the top and its own result is the loop's"
+    )
+
+
+async def test_an_author_exception_wrapping_a_loop_substep_checkout_timeout_exhausts_the_loop(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """An iteration body that catches a context checkout timeout and raises its
+    own exception chaining it via ``__cause__`` exhausts the loop as a body
+    failure rather than reclaiming."""
+
+    class AuthorRefusalError(RuntimeError):
+        pass
+
+    pool = OneShotCheckoutTimeoutPool(wf_pool)
+    runner_bound = 4.5
+
+    async def returns_one() -> int:
+        return 1
+
+    async def wrap_substep_timeout(ctx: StepContext, carry: Counter) -> Done[Counter]:
+        pool.expire_next_bounded_checkout()
+        try:
+            value = await ctx.substep("inner", returns_one)
+        except TimeoutError as exc:
+            raise AuthorRefusalError("author decided this loop substep timeout is fatal") from exc
+        return Done(Counter(acc=carry.acc + value))
+
+    app, name = _loop_app(wrap_substep_timeout, max_iterations=3, initial=Counter())
+    runner = FlowRunner(
+        app.get(name), cast("asyncpg.Pool", pool), wf_schema, acquire_timeout=runner_bound
+    )
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id, max_ticks=20) == "terminal"
+
+    assert pool.expired == [runner_bound]
+    ledger = await wf_conn.fetch(
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 ORDER BY id",
+        flow_id,
+    )
+    rows = [dict(row) for row in ledger]
+    assert [row for row in rows if row["status"] == "crashed"] == [], (
+        f"an author exception wrapping a machinery timeout took the reclaim path: {rows}"
+    )
+
+    node = await wf_conn.fetchrow(
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    assert node["status"] == "failed", dict(node)
+    assert node["error_class"] == "LoopBodyFailure", dict(node)
+    assert "AuthorRefusalError" in (node["error_message"] or ""), dict(node)
+    assert "author decided this loop substep timeout is fatal" in (node["error_message"] or ""), (
+        dict(node)
+    )
+    root = await wf_conn.fetchval(f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', flow_id)
+    assert root == "failed"
+
+
+async def test_a_loop_body_statement_timeout_reclaims_the_iteration(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The same rule for a statement: the substep memo read is the machinery's
+    query, and a pool whose statements run out of their bound must reclaim the
+    iteration rather than spend the loop's retry budget on the database's
+    stall. The iteration records ``crashed`` with ``TimeoutError``, no ``failed``
+    row appears, and the re-drive completes the loop."""
+    from taskq.workflows import context as context_module
+
+    original_memo_read = context_module.memoized_substep_result
+    expired = {"done": False}
+
+    async def expire_memo_read_once(*args: Any, **kwargs: Any) -> Any:
+        if not expired["done"]:
+            expired["done"] = True
+            raise TimeoutError("the substep memo read timed out")
+        return await original_memo_read(*args, **kwargs)
+
+    monkeypatch.setattr(context_module, "memoized_substep_result", expire_memo_read_once)
+
+    async def returns_one() -> int:
+        return 1
+
+    async def substep_body(ctx: StepContext, carry: Counter) -> Done[Counter]:
+        value = await ctx.substep("inner", returns_one)
+        return Done(Counter(acc=carry.acc + value))
+
+    app, name = _loop_app(substep_body, max_iterations=3, initial=Counter())
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema, acquire_timeout=4.5)
+    flow_id = (await runner.create_flow()).flow_id
+    # The loop's reclaim is the driver's own disposition: the attempt unwinds as
+    # the loop label and the row re-pends, so this drive itself completes.
+    assert await runner.drive(flow_id, max_ticks=20) == "terminal"
+    assert expired["done"], "the substep memo statement did not reach the injected timeout"
+
+    rows = [
+        dict(row)
+        for row in await wf_conn.fetch(
+            f'SELECT status, error_class FROM "{wf_schema}".wf_step_ledger '
+            "WHERE flow_id = $1 ORDER BY id",
+            flow_id,
+        )
+    ]
+    assert rows[0] == {"status": "crashed", "error_class": "TimeoutError"}, (
+        f"the body's context statement timeout was charged to the loop's ladder: {rows}"
+    )
+    assert [row for row in rows if row["status"] == "failed"] == [], (
+        f"the machinery statement burned the loop's retry budget: {rows}"
+    )
+
+    assert await runner.drive(flow_id, max_ticks=20) == "terminal"
+    root = await wf_conn.fetchval(f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', flow_id)
+    assert root == "succeeded", f"the loop did not complete after the reclaim ({root!r})"
+    assert await runner.result(flow_id) == {"acc": 1}, (
+        "the reclaimed iteration's substep did not carry: the body re-ran from "
+        "the top and its own result is the loop's"
     )
 
 

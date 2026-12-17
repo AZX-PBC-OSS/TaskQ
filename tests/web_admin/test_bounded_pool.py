@@ -166,6 +166,36 @@ async def test_a_timeout_inside_the_checkout_is_the_handlers_own() -> None:
             await asyncio.wait_for(asyncio.sleep(1), timeout=0.01)
 
 
+async def test_an_explicit_checkout_bound_overrides_the_configured_one() -> None:
+    """A caller holding its own deadline passes it through: the pool waits that
+    long, logs that long, and names that long in the 503 - a workflow sweep's
+    checkout bound, never the router's configured request bound."""
+    pool = _Pool(hang=True)
+    bounded = BoundedPool(pool, acquire_timeout=5.0, role="test")  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool.
+    with structlog.testing.capture_logs() as logs, pytest.raises(HTTPException) as info:
+        async with bounded.acquire(timeout=0.25):
+            pytest.fail("no connection can be handed out")
+
+    assert info.value.status_code == 503
+    assert info.value.headers is not None and info.value.headers["Retry-After"] == "2"
+    assert "0.25s" in str(info.value.detail)
+    assert pool.timeouts == [0.25]
+    entry = next(e for e in logs if e["event"] == "pool-acquire-timeout")
+    assert entry["acquire_timeout"] == 0.25
+
+
+async def test_an_explicit_checkout_bound_leaves_the_handlers_own_timeout_alone() -> None:
+    """The override bounds the wait for a connection only: a TimeoutError the
+    handler raises while holding one still propagates as itself."""
+    pool = _Pool(hang=False)
+    bounded = BoundedPool(pool, acquire_timeout=5.0, role="test")  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool.
+    with pytest.raises(TimeoutError, match="the driver gave up"):
+        async with bounded.acquire(timeout=0.25):
+            raise TimeoutError("the driver gave up")
+
+    assert pool.timeouts == [0.25]
+
+
 # ── The per-statement bounded read ───────────────────────────────────────
 
 

@@ -43,7 +43,7 @@ from uuid import UUID
 import asyncpg
 import pytest
 import structlog
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId, JobRow
@@ -212,6 +212,58 @@ async def test_a_child_whose_key_cannot_resolve_fails_the_fork_loudly(
         flow_id,
     )
     assert int(children or 0) == 0, "the failed fork wrote no half-stamped rows"
+
+
+async def test_a_keyed_payload_validator_timeout_is_not_a_machinery_reclaim(
+    wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """The map fork validates each item through the author's keyed payload model.
+
+    A deterministic validator ``TimeoutError`` must not become a crashed
+    machinery attempt that the driver can reclaim forever.
+    """
+    app = WorkflowApp()
+
+    class DeadlineItem(BaseModel):
+        tenant_id: str
+
+        @model_validator(mode="after")
+        def _deadline(self) -> DeadlineItem:
+            raise TimeoutError("the author's keyed payload validation deadline")
+
+    keyed = KeyedRateLimitRef.typed(
+        DeadlineItem,
+        base_name="deadline-api",
+        key_fn=lambda p: p.tenant_id,
+        capacity=1,
+        refill_per_second=0.0,
+    )
+
+    async def src(ctx: StepContext, params: Ingest) -> list[DeadlineItem]:
+        return [DeadlineItem.model_construct(tenant_id="acme")]
+
+    async def item(ctx: StepContext, value: DeadlineItem) -> str:
+        return value.tenant_id  # pragma: no cover - validation refuses the fork
+
+    @app.workflow("wf_keyed_payload_validator_timeout")
+    def w() -> Promise[object]:
+        source = step(src, Ingest(doc_id="d1"), key="src")
+        return build(map_source(source, item, rate_limits=[keyed]))
+
+    from taskq.workflows.api._graph import WorkflowBuildError
+
+    runner = FlowRunner(app.get("wf_keyed_payload_validator_timeout"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    with pytest.raises(WorkflowBuildError, match="map fork") as exc_info:
+        await runner.tick(flow_id)
+    assert isinstance(exc_info.value.__cause__, TimeoutError)
+
+    crashed = await wf_pool.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND status = 'crashed'",
+        flow_id,
+    )
+    assert crashed == 0, "an author model's TimeoutError took the machinery reclaim"
 
 
 async def test_a_keyed_term_on_a_non_entry_step_is_refused_at_the_wiring() -> None:

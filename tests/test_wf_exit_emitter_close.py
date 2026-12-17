@@ -142,7 +142,7 @@ async def _node_row(conn: asyncpg.Connection, schema: str, flow_id: JobId) -> as
 class _UnavailableProgressPool:
     """An emitter-only database boundary that refuses every checkout."""
 
-    def acquire(self) -> Any:
+    def acquire(self, *, timeout: float | None = None) -> Any:
         raise ConnectionError("the pool is unavailable at teardown")
 
 

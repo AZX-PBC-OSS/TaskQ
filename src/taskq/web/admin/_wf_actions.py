@@ -1768,6 +1768,7 @@ def register_actions(router: APIRouter) -> None:
             flow_id=JobId(run_id),
             reason=reason,
             principal=principal,
+            acquire_timeout=pool.acquire_timeout,
         )
         if stopped == 0:
             # Idempotent: an already-terminal run cancels nothing — the
@@ -1846,6 +1847,7 @@ def register_actions(router: APIRouter) -> None:
                 node_key=node_key,
                 reason=reason,
                 principal=principal,
+                acquire_timeout=pool.acquire_timeout,
             )
         except WorkflowRunError as exc:
             await _audit_rerun_refusal(
@@ -1973,6 +1975,7 @@ def register_actions(router: APIRouter) -> None:
                     node_key=key,
                     reason=reason,
                     principal=principal,
+                    acquire_timeout=pool.acquire_timeout,
                 )
                 if rows:
                     keys_applied += 1

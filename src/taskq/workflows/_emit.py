@@ -87,6 +87,7 @@ from taskq.connections import _guard_caller_conn  # pyright: ignore[reportPrivat
 from taskq.constants import wake_channel, wf_emit_capacity_channel
 from taskq.obs import get_logger, get_meter
 from taskq.workflows._fork import FORK_CHUNK
+from taskq.workflows._machinery import MachineryTimeoutError, machinery_region, machinery_statement
 from taskq.workflows._policy import declared_retry_kind, row_retry_curve
 from taskq.workflows._sql_finalize import WF_EMIT_ROTATION_BATCH
 from taskq.workflows._types import (
@@ -688,7 +689,7 @@ type _PoolTarget = tuple[str, int]
 #: Bound on the pool checkout that resolves a pool's cluster identity: the
 #: caller already holds a connection from the same pool, so an unbounded wait
 #: deadlocks the page against its own transaction. Expiry is transient pool
-#: saturation, so it raises ``TimeoutError`` (retryable) instead of the
+#: saturation, so it reclaims (a machinery ``TimeoutError``) instead of the
 #: deterministic ``EmitTransactionError`` (terminal).
 POOL_TARGET_ACQUIRE_TIMEOUT_S: Final[float] = 1.0
 _POOL_TARGET_MAX_ENTRIES: Final[int] = 128
@@ -729,10 +730,12 @@ def _prune_closed_pool_targets() -> None:
 async def _pool_target(pool: asyncpg.Pool, *, refresh: bool = False) -> _PoolTarget:
     """Return ``(current_database, system_identifier)`` for *pool*, cached per pool.
 
-    The checkout is bounded (:data:`POOL_TARGET_ACQUIRE_TIMEOUT_S`); expiring
-    that budget is transient pool saturation, so it raises the builtin
-    ``TimeoutError`` for the retry ladder. Every genuine contract refusal
-    below stays ``EmitTransactionError``.
+    The bounded checkout and the identity probe are the machinery's own work:
+    expiring either reclaims the attempt (a ``MachineryTimeoutError``) rather
+    than spending the retry ladder, with the authoring diagnosis riding the
+    marker's cause so the reclaim record still names the likeliest cause (the
+    caller holding the pool's own connections across ``conn=``). Every
+    contract refusal below stays ``EmitTransactionError``.
     """
     import asyncpg
 
@@ -743,20 +746,28 @@ async def _pool_target(pool: asyncpg.Pool, *, refresh: bool = False) -> _PoolTar
         if cached is not None and cached[0] is pool:
             return cached[1]
     try:
-        async with pool.acquire(timeout=POOL_TARGET_ACQUIRE_TIMEOUT_S) as pooled:
+        async with machinery_region(
+            pool, timeout=POOL_TARGET_ACQUIRE_TIMEOUT_S, operation="pool target verification"
+        ) as pooled:
             if not isinstance(pooled, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a duck-typed pool must be refused, not admitted, so the runtime shape check is the guard.
                 raise _refuse_caller_transaction(
                     "the workflow pool handed out a connection that is not asyncpg's; "
                     "cluster identity cannot be verified, so conn= is refused."
                 )
             row = await pooled.fetchrow(POOL_TARGET_SQL)
-    except TimeoutError as exc:
-        raise TimeoutError(
-            "no connection was available on the workflow pool to verify the target "
-            f"(waited {POOL_TARGET_ACQUIRE_TIMEOUT_S:g}s); the caller holds the pool's "
-            "connections itself, so cold-cache conn= on a saturated pool cannot be "
-            "verified until it frees one. Prime it ahead of the transaction, or omit conn=."
-        ) from exc
+    except MachineryTimeoutError as marker:
+        # The expiry is the machinery's and reclaims; the diagnosis is the
+        # author's to act on, so it rides the marker's cause, which is what
+        # the reclaim records (taskq.workflows._machinery.recorded_fault).
+        # The raw expiry stays chained under the diagnosis.
+        diagnosis = TimeoutError(
+            "the workflow pool could not verify its target "
+            f"(waited {POOL_TARGET_ACQUIRE_TIMEOUT_S:g}s); on a saturated pool the "
+            "caller holds the pool's connections itself, so cold-cache conn= cannot "
+            "be verified until one frees. Prime it ahead of the transaction, or omit conn=."
+        )
+        diagnosis.__cause__ = marker.__cause__
+        raise marker from diagnosis
     except asyncpg.InsufficientPrivilegeError as exc:
         raise _refuse_caller_transaction(
             "workflow pool cannot read pg_control_system() to verify cluster identity; "
@@ -899,18 +910,25 @@ async def _read_source_metadata(reader: ConnLike, wsql: WorkflowSql, source_id: 
 
 
 @asynccontextmanager
-async def _page_reader(pool: asyncpg.Pool, conn: ConnLike | None) -> AsyncGenerator[ConnLike, None]:
-    """The page's read seat BEFORE its writes: a short pool checkout, or the
-    caller's own connection (a caller-owned page performs zero acquisitions)."""
+async def _page_reader(
+    pool: asyncpg.Pool, conn: ConnLike | None, *, acquire_timeout: float | None = None
+) -> AsyncGenerator[ConnLike, None]:
+    """The page's read seat BEFORE its writes: a short pool checkout bounded by
+    *acquire_timeout*, or the caller's own connection (a caller-owned page
+    performs zero acquisitions)."""
     if conn is not None:
         yield conn
         return
-    async with pool.acquire() as reader:
+    async with machinery_region(
+        pool, timeout=acquire_timeout, operation="emit page read"
+    ) as reader:
         yield reader
 
 
 @asynccontextmanager
-async def _emit_scope(pool: asyncpg.Pool, conn: ConnLike | None) -> AsyncGenerator[ConnLike, None]:
+async def _emit_scope(
+    pool: asyncpg.Pool, conn: ConnLike | None, *, acquire_timeout: float | None = None
+) -> AsyncGenerator[ConnLike, None]:
     """Run the page write in a pool transaction, or a savepoint on the caller's *conn*."""
     if conn is not None:
         import asyncpg
@@ -925,7 +943,10 @@ async def _emit_scope(pool: asyncpg.Pool, conn: ConnLike | None) -> AsyncGenerat
                 ) from exc
             yield conn
         return
-    async with pool.acquire() as pooled, pooled.transaction():
+    async with (
+        machinery_region(pool, timeout=acquire_timeout, operation="emit page write") as pooled,
+        pooled.transaction(),
+    ):
         yield pooled
 
 
@@ -1244,6 +1265,7 @@ async def emit_batch(
     run_priority: int | None = None,
     conn: ConnLike | None = None,
     claim_lease: timedelta | None = None,
+    acquire_timeout: float | None = None,
 ) -> tuple[JobId, ...]:
     """Emit one page of chain starts: the children + the edges + the
     cursor checkpoint, one transaction, while the source stays
@@ -1325,13 +1347,17 @@ async def emit_batch(
             run_priority=run_priority,
             conn=conn,
             claim_lease=claim_lease,
+            acquire_timeout=acquire_timeout,
         )
 
     if conn is None:
         return await _run_page()
     # The caller-owned door's outermost leg: one unit of work per connection.
+    # Every statement below is machinery, including the savepoint's control
+    # statements. The page builds no author models and invokes no author
+    # callables, so the whole pure operation can carry one marker.
     async with caller_conn_guard(conn):
-        return await _run_page()
+        return await machinery_statement(_run_page(), operation="caller-owned emit page")
 
 
 async def _emit_page(
@@ -1353,6 +1379,7 @@ async def _emit_page(
     run_priority: int | None = None,
     conn: ConnLike | None = None,
     claim_lease: timedelta | None = None,
+    acquire_timeout: float | None = None,
 ) -> tuple[JobId, ...]:
     """The page sequence behind :func:`emit_batch`; the door above owns the
     caller-connection guard that spans every leg here."""
@@ -1401,7 +1428,9 @@ async def _emit_page(
         if conn is not None:
             bound = await resolve_map_index_domain(conn, wsql.schema)
         else:
-            async with pool.acquire() as probe_conn:
+            async with machinery_region(
+                pool, timeout=acquire_timeout, operation="emit map-index probe"
+            ) as probe_conn:
                 bound = await resolve_map_index_domain(probe_conn, wsql.schema)
 
     valid: list[EmitChild] = []
@@ -1457,7 +1486,7 @@ async def _emit_page(
         # Reserved replay: a smaller or equal page is charge-neutral or freeing
         # while the grant survives the locked re-read; a wider page was never
         # granted. Once converted by an earlier page, ordinary admission applies.
-        async with _page_reader(pool, conn) as reader:
+        async with _page_reader(pool, conn, acquire_timeout=acquire_timeout) as reader:
             source_metadata = await _read_source_metadata(reader, wsql, source_id)
         granted = await _reserved_width(source_metadata)
         if granted is not None:
@@ -1468,7 +1497,7 @@ async def _emit_page(
                     granted=granted,
                     presented=len(valid),
                 )
-            async with _page_reader(pool, conn) as reader:
+            async with _page_reader(pool, conn, acquire_timeout=acquire_timeout) as reader:
                 await _precheck_bounded_capacity(
                     reader,
                     wsql,
@@ -1477,7 +1506,7 @@ async def _emit_page(
                     max_in_flight=max_in_flight,
                     page_width=len(valid),
                 )
-            async with _emit_scope(pool, conn) as page_conn:
+            async with _emit_scope(pool, conn, acquire_timeout=acquire_timeout) as page_conn:
                 from taskq.workflows._capability import verify_emit_capacity_objects
 
                 await page_conn.execute(wsql.emit_admission_lock, str(flow_id))
@@ -1527,7 +1556,7 @@ async def _emit_page(
         # The single authoritative unreserved admission: `$2 = source_id` plus
         # `charge + W <= bound` over the shared derived observation. There is
         # no own-row subtraction and no second comparison.
-        async with _page_reader(pool, conn) as reader:
+        async with _page_reader(pool, conn, acquire_timeout=acquire_timeout) as reader:
             inside_charge = await _precheck_bounded_capacity(
                 reader,
                 wsql,
@@ -1537,7 +1566,7 @@ async def _emit_page(
                 page_width=len(valid),
             )
         try:
-            async with _emit_scope(pool, conn) as page_conn:
+            async with _emit_scope(pool, conn, acquire_timeout=acquire_timeout) as page_conn:
                 await page_conn.execute(wsql.emit_admission_lock, str(flow_id))
                 # The bounded run's one-time adoption: existing active runs
                 # get their immutable bound record stamped at the first
@@ -1581,7 +1610,7 @@ async def _emit_page(
                 page_width=len(valid), bound=max_in_flight, outstanding=inside_charge
             ) from None
 
-    async with _emit_scope(pool, conn) as page_conn:
+    async with _emit_scope(pool, conn, acquire_timeout=acquire_timeout) as page_conn:
         if caller_owned:
             await page_conn.execute(wsql.emit_admission_lock, str(flow_id))
         await _emit_tx(
@@ -1618,6 +1647,7 @@ async def wake_emit_backpressure(
     wsql: WorkflowSql,
     *,
     flow_id: JobId,
+    acquire_timeout: float | None = None,
 ) -> EmitWakeResult:
     """Commit-acknowledged, run-targeted drain of a flow's parked waiters.
 
@@ -1658,7 +1688,7 @@ async def wake_emit_backpressure(
     missed = False
     while True:
         wins_tx = 0
-        async with pool.acquire() as conn, conn.transaction():
+        async with pool.acquire(timeout=acquire_timeout) as conn, conn.transaction():
             # Count each entered drain chunk transaction once (pool-acquisition
             # or transaction-entry failure is not counted).
             bump_emit_census("flow_drains")
@@ -1767,6 +1797,7 @@ async def drain_pending_emit_intents(
     wsql: WorkflowSql,
     *,
     trigger: str = "notification",
+    acquire_timeout: float | None = None,
 ) -> int:
     """Leader's global pending-intent drain: selects at most 100 distinct
     flow ids in one short indexed read using the persistent rotating
@@ -1778,7 +1809,11 @@ async def drain_pending_emit_intents(
     the zero UUID after its flows were offered, so the next selection wraps;
     an empty ordered read wraps immediately once. For a fixed set of N
     continuously pending flows every flow is offered at least once within
-    ``ceil(N/100) + 1`` selections, independent of the failing prefix."""
+    ``ceil(N/100) + 1`` selections, independent of the failing prefix.
+
+    *acquire_timeout* bounds every pool checkout this pass makes, the rotation
+    reads and writes included, and is forwarded to each flow's wake.
+    """
     if trigger == "notification":
         # The committed-notification/leadership/reconnect arm's own
         # invocation (the V family's U).
@@ -1786,7 +1821,7 @@ async def drain_pending_emit_intents(
     else:
         # The maintenance-interval selection (the M family).
         bump_emit_census("maintenance_selections")
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         row = await conn.fetchrow(wsql.emit_rotation_read)
         after: JobId = _ZERO_UUID
         if row is not None and row["after_flow_id"] is not None:
@@ -1794,7 +1829,7 @@ async def drain_pending_emit_intents(
     offered = 0
     wrapped = False
     while True:
-        async with pool.acquire() as conn:
+        async with pool.acquire(timeout=acquire_timeout) as conn:
             rows = await conn.fetch(wsql.emit_pending_intents, after)
         if not rows:
             if after != _ZERO_UUID and not wrapped:
@@ -1805,9 +1840,15 @@ async def drain_pending_emit_intents(
         for intent_row in rows:
             flow = JobId(intent_row["flow_id"])
             try:
-                await wake_emit_backpressure(pool, wsql, flow_id=flow)
+                await wake_emit_backpressure(
+                    pool, wsql, flow_id=flow, acquire_timeout=acquire_timeout
+                )
+            except TimeoutError:
+                # The leader records an expired checkout as this arm's timeout,
+                # never as a healthy pass with an offered-row sample.
+                raise
             except Exception as exc:
-                # One flow's failure never suppresses rotation advancement:
+                # A flow's own failure does not suppress rotation advancement:
                 # log a bounded diagnostic with error_class/error, continue
                 # offering later flows, and retry the failed flow on a later
                 # selection.
@@ -1820,12 +1861,12 @@ async def drain_pending_emit_intents(
                 )
             offered += 1
         if len(rows) < WF_EMIT_ROTATION_BATCH:
-            async with pool.acquire() as conn:
+            async with pool.acquire(timeout=acquire_timeout) as conn:
                 await conn.execute(wsql.emit_rotation_write, _ZERO_UUID)
             break
         after = JobId(rows[-1]["flow_id"])
         # The rotation is committed independently of the per-flow work.
-        async with pool.acquire() as conn:
+        async with pool.acquire(timeout=acquire_timeout) as conn:
             await conn.execute(wsql.emit_rotation_write, after)
     return offered
 
@@ -1843,7 +1884,9 @@ _SWEEP_CURSORS: dict[str, str] = {}
 _SWEEP_BATCH: Final[int] = WF_EMIT_ROTATION_BATCH
 
 
-async def sweep_emit_markers(pool: asyncpg.Pool, wsql: WorkflowSql) -> int:
+async def sweep_emit_markers(
+    pool: asyncpg.Pool, wsql: WorkflowSql, *, acquire_timeout: float | None = None
+) -> int:
     """Bounded exact-marker recovery sweep: visits only the
     ``jobs_wf_emit_park_idx`` partial index, finds marked bounded flows that
     still lack their required intent record, and repairs each in its own
@@ -1866,7 +1909,7 @@ async def sweep_emit_markers(pool: asyncpg.Pool, wsql: WorkflowSql) -> int:
     and locks only the flow's single intent row, avoiding unnecessary
     serialization with drain and cascade transactions."""
     after = _SWEEP_CURSORS.get(wsql.schema, str(_ZERO_UUID))
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         rows = await conn.fetch(wsql.emit_marker_sweep, after)
     if not rows:
         # Empty ordered read wraps the cursor to the start for the next call.
@@ -1876,7 +1919,7 @@ async def sweep_emit_markers(pool: asyncpg.Pool, wsql: WorkflowSql) -> int:
     for row in rows:
         flow = JobId(row["flow_id"])
         try:
-            async with pool.acquire() as conn, conn.transaction():
+            async with pool.acquire(timeout=acquire_timeout) as conn, conn.transaction():
                 # The flow's own validated marker bound: a malformed
                 # marker raises HERE — inside this flow's own repair
                 # transaction — quarantining the poison to this flow.
@@ -1900,6 +1943,10 @@ async def sweep_emit_markers(pool: asyncpg.Pool, wsql: WorkflowSql) -> int:
                     _preflight_checked=True,
                 ):
                     repaired += 1
+        except TimeoutError:
+            # The leader records an expired checkout as this arm's timeout,
+            # never as a healthy zero-repair pass.
+            raise
         except Exception as exc:
             # One flow's malformed marker never aborts other flows' repairs:
             # log a bounded diagnostic and retry on a later selection.

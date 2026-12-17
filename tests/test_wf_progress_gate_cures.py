@@ -291,6 +291,7 @@ async def _routed_node(
     # The ladder route's host fields: the unbounded run pays no §4.1 event
     # tax and never drains.
     runner._emit_capacity = False  # type: ignore[attr-defined]  # Why: the direct-drive shape installs the runner's own dependency fields on a __new__-built host — the control's subject is the door, not the host graph.
+    runner._acquire_timeout = 5.0  # type: ignore[attr-defined]  # Why: the ladder host's finite checkout bound.
     row = {"id": str(node_id), "step_key": step_key, "map_index": None}
     ownership = AttemptClaim(
         job_id=node_id,

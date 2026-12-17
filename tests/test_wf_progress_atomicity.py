@@ -137,7 +137,7 @@ class _FakePool:
     def __init__(self, conn: _FakeConn) -> None:
         self._conn = conn
 
-    def acquire(self) -> _FakeAcquire:
+    def acquire(self, *, timeout: float | None = None) -> _FakeAcquire:
         return _FakeAcquire(self._conn)
 
 

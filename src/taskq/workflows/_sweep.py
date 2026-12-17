@@ -27,6 +27,12 @@ not exist yet at count time).
 Missing parents (a misnamed-child edge) never fire silently: the blocked
 arm stamps ``metadata.blocking_reason='orphan_parent'`` and the firable
 arm excludes them.
+
+Every arm takes ``acquire_timeout`` and passes it to its pool checkout:
+the leader wires the dispatcher's command timeout, so a saturated pool
+expires the arm cleanly on ``TimeoutError`` instead of parking the tick.
+``None`` keeps a direct caller's previous wait (unbounded, except the arm
+that already resolves its own default).
 """
 
 from __future__ import annotations
@@ -190,6 +196,7 @@ async def sweep_join_rederive(
     orphan_blocking_reason: str = BLOCKING_REASON_ORPHAN_PARENT,
     failed_parent_blocking_reason: str = BLOCKING_REASON_FAILED_PARENT,
     flow_dead_blocking_reason: str = BLOCKING_REASON_FLOW_DEAD,
+    acquire_timeout: float | None = None,
 ) -> SweepResult:
     """The lock-first re-derive arm: one batched statement (lock the
     join-wait children SKIP LOCKED → count the unresolved parent-edges
@@ -233,7 +240,7 @@ async def sweep_join_rederive(
     stamped ``metadata.blocking_reason='body_unavailable'`` + warned (the
     delivery continues, the record is loud).
     """
-    async with pool.acquire() as conn, conn.transaction():
+    async with pool.acquire(timeout=acquire_timeout) as conn, conn.transaction():
         summary = await conn.fetchrow(
             wsql.rederive_sweep,
             batch_size,
@@ -449,6 +456,7 @@ async def _drain_outbox_once(
     batch_size: int = DEFAULT_BATCH_SIZE,
     default_max_attempts: int = 3,
     default_retry_kind: str = "transient",
+    acquire_timeout: float | None = None,
 ) -> int:
     """The delivery half of the exactly-once fire.
 
@@ -474,7 +482,7 @@ async def _drain_outbox_once(
     acknowledged.
     """
     default_retry_kind = declared_retry_kind(default_retry_kind, what="outbox default_retry_kind")
-    async with pool.acquire() as conn, conn.transaction():
+    async with pool.acquire(timeout=acquire_timeout) as conn, conn.transaction():
         # The rootless class first: it must be reported even when the
         # deliverable set is empty (a pass holding only rootless intents is
         # exactly the loss this observation exists for).
@@ -616,6 +624,7 @@ async def drain_outbox(
     batch_size: int = DEFAULT_BATCH_SIZE,
     default_max_attempts: int = 3,
     default_retry_kind: str = "transient",
+    acquire_timeout: float | None = None,
 ) -> int:
     """Drain with one local retry for a real warm-cache 0A000 only.
 
@@ -625,6 +634,7 @@ async def drain_outbox(
     the new row shape. No other exception is retried and no new pool/cap is
     introduced. The delivery contract the pass executes (exactly-once fire,
     idempotent consumer insert, pin 20) lives in :func:`_drain_outbox_once`.
+    *acquire_timeout* bounds that pass's pool checkout.
     """
     for final_attempt in (False, True):
         try:
@@ -634,6 +644,7 @@ async def drain_outbox(
                 batch_size=batch_size,
                 default_max_attempts=default_max_attempts,
                 default_retry_kind=default_retry_kind,
+                acquire_timeout=acquire_timeout,
             )
         except asyncpg.InvalidCachedStatementError:
             if final_attempt:
@@ -647,6 +658,7 @@ async def sweep_progress_ring_prune(
     *,
     ring_bound: int = PROGRESS_RING_BOUND,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The progress ring's prune arm — the stream channel's
     backstop: every node whose retained ring grew past the ring bound is
@@ -661,7 +673,7 @@ async def sweep_progress_ring_prune(
     across passes rather than unboundedly in one. Never touches
     reclaim-owned rows (the ring is not a jobs table). Returns the pruned
     row count."""
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         pruned: int | None = await conn.fetchval(wsql.progress_ring_prune, ring_bound, batch_size)
     return int(pruned or 0)
 
@@ -672,6 +684,7 @@ async def reap_nodeless_roots(
     *,
     grace_s: float = NODELESS_ROOT_REAP_GRACE_S,
     batch_size: int = 100,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The nodeless-root reap (the create seam's belt, the second fence):
     every root row (``step_key = '__flow__'``) with ZERO node rows, in
@@ -702,7 +715,7 @@ async def reap_nodeless_roots(
 
     """
     settled_hooks = 0
-    async with pool.acquire() as conn, conn.transaction():
+    async with pool.acquire(timeout=acquire_timeout) as conn, conn.transaction():
         reaped = await conn.fetchrow(
             wsql.nodeless_root_reap, timedelta(seconds=grace_s), batch_size
         )
@@ -718,11 +731,13 @@ async def reap_nodeless_roots(
     if settled_hooks:
         from taskq.workflows._effects import deliver_settled_terminal_intents
 
-        await deliver_settled_terminal_intents(pool, wsql)
+        await deliver_settled_terminal_intents(pool, wsql, timeout=acquire_timeout)
     return int(reaped["reaped"])
 
 
-async def reap_phantom_ledger(pool: asyncpg.Pool, wsql: WorkflowSql) -> int:
+async def reap_phantom_ledger(
+    pool: asyncpg.Pool, wsql: WorkflowSql, *, acquire_timeout: float | None = None
+) -> int:
     """The fenced-attempt sweep arm: fence every
     'running' ledger row whose FLOW is terminal — the rows-alone
     reconstruction reconciles (pin 15). Returns the reaped count.
@@ -733,7 +748,7 @@ async def reap_phantom_ledger(pool: asyncpg.Pool, wsql: WorkflowSql) -> int:
     (:func:`taskq.workflows._reducers.forget_flow_reducers`), bounding the
     per-process cache by the live flow runs instead of every flow run
     ever finalized here."""
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         rows = await conn.fetch(wsql.phantom_reap)
     for flow_id in {r["flow_id"] for r in rows}:
         forget_flow_reducers(JobId(flow_id))
@@ -847,6 +862,7 @@ async def sweep_hold_stamps(
     wsql: WorkflowSql,
     *,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The hold-stamp reconcile arm — the SIGKILL-during-a-held-loop
     wedge's fleet-level fix (measured in the soak).
@@ -892,7 +908,7 @@ async def sweep_hold_stamps(
     Every pin that calls this function directly uses its own default (200);
     the leader's 100 is pinned at the wiring in
     ``tests/test_leader_sweep_tick_table.py``."""
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         rows = await conn.fetch(wsql.hold_stamp_reconcile, batch_size)
     cleared_count = len(rows)
     if cleared_count:
@@ -921,6 +937,7 @@ async def prune_delivered_outbox(
     *,
     retention: timedelta,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The delivered outbox's TTL arm (measured in the soak): a delivered
     outbox row is narration — the consumer rows exist (the drain's
@@ -932,7 +949,7 @@ async def prune_delivered_outbox(
     a deleted undelivered row is a lost delivery). ``retention`` is the
     deletion-sweep family's zero-means-off sentinel: the caller's
     settings gate skips the arm entirely at ``timedelta(0)``."""
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         rows = await conn.fetch(wsql.outbox_retention, batch_size, retention)
     return len(rows)
 
@@ -942,6 +959,7 @@ async def prune_expired_step_cache(
     wsql: WorkflowSql,
     *,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The step cache's retention arm: an EXPIRED cache row is
     dead weight — the lookup's freshness leg already refuses it (a
@@ -953,7 +971,7 @@ async def prune_expired_step_cache(
     freshness decision is the LOOKUP's — this arm never touches a
     fresh row (a deleted fresh row is a re-execution the next run
     would have skipped)."""
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         rows = await conn.fetch(wsql.step_cache_retention, batch_size)
     return len(rows)
 
@@ -998,6 +1016,7 @@ async def prune_wf_edge(
     *,
     retention: timedelta,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The edge ledger's retention arm — the
     flows-side pass: the terminal-aged roots are selected
@@ -1023,7 +1042,7 @@ async def prune_wf_edge(
     default off — they prune FLOW HISTORY, not derived data). The
     ROOTLESS class (a row whose pointee is not a flow root at all) is
     :func:`prune_wf_edge_rootless`'s own pass."""
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         summary = await conn.fetchrow(wsql.edge_retention, batch_size, retention)
     assert summary is not None  # the statement always returns its summary row
     deleted = int(summary["deleted"])
@@ -1032,7 +1051,11 @@ async def prune_wf_edge(
 
 
 async def prune_wf_edge_rootless(
-    pool: asyncpg.Pool, wsql: WorkflowSql, *, batch_size: int = DEFAULT_BATCH_SIZE
+    pool: asyncpg.Pool,
+    wsql: WorkflowSql,
+    *,
+    batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The edge ledger's rootless pass (the orphan identity): an edge
     whose pointee is not a flow root AT ALL — the
@@ -1057,7 +1080,7 @@ async def prune_wf_edge_rootless(
 
     Returns the deleted count."""
     sql = render_rootless_retention_sql(EDGE_ROOTLESS_RETENTION_SQL, wsql.schema)
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         summary = await conn.fetchrow(sql, batch_size)
     assert summary is not None  # the statement always returns its summary row
     return int(summary["deleted"])
@@ -1069,6 +1092,7 @@ async def prune_wf_join_fire(
     *,
     retention: timedelta,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The fire ledger's retention arm — the flows-side pass (the
     law, :func:`prune_wf_edge`'s shape): the terminal-aged ROOTS
@@ -1084,7 +1108,7 @@ async def prune_wf_join_fire(
     the zero-means-off sentinel (default off — flow history prunes only
     when the operator opts in). The rootless class is
     :func:`prune_wf_join_fire_rootless`'s own pass."""
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         summary = await conn.fetchrow(wsql.join_fire_retention, batch_size, retention)
     assert summary is not None
     deleted = int(summary["deleted"])
@@ -1098,6 +1122,7 @@ async def prune_wf_join_fire_rootless(
     *,
     retention: timedelta,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The fire ledger's rootless pass (the orphan identity):
     identity): a fire row whose pointee is not a flow root at all,
@@ -1107,7 +1132,7 @@ async def prune_wf_join_fire_rootless(
     and the walk's advance law (the persisted cursor — a live PK front
     never strands the orphans behind it). Returns the deleted count."""
     sql = render_rootless_retention_sql(JOIN_FIRE_ROOTLESS_RETENTION_SQL, wsql.schema)
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         summary = await conn.fetchrow(sql, batch_size, retention)
     assert summary is not None
     return int(summary["deleted"])
@@ -1119,6 +1144,7 @@ async def prune_wf_step_ledger(
     *,
     retention: timedelta,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The step ledger's retention arm (the family's fastest grower —
     one row per attempt) — the FLOWS-SIDE pass (the law,
@@ -1135,7 +1161,7 @@ async def prune_wf_step_ledger(
     ``retention`` is the zero-means-off sentinel (default off). The
     rootless class is :func:`prune_wf_step_ledger_rootless`'s own
     pass."""
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         summary = await conn.fetchrow(wsql.step_ledger_retention, batch_size, retention)
     assert summary is not None
     deleted = int(summary["deleted"])
@@ -1149,6 +1175,7 @@ async def prune_wf_step_ledger_rootless(
     *,
     retention: timedelta,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The step ledger's rootless pass (the orphan identity):
     identity): a ledger row whose pointee is not a flow root at all,
@@ -1156,7 +1183,7 @@ async def prune_wf_step_ledger_rootless(
     it. See :func:`prune_wf_edge_rootless` (the cadence, the persisted
     cursor's advance law). Returns the deleted count."""
     sql = render_rootless_retention_sql(STEP_LEDGER_ROOTLESS_RETENTION_SQL, wsql.schema)
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         summary = await conn.fetchrow(sql, batch_size, retention)
     assert summary is not None
     return int(summary["deleted"])
@@ -1168,6 +1195,7 @@ async def prune_wf_signals(
     *,
     retention: timedelta,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The signal ledger's retention arm — the flows-side pass (the
     law, :func:`prune_wf_edge`'s shape): the terminal-aged ROOTS
@@ -1181,7 +1209,7 @@ async def prune_wf_signals(
     arms own those). ``retention`` is the zero-means-off sentinel
     (default off). The rootless class is
     :func:`prune_wf_signals_rootless`'s own pass."""
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         summary = await conn.fetchrow(wsql.signals_retention, batch_size, retention)
     assert summary is not None
     deleted = int(summary["deleted"])
@@ -1195,6 +1223,7 @@ async def prune_wf_signals_rootless(
     *,
     retention: timedelta,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The signal ledger's rootless pass (the orphan identity):
     identity): a signal row whose pointee is not a flow root at all,
@@ -1202,7 +1231,7 @@ async def prune_wf_signals_rootless(
     it. See :func:`prune_wf_edge_rootless` (the cadence, the persisted
     cursor's advance law). Returns the deleted count."""
     sql = render_rootless_retention_sql(SIGNALS_ROOTLESS_RETENTION_SQL, wsql.schema)
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         summary = await conn.fetchrow(sql, batch_size, retention)
     assert summary is not None
     return int(summary["deleted"])
@@ -1214,6 +1243,7 @@ async def prune_wf_node_progress(
     *,
     retention: timedelta,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The progress state's retention arm — the flows-side pass through
     the node rows: the terminal-aged roots selected first
@@ -1245,7 +1275,7 @@ async def prune_wf_node_progress(
 
     Returns the pass's TOTAL deleted count (the progress rows + the
     stream rows — both deletes happened)."""
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         summary = await conn.fetchrow(wsql.node_progress_retention, batch_size, retention)
     assert summary is not None
     deleted = int(summary["deleted"]) + int(summary["stream_deleted"])
@@ -1259,6 +1289,7 @@ async def prune_wf_node_progress_rootless(
     *,
     retention: timedelta,
     batch_size: int = DEFAULT_BATCH_SIZE,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The progress state's rootless pass: a progress row whose NODE does
     not ground a live flow
@@ -1279,7 +1310,7 @@ async def prune_wf_node_progress_rootless(
     cursor's advance law. Returns the TOTAL deleted count (the progress
     rows + the stream rows)."""
     sql = render_rootless_retention_sql(NODE_PROGRESS_ROOTLESS_RETENTION_SQL, wsql.schema)
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         summary = await conn.fetchrow(sql, batch_size, retention)
     assert summary is not None
     return int(summary["deleted"]) + int(summary["stream_deleted"])
@@ -1290,6 +1321,7 @@ async def sweep_loop_budget(
     wsql: WorkflowSql,
     *,
     batch_size: int = 100,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The budget sweep arm — the loop walls' enforcer: the BUDGET
     wall (a running loop whose ``budget_deadline`` is past PG's
@@ -1344,7 +1376,7 @@ async def sweep_loop_budget(
 
     notify_targets_by_pair: dict[tuple[object, object], dict[str, Any]] = {}
     settled_hooks = 0
-    async with pool.acquire() as conn, conn.transaction():
+    async with pool.acquire(timeout=acquire_timeout) as conn, conn.transaction():
         loops = await conn.fetch(render_loop_sql(LOOP_BUDGET_SWEEP_SQL, wsql.schema), batch_size)
         if not loops:
             return 0
@@ -1503,7 +1535,7 @@ async def sweep_loop_budget(
     if settled_hooks:
         from taskq.workflows._effects import deliver_settled_terminal_intents
 
-        await deliver_settled_terminal_intents(pool, wsql)
+        await deliver_settled_terminal_intents(pool, wsql, timeout=acquire_timeout)
     if notify_targets_by_pair:
         # STRICTLY POST-COMMIT: the siblings this exhaustion marked
         # cooperatively are still running; the knock tells their workers the
@@ -1512,5 +1544,6 @@ async def sweep_loop_budget(
             schema=wsql.schema,
             pool=pool,
             targets=list(notify_targets_by_pair.values()),
+            acquire_timeout=acquire_timeout,
         )
     return exhausted

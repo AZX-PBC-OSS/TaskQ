@@ -304,11 +304,10 @@ async def _run_escalate_exhaust_estate(
         batch_size: int = DEFAULT_BATCH_SIZE,
         default_max_attempts: int = 3,
         default_retry_kind: str = "transient",
+        acquire_timeout: float | None = None,
     ) -> int:
-        # The signature MIRRORS the real ``drain_outbox`` (the house's
-        # double-signature gate: a double that is narrower than the callable
-        # it replaces would silently stop standing in for it) and every
-        # parameter is forwarded to it unchanged.
+        # The signature mirrors the real ``drain_outbox`` and forwards every
+        # parameter unchanged.
         # Waiting BEFORE any connection or transaction is acquired: a held
         # gate pins no pool slot and no row lock.
         tick = asyncio.current_task()
@@ -328,6 +327,7 @@ async def _run_escalate_exhaust_estate(
                 batch_size=batch_size,
                 default_max_attempts=default_max_attempts,
                 default_retry_kind=default_retry_kind,
+                acquire_timeout=acquire_timeout,
             )
         finally:
             if tick is not None:
@@ -343,9 +343,18 @@ async def _run_escalate_exhaust_estate(
     seat_results: list[EmitWakeResult] = []
 
     async def _observing_wake(
-        pool: asyncpg.Pool, wsql: WorkflowSql, *, flow_id: JobId
+        pool: asyncpg.Pool,
+        wsql: WorkflowSql,
+        *,
+        flow_id: JobId,
+        acquire_timeout: float | None = None,
     ) -> EmitWakeResult:
-        result = await real_wake(pool, wsql, flow_id=flow_id)
+        result = await real_wake(
+            pool,
+            wsql,
+            flow_id=flow_id,
+            acquire_timeout=acquire_timeout,
+        )
         seat_results.append(result)
         return result
 

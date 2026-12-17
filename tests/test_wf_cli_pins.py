@@ -19,6 +19,7 @@ import sys
 import types
 from asyncio import to_thread
 from collections.abc import Awaitable, Callable, Iterator
+from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime
 from typing import Any, cast
@@ -912,6 +913,142 @@ async def test_retry_reopens_the_failed_closure_and_the_run_completes(
     # The run resumes: the drive reaches terminal (the second attempt passes).
     outcome = await flow_runner.drive(flow_id)
     assert outcome == "terminal"
+
+
+async def test_flows_cancel_and_retry_bound_their_pool_checkouts(
+    cli_settings: Any,
+    wf_pool: Any,
+    wf_schema: str,
+    demo_app_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Both operator verbs bound pool checkouts by ``TASKQ_ADMIN_ACQUIRE_TIMEOUT``
+    (including cancel's run-existence preflight via ``pool.acquire(timeout=...)``
+    without overriding the statement timeout), and a saturated pool fails both
+    commands cleanly instead of hanging."""
+    from collections.abc import AsyncGenerator
+
+    import taskq.cli as cli_mod
+    import taskq.workflows as workflows_mod
+
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "1.75")
+    seen: list[tuple[str, float | None]] = []
+    preflight_acquire_timeouts: list[float | None] = []
+    preflight_statement_timeouts: list[float | None] = []
+    original_flows_pool = cli_mod._flows_pool
+
+    class _PreflightRecordingConn:
+        def __init__(self, conn: Any) -> None:
+            self._conn = conn
+
+        async def fetchval(
+            self,
+            query: str,
+            *args: object,
+            column: int = 0,
+            # Why: mirrors asyncpg.Connection.fetchval to detect any per-call statement override.
+            timeout: float | None = None,  # noqa: ASYNC109
+        ) -> Any:
+            preflight_statement_timeouts.append(timeout)
+            return await self._conn.fetchval(query, *args, column=column, timeout=timeout)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._conn, name)
+
+    class _PreflightRecordingPool:
+        def __init__(self, pool: Any) -> None:
+            self._pool = pool
+
+        @asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            # Why: mirrors asyncpg.Pool.acquire, whose keyword bounds the pool checkout wait.
+            timeout: float | None = None,  # noqa: ASYNC109
+        ) -> AsyncGenerator[Any, None]:
+            preflight_acquire_timeouts.append(timeout)
+            async with self._pool.acquire(timeout=timeout) as conn:
+                yield _PreflightRecordingConn(conn)
+
+        async def fetchval(self, *_args: object, **_kwargs: object) -> Any:
+            raise AssertionError(
+                "flows cancel preflight must use pool.acquire(timeout=...) instead of "
+                "pool.fetchval(timeout=...), which bounds only the statement"
+            )
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._pool, name)
+
+    @asynccontextmanager
+    async def _recording_flows_pool(settings: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+        async with original_flows_pool(settings, **kwargs) as pool:
+            yield _PreflightRecordingPool(pool)
+
+    monkeypatch.setattr(cli_mod, "_flows_pool", _recording_flows_pool)
+
+    async def _cancel(pool: Any, **kwargs: Any) -> int:
+        seen.append(("cancel", kwargs.get("acquire_timeout")))
+        return 1
+
+    async def _retry(pool: Any, **kwargs: Any) -> int:
+        seen.append(("retry", kwargs.get("acquire_timeout")))
+        return 1
+
+    monkeypatch.setattr(workflows_mod, "cancel_workflow_run", _cancel)
+    monkeypatch.setattr(workflows_mod, "retry_workflow_node", _retry)
+
+    run_id = await _held_run(wf_pool, wf_schema)
+    cancelled = await to_thread(runner.invoke, app, ["flows", "cancel", run_id])
+    assert cancelled.exit_code == 0, cancelled.output
+    retried = await to_thread(runner.invoke, app, ["flows", "retry", run_id, "review"])
+    assert retried.exit_code == 0, retried.output
+
+    assert seen == [("cancel", 1.75), ("retry", 1.75)], (
+        f"an operator verb reached the engine without the CLI's checkout bound: {seen}"
+    )
+    assert preflight_acquire_timeouts == [1.75], (
+        f"cancel's run-existence preflight did not bound pool.acquire: {preflight_acquire_timeouts}"
+    )
+    assert preflight_statement_timeouts == [None], (
+        "cancel's run-existence preflight must not override statement timeout with "
+        f"admin_acquire_timeout: {preflight_statement_timeouts}"
+    )
+
+    # Saturation control: drive both commands against a pool that refuses
+    # unbounded checkouts and expires bounded checkouts with a bare TimeoutError().
+    monkeypatch.undo()
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "1.75")
+    saturated_timeouts: list[float | None] = []
+
+    class _SaturatedPool:
+        @asynccontextmanager
+        async def acquire(
+            self,
+            *,
+            # Why: mirrors asyncpg.Pool.acquire, raising on entry when the pool is saturated.
+            timeout: float | None = None,  # noqa: ASYNC109
+        ) -> AsyncGenerator[Any, None]:
+            saturated_timeouts.append(timeout)
+            if timeout is None:
+                raise AssertionError("CLI checkout carried no acquire timeout")
+            raise TimeoutError()
+            yield  # pragma: no cover
+
+    @asynccontextmanager
+    async def _saturated_flows_pool(settings: Any, **kwargs: Any) -> AsyncGenerator[Any, None]:
+        yield _SaturatedPool()
+
+    monkeypatch.setattr(cli_mod, "_flows_pool", _saturated_flows_pool)
+
+    saturated_cancel = await to_thread(runner.invoke, app, ["flows", "cancel", run_id])
+    assert saturated_cancel.exit_code == 1, saturated_cancel.output
+    assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in plain_cli_output(saturated_cancel.output)
+
+    saturated_retry = await to_thread(runner.invoke, app, ["flows", "retry", run_id, "review"])
+    assert saturated_retry.exit_code == 1, saturated_retry.output
+    assert "TASKQ_ADMIN_ACQUIRE_TIMEOUT" in plain_cli_output(saturated_retry.output)
+
+    assert saturated_timeouts == [1.75, 1.75], saturated_timeouts
 
 
 async def test_retry_not_applied_copy_drops_the_impossible_cause_and_names_the_root_law(

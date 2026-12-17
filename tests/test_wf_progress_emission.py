@@ -308,15 +308,23 @@ class _BarrierConn:
 
 
 class _GatedFlushPool:
-    """The real pool; every acquisition yields a barrier connection."""
+    """The real pool; every acquisition yields a barrier connection and
+    records the checkout bound it was asked for."""
 
     def __init__(self, pool: asyncpg.Pool, gate: _FirstStatementGate) -> None:
         self._pool = pool
         self._gate = gate
+        self.timeouts: list[float | None] = []
 
     @asynccontextmanager
-    async def acquire(self) -> AsyncGenerator[_BarrierConn]:
-        conn = await self._pool.acquire()
+    async def acquire(
+        self,
+        *,
+        # Why: this mirrors asyncpg.Pool.acquire, whose own keyword IS the checkout bound the emitter threads through.
+        timeout: float | None = None,  # noqa: ASYNC109
+    ) -> AsyncGenerator[_BarrierConn]:
+        self.timeouts.append(timeout)
+        conn = await self._pool.acquire(timeout=timeout)
         try:
             yield _BarrierConn(conn, self._gate)
         finally:
@@ -428,7 +436,7 @@ async def test_flush_failure_never_fails_the_body(wf_sql: Any, wf_schema: str) -
     from taskq.workflows._progress import ProgressEmitter
 
     class BrokenPool:
-        def acquire(self) -> Any:
+        def acquire(self, *, timeout: float | None = None) -> Any:
             raise ConnectionError("the pool is broken (the simulated outage)")
 
     emitter = ProgressEmitter(
@@ -466,6 +474,31 @@ async def test_emission_disabled_counts_and_writes_nothing(
     assert emitter.flushes == 0 and emitter.appended == 0
     await emitter.aclose()
     assert emitter.write_errors == 0
+
+
+async def test_every_emitter_flush_uses_the_bound_it_was_given(
+    wf_pool: asyncpg.Pool, wf_sql: Any
+) -> None:
+    """A runner-built emitter carries the runner's pool-checkout bound into
+    every flush, so a saturated pool can never park the attempt's progress
+    write on the pool's own (unbounded, or much larger) wait."""
+    gate = _FirstStatementGate()
+    pool = _GatedFlushPool(wf_pool, gate)
+    emitter = ProgressEmitter(
+        pool,  # pyright: ignore[reportArgumentType]
+        wf_sql,
+        flow_id=JobId(new_uuid()),
+        node_id=JobId(new_uuid()),
+        cadence_s=0.01,
+        acquire_timeout=7.5,
+    )
+    for i in range(3):
+        await emitter.emit(i, f"e{i}", None)
+    await emitter.aclose()
+    assert pool.timeouts, "the emitter never checked out a connection"
+    assert set(pool.timeouts) == {7.5}, (
+        f"a flush checked out without the emitter's bound: {pool.timeouts}"
+    )
 
 
 async def test_drop_counter_on_the_record(

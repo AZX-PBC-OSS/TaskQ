@@ -18,6 +18,7 @@ from typing import Any
 
 import asyncpg
 import pytest
+from asyncpg.transaction import Transaction
 from pydantic import BaseModel
 
 from taskq._ids import new_uuid
@@ -553,6 +554,188 @@ async def test_a_workflow_declared_string_hook_masks_the_persisted_hold_context(
     assert len(holds) == 1
     assert "tenant-acme" not in str(holds[0].payload), holds[0].payload
     assert "[tenant]" in str(holds[0].payload), holds[0].payload
+
+
+async def test_a_hold_redactor_timeout_burns_the_author_retry_ladder(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """Hold-context redaction is author code even though it runs beside the
+    hold write; its timeout fails the step instead of reclaiming the attempt."""
+
+    def deadline(_text: str) -> str:
+        raise TimeoutError("the author's hold-redaction deadline")
+
+    async def hold_body(ctx: StepContext, params: Ingest) -> Any:
+        return await ctx.wait_signal(Approval, timeout_s=120.0, reason="approval needed")
+
+    app = WorkflowApp()
+
+    @app.workflow("hold_redactor_deadline_flow", redact=deadline)
+    def hold_flow() -> Promise[object]:
+        return build(step(hold_body, Ingest(doc_id="d1"), key="review"))
+
+    runner = FlowRunner(app.get("hold_redactor_deadline_flow"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id, until="terminal", max_ticks=20) == "terminal"
+
+    node = await wf_conn.fetchrow(
+        f'SELECT status, error_class FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'review' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    assert (node["status"], node["error_class"]) == ("failed", "TimeoutError"), dict(node)
+    rows = await wf_conn.fetch(
+        f'SELECT status FROM "{wf_schema}".wf_step_ledger WHERE flow_id = $1', flow_id
+    )
+    statuses = [row["status"] for row in rows]
+    assert statuses.count("failed") == 3, statuses
+    assert "crashed" not in statuses, statuses
+
+
+@pytest.mark.parametrize("failure_site", ["deadline", "commit"])
+async def test_a_hold_statement_timeout_reclaims_without_burning_the_ladder(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_site: str,
+) -> None:
+    """The complementary boundary: a database expiry in the hold mint still
+    reclaims, and the next attempt can register the same wait successfully."""
+    from taskq.workflows.api import _hitl
+
+    original_deadline = _hitl._deadline_expr
+    armed = True
+
+    async def expire_deadline(*args: Any, **kwargs: Any) -> Any:
+        nonlocal armed
+        if failure_site == "deadline" and armed:
+            armed = False
+            raise TimeoutError("the hold deadline statement timed out")
+        return await original_deadline(*args, **kwargs)
+
+    monkeypatch.setattr(_hitl, "_deadline_expr", expire_deadline)
+    if failure_site == "commit":
+        original_register = _hitl.register_hold
+        original_exit = Transaction.__aexit__
+        in_hold_register = False
+
+        async def track_hold_register(*args: Any, **kwargs: Any) -> Any:
+            nonlocal in_hold_register
+            in_hold_register = True
+            try:
+                return await original_register(*args, **kwargs)
+            finally:
+                in_hold_register = False
+
+        async def expire_hold_commit(
+            transaction: Transaction, extype: Any, exc: Any, tb: Any
+        ) -> Any:
+            nonlocal armed
+            if in_hold_register and extype is None and armed:
+                armed = False
+                raise TimeoutError("the hold commit timed out")
+            return await original_exit(transaction, extype, exc, tb)
+
+        monkeypatch.setattr(_hitl, "register_hold", track_hold_register)
+        monkeypatch.setattr(Transaction, "__aexit__", expire_hold_commit)
+    app = WorkflowApp()
+    flow_name = f"hold_statement_{failure_site}_flow"
+
+    @app.workflow(flow_name)
+    def hold_flow() -> Promise[object]:
+        return build(step(_wait_body, Ingest(doc_id="d1"), key="review"))
+
+    runner = FlowRunner(app.get(flow_name), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    with pytest.raises(TimeoutError):
+        await runner.drive(flow_id, max_ticks=1)
+
+    rows = await wf_conn.fetch(
+        f'SELECT status, error_class FROM "{wf_schema}".wf_step_ledger WHERE flow_id = $1',
+        flow_id,
+    )
+    assert [dict(row) for row in rows] == [{"status": "crashed", "error_class": "TimeoutError"}]
+    node = await wf_conn.fetchrow(
+        f'SELECT status, attempt FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'review' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    assert (node["status"], node["attempt"]) == ("scheduled", 1)
+    assert await runner.drive(flow_id, until="held") == "held"
+
+
+class _CheckoutReleaseTimeoutPool:
+    """Delegate acquisition, then expire once while releasing the checkout."""
+
+    def __init__(self, inner: asyncpg.Pool) -> None:
+        self._inner = inner
+        self.expired = False
+        self._armed = False
+
+    def expire_next_release(self) -> None:
+        self._armed = True
+
+    def acquire(self, **kwargs: object) -> Any:
+        acquired = self._inner.acquire(**kwargs)  # type: ignore[arg-type]
+        outer = self
+
+        class _ReleaseTimeout:
+            async def __aenter__(self) -> Any:
+                return await acquired.__aenter__()
+
+            async def __aexit__(self, *args: object) -> None:
+                await acquired.__aexit__(*args)
+                if outer._armed and not outer.expired:
+                    outer.expired = True
+                    raise TimeoutError("simulated checkout release timeout")
+
+        return _ReleaseTimeout()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+async def test_a_hold_checkout_release_timeout_reclaims_without_burning_the_ladder(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """Releasing an acquire-only checkout is machinery too.
+
+    The wait's payload validation and redaction stay author code, but a timeout
+    returning its connection to the pool must not be charged to the author.
+    """
+    pool = _CheckoutReleaseTimeoutPool(wf_pool)
+    app = WorkflowApp()
+
+    async def release_during_hold(ctx: StepContext, params: Ingest) -> Any:
+        pool.expire_next_release()
+        return await ctx.wait_signal(Approval, timeout_s=120.0)
+
+    @app.workflow("hold_checkout_release_timeout_flow")
+    def hold_flow() -> Promise[object]:
+        return build(step(release_during_hold, Ingest(doc_id="d1"), key="review"))
+
+    runner = FlowRunner(app.get("hold_checkout_release_timeout_flow"), pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    with pytest.raises(TimeoutError):
+        await runner.drive(flow_id, max_ticks=1)
+
+    assert pool.expired
+    rows = await wf_conn.fetch(
+        f'SELECT status, error_class FROM "{wf_schema}".wf_step_ledger WHERE flow_id = $1',
+        flow_id,
+    )
+    assert [dict(row) for row in rows] == [{"status": "crashed", "error_class": "TimeoutError"}]
+    node = await wf_conn.fetchrow(
+        f'SELECT status, attempt FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'review' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    assert (node["status"], node["attempt"]) == ("scheduled", 1)
+    assert await runner.drive(flow_id, until="held") == "held"
 
 
 async def test_the_hold_redactor_comes_from_the_compiled_declaration(

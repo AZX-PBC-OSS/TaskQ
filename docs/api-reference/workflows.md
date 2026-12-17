@@ -257,10 +257,10 @@ pool cannot be read, the prime is a logged best-effort miss and never fails the
 body. What a page that then passes `conn=` sees depends on why the prime missed:
 a restricted `pg_control_system` role is an authoring or configuration error and
 is refused deterministically with `EmitTransactionError`, while a saturated pool
-is transient and raises the builtin `TimeoutError` after the one-second bounded
-checkout. The runner's retry ladder retries that once the pool frees a
-connection, so pool pressure never terminal-fails a source on its first attempt.
-A page that does not pass `conn=` is unaffected either way. A writable physical
+is transient and raises a `TimeoutError` after the one-second bounded
+checkout. The runner reclaims the attempt without spending its retry budget, so
+the next claim completes the source once the pool frees a connection. A page
+that does not pass `conn=` is unaffected either way. A writable physical
 clone from `pg_basebackup` or PITR keeps the same `system_identifier`, so this
 check cannot tell it apart from the primary cluster; point `conn` at the pool's
 own cluster yourself.
@@ -915,25 +915,32 @@ the run key, and `run_key=` rides as the alias.
   19 pool to use `ON CONFLICT DO SELECT`.
 
 `retry_workflow_node(pool, *, schema, flow_id, node_key, reason=None,
-principal=None)` returns `int` and is the ID-addressed manual resume, using the
-exit operations' own compare-and-set statements for a caller holding no
-compiled definition. It re-arms the node's terminal-failed rows, re-opens the
-run, and re-arms its exit-skipped branches, now pending with the skip envelope
-cleared, in one transaction. A cancelled run refuses, because the cancel was
-deliberate. The return is the number of node rows re-armed, or 0 when nothing
-was resumable; a map's failed children share one step key, so one grant re-arms
-every failed row of that key at once. The action is written to the audit row.
+principal=None, acquire_timeout=None)` returns `int` and is the ID-addressed
+manual resume: it uses the exit operations' own compare-and-set statements for
+a caller holding no compiled definition. It re-arms the node's terminal-failed
+rows, re-opens the run, and re-arms its exit-skipped branches, now pending with
+the skip envelope cleared, in one transaction. A cancelled run refuses, because
+the cancel was deliberate. The return is the number of node rows re-armed, or 0
+when nothing was resumable; a map's failed children share one step key, so one
+grant re-arms every failed row of that key at once. The action is written to the
+audit row. `acquire_timeout` bounds each pool checkout the verb makes, so a
+saturated pool fails the call instead of parking it. `None` is unbounded on a
+raw `asyncpg.Pool` and inherits a default bound only from a pool adapter such
+as `BoundedPool`.
 
-`cancel_workflow_run(pool, *, schema, flow_id, reason=None, principal=None)`
-returns `int` and is the ID-addressed cancel. The flow flip is the
-linearization point: every non-terminal node and held signal resolves in the
-same snapshot, and the children's cancels follow iteratively through a worklist
-walk rather than Python recursion. It is idempotent, so cancelling twice is one
-cancel, and who cancelled is a row rather than a log line. The return is the sum
-over every run the cascade visited, the root plus each cascaded child, of that
-run's held signals cancelled plus one. An already-terminal run contributes 0 as
-the idempotent no-op, so a family of two runs holding 3 and 1 signals returns 6,
-while a terminal run returns 0.
+`cancel_workflow_run(pool, *, schema, flow_id, reason=None, principal=None,
+acquire_timeout=None)` returns `int` and is the ID-addressed cancel. The flow
+flip is the linearization point: every non-terminal node and held signal
+resolves in the same snapshot, and the children's cancels follow iteratively
+through a worklist walk rather than Python recursion. It is idempotent, so
+cancelling twice is one cancel, and who cancelled is a row rather than a log
+line. The return is the sum over every run the cascade visited, the root plus
+each cascaded child, of that run's held signals cancelled plus one. An
+already-terminal run contributes 0 as the idempotent no-op, so a family of two
+runs holding 3 and 1 signals returns 6, while a terminal run returns 0.
+`acquire_timeout` bounds each pool checkout the verb and its cascade make.
+`None` is unbounded on a raw `asyncpg.Pool` and inherits a default bound only
+from a pool adapter such as `BoundedPool`.
 
 The dispatch contract: fleet bodies resolve from the registered definition,
 while a direct run of an unregistered compiled graph uses the graph's own node

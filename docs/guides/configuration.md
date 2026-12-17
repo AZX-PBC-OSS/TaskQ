@@ -143,7 +143,7 @@ stop.
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `TASKQ_DISPATCHER_COMMAND_TIMEOUT` | `5.0` | per-query timeout for dispatcher and leader connections, and the deadline around each one-second leader-loop iteration |
+| `TASKQ_DISPATCHER_COMMAND_TIMEOUT` | `5.0` | per-query timeout for dispatcher and leader connections, the deadline around each one-second leader-loop iteration, and the bound on a dispatched workflow attempt's own pool checkouts |
 | `TASKQ_SLOT_COMMAND_TIMEOUT` | unset | per-statement timeout for the per-slot pool; unset means unbounded |
 | `TASKQ_MAX_PENDING_LOCK_TIMEOUT_MS` | `5000.0` | bounded wait for the max-pending advisory lock |
 | `TASKQ_UNIQUE_FOR_LOCK_TIMEOUT_MS` | `5000.0` | bounded wait for the unique-for lock |

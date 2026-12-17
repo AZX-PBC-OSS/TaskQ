@@ -764,6 +764,54 @@ async def test_refused_cancel_lands_on_the_banner_never_a_400_wall(
         assert wall.status_code == 400
 
 
+async def test_the_operator_doors_bound_their_engine_checkouts(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    lifecycle_app_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """All three run-mutating doors hand the engine the admin pool's own
+    checkout bound (``TASKQ_ADMIN_ACQUIRE_TIMEOUT``), so a saturated pool fails
+    the request instead of parking it behind every later request."""
+    import taskq.workflows as workflows_mod
+
+    monkeypatch.setenv("TASKQ_ADMIN_ACQUIRE_TIMEOUT", "1.75")
+    schema = module_pg_schema.schema_name
+    run_id = await _seed_run(module_pg_pool, schema, name="lifecycle_map_doomed_flow")
+    seen: list[tuple[str, float | None]] = []
+
+    async def _cancel(pool: Any, **kwargs: Any) -> int:
+        seen.append(("cancel", kwargs.get("acquire_timeout")))
+        return 1
+
+    async def _retry(pool: Any, **kwargs: Any) -> int:
+        seen.append(("retry", kwargs.get("acquire_timeout")))
+        return 1
+
+    monkeypatch.setattr(workflows_mod, "cancel_workflow_run", _cancel)
+    monkeypatch.setattr(workflows_mod, "retry_workflow_node", _retry)
+
+    app = _make_admin_app(module_pg_pool, schema, wf_app=sys.modules[MODULE_NAME].app)  # type: ignore[attr-defined]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test", follow_redirects=False
+    ) as http:
+        await http.get("/queues")
+        cancel = await http.post(
+            f"/api/runs/{run_id}/cancel", data={"csrf_token": _csrf_of(http), "reason": "x"}
+        )
+        assert cancel.status_code == 303, cancel.text
+        retry = await http.post(
+            f"/api/runs/{run_id}/nodes/src/retry", data={"csrf_token": _csrf_of(http)}
+        )
+        assert retry.status_code == 303, retry.text
+        rerun = await http.post(f"/api/runs/{run_id}/rerun", data={"csrf_token": _csrf_of(http)})
+        assert rerun.status_code == 303, rerun.text
+
+    assert seen == [("cancel", 1.75), ("retry", 1.75), ("retry", 1.75)], (
+        f"an operator door reached the engine without the admin pool's checkout bound: {seen}"
+    )
+
+
 # ── the unbounded reads ───────────────────────────────────────────────────
 
 

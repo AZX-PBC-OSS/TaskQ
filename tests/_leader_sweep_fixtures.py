@@ -118,10 +118,13 @@ class FakePool:
         self._fixed_conn = conn
         self._conns: list[FakeConn] = []
         self.acquire_count = 0
+        #: The bound each checkout asked for (None = the pool's own wait).
+        self.acquire_timeouts: list[float | None] = []
 
     @asynccontextmanager
     async def acquire(self, *, timeout: float | None = None) -> AsyncGenerator[FakeConn, None]:  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire signature.
         self.acquire_count += 1
+        self.acquire_timeouts.append(timeout)
         if self._fixed_conn is not None:
             yield self._fixed_conn
         else:

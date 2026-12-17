@@ -658,7 +658,7 @@ async def deliver_settled_terminal_intents(
     pool: CheckoutPool,
     wsql: WorkflowSql,
     *,
-    timeout: float | None = DEFAULT_DISPATCHER_COMMAND_TIMEOUT,  # noqa: ASYNC109  # Why: the deadline is the parameter — callers thread their own command bound here, and the value is armed as an asyncio.timeout scope inside (an enclosing scope at every call site is exactly what was missing).
+    timeout: float | None = None,  # noqa: ASYNC109  # Why: the deadline is the parameter; callers thread their own command bound here, and the value is armed as an asyncio.timeout scope inside (an enclosing scope at every call site is exactly what was missing).
 ) -> None:
     """Deliver the intents this transaction's settlement just wrote.
 
@@ -671,17 +671,18 @@ async def deliver_settled_terminal_intents(
     *timeout* bounds the WHOLE delivery — pool checkout included — because this
     is an optimisation on an already-durable state: an installed-but-black-holed
     store, or a pool whose every connection is held, must not turn a committed
-    cancel or a finished node into an indefinite wait. ``None`` means the caller
-    holds no deadline of its own and takes the dispatcher's command timeout, the
-    bound every sibling post-commit caller uses. When the deadline fires the
-    intent stays in ``wf_outbox`` for the leader's drain to deliver.
+    cancel or a finished node into an indefinite wait. ``None`` takes the
+    dispatcher's command timeout for the delivery as a whole and leaves each
+    checkout to its pool's own bound (a request path's ``BoundedPool`` holds the
+    admin setting, which this default must not override). When the deadline
+    fires the intent stays in ``wf_outbox`` for the leader's drain to deliver.
     """
     from taskq.workflows._sweep import drain_outbox
 
     deadline = DEFAULT_DISPATCHER_COMMAND_TIMEOUT if timeout is None else timeout
     try:
         async with asyncio.timeout(deadline):
-            await drain_outbox(pool, wsql)
+            await drain_outbox(pool, wsql, acquire_timeout=timeout)
     except Exception as exc:
         # BoundedPool translates checkout timeouts into HTTPException(503);
         # treat those alongside raw transport/checkout failures without

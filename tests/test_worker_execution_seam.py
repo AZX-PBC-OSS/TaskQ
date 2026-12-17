@@ -739,9 +739,11 @@ def _seam_settings(schema: str) -> WorkerSettings:
     )
 
 
-def _seam_deps(pool: asyncpg.Pool, schema: str) -> WorkerDeps:
+def _seam_deps(
+    pool: asyncpg.Pool, schema: str, *, settings: WorkerSettings | None = None
+) -> WorkerDeps:
     return WorkerDeps(
-        settings=_seam_settings(schema),
+        settings=settings or _seam_settings(schema),
         dispatcher_pool=pool,
         heartbeat_pool=pool,
         worker_pool=pool,
@@ -1887,10 +1889,13 @@ class _StatementRecordingPool:
     def __init__(self, pool: asyncpg.Pool) -> None:
         self._pool = pool
         self.statements: list[str] = []
+        #: The checkout bound every acquisition asked for (``None`` = unbounded).
+        self.timeouts: list[float | None] = []
 
     @asynccontextmanager
     async def acquire(self, **kwargs: object) -> AsyncGenerator[Any]:
         recorder = self
+        self.timeouts.append(cast("float | None", kwargs.get("timeout")))
         async with self._pool.acquire(**kwargs) as conn:  # type: ignore[arg-type]  # Why: asyncpg.Pool.acquire's kwargs forwarded verbatim.
 
             class _RecordingConn:
@@ -2499,6 +2504,7 @@ async def test_the_flow_door_hands_the_seam_the_worker_pool_and_its_render_flag(
         handed["pool"] = kwargs["pool"]
         handed["prefer_sql"] = kwargs["prefer_sql"]
         handed["lock_lease"] = kwargs["lock_lease"]
+        handed["acquire_timeout"] = kwargs["acquire_timeout"]
         return seam.FlowExecution(
             outcome="succeeded", step_key="solo", workflow_name="w", flow_id=flow_id
         )
@@ -2551,6 +2557,64 @@ async def test_the_flow_door_hands_the_seam_the_worker_pool_and_its_render_flag(
     )
     assert handed["prefer_sql"] is expected_prefer_sql, handed
     assert handed["lock_lease"] == timedelta(seconds=90), handed
+    assert handed["acquire_timeout"] == 5.0, (
+        "the door did not hand the execution seam the operator's command timeout"
+    )
+
+
+@pytest.mark.integration
+async def test_the_dispatched_attempt_carries_the_operators_command_timeout(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """The operator's ``dispatcher_command_timeout`` reaches the attempt's own
+    machinery: every pool checkout the dispatched attempt makes (the door's
+    reads, the step's substep claim and terminal) waits no longer than the
+    operator configured. Deliberately not the shipped 5s default, so a fallback
+    to the constant fails here."""
+    ran = {"body": False}
+    recording = _StatementRecordingPool(wf_pool)
+
+    async def returns_one() -> int:
+        return 1
+
+    async def body(ctx: Any) -> str:
+        ran["body"] = True
+        await ctx.substep("wired.inner", returns_one)
+        return "done"
+
+    seam.reset_app_registry_for_tests()
+    try:
+        _flow_id, job, worker_id = await _claim_one_flow_node(
+            wf_conn,
+            wf_schema,
+            wf_pool,
+            "seam_command_timeout",
+            lambda: build(step(body, key="solo")),
+        )
+        settings = WorkerSettings.load_from_dict(
+            {
+                "PG_DSN": "postgres://u:p@localhost:5432/db",
+                "schema_name": wf_schema,
+                "LOCK_LEASE": 60,
+                "HEARTBEAT_INTERVAL": 10,
+                "dispatcher_command_timeout": 2.75,
+            }
+        )
+        deps = _seam_deps(cast("asyncpg.Pool", recording), wf_schema, settings=settings)
+        outcome = await _run_flow_door(
+            deps=deps, backend=_seam_backend(deps), job=job, worker_id=worker_id
+        )
+        assert outcome == "succeeded", outcome
+        assert ran["body"], "the dispatched attempt never ran the step body"
+        assert recording.timeouts, "the dispatched attempt made no pool checkout"
+        assert set(recording.timeouts) == {2.75}, (
+            "an attempt checkout left the operator's command timeout: "
+            f"{sorted({str(value) for value in recording.timeouts})}"
+        )
+    finally:
+        seam.reset_app_registry_for_tests()
 
 
 # ── the starvation face: more concurrent steps than dispatcher connections ──

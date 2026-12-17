@@ -27,6 +27,7 @@ import asyncpg
 from taskq._json import loads as _json_loads
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.workflows._childflow import CtxSpawnOps
+from taskq.workflows._machinery import machinery_region, machinery_statement
 from taskq.workflows._progress import ProgressEmitter, validate_emission
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._types import EmitChild
@@ -77,6 +78,7 @@ def build_step_context(
     loop_iteration: int | None = None,
     cancel_state: CancelCarrier | None = None,
     lock_lease: timedelta | None = None,
+    acquire_timeout: float | None = None,
 ) -> StepContext:
     """The one context construction (the claim seam's factory). Both the
     runner's step path and the loop driver's iteration path build through
@@ -107,8 +109,16 @@ def build_step_context(
     ``JobContext`` when the fleet dispatched this attempt (so a shutdown
     or an operator cancel mid-body is visible through the frozen
     context), an embedder's ``CancelState`` on the direct door when one
-    was injected, and ``None`` — a fresh unset event at
-    ``CancelOrigin.NONE`` — for a direct/unit run that injected none."""
+    was injected, and ``None`` (a fresh unset event at
+    ``CancelOrigin.NONE``) for a direct/unit run that injected none.
+
+    ``acquire_timeout`` is the claim's pool-checkout bound: every machinery
+    read the context's own statements make (a substep's ledger claim and
+    terminal, a wait's markers, a cursor read, an emitted page, a spawn's
+    slot and depth reads) carries it, so a saturated pool expires instead of
+    parking a held claim. ``None`` is unbounded on a raw ``asyncpg.Pool`` and
+    inherits a default bound only from a pool adapter such as
+    :class:`~taskq.web._pool.BoundedPool`."""
     return StepContext(
         flow_id=flow_id,
         job_id=job_id,
@@ -135,6 +145,7 @@ def build_step_context(
         _claim_attempt=attempt if physical_attempt is None else physical_attempt,
         _run_priority=run_priority,
         _claim_lease=lock_lease,
+        _acquire_timeout=acquire_timeout,
         _cancel=cancel_state if cancel_state is not None else CancelState(),
     )
 
@@ -228,6 +239,13 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
     #: while the caller's transaction was open. ``None`` = no lease was wired,
     #: and a ``conn=`` emit then refuses loudly rather than guessing one.
     _claim_lease: timedelta | None = None
+    #: The claim's pool-checkout bound, threaded by the runner that built this
+    #: context and carried into every machinery read the context makes (a
+    #: substep's ledger claim and terminal, a wait's markers, a spawn's slot
+    #: read, a caller-conn-free cursor read). ``None`` leaves checkouts
+    #: unbounded on a raw ``asyncpg.Pool`` and inherits a default bound only
+    #: from a pool adapter such as :class:`~taskq.web._pool.BoundedPool`.
+    _acquire_timeout: float | None = None
     # ── the runtime info (the context contract — the observability
     # primitive for body authors) ────────────────────────────────────
     flow_name: str | None = None
@@ -361,10 +379,18 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         statement = render_sql(SOURCE_CURSOR_SQL_TEMPLATE, self._wsql.schema)
         if conn is not None:
             async with caller_conn_guard(conn):
-                await verify_caller_transaction(conn, self._pool)
-                raw = await conn.fetchval(statement, self.job_id, EMIT_CURSOR_KEY)
+                await machinery_statement(
+                    verify_caller_transaction(conn, self._pool),
+                    operation="caller transaction preflight",
+                )
+                raw = await machinery_statement(
+                    conn.fetchval(statement, self.job_id, EMIT_CURSOR_KEY),
+                    operation="caller-owned cursor read",
+                )
         else:
-            async with self._pool.acquire() as pooled:
+            async with machinery_region(
+                self._pool, timeout=self._acquire_timeout, operation="emit cursor read"
+            ) as pooled:
                 raw = await pooled.fetchval(statement, self.job_id, EMIT_CURSOR_KEY)
         if raw is None:
             return {}
@@ -418,6 +444,7 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
             run_priority=self._run_priority,
             conn=conn,
             claim_lease=self._claim_lease,
+            acquire_timeout=self._acquire_timeout,
         )
 
     async def progress(
@@ -526,6 +553,7 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
             legacy_iteration_key=(
                 None if self._loop_iteration is None else f"{iter_prefix}{self._loop_iteration}"
             ),
+            acquire_timeout=self._acquire_timeout,
         )
         if not idempotent:
             return await steps.step(key, fn, *args, idempotent=False)

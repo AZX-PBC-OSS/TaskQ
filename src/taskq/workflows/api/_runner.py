@@ -83,6 +83,13 @@ from taskq.workflows._capability import (
     validate_required_worker_schema,
 )
 from taskq.workflows._emit import EmitBackpressure, prime_pool_target, run_pays_emit_capacity
+from taskq.workflows._machinery import (
+    MachineryTimeoutError,
+    machinery_checkout,
+    machinery_region,
+    machinery_statement,
+    machinery_transaction,
+)
 from taskq.workflows._obs import (
     finish_step_span,
     record_step_deferred,
@@ -660,12 +667,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # the bodies; ``None`` leaves each context with a fresh unset event
         # at ``CancelOrigin.NONE``.
         self._cancel_state = cancel_state
-        # The pool-checkout bound for the runner's own out-of-band settlement
-        # writes (the operator-cancel terminal a loop wall fires on an
-        # already-cancelled run). The fleet door threads the worker's
+        # The pool-checkout bound for every runner-owned and step-context
+        # checkout. The fleet door threads the worker's
         # ``dispatcher_command_timeout``; an embedder that owns no worker
         # settings gets the shared finite default rather than an unbounded
-        # checkout — a starving pool must not park a recovery write forever.
+        # checkout, so a starving pool cannot park the attempt forever.
         self._acquire_timeout = (
             DEFAULT_DISPATCHER_COMMAND_TIMEOUT if acquire_timeout is None else acquire_timeout
         )
@@ -738,6 +744,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         unique_for_lock_timeout_ms: float = DEFAULT_UNIQUE_FOR_LOCK_TIMEOUT_MS,
         _required_worker_schema: int | None = None,
         _inherited_reservation_lineage: bool = False,
+        _checkout_operation: str | None = None,
     ) -> RunClaim:
         """Create the run: the flow root (its payload CARRIES the input) + every
         non-map node upfront (the join-wait rows among
@@ -804,6 +811,10 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
          the root because the floor is a maximum and cannot say whether
          reservations are part of it — a fact a descendant's spawn still needs
          after retention archives the ancestor that declared the reservation.
+
+         *_checkout_operation* names this create's seat in a machinery
+         timeout's message, so a spawn's child create and a direct create are
+         told apart in the operator's log.
 
          *max_active_runs* TIGHTENS the workflow's declared
          ``max_active_runs=`` cap for this create (higher values raise
@@ -1011,8 +1022,19 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 WF_ON_TERMINAL_KEY: run_terminal_binding_template(self._on_terminal),
                 WF_ON_TERMINAL_PENDING_KEY: True,
             }
+        # The checkout is marked alone: this block encodes the author's input
+        # and resolves the keyed payload models while it holds the connection,
+        # so each machinery statement is marked one at a time.
+        operation = _checkout_operation or "run create"
         try:
-            async with self.pool.acquire() as conn, conn.transaction():
+            async with (
+                machinery_checkout(
+                    self.pool,
+                    timeout=self._acquire_timeout,
+                    operation=operation,
+                ) as conn,
+                machinery_transaction(conn, operation=operation),
+            ):
                 # The admission window: a capped or identity-deduped workflow
                 # serializes its producers on advisory locks for the rest of this
                 # transaction. An explicit run key whose committed run exists is
@@ -1022,11 +1044,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 if (
                     effective_max_active_runs is not None or window_dedupe is not None
                 ) and run_key is not None:
-                    adopted = await adopt_committed_run(
-                        conn,
-                        self.wsql,
-                        scope=run_scope,
-                        run_key=run_key,
+                    adopted = await machinery_statement(
+                        adopt_committed_run(
+                            conn,
+                            self.wsql,
+                            scope=run_scope,
+                            run_key=run_key,
+                        ),
+                        operation="committed run adoption",
                     )
                     if adopted is not None:
                         self._refuse_claim_capability_drift(
@@ -1038,12 +1063,15 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     # workflow's capacity lock second (below). Every producer
                     # takes them in this order, so no cycle can form.
                     identity, window = window_dedupe
-                    await acquire_unique_for_lock(
-                        conn,
-                        schema=self.schema,
-                        workflow=self.compiled.name,
-                        identity_key=identity,
-                        timeout_ms=unique_for_lock_timeout_ms,
+                    await machinery_statement(
+                        acquire_unique_for_lock(
+                            conn,
+                            schema=self.schema,
+                            workflow=self.compiled.name,
+                            identity_key=identity,
+                            timeout_ms=unique_for_lock_timeout_ms,
+                        ),
+                        operation="identity lock",
                     )
                     named: RunClaim | None = None
                     if run_key is not None:
@@ -1051,11 +1079,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                         # ALWAYS outranks the window when it names a run, and the
                         # lock-free read above may predate a concurrent create's
                         # commit.
-                        named = await read_named_run(
-                            conn,
-                            self.wsql,
-                            scope=run_scope,
-                            run_key=run_key,
+                        named = await machinery_statement(
+                            read_named_run(
+                                conn,
+                                self.wsql,
+                                scope=run_scope,
+                                run_key=run_key,
+                            ),
+                            operation="named run read",
                         )
                         if named is not None and named.status != "pending":
                             self._refuse_claim_capability_drift(
@@ -1067,14 +1098,17 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                         # A pending named root skips this branch: this retry's own
                         # insert completes that interrupted create rather than
                         # stranding its key on an orphan the reaper can only fail.
-                        existing = await find_run_within_window(
-                            conn,
-                            self.wsql,
-                            workflow=self.compiled.name,
-                            scope=run_scope,
-                            identity_key=identity,
-                            states=effective_unique_states,
-                            window=window,
+                        existing = await machinery_statement(
+                            find_run_within_window(
+                                conn,
+                                self.wsql,
+                                workflow=self.compiled.name,
+                                scope=run_scope,
+                                identity_key=identity,
+                                states=effective_unique_states,
+                                window=window,
+                            ),
+                            operation="dedupe window read",
                         )
                         if existing is not None:
                             # A dedupe hit never consumes capacity, so it returns
@@ -1086,14 +1120,17 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                             # create's own floor.
                             return existing
                 if effective_max_active_runs is not None:
-                    admitted = await admit_active_run(
-                        conn,
-                        self.wsql,
-                        workflow=self.compiled.name,
-                        scope=run_scope,
-                        cap=effective_max_active_runs,
-                        timeout_ms=max_active_runs_lock_timeout_ms,
-                        run_key=run_key,
+                    admitted = await machinery_statement(
+                        admit_active_run(
+                            conn,
+                            self.wsql,
+                            workflow=self.compiled.name,
+                            scope=run_scope,
+                            cap=effective_max_active_runs,
+                            timeout_ms=max_active_runs_lock_timeout_ms,
+                            run_key=run_key,
+                        ),
+                        operation="active run admission",
                     )
                     if admitted is not None:
                         self._refuse_claim_capability_drift(
@@ -1116,7 +1153,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     # tx. Anything else is the existing run.
                     complete = (
                         claim.status == "pending"
-                        and await self._node_census(conn, claim.flow_id) == 0
+                        and await machinery_statement(
+                            self._node_census(conn, claim.flow_id),
+                            operation="node census",
+                        )
+                        == 0
                     )
                 if complete:
                     # the rows, the edges, the root's start — one commit. The
@@ -1144,8 +1185,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     # The run is live: the root flips pending → running (the
                     # maintenance leg's derivation owns the terminal verdict
                     # from the rows — the root is a cache, never the decider).
-                    await conn.execute(
-                        render_sql(ROOT_START_SQL_TEMPLATE, self.schema), claim.flow_id
+                    await machinery_statement(
+                        conn.execute(
+                            render_sql(ROOT_START_SQL_TEMPLATE, self.schema), claim.flow_id
+                        ),
+                        operation="root start",
                     )
                     # the ROOT_START rode the same tx — the run returns live
                     # ('running'), never the insert's pre-start 'pending' (the
@@ -1157,11 +1201,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     # Stamp the bounded run's immutable capacity record in the
                     # create transaction (unbounded runs have neither stamp nor
                     # intent row).
-                    await ensure_emit_capacity(
-                        conn,
-                        self.wsql,
-                        flow_id=claim.flow_id,
-                        bound=int(self.compiled.max_in_flight),
+                    await machinery_statement(
+                        ensure_emit_capacity(
+                            conn,
+                            self.wsql,
+                            flow_id=claim.flow_id,
+                            bound=int(self.compiled.max_in_flight),
+                        ),
+                        operation="emit capacity stamp",
                     )
         except asyncpg.exceptions.UndefinedTableError as exc:
             # The first contact's translation: the runner door on an
@@ -1216,7 +1263,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         operator's ``FlowRunner(...).drive(run_id)`` door) must still
         find the stamp. ``None`` = no override stamped — the
         declarations, or the column default, speak."""
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             return await self._adopted_run_priority(conn, flow_id)
 
     async def _node_census(self, conn: ConnLike, flow_id: JobId) -> int:
@@ -1236,15 +1283,20 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         identity_key: str | None = None,
     ) -> RunClaim:
         key = run_key or f"flow:{new_uuid()}"
+        # The input's encoding runs the author's own serializers, so only the
+        # row write is the machinery's.
         entry_payload: dict[str, object] = {INPUT_KEY: encode_data_arg(input)}
-        return await insert_flow_run(
-            conn,
-            self.wsql,
-            entry=FlowEntryShim(self.compiled.name, entry_payload),
-            run_key=key,
-            extra_metadata=root_metadata_extra,
-            required_worker_schema=required_worker_schema,
-            identity_key=identity_key,
+        return await machinery_statement(
+            insert_flow_run(
+                conn,
+                self.wsql,
+                entry=FlowEntryShim(self.compiled.name, entry_payload),
+                run_key=key,
+                extra_metadata=root_metadata_extra,
+                required_worker_schema=required_worker_schema,
+                identity_key=identity_key,
+            ),
+            operation="root insert",
         )
 
     async def _insert_static_nodes(
@@ -1287,6 +1339,10 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             if not self.compiled.nodes[key].is_fork_spawned_join
         ]
         node_ids = {key: new_uuid() for key in static_keys}
+
+        # The row build below encodes the author's payloads and resolves their
+        # keyed rate-limit and reservation names through the declared models;
+        # only the two inserts are the machinery's.
 
         rows: list[_StaticNodeRow] = []
         edge_children: list[UUID] = []
@@ -1418,38 +1474,44 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 edge_policies.append(node.on_failure)
 
         if rows:
-            await conn.execute(
-                render_sql(STATIC_NODES_INSERT_SQL, self.schema),
-                [row.node_id for row in rows],
-                [row.spec.actor for row in rows],
-                [row.spec.queue for row in rows],
-                [_jsonb(row.spec.payload) for row in rows],
-                [row.spec.max_attempts for row in rows],
-                [row.spec.retry_kind for row in rows],
-                [row.spec.step_key for row in rows],
-                [row.deps_pending for row in rows],
-                [_jsonb(row.metadata) for row in rows],
-                [step_idempotency_scope(flow_id)] * len(rows),
-                [step_idempotency_key(row.spec.step_key) for row in rows],
-                [row.spec.priority for row in rows],
-                [row.spec.start_to_close for row in rows],
-                # the run's flow_id — one cohort per run on the round-robin queues.
-                [str(flow_id)] * len(rows),
-                [row.spec.required_worker_schema for row in rows],
-                [row.retry_curve[0] for row in rows],
-                [row.retry_curve[1] for row in rows],
-                [row.retry_curve[2] for row in rows],
-                [row.retry_curve[3] for row in rows],
+            await machinery_statement(
+                conn.execute(
+                    render_sql(STATIC_NODES_INSERT_SQL, self.schema),
+                    [row.node_id for row in rows],
+                    [row.spec.actor for row in rows],
+                    [row.spec.queue for row in rows],
+                    [_jsonb(row.spec.payload) for row in rows],
+                    [row.spec.max_attempts for row in rows],
+                    [row.spec.retry_kind for row in rows],
+                    [row.spec.step_key for row in rows],
+                    [row.deps_pending for row in rows],
+                    [_jsonb(row.metadata) for row in rows],
+                    [step_idempotency_scope(flow_id)] * len(rows),
+                    [step_idempotency_key(row.spec.step_key) for row in rows],
+                    [row.spec.priority for row in rows],
+                    [row.spec.start_to_close for row in rows],
+                    # the run's flow_id; one cohort per run on the round-robin queues.
+                    [str(flow_id)] * len(rows),
+                    [row.spec.required_worker_schema for row in rows],
+                    [row.retry_curve[0] for row in rows],
+                    [row.retry_curve[1] for row in rows],
+                    [row.retry_curve[2] for row in rows],
+                    [row.retry_curve[3] for row in rows],
+                ),
+                operation="static nodes insert",
             )
         if edge_children:
             # The fork's own set-based edge insert: same table, same columns,
             # same unnest shape — one statement for the whole ledger.
-            await conn.execute(
-                self.wsql.fork_edges,
-                edge_children,
-                edge_parents,
-                [flow_id] * len(edge_children),
-                edge_policies,
+            await machinery_statement(
+                conn.execute(
+                    self.wsql.fork_edges,
+                    edge_children,
+                    edge_parents,
+                    [flow_id] * len(edge_children),
+                    edge_policies,
+                ),
+                operation="static edges insert",
             )
 
     # ── drive ────────────────────────────────────────────────────────
@@ -1461,7 +1523,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         feature flag. A later child-only guarded row is also refused directly
         at ``_run_node`` before body resolution or the claim CAS.
         """
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             required: object = await conn.fetchval(
                 render_sql(FLOW_REQUIRED_WORKER_SCHEMA_SQL_TEMPLATE, self.schema), flow_id
             )
@@ -1531,7 +1593,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # lock and verify the stored bound matches the compiled bound
             # (a mismatch fails closed as corruption). Already-stamped runs
             # pass through as a no-op before the drain below runs.
-            async with self.pool.acquire() as conn, conn.transaction():
+            async with self.pool.acquire(timeout=self._acquire_timeout) as conn, conn.transaction():
                 root_id = await conn.fetchval(self.wsql.emit_root_lock, flow_id)
                 if root_id is None:
                     raise EmitCapacityCorruptionError(
@@ -1541,7 +1603,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 await ensure_emit_capacity(
                     conn, self.wsql, flow_id=flow_id, bound=int(self.compiled.max_in_flight)
                 )
-            await wake_emit_backpressure(self.pool, self.wsql, flow_id=flow_id)
+            await wake_emit_backpressure(
+                self.pool, self.wsql, flow_id=flow_id, acquire_timeout=self._acquire_timeout
+            )
         idle_wait = tick
         idle_ceiling = max(tick, _IDLE_POLL_CEILING_S)
         for _ in range(max_ticks):
@@ -1598,7 +1662,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             ran |= await self._drive_descendants(flow_id, execute=execute)
         from taskq.workflows._sweep import DEFAULT_BATCH_SIZE, drain_outbox, sweep_join_rederive
 
-        await sweep_join_rederive(self.pool, self.wsql)
+        await sweep_join_rederive(self.pool, self.wsql, acquire_timeout=self._acquire_timeout)
         # The run-level hook's backstop, in the leader's own position: between
         # the join re-derive (which terminalizes drained roots through the
         # maintenance leg) and the outbox drain that delivers what it wrote.
@@ -1615,7 +1679,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # waiter this tick).
         from taskq.workflows.api._hitl import sweep_child_joins
 
-        await sweep_child_joins(self.pool, self.wsql)
+        await sweep_child_joins(self.pool, self.wsql, acquire_timeout=self._acquire_timeout)
         # the tick runs the signal sweep's expiry leg, so a ``timeout_s`` wait
         # in a dev drive fires the ``Expired`` member exactly as it does under
         # the leader's belt — the pre-fix dev face parked on the hold until
@@ -1623,7 +1687,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # from the fleet's).
         from taskq.workflows.api._hitl import sweep_expired_signals
 
-        await sweep_expired_signals(self.pool, schema=self.schema)
+        await sweep_expired_signals(
+            self.pool, schema=self.schema, acquire_timeout=self._acquire_timeout
+        )
         # the hold-stamp reconcile mirrors the leader's arm: the re-entry
         # re-park can leave a dead stamp whose delivery landed inside the
         # read-then-park window, and the stamp makes the row unclaimable
@@ -1631,7 +1697,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # with nothing naming the wedge.
         from taskq.workflows._sweep import sweep_hold_stamps
 
-        await sweep_hold_stamps(self.pool, self.wsql)
+        await sweep_hold_stamps(self.pool, self.wsql, acquire_timeout=self._acquire_timeout)
         # The reclaim arm mirrors the leader's: a run that died holding its
         # run_reservations seats must not deny its bucket until the fleet's
         # leader happens to run the same sweep — the in-process driver owns the
@@ -1645,12 +1711,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             batch_size=DEFAULT_BATCH_SIZE,
             acquire_timeout=self._acquire_timeout,
         )
-        await drain_outbox(self.pool, self.wsql)
+        await drain_outbox(self.pool, self.wsql, acquire_timeout=self._acquire_timeout)
         from taskq.workflows.api._hitl import sweep_due_timers
 
         # the dev loop's timer arm mirrors the leader's — the due set empties
         # per tick.
-        await sweep_due_timers(self.pool, schema=self.schema, drain=True)
+        await sweep_due_timers(
+            self.pool, schema=self.schema, drain=True, acquire_timeout=self._acquire_timeout
+        )
         return ran
 
     async def _drain_created_intent(self, flow_id: JobId, intent_created: bool) -> None:
@@ -1663,7 +1731,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             return
         from taskq.workflows._emit import wake_emit_backpressure
 
-        await wake_emit_backpressure(self.pool, self.wsql, flow_id=flow_id)
+        await wake_emit_backpressure(
+            self.pool, self.wsql, flow_id=flow_id, acquire_timeout=self._acquire_timeout
+        )
 
     async def _drive_descendants(self, flow_id: JobId, *, execute: bool) -> bool:
         """The descendant flows' one claim pass (the dev-loop driver's
@@ -1673,7 +1743,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         and args — never the parent's)."""
         from taskq.workflows._childflow import DESCENDANT_FLOWS_SQL_TEMPLATE
 
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             rows = await conn.fetch(render_sql(DESCENDANT_FLOWS_SQL_TEMPLATE, self.schema), flow_id)
         ran = False
         for fid_row in rows:
@@ -1700,7 +1770,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         from taskq.workflows._childflow import FLOW_WORKFLOW_NAME_SQL_TEMPLATE
         from taskq.workflows._worker_execution import get_compiled_workflow
 
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             name = await conn.fetchval(
                 render_sql(FLOW_WORKFLOW_NAME_SQL_TEMPLATE, self.schema), flow_id
             )
@@ -1736,7 +1806,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         return child
 
     async def _claimable(self, flow_id: JobId) -> list[dict[str, Any]]:
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             rows = await conn.fetch(render_sql(CLAIMABLE_NODES_SQL_TEMPLATE, self.schema), flow_id)
         return [dict(r) for r in rows]
 
@@ -1792,7 +1862,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         ledger_claimed_at: Any = None
         claimed_row: asyncpg.Record | None = None
         entry_claim: LedgerClaim | None = None
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             try:
                 claimed_row = await self._claim_node_row(conn, JobId(row["id"]))
             except asyncpg.PostgresError as claim_exc:
@@ -1874,7 +1944,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         ledger_claimed_at: Any = None
         claimed_row: asyncpg.Record | None = None
         entry_claim: LedgerClaim | None = None
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             try:
                 claimed_row = await self._claim_node_row(conn, JobId(row["id"]))
             except asyncpg.PostgresError as claim_exc:
@@ -2141,7 +2211,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # fleet worker is one claimant among many (the parking is the handoff,
         # never a zombie).
         body = self._resolve_body(node_key, node)
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             claim = await claim_step_ledger_if_live(
                 conn,
                 self.wsql,
@@ -2321,6 +2391,62 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         cancel_state: CancelCarrier | None,
         admission_refusal: Exception | None = None,
     ) -> str:
+        """Reclaim transport faults from any machinery in the claimed tail.
+
+        The inner body boundary consumes author exceptions first, so only an
+        exception escaping machinery reaches this classifier, including retry
+        bookkeeping after an ordinary body failure. A machinery checkout or
+        statement that expired while the body awaited a context helper arrives
+        here as an unwrapped or ``BaseExceptionGroup``-embedded
+        :class:`MachineryTimeoutError` (an author exception catching and
+        chaining the expiry via ``__cause__`` stays a body failure). The
+        reclaim persists the underlying public error class while keeping the
+        marker's operation description.
+        """
+        try:
+            return await self._execute_claimed_tail_inner(
+                flow_id,
+                row,
+                attempt,
+                ledger_id,
+                node,
+                body,
+                claim_epoch=claim_epoch,
+                run_priority=run_priority,
+                ledger_claimed_at=ledger_claimed_at,
+                flow_input=flow_input,
+                cancel_state=cancel_state,
+                admission_refusal=admission_refusal,
+            )
+        except Exception as exc:  # Why: the claimed tail's outer boundary classifies only errors that escaped its inner author boundaries.
+            if is_infra_fault(exc):
+                await self._reclaim_step(
+                    flow_id,
+                    row,
+                    attempt,
+                    exc,
+                    claim_epoch=claim_epoch,
+                    ledger_id=ledger_id,
+                    ledger_claimed_at=ledger_claimed_at,
+                )
+            raise
+
+    async def _execute_claimed_tail_inner(
+        self,
+        flow_id: JobId,
+        row: dict[str, Any],
+        attempt: int,
+        ledger_id: JobId | None,
+        node: Any,
+        body: Any,
+        *,
+        claim_epoch: int,
+        run_priority: int | None = None,
+        ledger_claimed_at: Any = None,
+        flow_input: object = FLOW_INPUT_UNREAD,
+        cancel_state: CancelCarrier | None,
+        admission_refusal: Exception | None = None,
+    ) -> str:
         """The claim tail's body — :meth:`_execute_claimed` wraps THIS
         call in the step span; the semantics, the fences and the
         returns are untouched by it (the spans wrap the lifecycle
@@ -2388,6 +2514,12 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     # attempt 1 rather than wedge the run.
                     raise SkippedFanOutSourceError(row["step_key"])
                 should_skip = node.skip(await self._flow_state(flow_id))
+            except MachineryTimeoutError:
+                # The state read's own checkout expired: machinery, never the
+                # predicate's answer. Routing it through the refusal seat would
+                # spend the node's first attempt on a saturated pool, so it
+                # escapes to the claim tail's machinery boundary and reclaims.
+                raise
             except Exception as exc:  # Why: the gate is outside the body-failure boundary — every raise must be routed, or the claimed node is stranded.
                 return await self._route_refused_attempt(
                     flow_id,
@@ -2420,6 +2552,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             flow_id=flow_id,
             node_id=JobId(row["id"]),
             schema_decl=self._progress_schema(row["step_key"], node),
+            acquire_timeout=self._acquire_timeout,
         )
 
         # the driver owns the node's lifecycle (the iterations, the walls) —
@@ -2514,6 +2647,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             run_priority=run_priority,
             cancel_state=cancel_state,
             lock_lease=self._lock_lease,
+            acquire_timeout=self._acquire_timeout,
         )
 
         async def _route_deterministic_refusal(exc: Exception) -> str:
@@ -2598,7 +2732,12 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                         )
                         from taskq.workflows._cache import lookup_step_cache
 
-                        hit = await lookup_step_cache(self.pool, self.wsql, address=cache_address)
+                        hit = await lookup_step_cache(
+                            self.pool,
+                            self.wsql,
+                            address=cache_address,
+                            acquire_timeout=self._acquire_timeout,
+                        )
                         if hit is not None:
                             # the cached envelope is the result — the finalize runs
                             # outside the body boundary (the claim tail, below —
@@ -2770,7 +2909,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 claim_epoch=fenced.claim_epoch,
             )
             if ledger_id is not None:
-                async with self.pool.acquire() as conn:
+                async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
                     await conn.execute(
                         self.wsql.ledger_fence_by_id,
                         ledger_id,
@@ -2855,7 +2994,25 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 ledger_id=ledger_id,
                 ledger_claimed_at=ledger_claimed_at,
             )
+        except MachineryTimeoutError:
+            # A machinery helper's checkout or statement expired while the body
+            # was awaiting it (a substep's ledger claim, a wait's hold mint, a
+            # spawn's slot, an emit page, a parent or state read). The
+            # machinery's fault, not the author's: the ladder must not charge
+            # the body for a saturated pool or a stalled database, so it escapes
+            # this boundary to the claim tail's own classifier and reclaims (the
+            # upgrade note's rule). The original TimeoutError rides the marker's
+            # cause.
+            raise
         except Exception as exc:  # Why: the ladder's boundary — any body failure routes through the retry classification.
+            # Preserve TaskGroup leaves (BaseExceptionGroup) without walking
+            # author-controlled __cause__ chains so an author exception that
+            # catches and wraps a machinery expiry stays a body failure.
+            machinery_timeout = find_embedded_exception(
+                exc, (MachineryTimeoutError,), follow_cause=False
+            )
+            if machinery_timeout is not None:
+                raise machinery_timeout from machinery_timeout.__cause__
             # THE EMBEDDED CONTROL SIGNAL (R3/A9.3): a grouped/wrapped
             # deterministic authoring failure keeps its N2 precedence (the
             # ladder's own classification below re-finds it), and otherwise
@@ -3007,7 +3164,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # ladder's deterministic route terminal-fails them on the first
             # attempt, the error class on the record — the reclaim path heals
             # or fails named, never wedges. Unwrapped infra faults still escape
-            # this catch to the machinery boundary below.
+            # this catch to the outer claimed-tail machinery boundary.
             try:
                 final = await self._finalize_success(
                     flow_id,
@@ -3041,17 +3198,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             ):
                 await self._store_step_result(cache_address, result, flow_id, row["step_key"])
             return _committed_success_label(final)
-        except Exception as exc:  # Why: the machinery boundary — the classifier reads WHERE the error escaped (the body's exceptions never reach this tail). BLE001 is the boundary's shape: any machinery exception is classified, then reclaimed or re-raised.
-            if is_infra_fault(exc):
-                await self._reclaim_step(
-                    flow_id,
-                    row,
-                    attempt,
-                    exc,
-                    claim_epoch=claim_epoch,
-                    ledger_id=ledger_id,
-                    ledger_claimed_at=ledger_claimed_at,
-                )
+        except Exception:  # Why: the outer claimed-tail boundary classifies every machinery escape, not only finalize failures.
             raise
 
     def _body_code_version(self, node_key: str, node: Any, body: Any) -> str | None:
@@ -3187,7 +3334,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         step key) — and the step-key dict for the NAMED-arg lookup (a
         named arg can never reference a map child: it references the
         node that produced the list, or the map's join)."""
-        async with self.pool.acquire() as conn:
+        async with machinery_region(
+            self.pool, timeout=self._acquire_timeout, operation="parent results"
+        ) as conn:
             rows = await conn.fetch(
                 render_sql(PARENT_RESULTS_BY_KEY_SQL_TEMPLATE, self.schema), node_id
             )
@@ -3349,7 +3498,12 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         from taskq.workflows.api._runner_exit import cancel_cascade
 
         return await cancel_cascade(
-            self.pool, schema=self.schema, flow_id=flow_id, reason=reason, principal=principal
+            self.pool,
+            schema=self.schema,
+            flow_id=flow_id,
+            reason=reason,
+            principal=principal,
+            acquire_timeout=self._acquire_timeout,
         )
 
     async def _finalize_success(
@@ -3396,11 +3550,22 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 # Only a map past the legacy 16-bit window pays for the all-five
                 # schema read; ordinary maps read nothing. A widened schema
                 # activates the bigint identity without a worker restart.
-                async with self.pool.acquire() as probe_conn:
+                async with self.pool.acquire(timeout=self._acquire_timeout) as probe_conn:
                     map_ceiling = await resolve_map_index_domain(probe_conn, self.schema)
-            fork = self._map_fork(
-                row, node, fork_source, run_priority=run_priority, map_index_ceiling=map_ceiling
-            )
+            try:
+                fork = self._map_fork(
+                    row, node, fork_source, run_priority=run_priority, map_index_ceiling=map_ceiling
+                )
+            except TimeoutError as exc:
+                # The fork runs after the body boundary, but its keyed payload
+                # validation and encoding still invoke author code. No database
+                # statement runs in _map_fork, so this is never a machinery wait.
+                from taskq.workflows.api._graph import WorkflowBuildError
+
+                raise WorkflowBuildError(
+                    f"map fork {row['step_key']!r} could not process the author's "
+                    "payload: the author's validator or serializer raised TimeoutError"
+                ) from exc
         elif node is not None and node.map_arms is not None:
             # the typed route's fork — built at the body path from
             # the live elements (the arm dispatch reads the element's
@@ -3436,6 +3601,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             ledger_id=ledger_id,
             ledger_claimed_at=ledger_claimed_at,
             emit_capacity=self._emit_capacity,
+            acquire_timeout=self._acquire_timeout,
         )
         await self._drain_created_intent(flow_id, final.intent_created)
         # the finalize seam's additive write, after the two-tx finalize
@@ -3514,6 +3680,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 envelope=result,
                 run_id=flow_id,
                 ttl_s=ttl,
+                acquire_timeout=self._acquire_timeout,
             )
         except Exception as exc:  # Why: the asymmetry — a lost store degrades to the miss face, never a node failure.
             logger.warning(
@@ -3551,6 +3718,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     run_id=hit.run_id,
                     stored_at=hit.stored_at,
                 ),
+                acquire_timeout=self._acquire_timeout,
             )
         except (
             Exception
@@ -3576,7 +3744,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         a lost receipt is a logged freshness loss, never a node
         failure; the LEDGER owns the state)."""
         try:
-            async with self.pool.acquire() as conn:
+            async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
                 # S608: the schema identifier is the settings boundary
                 # the runner validated at build; the values are $-bound.
                 await conn.execute(
@@ -3603,7 +3771,13 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         into the node's path."""
         try:
             await project_auto_event(
-                self.pool, self.wsql, flow_id=flow_id, node_id=node_id, kind=kind, payload=payload
+                self.pool,
+                self.wsql,
+                flow_id=flow_id,
+                node_id=node_id,
+                kind=kind,
+                payload=payload,
+                acquire_timeout=self._acquire_timeout,
             )
         except (
             Exception
@@ -4115,6 +4289,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             ledger_claimed_at=ledger_claimed_at,
             emit_capacity=self._emit_capacity,
             skip_fan_in=True,
+            acquire_timeout=self._acquire_timeout,
         )
         await self._drain_created_intent(flow_id, skipped_final.intent_created)
         if skipped_final.applied:
@@ -4167,7 +4342,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             return None
 
         async def _read_state() -> asyncpg.Record | None:
-            async with self.pool.acquire() as conn:
+            async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
                 return await conn.fetchrow(
                     render_sql(TERMINAL_RESULT_SQL_TEMPLATE, self.schema), terminal, flow_id
                 )
@@ -4182,7 +4357,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # rides in: a swept terminal result is a definite "no durable
             # value", refused rather than answered as the None that means
             # "not terminal yet".
-            async with self.pool.acquire() as conn:
+            async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
                 return await self._decode_with_detail(
                     conn,
                     str(state_row["node_key"]),  # pyright: ignore[reportUnknownArgumentType,reportAny]  # Why: the Record walk's boundary.
@@ -4225,7 +4400,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         cancel reason (the cancel verb's own record — the audit row is
         the operator's trail; THIS is the row truth the read face
         answers from)."""
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             row = await conn.fetchrow(render_sql(FLOW_CANCELLED_SQL_TEMPLATE, self.schema), flow_id)
         if row is None:
             return WorkflowRunCancelledError(flow_id, None)
@@ -4237,7 +4412,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         rows are the truth, the propagation verdict on the root
         (``UnabsorbedNodeFailure``) is the CASCADE's face, never the
         body's own failure."""
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             row = await conn.fetchrow(render_sql(FLOW_FAILURE_SQL_TEMPLATE, self.schema), flow_id)
         if row is None:
             return WorkflowRunError(
@@ -4255,12 +4430,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         )
 
     async def _flow_status(self, flow_id: JobId) -> str:
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             status = await conn.fetchval(render_sql(FLOW_STATUS_SQL_TEMPLATE, self.schema), flow_id)
         return status or "missing"
 
     async def _flow_input(self, flow_id: JobId) -> object:
-        async with self.pool.acquire() as conn:
+        async with machinery_region(
+            self.pool, timeout=self._acquire_timeout, operation="flow input read"
+        ) as conn:
             raw = await conn.fetchval(render_sql(FLOW_PAYLOAD_SQL_TEMPLATE, self.schema), flow_id)
         return decode_flow_input(raw)
 
@@ -4280,7 +4457,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         ``skip=`` gate routes it to the ladder as a deterministic
         refusal). The input read is taken after the connection is
         released, so only one connection is ever held."""
-        async with self.pool.acquire() as conn:
+        async with machinery_region(
+            self.pool, timeout=self._acquire_timeout, operation="flow state read"
+        ) as conn:
             rows = await conn.fetch(
                 render_sql(SUCCEEDED_RESULTS_SQL_TEMPLATE, self.schema), flow_id
             )
@@ -4298,6 +4477,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         return {"input": await self._flow_input(flow_id), "results": results}
 
     async def _any_held(self, flow_id: JobId) -> bool:
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             count = await conn.fetchval(render_sql(HELD_COUNT_SQL_TEMPLATE, self.schema), flow_id)
         return bool(count)

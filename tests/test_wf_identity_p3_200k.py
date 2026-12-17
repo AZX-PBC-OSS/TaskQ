@@ -175,10 +175,21 @@ async def _exercise(pg_dsn: str, record_count: int) -> dict[str, object]:
         compiled = app.get("identity_scale_records")
         assert compiled.max_in_flight == EMIT_MAX_IN_FLIGHT_DEFAULT == 1000
         runners = [
-            FlowRunner(compiled, pod.deps.worker_pool, schema, worker_id=JobId(pod.worker_id))
+            FlowRunner(
+                compiled,
+                pod.deps.worker_pool,
+                schema,
+                worker_id=JobId(pod.worker_id),
+                acquire_timeout=pod.deps.settings.dispatcher_command_timeout,
+            )
             for pod in fleet.pods
         ]
-        creator = FlowRunner(compiled, pool, schema)
+        creator = FlowRunner(
+            compiled,
+            pool,
+            schema,
+            acquire_timeout=fleet.pods[0].deps.settings.dispatcher_command_timeout,
+        )
         created = await creator.create_flow()
         flow = created.flow_id
         started = time.perf_counter_ns()

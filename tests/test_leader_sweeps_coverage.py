@@ -79,7 +79,8 @@ async def test_emit_marker_sweep_declares_the_dispatchers_pooler_topology(
     called = asyncio.Event()
     seen: list[bool] = []
 
-    async def _capture(pool: object, wsql: object) -> int:
+    async def _capture(pool: object, wsql: object, *, acquire_timeout: float | None = None) -> int:
+        del acquire_timeout
         seen.append(wsql.prefer_sql)  # pyright: ignore[reportAttributeAccessIssue]  # Why: the production call supplies WorkflowSql.
         called.set()
         return 0
@@ -144,7 +145,7 @@ async def test_wf_join_rederive_call_counts_a_terminalizing_batch_as_work(
     monkeypatch.setattr(_leader_sweeps, "_SweepSpec", _join_rederive_only_spec)
     monkeypatch.setattr(engine, "render_workflow_sql", engine.WorkflowSql.build)
 
-    calls: list[int] = []
+    calls: list[tuple[int, float | None]] = []
 
     async def _rederive_stub(
         pool: object,
@@ -154,12 +155,13 @@ async def test_wf_join_rederive_call_counts_a_terminalizing_batch_as_work(
         orphan_blocking_reason: str = "",
         failed_parent_blocking_reason: str = "",
         flow_dead_blocking_reason: str = "",
+        acquire_timeout: float | None = None,
     ) -> object:
         # The whole call's arguments are modelled so this double cannot drift from
         # the real signature; the pass's own shape is what the assertions read.
         del pool, wsql, orphan_blocking_reason, failed_parent_blocking_reason
         del flow_dead_blocking_reason
-        calls.append(batch_size)
+        calls.append((batch_size, acquire_timeout))
         # The first pass terminalizes one batch; the drain's second pass finds
         # nothing left — the shape a deep burst produces.
         return _sweep.SweepResult(
@@ -194,9 +196,12 @@ async def test_wf_join_rederive_call_counts_a_terminalizing_batch_as_work(
     finally:
         await _stop_loop(task, shutdown)
 
-    assert calls == [deps.settings.event_writer_batch_size] * 2, (
+    assert (
+        calls
+        == [(deps.settings.event_writer_batch_size, deps.settings.dispatcher_command_timeout)] * 2
+    ), (
         "expected the initial pass plus exactly one drain pass (both at the "
-        "configured batch bound), got "
+        "configured batch bound and pool-checkout timeout), got "
         f"{calls} — a return value omitting summary.{counted_field} clears one "
         "batch per sweep_interval instead of one tick"
     )
