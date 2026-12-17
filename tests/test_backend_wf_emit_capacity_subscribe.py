@@ -335,9 +335,15 @@ class TestWfEmitCapacitySubscriptionLifecycle:
         max_active = 0
         triggers: list[str] = []
 
-        async def _fake_drain(pool: Any, wsql: Any, *, trigger: str = "notification") -> int:
+        async def _fake_drain(
+            pool: Any,
+            wsql: Any,
+            *,
+            trigger: str = "notification",
+            acquire_timeout: float | None = None,
+        ) -> int:
             nonlocal active, max_active
-            del pool, wsql
+            del pool, wsql, acquire_timeout
             active += 1
             max_active = max(max_active, active)
             triggers.append(trigger)
