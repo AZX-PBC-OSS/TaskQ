@@ -6,21 +6,20 @@ import textwrap
 from types import SimpleNamespace
 
 import asyncpg
+import httpx
 import pytest
 
 pytest.importorskip("fastapi")
 
 from fastapi import FastAPI
-from fastapi.testclient import TestClient
 
 import taskq.obs._otel as otel_mod
 from taskq.web.health import create_health_router
 from taskq.worker._watchdog import LoopLiveness
 from taskq.worker.health import build_ready_body, compute_health
 from taskq.worker.shutdown import ShutdownPhase
+from tests._virtual_clock import run_virtual
 
-# asyncio_mode = "auto" collects the async tests here; an unconditional
-# asyncio marker would warn on the synchronous import check below.
 pytestmark = pytest.mark.fastapi
 
 
@@ -116,37 +115,48 @@ def _make_deps(**overrides: object) -> SimpleNamespace:
     )
 
 
-# ── part 1: /live returns 200 ──────────────────────────────────
+# ── /live returns 200 ─────────────────────────────────────────
 
 
-async def test_live_returns_200() -> None:
-    """part 1. GET /jobs/health/live returns 200 and {"status":"ok"}."""
+def test_live_returns_200() -> None:
+    """GET /jobs/health/live returns 200 and {"status":"ok"}."""
     deps = _make_deps()
     app = FastAPI()
     app.include_router(create_health_router(deps))  # pyright: ignore[reportArgumentType] # Why: test duck-type; same suppression pattern as test_health.py:53.
-    client = TestClient(app)
 
-    response = client.get("/jobs/health/live")  # pyright: ignore[reportUnknownVariableType] # Why: TestClient.get return type is Any; pyright reports unknown.
+    async def _run() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.get("/jobs/health/live")
+
+    response = run_virtual(_run)
 
     assert response.status_code == 200
     assert response.json() == {"status": "ok"}
 
 
-# ── part 2: /ready returns 200 with fields ───────────────
+# ── /ready returns 200 with canonical fields ──────────────────
 
 
-async def test_ready_returns_200_with_fr4_fields() -> None:
-    """part 2. GET /jobs/health/ready: 200; JSON; five fields;
-    shutdown_phase is None when deps phase is NONE."""
+def test_ready_returns_200_with_canonical_fields() -> None:
+    """GET /jobs/health/ready returns 200 and the canonical 10-field payload."""
     deps = _make_deps()
     app = FastAPI()
     app.include_router(create_health_router(deps))  # pyright: ignore[reportArgumentType] # Why: test duck-type; same suppression pattern as test_health.py:53.
-    client = TestClient(app)
 
-    response = client.get("/jobs/health/ready")  # pyright: ignore[reportUnknownVariableType] # Why: TestClient.get return type is Any; pyright reports unknown.
+    async def _run() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.get("/jobs/health/ready")
+
+    response = run_virtual(_run)
 
     assert response.status_code == 200
-    body = response.json()  # pyright: ignore[reportUnknownVariableType] # Why: response.json() return type is Any; pyright reports unknown.
+    body = response.json()
     assert len(body) == 10
     assert "ready" in body
     assert "redis_configured" in body
@@ -165,17 +175,23 @@ async def test_ready_returns_200_with_fr4_fields() -> None:
 # ── Readiness 503 when shutdown_phase set ─────────────────────────────
 
 
-async def test_ready_503_when_draining() -> None:
+def test_ready_503_when_draining() -> None:
     """Readiness 503 when shutdown_phase=DRAINING. Body has shutdown_phase=1."""
     deps = _make_deps(shutdown_phase=ShutdownPhase.DRAINING)
     app = FastAPI()
     app.include_router(create_health_router(deps))  # pyright: ignore[reportArgumentType] # Why: test duck-type; same suppression pattern as test_health.py:53.
-    client = TestClient(app)
 
-    response = client.get("/jobs/health/ready")  # pyright: ignore[reportUnknownVariableType] # Why: TestClient.get return type is Any; pyright reports unknown.
+    async def _run() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.get("/jobs/health/ready")
+
+    response = run_virtual(_run)
 
     assert response.status_code == 503
-    body = response.json()  # pyright: ignore[reportUnknownVariableType] # Why: response.json() return type is Any; pyright reports unknown.
+    body = response.json()
     assert body["shutdown_phase"] == 1
     assert body["ready"] is False
 
@@ -183,19 +199,25 @@ async def test_ready_503_when_draining() -> None:
 # ── Readiness 503 when PG ping fails ──────────────────────────────────
 
 
-async def test_ready_503_when_pg_ping_fails() -> None:
+def test_ready_503_when_pg_ping_fails() -> None:
     """Readiness 503 when PG ping fails. Body has ready=false; pg_ping_ok is not on wire."""
     deps = _make_deps(
         dispatcher_pool=_StubPool(error=asyncpg.PostgresConnectionError("connection refused")),
     )
     app = FastAPI()
     app.include_router(create_health_router(deps))  # pyright: ignore[reportArgumentType] # Why: test duck-type; same suppression pattern as test_health.py:53.
-    client = TestClient(app)
 
-    response = client.get("/jobs/health/ready")  # pyright: ignore[reportUnknownVariableType] # Why: TestClient.get return type is Any; pyright reports unknown.
+    async def _run() -> httpx.Response:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            return await client.get("/jobs/health/ready")
+
+    response = run_virtual(_run)
 
     assert response.status_code == 503
-    body = response.json()  # pyright: ignore[reportUnknownVariableType] # Why: response.json() return type is Any; pyright reports unknown.
+    body = response.json()
     assert body["ready"] is False
     # pg_ping_ok is internal - must not appear on the wire
     assert "pg_ping_ok" not in body
@@ -274,33 +296,39 @@ def test_the_health_router_requires_the_fastapi_extra() -> None:
 # ── Helper-parity behavioural test ────────────────────────────────────
 
 
-async def test_ready_body_matches_helper_none_healthy() -> None:
-    """DoD Router /ready body matches build_ready_body + compute_health (NONE+healthy)."""
+def test_ready_body_matches_helper_none_healthy() -> None:
+    """Router /ready body matches build_ready_body + compute_health (NONE+healthy)."""
     deps = _make_deps()
     app = FastAPI()
     app.include_router(create_health_router(deps))  # pyright: ignore[reportArgumentType] # Why: test duck-type; same suppression pattern as test_health.py:53.
-    client = TestClient(app)
 
-    response = client.get("/jobs/health/ready")  # pyright: ignore[reportUnknownVariableType] # Why: TestClient.get return type is Any; pyright reports unknown.
-    router_bytes = response.content  # pyright: ignore[reportUnknownVariableType] # Why: response.content type is bytes; pyright sees it as unknown due to upstream Any.
+    async def _run() -> tuple[bytes, bytes]:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            response = await client.get("/jobs/health/ready")
+        report = await compute_health(deps)  # pyright: ignore[reportArgumentType] # Why: test duck-type; same suppression pattern as test_health.py:53.
+        return response.content, build_ready_body(report, deps)  # pyright: ignore[reportArgumentType] # Why: test duck-type; deps is SimpleNamespace; same pattern.
 
-    report = await compute_health(deps)  # pyright: ignore[reportArgumentType] # Why: test duck-type; same suppression pattern as test_health.py:53.
-    helper_bytes = build_ready_body(report, deps)  # pyright: ignore[reportArgumentType] # Why: test duck-type; deps is SimpleNamespace; same pattern.
-
+    router_bytes, helper_bytes = run_virtual(_run)
     assert router_bytes == helper_bytes
 
 
-async def test_ready_body_matches_helper_draining_healthy() -> None:
-    """DoD Router /ready body matches build_ready_body + compute_health (DRAINING+healthy)."""
+def test_ready_body_matches_helper_draining_healthy() -> None:
+    """Router /ready body matches build_ready_body + compute_health (DRAINING+healthy)."""
     deps = _make_deps(shutdown_phase=ShutdownPhase.DRAINING)
     app = FastAPI()
     app.include_router(create_health_router(deps))  # pyright: ignore[reportArgumentType] # Why: test duck-type; same suppression pattern as test_health.py:53.
-    client = TestClient(app)
 
-    response = client.get("/jobs/health/ready")  # pyright: ignore[reportUnknownVariableType] # Why: TestClient.get return type is Any; pyright reports unknown.
-    router_bytes = response.content  # pyright: ignore[reportUnknownVariableType] # Why: response.content type is bytes; pyright sees it as unknown due to upstream Any.
+    async def _run() -> tuple[bytes, bytes]:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://test",
+        ) as client:
+            response = await client.get("/jobs/health/ready")
+        report = await compute_health(deps)  # pyright: ignore[reportArgumentType] # Why: test duck-type; same suppression pattern as test_health.py:53.
+        return response.content, build_ready_body(report, deps)  # pyright: ignore[reportArgumentType] # Why: test duck-type; deps is SimpleNamespace; same pattern.
 
-    report = await compute_health(deps)  # pyright: ignore[reportArgumentType] # Why: test duck-type; same suppression pattern as test_health.py:53.
-    helper_bytes = build_ready_body(report, deps)  # pyright: ignore[reportArgumentType] # Why: test duck-type; deps is SimpleNamespace; same pattern.
-
+    router_bytes, helper_bytes = run_virtual(_run)
     assert router_bytes == helper_bytes

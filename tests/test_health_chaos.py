@@ -15,10 +15,12 @@ import time
 from types import SimpleNamespace
 
 import asyncpg
+import httpx
 import pytest
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
+import taskq.obs._otel as otel_mod
 from taskq.worker._watchdog import LoopLiveness
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.health import (
@@ -27,10 +29,18 @@ from taskq.worker.health import (
     compute_health,
 )
 from taskq.worker.shutdown import ShutdownPhase
+from tests._virtual_clock import run_virtual
 
 pytestmark = [pytest.mark.fastapi]
 
-# -- No module-level pytestmark -- tests individually marked below.
+
+@pytest.fixture(autouse=True)
+def _pristine_sweep_caches(  # pyright: ignore[reportUnusedFunction] # Why: pytest autouse fixture consumed implicitly by the test runner; pyright does not track fixture usage.
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reset process-global OTel sweep caches around every test in this module."""
+    monkeypatch.setattr(otel_mod, "_sweep_success_cache", {})
+    monkeypatch.setattr(otel_mod, "_sweep_batch_size_cache", {})
 
 
 # ── Stubs ──────────────────────────────────────────────────────────
@@ -162,17 +172,11 @@ asyncio.run(main())
 # ── PG-ping timeout chaos (saturated pool) ──────────────────
 
 
-@pytest.mark.slow  # perf sanity check, not correctness; relaxed bound under parallel load
-async def test_tc2_saturated_pool_returns_timeout() -> None:
-    """PG-ping timeout chaos when pool is saturated.
+def test_saturated_pool_returns_timeout() -> None:
+    """PG-ping timeout when pool is saturated stays bounded by the ping budget.
 
-    Constructs a fake pool whose acquire sleeps for
-    ``timeout + 0.05`` then raises ``TimeoutError``, simulating
-    an asyncpg pool saturation. Configures
-    ``health_pg_ping_timeout=0.05`` so the test runs fast.
-    Asserts ``pg_ping_ok=False``, ``"pg_ping_timeout" in reasons``,
-    total ``compute_health`` duration < 500 ms.
-    (.)
+    Runs on :class:`VirtualClockLoop` so the pool timeout and ``check_live``
+    probe advance deterministically without wall-clock jitter.
     """
 
     class _SatAcquireCtx:
@@ -187,11 +191,16 @@ async def test_tc2_saturated_pool_returns_timeout() -> None:
             pass
 
     class SaturatedPool:
+        def __init__(self) -> None:
+            self.observed_timeouts: list[float] = []
+
         def acquire(self, *, timeout: float) -> _SatAcquireCtx:
+            self.observed_timeouts.append(timeout)
             return _SatAcquireCtx(timeout)
 
+    pool = SaturatedPool()
     deps = _make_deps(
-        dispatcher_pool=SaturatedPool(),
+        dispatcher_pool=pool,
         settings=SimpleNamespace(
             health_pg_ping_timeout=0.05,
             health_host="127.0.0.1",
@@ -208,15 +217,21 @@ async def test_tc2_saturated_pool_returns_timeout() -> None:
         ),
     )
 
-    t0 = time.perf_counter()
-    report = await compute_health(deps)
-    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    async def _run() -> tuple[HealthReport, float]:
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        report = await compute_health(deps)
+        return report, loop.time() - t0
 
+    report, virtual_elapsed = run_virtual(_run)
+
+    assert pool.observed_timeouts == [0.05]
     assert report.pg_ping_ok is False
+    assert report.live is True
+    assert report.ready is False
     assert "pg_ping_timeout" in report.reasons
-    # Functional oracle is pg_ping_ok/reasons above; this is a loose perf
-    # sanity check widened from 500ms to survive parallel-test load.
-    assert elapsed_ms < 2000.0, f"compute_health took {elapsed_ms:.0f} ms"
+    # 0.10s saturated acquire + 0.01s check_live probe callback.
+    assert virtual_elapsed == pytest.approx(0.11, abs=1e-6)
 
 
 # ── Hypothesis property test on /ready JSON schema ──────────
@@ -254,8 +269,7 @@ _ready_body_keys = [
     pg_ping_ok=st.booleans(),
 )
 @settings(max_examples=200, suppress_health_check=[HealthCheck.function_scoped_fixture])
-@pytest.mark.asyncio
-async def test_tp1_ready_body_schema_invariant(
+def test_ready_body_schema_invariant(
     phase: ShutdownPhase,
     active_jobs: int,
     is_leader: bool,
@@ -267,12 +281,10 @@ async def test_tp1_ready_body_schema_invariant(
     For every generated ``WorkerDeps`` state, constructs a
     ``HealthReport`` directly and calls ``build_ready_body(report, deps)``.
     Then asserts:
-    (a) every body has exactly the pinned key set from
+    (a) every body has exactly the pinned key set in canonical order,
     (b) ``shutdown_phase`` is ``None`` iff the deps phase is NONE,
         otherwise an int matching ``phase.value``,
-    (c) ``ready=True`` iff ``shutdown_phase == NONE and pg_ping_ok=True``,
-    (d) the keys appear in the order specified by.
-    (.)
+    (c) ``ready=True`` iff ``shutdown_phase == NONE and pg_ping_ok=True``.
     """
     report = HealthReport(
         live=True,
@@ -337,21 +349,16 @@ async def test_tp1_ready_body_schema_invariant(
 # ── cross-transport parity ───────────────────────────────────
 
 
-@pytest.mark.asyncio
-async def test_tp1_cross_transport_parity() -> None:
-    """cross-transport parity.
+def test_cross_transport_parity() -> None:
+    """HTTP router /ready body matches ``build_ready_body(await compute_health(deps), deps)``.
 
-    Mounts ``create_health_router(deps)`` on a FastAPI app and uses
-    ``TestClient`` to GET ``/jobs/health/ready``. Compares the
-    response body bytes to ``build_ready_body(await compute_health(deps), deps)``
-    for the same deps. Asserts byte-equality across three parametrised
-    states (NONE+healthy, DRAINING+healthy, NONE+pg_failure).
-    (cross-transport invariant.)
+    Drives the FastAPI router in-process via ``httpx.ASGITransport`` on a
+    :class:`VirtualClockLoop` rather than a blocking ``TestClient`` portal
+    thread, keeping ``check_live`` immune to host CPU preemption under load.
     """
     pytest.importorskip("fastapi")
 
     from fastapi import FastAPI
-    from fastapi.testclient import TestClient
 
     from taskq.web.health import create_health_router
 
@@ -373,42 +380,41 @@ async def test_tp1_cross_transport_parity() -> None:
         },
     ]
 
-    for scenario in scenarios:
-        pg_pool = _StubPool(error=scenario["pg_error"])  # type: ignore[arg-type] # Why: None means no error - healthy pool; BaseException means raise on acquire.
-        deps = _make_deps(
-            shutdown_phase=scenario["shutdown_phase"],
-            dispatcher_pool=pg_pool,
-            active_jobs=SimpleNamespace(count=lambda: 0),
-        )
+    async def _run() -> None:
+        for scenario in scenarios:
+            pg_pool = _StubPool(error=scenario["pg_error"])  # type: ignore[arg-type] # Why: None means no error - healthy pool; BaseException means raise on acquire.
+            deps = _make_deps(
+                shutdown_phase=scenario["shutdown_phase"],
+                dispatcher_pool=pg_pool,
+                active_jobs=SimpleNamespace(count=lambda: 0),
+            )
 
-        app = FastAPI()
-        router = create_health_router(deps)
-        app.include_router(router)
-        client = TestClient(app)
+            app = FastAPI()
+            app.include_router(create_health_router(deps))
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://test",
+            ) as client:
+                http_resp = await client.get("/jobs/health/ready")
 
-        http_resp = client.get("/jobs/health/ready")
+            report = await compute_health(deps)
+            helper_bytes = build_ready_body(report, deps)
 
-        report = await compute_health(deps)
-        helper_bytes = build_ready_body(report, deps)
+            assert http_resp.content == helper_bytes, (
+                f"scenario {scenario['label']}: HTTP body != helper body\n"
+                f"  HTTP:   {http_resp.content.decode()!r}\n"
+                f"  helper: {helper_bytes.decode()!r}"
+            )
 
-        assert http_resp.content == helper_bytes, (
-            f"scenario {scenario['label']}: HTTP body != helper body\n"
-            f"  HTTP:   {http_resp.content.decode()!r}\n"
-            f"  helper: {helper_bytes.decode()!r}"
-        )
+    run_virtual(_run)
 
 
 # ── redis_configured=False does not flip readiness ──────────
 
 
-async def test_tn3_redis_unconfigured_still_ready() -> None:
-    """``redis_configured=False`` does not flip readiness.
-
-    Configures deps with ``redis_url=None`` and otherwise healthy PG;
-    asserts ``compute_health`` returns ``ready=True`` while
-    ``redis_configured`` is ``False``. (.)
-    """
+def test_redis_unconfigured_still_ready() -> None:
+    """``redis_configured=False`` does not flip readiness."""
     deps = _make_deps()
-    report = await compute_health(deps)
+    report = run_virtual(lambda: compute_health(deps))
     assert report.ready is True
     assert report.redis_configured is False
