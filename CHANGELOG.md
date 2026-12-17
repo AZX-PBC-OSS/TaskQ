@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.4.0...v0.4.1) (2026-12-17)
+
+
+### Bug Fixes
+
+* **ratelimit,worker:** resolve live pg_pool and redis_client across credential hot-reload ([#1089](https://github.com/AZX-PBC-OSS/TaskQ/issues/1089)) ([0b3ad62](https://github.com/AZX-PBC-OSS/TaskQ/commit/0b3ad62b0e07c8661ae6d7aab410b2ac20ef0e10))
+* **tests:** eliminate health router portal-thread and cold Redis badge CI flakes ([#1077](https://github.com/AZX-PBC-OSS/TaskQ/issues/1077)) ([ac5ecda](https://github.com/AZX-PBC-OSS/TaskQ/commit/ac5ecda5aa7cfec8d48275750b9ad9eaf4235bea))
+* **tests:** freeze v0.4.0 migration hashes and make saturated actor isolation test deterministic ([#1075](https://github.com/AZX-PBC-OSS/TaskQ/issues/1075)) ([07628d4](https://github.com/AZX-PBC-OSS/TaskQ/commit/07628d44883d440904bf29dacd1318ab992f8472))
+
 ## [0.4.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.3.1...v0.4.0) (2026-12-17)
 
 
