@@ -152,7 +152,9 @@ class _SuspendingFetchPool:
         pool = MagicMock()
 
         @asynccontextmanager
-        async def _acquire() -> AsyncGenerator[MagicMock, None]:
+        async def _acquire(
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+        ) -> AsyncGenerator[MagicMock, None]:
             yield conn
 
         pool.acquire = _acquire
@@ -315,7 +317,9 @@ async def test_failed_statement_leaves_buffer_whole_and_next_flush_applies_full_
     pool = MagicMock()
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[MagicMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[MagicMock, None]:
         yield conn
 
     pool.acquire = _acquire
@@ -350,7 +354,10 @@ async def test_pool_acquire_failure_leaves_buffer_whole_and_gate_reopened(schema
     pool = MagicMock()
 
     @asynccontextmanager
-    async def _dead_acquire() -> AsyncGenerator[MagicMock, None]:
+    async def _dead_acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[MagicMock, None]:
+        del timeout  # The outage arm refuses every checkout, whatever budget it carries.
         raise RuntimeError("pool exhausted")
         yield  # pragma: no cover
 
@@ -366,7 +373,10 @@ async def test_pool_acquire_failure_leaves_buffer_whole_and_gate_reopened(schema
     healthy = MagicMock()
 
     @asynccontextmanager
-    async def _live_acquire() -> AsyncGenerator[MagicMock, None]:
+    async def _live_acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[MagicMock, None]:
+        del timeout  # The recovery arm asserts the statement, not the budget.
         yield sim.conn
 
     healthy.acquire = _live_acquire
@@ -503,7 +513,9 @@ async def test_fenced_out_flush_drops_only_the_stale_buffer_never_the_new_epoch(
     pool = MagicMock()
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[MagicMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[MagicMock, None]:
         yield conn
 
     pool.acquire = _acquire
@@ -541,7 +553,9 @@ async def test_nul_poisoned_buffer_skipped_without_poisoning_its_batch(schema_na
     pool = MagicMock()
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[MagicMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[MagicMock, None]:
         yield sim.conn
 
     pool.acquire = _acquire
@@ -577,7 +591,9 @@ async def test_nul_poisoned_immediate_flush_contained_and_gate_reopened(schema_n
     pool = MagicMock()
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[MagicMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[MagicMock, None]:
         yield sim.conn
 
     pool.acquire = _acquire
@@ -653,7 +669,9 @@ async def test_flush_failure_backlog_never_corrupts_the_accumulated_state(schema
     pool = MagicMock()
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[MagicMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[MagicMock, None]:
         yield conn
 
     pool.acquire = _acquire

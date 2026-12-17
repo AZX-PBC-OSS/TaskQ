@@ -78,7 +78,11 @@ async def test_pin_flush_flood_10k_dirty_set_statement_bounds() -> None:
 
     class _Pool:
         @asynccontextmanager
-        async def acquire(self) -> AsyncGenerator[_Conn, None]:
+        async def acquire(
+            self,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+        ) -> AsyncGenerator[_Conn, None]:
+            del timeout  # The flood pin measures the batch bound, not the checkout budget.
             yield conn
 
     buffers: dict[UUID, _ProgressBuffer] = {}

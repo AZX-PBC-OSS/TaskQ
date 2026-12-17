@@ -1,11 +1,12 @@
 """Unit and Hypothesis tests for _flush_buffer, progress_flush_loop, and edge cases.
 
-The tick-level pins hold the loop to its single-statement contract: one
-batched multi-row UPDATE per tick carries every dirty buffer's row, with
-the fencing gate applied per-row over the unnest arrays.
+The tick-level pins hold the loop to its bounded-batch contract: each
+multi-row UPDATE carries at most one batch of dirty buffers, with the
+fencing gate applied per-row over the unnest arrays.
 """
 
 import asyncio
+import itertools
 import threading
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import asynccontextmanager, suppress
@@ -23,6 +24,7 @@ from hypothesis import strategies as st
 
 from taskq._ids import new_uuid
 from taskq._json import dumps, dumps_jsonb_str, embed_encoded, loads
+from taskq._shield import shield_with_retrieval
 from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.context import JobContext
 from taskq.obs import bind_job_context
@@ -46,6 +48,12 @@ from taskq.testing.in_memory import InMemoryBackend, PassthroughPayload
 from taskq.worker._watchdog import LoopLiveness, loop_watchdog_loop
 from taskq.worker.dispatch import _run_sync_actor_tracked  # pyright: ignore[reportPrivateUsage]  # Why: the sync-actor wake pin must cross the production executor boundary, not invent a second thread runner.
 from tests._progress_context import DirtyEventProbe, make_progress_context
+from tests._progress_pool_doubles import StallingCheckoutPool
+from tests._ratelimit_pool_doubles import (
+    RecordingCheckoutPool,
+    StarvableCheckoutPool,
+)
+from tests._virtual_clock import run_virtual
 
 _JOB_ID = UUID("aaaaaaaa-bbbb-cccc-dddd-000000000001")
 _JOB_ID_B = UUID("aaaaaaaa-bbbb-cccc-dddd-000000000002")
@@ -78,7 +86,9 @@ def _make_pool_with_statement(
     pool.get_size.return_value = _POOL_SIZE
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[AsyncMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[AsyncMock, None]:
         yield conn
 
     pool.acquire = _acquire
@@ -117,6 +127,19 @@ def _make_dirty_buffer(*, base_seq: int = 0, delta: int = 2) -> _ProgressBuffer:
     buf.pending_state["step"] = 1
     buf.dirty = True
     return buf
+
+
+def _dirty_buffers(count: int, *, attempt: int = 1) -> dict[UUID, _ProgressBuffer]:
+    """*count* dirty buffers, one pending seq delta each, in insertion order."""
+    buffers: dict[UUID, _ProgressBuffer] = {}
+    for _ in range(count):
+        job_id = new_uuid()
+        buf = _ProgressBuffer(job_id=job_id, base_seq=0, attempt=attempt)
+        buf.pending_seq_delta = 1
+        buf.pending_state["step"] = 1
+        buf.dirty = True
+        buffers[job_id] = buf
+    return buffers
 
 
 # ── base_seq + pending_seq_delta is strictly non-decreasing ─────────
@@ -499,10 +522,16 @@ async def test_flush_loop_resolves_pool_via_getter_each_tick() -> None:
     )
     try:
         buffers[_JOB_ID] = _make_dirty_buffer()
-        await asyncio.sleep(0.05)
+        await wait_for_condition(
+            lambda: conn_a.fetch.await_count >= 1,
+            description="the first dirty buffer never reached the startup pool",
+        )
         current["pool"] = pool_b  # simulate credential hot-reload swap
         buffers[_JOB_ID] = _make_dirty_buffer()
-        await asyncio.sleep(0.05)
+        await wait_for_condition(
+            lambda: conn_b.fetch.await_count >= 1,
+            description="the flush after the pool swap never reached the new pool",
+        )
     finally:
         shutdown.set()
         await task
@@ -614,7 +643,9 @@ async def test_flush_loop_fenced_out_row_dropped_while_sibling_flushes() -> None
     pool.get_size.return_value = _POOL_SIZE
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[AsyncMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[AsyncMock, None]:
         yield conn
 
     pool.acquire = _acquire
@@ -672,7 +703,9 @@ async def test_flush_tick_batches_all_dirty_buffers_into_one_statement() -> None
     pool.get_size.return_value = _POOL_SIZE
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[AsyncMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[AsyncMock, None]:
         yield conn
 
     pool.acquire = _acquire
@@ -763,24 +796,14 @@ async def test_flush_tick_drains_in_bounded_batches_with_a_tick_cap() -> None:
     pool = MagicMock()
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[AsyncMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[AsyncMock, None]:
         yield conn
 
     pool.acquire = _acquire
 
-    def _dirty_buffers(n: int) -> dict[UUID, _ProgressBuffer]:
-        out: dict[UUID, _ProgressBuffer] = {}
-        for _ in range(n):
-            job_id = new_uuid()
-            buf = _ProgressBuffer(job_id=job_id, base_seq=0, attempt=1)
-            buf.pending_seq_delta = 1
-            buf.pending_state["step"] = 1
-            buf.attempt = 2
-            buf.dirty = True
-            out[job_id] = buf
-        return out
-
-    buffers = _dirty_buffers(70)
+    buffers = _dirty_buffers(70, attempt=2)
     shutdown = asyncio.Event()
 
     async def _stop() -> None:
@@ -811,12 +834,15 @@ async def test_flush_tick_drains_in_bounded_batches_with_a_tick_cap() -> None:
     pool2 = MagicMock()
 
     @asynccontextmanager
-    async def _acquire2() -> AsyncGenerator[AsyncMock, None]:
+    async def _acquire2(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[AsyncMock, None]:
+        del timeout  # The tick-cap pin measures statement count, not the budget.
         yield conn2
 
     pool2.acquire = _acquire2
 
-    buffers2 = _dirty_buffers(300)
+    buffers2 = _dirty_buffers(300, attempt=2)
     shutdown2 = asyncio.Event()
 
     async def _stop2() -> None:
@@ -872,7 +898,11 @@ async def test_flush_tick_cost_is_flat_up_to_the_batch_bound() -> None:
         pool.get_size.return_value = _POOL_SIZE
 
         @asynccontextmanager
-        async def _acquire(_conn: AsyncMock = conn) -> AsyncGenerator[AsyncMock, None]:
+        async def _acquire(
+            _conn: AsyncMock = conn,
+            timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+        ) -> AsyncGenerator[AsyncMock, None]:
+            del timeout  # The flat-cost pin measures checkout count, not the budget.
             nonlocal acquires
             acquires += 1
             yield _conn
@@ -947,7 +977,9 @@ async def test_flush_failing_batch_leaves_only_its_own_buffers_dirty() -> None:
     pool = MagicMock()
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[AsyncMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[AsyncMock, None]:
         yield conn
 
     pool.acquire = _acquire
@@ -1026,7 +1058,9 @@ async def test_flush_loop_failing_statement_leaves_both_buffers_dirty_and_surviv
     pool.get_size.return_value = _POOL_SIZE
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[AsyncMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[AsyncMock, None]:
         yield conn
 
     pool.acquire = _acquire
@@ -1102,7 +1136,8 @@ async def test_flush_loop_pool_acquire_failure_keeps_buffers_dirty_with_pool_kin
     pool = MagicMock()
     pool.get_size.return_value = _POOL_SIZE
 
-    def _acquire() -> object:
+    def _acquire(timeout: float | None = None) -> object:
+        del timeout  # The double refuses every checkout, whatever budget it carries.
         raise asyncpg.PostgresConnectionError("pool acquire failed")
 
     pool.acquire = _acquire
@@ -1233,7 +1268,9 @@ async def test_immediate_flush_skips_a_tick_flush_in_flight() -> None:
     pool.get_size.return_value = _POOL_SIZE
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[AsyncMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[AsyncMock, None]:
         yield conn
 
     pool.acquire = _acquire
@@ -1763,3 +1800,713 @@ async def test_sync_actor_progress_write_wakes_the_parked_loop() -> None:
     finally:
         shutdown.set()
         await task
+
+
+# ── Bounded checkouts and the whole-tick deadline ─────────────────────────
+#
+# A saturated PostgreSQL pool or a hung flush statement must not park a
+# progress flush, and must not stall the background tick past Detector 2's
+# staleness budget. The checkout carries the worker's dispatcher budget; the
+# tick carries a single deadline clamped inside the detector's budget, and a
+# tick that overruns it leaves every buffer dirty (and unlatched) for the
+# next tick instead of escalating the unexpected-error backstop.
+
+
+class _TickRecordingLiveness(LoopLiveness):
+    """``LoopLiveness`` that records each tick and the detector's verdict.
+
+    ``stale()`` is evaluated just before the next tick lands, so a loop whose
+    previous tick has already aged past its budget is caught at the next
+    candidate tick against the real detector rather than by a polling
+    watchdog.
+    """
+
+    def __init__(
+        self, *, now: Callable[[], float], grace_factor: float, stale_floor: float
+    ) -> None:
+        super().__init__(grace_factor=grace_factor, stale_floor=stale_floor, clock=now)
+        self._now = now
+        self.tick_times: list[float] = []
+        self.stale_before_tick: list[list[str]] = []
+
+    def tick(self, name: str, *, period: float) -> None:
+        self.stale_before_tick.append(self.stale())
+        self.tick_times.append(self._now())
+        super().tick(name, period=period)
+
+
+@pytest.mark.parametrize("surface", ["single_row", "immediate"])
+async def test_bounded_flush_reports_a_saturated_pool_without_losing_the_delta(
+    surface: str,
+) -> None:
+    """A checkout that times out at the worker's budget is a pool-stage
+    failure, not a lost delta.
+
+    Both flush surfaces must pass the budget to ``pool.acquire`` and, when the
+    pool answers with ``TimeoutError``, record the pool event and kind with the
+    single job it lost while leaving the buffer whole - so the terminal write's
+    absolute SET still carries the unflushed delta (see
+    ``_seq_and_state_after_flush_attempt``).
+    """
+    pool = RecordingCheckoutPool(times_out=True)
+    buf = _make_dirty_buffer(base_seq=10, delta=5)
+    buffers: dict[UUID, _ProgressBuffer] = {_JOB_ID: buf}
+
+    with structlog.testing.capture_logs() as logs:
+        if surface == "single_row":
+            await _flush_buffer(
+                pool,  # type: ignore[arg-type]  # Why: only acquire(timeout=...) is reached on the saturated path.
+                "taskq_test",
+                _JOB_ID,
+                _WORKER_ID,
+                buf,
+                buffers,
+                acquire_timeout=2.5,
+            )
+        else:
+            await _flush_buffer_immediate(
+                pool,  # type: ignore[arg-type]  # Why: only acquire(timeout=...) is reached on the saturated path.
+                "taskq_test",
+                _JOB_ID,
+                _WORKER_ID,
+                buffers,
+                acquire_timeout=2.5,
+            )
+
+    assert pool.acquire_timeouts == [2.5], "the checkout must carry the caller's budget"
+    [record] = [entry for entry in logs if entry.get("event") == "progress-flush-pool-error"]
+    assert record["kind"] == "progress_flush_pool_error"
+    assert record["job_id"] == str(_JOB_ID), (
+        "a single-job flush names the job it lost, unlike a batch failure"
+    )
+    assert record["error_class"] == "TimeoutError"
+    assert record["stage"] == "pool"
+    assert record["error"] == "TimeoutError"
+
+    # The buffer is whole: the delta and its state still ride the terminal
+    # write's absolute SET, one past the authoritative head.
+    assert buf.dirty is True
+    assert buf.pending_seq_delta == 5
+    assert buf.flush_in_flight is False, "the immediate gate must reopen on a pool failure"
+    seq, state = _seq_and_state_after_flush_attempt(buf)
+    assert seq == 10 + 5 + 1
+    assert state == {"step": 1}
+
+
+async def test_flush_tick_reports_one_pool_log_per_failed_batch() -> None:
+    """A saturated pool inside a tick is one incident per batch, not per job.
+
+    ``progress-flush-pool-error`` carries the batch as the failed unit
+    (``job_count``, ``error_class``, ``stage``), so 33 dirty jobs over two
+    batches produce two records rather than one line per job per tick.
+    """
+    buffers = _dirty_buffers(_FLUSH_BATCH_ROWS + 1)
+    pool = RecordingCheckoutPool(times_out=True)
+
+    with structlog.testing.capture_logs() as logs:
+        await _flush_dirty_set(
+            pool,  # type: ignore[arg-type]  # Why: only acquire(timeout=...) is reached on the saturated path.
+            "taskq_test",
+            _WORKER_ID,
+            buffers,
+            list(buffers.items()),
+        )
+
+    records = [entry for entry in logs if entry.get("event") == "progress-flush-pool-error"]
+    assert sorted(cast("list[int]", [r["job_count"] for r in records])) == [
+        1,
+        _FLUSH_BATCH_ROWS,
+    ], f"one record per failed batch, got {records}"
+    assert {r["error_class"] for r in records} == {"TimeoutError"}
+    assert {r["error"] for r in records} == {"TimeoutError"}
+    assert {r["kind"] for r in records} == {"progress_flush_pool_error"}
+    assert {r["stage"] for r in records} == {"pool"}
+    assert all("job_id" not in record for record in records), (
+        f"a batch failure must not fan out into per-job lines: {records}"
+    )
+    assert all(buf.dirty for buf in buffers.values()), "a pool failure loses no delta"
+    assert not any(buf.flush_in_flight for buf in buffers.values()), (
+        "every batched gate must be reopened after a pool failure"
+    )
+
+
+async def test_cancelling_a_tick_between_batches_reopens_every_latched_gate() -> None:
+    """An interrupted tick must never leave a later batch latched.
+
+    The tick latches every batch's gate before its first await. A cancellation
+    that lands inside batch 0 used to reopen only batch 0, locking the later
+    batches out of every future immediate and background flush for the life of
+    their buffers. Batch 1 must still be flushable right after the cancel.
+    """
+    statement_started = asyncio.Event()
+
+    async def _hang(*_args: object) -> list[dict[str, object]]:
+        statement_started.set()
+        await asyncio.Event().wait()
+        return []  # pragma: no cover  # Why: the statement only ever stalls.
+
+    pool, _conn = _make_pool_with_statement(_hang)
+    buffers = _dirty_buffers(_FLUSH_BATCH_ROWS + 1)
+    later_job_id = list(buffers)[-1]
+
+    tick = asyncio.create_task(
+        _flush_dirty_set(pool, "taskq_test", _WORKER_ID, buffers, list(buffers.items()))
+    )
+    await statement_started.wait()
+    assert all(buf.flush_in_flight for buf in buffers.values()), (
+        "the tick latches every batched buffer before its first await"
+    )
+
+    tick.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tick
+
+    assert not any(buf.flush_in_flight for buf in buffers.values()), (
+        "every latched gate, started batch included, must reopen on cancellation"
+    )
+    assert all(buf.dirty for buf in buffers.values()), "no delta is lost with the tick"
+
+    # The later batch is not locked out: an immediate flush still issues its
+    # statement instead of silently skipping a latched buffer.
+    healthy_pool, _healthy_conn = _make_pool_with_conn(returning_row={"progress_seq": 1})
+    await _flush_buffer_immediate(healthy_pool, "taskq_test", later_job_id, _WORKER_ID, buffers)
+    assert buffers[later_job_id].dirty is False, (
+        "an unstarted batch stayed latched, so its job can never flush again"
+    )
+
+
+async def test_tick_cancellation_preserves_a_reacquired_immediate_flush_gate() -> None:
+    """Tick cleanup must not release a gate its immediate successor owns.
+
+    Once batch 0 retires, a pre-terminal flush can reacquire that job's gate
+    while batch 1 is still running. Cancelling the tick must reopen only the
+    gates the tick still owns, not the immediate flush's newer claim.
+    """
+    later_batch_started = asyncio.Event()
+    release_later_batch = asyncio.Event()
+    immediate_started = asyncio.Event()
+    release_immediate = asyncio.Event()
+    batch_calls = 0
+
+    async def _fetch(*args: object) -> list[dict[str, object]]:
+        nonlocal batch_calls
+        batch_calls += 1
+        job_ids = cast("list[UUID]", args[1])
+        if batch_calls == 1:
+            return [{"id": job_id, "progress_seq": 1} for job_id in job_ids]
+        later_batch_started.set()
+        await release_later_batch.wait()
+        return []  # pragma: no cover  # Why: cancellation owns the second batch's exit.
+
+    async def _fetchrow(*args: object) -> dict[str, object]:
+        job_ids = cast("list[UUID]", args[1])
+        immediate_started.set()
+        await release_immediate.wait()
+        return {"id": job_ids[0], "progress_seq": 2}
+
+    pool, conn = _make_pool_with_statement(_fetch)
+    conn.fetchrow.side_effect = _fetchrow
+    buffers = _dirty_buffers(_FLUSH_BATCH_ROWS + 1)
+    first_job_id = next(iter(buffers))
+    first_buffer = buffers[first_job_id]
+    tick = asyncio.create_task(
+        _flush_dirty_set(pool, "taskq_test", _WORKER_ID, buffers, list(buffers.items()))
+    )
+    immediate: asyncio.Task[None] | None = None
+    competitor: asyncio.Task[None] | None = None
+
+    try:
+        await later_batch_started.wait()
+
+        # A late progress write gives the pre-terminal flush new work on the
+        # buffer whose original snapshot the tick has already retired.
+        first_buffer.pending_seq_delta = 1
+        first_buffer.pending_state["step"] = 2
+        first_buffer.dirty = True
+        immediate = asyncio.create_task(
+            _flush_buffer_immediate(pool, "taskq_test", first_job_id, _WORKER_ID, buffers)
+        )
+        await immediate_started.wait()
+
+        tick.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tick
+
+        # If the tick releases the active flush's gate, this competitor issues
+        # a second statement against the same unretired delta and parks behind
+        # the same gate as the first statement. Correct ownership lets it skip
+        # immediately without touching the database.
+        competitor = asyncio.create_task(
+            _flush_buffer_immediate(pool, "taskq_test", first_job_id, _WORKER_ID, buffers)
+        )
+        await asyncio.sleep(0)
+        assert competitor.done(), "the active immediate flush's gate was released by the tick"
+        assert conn.fetchrow.await_count == 1, "a second flush statement reached the database"
+        await competitor
+
+        release_immediate.set()
+        await immediate
+        assert first_buffer.dirty is False
+    finally:
+        release_later_batch.set()
+        release_immediate.set()
+        if not tick.done():
+            tick.cancel()
+        tasks = [tick]
+        if immediate is not None:
+            tasks.append(immediate)
+        if competitor is not None:
+            tasks.append(competitor)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+@pytest.mark.parametrize("stall", ["checkout", "statement"])
+def test_flush_loop_bounds_a_stalled_tick_inside_the_staleness_budget(stall: str) -> None:
+    """A tick that never returns is cancelled inside Detector 2's budget.
+
+    The worker's checkout budget (5.0 s here) is far larger than the staleness
+    budget the detector allows (1.5 s), so the tick's whole-tick deadline is
+    clamped to ``1.5 - 0.5 - 0.5 = 0.5`` s. Every stalled tick must then be
+    cancelled at that deadline, record the tick-timeout event and the tick
+    stage, reopen its gates for the next tick, and keep ticking liveness
+    strictly before ``stale()`` would trip - whether the stall is a checkout
+    that never returns or a statement that never finishes.
+    """
+    coalesce_interval = 0.5
+    acquire_timeout = 5.0
+    staleness_budget = 1.5  # max(0.5 * 3.0, 0.5)
+    expected_tick_budget = 0.5  # max(0.1, 1.5 - 0.5 - 0.5)
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        liveness = _TickRecordingLiveness(now=loop.time, grace_factor=3.0, stale_floor=0.5)
+        pool = StallingCheckoutPool(stall=stall)
+        buffers = {_JOB_ID: _make_dirty_buffer()}
+        shutdown = asyncio.Event()
+        loop.call_later(4.0, shutdown.set)
+
+        with structlog.testing.capture_logs() as logs:
+            await progress_flush_loop(
+                lambda: pool,  # type: ignore[arg-type]  # Why: only acquire(timeout=...) and the statement are reached on the stalled path.
+                "taskq_test",
+                _WORKER_ID,
+                buffers,
+                coalesce_interval,
+                shutdown,
+                liveness=liveness,
+                acquire_timeout=acquire_timeout,
+            )
+
+        assert len(liveness.tick_times) >= 3, (
+            f"the loop must keep ticking through stalled ticks: {liveness.tick_times}"
+        )
+        gaps = [b - a for a, b in itertools.pairwise(liveness.tick_times)]
+        assert all(gap < staleness_budget for gap in gaps), (
+            f"a tick gap of {max(gaps)}s would trip the staleness detector "
+            f"(budget {staleness_budget}s): {liveness.tick_times}"
+        )
+        assert liveness.stale_before_tick == [[] for _ in liveness.tick_times], (
+            f"detector 2 saw the loop go stale: {liveness.stale_before_tick}"
+        )
+
+        timeouts = [e for e in logs if e.get("event") == "progress-flush-tick-timeout"]
+        assert len(timeouts) == len(liveness.tick_times), (
+            f"every stalled tick must record its deadline: {timeouts}"
+        )
+        assert {record["tick_budget"] for record in timeouts} == {expected_tick_budget}
+        assert {record["kind"] for record in timeouts} == {"progress_flush_tick_timeout"}
+        assert not [e for e in logs if e.get("event") == "loop-unexpected-error"], (
+            "a bounded tick deadline is handled degradation, not an unexpected loop error"
+        )
+
+        assert pool.acquire_timeouts, "the tick must have reached for a connection"
+        assert all(
+            timeout == pytest.approx(expected_tick_budget) for timeout in pool.acquire_timeouts
+        ), f"each batch checkout must stay inside the tick deadline: {pool.acquire_timeouts}"
+
+        [buffer] = buffers.values()
+        assert buffer.dirty is True, "a timed-out tick leaves its buffers for the next tick"
+        assert buffer.flush_in_flight is False, "a timed-out tick reopens every gate"
+
+    run_virtual(scenario)
+
+
+def test_flush_loop_without_liveness_bounds_the_tick_and_reopens_later_batches() -> None:
+    """The checkout budget alone still bounds a multi-batch tick.
+
+    A standalone loop has no liveness registry to clamp against. Its stalled
+    first batch must therefore time out at ``acquire_timeout`` itself, and the
+    batch that never started must be flushable on a later tick.
+    """
+    coalesce_interval = 0.5
+    acquire_timeout = 1.0
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        pool = StallingCheckoutPool(stall="statement")
+        buffers = _dirty_buffers(_FLUSH_BATCH_ROWS + 1)
+        shutdown = asyncio.Event()
+        loop.call_later(coalesce_interval + acquire_timeout - 0.1, shutdown.set)
+
+        with structlog.testing.capture_logs() as logs:
+            await progress_flush_loop(
+                lambda: pool,  # type: ignore[arg-type]  # Why: only acquire(timeout=...) and the statement are reached on the stalled path.
+                "taskq_test",
+                _WORKER_ID,
+                buffers,
+                coalesce_interval,
+                shutdown,
+                acquire_timeout=acquire_timeout,
+            )
+
+        [timeout] = [e for e in logs if e.get("event") == "progress-flush-tick-timeout"]
+        assert timeout["tick_budget"] == acquire_timeout
+        assert timeout["dirty_jobs"] == len(buffers)
+        assert timeout["unflushed_jobs"] == len(buffers)
+        assert pool.acquire_timeouts == [acquire_timeout], (
+            "the first batch stalls for the whole tick, so no later batch may start"
+        )
+        assert all(buffer.dirty for buffer in buffers.values())
+        assert not any(buffer.flush_in_flight for buffer in buffers.values()), (
+            "the whole-tick timeout left an unstarted later batch latched"
+        )
+        assert not [e for e in logs if e.get("event") == "loop-unexpected-error"]
+
+        # Prove the later batch is not merely unlatched internally: its job
+        # still reaches the database and retires through a subsequent flush.
+        later_job_id = list(buffers)[-1]
+        healthy_pool, _healthy_conn = _make_pool_with_conn(returning_row={"progress_seq": 1})
+        await _flush_buffer_immediate(healthy_pool, "taskq_test", later_job_id, _WORKER_ID, buffers)
+        assert buffers[later_job_id].dirty is False
+
+    run_virtual(scenario)
+
+
+def test_flush_loop_reports_a_pool_checkout_expiring_at_the_tick_deadline() -> None:
+    """A real checkout budget expires at the same instant as the tick budget.
+
+    The driver-facing timeout must not win that race and hide the whole-tick
+    timeout behind an ordinary per-batch pool failure.
+    """
+    coalesce_interval = 0.5
+    acquire_timeout = 1.0
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        pool = StarvableCheckoutPool()
+        buffers = {_JOB_ID: _make_dirty_buffer()}
+        shutdown = asyncio.Event()
+        loop.call_later(coalesce_interval + 0.01, shutdown.set)
+
+        with structlog.testing.capture_logs() as logs:
+            await progress_flush_loop(
+                lambda: pool,  # type: ignore[arg-type]  # Why: only acquire(timeout=...) is reached on the starved path.
+                "taskq_test",
+                _WORKER_ID,
+                buffers,
+                coalesce_interval,
+                shutdown,
+                acquire_timeout=acquire_timeout,
+            )
+
+        timeouts = [e for e in logs if e.get("event") == "progress-flush-tick-timeout"]
+        assert len(timeouts) == 1, (
+            "the checkout and tick share one deadline, so the tick must report its timeout; "
+            f"got {logs} with checkout bounds {pool.acquire_timeouts}"
+        )
+        assert timeouts[0]["tick_budget"] == acquire_timeout
+        assert pool.acquire_timeouts == [acquire_timeout]
+
+    run_virtual(scenario)
+
+
+def test_flush_loop_clamps_to_the_floor_when_the_staleness_window_is_narrow() -> None:
+    """A tight staleness budget clamps the tick to its 0.1 s floor.
+
+    With a 1.0 s coalesce and a 1.55 s staleness budget there is only 0.05 s
+    of window between them, so the clamp takes the floor rather than a
+    negative budget, and the tick gap stays inside the budget.
+    """
+    coalesce_interval = 1.0
+    staleness_budget = 1.55  # max(1.0 * 0.55, 1.55)
+    expected_tick_budget = 0.1
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        liveness = _TickRecordingLiveness(now=loop.time, grace_factor=0.55, stale_floor=1.55)
+        pool = StallingCheckoutPool(stall="statement")
+        buffers = {_JOB_ID: _make_dirty_buffer()}
+        shutdown = asyncio.Event()
+        loop.call_later(5.0, shutdown.set)
+
+        with structlog.testing.capture_logs() as logs:
+            await progress_flush_loop(
+                lambda: pool,  # type: ignore[arg-type]  # Why: only acquire(timeout=...) and the statement are reached on the stalled path.
+                "taskq_test",
+                _WORKER_ID,
+                buffers,
+                coalesce_interval,
+                shutdown,
+                liveness=liveness,
+                acquire_timeout=30.0,
+            )
+
+        gaps = [b - a for a, b in itertools.pairwise(liveness.tick_times)]
+        assert gaps and all(gap < staleness_budget for gap in gaps), (
+            f"the floored tick still has to fit the staleness budget: {liveness.tick_times}"
+        )
+        timeouts = [e for e in logs if e.get("event") == "progress-flush-tick-timeout"]
+        assert timeouts
+        assert {record["tick_budget"] for record in timeouts} == {expected_tick_budget}
+        assert all(
+            timeout == pytest.approx(expected_tick_budget) for timeout in pool.acquire_timeouts
+        ), f"the floor bounds each batch checkout: {pool.acquire_timeouts}"
+
+    run_virtual(scenario)
+
+
+def test_flush_loop_keeps_the_checkout_budget_when_no_staleness_window_exists() -> None:
+    """A configuration with no clamp window stays valid and stays bounded.
+
+    ``dispatcher_command_timeout=1.0`` against a 2.1 s staleness budget and a
+    2.05 s coalesce leaves 0.05 s between them, so no tick budget can sit under
+    the detector's budget: the worker still loads and the tick keeps the plain
+    checkout budget, cancelling each stalled tick at 1.0 s with the same
+    tick-timeout telemetry.
+    """
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_DISPATCHER_COMMAND_TIMEOUT": "1.0",
+            "TASKQ_PROGRESS_COALESCE_INTERVAL": "2.05",
+            "TASKQ_WATCHDOG_TICK_GRACE_FACTOR": "1.0",
+            "TASKQ_WATCHDOG_STALE_FLOOR": "2.1",
+        }
+    )
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        liveness = LoopLiveness(
+            grace_factor=settings.watchdog_tick_grace_factor,
+            stale_floor=settings.watchdog_stale_floor,
+            clock=loop.time,
+        )
+        pool = StallingCheckoutPool(stall="checkout")
+        buffers = {_JOB_ID: _make_dirty_buffer()}
+        shutdown = asyncio.Event()
+        loop.call_later(4.0, shutdown.set)
+
+        with structlog.testing.capture_logs() as logs:
+            await progress_flush_loop(
+                lambda: pool,  # type: ignore[arg-type]  # Why: only acquire(timeout=...) is reached on the stalled path.
+                "taskq_test",
+                _WORKER_ID,
+                buffers,
+                settings.progress_coalesce_interval,
+                shutdown,
+                liveness=liveness,
+                acquire_timeout=settings.dispatcher_command_timeout,
+            )
+
+        timeouts = [e for e in logs if e.get("event") == "progress-flush-tick-timeout"]
+        assert timeouts, "the stalled tick must still be bounded by the checkout budget"
+        assert {record["tick_budget"] for record in timeouts} == {
+            settings.dispatcher_command_timeout
+        }
+        assert all(
+            timeout == pytest.approx(settings.dispatcher_command_timeout)
+            for timeout in pool.acquire_timeouts
+        ), f"the unclamped checkout budget still bounds each batch: {pool.acquire_timeouts}"
+
+    run_virtual(scenario)
+
+
+def test_a_shielded_flush_ends_at_its_budget_after_outer_cancellation() -> None:
+    """A detached shielded flush still finishes at its checkout budget.
+
+    The pre-terminal and crash flushes run inside ``shield_with_retrieval``, so
+    cancelling the caller leaves the flush running as a detached task that
+    nothing else will cancel. Only the checkout's own budget can end it: the
+    flush must therefore finish (and keep its delta) at that budget rather than
+    hanging, and it must leave no task behind.
+    """
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        pool = StarvableCheckoutPool()
+        buf = _make_dirty_buffer(base_seq=10, delta=5)
+        buffers: dict[UUID, _ProgressBuffer] = {_JOB_ID: buf}
+
+        outer = asyncio.create_task(
+            shield_with_retrieval(
+                _flush_buffer_immediate(
+                    pool,  # type: ignore[arg-type]  # Why: only acquire(timeout=...) is reached on the starved path.
+                    "taskq_test",
+                    _JOB_ID,
+                    _WORKER_ID,
+                    buffers,
+                    acquire_timeout=2.0,
+                )
+            )
+        )
+        await asyncio.sleep(0.5)  # the flush is parked in its checkout
+        outer.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await outer
+
+        detached = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+        assert len(detached) == 1, f"the shield must leave exactly the flush detached: {detached}"
+        cancelled_at = loop.time()
+        await detached[0]
+        assert loop.time() - cancelled_at <= 2.0, (
+            "the detached flush outlived its checkout budget instead of lapsing"
+        )
+
+        assert pool.acquire_timeouts == [2.0]
+        assert buf.dirty is True, "the budget's timeout keeps the delta for the terminal write"
+        assert buf.flush_in_flight is False
+
+    run_virtual(scenario)
+
+
+def test_a_shielded_flush_bounds_a_stalled_statement_after_outer_cancellation() -> None:
+    """A detached shielded flush also ends at its budget when ``fetchrow`` stalls.
+
+    Checkout timeouts alone cannot bound a statement that hangs after acquiring
+    a connection. Wrapping ``fetchrow`` in the same budget ensures a cancelled
+    caller's detached shielded flush ends at ``acquire_timeout`` and logs a
+    per-job timeout rather than hanging forever.
+    """
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        pool = StallingCheckoutPool(stall="statement")
+        buf = _make_dirty_buffer(base_seq=10, delta=5)
+        buffers: dict[UUID, _ProgressBuffer] = {_JOB_ID: buf}
+
+        with structlog.testing.capture_logs() as logs:
+            started = loop.time()
+            outer = asyncio.create_task(
+                shield_with_retrieval(
+                    _flush_buffer_immediate(
+                        pool,  # type: ignore[arg-type]  # Why: only acquire(timeout=...) and fetchrow are reached on the stalled-statement path.
+                        "taskq_test",
+                        _JOB_ID,
+                        _WORKER_ID,
+                        buffers,
+                        acquire_timeout=2.0,
+                    )
+                )
+            )
+            await asyncio.sleep(0.5)  # the flush is parked inside fetchrow
+            outer.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await outer
+
+            detached = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+            assert len(detached) == 1, f"the shield must leave only the flush detached: {detached}"
+            await detached[0]
+            assert loop.time() - started == pytest.approx(2.0, abs=1e-6), (
+                "the detached flush statement must time out at acquire_timeout"
+            )
+
+        assert pool.acquire_timeouts == [2.0]
+        [record] = [e for e in logs if e.get("event") == "progress-flush-error"]
+        assert record["job_id"] == str(_JOB_ID)
+        assert record["kind"] == "progress_flush_error"
+        assert record["error_class"] == "TimeoutError"
+        assert record["error"] == "TimeoutError"
+        assert not [e for e in logs if e.get("event") == "progress-flush-pool-error"]
+        assert buf.dirty is True, "the timed-out statement must keep its delta intact"
+        assert buf.pending_seq_delta == 5
+        assert buf.flush_in_flight is False
+
+    run_virtual(scenario)
+
+
+def test_flush_loop_rotates_past_a_stalled_head_batch_on_the_next_tick() -> None:
+    """A persistently slow head batch cannot starve tail batches across ticks.
+
+    Tick 1 starts at batch 0 and stalls until the tick deadline. Advancing the
+    drain cursor by one batch lets tick 2 flush batch 1 first before batch 0
+    stalls again, reporting the reduced ``unflushed_jobs`` count on tick 2.
+    """
+    coalesce_interval = 0.5
+    acquire_timeout = 1.0
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        buffers = _dirty_buffers(2 * _FLUSH_BATCH_ROWS)
+        all_ids = list(buffers)
+        stalled_batch_ids = set(all_ids[:_FLUSH_BATCH_ROWS])
+        healthy_batch_ids = set(all_ids[_FLUSH_BATCH_ROWS:])
+
+        async def _fetch(*args: object) -> list[dict[str, object]]:
+            batch_ids = cast("list[UUID]", args[1])
+            if any(job_id in stalled_batch_ids for job_id in batch_ids):
+                await asyncio.Event().wait()
+            return [{"id": job_id, "progress_seq": 1} for job_id in batch_ids]
+
+        pool, _conn = _make_pool_with_statement(_fetch)
+        shutdown = asyncio.Event()
+        # Tick 1 runs at t=0.5..1.5; tick 2 wakes at t=2.0 and runs until t=3.0.
+        loop.call_later(
+            coalesce_interval + acquire_timeout + coalesce_interval + 0.05, shutdown.set
+        )
+
+        with structlog.testing.capture_logs() as logs:
+            await progress_flush_loop(
+                lambda: pool,
+                "taskq_test",
+                _WORKER_ID,
+                buffers,
+                coalesce_interval,
+                shutdown,
+                acquire_timeout=acquire_timeout,
+            )
+
+        assert all(not buffers[job_id].dirty for job_id in healthy_batch_ids), (
+            "batch 1 must flush on tick 2 instead of starving behind stalled batch 0"
+        )
+        assert all(buffers[job_id].base_seq == 1 for job_id in healthy_batch_ids)
+        assert all(buffers[job_id].dirty for job_id in stalled_batch_ids)
+        assert not any(buf.flush_in_flight for buf in buffers.values())
+
+        timeouts = [e for e in logs if e.get("event") == "progress-flush-tick-timeout"]
+        assert len(timeouts) == 2, f"expected two timed-out ticks, got {timeouts}"
+        assert timeouts[0]["dirty_jobs"] == 2 * _FLUSH_BATCH_ROWS
+        assert timeouts[0]["unflushed_jobs"] == 2 * _FLUSH_BATCH_ROWS
+        assert timeouts[1]["dirty_jobs"] == 2 * _FLUSH_BATCH_ROWS
+        assert timeouts[1]["unflushed_jobs"] == _FLUSH_BATCH_ROWS
+
+    run_virtual(scenario)
+
+
+def test_pool_getter_bare_timeout_logs_non_empty_error_and_stage() -> None:
+    """A bare ``TimeoutError()`` from ``pool_getter`` still carries a non-empty cause."""
+    coalesce_interval = 0.25
+
+    async def scenario() -> None:
+        buffers = {_JOB_ID: _make_dirty_buffer()}
+        shutdown = asyncio.Event()
+
+        def _failing_getter() -> MagicMock:
+            shutdown.set()
+            raise TimeoutError()
+
+        with structlog.testing.capture_logs() as logs:
+            await progress_flush_loop(
+                _failing_getter,
+                "taskq_test",
+                _WORKER_ID,
+                buffers,
+                coalesce_interval,
+                shutdown,
+            )
+
+        [record] = [e for e in logs if e.get("event") == "progress-flush-pool-error"]
+        assert record["job_id"] == str(_JOB_ID)
+        assert record["error_class"] == "TimeoutError"
+        assert record["stage"] == "pool"
+        assert record["error"] == "TimeoutError"
+
+    run_virtual(scenario)

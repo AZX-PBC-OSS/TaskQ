@@ -7,7 +7,7 @@ outcome - burning the job's retry budget and persisting the Redis error as
 the job's ``error_message`` is the misattribution class.
 """
 
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
@@ -15,6 +15,7 @@ import pytest
 import redis
 import redis.asyncio as redis_async
 import structlog.testing
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from pydantic import BaseModel, ConfigDict
 
 from taskq._di.registry import ProviderRegistry
@@ -24,13 +25,19 @@ from taskq.actor import ActorRef
 from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.constants import RATE_LIMIT_REDIS_TRANSIENT_RETRY_ATTEMPTS
 from taskq.context import JobContext
+from taskq.exceptions import ReservationUnavailable
+from taskq.ratelimit.refs import KeyedRateLimitRef
+from taskq.ratelimit.sliding_window import SlidingWindow
+from taskq.ratelimit.token_bucket import TokenBucket
 from taskq.retry import RetryPolicy
 from taskq.settings import WorkerSettings
 from taskq.testing.actor import FakeBackend, StubActorConfig, as_backend
 from taskq.testing.clock import FakeClock
 from taskq.testing.jobs import make_job_row
+from taskq.testing.otel import counter_data_points
 from taskq.worker.dispatch import dispatch_one_job
 from tests._di_scopes import bootstrap_scopes, make_scopes
+from tests._ratelimit_pool_doubles import RecordingCheckoutPool
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _WORKER_ID = new_uuid()
@@ -155,7 +162,7 @@ class _FakePgPool:
     def __init__(self) -> None:
         self.conns: list[_FakePgConn] = []
 
-    def acquire(self) -> _FakePoolAcquireCtx:
+    def acquire(self, *, timeout: float | None = None) -> _FakePoolAcquireCtx:
         conn = _FakePgConn()
         self.conns.append(conn)
         return _FakePoolAcquireCtx(conn)
@@ -165,24 +172,27 @@ async def _noop_actor(payload: _Payload, ctx: JobContext[_Payload]) -> None:
     _ACTOR_RUNS[0] += 1
 
 
-async def _dispatch_with_dead_redis(
+async def _dispatch_rate_limited_job(
     *,
-    error: Exception,
-    fallback_enabled: bool,
-    pg_pool: Any = None,
-) -> tuple[FakeBackend, int, _RaisingScript]:
-    from taskq.ratelimit._provider import register_rate_limit_registry
-    from taskq.ratelimit.registry import RateLimitRegistry
-    from taskq.ratelimit.token_bucket import TokenBucket
+    rl_registry: Any,
+    rate_limits: list[Any],
+    pg_pool: Any,
+    redis_client: Any = None,
+    fallback_enabled: bool = True,
+    dispatcher_command_timeout: float | None = None,
+) -> FakeBackend:
+    """Drive the real consumer admission path for one rate-limited actor.
 
-    bucket = TokenBucket(name="rt_dep_bucket", capacity=5, refill_per_second=1.0, backend="redis")
-    rl_registry = RateLimitRegistry()
-    rl_registry.register(bucket)
+    The dispatch runs ``dispatch_one_job`` -> ``consume_one_job`` ->
+    ``acquire_for_actor``, so a limiter store failure crosses the same
+    dependency-failure boundary production uses.
+    """
+    from taskq.ratelimit._provider import register_rate_limit_registry
 
     di_registry = ProviderRegistry()
     register_rate_limit_registry(di_registry, rl_registry)
-    client, script = _dead_redis_client(error)
-    di_registry.register_value(redis_async.Redis, Scope.LOOP, client)
+    if redis_client is not None:
+        di_registry.register_value(redis_async.Redis, Scope.LOOP, redis_client)
 
     actor_ref = ActorRef(
         name="test_actor",
@@ -194,33 +204,57 @@ async def _dispatch_with_dead_redis(
         result_adapter=None,  # type: ignore[arg-type]  # Why: test-only; result_adapter not used in dispatch_one_job
         retry=RetryPolicy(),
         result_ttl=None,
-        rate_limits=[bucket],
+        rate_limits=rate_limits,
     )
 
     fake_backend = FakeBackend()
     fake_deps = _FakeWorkerDeps()
     fake_deps.settings.rate_limit_pg_fallback_enabled = fallback_enabled
+    if dispatcher_command_timeout is not None:
+        fake_deps.settings.dispatcher_command_timeout = dispatcher_command_timeout
     fake_deps.worker_pool = pg_pool
-    clock = FakeClock(_NOW)
+
+    async with _ScopeStack(di_registry) as scopes:
+        await dispatch_one_job(
+            backend=as_backend(fake_backend),
+            deps=fake_deps,  # type: ignore[arg-type]  # Why: same Any-cast seam as test_dispatch_one_job._as_deps
+            job=make_job_row(payload={"value": 42}),
+            worker_id=_WORKER_ID,
+            registry=scopes.registry,
+            process_scope=scopes.process_scope,
+            thread_scope=scopes.thread_scope,
+            loop_scope=scopes.loop_scope,
+            actor_ref=actor_ref,  # type: ignore[arg-type]  # Why: same ActorRef generic-widening pattern as test_dispatch_one_job
+            actor_config=StubActorConfig(retry=RetryPolicy()),
+            clock=FakeClock(_NOW),
+            enqueuer=SubJobEnqueuer(
+                backend=as_backend(fake_backend), loop_scope_resolved=None, worker_pool=None
+            ),
+        )
+    return fake_backend
+
+
+async def _dispatch_with_dead_redis(
+    *,
+    error: Exception,
+    fallback_enabled: bool,
+    pg_pool: Any = None,
+) -> tuple[FakeBackend, int, _RaisingScript]:
+    from taskq.ratelimit.registry import RateLimitRegistry
+
+    bucket = TokenBucket(name="rt_dep_bucket", capacity=5, refill_per_second=1.0, backend="redis")
+    rl_registry = RateLimitRegistry()
+    rl_registry.register(bucket)
+    client, script = _dead_redis_client(error)
 
     try:
-        async with _ScopeStack(di_registry) as scopes:
-            await dispatch_one_job(
-                backend=as_backend(fake_backend),
-                deps=fake_deps,  # type: ignore[arg-type]  # Why: same Any-cast seam as test_dispatch_one_job._as_deps
-                job=make_job_row(payload={"value": 42}),
-                worker_id=_WORKER_ID,
-                registry=scopes.registry,
-                process_scope=scopes.process_scope,
-                thread_scope=scopes.thread_scope,
-                loop_scope=scopes.loop_scope,
-                actor_ref=actor_ref,  # type: ignore[arg-type]  # Why: same ActorRef generic-widening pattern as test_dispatch_one_job
-                actor_config=StubActorConfig(retry=RetryPolicy()),
-                clock=clock,
-                enqueuer=SubJobEnqueuer(
-                    backend=as_backend(fake_backend), loop_scope_resolved=None, worker_pool=None
-                ),
-            )
+        fake_backend = await _dispatch_rate_limited_job(
+            rl_registry=rl_registry,
+            rate_limits=[bucket],
+            pg_pool=pg_pool,
+            redis_client=client,
+            fallback_enabled=fallback_enabled,
+        )
     finally:
         await client.aclose()
     return fake_backend, _ACTOR_RUNS[0], script
@@ -406,3 +440,165 @@ async def test_redis_store_rejection_fallback_composition_runs_actor_via_pg(
         "would spend the bucket twice for one admission (and a half-applied "
         "script state would be spent a third time)"
     )
+
+
+# ── a saturated PostgreSQL pool is the dependency failing, not the job ──
+
+
+@pytest.mark.parametrize("primitive", ["token_bucket", "sliding_window_log", "sliding_window_gcra"])
+async def test_saturated_pool_checkout_reaches_the_non_consuming_dependency_path(
+    primitive: str,
+    acquire_dependency_failures_reader: InMemoryMetricReader,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A pool checkout that lapses at ``dispatcher_command_timeout`` is the
+    limiter's dependency failing, exactly like a dead Redis: the actor never
+    runs, the job's retry budget is untouched, and the denial names the cause.
+
+    Driven for every PG admission primitive (token bucket, log-style and GCRA
+    sliding windows), because each is a real registration a job can carry.
+
+    Before the checkout was bounded these acquires parked the consumer slot
+    indefinitely, so no denial, no counter and no snooze ever happened.
+    """
+    import taskq.worker._consumer as consumer_mod
+    from taskq.ratelimit.registry import RateLimitRegistry
+
+    real_handler = consumer_mod._handle_reservation_class_denied  # pyright: ignore[reportPrivateUsage]  # Why: observe the synthetic denial's cause while delegating the real terminal path.
+    denials: list[ReservationUnavailable] = []
+
+    async def _capture_denial(*args: Any, **kwargs: Any) -> Any:
+        denial = args[3]
+        assert isinstance(denial, ReservationUnavailable)
+        denials.append(denial)
+        return await real_handler(*args, **kwargs)
+
+    monkeypatch.setattr(
+        consumer_mod,
+        "_handle_reservation_class_denied",
+        _capture_denial,
+    )
+
+    _ACTOR_RUNS[0] = 0
+    budget = 1.25
+    pool = RecordingCheckoutPool(times_out=True)
+    bucket: TokenBucket | SlidingWindow
+    if primitive == "token_bucket":
+        bucket = TokenBucket(
+            name="rt_saturated_bucket", capacity=5, refill_per_second=1.0, backend="postgres"
+        )
+    else:
+        bucket = SlidingWindow(
+            name=f"rt_saturated_{primitive}",
+            limit=5,
+            window=timedelta(seconds=60),
+            backend="postgres",
+            style=primitive.removeprefix("sliding_window_"),  # type: ignore[arg-type]  # Why: parametrized over the two real style literals
+        )
+    rl_registry = RateLimitRegistry()
+    rl_registry.register(bucket)
+
+    with structlog.testing.capture_logs() as captured:
+        fake_backend = await _dispatch_rate_limited_job(
+            rl_registry=rl_registry,
+            rate_limits=[bucket],
+            pg_pool=pool,
+            dispatcher_command_timeout=budget,
+        )
+
+    assert _ACTOR_RUNS[0] == 0, "a job whose admission could not be checked must not run"
+    assert pool.acquire_timeouts == [budget], (
+        "the admission checkout must carry the operator's dispatcher budget; "
+        f"got {pool.acquire_timeouts}"
+    )
+    assert fake_backend.mark_failed_or_retry_calls == [], (
+        "a saturated pool is infrastructure backpressure: it must not be written "
+        "as the job's own failure, which would burn a retry attempt"
+    )
+    snoozes = fake_backend.mark_snoozed_calls
+    assert len(snoozes) == 1, f"expected exactly one snooze write, got {len(snoozes)}"
+    assert snoozes[0]["outcome"] == "rate_limit_denied"
+    assert snoozes[0]["denial_reason"] == "unavailable", (
+        "the checkout timeout must take the non-consuming unavailable arm, not "
+        "the capacity arm that spends the job's retry budget"
+    )
+    assert snoozes[0]["metadata_update"] == {"awaiting": "rate_limit:unavailable:TimeoutError"}
+    assert len(denials) == 1
+    assert type(denials[0].__cause__) is TimeoutError
+
+    dependency_warnings = [
+        event for event in captured if event.get("event") == "rate-limit-dependency-failure"
+    ]
+    assert len(dependency_warnings) == 1
+    assert dependency_warnings[0]["kind"] == "rate_limit_dependency_failure"
+    assert dependency_warnings[0]["error_class"] == "TimeoutError"
+
+    points = counter_data_points(
+        acquire_dependency_failures_reader, "taskq.ratelimit.acquire_dependency_failures"
+    )
+    assert len(points) == 1
+    assert points[0].attributes == {"error_type": "TimeoutError"}
+
+
+async def test_saturated_pool_checkout_on_a_keyed_limit_keeps_metadata_publish_best_effort(
+    acquire_dependency_failures_reader: InMemoryMetricReader,
+) -> None:
+    """For a keyed ``backend="postgres"`` limit under a saturated pool, the
+    admin-UI metadata publish warns and continues (it is observability, not an
+    admission precondition), and the admission checkout that follows still
+    fails closed into the dependency path.
+    """
+    from taskq.ratelimit.registry import RateLimitRegistry
+
+    _ACTOR_RUNS[0] = 0
+    budget = 0.75
+    pool = RecordingCheckoutPool(times_out=True)
+    ref = KeyedRateLimitRef.typed(
+        _Payload,
+        base_name="rt_saturated_keyed",
+        key_fn=lambda payload: str(payload.value),
+        capacity=5,
+        refill_per_second=1.0,
+        backend="postgres",
+    )
+    rl_registry = RateLimitRegistry()
+    rl_registry.register_keyed_rate_limit_ref(ref)
+
+    with structlog.testing.capture_logs() as captured:
+        fake_backend = await _dispatch_rate_limited_job(
+            rl_registry=rl_registry,
+            rate_limits=[ref],
+            pg_pool=pool,
+            dispatcher_command_timeout=budget,
+        )
+
+    assert _ACTOR_RUNS[0] == 0
+    assert pool.acquire_timeouts == [budget, budget], (
+        "both the metadata publish and the admission checkout must carry the "
+        f"operator's dispatcher budget; got {pool.acquire_timeouts}"
+    )
+    publish_failures = [
+        event
+        for event in captured
+        if event.get("event") == "keyed-rate-limit-bucket-publish-failed"
+    ]
+    assert len(publish_failures) == 1, (
+        "the bounded publish timeout must keep the warn-and-continue metadata "
+        f"policy; got {[event.get('event') for event in captured]}"
+    )
+    assert publish_failures[0]["bucket_name"] == "rt_saturated_keyed:42"
+    assert rl_registry._keyed_rate_limit_row_schemas == {"rt_saturated_keyed:42": "taskq"}, (
+        "the reclaim capture rides the resolution, not the publish's outcome"
+    )
+
+    snoozes = fake_backend.mark_snoozed_calls
+    assert len(snoozes) == 1
+    assert snoozes[0]["denial_reason"] == "unavailable"
+    assert snoozes[0]["metadata_update"] == {"awaiting": "rate_limit:unavailable:TimeoutError"}
+    assert fake_backend.mark_failed_or_retry_calls == []
+
+    points = counter_data_points(
+        acquire_dependency_failures_reader, "taskq.ratelimit.acquire_dependency_failures"
+    )
+    assert len(points) == 1
+    assert points[0].attributes == {"error_type": "TimeoutError"}

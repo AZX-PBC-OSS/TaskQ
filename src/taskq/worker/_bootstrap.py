@@ -2307,7 +2307,10 @@ async def _sync_rate_limit_buckets(
     try:
         await asyncio.wait_for(
             ratelimit_api.sync_rate_limit_buckets(
-                rl_registry, deps.worker_pool, schema=settings.schema_name
+                rl_registry,
+                deps.worker_pool,
+                schema=settings.schema_name,
+                acquire_timeout=budget,
             ),
             timeout=budget,
         )
@@ -3450,6 +3453,11 @@ async def _main(
                             # loop would wake on the coalesce timer even
                             # when no job has progress to flush.
                             dirty_event=deps.progress_dirty_event,
+                            # Bound every flush checkout and the whole tick
+                            # on the worker's dispatcher budget: a saturated
+                            # pool must not park progress flushes or trip
+                            # Detector 2's staleness check.
+                            acquire_timeout=settings.dispatcher_command_timeout,
                         )
                     )
                     # may_return: the notify listener falling back to

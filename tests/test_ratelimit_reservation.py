@@ -11,8 +11,12 @@ from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 
 import pytest
+import structlog.testing
 
 from taskq._ids import new_uuid
+from taskq.connections import (
+    _POOL_RELEASE_RESET_TIMEOUT_SECS,  # pyright: ignore[reportPrivateUsage]  # Why: asserts the exact driver release timeout contract forwarded by _bounded_checkout.
+)
 from taskq.constants import DEFAULT_RESERVATION_BACKOFF, RESERVATION_RETRY_HINT_MARGIN
 from taskq.exceptions import (
     ReservationSlotShapeError,
@@ -21,12 +25,14 @@ from taskq.exceptions import (
 )
 from taskq.ratelimit.reservation import (
     ConcurrencyReservation,
+    SlotLease,
     _InMemorySlotTable,
     _SlotState,
     sync_slots,
     verify_reservation_slots,
 )
 from taskq.testing.clock import FakeClock
+from tests._ratelimit_pool_doubles import ReleaseTimeoutPool
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 _LEASE = timedelta(seconds=10)
@@ -892,6 +898,51 @@ async def test_slot_rows_exist_starved_pool_is_bounded() -> None:
         await asyncio.wait_for(res.slot_rows_exist(pool, timeout=0.05), timeout=5.0)  # type: ignore[arg-type]
 
     assert pool.acquire_timeouts == [0.05]
+
+
+async def test_reservation_checkouts_tolerate_post_commit_release_timeout() -> None:
+    """A release reset timeout logs ``pool-release-failed`` and returns the committed lease."""
+
+    class _ReservationConn:
+        async def execute(self, *_args: object) -> str:
+            return "INSERT 0 1"
+
+        async def fetchval(self, *_args: object) -> int:
+            return 0
+
+        async def fetchrow(self, *_args: object) -> dict[str, object]:
+            return {"slot_index": 0, "acquired_at": _START, "retry_after_seconds": None}
+
+    res = ConcurrencyReservation(name="gpu", slots=1, lease=timedelta(seconds=30))
+    conn = _ReservationConn()
+
+    ensure_pool = ReleaseTimeoutPool(conn)
+    with structlog.testing.capture_logs() as ensure_logs:
+        await res.ensure_slots(ensure_pool, timeout=1.5)  # type: ignore[arg-type]  # Why: awaitable pool double modeling asyncpg's acquire/release contract.
+    assert ensure_pool.acquire_timeouts == [1.5]
+    assert ensure_pool.release_timeouts == [_POOL_RELEASE_RESET_TIMEOUT_SECS]
+    [ensure_warn] = [e for e in ensure_logs if e.get("event") == "pool-release-failed"]
+    assert ensure_warn["operation"] == "reservation_ensure_slots"
+
+    exists_pool = ReleaseTimeoutPool(conn)
+    with structlog.testing.capture_logs() as exists_logs:
+        assert await res.slot_rows_exist(exists_pool, timeout=1.5) is True  # type: ignore[arg-type]  # Why: awaitable pool double modeling asyncpg's acquire/release contract.
+    assert exists_pool.acquire_timeouts == [1.5]
+    assert exists_pool.release_timeouts == [_POOL_RELEASE_RESET_TIMEOUT_SECS]
+    [exists_warn] = [e for e in exists_logs if e.get("event") == "pool-release-failed"]
+    assert exists_warn["operation"] == "reservation_slot_rows_exist"
+
+    acquire_pool = ReleaseTimeoutPool(conn)
+    with structlog.testing.capture_logs() as acquire_logs:
+        lease = await res.acquire(new_uuid(), new_uuid(), acquire_pool, timeout=1.5)  # type: ignore[arg-type]  # Why: awaitable pool double modeling asyncpg's acquire/release contract.
+    assert isinstance(lease, SlotLease)
+    assert int(lease) == 0
+    assert lease.acquired_at == _START
+    assert acquire_pool.acquire_timeouts == [1.5]
+    assert acquire_pool.release_timeouts == [_POOL_RELEASE_RESET_TIMEOUT_SECS]
+    [acquire_warn] = [e for e in acquire_logs if e.get("event") == "pool-release-failed"]
+    assert acquire_warn["kind"] == "pool_release_failed"
+    assert acquire_warn["operation"] == "reservation_acquire"
 
 
 # ── Release / denial arms: unit-level execution (hardening wave) ────────

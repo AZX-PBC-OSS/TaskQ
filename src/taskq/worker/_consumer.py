@@ -411,6 +411,10 @@ async def _pre_terminal_flush(
             job.id,
             worker_id,
             progress_buffers,
+            # The shield detaches this flush from the caller's cancellation,
+            # so only an inner bound can stop a saturated pool from parking
+            # it for the life of the process.
+            acquire_timeout=settings.dispatcher_command_timeout,
         )
     )
     return progress_buffers.get(job.id)
@@ -2161,6 +2165,10 @@ async def consume_one_job(
                             worker_id,
                             _buf,
                             _progress_buffers,
+                            # Shielded like the pre-terminal flush: bound the
+                            # checkout so a saturated pool cannot leave this
+                            # detached crash flush parked forever.
+                            acquire_timeout=_effective_settings.dispatcher_command_timeout,
                         )
                     )
 
@@ -2660,6 +2668,7 @@ async def _consume_transactional(
                         job.id,
                         worker_id,
                         progress_buffers,
+                        acquire_timeout=settings.dispatcher_command_timeout,
                     )
                 _pbuf = progress_buffers.get(job.id) if progress_buffers is not None else None
                 _pseq, _pstate = _seq_and_state_after_flush_attempt(_pbuf)

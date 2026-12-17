@@ -191,6 +191,15 @@ TAT from `decision.previous_state`; `request_id` is `None`.
     dispatch. Repeated `ratelimit-lock-timeout` warnings mean the bucket is contended
     or sick, not merely busy. Refunding a lock-timeout denial is a no-op.
 
+!!! note "Postgres admission: bounded pool checkout"
+    Every Postgres admission checkout - the token bucket, GCRA, log-style, and the
+    Redis-to-Postgres fallback - waits at most `TASKQ_DISPATCHER_COMMAND_TIMEOUT`
+    (5 s by default) for a pooled connection. A saturated pool therefore surfaces
+    as the same dependency failure a store outage does: the job snoozes without
+    consuming its retry budget instead of parking a worker's consumer slot. The
+    keyed-bucket metadata publish uses the same bound but stays best-effort, so a
+    pool hiccup never fails a healthy Redis or memory keyed limit.
+
 ### `acquire(*, redis_client, pg_pool, clock, settings) -> RateLimitDecision`
 
 Same contract as `TokenBucket.acquire`: `clock` is required only for

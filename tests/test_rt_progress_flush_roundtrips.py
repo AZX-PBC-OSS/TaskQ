@@ -64,7 +64,9 @@ def _pool_with_counting_conn(
     pool = MagicMock()
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[AsyncMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[AsyncMock, None]:
         yield conn
 
     pool.acquire = _acquire
@@ -132,7 +134,9 @@ async def test_progress_landing_mid_await_survives_into_the_next_tick() -> None:
     pool = MagicMock()
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[AsyncMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[AsyncMock, None]:
         yield conn
 
     pool.acquire = _acquire

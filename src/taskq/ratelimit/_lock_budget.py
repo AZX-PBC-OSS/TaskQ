@@ -1,12 +1,14 @@
-"""Operator-configured bounded-wait budgets for the Postgres admission locks.
+"""Operator-configured bounded-wait budgets for the Postgres admission path.
 
 Every admission lock the PG paths take, the token bucket's and the GCRA
 style's ``rate_limit_buckets`` row lock, the log style's per-bucket
 advisory lock, waits for a bounded budget so contention surfaces as a
-denial with a truthful retry hint instead of an indefinite block. This
-module holds the one place those budgets are read off the settings
-object, so the acquire and refund arms of both limiter shapes cannot
-drift onto different values.
+denial with a truthful retry hint instead of an indefinite block. The
+pool checkout that precedes those locks is bounded too, so a saturated
+pool surfaces as the same dependency failure instead of parking the
+caller. This module holds the one place those budgets are read off the
+settings object, so the acquire and refund arms of both limiter shapes
+cannot drift onto different values.
 """
 
 from typing import TYPE_CHECKING
@@ -17,9 +19,21 @@ if TYPE_CHECKING:
     from taskq.settings import WorkerSettings
 
 __all__ = [
+    "resolve_pool_checkout_timeout",
     "resolve_sliding_window_lock_timeout_ms",
     "resolve_token_bucket_lock_timeout_ms",
 ]
+
+
+def resolve_pool_checkout_timeout(settings: "WorkerSettings | None") -> float | None:
+    """The bound on one admission-path pool checkout.
+
+    ``None`` means no settings object was supplied, so the checkout keeps
+    asyncpg's unbounded wait. Every PG delegate resolves its settings
+    through ``_require_pg`` before reaching a pool, so production always
+    carries the operator's ``dispatcher_command_timeout`` here.
+    """
+    return settings.dispatcher_command_timeout if settings is not None else None
 
 
 def _resolve(

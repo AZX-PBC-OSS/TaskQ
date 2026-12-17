@@ -337,6 +337,25 @@ async def test_error_policy_ensure_slots_failure_refuses_the_boot() -> None:
 
 
 @pytest.mark.asyncio
+async def test_bucket_sync_forwards_the_boot_budget_to_the_publish_checkout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The startup publish forwards ``dispatcher_command_timeout`` as the
+    per-checkout bound, so a saturated pool fails one publish statement under
+    ``rate_limit_sync_failure_policy`` rather than parking the whole boot."""
+    sync = _Recorder()
+    monkeypatch.setattr("taskq.ratelimit.sync_rate_limit_buckets", sync)
+    deps = _deps(_StarvedThenHealthyPool())
+    registry = RateLimitRegistry()
+
+    await _sync_rate_limit_buckets(deps.settings, registry, deps)
+
+    ((args, kwargs),) = sync.calls
+    assert args == (registry, deps.worker_pool)
+    assert kwargs == {"schema": "taskq", "acquire_timeout": 1.0}
+
+
+@pytest.mark.asyncio
 async def test_error_policy_bucket_sync_timeout_refuses_the_boot(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

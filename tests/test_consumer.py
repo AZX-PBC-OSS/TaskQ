@@ -10,7 +10,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
 
+import asyncpg
 import pytest
+import structlog
 from opentelemetry import trace
 from pydantic import BaseModel, Field
 
@@ -42,6 +44,7 @@ from taskq.testing.clock import FakeClock
 from taskq.testing.jobs import make_job_row
 from taskq.testing.otel import setup_tracer
 from taskq.worker._consumer import consume_one_job
+from tests._ratelimit_pool_doubles import RecordingCheckoutPool
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _WORKER_ID = new_uuid()
@@ -1771,13 +1774,17 @@ async def test_pre_terminal_flush_before_mark_succeeded() -> None:
     cfg = default_actor_config()
     job = make_job_row()
     buffers: dict[UUID, _ProgressBuffer] = {}
+    checkout_budgets: list[float | None] = []
 
     pool = AsyncMock()
     conn = AsyncMock()
     conn.fetchrow.return_value = {"progress_seq": 1}
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[AsyncMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[AsyncMock, None]:
+        checkout_budgets.append(timeout)
         yield conn
 
     pool.acquire = _acquire
@@ -1808,6 +1815,187 @@ async def test_pre_terminal_flush_before_mark_succeeded() -> None:
     )
     assert result == "succeeded"
     assert conn.fetchrow.call_count >= 1
+    assert checkout_budgets == [settings.dispatcher_command_timeout], (
+        "the pre-terminal flush's checkout must carry the worker's dispatcher budget"
+    )
+
+
+class _ProgressRecordingBackend(_FakeBackend):
+    """Backend double that records the progress fields a terminal write carries."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.progress_writes: list[tuple[int, dict[str, object] | None]] = []
+
+    async def mark_succeeded(
+        self,
+        job_id: UUID,
+        worker_id: UUID,
+        result: dict[str, object] | None = None,
+        progress_seq: int = 0,
+        progress_state: dict[str, object] | None = None,
+        fallback_result_ttl: timedelta | None = None,
+        *,
+        result_bytes: bytes | None = None,
+        attempt: int | None = None,
+        claim_epoch: int | None = None,
+    ) -> bool:
+        self.progress_writes.append((progress_seq, progress_state))
+        return await super().mark_succeeded(
+            job_id,
+            worker_id,
+            result,
+            progress_seq,
+            progress_state,
+            fallback_result_ttl,
+            result_bytes=result_bytes,
+            attempt=attempt,
+            claim_epoch=claim_epoch,
+        )
+
+
+class _UndeliverableTerminalWriteBackend(_FakeBackend):
+    """Backend whose retry write fails at the database, so the row is disowned.
+
+    That is the state the consumer's crash-flush ``finally`` exists for: the
+    attempt is over, its progress never reached the terminal write, and the
+    detached crash flush is the only surface left to carry it.
+    """
+
+    async def mark_failed_or_retry(
+        self,
+        job_id: UUID,
+        worker_id: UUID,
+        error_info: ErrorInfo,
+        retry_delay: timedelta | None,
+        progress_seq: int = 0,
+        progress_state: dict[str, object] | None = None,
+        *,
+        attempt: int | None = None,
+        claim_epoch: int | None = None,
+    ) -> JobRow:
+        raise asyncpg.PostgresConnectionError("connection lost during the terminal write")
+
+
+async def test_saturated_pool_bounds_the_pre_terminal_flush_and_the_write_keeps_progress() -> None:
+    """A saturated pool loses the flush at the worker's budget, never the delta.
+
+    The pre-terminal flush fails at ``dispatcher_command_timeout`` (the
+    checkout, not a statement), records the pool stage with the timeout's own
+    class name, and the terminal write still carries the absolute
+    ``progress_seq`` / ``progress_state`` the buffer holds, so the row never
+    regresses and no progress event is lost.
+    """
+    from unittest.mock import MagicMock
+
+    from taskq.worker.deps import WorkerDeps
+
+    backend = _ProgressRecordingBackend()
+    clk: Clock = FakeClock(_NOW)
+    job = make_job_row()
+    buffers: dict[UUID, _ProgressBuffer] = {}
+    pool = RecordingCheckoutPool(times_out=True)
+    settings = WorkerSettings.load_from_dict({"TASKQ_SCHEMA_NAME": "taskq_test"})
+
+    deps = MagicMock(spec=WorkerDeps)
+    deps.progress_buffers = buffers
+    deps.worker_pool = pool
+    deps.settings = settings
+    deps.redis_client = None
+    deps.disowned_jobs = set()
+    captured: list[_ProgressBuffer] = []
+
+    async def actor(_job: object, ctx: JobContext[BaseModel]) -> dict[str, object]:
+        await ctx.progress(step=5)
+        captured.append(buffers[job.id])
+        return {"ok": True}
+
+    with structlog.testing.capture_logs() as logs:
+        result = await consume_one_job(
+            as_backend(backend),
+            job,
+            _WORKER_ID,
+            deps=deps,
+            run_actor=actor,
+            actor_config=default_actor_config(),
+            payload_type=EmptyPayload,
+            clock=clk,
+        )
+
+    assert result == "succeeded"
+    assert pool.acquire_timeouts == [settings.dispatcher_command_timeout]
+    [pool_error] = [e for e in logs if e.get("kind") == "progress_flush_pool_error"]
+    assert pool_error["job_id"] == str(job.id)
+    assert pool_error["error_class"] == "TimeoutError"
+    assert pool_error["stage"] == "pool"
+    assert pool_error["error"] == "TimeoutError"
+
+    # The flush lost nothing: the buffer still holds its unflushed delta, and
+    # the terminal write sets the head absolutely, one seq past it.
+    [buffer] = captured
+    assert buffer.pending_seq_delta >= 1, "the failed flush must not retire the delta"
+    assert buffer.flush_in_flight is False
+    assert backend.progress_writes == [
+        (buffer.base_seq + buffer.pending_seq_delta + 1, {"step": 5})
+    ]
+
+
+async def test_saturated_pool_bounds_the_crash_flush_after_a_failed_terminal_write() -> None:
+    """The detached crash flush is bounded and never retires a failed delta.
+
+    When the terminal write itself fails, the crash-flush ``finally`` runs
+    inside ``shield_with_retrieval``: a checkout that never lapsed would keep
+    that detached task (and its pool connection) for the life of the process.
+    It must lapse at the worker's budget, report the pool stage, and leave the
+    buffer's delta unretired rather than falsely adopting a flushed sequence.
+    """
+    from unittest.mock import MagicMock
+
+    from taskq.worker.deps import WorkerDeps
+
+    backend = _UndeliverableTerminalWriteBackend()
+    job = make_job_row()
+    buffers: dict[UUID, _ProgressBuffer] = {}
+    pool = RecordingCheckoutPool(times_out=True)
+    settings = WorkerSettings.load_from_dict({"TASKQ_SCHEMA_NAME": "taskq_test"})
+    disowned: set[UUID] = set()
+
+    deps = MagicMock(spec=WorkerDeps)
+    deps.progress_buffers = buffers
+    deps.worker_pool = pool
+    deps.settings = settings
+    deps.redis_client = None
+    deps.disowned_jobs = disowned
+    captured: list[_ProgressBuffer] = []
+
+    async def actor(_job: object, ctx: JobContext[BaseModel]) -> dict[str, object]:
+        await ctx.progress(step=1, detail="halfway")
+        captured.append(buffers[job.id])
+        raise RuntimeError("actor blew up")
+
+    with structlog.testing.capture_logs() as logs:
+        await consume_one_job(
+            as_backend(backend),
+            job,
+            _WORKER_ID,
+            deps=deps,
+            run_actor=actor,
+            actor_config=default_actor_config(),
+            payload_type=EmptyPayload,
+            clock=FakeClock(_NOW),
+        )
+
+    assert job.id in disowned, "a failed terminal write disowns the row for lease-expiry reclaim"
+    assert pool.acquire_timeouts == [settings.dispatcher_command_timeout] * 2, (
+        f"both the pre-terminal and the crash flush must be bounded: {pool.acquire_timeouts}"
+    )
+    pool_errors = [e for e in logs if e.get("kind") == "progress_flush_pool_error"]
+    assert [e["job_id"] for e in pool_errors] == [str(job.id), str(job.id)]
+    assert {e["error_class"] for e in pool_errors} == {"TimeoutError"}
+    assert {e["stage"] for e in pool_errors} == {"pool"}
+    assert {e["error"] for e in pool_errors} == {"TimeoutError"}
+    [buffer] = captured
+    assert buffer.dirty is True, "the failed crash flush keeps the delta for the next tick"
 
 
 # ── cancel path passes progress_state=None to mark_cancelled ─────
@@ -1921,7 +2109,10 @@ async def test_deps_parameter_enables_buffer_registration() -> None:
     conn.fetchrow.return_value = {"progress_seq": 1}
 
     @asynccontextmanager
-    async def _acquire() -> AsyncGenerator[AsyncMock, None]:
+    async def _acquire(
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature; the flush's checkout budget must reach the double.
+    ) -> AsyncGenerator[AsyncMock, None]:
+        del timeout  # The wiring pin asserts the wake signal, not the checkout budget.
         yield conn
 
     pool.acquire = _acquire

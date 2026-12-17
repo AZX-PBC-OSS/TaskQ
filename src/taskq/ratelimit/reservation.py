@@ -47,6 +47,9 @@ import structlog
 
 from taskq.backend._protocol import ConnLike
 from taskq.backend.clock import Clock
+from taskq.connections import (
+    _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the shared bounded pool checkout; a local copy would drift from the release discipline.
+)
 from taskq.constants import (
     DEFAULT_RESERVATION_BACKOFF,
     QUEUE_CONCURRENCY_PREFIX,
@@ -1134,7 +1137,9 @@ class ConcurrencyReservation:
         the same pool while holding one turns pool saturation into a
         self-deadlock bounded only by the checkout's timeout.
         """
-        async with pool.acquire(timeout=timeout) as conn:
+        async with _bounded_checkout(
+            pool, "reservation_ensure_slots", acquire_timeout=timeout
+        ) as conn:
             await self.ensure_slots_on(conn)
 
     async def ensure_slots_on(self, conn: "asyncpg.Connection | ConnLike") -> None:
@@ -1163,7 +1168,9 @@ class ConcurrencyReservation:
         existence probe: it never writes. *timeout* bounds the pool
         acquire exactly as:meth:`ensure_slots`' does.
         """
-        async with pool.acquire(timeout=timeout) as conn:
+        async with _bounded_checkout(
+            pool, "reservation_slot_rows_exist", acquire_timeout=timeout
+        ) as conn:
             return (
                 await conn.fetchval(
                     _SYNC_EXISTING_SQL_TEMPLATE.format(schema=self._schema),
@@ -1235,7 +1242,7 @@ class ConcurrencyReservation:
         # statement, atomic on its own, its FOR UPDATE SKIP LOCKED row
         # lock lives exactly as long as the statement, so begin/COMMIT
         # would be two extra round trips per reserved job.
-        async with pool.acquire(timeout=timeout) as conn:
+        async with _bounded_checkout(pool, "reservation_acquire", acquire_timeout=timeout) as conn:
             row = await conn.fetchrow(
                 self._acquire_sql,
                 self._name,

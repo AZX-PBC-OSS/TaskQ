@@ -162,7 +162,7 @@ class _FakePgConn:
 
 
 class _FakePgPool:
-    def acquire(self) -> _FakePgConn:
+    def acquire(self, *, timeout: float | None = None) -> _FakePgConn:
         return _FakePgConn()
 
 

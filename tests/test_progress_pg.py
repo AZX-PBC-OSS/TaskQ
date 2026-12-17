@@ -574,6 +574,85 @@ async def test_ti7_crash_mid_progress_flush_fires(
         await stack.aclose()
 
 
+async def test_saturated_real_pool_checkout_times_out_and_recovers(
+    module_pg_schema: ModulePgSchema,
+    module_pg_pool: asyncpg.Pool,
+) -> None:
+    """A physical asyncpg pool honours the checkout bound and is reusable after.
+
+    Holding the only connection makes the next checkout genuinely saturated.
+    The failed flush must preserve its delta; releasing the connection must
+    then let the same flush retire it against the real row.
+    """
+    from structlog.testing import capture_logs
+
+    from taskq.progress._buffer import _ProgressBuffer
+    from taskq.progress._flush import _flush_buffer
+    from taskq.testing.pg import create_running_job, create_worker
+
+    schema = module_pg_schema.schema_name
+    worker_id = new_uuid()
+    async with module_pg_pool.acquire() as conn:
+        await create_worker(conn, schema, worker_id)
+        job_id = await create_running_job(conn, schema, worker_id)
+
+    buf = _ProgressBuffer(job_id=job_id, base_seq=0, attempt=1)
+    buf.pending_seq_delta = 2
+    buf.pending_state["step"] = 7
+    buf.dirty = True
+    buffers = {job_id: buf}
+    saturated_pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
+    assert saturated_pool is not None
+    try:
+        holder = await saturated_pool.acquire()
+        try:
+            with capture_logs() as logs:
+                async with asyncio.timeout(1.0):
+                    await _flush_buffer(
+                        saturated_pool,
+                        schema,
+                        job_id,
+                        worker_id,
+                        buf,
+                        buffers,
+                        acquire_timeout=0.05,
+                    )
+        finally:
+            await saturated_pool.release(holder)
+
+        [pool_error] = [entry for entry in logs if entry["event"] == "progress-flush-pool-error"]
+        assert pool_error["job_id"] == str(job_id)
+        assert pool_error["error_class"] == "TimeoutError"
+        assert pool_error["stage"] == "pool"
+        assert pool_error["error"] == "TimeoutError"
+        assert buf.dirty is True
+        assert buf.pending_seq_delta == 2
+        assert buf.pending_state == {"step": 7}
+
+        await _flush_buffer(
+            saturated_pool,
+            schema,
+            job_id,
+            worker_id,
+            buf,
+            buffers,
+            acquire_timeout=1.0,
+        )
+        assert buf.dirty is False
+        assert buf.base_seq == 2
+    finally:
+        await saturated_pool.close()
+
+    async with module_pg_pool.acquire() as conn:
+        row = await conn.fetchrow(
+            f'SELECT progress_seq, progress_state FROM "{schema}".jobs WHERE id = $1',
+            job_id,
+        )
+    assert row is not None
+    assert row["progress_seq"] == 2
+    assert json.loads(row["progress_state"])["step"] == 7
+
+
 # ── PG unavailable during periodic flush ─────────────────────────
 
 

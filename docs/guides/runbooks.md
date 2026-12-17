@@ -570,14 +570,24 @@ while its caller is being cancelled. Those appear as
   `taskq_reservation_denials_total{source="rate_limit"}`. Denials with the
   counter flat are ordinary contention. Denials with the counter rising are an
   outage. Counter rising with denials flat points at the cancellation overlap.
+- If `error_type="TimeoutError"` is rising while Redis and Postgres themselves
+  look healthy, check whether admission or worker Postgres pool checkouts are
+  timing out at `TASKQ_DISPATCHER_COMMAND_TIMEOUT`. A saturated pool also
+  increments `taskq_ratelimit_acquire_dependency_failures_total` with
+  `error_type="TimeoutError"` even when both stores are up.
 - Check the store from a worker pod, not your laptop: DNS, network policy, and
   the store itself sit between them.
 
 **How to remediate.**
 
-1. Restore the store. Check Redis connectivity from worker pods first, then
-   the store. The Postgres fallback fails closed the same way when Postgres is
-   sick; check [TaskQSweepTimeouts](#taskqsweeptimeouts) and
+1. Check store connectivity and worker pool saturation together. Check Redis
+   connectivity from worker pods first, then Postgres. When
+   `error_type="TimeoutError"` dominates and both stores are healthy, inspect
+   worker pool saturation: check `TASKQ_WORKER_POOL_SIZE`,
+   `TASKQ_DISPATCHER_COMMAND_TIMEOUT`, and whether long-running queries or
+   stuck worker-pool checkouts are starving Postgres admission acquires. The
+   Postgres fallback fails closed the same way when Postgres is sick; check
+   [TaskQSweepTimeouts](#taskqsweeptimeouts) and
    [TaskQDispatchLatencyHigh](#taskqdispatchlatencyhigh) before touching
    Redis.
 2. Do not raise bucket limits or disable rate limiting during the outage. The

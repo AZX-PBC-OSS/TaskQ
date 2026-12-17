@@ -27,6 +27,7 @@ from taskq.ratelimit.refs import KeyedReservationRef
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.testing.clock import FakeClock
+from tests._ratelimit_pool_doubles import CheckoutTimeout, RecordingCheckout
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 
@@ -1150,6 +1151,56 @@ async def test_keyed_reservation_materialization_bounds_pool_checkout_on_acquire
     assert observed_timeouts == [2.75]
     assert not reg.has_reservation("session-cap:s1")
     assert not reg.has_keyed_reservations
+
+
+async def test_keyed_reservation_heal_pool_timeout_propagates() -> None:
+    """A pool timeout during the empty-row heal is a dependency failure,
+    not ordinary reservation contention."""
+    from taskq.settings import WorkerSettings
+
+    class _DenyConn:
+        async def fetchrow(self, *_args: object) -> None:
+            return None
+
+    class _DenyThenTimeoutPool:
+        def __init__(self) -> None:
+            self.acquire_timeouts: list[float | None] = []
+
+        def acquire(self, *, timeout: float | None = None) -> object:
+            self.acquire_timeouts.append(timeout)
+            if len(self.acquire_timeouts) == 1:
+                return RecordingCheckout(_DenyConn())
+            return CheckoutTimeout()
+
+    reg = RateLimitRegistry()
+    ref = _keyed_ref(base_name="heal-timeout", slots=1)
+    settings = WorkerSettings.load_from_dict(
+        {
+            "pg_dsn": "postgresql://timeout-unused",
+            "schema_name": "taskq",
+            "dispatcher_command_timeout": "2.75",
+        }
+    )
+    await reg._resolve_reservation_name(  # pyright: ignore[reportPrivateUsage]  # Why: arrange the already-materialized keyed state that reaches the heal path.
+        ref,
+        payload=_DefaultPayload(session_id="s1"),
+        pg_pool=None,
+        settings=settings,
+    )
+    pool = _DenyThenTimeoutPool()
+
+    with pytest.raises(TimeoutError):
+        await reg.acquire_for_actor(
+            rate_limits=[],
+            reservations=[ref],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            payload=_DefaultPayload(session_id="s1"),
+            pg_pool=pool,  # type: ignore[arg-type]  # Why: duck-typed pool double at the asyncpg boundary.
+            settings=settings,
+        )
+
+    assert pool.acquire_timeouts == [2.75, 2.75]
 
 
 async def test_materialize_keyed_reservations_bounds_pool_checkout() -> None:

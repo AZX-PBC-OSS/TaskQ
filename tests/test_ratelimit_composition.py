@@ -1,16 +1,17 @@
 """Unit tests for and-composition: acquire_for_actor / release_for_actor.
 
 Tests through and.
-All tests use in-memory backends (``backend="memory"``) with ``FakeClock``
-- no Redis or PG instance required.
+The behaviour tests use in-memory backends (``backend="memory"``) with
+``FakeClock``, plus the recording checkout pool from
+``tests._ratelimit_pool_doubles`` where a PostgreSQL admission is under test -
+no Redis or PG instance required.
 """
 
 import asyncio
 import contextlib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from importlib import import_module
-from time import monotonic
 from typing import Any, Literal
 from uuid import UUID
 
@@ -19,8 +20,6 @@ import structlog
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 from pydantic import BaseModel
 
-import taskq.obs as obs_mod
-import taskq.obs._otel as otel_mod
 from taskq._ids import new_uuid
 from taskq.constants import DEFAULT_RESERVATION_BACKOFF, RESERVATION_RETRY_HINT_MARGIN
 from taskq.exceptions import (
@@ -42,11 +41,13 @@ from taskq.ratelimit.token_bucket import TokenBucket
 from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.otel import counter_data_points
+from tests._ratelimit_pool_doubles import RecordingCheckoutPool
 from tests._ratelimit_store_gates import (
     GatedTokenBucket,
     assert_no_unretrieved_task_outcomes,
     expect_cancellation,
 )
+from tests._virtual_clock import run_virtual
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 
@@ -694,50 +695,6 @@ class _GatedFailHandle:
         self.release_started.set()
         await self.release_gate.wait()
         raise self._fail_with
-
-
-@pytest.fixture
-def refund_failures_reader(
-    monkeypatch: pytest.MonkeyPatch,
-) -> Iterator[InMemoryMetricReader]:
-    """Per-test ``taskq.ratelimit.refund_failures`` counter.
-
-    The instrument is created at import time, so redirecting ``get_meter`` is
-    not enough: the module-level counter itself is rebound to a per-test meter.
-    """
-    from opentelemetry.sdk.metrics import MeterProvider
-
-    reader = InMemoryMetricReader()
-    meter = MeterProvider(metric_readers=[reader]).get_meter(obs_mod.INSTRUMENTATION_NAME)
-    monkeypatch.setattr(
-        otel_mod,
-        "_ratelimit_refund_failures",  # pyright: ignore[reportPrivateUsage]  # Why: the counter is a module-level instrument, the only observable this fixture isolates.
-        meter.create_counter("taskq.ratelimit.refund_failures", unit="1"),
-    )
-    was_enabled = otel_mod.otel_enabled()
-    otel_mod.set_otel_enabled(True)
-    try:
-        yield reader
-    finally:
-        otel_mod.set_otel_enabled(was_enabled)
-
-
-@pytest.fixture
-def acquire_dependency_failures_reader(
-    monkeypatch: pytest.MonkeyPatch,
-) -> Iterator[InMemoryMetricReader]:
-    """Per-test meter reader for lazy ``taskq.ratelimit.acquire_dependency_failures``."""
-    from opentelemetry.sdk.metrics import MeterProvider
-
-    reader = InMemoryMetricReader()
-    meter = MeterProvider(metric_readers=[reader]).get_meter(obs_mod.INSTRUMENTATION_NAME)
-    monkeypatch.setattr(otel_mod, "get_meter", lambda: meter)
-    was_enabled = otel_mod.otel_enabled()
-    otel_mod.set_otel_enabled(True)
-    try:
-        yield reader
-    finally:
-        otel_mod.set_otel_enabled(was_enabled)
 
 
 @pytest.fixture
@@ -1690,25 +1647,38 @@ async def test_release_cancellation_keeps_tokens_spent_and_wakes_reservation_wai
     assert slot.job_id is None
 
 
-async def test_cancellation_cleanup_budget_does_not_multiply_per_handle(
+def test_cancellation_cleanup_budget_does_not_multiply_per_handle(
     shrink_cleanup_timeout: Callable[[float], None],
 ) -> None:
     """Multi-handle cleanup must share one bounded budget, not N * timeout."""
     budget = 0.05
     shrink_cleanup_timeout(budget)
-    reg = RateLimitRegistry()
-    order: list[str] = []
-    handles: list[AcquiredResource] = [_HangingHandle(f"hung-{i}", order) for i in range(6)]
 
-    with structlog.testing.capture_logs():
-        started = monotonic()
-        await reg.release_for_actor(handles)
-        elapsed = monotonic() - started
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        reg = RateLimitRegistry()
+        order: list[str] = []
+        handles: list[AcquiredResource] = [_HangingHandle(f"hung-{i}", order) for i in range(6)]
 
-    assert elapsed < 3 * budget, (
-        f"releasing 6 hung handles took {elapsed:.3f}s against a {budget:.3f}s budget; "
-        "cleanup scaled linearly with handle count instead of sharing a total bound"
-    )
+        started = loop.time()
+        with structlog.testing.capture_logs() as logs:
+            await reg.release_for_actor(handles)
+        elapsed = loop.time() - started
+
+        assert elapsed == pytest.approx(budget, abs=1e-6), (
+            f"multi-handle cleanup elapsed {elapsed}s against a {budget}s budget"
+        )
+        failures = [event for event in logs if event["event"] == "ratelimit-rollback-failure"]
+        assert len(failures) == len(handles)
+        slices = [float(event["timeout_seconds"]) for event in failures]
+        assert all(slice_seconds >= 0.0 for slice_seconds in slices)
+        assert sum(slices) == pytest.approx(budget, abs=1e-6), (
+            "the per-handle timeout slices must draw on one shared deadline; "
+            f"got {slices} against a {budget}s envelope"
+        )
+        assert all(event["cleanup_budget_seconds"] == budget for event in failures)
+
+    run_virtual(scenario)
 
 
 @pytest.mark.parametrize(
@@ -1767,64 +1737,65 @@ async def test_settlement_timeout_reports_its_share_of_the_cleanup_budget(
     assert timeouts[0]["cleanup_budget_seconds"] == budget
 
 
-async def test_settlement_and_rollback_share_one_cleanup_deadline(
+def test_settlement_and_rollback_share_one_cleanup_deadline(
     shrink_cleanup_timeout: Callable[[float], None],
 ) -> None:
     """A hung settlement and the rollback behind it share one deadline.
 
     An unshared design would hand the rollback its own fresh envelope
-    after settlement spent its half (the single hung handle's slice would
-    be the full budget, and the whole cleanup would run to 1.5x the
-    envelope). The shared carrier must keep the rollback's slice strictly
-    below the full budget and the whole cleanup inside the one envelope.
+    after settlement spent its half, so the single hung handle's slice would
+    be the full budget. The shared carrier keeps both the slice and total
+    elapsed virtual time equal to the one budget.
     """
     budget = 0.2
     shrink_cleanup_timeout(budget)
-    clock = FakeClock(_START)
-    reg = RateLimitRegistry()
-    hanging_refund = _HangingRefundBucket(
-        "hanging-refund", capacity=4.0, refill_per_second=1.0, backend="memory"
-    )
-    hung = _HungInFlightBucket("hung", capacity=4.0, refill_per_second=0.0)
-    reg.register(hanging_refund)
-    reg.register(hung)
 
-    with structlog.testing.capture_logs() as logs:
-        started = monotonic()
-        acquire_task = asyncio.create_task(
-            reg.acquire_for_actor(
-                rate_limits=["hanging-refund", "hung"],
-                reservations=[],
-                job_id=new_uuid(),
-                worker_id=new_uuid(),
-                clock=clock,
-            )
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        clock = FakeClock(_START)
+        reg = RateLimitRegistry()
+        hanging_refund = _HangingRefundBucket(
+            "hanging-refund", capacity=4.0, refill_per_second=1.0, backend="memory"
         )
-        await asyncio.wait_for(hung.acquire_started.wait(), timeout=5.0)
-        acquire_task.cancel("composition cancel")
-        await asyncio.sleep(0)
-        await expect_cancellation(acquire_task, reason="composition cancel")
-        elapsed = monotonic() - started
+        hung = _HungInFlightBucket("hung", capacity=4.0, refill_per_second=0.0)
+        reg.register(hanging_refund)
+        reg.register(hung)
 
-    timeouts = [event for event in logs if event["event"] == "ratelimit-cancel-inflight-timeout"]
-    assert len(timeouts) == 1
-    assert timeouts[0]["timeout_seconds"] == pytest.approx(budget / 2, abs=0.01), timeouts[0]
-    assert timeouts[0]["cleanup_budget_seconds"] == budget
+        with structlog.testing.capture_logs() as logs:
+            acquire_task = asyncio.create_task(
+                reg.acquire_for_actor(
+                    rate_limits=["hanging-refund", "hung"],
+                    reservations=[],
+                    job_id=new_uuid(),
+                    worker_id=new_uuid(),
+                    clock=clock,
+                )
+            )
+            await asyncio.wait_for(hung.acquire_started.wait(), timeout=5.0)
+            started = loop.time()
+            acquire_task.cancel("composition cancel")
+            await asyncio.sleep(0)
+            await expect_cancellation(acquire_task, reason="composition cancel")
+            elapsed = loop.time() - started
 
-    failures = [event for event in logs if event["event"] == "ratelimit-rollback-failure"]
-    assert len(failures) == 1
-    assert failures[0]["handle_name"] == "hanging-refund"
-    assert failures[0]["error_class"] == "TimeoutError"
-    # Strictly below the full budget an unshared, freshly started rollback
-    # deadline would grant the single handle: settlement spent its half of
-    # the shared envelope first.
-    assert 0.0 <= failures[0]["timeout_seconds"] <= budget / 2 + 0.01, failures[0]
-    assert failures[0]["cleanup_budget_seconds"] == budget
-    # The whole cleanup (settlement plus rollback) stayed inside the one
-    # envelope; an unshared rollback would run it to ~1.5x.
-    assert elapsed < budget + 0.05, (
-        f"cleanup took {elapsed:.3f}s against a single {budget:.3f}s shared envelope"
-    )
+        assert elapsed == pytest.approx(budget, abs=1e-6), (
+            f"settlement + rollback elapsed {elapsed}s against a {budget}s shared budget"
+        )
+        timeouts = [
+            event for event in logs if event["event"] == "ratelimit-cancel-inflight-timeout"
+        ]
+        assert len(timeouts) == 1
+        assert timeouts[0]["timeout_seconds"] == pytest.approx(budget / 2, abs=1e-6), timeouts[0]
+        assert timeouts[0]["cleanup_budget_seconds"] == budget
+
+        failures = [event for event in logs if event["event"] == "ratelimit-rollback-failure"]
+        assert len(failures) == 1
+        assert failures[0]["handle_name"] == "hanging-refund"
+        assert failures[0]["error_class"] == "TimeoutError"
+        assert failures[0]["timeout_seconds"] == pytest.approx(budget / 2, abs=1e-6), failures[0]
+        assert failures[0]["cleanup_budget_seconds"] == budget
+
+    run_virtual(scenario)
 
 
 async def test_unknown_handle_release_failure_does_not_fabricate_postgres_backend(
@@ -1879,6 +1850,7 @@ async def test_cancelled_pg_fallback_attributes_postgres_backend(
             settings: Any,
             *,
             lock_timeout_ms: float | None = None,
+            acquire_timeout: float | None = None,
         ) -> RateLimitDecision:
             self.pg_started.set()
             if outcome == "error":
@@ -1942,3 +1914,126 @@ async def test_cancelled_pg_fallback_attributes_postgres_backend(
         }
         assert len(dependency_points) == 1
         assert dependency_points[0].attributes == {"error_type": "RateLimitDependencyUnavailable"}
+
+
+# ── bounded pool checkout: a saturated pool is a store failure ─────────
+
+
+class _BlockingPool:
+    """Duck-typed asyncpg.Pool whose checkout never returns until cancelled:
+    a saturated pool whose bound has not lapsed yet."""
+
+    def __init__(self) -> None:
+        self.entered = asyncio.Event()
+        self.acquire_timeouts: list[float | None] = []
+
+    def acquire(self, *, timeout: float | None = None) -> "_BlockedPoolCheckout":
+        self.acquire_timeouts.append(timeout)
+        return _BlockedPoolCheckout(self.entered)
+
+
+class _BlockedPoolCheckout:
+    def __init__(self, entered: asyncio.Event) -> None:
+        self._entered = entered
+
+    async def __aenter__(self) -> object:
+        self._entered.set()
+        await asyncio.Event().wait()
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+def _pg_checkout_settings(budget: float) -> WorkerSettings:
+    return WorkerSettings.load_from_dict({"dispatcher_command_timeout": budget}, validate=False)
+
+
+async def test_pg_checkout_timeout_on_a_later_limit_rolls_back_earlier_handles() -> None:
+    """When a later PostgreSQL checkout lapses inside a multi-limit
+    composition, every handle acquired earlier is rolled back.
+
+    Before the checkout was bounded the second acquire parked forever, so no
+    rollback ever ran and the first limit's spend leaked for the life of the
+    process.
+    """
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    earlier = _token_bucket("earlier", capacity=4.0, refill=0.0)
+    postgres = TokenBucket(
+        "later_postgres", capacity=4.0, refill_per_second=0.0, backend="postgres"
+    )
+    reg.register(earlier)
+    reg.register(postgres)
+    pool = RecordingCheckoutPool(times_out=True)
+
+    with pytest.raises(TimeoutError):
+        await reg.acquire_for_actor(
+            rate_limits=["earlier", "later_postgres"],
+            reservations=[],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            clock=clock,
+            pg_pool=pool,  # type: ignore[arg-type]  # Why: duck-typed pool stand-in
+            settings=_pg_checkout_settings(2.0),
+        )
+
+    assert pool.acquire_timeouts == [2.0], (
+        "the failing checkout must carry the operator's dispatcher budget; "
+        f"got {pool.acquire_timeouts}"
+    )
+    assert (await reg.peek("earlier", clock=clock)).tokens_remaining == 4.0, (
+        "the earlier limit's spend must be refunded by the composition rollback"
+    )
+
+
+async def test_cancelled_acquire_blocked_on_a_pg_checkout_keeps_the_settlement_bound(
+    shrink_cleanup_timeout: Callable[[float], None],
+    refund_failures_reader: InMemoryMetricReader,
+) -> None:
+    """Cancellation while the acquire is blocked in the pool checkout settles
+    within the shared cleanup bound and re-raises the caller's cancellation.
+
+    The checkout outlives the settlement bound here, so the residual is
+    reported honestly (the acquire never returned a decision to refund) and
+    the caller's cancellation still wins.
+    """
+    shrink_cleanup_timeout(0.05)
+    reg = RateLimitRegistry()
+    bucket = TokenBucket("blocked_pg", capacity=4.0, refill_per_second=0.0, backend="postgres")
+    reg.register(bucket)
+    pool = _BlockingPool()
+
+    async with assert_no_unretrieved_task_outcomes():
+        with structlog.testing.capture_logs() as logs:
+            acquire_task = asyncio.create_task(
+                reg.acquire_for_actor(
+                    rate_limits=["blocked_pg"],
+                    reservations=[],
+                    job_id=new_uuid(),
+                    worker_id=new_uuid(),
+                    pg_pool=pool,  # type: ignore[arg-type]  # Why: duck-typed pool stand-in
+                    settings=_pg_checkout_settings(5.0),
+                )
+            )
+            await asyncio.wait_for(pool.entered.wait(), timeout=5.0)
+            acquire_task.cancel("composition cancel")
+            await expect_cancellation(acquire_task, reason="composition cancel")
+
+    timeouts = [event for event in logs if event["event"] == "ratelimit-cancel-inflight-timeout"]
+    assert len(timeouts) == 1
+    assert timeouts[0]["handle_name"] == "blocked_pg"
+    assert timeouts[0]["backend"] == "postgres"
+    assert timeouts[0]["timeout_seconds"] == pytest.approx(0.05)
+    assert timeouts[0]["cleanup_budget_seconds"] == pytest.approx(0.05)
+
+    points = counter_data_points(refund_failures_reader, "taskq.ratelimit.refund_failures")
+    assert len(points) == 1
+    assert points[0].attributes == {
+        "bucket": "blocked_pg",
+        "backend": "postgres",
+        "error_type": "TimeoutError",
+    }
+    assert pool.acquire_timeouts == [5.0], (
+        "the checkout carried the operator budget; the cleanup bound, not the "
+        "driver's, is what cancelled it here"
+    )
