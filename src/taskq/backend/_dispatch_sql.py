@@ -325,25 +325,62 @@ __all__ = [
 logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
 
-# ── the dispatch fence (P3 rule 4's second leg) ────────────────────
-# Cancel = one transaction — the flow flip is the linearization point, and
-# every other statement re-checks flow status inside its own statement.
-# three legs ship: the fire guard's flow-status EXISTS, the finalize fence
-# (the terminal-mark CAS), and this — the claim's leg. A pending workflow
-# child of a cancelled flow (the common population at cancel time: the
-# fork's children, the not-yet-fired consumers) must not be claimed and
-# must not execute on a dead flow; ``and deps_pending = 0`` alone fenced
-# only the join-wait rows.
+# ── the dispatch fence ──────────────────────────────────────────────
+# One leg of the cancel fence — the others are the fire guard's flow-status
+# EXISTS and the finalize's terminal-mark CAS. Cancel is one transaction: the
+# flow flip is the linearization point, and every other statement re-checks
+# flow status inside its own statement, so a pending child of a cancelled flow
+# (the fork's children, the not-yet-fired consumers) must never be claimed
+# here; ``and deps_pending = 0`` alone fenced only the join-wait rows.
 #
-# the asymmetry doctrine (why the leg and not a cancel-time re-pend): the
-# leg refuses cleanly and the sweep re-derives the truth — a refused claim
-# is re-derivable by the maintenance arms, a claimed one is not un-runnable;
-# a cancel tx that re-pended/killed children would over-reject (it would
-# have to guess which rows a concurrent fork is about to write) and would
-# widen the cancel transaction's write set. Refusal is the cheap,
-# recoverable direction; that is the asymmetry the doctrine prefers.
+# Why the fence refuses instead of a cancel-time re-pend: a refused claim is
+# re-derivable by the maintenance sweeps, a claimed one is not un-runnable,
+# and a cancel transaction that re-pended or killed children would have to
+# guess which rows a concurrent fork is about to write, widening its write
+# set. Refusal is the cheap, recoverable direction.
 #
-# plan shape (serviceable, EXPLAIN-verified): the flow-status/root legs
+# The legs, one invariant each:
+#
+# * TERMINAL-FLOW: a workflow row on a terminal flow is not claimable, with
+#   exactly two exemptions, both after-terminal deliveries — the loop's
+#   registered escalation step (__WF_ESCALATION_STEP__) and a row stamped
+#   ``metadata ? 'wf_after_terminal_effect'``. The exhaust transaction commits
+#   the escalation's outbox row and the flow's terminal together, so the
+#   consumer row is born into a terminal flow: the operator page is the one
+#   thing that must survive the flow's terminality, and the exemption — not a
+#   re-ordering — is the only fenceable shape that keeps that atomicity while
+#   delivering the page (the fence is evaluated at dispatch time, when the
+#   flow is terminal either way). Every other workflow row on a dead flow
+#   stays fenced.
+# * ROOT-MARKER: the flow root's row (step_key '__flow__') is the run's
+#   derived-status cache, never a job — no body exists for it. The in-process
+#   driver's claimable enumeration excludes it (CLAIMABLE_NODES_SQL's
+#   step_key <> '__flow__' leg); the fleet dispatch carries the same
+#   exclusion — one vocabulary, the root is never work.
+# * HOLD-STAMP: a row stamped ``metadata ? 'hold'`` is the held representation
+#   (the in-process claim CAS's twin; the wake clears the stamp). ANDed
+#   outside the terminal-flow group, so it fences a stamped escalation row
+#   too while its stamp stands.
+# * ROOT-EXISTENCE (fail-closed): the run's ``__flow__`` root must EXIST
+#   (the shared fragment at _WF_ROOT_EXISTENCE_TEMPLATE). The negative form
+#   this replaces (``NOT EXISTS (... status IN terminal)``) was equivalent
+#   only while the root row existed: retention deleting the root made an
+#   orphaned child of a vanished run dispatch, snooze on a body it cannot
+#   resolve, and re-dispatch on every sweep.
+# * EXECUTION-CAPABILITY: a workflow row's body resolves from the registered
+#   workflow definition, which lives only in a worker whose process imported
+#   the flow definitions (the boot's registration projection —
+#   ``taskq.workflows._worker_execution``). A worker that never imported them
+#   cannot resolve any body: claiming the row buys a claim-snooze-claim loop
+#   (the actor-not-found snooze; the execution probe recorded that shape). So
+#   the fence admits flow rows ONLY when this round's worker registered itself
+#   ``workflow_execution`` capable (the workers row's metadata — stamped at
+#   boot by the projection's own sync). The capability is DATA (one
+#   primary-key probe per round, an InitPlan off params.worker_id), never a
+#   second SQL variant: the claim statement's text is one text for every
+#   worker.
+#
+# Plan shape (serviceable, EXPLAIN-verified): the flow-status/root legs
 # short-circuit on the step_key probe — vanilla rows (step_key is NULL, the
 # fleet's whole population in the depth oracles) evaluate no subplan, so the
 # candidate chain's row-visit counts and the depth contract are unchanged;
@@ -359,53 +396,6 @@ logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 # fence is what stops a stamped row being re-claimed), measured by
 # tests/test_dispatch_fence_hold_backlog_depth.py; the depth contract holds
 # for the population the depth oracles seed (vanilla and routable rows).
-# The fence proper (+ the worker EXECUTION capability): a workflow row is
-# claimable only by a worker that can EXECUTE it, and never on a TERMINAL flow
-# — EXCEPT the loop's REGISTERED ESCALATION step (__WF_ESCALATION_STEP__; the
-# ESCALATION-KIND exemption, and the why: the exhaust tx commits the
-# escalation's outbox row and the flow's terminal TOGETHER, so the consumer row
-# is BORN into a terminal flow — a flow's death must not orphan its
-# pages-a-human duty. The operator's page is the ONE thing that must survive
-# the flow's terminality; the exemption — not a re-ordering — is the only
-# fenceable shape that keeps the atomicity law (one tx) AND delivers the page,
-# because the fence is evaluated at DISPATCH time, when the flow is terminal
-# either way. Every OTHER workflow row on a dead flow stays fenced.)
-#
-# THE ROOT-MARKER LEG (the fleet-crash guard): the flow ROOT's row (step_key
-# '__flow__') is a CACHE — the run's derived-status carrier, never a job (the
-# ROOT_START derivation owns its lifecycle; no body exists for it, and the
-# door's body resolution refuses foreign step keys LOUDLY — a claimed root
-# crashed the worker, the whole fleet died with it, and every live run of the
-# estate stalled behind the corpse). The in-process driver's own claimable
-# enumeration excludes the root (CLAIMABLE_NODES_SQL's step_key <> '__flow__'
-# leg); the fleet dispatch carries the SAME exclusion — one vocabulary, the
-# root is never work.
-#
-# THE HOLD-STAMP LEG: a stamped row is the held representation (the in-process
-# claim CAS's twin; the wake clears the stamp). ANDed outside the terminal-flow
-# group, so it fences a stamped escalation row too while its stamp stands; its
-# cost shape is the plan-shape exception above.
-#
-# THE EXECUTION LEG: a workflow row's body resolves from the registered
-# workflow definition (D1), which lives only in a worker whose process imported
-# the flow definitions (the boot's registration projection —
-# ``taskq.workflows._worker_execution``). A worker that never imported them
-# cannot resolve any body: claiming the row buys a claim-snooze-claim loop (the
-# actor-not-found snooze; the execution probe recorded that shape). So the
-# fence admits flow rows ONLY when THIS round's worker registered itself
-# ``workflow_execution`` capable (the workers row's metadata — stamped at boot
-# by the projection's own sync). The capability is DATA (one primary-key probe
-# per round, an InitPlan off params.worker_id), never a second SQL variant: the
-# claim statement's text is one text for every worker.
-#
-# THE ROOT-EXISTENCE LEG (fail-closed): the fence requires the run's
-# ``__flow__`` root to BE there. The negative form this replaces (``NOT
-# EXISTS (... status IN terminal)``) was equivalent only while the root row
-# existed: retention archiving or deleting the root made that subquery return
-# no rows, the negation held, and an orphaned child of a vanished run
-# dispatched, snoozed on a body it cannot resolve without the root's stamp, and
-# re-dispatched on every sweep. The elaboration lives once, on
-# _WF_ROOT_EXISTENCE_TEMPLATE (shared with the probe fence).
 #
 # Kept as one compact SQL block: the fragment expands once per lock step and
 # once per candidates lateral in every dispatch render, and those bytes ride the
@@ -453,17 +443,19 @@ AND EXISTS (
 """
 
 
-#: The claimable probe's P3-only fence: the probe statement has no worker
-#: identity (its params are the queue list alone), so the execution leg
-#: has nothing to read — the probe answers "does any routable row remain"
+#: The claimable probe's fence, minus the execution-capability leg: the
+#: probe statement has no worker identity (its params are the queue list
+#: alone), so that leg has nothing to read — the probe answers "does any
+#: routable row remain"
 #: for the round-expansion loop, whose bounded wasted expansions on a
 #: flow row a fenced worker will not claim are the accepted transient the
 #: probe's own docstring already prices (``bound_wasted_work_on_a_
 #: transient_state``). The claim statement proper owns the execution
 #: decision.
 _WF_PROBE_FENCE_TEMPLATE = """\
-      -- THE DISPATCH FENCE, P3 leg only (the probe carries no worker
-      -- identity — see the derivation at _wf_dispatch_fence); the ROOT-
+      -- THE DISPATCH FENCE, minus the execution-capability leg (the probe
+      -- carries no worker identity — see the derivation at
+      -- _wf_dispatch_fence); the ROOT-
       -- MARKER leg rides too (the root is never work — the probe's
       -- "routable row remains" answer must not count it), and the
       -- ESCALATION-KIND exemption rides EXACTLY as the claim fence
@@ -511,7 +503,8 @@ def _wf_dispatch_fence(alias: str) -> str:
 
 
 def _wf_probe_fence(alias: str) -> str:
-    # The P3-only variant the claimable probe bakes: the terminal-status
+    # The probe variant of the claim fence (no execution-capability leg):
+    # the terminal-status
     # set renders from statemachine.TERMINAL_STATUSES (the same
     # derivation _wf_dispatch_fence applies — a table alias and that
     # set, never caller input); the escalation-kind exemption renders
@@ -2392,7 +2385,7 @@ def _render_dispatch_sql(
             .replace("__QUEUE_PARTITION_PREFIX__", QUEUE_PARTITION_CONCURRENCY_PREFIX)
             .replace("__QUEUE_PARTITION_PREFIX_LEN__", str(len(QUEUE_PARTITION_CONCURRENCY_PREFIX)))
             .replace("__REPEND_ROUTING_QUEUE__", repend_routing_queue)
-            # The dispatch fence (P3 rule 4's second leg): the laterals arrive
+            # The dispatch fence: the laterals arrive
             # pre-fenced (baked at their definitions — the index pins execute
             # the fragments raw); the template's own sites are the lock steps
             # (alias j2) and the terminal race guard (alias j).

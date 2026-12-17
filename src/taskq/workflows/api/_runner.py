@@ -3,7 +3,7 @@ engine's rows and drives them — ``create_flow(spec, input)`` (the
 run carries its input, cross-flow data never dies in a Python closure),
 the dispatch loop whose bodies resolve FROM the REGISTERED DEFINITION
 when an entry exists and from the compiled node on a direct unregistered
-run. A per-call body map is the rejected double-dispatch shape (D1).
+run. A per-call body map is the rejected double-dispatch shape.
 The test/demo driver is
 ``drive(flow_id, until=…)`` (no consumer hand-rolls a
 dispatch-poll loop).
@@ -11,10 +11,10 @@ dispatch-poll loop).
 A claimable node is ``pending`` + ``deps_pending
 = 0`` on a live flow; the claim is one fenced statement (the row goes
 ``running`` under this worker's id, the attempt increments — the only
-grant of work, P3 rule 2); the body runs with the DECODED parent results
+grant of work); the body runs with the DECODED parent results
 (jsonb decoded once); the finalize is the engine's own
 ``finalize_node`` (the two-tx shape unchanged). A body exception ladders:
-attempt failures emit no terminal (P3 rule 7) — the node re-pends with
+attempt failures emit no terminal — the node re-pends with
 backoff until ``max_attempts``, then terminal-fails and the failed-parent propagation
 takes over (the cascade / the collect fan-in, per the edges' declared
 policy).
@@ -632,7 +632,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         self._worker_id = worker_id if worker_id is not None else JobId(new_uuid())
         # the workflow's declared chains — a chain step row (fork-spawned or
         # emitted) has no compiled NodeDecl; its route resolves from here (the
-        # compiled chain), its body from the registry (D1).
+        # compiled chain), its body from the registry.
         self._chain_steps: dict[str, Chain] = {
             step_key: chain for chain in compiled.chains for step_key in chain.steps
         }
@@ -1763,7 +1763,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
 
     async def _runner_for_flow(self, flow_id: JobId) -> FlowRunner | None:
         """The descendant flow's runner: the root row's stamped workflow
-        name resolves through the compile registry (D1 — the same
+        name resolves through the compile registry (the same
         registry the spawn and the fleet door read). ``None`` = the
         name is unregistered in THIS process (loud, logged; the rows
         keep their work for a driver that carries the definition)."""
@@ -1842,8 +1842,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             body = self._resolve_body(node_key, node)
         except WorkflowRunError as exc:
             # the vanished-node wedge's loud terminal: the body resolves
-            # nowhere (the structural redeploy — the registry-is-truth law,
-            # D1). Before this fix the error escaped drive() raw — the row
+            # nowhere (the structural redeploy — the registry-is-truth law).
+            # Before this fix the error escaped drive() raw — the row
             # stayed ``pending``, the root ``running``, NOTHING surfaced on the
             # run (the eternal zombie). Now the node is claimed (the attempt's
             # ledger row exists — the record's truth) and routed through the
@@ -3013,7 +3013,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             )
             if machinery_timeout is not None:
                 raise machinery_timeout from machinery_timeout.__cause__
-            # THE EMBEDDED CONTROL SIGNAL (R3/A9.3): a grouped/wrapped
+            # THE EMBEDDED CONTROL SIGNAL: a grouped/wrapped
             # deterministic authoring failure keeps its N2 precedence (the
             # ladder's own classification below re-finds it), and otherwise
             # an `EmitBackpressure` leaf carried by an `ExceptionGroup` or
@@ -3081,7 +3081,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # unburned, no failure record), the row re-pends (reclaim-eligible
             # — the cleared-fault re-drive completes the step, via the hit when
             # cached: the body still never runs), and the escape is preserved
-            # (the re-raise — the driver's loop counts it, the F2-2 arm).
+            # (the re-raise — the driver's loop counts it).
             # Anything else re-raises unchanged (the loud escape).
             if exit_result is not None:
                 exit_final = await self._finalize_exit(
@@ -3286,7 +3286,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         return None
 
     def _resolve_body(self, node_key: str, node: Any) -> Any:
-        """D1: the body resolves from the REGISTERED DEFINITION when an
+        """The body resolves from the REGISTERED DEFINITION when an
         entry exists, never from a per-call map (the double-dispatch
         guard). A compiled node with no registered entry uses its declared
         body for a direct compiled run. A node that declares no body (the
@@ -3480,7 +3480,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         reason: str | None = None,
         principal: Any = None,
     ) -> int:
-        """P3 rule 4's cancel: one transaction per run — the flow
+        """The cancel: one transaction per run — the flow
         flip is the linearization point; every non-terminal node + held
         signal resolves in the same snapshot; running children take the
         existing two-phase cooperative cancel; terminal rows untouched;

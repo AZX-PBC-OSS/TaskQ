@@ -7,14 +7,14 @@ binding. See _sql.py for the bundle and the JSONB-landmine rule.
 
 from __future__ import annotations
 
-# The step-ledger claim: one round trip, P1 final's idempotent-claim shape —
+# The step-ledger claim: one round trip, the idempotent-claim shape —
 # INSERT ... ON CONFLICT DO UPDATE ... RETURNING, never check-then-insert
 # (verified 30 reps x 10 concurrent). A fresh claim inserts status='running'
 # (the attempt increments at claim, the only grant of work); a conflicting
 # claim returns the existing row — the claim arbiter
 # (wf_step_ledger_claim_uniq, 01.00.24_03 + 01.00.42_01: (flow_id, step_key,
 # COALESCE(map_index, -1), attempt, claim_epoch)) physically blocks
-# double-recording (P3 rule 2), and the ledger terminal write rides the
+# double-recording, and the ledger terminal write rides the
 # finalize's own transaction. claim_epoch joins the arbiter because the
 # physical attempt ordinal is refunded and reminted by the capacity park's
 # 1 -> 0 -> 1 cycle: every dispatch claim records its OWN ledger row, so the

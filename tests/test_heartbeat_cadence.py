@@ -1,67 +1,30 @@
-"""The heartbeat-cadence pin (the HB-deltas instrument, permanent).
+"""The heartbeat-cadence pin.
 
-The behavior this pin settles: "every task sits idle yet timers fire
-7x late, ALTERNATING". The 2026-10-08 investigation measured the cadence
-in FIVE regimes on the probe box and could not reproduce the pathology —
-the numbers, every one captured in ``.measurements/``:
+Runs the real worker heartbeat and taps each successful beat's timestamp at
+``record_lock_expires_in_seconds`` — called exactly once per successful tick
+after the first (the same samples the lock-expiry alert reads), so its call
+times ARE the heartbeat's beat times — then asserts two laws over the same
+beat record:
 
-| regime | HB max delta | bare-timer max lateness |
-|---|---|---|
-| quiet, independent process, idle tasks | — | 1ms |
-| 32 CPU hogs (full co-tenancy), independent | — | 4ms |
-| beside a real -n 8 PG-heavy battery | — | 2ms |
-| in-process ``_main``, solo | 1.006x interval | 1.7ms |
-| in-process ``_main``, during the battery | 1.006x interval | 1.4ms |
-| contended single core (runner+PG+hog on core 0) | 1.01x interval | 1.7ms |
+1. CADENCE: the median beat gap is the interval (within
+   ``_CADENCE_MEDIAN_BOUND_FRACTION``), and every gap outside the injected
+   block's window stays under ``_CADENCE_BOUND_FRACTION`` — the documented
+   ``heartbeat_timeout >= 2x interval`` floor, past which a live worker's
+   lease is no longer guaranteed. Raw deltas ride the failure message, so a
+   red names the distribution, not just the count.
+2. NO DRIFT: one sync block injected mid-window shows up as a single long
+   gap whose following beat is back inside the bound. The loop's wait
+   anchors to the tick's start (follow form), so a blocked beat delays one
+   beat and never shifts the schedule — a scheduler that accumulated drift
+   would show a run of shifted deltas and red here.
 
-The structural suspects were each probed and cleared:
+The measurement window opens on the second beat, not on task creation: the
+first beats after startup are still settling (cold pools, actor sync,
+leader election) and are not the steady-state cadence this pin measures.
 
-- the SCHEDULING MATH: the wait anchors to ``tick_start`` —
-  ``remaining = interval - (loop.time() - tick_start)`` — the FOLLOW form
-  (each beat's anchor is the last tick's start). A beat can never
-  accumulate drift: an overrun tick waits zero and re-enters, and the
-  follow-form is the SAFE one for a lease model — a blocked beat never
-  produces a compensating double-fire. The no-drift law is pinned below
-  by injecting one sync block on the loop and asserting the next beat
-  returns to ~interval: the block shows up as one long delta, never a
-  run of shifted ones.
-- the SYNC-PG-CALL SUSPECT: every statement in the tick path is an
-  ``await`` (BEGIN, the liveness write, the gated renewal, the
-  reservation-lease write, the probes, the hook, COMMIT, the post-tx
-  drain) — no sync round trip exists on the loop to block it.
-- the EXPORTER SUSPECT: the OTel wiring goes through the SDK's
-  ``_initialize_components`` — batch processors, off-loop threads.
-- the CO-TENANCY SUSPECT: the bare-timer probe beside a real battery and
-  under a full-core CPU storm stays within 4ms — the scheduler absorbs
-  the co-tenancy; it does not reach an asyncio timer's fire time.
-
-The HB records' deltas are tapped at
-``record_lock_expires_in_seconds`` — called exactly once per successful
-tick after the first (the same samples the lock-expiry alert reads), so
-its call times ARE the heartbeat's beat times. The deltas' distribution
-answers bimodal/alternating directly.
-
-The measured envelope's worst beat across all five regimes is 1.01x
-interval. The tap is a coarser instrument than a bare timer: it fires at
-the end of the tick, so a beat-to-beat gap is the anchor interval plus
-the difference between two ticks' durations. With the follow-form anchor
-the starts stay on the grid, and a tick that runs long shows up as one
-long gap followed by a compensating short one, never as a shifted
-schedule. A worker doing real Postgres round trips spends more of its
-ticks that way: measured on a real-Postgres worker, the worst healthy
-gap is 1.33x with a median of 1.0x.
-
-So the pin judges the distribution two ways. The MEDIAN gap must be the
-interval (within 1.2x): a schedule shifted as a whole, the reported
-7x-alternating pathology among them, moves the middle of the
-distribution. The WORST gap outside the pinned block's window must stay
-under 2x: the documented ``heartbeat_timeout >= 2x interval`` floor,
-past which a live worker's lease is no longer guaranteed. That is 3.5x
-below the reported 7x pathology and 1.5x above the worst healthy gap, so
-tick-duration jitter cannot red it. The raw deltas ride the failure
-message, so a red names the distribution, not just the count. The pin
-carries the load_sensitive marker: its subject is a wall-clock cadence,
-so it runs in the exclusive lane where its measurement is trustworthy.
+The pin carries the ``load_sensitive`` marker: its subject is a wall-clock
+cadence, so it runs in the exclusive lane where its measurement is
+trustworthy.
 """
 
 import asyncio
@@ -88,8 +51,7 @@ _INTERVAL = 0.25
 _RUN_SECS = 4.0
 #: The worst single beat gap, as a fraction of the interval: the
 #: documented ``heartbeat_timeout >= 2x interval`` floor, past which a live
-#: worker's lease is no longer guaranteed. Healthy runs stay well clear of
-#: it and the reported pathology is 7x (see the module docstring).
+#: worker's lease is no longer guaranteed. Healthy runs stay well clear of it.
 _CADENCE_BOUND_FRACTION = 2.0
 #: The median beat gap, as a fraction of the interval: catches a schedule
 #: shifted as a whole, which a worst-gap bound alone would miss.
@@ -123,7 +85,7 @@ async def test_heartbeat_cadence_holds_the_bound_and_does_not_drift(
 
     1. the CADENCE: the median beat gap is the interval, and every
        measured gap outside the injected block's window stays under the
-       lease-safe floor - red on the 7x-late pathology, with the raw
+       lease-safe floor - red on a cadence shifted as a whole, with the raw
        deltas in the failure message (the distribution, not just the
        count).
     2. no DRIFT ACCUMULATION: the beat immediately after the block-widened
@@ -273,8 +235,8 @@ async def test_heartbeat_cadence_holds_the_bound_and_does_not_drift(
     assert not late_outside_block, (
         f"heartbeat cadence degraded: {len(late_outside_block)} beat(s) beyond "
         f"{_CADENCE_BOUND_FRACTION}x interval OUTSIDE the injected block "
-        f"({[x for _, x in late_outside_block]}x) — the reported "
-        f"7x-late-alternating class. Raw deltas (x interval): "
+        f"({[x for _, x in late_outside_block]}x) — the shifted-alternating "
+        f"cadence class. Raw deltas (x interval): "
         f"{[round(d / _INTERVAL, 2) for d in deltas.values()]}"
     )
     # The block must show up in the record, or the assertions below would be

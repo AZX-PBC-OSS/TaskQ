@@ -4,7 +4,7 @@ the outbox drain, the phantom-ledger reaper, the chain barrier's healer.
 Each arm is its own function on its own statement constants (concerns
 separate: the finalize owns tx1/tx2 in ``engine.py``, the arms own the
 re-derivation and delivery). The arms share the exclusivity law —
-they never touch reclaim-owned rows — and the P3 rule 1 held-row
+they never touch reclaim-owned rows — and the held-row
 inertness invariant: a row whose ``scheduled_at`` is in the future (the
 signal deadline, the only live timer on it) is invisible to every arm.
 

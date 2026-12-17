@@ -10,7 +10,7 @@ reference this name and no other): a joined node waits as
 unclaimable. When the counter hits 0 the row becomes claimable by the
 claim predicate — no status write.
 
-FINALIZE = TWO TRANSACTIONS (P1 FINAL, verbatim):
+THE FINALIZE = TWO TRANSACTIONS, verbatim:
 * **tx1** — the result write, carrying the TERMINAL-MARK FENCE
   (``status='running' and locked_by_worker=… and attempt=… and
   claim_epoch=…`` — the attempt is the fencing token, the attempt-fencing law). A row
@@ -51,15 +51,15 @@ transaction: the nested map's reduce node finalizes through the same tx2
 decrement — its edges point at the grandparent's join. Nested maps, hence
 sequencing, hence a depth-N DAG, stay expressible.
 
-P3's rules this engine ships: rule 1's held-row inertness invariant (a
+The engine's invariants: the held-row inertness invariant (a
 held row — ``scheduled_at`` in the future, the signal deadline — is
-invisible to every arm; the budget arm itself is the loop's); rule 2's ledger
+invisible to every sweep arm; the budget arm itself is the loop's); the ledger
 discipline (the attempt increments at claim, the only grant of work);
-rule 4's THREE cancel legs (the fire guard's flow-status leg + the
-dispatch fence in the claim + the finalize fence); rule 5 (decrement +
-fire = one transaction, tx2); rule 6 (the finalize CAS IS the shape guard
-— no read-based second guard); rule 7 (ladder retries emit no terminal —
-the decrement happens only at exhaustion).
+the THREE cancel legs (the fire guard's flow-status leg + the
+dispatch fence in the claim + the finalize fence); decrement + fire =
+one transaction (tx2); the finalize CAS IS the shape guard — no
+read-based second guard; ladder retries emit no terminal — the
+decrement happens only at exhaustion.
 
 All ids this engine mints go through ``taskq._ids`` (uuid7, time-ordered)
 — never DB-side or random-UUID generation (the TID251 ban; the seam-only

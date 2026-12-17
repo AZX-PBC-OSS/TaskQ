@@ -33,7 +33,7 @@ module exists to keep):
   through the wf terminal door as ``MaxAttemptsExceeded`` (the vanilla's
   own class + message).
 
-#718's ``EmitBackpressure`` is deliberately not another timer arm here:
+The emit-capacity ``EmitBackpressure`` is deliberately not another timer arm here:
 its ordinary-capacity control uses the separate EMIT_BACKPRESSURE_PARK_SQL
 and fresh post-commit wake helpers, with no delay, snooze_count, or provider
 retry counter. Generic timer/provider dispositions remain unchanged.
@@ -385,7 +385,7 @@ async def defer_row_law(
         if verdict["verdict"] in ("deferred", "parked"):
             if backpressure is not None:
                 if int(verdict["ledger_count"]) != 1:
-                    # THE TYPED CORRUPTION CLASS (M-5): the park lost its
+                    # THE TYPED CORRUPTION CLASS: the park lost its
                     # exact current ledger claim — the same corruption
                     # category the emit-capacity doors name, so it rides
                     # the DETERMINISTIC terminal route (a bare RuntimeError

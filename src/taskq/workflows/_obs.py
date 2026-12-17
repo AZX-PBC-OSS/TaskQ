@@ -310,7 +310,7 @@ def record_step_laddered(span: Span, exc: Exception, *, retried: bool) -> None:
     A non-recording span takes nothing: rendering is the dominant cost
     of a failed attempt (``_record_scrubbed_error``'s own law).
 
-    the ``error_class`` is the RECORD'S OWN TRUTH (#743 W-1): a
+    the ``error_class`` is the RECORD'S OWN TRUTH: a
     deterministic refusal can travel inside an ``ExceptionGroup`` (the
     shape a body's ``asyncio.TaskGroup`` produces), and the row names the
     deterministic LEAF's class. The span must agree with the row it

@@ -24,7 +24,8 @@ the ladder counts ``failed`` only (the pinned matrix:
 ``awaited → failed → failed`` ENTERS the ladder; ``awaited →
 succeeded`` never touches it). The shared-counter variant — the claim
 incrementing the ladder on every claim, so 2 holds + max_attempts=3 =
-terminal failure with ZERO retries — is pin 7's RED forever.
+terminal failure with ZERO retries — the exact pathology the
+resume-not-retry law exists to prevent.
 
 the REDACT LAW EXTENDS TO the CONTEXT (the composition's order —
 chain then hook): the hold's context passes the same redact chain
@@ -977,8 +978,8 @@ async def _boundary_verdict(
     FITTED MODEL'S NAME — the verdict's declared kind, the broadcast
     leg's ``verdict_kind``, ``None`` on a refusal or when nothing
     resolved). The models resolve from
-    the signal-model catalog (this process ran the wait site — D1's
-    discipline); a cold process falls back to the row's own
+    the signal-model catalog (this process ran the wait site); a cold
+    process falls back to the row's own
     ``payload_schema`` (the durable JSON schemas). A hold that is not
     ``'held'`` validates NOTHING here — the CAS owns that refusal (the
     stale arm)."""

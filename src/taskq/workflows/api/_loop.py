@@ -79,7 +79,7 @@ ExhaustionPolicy = Literal["escalate", "fail"]
 #: The escalation step key: the workflow's registered
 #: escalation step — the outbox's ``consumer_step_key`` for every
 #: ``on_exhausted="escalate"`` loop. The step's body resolves from the
-#: registered definition (D1 — ``_register_bodies`` puts it there at
+#: registered definition (``_register_bodies`` puts it there at
 #: compile; the runner's ``_resolve_body`` reads it back at claim), so the
 #: drained consumer job always resolves a body — never a dead letter.
 #:
@@ -139,7 +139,7 @@ class LoopSpec:
     #: The registered escalation step's body: the
     #: author's ``escalates_to=`` when declared; the framework default
     #: otherwise. Registered under :data:`ESCALATION_STEP_KEY` at compile
-    #: (D1 — the registry is the only body source), so the outbox's
+    #: (the registry is the only body source), so the outbox's
     #: consumer job always resolves a body — the escalation is never a
     #: dead letter.
     escalation_body: BodyFn | None = None
@@ -169,7 +169,7 @@ async def default_escalation_body(ctx: Any, escalation: dict[str, object]) -> di
 
 def registered_loop_policy(workflow_name: str | None, loop_key: str) -> str:
     """The REGISTERED DEFINITION's ``on_exhausted`` policy for one loop
-    (D1 — the sweep's arm reads the policy from here, never from the
+    (the sweep's arm reads the policy from here, never from the
     node row's metadata: a hand-crafted row has no policy face). A loop
     key the definition cannot resolve defaults to ``escalate`` only when
     the workflow registers an escalation body — the refusal of the
@@ -199,7 +199,7 @@ def escalation_bindings(
     """The ESCALATION OUTBOX ROW's bindings (the driver's and the sweep's
     one enqueue shape): the consumer step key is
     :data:`ESCALATION_STEP_KEY`, the actor/queue resolve from the
-    REGISTERED DEFINITION (D1 — the definition is the placement's
+    REGISTERED DEFINITION (the definition is the placement's
     source), and the payload carries the exhaustion context as the
     consumer body's data args. The bindings are the canonical serialized
     consumer (:func:`_consumer_binding_doc`), producing the same wire shape
@@ -292,7 +292,7 @@ def loop(
     WORKFLOW'S REGISTERED ESCALATION STEP: the
     step's body is *escalates_to* when declared, the framework's
     :func:`default_escalation_body` otherwise — registered under
-    ``loop.escalation`` at compile (D1), so the drained consumer job
+    ``loop.escalation`` at compile, so the drained consumer job
     always resolves a body (never the ``loop_escalation``-actor ghost).
     ``on_exhausted="fail"`` terminal-fails the flow and enqueues
     NOTHING — the policy is READ by the driver and the sweep, both arms

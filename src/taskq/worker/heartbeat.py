@@ -117,104 +117,64 @@ def _lease_renewal_threshold(
 ) -> timedelta:
     """The remaining-lease floor below which the heartbeat renews a row.
 
-    Renewing every held row on every beat rewrites ``lock_expires_at`` ,
+    Renewing every held row on every beat rewrites ``lock_expires_at``,
     the key of ``jobs_running_lock_expires_idx``, so every beat is a
     non-HOT update per running row (new index entries in every index a
-    running row satisfies, fleet-wide, forever). Renewing only
-    rows whose remaining lease is at or under this threshold spaces the
-    rewrites out instead of paying them every beat.
+    running row satisfies, fleet-wide, forever). Renewing only rows whose
+    remaining lease is at or under this threshold spaces the rewrites out.
+    Whenever the floor meets or exceeds the lease itself there is no safe
+    slack to harvest and the gate renews every row on every beat — exactly
+    the unconditional behaviour.
 
     Sizing, measured against the ENFORCED failed-tick bound, not a
-    hoped-for one. The heartbeat's tick runs its whole command sequence
-    (BEGIN, the three writes, the still-held probe, the cancel hook's
-    statements, COMMIT) under one ``asyncio.timeout(
-    heartbeat_command_timeout)`` budget, and its teardown - the
-    rollback and the bounded close - SHARES that one budget's remainder
-    (the close's bound is recomputed from the deadline at its own
-    instant, never a second full budget). A failed tick is therefore
-    bounded by, with every term enforced:
-
-    * the pool acquire: at most ``heartbeat_interval`` (its own timeout;
-      an acquire that takes the whole timeout fails the tick with no
-      commands and no teardown at all);
-    * the command sequence PLUS its teardown: at most one
-      ``heartbeat_command_timeout`` (the budget, shared).
-
-    so a failed tick costs at most ``acquire + budget`` and the worst
+    hoped-for one. The tick's whole command sequence (BEGIN, the three
+    writes, the still-held probe, the cancel hook's statements, COMMIT)
+    and its rollback-or-close teardown SHARE one
+    ``asyncio.timeout(heartbeat_command_timeout)`` budget (the close's
+    bound is recomputed from the deadline's remainder, never a second full
+    budget), and the pool acquire is bounded at ``heartbeat_interval`` —
+    so a failed tick costs at most ``acquire + one budget``, the worst
     failed cycle (tick start to tick start) is
-    ``heartbeat_interval + heartbeat_command_timeout``. The cascade to
-    the isolate decision adds one more span the failed cycles do not
-    cover: the last good beat's TAIL, from its renewal point (mid-tick,
-    where the gate re-stamped the lease) to the next tick's start -
-    bounded by ``max(heartbeat_interval, heartbeat_command_timeout)``
-    (the cadence when the last beat was cheap, the budget's remainder
-    when the acquire ate most of it). The floor is that tail plus
-    ``(F+1)`` failed cycles, the loop isolates on the (F+1)-th
-    consecutive failure, and the lease must still be valid at that
-    decision.
+    ``heartbeat_interval + heartbeat_command_timeout``, and a brownout
+    tick (contended acquire, several just-under-timeout statements, a
+    teardown) cannot exceed it. A FAILED tick is not a beat: the loop
+    retries promptly after
+    ``min(remaining, _FAILED_TICK_RETRY_FRACTION * interval)``, which only
+    ever shortens failed cycles (a failed cycle is bounded by
+    ``max(interval, tick duration)``) while keeping the next good beat
+    within ``(1 + _FAILED_TICK_RETRY_FRACTION) * interval`` of the last
+    one — the recovery that makes the ops guidance's ``heartbeat_timeout
+    >= 2x interval`` sizing actually tolerate the transient blip it
+    exists to absorb (see the wait block at the bottom of
+    ``heartbeat_loop``).
 
-    A premise: a failed tick is not bounded by
-    "acquire-block then a timed-out command"
-    (interval + one command timeout): the tick
-    issues >= 3 commands each separately bounded by the pool's
-    per-query command timeout, and the transaction's teardown adds its
-    own round trip, so a brownout tick (a contended acquire, then two
-    just-under-timeout statements, then a timeout) lasted acquire +
-    ~3 command-timeouts, which a floor of (F+1) * (interval +
-    command_timeout) without the tail term did not cover: a legal skip at 49.5s of a 60s lease
-    followed by four such failed ticks let the lease expire 3.2-9.2s
-    before the isolate decision while the unconditional renewal
-    survived. The per-tick command budget above makes the bound true by
-    enforcement, and this floor sizes against it.
-    * The integration attack measured the ENFORCED
-      cascade with worst-case ticks - a stalled-but-successful acquire,
-      a budget-cut sequence, a teardown close stalling to its bound -
-      and found the observed cascade running PAST the validator's own
-      floor: the accounting counted (F+1) failed cycles from the last
-      renewal but not the last good beat's tail, and a teardown whose
-      close burned a SECOND full command budget after the
-      rollback had consumed the remainder (the measured cascade:
-      2.758s against a 2.4s floor at F=2, I=0.5, c=0.15). The
-      shared-remainder teardown makes the per-tick cost
-      ``acquire + one budget`` by enforcement, and the tail term in the
-      floor below makes the accounting cover the measured span.
+    The lease must therefore outlive the last good beat's TAIL — from its
+    renewal point (mid-tick, where the gate re-stamped the lease) to the
+    next tick's start, bounded by
+    ``max(heartbeat_interval, heartbeat_command_timeout)`` — plus ``(F+1)``
+    failed cycles, where ``F = max_heartbeat_failures`` is the isolate
+    decision's consecutive-failure count and the lease must still be valid
+    at that decision:
 
-    Consequences, stated directly:
+        threshold = max(lock_lease / 2,
+                        max(interval, timeout) + (F + 1) * (interval + timeout))
 
-    * Healthy beats: a skip happens only while remaining > threshold, so
-      the next beat's remaining is > ``threshold - worst_beat_gap``; at
-      the floor that is ``F * worst_beat_gap + tail`` (>= one full worst
-      gap for F >= 1), a healthy-but-slow worker never lets a lease
-      lapse.
-    * The failure cascade: the worst case is a skip at remaining
-      ``threshold + eps`` followed by the last good beat's tail and
-      ``F+1`` failed beats, each cycle STRICTLY under one worst gap
-      (an acquire that consumed its whole timeout fails with no
-      commands and no teardown, a cycle of exactly the interval; a tick
-      that ran commands consumed strictly less than its whole acquire
-      allowance). The lease at the isolate decision is then > 0 by
-      construction, and a worker that recovers after F failures still
-      holds a full worst gap of lease and renews it.
-    * At the DEFAULT settings the floor is
-      ``10 + 4 * (10 + 2) = 58s`` against a 60s lease: the gate renews
-      every beat, byte-identical cadence to the unconditional renewal
-      (a beat consumes the 10s interval, the lease-threshold slack is
-      2s, so no row is ever far enough above the threshold to skip),
-      and the enforced budget independently makes the default-config
-      cascade survivable with margin (the tail 10s + 4 cycles x 12s =
-      58s against the 60s lease), which the un-enforced per-statement
-      bound (statement-count-dependent, up to ``interval + (k+1) *
-      command_timeout`` per tick) is not.
-    * The gate saves again from ``lock_lease`` ≈ 70s upward (2x at 70,
-      4x at 90, and the ``lock_lease / 2`` arm dominates from ≈ 112,
-      giving ~6x at 120+). Raising ``heartbeat_command_timeout`` (for a
-      loaded or cross-region Postgres whose beat needs more than one
-      command-timeout in total) raises the floor with it, the gate
-      harvests only slack that actually exists.
-    * Whenever the floor meets or exceeds the lease itself, the gate
-      renews every row on every beat, zero savings, exactly the
-      unconditional behaviour, because there is no slack that is safe to
-      harvest.
+    Consequences: a skip happens only while remaining > threshold, so the
+    next beat's remaining is > ``threshold - worst_beat_gap`` (a
+    healthy-but-slow worker never lets a lease lapse); the worst cascade is
+    a skip at ``threshold + eps``, the last good beat's tail, and ``F+1``
+    failed beats, each cycle strictly under one worst gap, so the lease at
+    the isolate decision is > 0 by construction and a worker that recovers
+    after F failures still holds a full worst gap of lease to renew. At the
+    defaults (see settings.py, whose ``lock_lease`` validator enforces
+    ``lock_lease >= max(interval, timeout) + (F + 1) * (interval +
+    timeout)``) the floor is ``10 + 4 * (10 + 2) = 58s`` against a 60s
+    lease: the gate renews every beat, byte-identical cadence to the
+    unconditional renewal. From ``lock_lease`` ≈ 70s upward the gate saves
+    (2x at 70, 4x at 90, the ``lock_lease / 2`` arm dominating from ≈ 112);
+    raising ``heartbeat_command_timeout`` (a loaded or cross-region
+    Postgres) raises the floor with it — the gate harvests only slack that
+    actually exists.
 
     The comparison itself is server-side (``lock_expires_at <=
     statement_timestamp() + $4`` in the gated statement), on the clock
@@ -233,31 +193,6 @@ def _lease_renewal_threshold(
     milliseconds) earlier than a ``clock_timestamp()`` read, which can
     only make the gate renew EARLIER, the strictly safe direction of
     that error.
-
-    Pacing correction: a FAILED tick is not a
-    beat. After a tick that raised, the loop retries promptly, after
-    ``min(remaining, _FAILED_TICK_RETRY_FRACTION * interval)`` rather than
-    the full remaining interval - so the worst-case arithmetic above is
-    derived against that pacing. A failed cycle's gap is
-    ``duration + min(max(0, interval - duration), retry_backoff)``, which
-    is bounded by ``max(interval, duration)``: a fast failed tick (the
-    common transient shape - a refused connection, an immediately-raised
-    acquire) gaps at ``duration + retry_backoff`` (< the interval),
-    a failed tick that consumed its whole acquire allowance gaps at
-    exactly the interval, and a tick that ran past the interval gaps at
-    its own duration. The worst failed cycle is unchanged in SHAPE - a
-    failed tick still costs at most ``acquire + budget`` = up to
-    ``heartbeat_interval + heartbeat_command_timeout``, and the failed
-    cycle is bounded by ``max(interval, duration)`` - so the
-    floor formula and every number above stay true; the prompt retry
-    only ever SHORTENS failed cycles, and every bound here is an
-    upper bound on the cascade's wall clock. What the retry buys is
-    the recovery side of the ledger: after one transient blip the next
-    GOOD beat lands within ``(1 + _FAILED_TICK_RETRY_FRACTION) *
-    interval`` of the last one instead of at twice the interval, which
-    is what makes the ops guidance's ``heartbeat_timeout >= 2x
-    interval`` sizing actually tolerate the blip it exists to absorb
-    (see the wait block at the bottom of ``heartbeat_loop``).
     """
     worst_beat_gap = heartbeat_interval + heartbeat_command_timeout
     # The last good beat's tail: from its renewal point (mid-tick) to
@@ -303,7 +238,7 @@ _SELECT_STILL_HELD_SQL_TEMPLATE = (
 # ``max_attempts=1`` job (or a ``non_retryable`` one at its budget edge)
 # terminalises 'crashed' there having never executed, with a crashed
 # ``job_attempts`` row asserting the execution and attributing it to a
-# worker that never held a running actor (issue 458's measured record).
+# worker that never held a running actor — a "crashed, never ran" record.
 # The refund is the shutdown drain's rule, applied at the same
 # discriminator: a claim that never reached an actor bought nothing, so
 # it spends nothing (worker/shutdown.py's ``drain_local_queue_to_pending``,
@@ -969,8 +904,8 @@ async def heartbeat_loop(
                             # the renewal nor the reconcile ever again:
                             # the refund is lost permanently, the lease
                             # lapses, and Sweep 1 reclaims at the charged
-                            # attempt - issue 458's "crashed, never ran"
-                            # record, resurrected by a brownout tick.
+                            # attempt - the "crashed, never ran" record,
+                            # resurrected by a brownout tick.
                             # Applied post-commit there is no await
                             # between the commit's return and this
                             # synchronous update, so no other task can

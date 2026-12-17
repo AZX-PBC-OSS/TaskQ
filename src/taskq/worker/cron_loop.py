@@ -1,7 +1,6 @@
 """Cron tick loop: firing due schedules with advisory lock and miss-handling.
 
-Extracted from :mod:`taskq.worker.leader` per file-size ceiling.  The
-leader's ``_cron_loop`` method delegates to :func:`tick_cron` each second;
+The leader's ``_cron_loop`` method delegates to :func:`tick_cron` each second;
 one tick selects a bounded batch of due schedules, plans every fire in
 memory (:func:`resolve_payload` resolves each schedule's payload) and
 writes the enqueues plus the schedule advances as a handful of batched

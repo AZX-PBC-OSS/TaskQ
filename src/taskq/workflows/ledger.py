@@ -312,7 +312,7 @@ async def claim_step_ledger(
     attempt: int,
     claim_epoch: int,
 ) -> LedgerClaim:
-    """The step-ledger claim: one round trip (P1 FINAL's idempotent-claim
+    """The step-ledger claim: one round trip (the idempotent-claim
     shape — ``INSERT … ON CONFLICT DO UPDATE … RETURNING``, never
     check-then-insert; verified 30 reps x 10 concurrent).
 
@@ -547,7 +547,7 @@ async def insert_flow_run(
     flow_id = new_uuid()
     # the root's metadata names the workflow whose registered definition
     # carries the run's step bodies — the sweep's fire arm checks a healed
-    # join against that definition registry (D1, body-from-definition), in
+    # join against that definition registry (body-from-definition), in
     # whatever process heals. Schema-level, not process-level.
     root_metadata: dict[str, object] = {"flow_id": str(flow_id)}
     if entry.name:

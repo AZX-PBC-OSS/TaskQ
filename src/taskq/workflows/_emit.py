@@ -41,8 +41,8 @@ Missing, unknown and mixed carrier shapes instead refuse the whole batch as
 not a fan-in counter bound.
 
 ``emit_batch`` accepts ``_window_hook``
-(the attack suite's seam), fired
-after EACH statement with ``emit:{1|2|3}``; the pins terminate the
+(the crash-window fault-injection hook, called after each emit
+statement with ``emit:{1|2|3}``); the pins terminate the
 backend there (a real server-side kill) and prove zero re-emitted, zero
 lost children.
 

@@ -2749,7 +2749,7 @@ class MaintenanceLeader:
             )
 
     async def _wf_emit_capacity_drain_loop(self, shutdown: asyncio.Event) -> None:
-        """The #718 capacity drain's event arm: a committed capacity
+        """The emit-capacity drain's event arm: a committed capacity
         notification arms the drain immediately; leadership assumption
         performs the initial reconciliation backfill. Durable intents, never
         notifications, are the authority — between arms this loop owns no

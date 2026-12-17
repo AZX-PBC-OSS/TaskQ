@@ -1601,7 +1601,7 @@ def route_child_key(source_key: str, type_tag: str) -> str:
     ``<source>.item`` namespace extended by the arm's TYPE TAG —
     ``<source>.item:<module.qualname>``. The row's step_key NAMES its arm
     (the ledger receipt is direct), the body resolves from the registry
-    under it (D1), and the idempotency key + the claim arbiter
+    under it, and the idempotency key + the claim arbiter
     discriminate normally (the element's ``map_index`` rides every
     child)."""
     return f"{source_key}.item:{type_tag}"

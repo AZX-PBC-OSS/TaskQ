@@ -200,7 +200,7 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
     #: records (#743) and unkeyed spawn slot cursors/run keys are scoped to it.
     _loop_iteration: int | None = None
     _ledger_id: JobId | None = None
-    #: The registered workflow's name (D1 — the signal-model catalog's
+    #: The registered workflow's name (the signal-model catalog's
     #: key; the hold-context redact hook's resolution).
     _workflow_name: str = ""
     #: The workflow's redact hook (chain → hook — the hold context's

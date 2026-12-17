@@ -250,7 +250,7 @@ WITH upd AS (
             result_expires_at
         ) ELSE result_expires_at END
     WHERE id = $1
-      -- THE TERMINAL-MARK FENCE (P3 rule 6: the CAS IS the shape guard) —
+      -- THE TERMINAL-MARK FENCE (the CAS IS the shape guard) —
       -- status + worker + ATTEMPT + claim_epoch. The attempt is the fencing
       -- token (the attempt-fencing law): a status-only CAS loses to the zombie on the
       -- next attempt's re-claim, corrupting the result AND the counter. A

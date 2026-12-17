@@ -290,10 +290,10 @@ class WaitHost(Protocol):
     _acquire_timeout: float | None
     _is_loop: bool
     _ledger_id: JobId | None
-    #: The map item's index (the F2 fix's identity leg: a map
-    #: sibling's holds read and mint per sibling).
+    #: The map item's index (the map sibling's identity: holds
+    #: read and mint per sibling).
     _map_index: int | None
-    #: The registered workflow's name (D1 — the signal-model catalog's
+    #: The registered workflow's name (the signal-model catalog's
     #: key; the hold-context redact hook's resolution).
     _workflow_name: str
     #: The workflow's redact hook (chain → hook — the hold context's
@@ -444,7 +444,7 @@ class CtxWaitOps(WaitHost):
 
         # The catalog (the typed door's runtime registry): this process
         # ran the wait site — the deliver boundary validates against
-        # these models (D1's discipline, the deliver path's face).
+        # these models (the deliver path's face).
         register_signal_models(
             self._workflow_name, self.node_key, signal_name, models, discriminator
         )

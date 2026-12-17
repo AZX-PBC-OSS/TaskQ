@@ -2758,7 +2758,7 @@ async def di_consumer_loop(
         # yield after the get, so the registry's epoch guard is what stops a
         # delayed stale local copy displacing a newer take's coverage.
         # The token scopes this iteration's resolve_claim below to its
-        # own claim (the issue-461 class): a same-worker re-claim's take
+        # own claim: a same-worker re-claim's take
         # can re-mark the key while this iteration's attempt unwinds.
         _claim = deps.active_jobs.mark_claimed(
             job.id,
@@ -2775,7 +2775,7 @@ async def di_consumer_loop(
         # A claimed row carrying the flow lineage (metadata.flow_id — the
         # engine's stamp on every node row) executes through the workflow
         # machinery, never through the actor registry: the body resolves from
-        # the registered definition (D1 — the flow root's stamped workflow
+        # the registered definition (the flow root's stamped workflow
         # name) and runs via the runner's ledger-claim/finalize machinery (the
         # same tx1/tx2 + the fences — not a second execution semantics; the
         # in-process driver and this door differ only in who claimed). The seam
@@ -2899,7 +2899,7 @@ async def di_consumer_loop(
                             slot_freed_event.set()
                     continue
                 except SlotPoolAcquireError:
-                    # F2-2, the vanilla leg's own shape, mirrored. the door's
+                    # The vanilla leg's own shape, mirrored: the door's
                     # pool acquire failed — infrastructure, not a job outcome.
                     # The row is still running under this worker's lock with no
                     # runner left to move it: disown it (the heartbeat stops
@@ -3095,7 +3095,7 @@ async def di_consumer_loop(
             # the intent exists to fence. Resolving in the loop's own
             # finally cannot straddle a drain: the row is no longer
             # running-and-unowned by the time this runs. Identity-scoped
-            # to this iteration's token (the issue-461 class): a
+            # to this iteration's token: a
             # same-worker re-claim's take can have re-marked the key
             # while this iteration's attempt was unwinding, and this
             # resolve must not erase the live claim's intent.

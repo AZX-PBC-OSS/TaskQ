@@ -2907,7 +2907,7 @@ async def _main(
         # keeps the import law (a worker that never installed taskq[flows] pays
         # nothing, and is not capable — the fence never hands it a workflow
         # row). The projection runs here too (compiling every imported app's
-        # workflows): its side effect is the D1 definition registry's
+        # workflows): its side effect is the definition registry's
         # population in this process — the dispatch intercept's body resolution
         # answers from it. A cohort conflict (one actor name, two queues)
         # refuses the boot — the drift-guard precedent, the fix named in the

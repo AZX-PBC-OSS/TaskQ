@@ -432,7 +432,7 @@ async def cancel_workflow_run(
     principal: Any = None,
     acquire_timeout: float | None = None,
 ) -> int:
-    """P3 rule 4's cancel: the flow flip is the linearization
+    """The cancel: the flow flip is the linearization
     point; every non-terminal node + held signal resolves in the same
     snapshot; the CASCADE walks the children ITERATIVELY (the worklist
     — depth 1200 cancels clean, no RecursionError) from the
