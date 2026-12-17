@@ -211,7 +211,8 @@ What a reload does:
 - Re-invokes every factory-backed pool, connection, and Redis client. Each
   factory call is bounded by `TASKQ_RELOAD_FACTORY_TIMEOUT` (30 s default).
 - Swaps atomically: new acquisitions use the new pool immediately.
-- Refreshes DI bindings for the worker pool and Redis client.
+- The worker's reload coordinator refreshes worker-owned DI bindings for the
+  worker pool and Redis client.
 - Drains the old pool for `drain_timeout` (5 s default), then terminates it.
   An actor that outlives the drain sees its next acquire fail and the job
   retries on the new pool.
@@ -219,6 +220,17 @@ What a reload does:
   by the drain leaves its row running and is reclaimed by lease expiry.
 - Coalesces SIGHUP signals during a reload into one follow-up.
 - Skips reloads while shutdown is in progress.
+
+Reservation admission follows the rotation too, for the queue's concurrency
+cap and actor-declared reservations. A job that took a slot before a reload
+releases it through the replacement worker pool, and an admission that starts
+afterwards acquires there as well. Both reservation round trips read
+`deps.worker_pool` and hold that pool under `deps.reload_gate`, so the old
+pool's drain waits for them (up to `drain_timeout`) instead of closing the
+connection out from under the statement. Without this, a job that completes
+after its credential reload would fail to release its slot, and that bucket's
+capacity would stay held until the reservation lease expired
+(`TASKQ_LOCK_LEASE` for queue caps).
 
 Each resource reloads independently. A failed factory call leaves that
 resource on its current pool and the rest still rotate. The
@@ -244,6 +256,10 @@ from taskq.worker.deps import reload_credentials
 
 await reload_credentials(deps, drain_timeout=10.0, factory_timeout=30.0)
 ```
+
+A direct call swaps the resources on `deps` but does not refresh the worker's
+LOOP-scope DI cache. To rotate actor-injected pool or Redis bindings as well,
+use `deps.request_reload()` so the worker's coordinator performs that refresh.
 
 ## Provider examples
 

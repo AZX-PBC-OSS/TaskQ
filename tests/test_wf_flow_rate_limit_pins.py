@@ -38,9 +38,13 @@ into the next pin's acquire).
 
 from __future__ import annotations
 
+import asyncio
 import json
+from collections.abc import AsyncGenerator, Callable
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from types import ModuleType
+from typing import Literal
 from unittest.mock import patch
 from uuid import UUID
 
@@ -50,17 +54,19 @@ import structlog
 from pydantic import BaseModel
 
 from taskq._ids import new_job_id
-from taskq.backend._protocol import JobId, JobRow
+from taskq.backend._protocol import DenialReason, JobId, JobRow, SnoozeOutcome
 from taskq.backend.clock import Clock, SystemClock
 from taskq.backend.postgres import PostgresBackend
+from taskq.ratelimit.composition import AcquiredResource
 from taskq.ratelimit.registry import (
     RateLimitRegistry,
     queue_concurrency_reservation_name,
 )
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.settings import WorkerSettings
+from taskq.testing.actor import FakeBackend, as_backend
 from taskq.testing.clock import FakeClock
-from taskq.worker.deps import WorkerDeps
+from taskq.worker.deps import ReloadGate, WorkerDeps
 from taskq.worker.queue_ops import set_queue_max_concurrent
 from taskq.worker.run import _dispatch_flow_job, _flow_rate_limit_gate
 from taskq.workflows import (
@@ -72,6 +78,7 @@ from taskq.workflows import (
     build,
     step,
 )
+from taskq.workflows._worker_execution import FlowExecution
 from taskq.workflows.api._hitl import HitlClient
 from tests.conftest import unique_health_sock_path
 
@@ -416,3 +423,245 @@ async def test_the_door_releases_the_slot_while_the_flow_holds(
     )
     assert execution == "succeeded"
     assert RAN == ["woke"]
+
+
+# ── the door's slot release across a credential reload ───────────────────
+#
+# A credential reload swaps ``deps.worker_pool`` in place and closes the pool
+# it replaced. The step body holds its own claim on that pool for as long as it
+# runs, but the slot release is a SEPARATE round trip that happens after the
+# body: it must resolve the live pool and hold it under ``deps.reload_gate``,
+# or the drain closes the pool under the release statement and the queue's
+# capacity is stranded until the lease expires.
+
+
+class _RecordingReloadGate(ReloadGate):
+    """A real reload gate that records every hold it grants, in order.
+
+    :class:`_RecordingSlotRegistry` appends its ``slot-released`` entry to the
+    same log while its store call runs, so the sequence proves the release ran
+    INSIDE the hold (``hold`` → ``slot-released`` → ``unhold``) rather than
+    later: a claim that ends first is a pool the drain is free to close
+    underneath the statement.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[tuple[str, object]] = []
+
+    @asynccontextmanager
+    async def claim(self, pool: object) -> AsyncGenerator[object, None]:
+        self.events.append(("hold", pool))
+        try:
+            async with super().claim(pool) as held_pool:
+                yield held_pool
+        finally:
+            self.events.append(("unhold", pool))
+
+
+class _RecordingSlotRegistry(RateLimitRegistry):
+    """The door's slot registry: records the pool each release used."""
+
+    def __init__(self, gate: _RecordingReloadGate) -> None:
+        super().__init__()
+        self._gate = gate
+        self.released_on: list[asyncpg.Pool | None] = []
+
+    async def release_for_actor(
+        self,
+        acquired: list[AcquiredResource],
+        *,
+        pg_pool: asyncpg.Pool | None = None,
+    ) -> None:
+        self.released_on.append(pg_pool)
+        self._gate.events.append(("slot-released", pg_pool))
+
+
+class _RotatingSnoozeBackend(FakeBackend):
+    """The shutdown arm's release writer, playing a reload mid-write.
+
+    The swap lands while the arm is still inside its ``mark_snoozed`` await,
+    so anything the arm captured before that write is already the retired
+    pool by the time the slot release runs.
+    """
+
+    def __init__(self, rotate: Callable[[], None]) -> None:
+        super().__init__()
+        self._rotate = rotate
+
+    async def mark_snoozed(
+        self,
+        job_id: UUID,
+        worker_id: UUID,
+        delay: timedelta,
+        *,
+        metadata_update: dict[str, object] | None = None,
+        progress_seq: int = 0,
+        progress_state: dict[str, object] | None = None,
+        outcome: SnoozeOutcome = "snoozed",
+        attempt: int | None = None,
+        claim_epoch: int | None = None,
+        denial_reason: DenialReason = "capacity",
+    ) -> Literal["scheduled", "failed", "noop"]:
+        self._rotate()
+        return await super().mark_snoozed(
+            job_id,
+            worker_id,
+            delay,
+            metadata_update=metadata_update,
+            progress_seq=progress_seq,
+            progress_state=progress_state,
+            outcome=outcome,
+            attempt=attempt,
+            claim_epoch=claim_epoch,
+            denial_reason=denial_reason,
+        )
+
+
+def _parked_flow_seam(
+    flow_id: JobId,
+    entered: asyncio.Event,
+    allow_finish: asyncio.Event,
+    *,
+    step_error: str | None = None,
+) -> ModuleType:
+    """The door's execution seam, parked mid-step until the test releases it."""
+
+    async def execute_flow_job(**_kwargs: object) -> FlowExecution:
+        entered.set()
+        await allow_finish.wait()
+        if step_error is not None:
+            raise RuntimeError(step_error)
+        return FlowExecution(
+            outcome="succeeded",
+            step_key="step",
+            workflow_name="rotation-flow",
+            flow_id=str(flow_id),
+        )
+
+    seam = ModuleType("wf-flow-rate-limit-parked-seam")
+    seam.execute_flow_job = execute_flow_job  # type: ignore[attr-defined]  # Why: the stand-in seam module installs the real seam's own attribute; ModuleType does not declare it statically.
+    return seam
+
+
+async def test_the_gate_admits_on_the_live_pool_under_the_reload_gate(
+    wf_schema: str, wf_pool: asyncpg.Pool, module_pg_pool: asyncpg.Pool
+) -> None:
+    """The queue-cap admission the workflow gate makes is a short PG round trip
+    like any other: it reads the live worker pool and holds it under the reload
+    gate, so a reload's drain waits for the acquire instead of closing the pool
+    mid-statement.
+
+    The pool is rotated before the claim, as a reload that landed while the row
+    waited would leave it; the gate's own hold is what the drain waits on.
+    """
+    clock = FakeClock(_START)
+    registry = await _capped_registry("admit", 1, clock, wf_schema, wf_pool)
+    gate = _RecordingReloadGate()
+    deps = _deps(wf_pool, wf_schema)
+    deps.reload_gate = gate
+    deps.worker_pool = module_pg_pool
+    job = _flow_job("admit", JobId(new_job_id()), JobId(new_job_id()), {})
+
+    admitted = await _flow_rate_limit_gate(
+        registry, clock, job, CAPABLE_WORKER, deps, job_log=JOB_LOG
+    )
+
+    assert admitted.denied is None and admitted.acquired, "the capped queue admits the row"
+    assert gate.events == [("hold", module_pg_pool), ("unhold", module_pg_pool)], gate.events
+    bucket = queue_concurrency_reservation_name(_queue("admit"))
+    assert await registry.get_reservation(bucket).peek(module_pg_pool) == {
+        "free_count": 0,
+        "total_slots": 1,
+        "held_count": 1,
+    }, "the admission took the queue's real slot through the live pool"
+    assert admitted.registry is not None
+    await admitted.registry.release_for_actor(admitted.acquired, pg_pool=module_pg_pool)
+
+
+@pytest.mark.parametrize("step_error", [None, "step failed"], ids=["succeeded", "failed"])
+async def test_the_door_releases_on_the_live_pool_after_a_mid_step_rotation(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_pool: asyncpg.Pool,
+    step_error: str | None,
+) -> None:
+    """A pool swap that lands while the step body runs leaves the slot release
+    on the live pool, held under the reload gate, whether the step succeeds or
+    raises out of the execution door's ``finally`` cleanup.
+
+    By the time the body exits, the retired pool is what a reload is already
+    draining; a release that falls back to the acquisition-time pool fails on
+    the closed pool and strands the queue's capacity.
+    """
+    gate = _RecordingReloadGate()
+    deps = _deps(wf_pool, wf_schema)
+    deps.reload_gate = gate
+    registry = _RecordingSlotRegistry(gate)
+    entered, allow_finish = asyncio.Event(), asyncio.Event()
+    flow_id = JobId(new_job_id())
+
+    task = asyncio.create_task(
+        _dispatch_flow_job(
+            deps=deps,
+            backend=_backend(deps),
+            job=_flow_job("rotation", flow_id, JobId(new_job_id()), {}),
+            worker_id=CAPABLE_WORKER,
+            enqueuer=_NoEnqueuer(),
+            flow_seam=_parked_flow_seam(flow_id, entered, allow_finish, step_error=step_error),
+            flow_slot=([], registry),
+        )
+    )
+    await entered.wait()
+    deps.worker_pool = module_pg_pool
+    allow_finish.set()
+
+    if step_error is None:
+        assert await task == "succeeded"
+    else:
+        with pytest.raises(RuntimeError, match=step_error):
+            await task
+    assert registry.released_on == [module_pg_pool]
+    assert gate.events == [
+        ("hold", wf_pool),
+        ("unhold", wf_pool),
+        ("hold", module_pg_pool),
+        ("slot-released", module_pg_pool),
+        ("unhold", module_pg_pool),
+    ], gate.events
+
+
+async def test_the_shutdown_arm_releases_on_the_live_pool(
+    wf_schema: str, wf_pool: asyncpg.Pool, module_pg_pool: asyncpg.Pool
+) -> None:
+    """The take-to-register shutdown arm hands the fresh claim back and then
+    releases its slot on the pool the reload left on ``deps``, held under the
+    reload gate."""
+    gate = _RecordingReloadGate()
+    deps = _deps(wf_pool, wf_schema)
+    deps.reload_gate = gate
+    deps.shutdown_started_at = asyncio.get_running_loop().time()
+    registry = _RecordingSlotRegistry(gate)
+    backend = _RotatingSnoozeBackend(lambda: setattr(deps, "worker_pool", module_pg_pool))
+    flow_id = JobId(new_job_id())
+
+    outcome = await _dispatch_flow_job(
+        deps=deps,
+        backend=as_backend(backend),
+        job=_flow_job("shutdown", flow_id, JobId(new_job_id()), {}),
+        worker_id=CAPABLE_WORKER,
+        enqueuer=_NoEnqueuer(),
+        flow_seam=_door_seam(),
+        flow_slot=([], registry),
+    )
+
+    assert outcome == "scheduled"
+    assert [call["outcome"] for call in backend.mark_snoozed_calls] == ["released"], (
+        "the shutdown arm hands the claimed row back before releasing its slot"
+    )
+    assert registry.released_on == [module_pg_pool]
+    assert gate.events == [
+        ("hold", module_pg_pool),
+        ("slot-released", module_pg_pool),
+        ("unhold", module_pg_pool),
+    ], gate.events

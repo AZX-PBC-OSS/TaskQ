@@ -2788,6 +2788,7 @@ async def _main(
         )
         worker_pool_registered_in_di = loop_registrations.worker_pool_registered
         redis_client_registered_in_di = loop_registrations.redis_client_registered
+        deps.redis_client_registered_in_di = redis_client_registered_in_di
         validate_worker_di_graph(
             registry,
             actors=actor_registry,

@@ -90,7 +90,11 @@ def test_progress_signal_preserves_existing_job_context_positional_order() -> No
         "_worker_settings",
         "_pending_publish_tasks",
     )
-    assert parameters[-2:] == ("_progress_dirty_event", "_progress_event_loop")
+    assert parameters[-3:] == (
+        "_progress_dirty_event",
+        "_progress_event_loop",
+        "_redis_client_getter",
+    )
 
 
 # ── jobs field ────────────────────────────────────────────────────────────
