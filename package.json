@@ -13,6 +13,6 @@
   },
   "devDependencies": {
     "jsdom": "31.0.1",
-    "oxlint": "1.97.0"
+    "oxlint": "1.98.0"
   }
 }
