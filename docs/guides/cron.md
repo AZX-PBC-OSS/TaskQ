@@ -699,13 +699,14 @@ authoritative for the queue, `max_attempts`, retry kind and curve, and `result_t
 at boot, and a non-NULL stored value is authoritative for fires too — a stored `0` or an
 empty tag array is the stored answer, not an absence. A NULL column (a row that predates
 migration `01.00.58`, or an actor no worker has synced yet) leaves the declaration's
-`priority` and `tags` standing, so a leader with no policy for the actor — an upgraded
-fleet's older slice, or a schedule whose actor the leader's registry lacks — still fires
-with the stored defaults instead of the enqueue defaults. This precedence is not gated
-on `TASKQ_ACTOR_DEFAULTS`: that switch governs producer-side client enqueues, while a
-fire always reads the row workers synced.
+`priority` and `tags` standing when a policy is available. Once the row is synced, a
+leader with no policy for the actor — an upgraded fleet's older slice, or a schedule
+whose actor the leader's registry lacks — still fires with the stored defaults instead
+of the enqueue defaults; with neither a synced value nor a policy, the fallback is `0`
+and `()`. This precedence is not gated on `TASKQ_ACTOR_DEFAULTS`: that switch governs
+producer-side client enqueues, while a fire always reads the row workers synced.
 
-Those stored fields follow the three ownership families described in
+Those stored fields follow the ownership families described in
 [workers.md](workers.md#actorconfig-sync). The queue assignment is always
 operator-owned once seeded; under the default `capacity_owner="operator"`,
 `max_pending`, `max_concurrent`, and `result_ttl` are operator-owned once seeded too, so

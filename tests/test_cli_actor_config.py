@@ -1,26 +1,34 @@
 """Tests for the `taskq actor-config` CLI surface.
 
-The asyncpg connection and the ops functions are monkeypatched at the
-``taskq.cli`` import boundary - these tests pin the CLI's argument
-parsing, validation, error messages, output shape, and exit-code
-contract, not Postgres behavior (covered by the integration tier in
-test_actor_config_ops.py).
+The unit tier monkeypatches the asyncpg connection and the ops functions at
+the ``taskq.cli`` import boundary - these tests pin the CLI's argument
+parsing, validation, error messages, output shape, and exit-code contract.
+The real-Postgres tier at the end drives the same commands against a schema
+whose rows a real worker boot synced and against a legacy row that predates
+the actor-default columns, so the rendering and exit-code contract is proven
+on the values operators actually read, not only on hand-built rows.
 """
 
+import asyncio
+import os
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, cast
 
+import asyncpg
 import pytest
 import typer.main
 from pydantic import BaseModel
 from typer.testing import CliRunner
 
 from taskq.actor import ActorRef, actor
+from taskq.actor_config import actor_config_from_ref
 from taskq.actor_config_ops import ActorConfigRow, ActorQueueMoveResult
 from taskq.cli import app
 from taskq.exceptions import ActorNotFoundError
 from taskq.testing.assertions import plain_cli_output
+from taskq.testing.fixtures import ModulePgSchema
+from taskq.worker.startup import sync_actor_config
 
 runner = CliRunner()
 
@@ -55,6 +63,18 @@ async def _cleared_cap_actor(payload: _DiffPayload) -> None: ...
 async def _defaults_actor(payload: _DiffPayload) -> None: ...
 
 
+@actor(name="lifecycle_synced", priority=3, tags=["billing", "critical"])
+async def _lifecycle_synced(payload: _DiffPayload) -> None: ...
+
+
+@actor(name="lifecycle_zero", priority=0, tags=[])
+async def _lifecycle_zero(payload: _DiffPayload) -> None: ...
+
+
+@actor(name="lifecycle_drifted", priority=3, tags=["billing"])
+async def _lifecycle_drifted(payload: _DiffPayload) -> None: ...
+
+
 _REGISTRY: Mapping[str, ActorRef[Any, Any]] = {"diff_actor": _diff_actor}
 _REGISTRY_PATH = "tests.test_cli_actor_config:_REGISTRY"
 
@@ -66,6 +86,13 @@ _UNDECLARED_CAP_REGISTRY_PATH = "tests.test_cli_actor_config:_UNDECLARED_CAP_REG
 
 _DEFAULTS_REGISTRY: Mapping[str, ActorRef[Any, Any]] = {"defaults_actor": _defaults_actor}
 _DEFAULTS_REGISTRY_PATH = "tests.test_cli_actor_config:_DEFAULTS_REGISTRY"
+
+_LIFECYCLE_REGISTRY: Mapping[str, ActorRef[Any, Any]] = {
+    "lifecycle_synced": _lifecycle_synced,
+    "lifecycle_zero": _lifecycle_zero,
+    "lifecycle_drifted": _lifecycle_drifted,
+}
+_LIFECYCLE_REGISTRY_PATH = "tests.test_cli_actor_config:_LIFECYCLE_REGISTRY"
 
 
 def _patch_db(
@@ -717,3 +744,98 @@ def test_actor_config_verbs_dial_pooled_dsn_in_pooled_only_pod(
     assert calls[0]["dsn"] == pooled_dsn
     assert calls[0]["statement_cache_size"] == 0
     assert calls[0]["max_cached_statement_lifetime"] == 0
+
+
+# ── real PostgreSQL: the rows a worker boot synced ───────────────────────
+
+
+async def _run_cli_against_pg(
+    monkeypatch: pytest.MonkeyPatch,
+    pg_dsn: str,
+    schema: str,
+    argv: list[str],
+) -> tuple[int, str]:
+    """Run the real command against a real schema; return (exit code, output).
+
+    Every ``TASKQ_*`` variable is cleared first: the command loads settings
+    from the process environment, and the developer's ambient values must not
+    decide which database or mode the run reads. The command's own entry point
+    calls ``asyncio.run()``, so the invocation moves to a worker thread where
+    a private loop is legal.
+    """
+    for name in list(os.environ):
+        if name.startswith("TASKQ_"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN", pg_dsn)
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", schema)
+    monkeypatch.setenv("TASKQ_ACTOR_DEFAULTS", "stored")
+    result = await asyncio.to_thread(runner.invoke, app, argv)
+    return result.exit_code, plain_cli_output(result.output) + plain_cli_output(result.stderr)
+
+
+@pytest.mark.integration
+async def test_actor_config_commands_read_the_worker_synced_rows_pg(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The assembled read path: ``sync_actor_config`` writes the declarations
+    into real rows, and ``list``/``get``/``diff`` render what operators see.
+
+    A legacy row (the fixture's seeded bare-name actors) keeps SQL ``NULL``,
+    which must read ``<unsynced>``; an authoritative zero priority and empty
+    tag array read ``0`` and ``()``. A stored value that a changed declaration
+    has not converged yet is defaults-only drift: ``diff`` names it and still
+    exits 0, because the next boot converges it.
+    """
+    schema = module_pg_schema.schema_name
+    await sync_actor_config(
+        clean_pg_conn,
+        [
+            actor_config_from_ref(_lifecycle_synced),
+            actor_config_from_ref(_lifecycle_zero),
+            replace(
+                actor_config_from_ref(_lifecycle_drifted),
+                default_priority=9,
+                actor_tags=("stale",),
+            ),
+        ],
+        schema=schema,
+    )
+
+    code, listed = await _run_cli_against_pg(
+        monkeypatch, module_pg_schema.pg_dsn, schema, ["actor-config", "list"]
+    )
+    assert code == 0, listed
+    assert "lifecycle_synced:" in listed
+    assert "default_priority=3 actor_tags=('billing', 'critical')" in listed
+    assert "default_priority=0 actor_tags=()" in listed
+    assert "default_priority=9 actor_tags=('stale',)" in listed
+
+    code, fetched = await _run_cli_against_pg(
+        monkeypatch, module_pg_schema.pg_dsn, schema, ["actor-config", "get", "lifecycle_synced"]
+    )
+    assert code == 0, fetched
+    assert "default_priority=3 actor_tags=('billing', 'critical')" in fetched
+
+    code, legacy = await _run_cli_against_pg(
+        monkeypatch, module_pg_schema.pg_dsn, schema, ["actor-config", "get", "actor_a"]
+    )
+    assert code == 0, legacy
+    assert "default_priority=<unsynced> actor_tags=<unsynced>" in legacy
+
+    code, diffed = await _run_cli_against_pg(
+        monkeypatch,
+        module_pg_schema.pg_dsn,
+        schema,
+        ["actor-config", "diff", "--actors", _LIFECYCLE_REGISTRY_PATH],
+    )
+    assert code == 0, diffed
+    assert "default_priority literal=3 stored=9 effective=9 (stored)" in diffed
+    assert (
+        "actor_tags literal=('billing',) stored=('stale',) effective=('stale',) (stored)" in diffed
+    )
+    assert "default_priority literal=0 stored=0 effective=0 (stored)" in diffed, (
+        "an authoritative zero is the effective default under stored mode"
+    )
+    assert "actor_tags literal=() stored=() effective=() (stored)" in diffed

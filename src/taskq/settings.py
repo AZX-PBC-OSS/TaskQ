@@ -609,7 +609,8 @@ class TaskQSettings(DotEnvConfig):
         "the capacity cache has no snapshot. 'stored' requires a backend "
         "with get_actor_snapshots and fails fast with TypeError on a "
         "capability-less protocol v3 double; transient or malformed snapshot "
-        "reads fail open to the declaration. Server-side fires (cron, DST "
+        "reads keep the last good snapshot, or fall back to the declaration "
+        "when no snapshot has loaded. Server-side fires (cron, DST "
         "allof twins, and Admin run-now) ignore this switch: non-NULL stored "
         "values always win there, with NULL falling back to the declaration.",
     )

@@ -1988,10 +1988,11 @@ async with TaskQ(dsn=..., settings={"actor_defaults": "stored"}) as client:
 ```
 
 Under `stored` the values are read through the same TTL-bounded `actor_config`
-snapshot that serves `max_pending` (5 seconds by default), so an operator change
-reaches producers within that window and no enqueue costs an extra query. A
-transient or cold read failure fails open to the declaration and logs
-`actor-capacity-cache-refresh-failed` with the configured mode; a custom backend
+snapshot that serves `max_pending` (5 seconds by default), so a worker-synced
+change reaches producers within that window and no enqueue costs an extra query. A
+transient read failure keeps the last good snapshot, while a failure before any
+successful read falls back to the declaration; both log
+`actor-capacity-cache-refresh-failed` with the configured mode. A custom backend
 that does not implement `get_actor_snapshots` fails fast with `TypeError` at
 first use rather than silently ignoring stored defaults. The columns arrive in
 schema `01.00.58`, so upgrade the worker fleet (which syncs them) before

@@ -1542,6 +1542,64 @@ async def test_cron_fire_stamps_stored_actor_defaults_without_a_declared_policy(
 
 
 @pytest.mark.asyncio
+async def test_cron_fire_carries_the_worker_synced_defaults_without_a_policy(
+    pg_dsn: str,
+) -> None:
+    """The assembled cron path: a real ``@actor(...)`` declaration boot-syncs
+    into ``actor_config``, and a leader tick with no in-process policy for the
+    actor still fires with those stored defaults.
+
+    This is the leader an upgraded fleet runs before every worker has a
+    registry entry, and a fire that dropped the row's values would land
+    priority 0 with no tags.
+    """
+    from taskq.testing.actor import EmptyPayload
+    from taskq.worker.startup import sync_actor_config
+
+    @actor(
+        name="synced_defaults_actor",
+        queue="defaults_queue",
+        priority=4,
+        tags=["billing", "nightly"],
+    )
+    async def synced_defaults_actor(payload: EmptyPayload) -> None:
+        pass
+
+    schema_name = f"test_cron_{new_base62()}"
+    async with _open_cron_single(pg_dsn, schema_name) as (
+        schema,
+        _stack,
+        deps,
+        backend,
+        worker_id,
+    ):
+        async with deps.dispatcher_pool.acquire() as conn:
+            await sync_actor_config(
+                conn, [actor_config_from_ref(synced_defaults_actor)], schema=schema
+            )
+            await _insert_schedule(
+                conn,
+                schema,
+                synced_defaults_actor.name,
+                next_fire_at=datetime.now(UTC) - timedelta(hours=2),
+            )
+
+        async with _tick_conn(deps.dispatcher_pool, schema) as conn, conn.transaction():
+            fired = await tick_cron(conn, deps.settings, backend, schema, worker_id)
+
+        assert fired == 1
+        async with deps.dispatcher_pool.acquire() as conn:
+            job = await conn.fetchrow(
+                f'SELECT priority, tags FROM "{schema}".jobs WHERE actor = $1',  # Why: schema is fixture-derived; the actor is $1-bound
+                synced_defaults_actor.name,
+            )
+
+        assert job is not None
+        assert job["priority"] == 4
+        assert job["tags"] == ["billing", "nightly"]
+
+
+@pytest.mark.asyncio
 async def test_cron_fire_falls_back_to_the_declared_policy_when_stored_defaults_are_null(
     pg_dsn: str,
 ) -> None:
