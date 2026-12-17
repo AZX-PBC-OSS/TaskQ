@@ -1502,7 +1502,7 @@ class TestStoredCapOverrideOnMaterializedBatch:
     actor is enforced by the materialized (sized) atomic batch too.
 
     The batch arms build args before resolving capacity, then stamp the
-    resolved cap with ``apply_max_pending_overrides``. Without that stamp the
+    resolved cap with ``apply_actor_snapshot_overrides``. Without that stamp the
     backend's cap groups skip an actor carrying no cap and the managed batch
     silently over-admits."""
 
@@ -1563,3 +1563,103 @@ class TestStoredCapOverrideOnMaterializedBatch:
         assert await backend.get_batch(batch_id) is None
         assert len(list(await backend.list_jobs(JobFilter(actor=_member.name)))) == 0
         assert len(list(await backend.list_jobs(JobFilter(actor=_finalizer.name)))) == 1
+
+
+# ── Stored actor defaults end to end on real PostgreSQL ─────────────────
+
+
+@actor(name="batch_pg_stored_defaults_member", priority=7, tags=["declared"])
+async def _pg_defaults_member(_payload: _Payload) -> None:
+    pass
+
+
+@actor(name="batch_pg_stored_defaults_finalizer", priority=6)
+async def _pg_defaults_finalizer(_payload: _Payload) -> None:
+    pass
+
+
+@pytest.mark.integration
+class TestStoredActorDefaultsReachTheJobRows:
+    """The stored ``actor_config`` defaults travel the whole real path.
+
+    A real PostgreSQL ``actor_config`` row is read by the folded snapshot,
+    resolved by the capacity cache, stamped onto the built args by the client
+    arm, and written to ``jobs``; ``literal`` mode over the same rows ignores
+    them.
+    """
+
+    async def test_stored_mode_stamps_members_finalizer_and_scalar_enqueues(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
+        from taskq import TaskQ
+
+        schema = module_pg_schema.schema_name
+        for actor_name, tags in (
+            (_pg_defaults_member.name, ["stored"]),
+            (_pg_defaults_finalizer.name, ["stored-finalizer"]),
+        ):
+            await clean_pg_conn.execute(
+                f'INSERT INTO "{schema}".actor_config (actor, queue, default_priority, actor_tags) '
+                "VALUES ($1, $2, 0, $3::text[])",
+                actor_name,
+                "default",
+                tags,
+            )
+
+        async with TaskQ(
+            dsn=module_pg_schema.pg_dsn,
+            schema=schema,
+            settings={"actor_defaults": "stored"},
+        ) as tq:
+            scalar = await tq.enqueue(_pg_defaults_member, _Payload(value=9), tags=["call"])
+            batch = await tq.enqueue_batch(
+                [
+                    EnqueueItem(actor_ref=_pg_defaults_member, payload=_Payload(value=i))
+                    for i in range(2)
+                ],
+                failure_policy=AbortBatchAfter(1),
+                finalizer=EnqueueItem(actor_ref=_pg_defaults_finalizer, payload=_Payload()),
+            )
+
+        stored = {
+            row["id"]: row
+            for row in await clean_pg_conn.fetch(f'SELECT id, priority, tags FROM "{schema}".jobs')
+        }
+        # The scalar arm: stored priority 0 and stored tags replace the
+        # declaration's, with the caller's tag unioned after.
+        assert stored[UUID(bytes=scalar.job_id.bytes)]["priority"] == 0
+        assert stored[UUID(bytes=scalar.job_id.bytes)]["tags"] == ["stored", "call"]
+        # The materialized batch: members and the finalizer resolve the same way.
+        for member in batch.job_handles[:2]:
+            assert stored[UUID(bytes=member.job_id.bytes)]["priority"] == 0
+            assert stored[UUID(bytes=member.job_id.bytes)]["tags"] == ["stored"]
+        assert batch.finalizer_handle is not None
+        finalizer_row = stored[UUID(bytes=batch.finalizer_handle.job_id.bytes)]
+        assert finalizer_row["tags"] == ["stored-finalizer"]
+        # The finalizer's stored priority is 0 as well.
+        assert finalizer_row["priority"] == 0
+
+    async def test_literal_mode_ignores_the_stored_defaults(
+        self, module_pg_schema: ModulePgSchema, clean_pg_conn: asyncpg.Connection
+    ) -> None:
+        from taskq import TaskQ
+
+        schema = module_pg_schema.schema_name
+        await clean_pg_conn.execute(
+            f'INSERT INTO "{schema}".actor_config (actor, queue, default_priority, actor_tags) '
+            "VALUES ($1, $2, 0, $3::text[])",
+            _pg_defaults_member.name,
+            "default",
+            ["stored"],
+        )
+
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema) as tq:
+            handle = await tq.enqueue(_pg_defaults_member, _Payload(value=1))
+
+        row = await clean_pg_conn.fetchrow(
+            f'SELECT priority, tags FROM "{schema}".jobs WHERE id = $1',
+            UUID(bytes=handle.job_id.bytes),
+        )
+        assert row is not None
+        assert row["priority"] == 7
+        assert row["tags"] == ["declared"]

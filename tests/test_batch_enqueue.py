@@ -14,6 +14,7 @@ from taskq.client._jobs import JobsClient
 from taskq.exceptions import PayloadValidationError
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
+from tests._actor_defaults import SnapshotCountingBackend, stored_defaults_client
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 
@@ -260,3 +261,115 @@ class TestNulPayloadAttribution:
         assert exc_info.value.validation_errors[0]["loc"] == ("payload",)
         # All-or-nothing: the two clean items were not admitted.
         assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]  # Why: test-only admission check
+
+
+# ── Actor-default resolution on the materialized batch arm ─────────────
+
+
+@actor(
+    name="batch_defaults_member",
+    priority=6,
+    tags=["member-default", "shared"],
+)
+async def _defaults_member(_payload: _Payload) -> None:
+    pass
+
+
+@actor(
+    name="batch_defaults_finalizer",
+    priority=4,
+    tags=["finalizer-default"],
+)
+async def _defaults_finalizer_actor(_payload: _FinalizerPayload) -> None:
+    pass
+
+
+def _defaults_items(count: int = 2) -> list[EnqueueItem[None]]:
+    return [
+        EnqueueItem(actor_ref=_defaults_member, payload=_Payload(value=i), tags=["item"])
+        for i in range(count)
+    ]
+
+
+def _defaults_finalizer() -> EnqueueItem[None]:
+    return EnqueueItem(actor_ref=_defaults_finalizer_actor, payload=_FinalizerPayload())
+
+
+async def test_literal_mode_stamps_declared_defaults_on_members_and_finalizer() -> None:
+    """``literal`` mode: every member and the managed batch's finalizer carry
+    their actor's declared priority and the union of declared and per-item tags."""
+    backend = _make_backend()
+    client = _make_client(backend)
+
+    handle = await client.enqueue_batch(
+        _defaults_items(), failure_policy=AbortBatchAfter(1), finalizer=_defaults_finalizer()
+    )
+
+    for member in handle.job_handles[:2]:
+        assert member.row.priority == 6
+        assert member.row.tags == ("member-default", "shared", "item")
+    assert handle.finalizer_handle is not None
+    assert handle.finalizer_handle.row.priority == 4
+    assert handle.finalizer_handle.row.tags == ("finalizer-default",)
+
+
+async def test_stored_mode_stamps_stored_defaults_on_members_and_finalizer() -> None:
+    """``stored`` mode reaches the materialized managed batch and its finalizer
+    with the same rule as the scalar arm: stored non-NULL values win, and the
+    stored tags replace the declared ones instead of merging behind them."""
+    backend = _make_backend()
+    backend.register_actor_config(
+        actor=_defaults_member.name, default_priority=0, actor_tags=("stored-member",)
+    )
+    backend.register_actor_config(actor=_defaults_finalizer_actor.name, default_priority=2)
+    client = stored_defaults_client(backend, FakeClock(start=_START))
+
+    handle = await client.enqueue_batch(
+        _defaults_items(), failure_policy=AbortBatchAfter(1), finalizer=_defaults_finalizer()
+    )
+
+    for member in handle.job_handles[:2]:
+        assert member.row.priority == 0
+        assert member.row.tags == ("stored-member", "item")
+    assert handle.finalizer_handle is not None
+    assert handle.finalizer_handle.row.priority == 2
+    # Stored actor_tags is NULL, so the finalizer keeps its declared tags.
+    assert handle.finalizer_handle.row.tags == ("finalizer-default",)
+
+
+async def test_stored_mode_item_priority_wins_over_the_stored_default() -> None:
+    """Call > stored on the batch arm too: an item's explicit ``priority=0``
+    is not replaced by the stored default."""
+    backend = _make_backend()
+    backend.register_actor_config(actor=_defaults_member.name, default_priority=9)
+    client = stored_defaults_client(backend, FakeClock(start=_START))
+    items = [
+        EnqueueItem(actor_ref=_defaults_member, payload=_Payload(), priority=0),
+        EnqueueItem(actor_ref=_defaults_member, payload=_Payload()),
+    ]
+
+    handle = await client.enqueue_batch(items)
+
+    assert [member.row.priority for member in handle.job_handles] == [0, 9]
+
+
+async def test_stored_mode_invalid_item_refuses_before_any_snapshot_read() -> None:
+    """The fail-at-the-door contract survives the resolution pass: an invalid
+    item refuses with zero backend I/O, so a stored-mode client pays no
+    ``actor_config`` read for input it never writes."""
+    backend = SnapshotCountingBackend(FakeClock(start=_START))
+    client = stored_defaults_client(backend, FakeClock(start=_START))
+    items = [
+        EnqueueItem(actor_ref=_defaults_member, payload=_Payload(value=0)),
+        EnqueueItem(
+            actor_ref=_defaults_member,
+            payload=_Payload(value=1),
+            tags=["not a valid tag"],
+        ),
+    ]
+
+    with pytest.raises(ValueError, match="invalid tag"):
+        await client.enqueue_batch(items)
+
+    assert backend.snapshot_reads == 0
+    assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]  # Why: the batch must write nothing.

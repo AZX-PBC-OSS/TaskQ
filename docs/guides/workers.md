@@ -860,7 +860,9 @@ actor. The row's fields fall into four ownership families:
   non-NULL default logs `actor-config-defaults-change` at WARNING naming the
   field and both values; the first boot after an upgrade fills the pre-existing
   `NULL` rows without a warning, because `NULL` there means "never synced",
-  not "declared empty".
+  not "declared empty". Enqueue paths read these stored values only under
+  `TASKQ_ACTOR_DEFAULTS=stored`; the default `literal` mode keeps applying the
+  declaration ([Actor defaults](jobs-clients.md#actor-defaults-priority-and-tags)).
 - **The queue assignment** is operator-owned the same way, moved only by
   `taskq actor-config move-queue`. A literal that differs from the stored queue logs
   `actor-config-queue-override` at WARNING and boots; the UPSERT never writes the

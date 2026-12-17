@@ -26,6 +26,7 @@ from taskq.exceptions import (
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
+from tests._actor_defaults import SnapshotCountingBackend, stored_defaults_client
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 
@@ -1416,3 +1417,91 @@ class TestTISingletonCollisionTypedError:
             "the aborted COPY admitted the unrelated actor's item; "
             "the single-statement COPY aborts with nothing written"
         )
+
+
+# ── Actor-default resolution on the COPY arm ────────────────────────────
+
+
+@actor(name="batch_fast_defaults_actor", priority=5, tags=["declared"])
+async def _defaults_actor(_payload: _Payload) -> None:
+    pass
+
+
+def _stored_client(backend: InMemoryBackend) -> JobsClient:
+    return stored_defaults_client(backend, FakeClock(start=_START))
+
+
+def _defaults_items() -> list[EnqueueItem[None]]:
+    return [
+        EnqueueItem(actor_ref=_defaults_actor, payload=_Payload(value=0), tags=["item"]),
+        EnqueueItem(actor_ref=_defaults_actor, payload=_Payload(value=1), priority=0),
+    ]
+
+
+async def test_literal_mode_stamps_declared_defaults() -> None:
+    """The COPY arm honours the actor's declared priority and unions its
+    declared tags with the per-item tags, like every other arm."""
+    backend = _make_backend()
+    client = _make_client(backend)
+
+    await client.enqueue_batch_fast(_defaults_items())
+
+    rows = sorted(backend._jobs.values(), key=lambda row: row.payload["value"])  # type: ignore[reportPrivateUsage]  # Why: the written rows are the observable output of the COPY.
+    assert [row.priority for row in rows] == [5, 0]
+    assert [row.tags for row in rows] == [("declared", "item"), ("declared",)]
+
+
+async def test_stored_mode_stamps_stored_defaults() -> None:
+    """Under ``stored`` the COPY arm carries the stored default and replaces
+    the declared tags; an item's explicit priority still wins."""
+    backend = _make_backend()
+    backend.register_actor_config(
+        actor=_defaults_actor.name, default_priority=1, actor_tags=("stored",)
+    )
+    client = _stored_client(backend)
+
+    await client.enqueue_batch_fast(_defaults_items())
+
+    rows = sorted(backend._jobs.values(), key=lambda row: row.payload["value"])  # type: ignore[reportPrivateUsage]  # Why: the written rows are the observable output of the COPY.
+    assert [row.priority for row in rows] == [1, 0]
+    assert [row.tags for row in rows] == [("stored", "item"), ("stored",)]
+
+
+async def test_invalid_item_refuses_before_any_snapshot_read() -> None:
+    """The COPY arm validates every item before resolving stored defaults,
+    preserving the materialized batch's zero-I/O refusal contract."""
+    backend = SnapshotCountingBackend(FakeClock(start=_START))
+    client = _stored_client(backend)
+    items = [
+        EnqueueItem(
+            actor_ref=_defaults_actor,
+            payload=_Payload(),
+            tags=["not a valid tag"],
+        )
+    ]
+
+    with pytest.raises(ValueError, match=r"item 0 tags: invalid tag"):
+        await client.enqueue_batch_fast(items)
+
+    assert backend.snapshot_reads == 0
+    assert backend._jobs == {}  # type: ignore[reportPrivateUsage]  # Why: the refused batch must write nothing.
+
+
+async def test_validates_each_payload_exactly_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The COPY arm serializes the model validated by its single boundary
+    pass rather than validating once for refusal and again for construction."""
+    calls: list[object] = []
+    original = _Payload.model_validate
+
+    def _counting_validate(cls: type[BaseModel], payload: object) -> object:
+        calls.append(payload)
+        return original.__func__(cls, payload)  # type: ignore[attr-defined]  # Why: rebind the original classmethod to the patched class.
+
+    monkeypatch.setattr(_Payload, "model_validate", classmethod(_counting_validate))
+    backend = _make_backend()
+    client = _make_client(backend)
+
+    count = await client.enqueue_batch_fast(_defaults_items())
+
+    assert count == 2
+    assert len(calls) == 2

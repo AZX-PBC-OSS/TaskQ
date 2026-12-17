@@ -653,7 +653,7 @@ typed `JobHandle[R]`.
 | `queue` | `QueueName \| None` | `ref.queue` | Override the queue for this job's first placement only. See [Queue overrides](#queue-overrides-first-placement-only). |
 | `allow_unregistered` | `bool` | `False` | Per-call escape from `TASKQ_QUEUES_STRICT` for dynamic queue names no registered actor predicts. The unserved-queue warning still logs. Inert when strict mode is off. |
 | `scheduled_at` | `datetime \| None` | `None` | When the job becomes eligible. `None` means now, and the backend's server stamps `scheduled_at` and picks `pending` or `scheduled`. A future value must be timezone-aware; naive datetimes raise `ValueError`. |
-| `priority` | `int \| None` | `None` | Dispatch priority inside the queue. Higher runs first. |
+| `priority` | `int \| None` | `None` | Dispatch priority inside the queue. Higher runs first. An explicit value always wins; otherwise the actor's effective default applies. See [Actor defaults](#actor-defaults-priority-and-tags). |
 | `schedule_to_close` | `datetime \| None` | derived from `retry.time_budget` | **Deprecated**, and it emits a `DeprecationWarning`: an absolute datetime crosses clock domains. Declare `retry.time_budget` on the actor instead, which anchors to the database clock. When supplied, a timezone-aware value overrides the derived interval, and a job not terminal by then fails with `error_class='DeadlineExceeded'`. |
 | `start_to_close` | `timedelta \| None` | `None` | Per-attempt timeout measured from when a worker locks the job, enforced with `asyncio.wait_for` around the actor call |
 | `heartbeat_timeout` | `timedelta \| None` | `None` | Per-job holder-liveness promise, enforced by the leader's reclaim sweep. A running job whose holder has been silent past this is crash-reclaimed even while `TASKQ_LOCK_LEASE` is still valid. Must be greater than zero, and at least twice the fleet's `TASKQ_HEARTBEAT_INTERVAL`. |
@@ -664,7 +664,7 @@ typed `JobHandle[R]`.
 | `trace_id` | `str \| None` | active OTel span | Trace ID for distributed tracing |
 | `span_id` | `str \| None` | active OTel span | Span ID for distributed tracing |
 | `metadata` | `dict[str, object] \| None` | `{}` | Per-job metadata in the `jobs.metadata` JSONB column. The `singleton` key is merged in when applicable, and your dict is never mutated. The reserved keys `batch_id`, `cron_schedule_id`, and `root_job_id` are stripped rather than rejected, so a caller cannot self-assert batch membership, cron provenance, or fan-out ancestry. |
-| `tags` | `list[str] \| None` | `[]` | Per-job tags in `jobs.tags`. Must match `\A\w(?:[\w\-:]*\w)?\Z`, 1 to 255 characters, with interior colons allowed. See [Tags](#tags). |
+| `tags` | `list[str] \| None` | `[]` | Per-job tags in `jobs.tags`. Must match `\A\w(?:[\w\-:]*\w)?\Z`, 1 to 255 characters, with interior colons allowed. Unioned with the actor's default tags; `None` and `[]` add nothing. See [Tags](#tags). |
 | `connection` | `asyncpg.Connection \| PoolConnectionProxy \| None` | `None` | Your own connection for the INSERT. See [Transactional enqueue](#transactional-enqueue-connection). |
 
 ### Queue overrides: first placement only
@@ -1676,17 +1676,28 @@ that logs a warn-once event.
 
 **Tag inheritance.** Sub-jobs inherit the parent's tags by default.
 
+The resulting job tags are the union of three groups, in this order: the
+actor's default tags, the inherited parent tags, then the per-call tags. Each
+tag keeps its first occurrence.
+
 | `inherit_tags` | `tags` | Resulting job tags |
 | --- | --- | --- |
-| `True` | `None` | The parent's tags, or `()` when it has none |
-| `True` | `["new-tag"]` | Parent tags plus the explicit tags, merged and deduplicated |
-| `False` | `None` | `()` |
-| `False` | `["new-tag"]` | `("new-tag",)` |
+| `True` | `None` | The actor's default tags plus the parent's tags |
+| `True` | `["new-tag"]` | Actor tags, then parent tags, then the explicit tags, merged and deduplicated |
+| `False` | `None` | The actor's default tags only |
+| `False` | `["new-tag"]` | The actor's default tags plus the explicit tags |
+
+`None` and `[]` are the union's identity element: an empty list adds nothing
+rather than suppressing the actor's or the parent's tags. `inherit_tags=False`
+is the one way to drop the parent group, and it never drops the actor's own
+tags. The actor group is the `@actor(tags=...)` declaration under
+`TASKQ_ACTOR_DEFAULTS=literal`, and the stored `actor_config.actor_tags` under
+`stored` (see [Actor defaults](#actor-defaults-priority-and-tags)).
 
 Inherited tags make sub-jobs visible to `cancel_where` filters matching those
 tags, so a shared utility sub-job enqueued by a tenant-tagged parent is swept up
 in that tenant's cancel. `ctx.jobs.enqueue_batch()` does not inherit parent tags;
-batch items carry their own `EnqueueItem.tags`.
+batch items carry the actor's default tags plus their own `EnqueueItem.tags`.
 
 **Per-call `max_pending=`** is resolved against the effective limit rather than
 replacing it: against a stored cap the tighter of the two wins, and with nothing
@@ -1927,6 +1938,63 @@ async def send_order_confirmation(client: JobsClient, order_id: str) -> str:
   duplicate key on an actor at its cap raises `MaxPendingExceededError` instead of
   returning the handle.
 
+## Actor defaults: priority and tags
+
+Every enqueue path resolves an actor's priority and tags from two places:
+
+- the **declaration**, `@actor(priority=..., tags=...)`, carried on the
+  `ActorRef`;
+- the **stored row**, `actor_config.default_priority` and
+  `actor_config.actor_tags`, written by worker startup from the declaration so
+  producers do not have to restate it.
+
+`TASKQ_ACTOR_DEFAULTS` selects which source wins. It defaults to `literal`, so
+nothing changes until you opt in:
+
+| Mode | Priority | Tags |
+| --- | --- | --- |
+| `literal` (default) | per-call `priority`, else the declaration's | actor default tags, then inherited parent tags for a sub-job, then per-call tags |
+| `stored` | per-call `priority`, else a non-NULL stored `default_priority`, else the declaration's | a non-NULL stored `actor_tags` (else the declaration's), then inherited parent tags, then per-call tags |
+
+Precedence in one line: an explicit per-call `priority` always wins, including
+`0`; then the stored value; then the declaration. A stored SQL `NULL` means
+*unsynced* and falls back to the declaration, while an authoritative `0` or
+`()` is distinct from `NULL` and does win.
+
+Tags are a union, never a replacement. The actor's group leads, then a
+sub-job's inherited parent tags, then the per-call tags, with each tag keeping
+its first occurrence. `None` and `[]` are the union's identity element, so an
+empty list adds nothing and never strips another group;
+`inherit_tags=False` is the way to suppress the parent group.
+
+The rule covers every submit surface: `enqueue()`, `enqueue_batch()` (members
+and the finalizer), `enqueue_batch_streaming()` (both the plain chunked arm and
+the managed atomic arm, finalizer included), `enqueue_batch_fast()`,
+`ctx.jobs.enqueue()`, and `ctx.jobs.enqueue_batch()`. A sized batch resolves the
+snapshot only after every item is validated, so invalid input refuses before
+any backend read. A managed stream pre-warms the snapshot once at entry and
+validates lazily as it drains, so a later invalid item rolls the whole unit back
+with nothing committed; a plain stream validates each chunk before that chunk's
+resolution and write.
+
+Set the mode once for the process:
+
+```python no-exec - fragment, names bound by an earlier fence
+# via the environment (or .env): TASKQ_ACTOR_DEFAULTS=stored
+async with TaskQ(dsn=..., settings={"actor_defaults": "stored"}) as client:
+    ...
+```
+
+Under `stored` the values are read through the same TTL-bounded `actor_config`
+snapshot that serves `max_pending` (5 seconds by default), so an operator change
+reaches producers within that window and no enqueue costs an extra query. A
+transient or cold read failure fails open to the declaration and logs
+`actor-capacity-cache-refresh-failed` with the configured mode; a custom backend
+that does not implement `get_actor_snapshots` fails fast with `TypeError` at
+first use rather than silently ignoring stored defaults. The columns arrive in
+schema `01.00.58`, so upgrade the worker fleet (which syncs them) before
+flipping producers to `stored`.
+
 ## Tags
 
 Tags are user-defined labels in `jobs.tags text[]`. They have no routing,
@@ -1949,6 +2017,10 @@ Tags must match `\A\w(?:[\w\-:]*\w)?\Z`:
 - no leading or trailing hyphen or colon;
 - duplicates are dropped, keeping first-occurrence order;
 - an empty or invalid tag raises `ValueError` at enqueue time.
+
+The stored `jobs.tags` of an enqueued job are the union of the actor's default
+tags and the per-call tags (plus inherited parent tags for a sub-job), as
+[Actor defaults](#actor-defaults-priority-and-tags) describes.
 
 Filter with array overlap, which matches jobs carrying **any** of the given tags:
 

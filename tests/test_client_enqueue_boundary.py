@@ -22,6 +22,13 @@ Four behavioural contracts live here:
 - ``TaskQ.enqueue`` facade forwarding: the facade forwards every enqueue
   argument to ``JobsClient.enqueue`` and preserves the returned handle's
   typing, so the two public entries speak one contract.
+- Actor-default resolution on the scalar arm: the ``@actor(priority=...,
+  tags=...)`` declaration applies under the default
+  ``TASKQ_ACTOR_DEFAULTS=literal``, the stored ``actor_config`` columns win
+  under ``"stored"`` (``0`` and ``()`` included) while falling back to the
+  declaration on SQL ``NULL``/a missing row, an explicit per-call
+  ``priority`` always wins, and the two tag groups are unioned in
+  first-occurrence order.
 """
 
 import sys
@@ -29,10 +36,11 @@ import warnings
 from datetime import UTC, datetime, timedelta
 
 import pytest
+import structlog
 from pydantic import BaseModel
 
 from taskq.actor import actor
-from taskq.backend._protocol import EnqueueArgs, JobRow
+from taskq.backend._protocol import ActorSnapshot, EnqueueArgs, JobRow
 from taskq.backend.clock import SystemClock
 from taskq.client._jobs import JobsClient
 from taskq.exceptions import IdempotencyKeyActorMismatchError, UnknownQueueError
@@ -40,6 +48,7 @@ from taskq.retry import RetryPolicy
 from taskq.settings import TaskQSettings
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
+from tests._actor_defaults import stored_defaults_client
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 _FUTURE_DEADLINE = _START + timedelta(minutes=10)
@@ -69,6 +78,10 @@ async def _neg_budget_actor(_payload: _Payload) -> None:
 
 def _make_client() -> JobsClient:
     return JobsClient(backend=InMemoryBackend(FakeClock(_START)), clock=SystemClock())
+
+
+def _stored_defaults_client(backend: InMemoryBackend) -> JobsClient:
+    return stored_defaults_client(backend, SystemClock())
 
 
 def _next_line() -> int:
@@ -341,3 +354,180 @@ async def test_in_memory_enqueue_with_connection_parity() -> None:
     assert unique_first.was_existing is False
     assert unique_dup.was_existing is True
     assert unique_dup.job_id == unique_first.job_id
+
+
+# ── Actor-default resolution on the scalar arm ─────────────────────────
+
+
+@actor(
+    name="client_boundary_defaults_actor",
+    priority=7,
+    tags=["declared", "shared"],
+)
+async def _defaults_actor(_payload: _Payload) -> None:
+    pass
+
+
+async def test_literal_mode_applies_declared_priority_and_unions_tags() -> None:
+    """The default ``literal`` mode honours the declaration: the declared
+    priority applies when the call passes none, and the declared tags union
+    with the per-call tags in first-occurrence order."""
+    backend = InMemoryBackend(FakeClock(_START))
+    client = JobsClient(backend=backend, clock=SystemClock())
+
+    handle = await client.enqueue(_defaults_actor, _Payload(), tags=["shared", "call"])
+
+    assert handle.row.priority == 7
+    assert handle.row.tags == ("declared", "shared", "call")
+
+
+async def test_literal_mode_empty_call_tags_are_the_union_identity() -> None:
+    """``tags=[]`` adds nothing rather than suppressing the declaration's
+    default tags; suppression has no per-call spelling."""
+    backend = InMemoryBackend(FakeClock(_START))
+    client = JobsClient(backend=backend, clock=SystemClock())
+
+    handle = await client.enqueue(_defaults_actor, _Payload(), tags=[])
+
+    assert handle.row.tags == ("declared", "shared")
+
+
+async def test_explicit_call_priority_wins_including_zero() -> None:
+    """An explicit per-call priority always wins, ``0`` included: the caller's
+    admission decision must not be replaced by an actor default."""
+    backend = InMemoryBackend(FakeClock(_START))
+    client = JobsClient(backend=backend, clock=SystemClock())
+
+    handle = await client.enqueue(_defaults_actor, _Payload(), priority=0)
+
+    assert handle.row.priority == 0
+
+
+async def test_stored_mode_prefers_stored_defaults_over_the_declaration() -> None:
+    """Under ``stored`` the non-NULL stored columns are authoritative: the
+    stored priority ``0`` replaces the declared ``7``, and the stored tags
+    replace the declared tags rather than merging behind them."""
+    backend = InMemoryBackend(FakeClock(_START))
+    backend.register_actor_config(
+        actor=_defaults_actor.name,
+        default_priority=0,
+        actor_tags=("stored",),
+    )
+    client = _stored_defaults_client(backend)
+
+    handle = await client.enqueue(_defaults_actor, _Payload(), tags=["shared", "call"])
+
+    assert handle.row.priority == 0
+    # "shared" survives only as the caller's own tag, not as a declared one.
+    assert handle.row.tags == ("stored", "shared", "call")
+
+
+async def test_stored_mode_empty_stored_tags_replace_declared_tags() -> None:
+    """Stored ``()`` is authoritative and clears the declaration's tags;
+    a NULL stored priority still falls back to the declared ``7``."""
+    backend = InMemoryBackend(FakeClock(_START))
+    backend.register_actor_config(actor=_defaults_actor.name, actor_tags=())
+    client = _stored_defaults_client(backend)
+
+    handle = await client.enqueue(_defaults_actor, _Payload())
+
+    assert handle.row.tags == ()
+    assert handle.row.priority == 7
+
+
+async def test_stored_mode_falls_back_to_the_declaration_on_null_columns() -> None:
+    """A stored row with both columns SQL ``NULL`` means "unsynced", not
+    "empty": the declaration supplies both values."""
+    backend = InMemoryBackend(FakeClock(_START))
+    backend.register_actor_config(actor=_defaults_actor.name)
+    client = _stored_defaults_client(backend)
+
+    handle = await client.enqueue(_defaults_actor, _Payload())
+
+    assert handle.row.priority == 7
+    assert handle.row.tags == ("declared", "shared")
+
+
+async def test_stored_mode_missing_row_falls_back_to_the_declaration() -> None:
+    """``stored`` mode must not require a registered row: an actor that has
+    never booted resolves to its declaration."""
+    backend = InMemoryBackend(FakeClock(_START))
+    client = _stored_defaults_client(backend)
+
+    handle = await client.enqueue(_defaults_actor, _Payload())
+
+    assert handle.row.priority == 7
+    assert handle.row.tags == ("declared", "shared")
+
+
+async def test_stored_mode_explicit_call_priority_wins_over_the_stored_default() -> None:
+    """Call > stored > declaration: an explicit priority beats the operator's
+    stored default, which itself beats the declaration."""
+    backend = InMemoryBackend(FakeClock(_START))
+    backend.register_actor_config(actor=_defaults_actor.name, default_priority=0)
+    client = _stored_defaults_client(backend)
+
+    handle = await client.enqueue(_defaults_actor, _Payload(), priority=3)
+
+    assert handle.row.priority == 3
+
+
+async def test_literal_mode_ignores_stored_defaults() -> None:
+    """``literal`` mode (the default) never reads the stored columns, so a
+    row synced under ``stored`` cannot change what a literal client enqueues."""
+    backend = InMemoryBackend(FakeClock(_START))
+    backend.register_actor_config(
+        actor=_defaults_actor.name,
+        default_priority=0,
+        actor_tags=("stored",),
+    )
+    client = JobsClient(backend=backend, clock=SystemClock())
+
+    handle = await client.enqueue(_defaults_actor, _Payload())
+
+    assert handle.row.priority == 7
+    assert handle.row.tags == ("declared", "shared")
+
+
+async def test_stored_mode_fails_open_to_the_declaration_on_a_cold_read_failure() -> None:
+    """A ``stored`` client whose snapshot read fails falls open to the
+    declaration rather than failing the enqueue, and the warning names the
+    configured mode so an operator can see why stored defaults were skipped."""
+
+    class _UnreadableSnapshots(InMemoryBackend):
+        async def get_actor_snapshots(self) -> dict[str, ActorSnapshot]:
+            raise RuntimeError("backend down")
+
+    backend = _UnreadableSnapshots(clock=FakeClock(_START))
+    client = _stored_defaults_client(backend)
+
+    with structlog.testing.capture_logs() as logs:
+        handle = await client.enqueue(_defaults_actor, _Payload())
+
+    assert handle.row.priority == 7
+    assert handle.row.tags == ("declared", "shared")
+    assert any(
+        entry.get("event") == "actor-capacity-cache-refresh-failed"
+        and entry.get("actor_defaults") == "stored"
+        for entry in logs
+    ), "the cold-read failure must be visible with the configured mode"
+
+
+async def test_taskq_facade_applies_stored_defaults() -> None:
+    """The facade is one of the wired enqueue paths: a ``TaskQ`` holding a
+    stored-mode client resolves the same way as the client it delegates to."""
+    from taskq.client._taskq import TaskQ
+
+    backend = InMemoryBackend(FakeClock(_START))
+    backend.register_actor_config(
+        actor=_defaults_actor.name,
+        default_priority=1,
+        actor_tags=("stored",),
+    )
+    tq = TaskQ.__new__(TaskQ)  # Why: facade-only wiring; no pool is opened or used.
+    tq._client = _stored_defaults_client(backend)  # pyright: ignore[reportPrivateUsage]  # Why: inject the real JobsClient so the genuine facade path runs.
+
+    handle = await tq.enqueue(_defaults_actor, _Payload())
+
+    assert handle.row.priority == 1
+    assert handle.row.tags == ("stored",)

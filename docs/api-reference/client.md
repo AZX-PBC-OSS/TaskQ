@@ -27,6 +27,19 @@ re-exported on `taskq.client` and `taskq` (`from taskq.client import
 parent_tags`). The internal setter stays private. See the [Clients guide's tag
 inheritance section](../guides/jobs-clients.md).
 
+**Actor defaults.** Every enqueue surface here — `enqueue()`,
+`enqueue_batch()` (members and the finalizer), `enqueue_batch_streaming()` (both
+the plain chunked and managed atomic arms), `enqueue_batch_fast()`, and
+`SubJobEnqueuer`'s single and batch forms — resolves priority and tags with one
+rule: an explicit per-call `priority` wins (including `0`), then a non-NULL
+stored `actor_config.default_priority` under `TASKQ_ACTOR_DEFAULTS=stored`, then
+the `@actor(priority=...)` declaration; tags are the union of the actor's
+default tags (stored `actor_tags` under `stored`, else the declaration), the
+inherited parent tags for a sub-job, and the per-call tags, first occurrence
+winning. `TASKQ_ACTOR_DEFAULTS` defaults to `literal`, and `stored` requires a
+backend implementing `get_actor_snapshots`. See the [Clients guide's actor
+defaults section](../guides/jobs-clients.md#actor-defaults-priority-and-tags).
+
 `worst_case_client_close_timeout` computes the modelled worst-case tail of
 `TaskQ.close()` before a client instance exists (`from taskq.client import
 worst_case_client_close_timeout`). See the [Clients guide's close-sizing

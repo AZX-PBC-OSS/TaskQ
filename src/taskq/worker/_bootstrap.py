@@ -2892,6 +2892,11 @@ async def _main(
             # set.
             queues_strict=settings.queues_strict,
             env_queues=settings.queues,
+            # TASKQ_ACTOR_DEFAULTS: the fan-out enqueuer (and every per-job
+            # enqueuer derived from it, which shares this enqueuer's capacity
+            # cache) resolves priority and tag defaults the same way the
+            # client fleet does.
+            actor_defaults=settings.actor_defaults,
             idempotency_max_bytes=settings.idempotency_key_max_bytes,
         )
 

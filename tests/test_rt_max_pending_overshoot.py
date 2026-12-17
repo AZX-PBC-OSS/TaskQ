@@ -102,7 +102,7 @@ async def test_backend_enqueue_batch_ignores_per_item_max_pending(
     ``max_pending``.
 
     The client resolves the effective (operator-owned) cap per actor and
-    stamps it onto each item via ``build_batch_args(max_pending_by_actor=...)``;
+    stamps it onto each item's args;
     the batch tier admission-checks the aggregate and partitions per actor:
     every item here belongs to the one over-cap actor, so the partition
     admits nothing and raises ``BatchMaxPendingExceededError`` with zero
@@ -111,16 +111,12 @@ async def test_backend_enqueue_batch_ignores_per_item_max_pending(
     schema = module_pg_schema.schema_name
     backend = make_backend(cron_settings(schema))
     actor_name = "rt_overshoot_backend_batch"
-    args_list = build_batch_args(
-        _items(_uncapped),
-        _batch_id(),
-        max_pending_by_actor={_uncapped.name: _CAP},
-    )
+    args_list = build_batch_args(_items(_uncapped), _batch_id())
     # Rewrite to the dedicated actor name so the count query is unambiguous,
     # keeping the carried cap on every item.
     from dataclasses import replace
 
-    args_list = [replace(a, actor=actor_name) for a in args_list]
+    args_list = [replace(a, actor=actor_name, max_pending=_CAP) for a in args_list]
     assert all(a.max_pending == _CAP for a in args_list), (
         "setup: every item must carry the resolved cap for this to attack the batch tier"
     )
@@ -323,14 +319,10 @@ async def test_atomic_batch_enforces_cap_per_chunk(
     schema = module_pg_schema.schema_name
     backend = pool_backend(cron_settings(schema), module_pg_pool)
     actor_name = "rt_overshoot_atomic"
-    args_list = build_batch_args(
-        _items(_uncapped),
-        _batch_id(),
-        max_pending_by_actor={_uncapped.name: _CAP},
-    )
+    args_list = build_batch_args(_items(_uncapped), _batch_id())
     from dataclasses import replace
 
-    args_list = [replace(a, actor=actor_name) for a in args_list]
+    args_list = [replace(a, actor=actor_name, max_pending=_CAP) for a in args_list]
     assert all(a.max_pending == _CAP for a in args_list), (
         "setup: every item must carry the resolved cap for this to attack the atomic tier"
     )

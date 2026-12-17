@@ -27,7 +27,7 @@ from opentelemetry.trace import Span, SpanKind, StatusCode
 from pydantic import BaseModel
 
 from taskq._ids import new_job_id
-from taskq._tags import TAG_RE, validate_and_dedup_tags
+from taskq._tags import TAG_RE, merge_tags, validate_and_dedup_tags
 from taskq._validation import validate_actor_payload
 from taskq.actor import ActorRef
 from taskq.backend._protocol import (
@@ -50,10 +50,11 @@ from taskq.retry import time_budget_as_interval
 if TYPE_CHECKING:
     from taskq.batch import EnqueueItem
     from taskq.batch_policy import BatchFailurePolicy
+    from taskq.client._capacity import ActorCapacityCache
 
 __all__ = [
     "UniqueForNoIdentityWarner",
-    "apply_max_pending_overrides",
+    "apply_actor_snapshot_overrides",
     "build_batch_args",
     "build_enqueue_args",
     "build_extras_batch_row",
@@ -194,6 +195,23 @@ def _user_stacklevel() -> int:
     return 3
 
 
+def resolve_priority(
+    call_priority: int | None, effective_default: int | None, declared: int
+) -> int:
+    """Resolve one enqueue's priority: per-call, then effective default, then literal.
+
+    The single expression of the precedence every enqueue path shares. An
+    explicit per-call ``priority`` always wins (``0`` included); otherwise the
+    actor's *effective* default applies (the stored ``default_priority`` under
+    ``TASKQ_ACTOR_DEFAULTS=stored``, else the ``@actor(priority=...)``
+    declaration, which the capacity snapshot already folds together); a
+    ``None`` effective default falls back to the declaration.
+    """
+    if call_priority is not None:
+        return call_priority
+    return declared if effective_default is None else effective_default
+
+
 def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     ref: ActorRef[P, R],
     payload: P,
@@ -214,7 +232,9 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     max_pending: int | None = None,
     unique_for: timedelta | None = None,
     unique_states: tuple[str, ...] | None = None,
-    tags: list[str] | None = None,
+    tags: Sequence[str] | None = None,
+    default_priority: int | None = None,
+    default_tags: Sequence[str] | None = None,
     idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
     stamp_batch_id: str | None = None,
     parent_id: JobId | None = None,
@@ -246,6 +266,19 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     caller can pass actor-declared values (``ref.unique_for``,
     ``ref.unique_states``) or per-call overrides. When ``None``,
     the actor-declared values from ``ref`` are used.
+
+    ``default_priority`` and ``default_tags`` are the actor's *effective*
+    defaults resolved from the capacity snapshot
+    (:meth:`taskq.client._capacity.ActorCapacityCache.peek_actor_defaults`):
+    the stored ``actor_config`` value when it is non-NULL under
+    ``TASKQ_ACTOR_DEFAULTS=stored``, else the actor's own declaration. They
+    compose with the per-call arguments by the one precedence rule every
+    enqueue path shares: an explicit per-call ``priority`` wins, then the
+    default, then ``ref.priority``; tags are unioned
+    (``default_tags`` or ``ref.tags`` first, then the per-call ``tags``),
+    keeping first-occurrence order. Omitting both keeps the declaration
+    semantics (``ref.priority`` / ``ref.tags``), which is what the batch arms
+    build with before the snapshot is resolved.
     """
     validated_payload = validate_actor_payload(
         ref.payload_type, payload, actor=ref.name, item_index=item_index
@@ -361,7 +394,7 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
     elif budget_interval is not None:
         resolved_interval = budget_interval
 
-    resolved_priority = priority if priority is not None else ref.priority
+    resolved_priority = resolve_priority(priority, default_priority, ref.priority)
     check_priority_domain(resolved_priority)
 
     resolved_unique_for = unique_for if unique_for is not None else ref.unique_for
@@ -404,7 +437,15 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
         unique_for=resolved_unique_for,
         unique_states=resolved_unique_states,  # type: ignore[arg-type]  # Why: tuple[str, ...] from caller and tuple[JobStatus, ...] from ActorRef both satisfy the runtime contract; JobStatus is Literal[str, ...]
         metadata=metadata_dict,
-        tags=_validate_and_dedup_tags(tags),
+        tags=merge_tags(
+            ref.tags if default_tags is None else default_tags,
+            # ``what`` threads the batch item's coordinate into the refusal
+            # the way the payload validator already does, so an invalid tag
+            # names the item to fix instead of only the field.
+            _validate_and_dedup_tags(
+                tags, what="tags" if item_index is None else f"item {item_index} tags"
+            ),
+        ),
         # the fan-out ledger stamp — the caller (the enqueue arm)
         # read the ambient parent context and passed it here, the
         # builder stays pure (no contextvar read inside).
@@ -416,7 +457,6 @@ def build_batch_args(
     items: Sequence["EnqueueItem[Any]"],
     batch_id: UUID,
     *,
-    max_pending_by_actor: Mapping[str, int | None] | None = None,
     parent_id: "JobId | None" = None,
     stamp_root_job_id: "JobId | None" = None,
     idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
@@ -429,14 +469,10 @@ def build_batch_args(
     metadata-merge + ``build_enqueue_args`` loop. Each item's payload is
     validated exactly once, by ``build_enqueue_args``.
 
-    ``max_pending_by_actor`` optionally carries the caller-resolved
-    *effective* ``max_pending`` per actor name (operator-owned stored
-    value when set, else the ``@actor(...)`` literal, see
-    :class:`taskq.client._capacity.ActorCapacityCache`). Pass it when the
-    caller has the caps in hand *before* building; a caller that builds
-    first and resolves caps afterwards applies them with
-    :func:`apply_max_pending_overrides` instead. When omitted, each
-    actor's literal is used, exactly as before.
+    Builds with each actor's *declaration* (``ref.priority``, ``ref.tags``
+    unioned with the item's tags), so every item is validated before any
+    backend read. The caller stamps the resolved cap and any stored actor
+    defaults afterwards with :func:`apply_actor_snapshot_overrides`.
 
     ``idempotency_max_bytes`` forwards the configured key bound
     (``TASKQ_IDEMPOTENCY_KEY_MAX_BYTES``) into every item's validation, so
@@ -456,11 +492,6 @@ def build_batch_args(
     args_list: list[EnqueueArgs] = []
     batch_id_str = str(batch_id)
     for i, item in enumerate(items):
-        item_max_pending = (
-            max_pending_by_actor.get(item.actor_ref.name)
-            if max_pending_by_actor is not None
-            else None
-        )
         args = build_enqueue_args(
             item.actor_ref,
             item.payload,
@@ -472,7 +503,6 @@ def build_batch_args(
             idempotency_scope=item.idempotency_scope,
             metadata=item.metadata,
             start_to_close=item.start_to_close,
-            max_pending=item_max_pending,
             tags=item.tags,
             idempotency_max_bytes=idempotency_max_bytes,
             item_index=item_index_base + i if item_index_base is not None else None,
@@ -487,25 +517,49 @@ def build_batch_args(
     return args_list
 
 
-def apply_max_pending_overrides(
+def apply_actor_snapshot_overrides(
     args_list: Sequence[EnqueueArgs],
+    items: Sequence["EnqueueItem[Any]"],
+    *,
+    capacity: "ActorCapacityCache",
     max_pending_by_actor: Mapping[str, int | None],
 ) -> list[EnqueueArgs]:
-    """Apply per-actor *effective* caps to args that were built without them.
+    """Stamp the resolved ``actor_config`` snapshot onto already-built args.
 
     The batch arms build every item's args *before* resolving capacity, so
-    payload failures refuse before any backend read. The resolved effective
-    cap (operator-stored override when set, else the ``@actor`` literal) is
-    then stamped on in one place here rather than hand-rolled at each call
-    site. An entry whose resolved cap is ``None`` or already equal to the
-    args' cap is left untouched, avoiding per-item ``replace``
-    allocations in the common uncapped case.
+    invalid payloads, tags, and keys refuse before any backend read. Once
+    the snapshot is warm, this applies the per-actor *effective* cap and,
+    under ``TASKQ_ACTOR_DEFAULTS=stored``, the stored ``default_priority``
+    and ``actor_tags`` in one pass.
+
+    *items* must be the items *args_list* was built from, zipped by
+    position: an item's ``priority`` is the only record of whether the
+    caller passed one explicitly (an explicit ``0`` must not be overwritten
+    by a stored default), and its ``tags`` are the per-call tags already
+    validated by the build (so a stored non-NULL ``actor_tags`` replacement
+    cleanly drops the stale declaration tags that the build stamped in).
+
+    Under ``literal`` mode the build is already final, so only the cap pass
+    runs. Per-item ``replace`` allocations are skipped when nothing changes.
     """
+    stored_defaults = capacity.actor_defaults == "stored"
     resolved: list[EnqueueArgs] = []
-    for args in args_list:
-        effective = max_pending_by_actor.get(args.actor)
-        if effective is not None and effective != args.max_pending:
-            args = replace(args, max_pending=effective)
+    for args, item in zip(args_list, items, strict=True):
+        ref = item.actor_ref
+        effective_max_pending = max_pending_by_actor.get(ref.name)
+        max_pending = args.max_pending
+        if effective_max_pending is not None:
+            max_pending = effective_max_pending
+        priority = args.priority
+        tags = args.tags
+        if stored_defaults:
+            default_priority, default_tags = capacity.peek_actor_defaults(
+                ref.name, literal_priority=ref.priority, literal_tags=ref.tags
+            )
+            priority = resolve_priority(item.priority, default_priority, ref.priority)
+            tags = merge_tags(default_tags, item.tags)
+        if max_pending != args.max_pending or priority != args.priority or tags != args.tags:
+            args = replace(args, max_pending=max_pending, priority=priority, tags=tags)
         resolved.append(args)
     return resolved
 

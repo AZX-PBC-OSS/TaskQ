@@ -117,7 +117,7 @@ from taskq.retry import (
     invoke_on_cancel,
     invoke_on_success,
 )
-from taskq.settings import WorkerSettings
+from taskq.settings import WorkerSettings, validate_actor_defaults_mode
 from taskq.worker._handlers import (
     _TERMINAL_WRITE_BUDGET,  # pyright: ignore[reportPrivateUsage]  # Why: the release write's own bounded budget sizes the reserve the interrupted-actor exit park must leave before the shutdown deadline (see _interrupted_actor_hold).
     _TERMINAL_WRITE_INFRA_EXCEPTIONS,
@@ -1664,6 +1664,9 @@ async def consume_one_job(
                 # source.
                 queues_strict=bool(getattr(_effective_settings, "queues_strict", False)),
                 env_queues=getattr(_effective_settings, "queues", None),
+                actor_defaults=validate_actor_defaults_mode(
+                    getattr(_effective_settings, "actor_defaults", "literal")
+                ),
                 idempotency_max_bytes=int(
                     getattr(
                         _effective_settings,

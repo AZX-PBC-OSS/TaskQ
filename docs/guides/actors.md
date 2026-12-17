@@ -113,7 +113,7 @@ async def process_order(payload: OrderPayload) -> OrderResult: ...
 | `on_success_timeout` | `float` | `3.0` | Seconds allowed for `on_success`. |
 | `on_cancel` | `OnCancel \| None` | `None` | Callback run when a running job ends `cancelled`, called as `(job_row)`. See [Cancellation](cancellation.md). |
 | `on_cancel_timeout` | `float` | `3.0` | Seconds allowed for `on_cancel`. |
-| `priority` | `int` | `0` | Default dispatch priority for jobs enqueued without `priority=`. Must fit the `smallint` range. |
+| `priority` | `int` | `0` | Default dispatch priority for jobs enqueued without `priority=`. Must fit the `smallint` range. Under `TASKQ_ACTOR_DEFAULTS=stored` a non-NULL stored `default_priority` wins over this value. |
 | `tags` | `Sequence[str] \| None` | `None` | Default job tags for this actor, composed into every job it enqueues. See [Tags](#tags). |
 | `isolate` | `bool` | `False` | Run a sync actor in a child process pool instead of a thread. See [Process-isolated sync actors](#process-isolated-sync-actors). |
 
@@ -148,7 +148,10 @@ the first occurrence, and the validated result is stored as the immutable
 
 `with_options(tags=...)` keeps the declaration on `KEEP`, clears it to `()` on
 `None`, `()`, or `[]`, and otherwise replaces it after the same validation.
-See [Jobs and Clients: Tags](jobs-clients.md#tags) for the per-call tag rules.
+See [Jobs and Clients: Tags](jobs-clients.md#tags) for the per-call tag rules,
+and [Actor defaults](jobs-clients.md#actor-defaults-priority-and-tags) for the
+`TASKQ_ACTOR_DEFAULTS=literal|stored` rollout and how the declaration composes
+with stored `actor_tags`, inherited parent tags, and per-call tags.
 
 ### Who owns capacity
 

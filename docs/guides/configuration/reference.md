@@ -30,7 +30,7 @@ conflicts at once.
 
 ## Client and worker scope
 
-Twenty-four settings make up the field allowlist of a `TaskQ(settings={...})`
+The following settings make up the field allowlist of a `TaskQ(settings={...})`
 mapping:
 
 - connection source: `pg_dsn`, `pg_dsn_direct`, `pg_dsn_pooled`, `schema_name`
@@ -43,7 +43,8 @@ mapping:
   `pool_max_inactive_lifetime`, `pool_max_queries`, `pg_connect_timeout`,
   `pool_min_size`, `pg_tcp_keepalive`
 - client behaviour: `idempotency_key_max_bytes`, `queues_strict`,
-  `schedule_drain_statement_timeout_ms`, `admin_worker_liveness_seconds`
+  `actor_defaults`, `schedule_drain_statement_timeout_ms`,
+  `admin_worker_liveness_seconds`
 
 A mapping that names anything else fails at construction, so a typo is caught
 before a connection opens. The same list bounds what an environment-only
@@ -58,13 +59,13 @@ client reads, but each client takes its configuration differently:
   `TASKQ_REDIS_URL` is read only when a `redis_provider` supplies the broker;
   pass `redis_url=` or `redis_client=` otherwise. A malformed unrelated
   variable such as `TASKQ_ADMIN_PORT` cannot fail this path.
-- **`TaskQ(settings={...})`** checks the mapping against the 24 names and
-  raises `ValueError` for an unsupported field.
+- **`TaskQ(settings={...})`** checks the mapping against the client field names
+  above and raises `ValueError` for an unsupported field.
 - **`JobsClient(backend, settings=...)`** takes a whole `TaskQSettings` and
   reads the client fields it needs from it, including
-  `idempotency_key_max_bytes`, `queues_strict`, `schema_name`, `redis_url`,
-  `redis_protocol`, and `admin_worker_liveness_seconds`. It applies no
-  24-field allowlist.
+  `idempotency_key_max_bytes`, `queues_strict`, `actor_defaults`, `schema_name`,
+  `redis_url`, `redis_protocol`, and `admin_worker_liveness_seconds`. It applies
+  no field allowlist.
 - **`ActorsClient(pool, schema="taskq")`** takes an already-open pool and a
   schema name. It accepts no settings object and reads no variable.
 

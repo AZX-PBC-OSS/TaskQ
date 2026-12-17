@@ -17,6 +17,7 @@ from taskq.exceptions import BatchMaxPendingExceededError
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
+from tests._actor_defaults import SnapshotCountingBackend, stored_defaults_client
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 
@@ -327,3 +328,153 @@ async def test_no_conn_chunk_failure_commits_prefix_on_pg(
     # durably committed in their own transactions.
     assert await count_jobs(clean_pg_conn, schema, _partition_healthy.name) == 3
     assert await count_jobs(clean_pg_conn, schema, _partition_capped.name) == 1
+
+
+# ── Actor-default resolution on both streaming arms ─────────────────────
+
+
+@actor(name="batch_streaming_defaults_actor", priority=6, tags=["declared"])
+async def _defaults_actor(_payload: _Payload) -> None:
+    pass
+
+
+def _stored_client(backend: InMemoryBackend) -> JobsClient:
+    return stored_defaults_client(backend, FakeClock(start=_START))
+
+
+def _defaults_item(value: int, *, tags: list[str] | None = None) -> EnqueueItem[None]:
+    return EnqueueItem(actor_ref=_defaults_actor, payload=_Payload(value=value), tags=tags)
+
+
+@pytest.mark.parametrize("managed", [False, True], ids=["plain-chunked", "managed-atomic"])
+async def test_streaming_arms_apply_declared_defaults(managed: bool) -> None:
+    """``literal`` mode (the default) reaches both streaming arms: every streamed
+    row carries the actor's declared priority and the union of its declared and
+    per-item tags."""
+    backend = _make_backend()
+    client = _make_client(backend)
+
+    handle = await client.enqueue_batch_streaming(
+        (_defaults_item(i, tags=["item"]) for i in range(3)),
+        chunk_size=2,
+        **({"failure_policy": AbortBatchAfter(1)} if managed else {}),
+    )
+
+    assert [(h.row.priority, h.row.tags) for h in handle.item_handles] == [
+        (6, ("declared", "item"))
+    ] * 3
+
+
+async def test_plain_stream_applies_stored_defaults_per_chunk() -> None:
+    """The chunked (non-atomic) streaming arm resolves the stored snapshot for
+    every chunk: stored priority and actor tags reach each written row."""
+    backend = _make_backend()
+    backend.register_actor_config(
+        actor=_defaults_actor.name, default_priority=0, actor_tags=("stored",)
+    )
+    client = _stored_client(backend)
+
+    handle = await client.enqueue_batch_streaming(
+        (_defaults_item(i, tags=["item"]) for i in range(3)), chunk_size=2
+    )
+
+    assert handle.size == 3
+    rows = list(backend._jobs.values())  # type: ignore[reportPrivateUsage]  # Why: the written rows are the observable output.
+    assert [row.priority for row in rows] == [0, 0, 0]
+    assert [row.tags for row in rows] == [("stored", "item")] * 3
+
+
+async def test_plain_stream_validates_a_chunk_before_resolving_it() -> None:
+    """An invalid item in chunk 2 refuses before that chunk's snapshot read:
+    chunk 1 has already been resolved and committed, and the reported index
+    names the item's position in the caller's stream."""
+    backend = SnapshotCountingBackend(FakeClock(start=_START))
+    client = _stored_client(backend)
+
+    def _stream() -> Iterable[EnqueueItem[None]]:
+        yield _defaults_item(0)
+        yield _defaults_item(1)
+        yield _defaults_item(2, tags=["not a valid tag"])
+
+    with pytest.raises(ValueError, match=r"item 2 tags: invalid tag"):
+        await client.enqueue_batch_streaming(_stream(), chunk_size=2)
+
+    # Only chunk 1's resolution read the snapshot; the invalid chunk failed
+    # at validation, before its own resolution and write.
+    assert backend.snapshot_reads == 1
+    assert len(backend._jobs) == 2  # type: ignore[reportPrivateUsage]  # Why: chunk 1 is the committed prefix.
+
+
+async def test_atomic_stream_applies_stored_defaults_and_its_finalizer() -> None:
+    """The managed (atomic) streaming arm resolves lazily from the single
+    pre-warmed snapshot: members and the finalizer carry the stored defaults."""
+    backend = _make_backend()
+    backend.register_actor_config(
+        actor=_defaults_actor.name, default_priority=0, actor_tags=("stored",)
+    )
+    client = _stored_client(backend)
+    finalizer = _defaults_item(-1, tags=["finalizer-call"])
+
+    handle = await client.enqueue_batch_streaming(
+        (_defaults_item(i, tags=["item"]) for i in range(3)),
+        chunk_size=2,
+        failure_policy=AbortBatchAfter(1),
+        finalizer=finalizer,
+    )
+
+    assert handle.finalizer_handle is not None
+    member_rows = [
+        member.row
+        for member in handle.item_handles
+        if member.row.id != handle.finalizer_handle.job_id
+    ]
+    assert [(row.priority, row.tags) for row in member_rows] == [
+        (0, ("stored", "item")),
+        (0, ("stored", "item")),
+        (0, ("stored", "item")),
+    ]
+    finalizer_row = await backend.get(handle.finalizer_handle.job_id)
+    assert finalizer_row is not None
+    assert (finalizer_row.priority, finalizer_row.tags) == (0, ("stored", "finalizer-call"))
+
+
+async def test_atomic_stream_rolls_back_a_later_invalid_item_with_one_read() -> None:
+    """The lazy atomic arm keeps its single entry pre-warm read even when a
+    later item fails validation, and nothing is committed."""
+    backend = SnapshotCountingBackend(FakeClock(start=_START))
+    client = _stored_client(backend)
+
+    def _stream() -> Iterable[EnqueueItem[None]]:
+        yield _defaults_item(0)
+        yield _defaults_item(1, tags=["not a valid tag"])
+
+    with pytest.raises(ValueError, match=r"item 1 tags: invalid tag"):
+        await client.enqueue_batch_streaming(
+            _stream(), chunk_size=1, failure_policy=AbortBatchAfter(1)
+        )
+
+    assert backend.snapshot_reads == 1
+    assert len(backend._jobs) == 0  # type: ignore[reportPrivateUsage]  # Why: the atomic unit rolled back.
+
+
+@pytest.mark.parametrize("managed", [False, True], ids=["plain-chunked", "managed-atomic"])
+async def test_streaming_explicit_priority_zero_wins_over_the_stored_default(
+    managed: bool,
+) -> None:
+    """An explicit zero is not mistaken for an omitted priority on either
+    streaming arm; only the item that omitted it inherits the stored default."""
+    backend = _make_backend()
+    backend.register_actor_config(actor=_defaults_actor.name, default_priority=9)
+    client = _stored_client(backend)
+    items = [
+        _defaults_item(0),
+        EnqueueItem(actor_ref=_defaults_actor, payload=_Payload(value=1), priority=0),
+    ]
+
+    handle = await client.enqueue_batch_streaming(
+        iter(items),
+        chunk_size=1,
+        **({"failure_policy": AbortBatchAfter(1)} if managed else {}),
+    )
+
+    assert [member.row.priority for member in handle.item_handles] == [9, 0]

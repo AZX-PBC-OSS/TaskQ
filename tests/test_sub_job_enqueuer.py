@@ -1656,6 +1656,33 @@ async def test_discard_buffer_clears_scalars_and_managed_batches_together() -> N
     assert backend._jobs == {}
 
 
+@pytest.mark.parametrize("managed", [False, True], ids=["plain", "managed"])
+async def test_enqueue_batch_validates_each_payload_exactly_once(
+    monkeypatch: pytest.MonkeyPatch, managed: bool
+) -> None:
+    """Plain and managed sub-job batches validate each member once, with no
+    discarded pre-validation; a managed finalizer also validates exactly once."""
+    calls: list[object] = []
+    original = _Payload.model_validate
+
+    def _counting_validate(cls: type[BaseModel], payload: object) -> object:
+        calls.append(payload)
+        return original.__func__(cls, payload)  # type: ignore[attr-defined]  # Why: rebind the original classmethod to the patched class.
+
+    monkeypatch.setattr(_Payload, "model_validate", classmethod(_counting_validate))
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+
+    handle = await enqueuer.enqueue_batch(
+        [_item(ref, "a"), _item(ref, "b")],
+        finalizer=_finalizer_item() if managed else None,
+    )
+
+    assert handle.size == 2
+    assert len(calls) == (3 if managed else 2)
+
+
 @pytest.mark.parametrize("mode", ["autonomous", "buffered"])
 @pytest.mark.parametrize(
     ("invalid", "expected"),
@@ -2223,11 +2250,10 @@ async def test_in_memory_runner_propagates_idempotency_max_bytes_to_ctx_jobs() -
     assert "at most 64 UTF-8 bytes" in caught[0]
 
 
-async def test_consume_one_job_propagates_settings_idempotency_max_bytes_to_ctx_jobs() -> None:
-    """``consume_one_job(settings=..., enqueuer=None)`` forwards
-    ``settings.idempotency_key_max_bytes`` into the constructed
-    ``SubJobEnqueuer`` so an actor body calling ``ctx.jobs.enqueue`` hits the
-    configured bound rather than the default limit."""
+async def test_consume_one_job_propagates_enqueue_settings_to_ctx_jobs() -> None:
+    """``consume_one_job(settings=..., enqueuer=None)`` forwards enqueue
+    settings into the constructed ``SubJobEnqueuer`` so an actor body gets the
+    configured idempotency bound and actor-defaults mode."""
     from taskq.settings import WorkerSettings
     from taskq.worker._consumer import consume_one_job
 
@@ -2240,6 +2266,7 @@ async def test_consume_one_job_propagates_settings_idempotency_max_bytes_to_ctx_
         {
             "TASKQ_PG_DSN": "postgresql://x:x@localhost/x",
             "TASKQ_IDEMPOTENCY_KEY_MAX_BYTES": "64",
+            "TASKQ_ACTOR_DEFAULTS": "stored",
         }
     )
 
@@ -2261,8 +2288,10 @@ async def test_consume_one_job_propagates_settings_idempotency_max_bytes_to_ctx_
     assert len(dispatched) == 1 and dispatched[0].id == enqueued.id
 
     caught: list[str] = []
+    observed_actor_defaults: list[str] = []
 
     async def _run_actor(_job: object, ctx: Any) -> _Result:
+        observed_actor_defaults.append(ctx.jobs.actor_defaults)
         # 100 bytes passes the default 1024-byte ceiling, so only the lowered
         # 64-byte setting rejects it here.
         try:
@@ -2286,6 +2315,7 @@ async def test_consume_one_job_propagates_settings_idempotency_max_bytes_to_ctx_
     assert outcome == "succeeded"
     assert len(caught) == 1
     assert "at most 64 UTF-8 bytes" in caught[0]
+    assert observed_actor_defaults == ["stored"]
 
 
 # ── Root lineage through the running attempt ─────────────────────────
