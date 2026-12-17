@@ -61,6 +61,9 @@ from taskq._advisory import (
 from taskq.backend._protocol import RateLimitBackend
 from taskq.backend._records import jsonb_param, jsonb_to_dict
 from taskq.backend.clock import Clock
+from taskq.connections import (
+    _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the shared bounded pool checkout; a local copy would drift from the release discipline.
+)
 from taskq.exceptions import RateLimitBucketKindConflictError, RateLimitStoreCorrupt
 from taskq.ratelimit._config_validation import (
     require_non_negative_float,
@@ -1402,7 +1405,9 @@ class TokenBucket:
             # real connection, where asyncpg is guaranteed present.
             from asyncpg.exceptions import LockNotAvailableError
 
-            async with pg_pool.acquire(timeout=acquire_timeout) as conn:
+            async with _bounded_checkout(
+                pg_pool, "token_bucket_acquire", acquire_timeout=acquire_timeout
+            ) as conn:
                 try:
                     async with conn.transaction():
                         await conn.execute(_LOCK_TIMEOUT_SET_SQL, f"{round(lock_timeout_ms)}ms")
@@ -1441,14 +1446,18 @@ class TokenBucket:
             # lock_timeout_ms <= 0: the indefinite mode, the GUC
             # convention's opt-out. One autocommit statement; the
             # conflict arm's row lock waits as long as the holder holds.
-            async with pg_pool.acquire(timeout=acquire_timeout) as conn:
+            async with _bounded_checkout(
+                pg_pool, "token_bucket_acquire", acquire_timeout=acquire_timeout
+            ) as conn:
                 row = await _fused_acquire(conn)
 
         if row is None:
             # Two causes: the conflict arm's kind guard refused (another
             # primitive owns this bucket name), or the write produced no
             # observable row (e.g. a trigger swallowing RETURNING).
-            async with pg_pool.acquire(timeout=acquire_timeout) as conn:
+            async with _bounded_checkout(
+                pg_pool, "token_bucket_kind_check", acquire_timeout=acquire_timeout
+            ) as conn:
                 kind_row = await conn.fetchrow(kind_sql, self._name)
             if kind_row is not None and kind_row["kind"] != "token_bucket":
                 # A loud misconfiguration refusal, matching the GCRA arm's: an

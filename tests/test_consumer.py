@@ -44,7 +44,7 @@ from taskq.testing.clock import FakeClock
 from taskq.testing.jobs import make_job_row
 from taskq.testing.otel import setup_tracer
 from taskq.worker._consumer import consume_one_job
-from tests._ratelimit_pool_doubles import CHECKOUT_TIMEOUT_MESSAGE, RecordingCheckoutPool
+from tests._ratelimit_pool_doubles import RecordingCheckoutPool
 
 _NOW = datetime(2026, 1, 1, tzinfo=UTC)
 _WORKER_ID = new_uuid()
@@ -1926,7 +1926,9 @@ async def test_saturated_pool_bounds_the_pre_terminal_flush_and_the_write_keeps_
     assert pool.acquire_timeouts == [settings.dispatcher_command_timeout]
     [pool_error] = [e for e in logs if e.get("kind") == "progress_flush_pool_error"]
     assert pool_error["job_id"] == str(job.id)
-    assert pool_error["error"] == CHECKOUT_TIMEOUT_MESSAGE
+    assert pool_error["error_class"] == "TimeoutError"
+    assert pool_error["stage"] == "pool"
+    assert pool_error["error"] == "TimeoutError"
 
     # The flush lost nothing: the buffer still holds its unflushed delta, and
     # the terminal write sets the head absolutely, one seq past it.
@@ -1989,7 +1991,9 @@ async def test_saturated_pool_bounds_the_crash_flush_after_a_failed_terminal_wri
     )
     pool_errors = [e for e in logs if e.get("kind") == "progress_flush_pool_error"]
     assert [e["job_id"] for e in pool_errors] == [str(job.id), str(job.id)]
-    assert {e["error"] for e in pool_errors} == {CHECKOUT_TIMEOUT_MESSAGE}
+    assert {e["error_class"] for e in pool_errors} == {"TimeoutError"}
+    assert {e["stage"] for e in pool_errors} == {"pool"}
+    assert {e["error"] for e in pool_errors} == {"TimeoutError"}
     [buffer] = captured
     assert buffer.dirty is True, "the failed crash flush keeps the delta for the next tick"
 

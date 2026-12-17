@@ -622,6 +622,9 @@ async def test_saturated_real_pool_checkout_times_out_and_recovers(
 
         [pool_error] = [entry for entry in logs if entry["event"] == "progress-flush-pool-error"]
         assert pool_error["job_id"] == str(job_id)
+        assert pool_error["error_class"] == "TimeoutError"
+        assert pool_error["stage"] == "pool"
+        assert pool_error["error"] == "TimeoutError"
         assert buf.dirty is True
         assert buf.pending_seq_delta == 2
         assert buf.pending_state == {"step": 7}

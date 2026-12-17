@@ -47,6 +47,7 @@ from tests._ratelimit_store_gates import (
     assert_no_unretrieved_task_outcomes,
     expect_cancellation,
 )
+from tests._virtual_clock import run_virtual
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 
@@ -1646,28 +1647,38 @@ async def test_release_cancellation_keeps_tokens_spent_and_wakes_reservation_wai
     assert slot.job_id is None
 
 
-async def test_cancellation_cleanup_budget_does_not_multiply_per_handle(
+def test_cancellation_cleanup_budget_does_not_multiply_per_handle(
     shrink_cleanup_timeout: Callable[[float], None],
 ) -> None:
     """Multi-handle cleanup must share one bounded budget, not N * timeout."""
     budget = 0.05
     shrink_cleanup_timeout(budget)
-    reg = RateLimitRegistry()
-    order: list[str] = []
-    handles: list[AcquiredResource] = [_HangingHandle(f"hung-{i}", order) for i in range(6)]
 
-    with structlog.testing.capture_logs() as logs:
-        await reg.release_for_actor(handles)
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        reg = RateLimitRegistry()
+        order: list[str] = []
+        handles: list[AcquiredResource] = [_HangingHandle(f"hung-{i}", order) for i in range(6)]
 
-    failures = [event for event in logs if event["event"] == "ratelimit-rollback-failure"]
-    assert len(failures) == len(handles)
-    slices = [float(event["timeout_seconds"]) for event in failures]
-    assert all(slice_seconds >= 0.0 for slice_seconds in slices)
-    assert sum(slices) <= budget + 1e-9, (
-        "the per-handle timeout slices must draw on one shared deadline; "
-        f"got {slices} against a {budget}s envelope"
-    )
-    assert all(event["cleanup_budget_seconds"] == budget for event in failures)
+        started = loop.time()
+        with structlog.testing.capture_logs() as logs:
+            await reg.release_for_actor(handles)
+        elapsed = loop.time() - started
+
+        assert elapsed == pytest.approx(budget, abs=1e-6), (
+            f"multi-handle cleanup elapsed {elapsed}s against a {budget}s budget"
+        )
+        failures = [event for event in logs if event["event"] == "ratelimit-rollback-failure"]
+        assert len(failures) == len(handles)
+        slices = [float(event["timeout_seconds"]) for event in failures]
+        assert all(slice_seconds >= 0.0 for slice_seconds in slices)
+        assert sum(slices) == pytest.approx(budget, abs=1e-6), (
+            "the per-handle timeout slices must draw on one shared deadline; "
+            f"got {slices} against a {budget}s envelope"
+        )
+        assert all(event["cleanup_budget_seconds"] == budget for event in failures)
+
+    run_virtual(scenario)
 
 
 @pytest.mark.parametrize(
@@ -1726,54 +1737,65 @@ async def test_settlement_timeout_reports_its_share_of_the_cleanup_budget(
     assert timeouts[0]["cleanup_budget_seconds"] == budget
 
 
-async def test_settlement_and_rollback_share_one_cleanup_deadline(
+def test_settlement_and_rollback_share_one_cleanup_deadline(
     shrink_cleanup_timeout: Callable[[float], None],
 ) -> None:
     """A hung settlement and the rollback behind it share one deadline.
 
     An unshared design would hand the rollback its own fresh envelope
     after settlement spent its half, so the single hung handle's slice would
-    be the full budget. The shared carrier keeps that slice strictly below it.
+    be the full budget. The shared carrier keeps both the slice and total
+    elapsed virtual time equal to the one budget.
     """
     budget = 0.2
     shrink_cleanup_timeout(budget)
-    clock = FakeClock(_START)
-    reg = RateLimitRegistry()
-    hanging_refund = _HangingRefundBucket(
-        "hanging-refund", capacity=4.0, refill_per_second=1.0, backend="memory"
-    )
-    hung = _HungInFlightBucket("hung", capacity=4.0, refill_per_second=0.0)
-    reg.register(hanging_refund)
-    reg.register(hung)
 
-    with structlog.testing.capture_logs() as logs:
-        acquire_task = asyncio.create_task(
-            reg.acquire_for_actor(
-                rate_limits=["hanging-refund", "hung"],
-                reservations=[],
-                job_id=new_uuid(),
-                worker_id=new_uuid(),
-                clock=clock,
-            )
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        clock = FakeClock(_START)
+        reg = RateLimitRegistry()
+        hanging_refund = _HangingRefundBucket(
+            "hanging-refund", capacity=4.0, refill_per_second=1.0, backend="memory"
         )
-        await asyncio.wait_for(hung.acquire_started.wait(), timeout=5.0)
-        acquire_task.cancel("composition cancel")
-        await asyncio.sleep(0)
-        await expect_cancellation(acquire_task, reason="composition cancel")
+        hung = _HungInFlightBucket("hung", capacity=4.0, refill_per_second=0.0)
+        reg.register(hanging_refund)
+        reg.register(hung)
 
-    timeouts = [event for event in logs if event["event"] == "ratelimit-cancel-inflight-timeout"]
-    assert len(timeouts) == 1
-    assert timeouts[0]["timeout_seconds"] == pytest.approx(budget / 2, abs=0.01), timeouts[0]
-    assert timeouts[0]["cleanup_budget_seconds"] == budget
+        with structlog.testing.capture_logs() as logs:
+            acquire_task = asyncio.create_task(
+                reg.acquire_for_actor(
+                    rate_limits=["hanging-refund", "hung"],
+                    reservations=[],
+                    job_id=new_uuid(),
+                    worker_id=new_uuid(),
+                    clock=clock,
+                )
+            )
+            await asyncio.wait_for(hung.acquire_started.wait(), timeout=5.0)
+            started = loop.time()
+            acquire_task.cancel("composition cancel")
+            await asyncio.sleep(0)
+            await expect_cancellation(acquire_task, reason="composition cancel")
+            elapsed = loop.time() - started
 
-    failures = [event for event in logs if event["event"] == "ratelimit-rollback-failure"]
-    assert len(failures) == 1
-    assert failures[0]["handle_name"] == "hanging-refund"
-    assert failures[0]["error_class"] == "TimeoutError"
-    # The logged slice is the shared-deadline contract: a rollback handed a
-    # fresh envelope would report the full budget, not what settlement left.
-    assert 0.0 <= failures[0]["timeout_seconds"] <= budget / 2 + 0.01, failures[0]
-    assert failures[0]["cleanup_budget_seconds"] == budget
+        assert elapsed == pytest.approx(budget, abs=1e-6), (
+            f"settlement + rollback elapsed {elapsed}s against a {budget}s shared budget"
+        )
+        timeouts = [
+            event for event in logs if event["event"] == "ratelimit-cancel-inflight-timeout"
+        ]
+        assert len(timeouts) == 1
+        assert timeouts[0]["timeout_seconds"] == pytest.approx(budget / 2, abs=1e-6), timeouts[0]
+        assert timeouts[0]["cleanup_budget_seconds"] == budget
+
+        failures = [event for event in logs if event["event"] == "ratelimit-rollback-failure"]
+        assert len(failures) == 1
+        assert failures[0]["handle_name"] == "hanging-refund"
+        assert failures[0]["error_class"] == "TimeoutError"
+        assert failures[0]["timeout_seconds"] == pytest.approx(budget / 2, abs=1e-6), failures[0]
+        assert failures[0]["cleanup_budget_seconds"] == budget
+
+    run_virtual(scenario)
 
 
 async def test_unknown_handle_release_failure_does_not_fabricate_postgres_backend(

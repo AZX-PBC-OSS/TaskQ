@@ -11,18 +11,14 @@ import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
-CHECKOUT_TIMEOUT_MESSAGE = "could not acquire a pool connection in time"
-"""The message both lapsed-checkout doubles raise, so a test can assert that
-an operator's log record carried the checkout's cause without pinning prose
-of its own."""
-
 
 class StarvableCheckoutPool:
     """A pool with no free connection whose checkout honours its budget.
 
     Mirrors asyncpg's own contract: ``acquire(timeout=None)`` never resolves
-    under starvation, and a set timeout raises ``TimeoutError`` once the budget
-    lapses. Callers use ``run_virtual`` so the timer consumes no wall-clock time.
+    under starvation, and a set timeout raises bare ``TimeoutError()`` once
+    the budget lapses. Callers use ``run_virtual`` so the timer consumes no
+    wall-clock time.
     """
 
     def __init__(self) -> None:
@@ -34,7 +30,7 @@ class StarvableCheckoutPool:
         if timeout is None:
             await asyncio.Event().wait()  # never resolves: the unbounded hang
         await asyncio.sleep(timeout)
-        raise TimeoutError(CHECKOUT_TIMEOUT_MESSAGE)
+        raise TimeoutError()
         yield  # pragma: no cover - unreachable, keeps the generator a generator
 
 
@@ -43,10 +39,33 @@ class CheckoutTimeout:
     bounded wait expires."""
 
     async def __aenter__(self) -> object:
-        raise TimeoutError(CHECKOUT_TIMEOUT_MESSAGE)
+        raise TimeoutError()
 
     async def __aexit__(self, *exc: object) -> None:
         return None
+
+
+class ReleaseTimeoutPool:
+    """Awaitable pool double whose ``release(conn, timeout=...)`` times out.
+
+    Models asyncpg's awaitable ``Pool.acquire(timeout=...)`` paired with a
+    post-commit ``Pool.release(conn, timeout=...)`` whose reset times out
+    against a stalled connection.
+    """
+
+    def __init__(self, conn: object) -> None:
+        self._conn = conn
+        self.acquire_timeouts: list[float | None] = []
+        self.release_timeouts: list[float | None] = []
+
+    async def acquire(self, *, timeout: float | None = None) -> object:  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature, the driver contract this double models.
+        self.acquire_timeouts.append(timeout)
+        return self._conn
+
+    async def release(self, conn: object, *, timeout: float | None = None) -> None:  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.release's signature, the driver contract this double models.
+        assert conn is self._conn
+        self.release_timeouts.append(timeout)
+        raise TimeoutError()
 
 
 class RecordingCheckout:

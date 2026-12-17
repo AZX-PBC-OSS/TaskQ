@@ -96,6 +96,9 @@ from taskq._validation import CURRENT_PAYLOAD_SCHEMA_VER
 from taskq.backend._sweeps import (  # pyright: ignore[reportPrivateUsage]  # Why: the eviction drain and the fleet sweep must agree exactly on which rows still hold consumed quota, one predicate, no second hand-maintained copy.
     _no_consumed_quota_sql,
 )
+from taskq.connections import (
+    _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the shared bounded pool checkout; a local copy would drift from the release discipline.
+)
 from taskq.constants import (
     _KEYED_KEY_RE,  # pyright: ignore[reportPrivateUsage]
     _MAX_KEYED_KEY_LEN,  # pyright: ignore[reportPrivateUsage]
@@ -528,7 +531,7 @@ class _CleanupBudget:
     def start_or_get(self) -> float:
         """Return the deadline, starting it lazily on the first call."""
         if self.deadline is None:
-            self.deadline = monotonic() + self.budget
+            self.deadline = asyncio.get_running_loop().time() + self.budget
         return self.deadline
 
 
@@ -605,6 +608,7 @@ async def _release_handles_bounded(
     runs after each successful release (the reservation release-wake hook).
     """
     cancellation: asyncio.CancelledError | None = None
+    loop = asyncio.get_running_loop()
     deadline = budget.start_or_get()
     acquired_count = len(acquired)
     remaining_steps = acquired_count
@@ -613,7 +617,7 @@ async def _release_handles_bounded(
         # still gets its one attempt (asyncio.timeout(0.0) expires on the
         # first suspension, a release that never suspends completes), and
         # the failure line reports the 0.0 slice honestly.
-        step_timeout = max(0.0, (deadline - monotonic()) / remaining_steps)
+        step_timeout = max(0.0, (deadline - loop.time()) / remaining_steps)
         release_task = asyncio.ensure_future(_release_once_bounded(handle, step_timeout))
         while True:
             # Why wait() and not shield(): wait never propagates the release
@@ -705,10 +709,11 @@ async def _settle_cancelled_acquire[T](
     Rate-limit denials are not filtered here: they settle as decisions and
     :func:`_allowed_rate_limit_handle` drops the denied ones.
     """
-    started_at = monotonic()
+    loop = asyncio.get_running_loop()
+    started_at = loop.time()
     settlement_cap = budget.budget if not acquired else budget.budget / 2
     # ``bound`` is derived first (not as ``deadline - started_at``) so the
-    # common case — the cap binding on a freshly started envelope — is the
+    # common case, the cap binding on a freshly started envelope, is the
     # exact cap float rather than a subtraction that can round a hair past
     # it and misreport the bound the wait actually ran under. The 0.0 floor
     # mirrors the release loop's: an already-spent envelope reports that,
@@ -716,7 +721,7 @@ async def _settle_cancelled_acquire[T](
     bound = max(0.0, min(settlement_cap, budget.start_or_get() - started_at))
     deadline = started_at + bound
     while not task.done():
-        remaining = deadline - monotonic()
+        remaining = deadline - loop.time()
         if remaining <= 0:
             break
         try:
@@ -4012,10 +4017,11 @@ async def _upsert_rate_limit_bucket_row(
      published but never acquired is still reclaimable after the horizon
     , the acquire path's own stamps take over from the first acquire.
 
-    *acquire_timeout* bounds the pool checkout, so a saturated pool
-    surfaces as ``TimeoutError`` to the existing caller policy (the keyed
-    path warns and continues, startup sync applies
-    ``rate_limit_sync_failure_policy``) instead of parking it.
+    *acquire_timeout* bounds both the pool checkout and the statement wait,
+    so a saturated pool or lock-waited publish surfaces as ``TimeoutError``
+    to the existing caller policy (the keyed path warns and continues,
+    startup sync applies ``rate_limit_sync_failure_policy``) instead of
+    parking it.
     """
     require_schema(schema)
 
@@ -4024,7 +4030,12 @@ async def _upsert_rate_limit_bucket_row(
         f"VALUES ($1, $2, '{{}}'::jsonb, clock_timestamp(), $3, clock_timestamp()) "
         f"ON CONFLICT (bucket_name) DO NOTHING"
     )
-    async with pool.acquire(timeout=acquire_timeout) as conn:
+    async with (
+        asyncio.timeout(acquire_timeout),
+        _bounded_checkout(
+            pool, "upsert_rate_limit_bucket_row", acquire_timeout=acquire_timeout
+        ) as conn,
+    ):
         await conn.execute(upsert_sql, name, kind, keyed)
 
 

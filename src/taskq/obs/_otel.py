@@ -2453,24 +2453,24 @@ def record_progress_flush_failure(stage: str, error_type: str, count: int = 1) -
         job in that batch lost this tick's flush (their buffers stay
         dirty for the next one).
     ``'pool'``
-        a PostgreSQL connection could not be obtained: the loop-level
-        pool getter failed, a single-row flush's checkout failed or
-        exhausted (including its ``TimeoutError``), or a tick batch's
-        checkout did.
+        a PostgreSQL connection could not be obtained outside tick expiry:
+        the loop-level pool getter failed, a single-row flush's checkout
+        failed or timed out, or a tick batch's checkout failed before the
+        tick deadline.
     ``'tick'``
-        the whole flush tick exceeded its deadline, leaving every buffer
-        it had not yet flushed dirty for the next tick.
+        the whole flush tick exceeded its deadline, leaving every
+        remaining unrecorded dirty job in the tick for the next tick.
     ``'workflow_node'``
         a workflow node's ``ProgressEmitter`` flush or close wait/drain
         failed, losing that node's buffered progress.
 
-    One increment is one lost flush attempt, so a failure that loses a
-    whole unit at once (a tick batch's failed checkout loses every job in
-    the batch) passes ``count`` at that size: N lost flushes record N,
-    not 1. The ``tick`` stage is the exception, one increment per
-    timed-out tick, because the tick itself is the incident there.
+    Every stage uses one strictly summable unit: one lost job flush
+    attempt. A failure that loses a batch or cancels a tick passes
+    ``count`` for the remaining affected jobs not already flushed or
+    recorded under another stage, so N lost flushes record N with no
+    double-counting across stages.
     ``error_type`` is the exception class name (``'TimeoutError'`` for
-    the ``tick`` stage, which has no exception of its own).
+    the ``tick`` stage).
     Respects ``_otel_enabled``, no-op when False.
     """
     if not _otel_enabled:
@@ -2478,9 +2478,9 @@ def record_progress_flush_failure(stage: str, error_type: str, count: int = 1) -
     _lazy_counter(
         "taskq.progress.flush_failures",
         description=(
-            "Progress flush failures, by stage; each counted unit is one "
-            "lost flush attempt, except the tick stage which counts "
-            "timed-out flush ticks. Attributes: stage "
+            "Progress flush failures, by stage; every stage counts lost "
+            "job flush attempts so totals are summable across stages. "
+            "Attributes: stage "
             "('per_job' | 'batch' | 'pool' | 'tick' | 'workflow_node'), error_type "
             "(exception class name)."
         ),

@@ -32,7 +32,8 @@ from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.token_bucket import TokenBucket
 from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
-from tests._ratelimit_pool_doubles import RecordingCheckoutPool
+from tests._ratelimit_pool_doubles import RecordingCheckoutPool, ReleaseTimeoutPool
+from tests._virtual_clock import run_virtual
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 
@@ -588,6 +589,100 @@ async def test_keyed_publish_bounds_its_checkout_and_warns_without_failing_admis
     assert reg._keyed_rate_limit_row_schemas == {name: "taskq"}, (  # pyright: ignore[reportPrivateUsage]  # Why: the capture is the reclaim-drain contract under test
         "the reclaim capture rides the resolution, not the publish's outcome"
     )
+
+
+def test_keyed_publish_statement_stall_times_out_and_proceeds_to_acquire() -> None:
+    """A stalled metadata ``INSERT ... ON CONFLICT DO NOTHING`` times out at the
+    configured budget, logs ``keyed-rate-limit-bucket-publish-failed``, and still
+    acquires the keyed limiter."""
+
+    class _StallingPublishConn:
+        async def execute(self, *_args: object) -> str:
+            await asyncio.Event().wait()
+            return "INSERT 0 0"  # pragma: no cover  # Why: intentionally stalls until timeout.
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        reg = RateLimitRegistry()
+        ref = KeyedRateLimitRef.typed(
+            _DefaultPayload,
+            base_name="stalled-publish",
+            key_fn=_default_key_fn,
+            capacity=10.0,
+            refill_per_second=1.0,
+            backend="memory",
+        )
+        settings = _hardening_settings()
+        settings.dispatcher_command_timeout = 0.25
+        pool = RecordingCheckoutPool(_StallingPublishConn())
+        clock = FakeClock(_START)
+        started = loop.time()
+
+        with structlog.testing.capture_logs() as captured:
+            acquired = await reg.acquire_for_actor(
+                rate_limits=[ref],
+                reservations=[],
+                job_id=new_uuid(),
+                worker_id=new_uuid(),
+                payload=_DefaultPayload(tenant_id="acme"),
+                settings=settings,
+                pg_pool=pool,  # type: ignore[arg-type]  # Why: duck-typed pool stub
+                clock=clock,
+            )
+
+        assert loop.time() - started == pytest.approx(0.25, abs=1e-6)
+        name = "stalled-publish:acme"
+        assert [handle.name for handle in acquired] == [name]
+        assert reg.has_rate_limit(name)
+        assert (await reg.peek(name, clock=clock)).tokens_remaining == 9.0
+        assert pool.acquire_timeouts == [0.25]
+        warnings = [
+            e for e in captured if e.get("event") == "keyed-rate-limit-bucket-publish-failed"
+        ]
+        assert len(warnings) == 1
+        assert warnings[0]["bucket_name"] == name
+        assert reg._keyed_rate_limit_row_schemas == {name: "taskq"}  # pyright: ignore[reportPrivateUsage]  # Why: the capture is the reclaim-drain contract under test
+
+    run_virtual(scenario)
+
+
+async def test_keyed_publish_release_timeout_logs_pool_release_failed_without_publish_failure() -> (
+    None
+):
+    """A post-commit release timeout during metadata publish logs ``pool-release-failed``
+    and does not turn a committed publish into a publish failure."""
+    reg = RateLimitRegistry()
+    ref = KeyedRateLimitRef.typed(
+        _DefaultPayload,
+        base_name="release-timeout-publish",
+        key_fn=_default_key_fn,
+        capacity=10.0,
+        refill_per_second=1.0,
+        backend="memory",
+    )
+    settings = _hardening_settings()
+    settings.dispatcher_command_timeout = 1.25
+    pool = ReleaseTimeoutPool(_PublishConn())
+    clock = FakeClock(_START)
+
+    with structlog.testing.capture_logs() as captured:
+        acquired = await reg.acquire_for_actor(
+            rate_limits=[ref],
+            reservations=[],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            payload=_DefaultPayload(tenant_id="acme"),
+            settings=settings,
+            pg_pool=pool,  # type: ignore[arg-type]  # Why: awaitable pool double modeling asyncpg's acquire/release contract.
+            clock=clock,
+        )
+
+    assert [handle.name for handle in acquired] == ["release-timeout-publish:acme"]
+    assert pool.acquire_timeouts == [1.25]
+    release_warnings = [e for e in captured if e.get("event") == "pool-release-failed"]
+    assert len(release_warnings) == 1
+    assert release_warnings[0]["operation"] == "upsert_rate_limit_bucket_row"
+    assert not [e for e in captured if e.get("event") == "keyed-rate-limit-bucket-publish-failed"]
 
 
 async def test_keyed_publish_on_first_pool_bearing_reuse_bounds_its_checkout() -> None:

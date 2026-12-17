@@ -33,6 +33,10 @@ class StallingCheckoutPool:
         await asyncio.Event().wait()
         return []  # pragma: no cover  # Why: the statement never returns.
 
+    async def fetchrow(self, *_args: object) -> dict[str, object] | None:
+        await asyncio.Event().wait()
+        return None  # pragma: no cover  # Why: the statement never returns.
+
 
 class StallingCheckout:
     def __init__(self, pool: StallingCheckoutPool) -> None:

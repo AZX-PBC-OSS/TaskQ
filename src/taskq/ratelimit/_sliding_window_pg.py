@@ -25,6 +25,9 @@ from taskq._advisory import (
     acquire_advisory_xact_lock_bounded,
 )
 from taskq.backend._records import jsonb_to_dict
+from taskq.connections import (
+    _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the shared bounded pool checkout; a local copy would drift from the release discipline.
+)
 from taskq.exceptions import RateLimitBucketKindConflictError, RateLimitStoreCorrupt
 from taskq.ratelimit._decision_log import log_decision
 from taskq.ratelimit._dependency_guards import _require_pg
@@ -431,7 +434,12 @@ async def _acquire_pg_log(
     # the honest earliest re-check is after another full one.
     lock_key = f"taskq:{schema}:sw:{self._name}"
 
-    async with pg_pool.acquire(timeout=acquire_timeout) as conn, conn.transaction():
+    async with (
+        _bounded_checkout(
+            pg_pool, "sliding_window_log_acquire", acquire_timeout=acquire_timeout
+        ) as conn,
+        conn.transaction(),
+    ):
         if not await acquire_advisory_xact_lock_bounded(conn, lock_key, timeout_ms=lock_timeout_ms):
             logger.warning(
                 "ratelimit-lock-timeout",
@@ -624,7 +632,9 @@ async def _acquire_pg_gcra(
         # connection, where asyncpg is guaranteed present.
         from asyncpg.exceptions import LockNotAvailableError
 
-        async with pg_pool.acquire(timeout=acquire_timeout) as conn:
+        async with _bounded_checkout(
+            pg_pool, "sliding_window_gcra_acquire", acquire_timeout=acquire_timeout
+        ) as conn:
             try:
                 async with conn.transaction():
                     await conn.execute(_LOCK_TIMEOUT_SET_SQL, f"{round(lock_timeout_ms)}ms")
@@ -661,7 +671,9 @@ async def _acquire_pg_gcra(
         # lock_timeout_ms <= 0: the indefinite mode, the GUC
         # convention's opt-out. One autocommit statement; the conflict
         # arm's row lock waits as long as the holder holds.
-        async with pg_pool.acquire(timeout=acquire_timeout) as conn:
+        async with _bounded_checkout(
+            pg_pool, "sliding_window_gcra_acquire", acquire_timeout=acquire_timeout
+        ) as conn:
             row = await _fused_acquire(conn)
 
     if row is not None:
@@ -692,7 +704,9 @@ async def _acquire_pg_gcra(
         # the loud misconfiguration error the pre-fused SELECT raised.
         allowed = False
         remaining_estimate = 0.0
-        async with pg_pool.acquire(timeout=acquire_timeout) as conn:
+        async with _bounded_checkout(
+            pg_pool, "sliding_window_gcra_deny_read", acquire_timeout=acquire_timeout
+        ) as conn:
             deny_row = await conn.fetchrow(deny_read_sql, self._name)
         if deny_row is not None and deny_row["kind"] != "gcra":
             raise RateLimitBucketKindConflictError(

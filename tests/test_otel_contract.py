@@ -924,6 +924,38 @@ async def test_progress_flush_failures_carry_the_stage_split(
     assert points[0].attributes == {"stage": expected_stage, "error_type": expected_error_type}
 
 
+def test_progress_flush_statement_timeout_records_per_job_stage(
+    meter_reader: Any,
+) -> None:
+    """A stalled ``fetchrow`` bounded by ``acquire_timeout`` records ``stage="per_job"``."""
+    from taskq.progress._buffer import _ProgressBuffer  # pyright: ignore[reportPrivateUsage]
+    from taskq.progress._flush import _flush_buffer  # pyright: ignore[reportPrivateUsage]
+    from tests._progress_pool_doubles import StallingCheckoutPool
+    from tests._virtual_clock import run_virtual
+
+    async def scenario() -> None:
+        job_id, worker_id = new_uuid(), new_uuid()
+        buffer = _ProgressBuffer(job_id=job_id, base_seq=0, attempt=1)
+        buffer.pending_seq_delta = 1
+        buffer.dirty = True
+        pool = StallingCheckoutPool(stall="statement")
+        await _flush_buffer(
+            pool,  # pyright: ignore[reportArgumentType]  # Why: only acquire/fetchrow are reached on the stalled-statement path.
+            "taskq",
+            job_id,
+            worker_id,
+            buffer,
+            {job_id: buffer},
+            acquire_timeout=1.5,
+        )
+
+    run_virtual(scenario)
+
+    [point] = counter_data_points(meter_reader, "taskq.progress.flush_failures")
+    assert point.attributes == {"stage": "per_job", "error_type": "TimeoutError"}
+    assert point.value == 1
+
+
 async def test_flush_tick_pool_failures_log_once_per_batch_and_count_every_lost_flush(
     meter_reader: Any,
 ) -> None:
@@ -1019,6 +1051,89 @@ def test_progress_flush_tick_timeout_carries_the_tick_stage(meter_reader: Any) -
     [point] = counter_data_points(meter_reader, "taskq.progress.flush_failures")
     assert point.attributes == {"stage": "tick", "error_type": "TimeoutError"}
     assert point.value == 1
+
+
+def test_progress_flush_tick_timeout_counts_only_unrecorded_unflushed_jobs(
+    meter_reader: Any,
+) -> None:
+    """``stage="tick"`` counts remaining unrecorded dirty jobs with zero double-counting.
+
+    When batch 0 already failed at ``stage="pool"`` (32 jobs) and batch 1 then
+    stalls until the tick deadline (32 jobs), the counter records 32 under
+    ``stage="pool"`` and 32 under ``stage="tick"``, summing to the exact 64
+    lost job flush attempts, while ``progress-flush-tick-timeout`` logs both
+    ``dirty_jobs=64`` and ``unflushed_jobs=32``.
+    """
+    from collections.abc import AsyncGenerator
+    from contextlib import asynccontextmanager
+
+    from taskq.progress._buffer import _ProgressBuffer  # pyright: ignore[reportPrivateUsage]
+    from taskq.progress._flush import (  # pyright: ignore[reportPrivateUsage]
+        _FLUSH_BATCH_ROWS,
+        progress_flush_loop,
+    )
+    from tests._virtual_clock import run_virtual
+
+    total_jobs = 2 * _FLUSH_BATCH_ROWS
+    coalesce_interval = 0.5
+    acquire_timeout = 1.0
+
+    class _FailFirstThenStallPool:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        @asynccontextmanager
+        async def acquire(self, *, timeout: float | None = None) -> AsyncGenerator[Any, None]:  # noqa: ASYNC109  # Why: mirrors asyncpg.Pool.acquire's signature.
+            del timeout
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("transient pool checkout failure")
+            yield self
+
+        async def fetch(self, *_args: object) -> list[dict[str, object]]:
+            await asyncio.Event().wait()
+            return []  # pragma: no cover  # Why: this batch intentionally stalls.
+
+    async def scenario() -> None:
+        loop = asyncio.get_running_loop()
+        buffers: dict[UUID, _ProgressBuffer] = {}
+        for _ in range(total_jobs):
+            job_id = new_uuid()
+            buf = _ProgressBuffer(job_id=job_id, base_seq=0, attempt=1)
+            buf.pending_seq_delta = 1
+            buf.dirty = True
+            buffers[job_id] = buf
+        shutdown = asyncio.Event()
+        loop.call_later(coalesce_interval + 0.05, shutdown.set)
+        pool = _FailFirstThenStallPool()
+
+        with structlog.testing.capture_logs() as logs:
+            await progress_flush_loop(
+                lambda: pool,  # pyright: ignore[reportArgumentType]  # Why: only acquire/fetch are reached on this path.
+                "taskq",
+                new_uuid(),
+                buffers,
+                coalesce_interval,
+                shutdown,
+                acquire_timeout=acquire_timeout,
+            )
+
+        [timeout_log] = [e for e in logs if e.get("event") == "progress-flush-tick-timeout"]
+        assert timeout_log["dirty_jobs"] == total_jobs
+        assert timeout_log["unflushed_jobs"] == _FLUSH_BATCH_ROWS
+
+    run_virtual(scenario)
+
+    points: dict[tuple[object, object], float] = {}
+    for point in counter_data_points(meter_reader, "taskq.progress.flush_failures"):
+        attrs = point.attributes
+        assert attrs is not None
+        points[(attrs["stage"], attrs["error_type"])] = point.value
+    assert points == {
+        ("pool", "RuntimeError"): _FLUSH_BATCH_ROWS,
+        ("tick", "TimeoutError"): _FLUSH_BATCH_ROWS,
+    }
+    assert sum(points.values()) == total_jobs
 
 
 # ── Label pins: the remaining unasserted emit sites ──────────────────────

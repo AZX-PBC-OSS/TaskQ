@@ -53,6 +53,7 @@ import structlog.testing
 
 from taskq._ids import new_base62, new_uuid
 from taskq.connections import (
+    _POOL_RELEASE_RESET_TIMEOUT_SECS,  # pyright: ignore[reportPrivateUsage]  # Why: asserts the exact driver release timeout contract forwarded by _bounded_checkout.
     ADMISSION_LOCK_BUDGET_FIELDS,
     lock_budget_command_timeout_secs,
     lock_budget_pairs,
@@ -74,6 +75,7 @@ from taskq.worker.deps import open_worker_deps
 from tests._ratelimit_pool_doubles import (
     LyingRedisClient,
     RecordingCheckoutPool,
+    ReleaseTimeoutPool,
     StarvableCheckoutPool,
 )
 from tests._virtual_clock import run_virtual
@@ -714,6 +716,45 @@ class TestSlidingWindowPoolCheckoutIsBounded:
         )
         assert denied.allowed is False
         assert denied_pool.acquire_timeouts == [budget, budget]
+
+    @pytest.mark.parametrize("style", ["log", "gcra"])
+    async def test_post_commit_release_timeout_preserves_committed_decision(
+        self, style: str
+    ) -> None:
+        """A post-commit release timeout logs ``pool-release-failed`` and returns the grant."""
+        budget = _fake_settings().dispatcher_command_timeout
+        pool = ReleaseTimeoutPool(_GrantConn())
+        window = timedelta(seconds=60)
+
+        with structlog.testing.capture_logs() as logs:
+            if style == "log":
+                sw = SlidingWindow(
+                    name="release_timeout_log",
+                    limit=5,
+                    window=window,
+                    backend="postgres",
+                    style="log",
+                )
+                decision = await _acquire_pg_log(sw, pool, _fake_settings(), new_uuid())  # type: ignore[arg-type]  # Why: awaitable pool double modeling asyncpg's acquire/release contract.
+                expected_op = "sliding_window_log_acquire"
+            else:
+                sw = SlidingWindow(
+                    name="release_timeout_gcra",
+                    limit=5,
+                    window=window,
+                    backend="postgres",
+                    style="gcra",
+                )
+                decision = await _acquire_pg_gcra(sw, pool, _fake_settings())  # type: ignore[arg-type]  # Why: awaitable pool double modeling asyncpg's acquire/release contract.
+                expected_op = "sliding_window_gcra_acquire"
+
+        assert decision.allowed is True
+        assert decision.backend == "postgres"
+        assert pool.acquire_timeouts == [budget]
+        assert pool.release_timeouts == [_POOL_RELEASE_RESET_TIMEOUT_SECS]
+        [warning] = [entry for entry in logs if entry.get("event") == "pool-release-failed"]
+        assert warning["kind"] == "pool_release_failed"
+        assert warning["operation"] == expected_op
 
     @pytest.mark.parametrize("style", ["log", "gcra"])
     def test_starved_pool_checkout_is_bounded(self, style: str) -> None:

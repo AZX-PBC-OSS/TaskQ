@@ -17,7 +17,11 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import pytest
+import structlog.testing
 
+from taskq.connections import (
+    _POOL_RELEASE_RESET_TIMEOUT_SECS,  # pyright: ignore[reportPrivateUsage]  # Why: asserts the exact driver release timeout contract forwarded by _bounded_checkout.
+)
 from taskq.constants import DEFAULT_DISPATCHER_COMMAND_TIMEOUT
 from taskq.exceptions import RateLimitDependencyUnavailable
 from taskq.ratelimit import TokenBucket
@@ -27,7 +31,11 @@ from taskq.ratelimit.decision import RateLimitDecision
 from taskq.ratelimit.token_bucket import DEFAULT_TOKEN_BUCKET_LOCK_TIMEOUT_MS
 from taskq.settings import WorkerSettings
 from taskq.testing.clock import FakeClock
-from tests._ratelimit_pool_doubles import LyingRedisClient, StarvableCheckoutPool
+from tests._ratelimit_pool_doubles import (
+    LyingRedisClient,
+    ReleaseTimeoutPool,
+    StarvableCheckoutPool,
+)
 from tests._virtual_clock import run_virtual
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
@@ -458,6 +466,44 @@ async def test_postgres_acquire_bounds_every_pool_checkout() -> None:
 
     assert decision.allowed is False, "a write we never observed is never an admission"
     assert pool.acquire_timeouts == [2.5, 2.5]
+
+
+async def test_postgres_acquire_returns_committed_decision_when_pool_release_times_out() -> None:
+    """A post-commit release reset timeout logs ``pool-release-failed`` and keeps the decision."""
+
+    class _Tx:
+        async def __aenter__(self) -> None:
+            return None
+
+        async def __aexit__(self, *exc: object) -> None:
+            return None
+
+    class _GrantConn:
+        def transaction(self) -> _Tx:
+            return _Tx()
+
+        async def execute(self, *_args: object) -> str:
+            return "SET"
+
+        async def fetchrow(self, *_args: object) -> dict[str, object]:
+            return {"tokens_after": 9.0, "granted": True, "last_used_at": _START}
+
+    settings = _FakeSettings()
+    settings.dispatcher_command_timeout = 2.5
+    pool = ReleaseTimeoutPool(_GrantConn())
+    tb = _pg_bucket(name="pg-release-timeout")
+
+    with structlog.testing.capture_logs() as logs:
+        decision = await tb.acquire(pg_pool=pool, settings=settings)  # type: ignore[arg-type]  # Why: awaitable pool double modeling asyncpg's acquire/release contract.
+
+    assert decision.allowed is True
+    assert decision.backend == "postgres"
+    assert decision.remaining == 9.0
+    assert pool.acquire_timeouts == [2.5]
+    assert pool.release_timeouts == [_POOL_RELEASE_RESET_TIMEOUT_SECS]
+    [warning] = [entry for entry in logs if entry.get("event") == "pool-release-failed"]
+    assert warning["kind"] == "pool_release_failed"
+    assert warning["operation"] == "token_bucket_acquire"
 
 
 def test_postgres_acquire_starved_pool_checkout_is_bounded() -> None:

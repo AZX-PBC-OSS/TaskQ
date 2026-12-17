@@ -1189,7 +1189,7 @@ async def test_keyed_reservation_heal_pool_timeout_propagates() -> None:
     )
     pool = _DenyThenTimeoutPool()
 
-    with pytest.raises(TimeoutError, match="could not acquire a pool connection"):
+    with pytest.raises(TimeoutError):
         await reg.acquire_for_actor(
             rate_limits=[],
             reservations=[ref],
