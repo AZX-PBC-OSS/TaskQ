@@ -5,12 +5,14 @@ The machinery's own database work and the author's body both raise
 ladder, while an expired machinery checkout or statement records ``crashed``
 and re-pends the node with the ladder untouched
 (:func:`taskq.workflows.api._runner_ladder.is_infra_fault`). The runner's
-body boundary must not read the class of an exception the body raised (a body
-could forge a reclaim), so the helpers below attach the information where it
-is known: they mark the machinery's own work as
-:class:`MachineryTimeoutError`, the body boundaries re-raise that marker
-unclassified, and the original ``TimeoutError`` stays the marker's cause and
-is what the reclaim records (:func:`recorded_fault`).
+body boundary does not classify arbitrary ``TimeoutError`` instances raised by
+the body; instead, the helpers below mark the machinery's own work as :class:`MachineryTimeoutError`. The body boundaries re-raise an
+unwrapped or ``BaseExceptionGroup``-embedded :class:`MachineryTimeoutError` to
+the outer machinery boundary, while an author exception that catches and wraps
+a machinery expiry via ``__cause__`` remains a body failure and spends the
+retry ladder. The reclaim path persists the underlying public exception class
+(such as ``TimeoutError``) while keeping the marker's operation description
+(:func:`recorded_fault`).
 
 Each helper marks the width its seat allows: one database call
 (:func:`machinery_statement`, for a block that also runs author code), a
@@ -32,6 +34,7 @@ import asyncpg
 
 from taskq.backend._protocol import ConnLike
 from taskq.connections import CheckoutPool
+from taskq.obs import safe_str
 
 __all__ = [
     "MachineryTimeoutError",
@@ -46,12 +49,16 @@ __all__ = [
 class MachineryTimeoutError(TimeoutError):
     """A machinery checkout or statement ran out of its bound.
 
-    Raised only by the machinery, never by author code. The body boundaries
-    re-raise it to the machinery boundary, which reclaims the attempt
-    (``crashed`` on the ledger, the ladder unspent) instead of spending an
-    author retry on a saturated pool or a stalled database. The message names
-    the seat that ran out of time, so an escape that reaches the driver's log
-    says which helper lost its bound."""
+    Raised by the workflow machinery's timeout helpers. The body boundaries
+    re-raise an unwrapped or ``BaseExceptionGroup``-embedded marker to the
+    machinery boundary, which reclaims the attempt (``crashed`` on the ledger,
+    the ladder unspent) instead of spending an author retry on a saturated pool
+    or a stalled database. Because this class inherits from ``TimeoutError``, an
+    author ``except TimeoutError`` around a context helper can catch it; if the
+    author re-raises a different exception chaining it via ``__cause__``, the
+    body boundary treats that as an author failure rather than a reclaim. The
+    message names the seat that ran out of time, so both logs and persisted
+    reclaim records identify which helper lost its bound."""
 
 
 async def machinery_statement[T](statement: Awaitable[T], *, operation: str) -> T:
@@ -169,15 +176,38 @@ async def machinery_region(
         raise MachineryTimeoutError(f"the {operation} statement expired") from exc
 
 
-def recorded_fault(exc: Exception) -> Exception:
-    """The failure a machinery reclaim records for *exc*.
+def recorded_fault(exc: Exception) -> tuple[str, str]:
+    """Return ``(error_class, error_message)`` to persist for *exc*.
 
-    The record names the original ``TimeoutError`` (the class and message the
-    operator greps for), not this module's plumbing; a marker may wrap another
-    when a helper restates the message, so the unwrap walks the chain. Every
-    other fault records itself."""
-    cause = exc.__cause__
-    while isinstance(exc, MachineryTimeoutError) and isinstance(cause, Exception):
-        exc = cause
-        cause = exc.__cause__
-    return exc
+    For a :class:`MachineryTimeoutError`, unwraps the marker chain to the
+    underlying public exception class (such as ``TimeoutError``, never this
+    module's internal marker class) while retaining the innermost marker's
+    operation description. When the inner exception carries its own message
+    (such as driver detail or ``_pool_target``'s remedy diagnosis), both are
+    preserved; when the inner exception is message-less (as with bare
+    ``TimeoutError()`` from ``asyncio.wait_for`` or asyncpg), the marker's
+    operation description is persisted instead of an empty string. Every other
+    exception records its own class name and :func:`taskq.obs.safe_str`
+    message."""
+    marker_message: str | None = None
+    current: Exception = exc
+    while isinstance(current, MachineryTimeoutError):
+        marker_text = safe_str(current).strip()
+        if marker_text:
+            marker_message = marker_text
+        cause = current.__cause__
+        if not isinstance(cause, Exception):
+            break
+        current = cause
+
+    error_class = (
+        "TimeoutError" if isinstance(current, MachineryTimeoutError) else type(current).__name__
+    )
+    inner_message = safe_str(current)
+    if marker_message is None:
+        return error_class, inner_message
+    if not inner_message.strip():
+        return error_class, marker_message
+    if marker_message in inner_message:
+        return error_class, inner_message
+    return error_class, f"{marker_message}: {inner_message}"

@@ -116,7 +116,9 @@ def build_step_context(
     read the context's own statements make (a substep's ledger claim and
     terminal, a wait's markers, a cursor read, an emitted page, a spawn's
     slot and depth reads) carries it, so a saturated pool expires instead of
-    parking a held claim. ``None`` keeps each pool's own bound."""
+    parking a held claim. ``None`` is unbounded on a raw ``asyncpg.Pool`` and
+    inherits a default bound only from a pool adapter such as
+    :class:`~taskq.web._pool.BoundedPool`."""
     return StepContext(
         flow_id=flow_id,
         job_id=job_id,
@@ -240,8 +242,9 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
     #: The claim's pool-checkout bound, threaded by the runner that built this
     #: context and carried into every machinery read the context makes (a
     #: substep's ledger claim and terminal, a wait's markers, a spawn's slot
-    #: read, a caller-conn-free cursor read). ``None`` = no bound was wired (a
-    #: unit-test direct build): each pool's own bound stands.
+    #: read, a caller-conn-free cursor read). ``None`` leaves checkouts
+    #: unbounded on a raw ``asyncpg.Pool`` and inherits a default bound only
+    #: from a pool adapter such as :class:`~taskq.web._pool.BoundedPool`.
     _acquire_timeout: float | None = None
     # ── the runtime info (the context contract — the observability
     # primitive for body authors) ────────────────────────────────────

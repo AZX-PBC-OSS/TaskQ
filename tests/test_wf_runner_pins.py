@@ -621,6 +621,117 @@ async def test_a_task_grouped_substep_checkout_timeout_reclaims_the_attempt(
     assert node["attempt"] == 1
 
 
+async def test_an_author_exception_wrapping_a_substep_checkout_timeout_is_a_body_failure(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """An author exception catching and chaining a machinery checkout timeout
+    via ``__cause__`` remains a body failure and spends the retry ladder rather
+    than reclaiming."""
+
+    class AuthorRefusalError(RuntimeError):
+        pass
+
+    app = WorkflowApp()
+    pool = OneShotCheckoutTimeoutPool(wf_pool)
+
+    async def returns_one() -> int:
+        return 1
+
+    async def wrap_substep_timeout(ctx: StepContext) -> int:
+        pool.expire_next_bounded_checkout()
+        try:
+            return await ctx.substep("inner", returns_one)
+        except TimeoutError as exc:
+            raise AuthorRefusalError("author decided this substep timeout is fatal") from exc
+
+    @app.workflow("wrapped_substep_checkout_timeout_flow")
+    def wrapped_substep_checkout_timeout_flow() -> Promise[object]:
+        return build(step(wrap_substep_timeout, key="sub", max_attempts=1))
+
+    runner = FlowRunner(
+        app.get("wrapped_substep_checkout_timeout_flow"),
+        cast("asyncpg.Pool", pool),
+        wf_schema,
+        acquire_timeout=3.5,
+    )
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id, max_ticks=20) == "terminal"
+
+    assert pool.expired == [3.5]
+    ledger = await wf_conn.fetch(
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND step_key = 'sub' ORDER BY attempt",
+        flow_id,
+    )
+    rows = [dict(row) for row in ledger]
+    assert len(rows) == 1, rows
+    assert rows[0]["status"] == "failed", rows
+    assert rows[0]["error_class"] == "AuthorRefusalError", rows
+    assert "author decided this substep timeout is fatal" in (rows[0]["error_message"] or ""), rows
+
+    node = await wf_conn.fetchrow(
+        f'SELECT status, attempt, error_class, error_message FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'sub' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    assert node["status"] == "failed"
+    assert node["error_class"] == "AuthorRefusalError"
+    assert "author decided this substep timeout is fatal" in (node["error_message"] or "")
+
+
+async def test_a_messageless_substep_checkout_timeout_persists_the_expired_operation(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A bare driver ``TimeoutError()`` with an empty string representation
+    still persists ``error_class == 'TimeoutError'`` and a non-empty
+    ``error_message`` naming the expired machinery operation."""
+    app = WorkflowApp()
+    pool = OneShotCheckoutTimeoutPool(wf_pool)
+    armed = {"done": False}
+
+    async def returns_one() -> int:
+        return 1
+
+    async def run_substep(ctx: StepContext) -> int:
+        if not armed["done"]:
+            armed["done"] = True
+            pool.expire_next_bounded_checkout(message=None)
+        return await ctx.substep("inner", returns_one)
+
+    @app.workflow("messageless_substep_checkout_timeout_flow")
+    def messageless_substep_checkout_timeout_flow() -> Promise[object]:
+        return build(step(run_substep, key="sub", max_attempts=2))
+
+    runner = FlowRunner(
+        app.get("messageless_substep_checkout_timeout_flow"),
+        cast("asyncpg.Pool", pool),
+        wf_schema,
+        acquire_timeout=3.5,
+    )
+    flow_id = (await runner.create_flow()).flow_id
+    with pytest.raises(TimeoutError):
+        await runner.drive(flow_id)
+
+    assert pool.expired == [3.5]
+    ledger = await wf_conn.fetch(
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND step_key = 'sub' ORDER BY attempt",
+        flow_id,
+    )
+    rows = [dict(row) for row in ledger]
+    assert len(rows) == 1, rows
+    assert rows[0]["status"] == "crashed", rows
+    assert rows[0]["error_class"] == "TimeoutError", rows
+    assert rows[0]["error_message"], rows
+    assert "substep" in rows[0]["error_message"], rows
+    assert "checkout expired" in rows[0]["error_message"], rows
+
+    assert await runner.drive(flow_id, max_ticks=20) == "terminal"
+    root = await wf_conn.fetchval(f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', flow_id)
+    assert root == "succeeded"
+
+
 async def test_a_checkout_timeout_while_routing_a_body_failure_reclaims_the_attempt(
     wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
 ) -> None:

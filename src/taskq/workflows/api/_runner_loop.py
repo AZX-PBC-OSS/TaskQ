@@ -414,7 +414,7 @@ class LoopOps(_LoopHost):
                     flow_id,
                     row,
                     attempt,
-                    recorded_fault(exc),
+                    exc,
                     claim_epoch=claim_epoch,
                     ledger_id=ledger_id,
                     ledger_claimed_at=ledger_claimed_at,
@@ -815,7 +815,12 @@ class LoopOps(_LoopHost):
                     # boundary, which reclaims with the ladder unburned.
                     raise
                 except Exception as exc:
-                    machinery_timeout = find_embedded_exception(exc, (MachineryTimeoutError,))
+                    # Preserve TaskGroup leaves (BaseExceptionGroup) without
+                    # walking author-controlled __cause__ chains so an author
+                    # exception wrapping a machinery expiry stays a body failure.
+                    machinery_timeout = find_embedded_exception(
+                        exc, (MachineryTimeoutError,), follow_cause=False
+                    )
                     if machinery_timeout is not None:
                         raise machinery_timeout from machinery_timeout.__cause__
                     # every exception crossing it is a body failure — the
@@ -1122,11 +1127,13 @@ class LoopOps(_LoopHost):
         body that raises ConnectionError still exhausts the loop as the body
         failure it is, so reclaim stays unbounded by the body: a poison body
         cannot wedge the flow through the classifier. The one body-adjacent
-        arrival is a :class:`MachineryTimeoutError`, raised by the machinery's
-        own checkout or statement while the iteration body awaits a context
-        helper: that is the machinery's fault, and the body cannot forge it
-        (the marker is not reachable from authoring code; a body's own
-        TimeoutError exhausts)."""
+        arrival is an unwrapped or ``BaseExceptionGroup``-embedded
+        :class:`MachineryTimeoutError`, raised by the machinery's own checkout
+        or statement while the iteration body awaits a context helper: that
+        escapes the body boundary to reclaim, whereas a body's own
+        ``TimeoutError`` or an author exception wrapping a machinery expiry via
+        ``__cause__`` exhausts as a body failure."""
+        error_class, raw_message = recorded_fault(exc)
         async with self.pool.acquire(timeout=self._acquire_timeout) as conn, conn.transaction():
             await repend_attempt(
                 conn,
@@ -1142,9 +1149,9 @@ class LoopOps(_LoopHost):
                     ledger_claimed_at=ledger_claimed_at,
                     map_index=row["map_index"],
                 ),
-                error_class=type(exc).__name__,
+                error_class=error_class,
                 error_message=redact_capture(
-                    safe_str(exc),
+                    raw_message,
                     redact=self._redact_hook(),
                     fail_closed=True,
                     flow_id=str(flow_id),

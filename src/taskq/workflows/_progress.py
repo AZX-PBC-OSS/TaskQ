@@ -268,7 +268,9 @@ class ProgressEmitter:
         self._schema_decl = schema_decl
         self._enabled = enabled
         #: The flush's pool-checkout bound, threaded from the runner that owns
-        #: the attempt. ``None`` keeps the pool's own bound.
+        #: the attempt. ``None`` is unbounded on a raw ``asyncpg.Pool`` and
+        #: inherits a default bound only from a pool adapter such as
+        #: ``BoundedPool``.
         self._acquire_timeout = acquire_timeout
         # the body's emission calls; the attempted non-empty flushes,
         # including attempts a rollback discarded; the stream appends

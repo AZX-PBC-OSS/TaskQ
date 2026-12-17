@@ -38,7 +38,7 @@ from pydantic import BaseModel
 
 from taskq._json import dumps_jsonb_str
 from taskq.backend._protocol import JobId
-from taskq.obs import get_logger, safe_str
+from taskq.obs import get_logger
 from taskq.workflows._capture import redact_capture
 from taskq.workflows._machinery import machinery_region, recorded_fault
 from taskq.workflows._progress import MESSAGE_TERMINAL_MAX
@@ -191,20 +191,18 @@ class WorkflowSteps:
         except Exception as exc:
             # ``fn`` may itself call context helpers, so the failure can be a
             # machinery checkout's expiry rather than the author's own: record
-            # what the reclaim records (the original TimeoutError), never this
+            # the underlying public class and operation context, never this
             # module's marker class, and let the marker keep unwinding to the
             # node's machinery boundary.
-            recorded = recorded_fault(exc)
+            error_class, raw_message = recorded_fault(exc)
             error_message = redact_capture(
-                safe_str(recorded),
+                raw_message,
                 redact=self._redact,
                 fail_closed=True,
                 flow_id=str(self._flow_id),
                 step_key=claim.step_key,
             )[:MESSAGE_TERMINAL_MAX]
-            await self._record_terminal(
-                name, claim, "failed", None, type(recorded).__name__, error_message
-            )
+            await self._record_terminal(name, claim, "failed", None, error_class, error_message)
             raise
         # the memoized replay reads terminal rows — a claim left 'running'
         # would re-execute on every resume (the defect the runner pins reject:

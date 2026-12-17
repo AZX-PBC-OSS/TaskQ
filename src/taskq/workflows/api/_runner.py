@@ -89,7 +89,6 @@ from taskq.workflows._machinery import (
     machinery_region,
     machinery_statement,
     machinery_transaction,
-    recorded_fault,
 )
 from taskq.workflows._obs import (
     finish_step_span,
@@ -2396,11 +2395,13 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
 
         The inner body boundary consumes author exceptions first, so only an
         exception escaping machinery reaches this classifier, including retry
-        bookkeeping after an ordinary body failure. A machinery checkout that
-        expired while the body awaited a context helper arrives here as a
-        :class:`MachineryTimeoutError` (the body boundary re-raises it rather
-        than spending the author's ladder), and the reclaim records the original
-        ``TimeoutError`` it wraps.
+        bookkeeping after an ordinary body failure. A machinery checkout or
+        statement that expired while the body awaited a context helper arrives
+        here as an unwrapped or ``BaseExceptionGroup``-embedded
+        :class:`MachineryTimeoutError` (an author exception catching and
+        chaining the expiry via ``__cause__`` stays a body failure). The
+        reclaim persists the underlying public error class while keeping the
+        marker's operation description.
         """
         try:
             return await self._execute_claimed_tail_inner(
@@ -2423,7 +2424,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     flow_id,
                     row,
                     attempt,
-                    recorded_fault(exc),
+                    exc,
                     claim_epoch=claim_epoch,
                     ledger_id=ledger_id,
                     ledger_claimed_at=ledger_claimed_at,
@@ -3004,7 +3005,12 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # cause.
             raise
         except Exception as exc:  # Why: the ladder's boundary — any body failure routes through the retry classification.
-            machinery_timeout = find_embedded_exception(exc, (MachineryTimeoutError,))
+            # Preserve TaskGroup leaves (BaseExceptionGroup) without walking
+            # author-controlled __cause__ chains so an author exception that
+            # catches and wraps a machinery expiry stays a body failure.
+            machinery_timeout = find_embedded_exception(
+                exc, (MachineryTimeoutError,), follow_cause=False
+            )
             if machinery_timeout is not None:
                 raise machinery_timeout from machinery_timeout.__cause__
             # THE EMBEDDED CONTROL SIGNAL (R3/A9.3): a grouped/wrapped

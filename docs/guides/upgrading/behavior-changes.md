@@ -34,7 +34,10 @@ slot, an emit page, a caller-owned emit's target verification, a parent or
 state read, the step cache): those checkouts are
 machinery, so they reclaim too. A `TimeoutError` raised by a step body, a loop
 body, or a `loop_until` predicate is unchanged and still burns the retry ladder
-as an ordinary body failure.
+as an ordinary body failure. Likewise, because the machinery timeout inherits
+from `TimeoutError`, a body that catches `TimeoutError` around a context helper
+and raises its own exception (with or without `from exc`) is treated as an
+ordinary body failure rather than a reclaim.
 
 The same rule covers a statement, not just a checkout. A pool you supply to
 `WorkerConnections` (or to `FlowRunner` directly) may set asyncpg's

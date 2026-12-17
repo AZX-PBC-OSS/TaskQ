@@ -441,7 +441,12 @@ async def cancel_workflow_run(
     Running children take the existing two-phase cooperative cancel;
     terminal rows untouched; IDEMPOTENT (cancel twice = one cancel — a
     terminal root updates nothing). the AUDIT (G4): "who cancelled
-    this" is a ROW, not a log line."""
+    this" is a ROW, not a log line.
+
+    ``acquire_timeout`` bounds each pool checkout the cancel and its cascade
+    make. ``None`` is unbounded on a raw ``asyncpg.Pool`` and inherits a
+    default bound only from a pool adapter such as
+    :class:`~taskq.web._pool.BoundedPool`."""
     return await cancel_cascade(
         pool,
         schema=schema,
@@ -491,7 +496,11 @@ async def retry_workflow_node(
     the run's own root key). the ROW COUNT, not A GRANT BIT: a MAP's failed children share one step key —
     one key's grant re-arms every failed row of the key at once, and
     the caller's applied-count counts ROWS (the audit row carries the
-    count beside the key's)."""
+    count beside the key's).
+
+    ``acquire_timeout`` bounds each pool checkout the retry makes. ``None`` is
+    unbounded on a raw ``asyncpg.Pool`` and inherits a default bound only from
+    a pool adapter such as :class:`~taskq.web._pool.BoundedPool`."""
     from taskq.audit import record_admin_action
 
     async with pool.acquire(timeout=acquire_timeout) as conn, conn.transaction():

@@ -170,7 +170,9 @@ class StatementTimeoutPool:
 
                 return _Transaction()
 
-        pool = await asyncpg.create_pool(dsn, connection_class=_TimeoutConnection)
+        pool = await asyncpg.create_pool(
+            dsn, min_size=1, max_size=2, connection_class=_TimeoutConnection
+        )
         controller._pool = pool
         return controller
 
@@ -208,15 +210,19 @@ class OneShotCheckoutTimeoutPool:
         self._inner = inner
         self.expired: list[float] = []
         self._armed = False
+        self._message: str | None = "no pool connection arrived inside the caller's bound"
 
-    def expire_next_bounded_checkout(self) -> None:
+    def expire_next_bounded_checkout(
+        self, *, message: str | None = "no pool connection arrived inside the caller's bound"
+    ) -> None:
         self._armed = True
+        self._message = message
 
     def acquire(self, *, timeout: float | None = None) -> Any:
         if self._armed and timeout is not None:
             self._armed = False
             self.expired.append(timeout)
-            return _RefusingCheckout()
+            return _RefusingCheckout(self._message)
         return self._inner.acquire(timeout=timeout)
 
     def __getattr__(self, name: str) -> Any:
@@ -228,8 +234,13 @@ class _RefusingCheckout:
     context manager and the wait for a connection happens on entry
     (``PoolAcquireContext.__aenter__``), never at the call itself."""
 
+    def __init__(self, message: str | None) -> None:
+        self._message = message
+
     async def __aenter__(self) -> Any:
-        raise TimeoutError("no pool connection arrived inside the caller's bound")
+        if self._message is None:
+            raise TimeoutError()
+        raise TimeoutError(self._message)
 
     async def __aexit__(self, *args: object) -> None:
         return None

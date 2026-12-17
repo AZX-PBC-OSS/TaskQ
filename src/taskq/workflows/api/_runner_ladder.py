@@ -19,6 +19,7 @@ from taskq.backend._protocol import JobId
 from taskq.obs import get_logger, safe_str
 from taskq.retry import compute_backoff
 from taskq.workflows._capture import redact_capture
+from taskq.workflows._machinery import recorded_fault
 from taskq.workflows._obs import record_step_laddered
 from taskq.workflows._policy import (
     RetrySpec,
@@ -83,14 +84,16 @@ def is_infra_fault(exc: BaseException) -> bool:
     ``ConnectionError`` exhausts the loop as the body failure it is (the
     body cannot forge an infra fault; the STRANDED-FLOW wedge — 20
     crashed rows, a ``running`` flow forever — is the rejected variant,
-    covered by the body-failure control tests). ``TimeoutError`` is here for the same
-    reason: at a machinery boundary it can only be a bounded checkout or
-    statement that ran out of time. Either can expire while the body is running,
-    and both reach this boundary as the machinery's own
+    covered by the body-failure control tests). ``TimeoutError`` is here for
+    the same reason: at a machinery boundary it can only be a bounded checkout
+    or statement that ran out of time. Either can expire while the body is
+    running, and both reach this boundary as the machinery's own
     :class:`taskq.workflows._machinery.MachineryTimeoutError` marker: the body
-    boundaries re-raise that marker unclassified rather than reading the class
-    of an exception the body raised, so a body's own ``TimeoutError`` never
-    reaches this classifier and a body cannot forge a reclaim."""
+    boundaries re-raise an unwrapped or ``BaseExceptionGroup``-embedded marker
+    rather than classifying arbitrary body ``TimeoutError`` exceptions, so a
+    body's own ``TimeoutError`` or an author exception wrapping a machinery
+    timeout via ``__cause__`` stays at the body boundary and spends the retry
+    ladder."""
     import asyncpg as _asyncpg
 
     infra: tuple[type[BaseException], ...] = (
@@ -189,21 +192,24 @@ def _deterministic_classes() -> tuple[type[BaseException], ...]:
 def find_embedded_exception[T: BaseException](
     exc: BaseException,
     classes: tuple[type[T], ...],
+    *,
+    follow_cause: bool = True,
 ) -> T | None:
-    """The ONE typed, private, cycle-bounded embedded-leaf finder (R3/A9.3)
-    — shared by the deterministic classification and the backpressure door.
+    """The ONE typed, private, cycle-bounded embedded-leaf finder
+    shared by deterministic classification, backpressure routing, and
+    task-grouped machinery timeouts.
 
     Contract: match the CURRENT object before descent; traverse
-    ``BaseExceptionGroup.exceptions`` left-to-right recursively; then
-    traverse the explicit ``__cause__`` chain; one identity ``seen`` set
-    for the whole traversal (a cycle or a shared subgroup can neither
-    loop nor blow the stack). Implicit ``__context__`` is NEVER
-    traversed — a previously handled control exception hiding in context
-    is not this body's outcome. Returns the ACTUAL first matching
-    exception object — never a class name recreation — so the caller's
-    disposition carries the leaf's own validated facts (the
-    ``EmitBackpressure``'s page/bound/outstanding, the deterministic
-    refusal's own identity); ``None`` when no leaf matches."""
+    ``BaseExceptionGroup.exceptions`` left-to-right recursively; when
+    *follow_cause* is ``True`` (the default), then traverse the explicit
+    ``__cause__`` chain (pass ``follow_cause=False`` when an author exception
+    chaining a marker via ``__cause__`` must stay an author failure); one
+    identity ``seen`` set for the whole traversal (a cycle or a shared subgroup
+    can neither loop nor blow the stack). Implicit ``__context__`` is NEVER
+    traversed: a previously handled control exception hiding in context is not
+    this body's outcome. Returns the ACTUAL first matching exception object
+    (never a class-name recreation) so the caller's disposition carries the
+    leaf's own validated facts; ``None`` when no leaf matches."""
     seen: set[int] = {id(exc)}
 
     def _walk(candidate: BaseException) -> T | None:
@@ -219,10 +225,11 @@ def find_embedded_exception[T: BaseException](
                 found = _walk(leaf)
                 if found is not None:
                     return found
-        cause = candidate.__cause__
-        if cause is not None and id(cause) not in seen:
-            seen.add(id(cause))
-            return _walk(cause)
+        if follow_cause:
+            cause = candidate.__cause__
+            if cause is not None and id(cause) not in seen:
+                seen.add(id(cause))
+                return _walk(cause)
         return None
 
     return _walk(exc)
@@ -932,6 +939,7 @@ class LadderOps(_LadderHost):
         One fault, one semantics: the identical fault at either
         finalize face takes the identical seat — never a second patched
         boundary."""
+        error_class, raw_message = recorded_fault(exc)
         async with self.pool.acquire(timeout=self._acquire_timeout) as conn, conn.transaction():
             await repend_attempt(
                 conn,
@@ -947,9 +955,9 @@ class LadderOps(_LadderHost):
                     ledger_claimed_at=ledger_claimed_at,
                     map_index=row["map_index"],
                 ),
-                error_class=type(exc).__name__,
+                error_class=error_class,
                 error_message=redact_capture(
-                    safe_str(exc),
+                    raw_message,
                     redact=self._redact_hook(),
                     fail_closed=True,
                     flow_id=str(flow_id),

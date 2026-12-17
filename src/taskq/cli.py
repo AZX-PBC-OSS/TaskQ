@@ -6320,42 +6320,50 @@ def flows_cancel(
     parsed = _parse_run_id(run_id)
 
     async def run() -> None:
-        async with _flows_pool(settings, pg_provider_ref=pg_credential_provider) as pool:
-            # Distinguish a nonexistent run id from an already-terminal run:
-            # return rc=1 (matching `flows status`) instead of a silent rc=0 no-op.
-            exists = await pool.fetchval(
-                f'SELECT 1 FROM "{settings.schema_name}".jobs '  # noqa: S608  # Why: schema identifier-validated above.
-                "WHERE id = $1 AND step_key = '__flow__'",
-                parsed,
-                timeout=settings.admin_acquire_timeout,
+        try:
+            async with _flows_pool(settings, pg_provider_ref=pg_credential_provider) as pool:
+                # Distinguish a nonexistent run id from an already-terminal run:
+                # return rc=1 (matching `flows status`) instead of a silent rc=0 no-op.
+                async with pool.acquire(timeout=settings.admin_acquire_timeout) as conn:
+                    exists = await conn.fetchval(
+                        f'SELECT 1 FROM "{settings.schema_name}".jobs '  # noqa: S608  # Why: schema identifier-validated above.
+                        "WHERE id = $1 AND step_key = '__flow__'",
+                        parsed,
+                    )
+                if exists is None:
+                    typer.echo(
+                        f"no run {parsed} (source: jobs where step_key = '__flow__') — "
+                        "nothing to cancel",
+                        err=True,
+                    )
+                    raise typer.Exit(code=1)
+                with _handle_flows_write_race(
+                    f"the run {parsed}",
+                    "the run is being cancelled OR resolved",
+                    include_status_hint=False,
+                ):
+                    stopped = await cancel_workflow_run(
+                        pool,
+                        schema=settings.schema_name,
+                        flow_id=JobId(parsed),
+                        reason=reason,
+                        principal=_cli_principal(),
+                        acquire_timeout=settings.admin_acquire_timeout,
+                    )
+        except TimeoutError:
+            typer.echo(
+                f"timed out waiting for a database connection or query "
+                f"(TASKQ_ADMIN_ACQUIRE_TIMEOUT={settings.admin_acquire_timeout:g}s)",
+                err=True,
             )
-            if exists is None:
-                typer.echo(
-                    f"no run {parsed} (source: jobs where step_key = '__flow__') — "
-                    "nothing to cancel",
-                    err=True,
-                )
-                raise typer.Exit(code=1)
-            with _handle_flows_write_race(
-                f"the run {parsed}",
-                "the run is being cancelled OR resolved",
-                include_status_hint=False,
-            ):
-                stopped = await cancel_workflow_run(
-                    pool,
-                    schema=settings.schema_name,
-                    flow_id=JobId(parsed),
-                    reason=reason,
-                    principal=_cli_principal(),
-                    acquire_timeout=settings.admin_acquire_timeout,
-                )
-            if stopped:
-                typer.echo(
-                    f"cancelled: run {parsed} (the cascade landed; "
-                    f"{stopped - 1} held signal(s) resolved)"
-                )
-            else:
-                typer.echo(f"no-op: run {parsed} is already terminal — nothing cancelled")
+            raise typer.Exit(code=1) from None
+        if stopped:
+            typer.echo(
+                f"cancelled: run {parsed} (the cascade landed; "
+                f"{stopped - 1} held signal(s) resolved)"
+            )
+        else:
+            typer.echo(f"no-op: run {parsed} is already terminal — nothing cancelled")
 
     asyncio.run(run())
 
@@ -6395,6 +6403,13 @@ def flows_retry(
                     )
             except WorkflowRunError as exc:
                 typer.echo(str(exc), err=True)
+                raise typer.Exit(code=1) from None
+            except TimeoutError:
+                typer.echo(
+                    f"timed out waiting for a database connection or query "
+                    f"(TASKQ_ADMIN_ACQUIRE_TIMEOUT={settings.admin_acquire_timeout:g}s)",
+                    err=True,
+                )
                 raise typer.Exit(code=1) from None
         if reopened:
             typer.echo(

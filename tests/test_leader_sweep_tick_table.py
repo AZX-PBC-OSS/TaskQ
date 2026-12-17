@@ -31,12 +31,13 @@ from taskq.testing.clock import FakeClock
 from taskq.worker import _leader_sweeps
 from taskq.worker._leader_shared import SweepContext
 from taskq.worker.deps import LeaderTerm, WorkerDeps
-from taskq.workflows._effects import deliver_settled_terminal_intents
+from taskq.workflows._effects import deliver_settled_terminal_intents, settle_terminal_hooks
 from taskq.workflows._emit import (
     drain_pending_emit_intents,
     sweep_emit_markers,
     wake_emit_backpressure,
 )
+from taskq.workflows._run_reservations import reclaim_dead_run_slots
 from taskq.workflows._sweep import (
     drain_outbox,
     prune_delivered_outbox,
@@ -53,6 +54,7 @@ from taskq.workflows._sweep import (
     prune_wf_step_ledger_rootless,
     reap_nodeless_roots,
     reap_phantom_ledger,
+    reclaim_cancelled_claims,
     sweep_hold_stamps,
     sweep_join_rederive,
     sweep_loop_budget,
@@ -1695,10 +1697,26 @@ _WORKFLOW_SWEEP_CHECKOUTS: tuple[
     tuple[str, Callable[..., Awaitable[object]], tuple[object, ...], Mapping[str, object]], ...
 ] = (
     ("sweep_join_rederive", sweep_join_rederive, (_SWEEP_TEST_SQL,), {}),
+    ("settle_terminal_hooks", settle_terminal_hooks, (_SWEEP_TEST_SQL,), {}),
     ("drain_outbox", drain_outbox, (_SWEEP_TEST_SQL,), {}),
     ("sweep_progress_ring_prune", sweep_progress_ring_prune, (_SWEEP_TEST_SQL,), {}),
     ("reap_nodeless_roots", reap_nodeless_roots, (_SWEEP_TEST_SQL,), {}),
     ("reap_phantom_ledger", reap_phantom_ledger, (_SWEEP_TEST_SQL,), {}),
+    (
+        "reclaim_cancelled_claims",
+        reclaim_cancelled_claims,
+        (_SWEEP_TEST_SQL,),
+        {
+            "cancellation_grace": timedelta(seconds=30),
+            "cleanup_grace": timedelta(seconds=10),
+        },
+    ),
+    (
+        "reclaim_dead_run_slots",
+        reclaim_dead_run_slots,
+        (_SWEEP_TEST_SQL,),
+        {"batch_size": 100},
+    ),
     ("sweep_hold_stamps", sweep_hold_stamps, (_SWEEP_TEST_SQL,), {}),
     ("sweep_loop_budget", sweep_loop_budget, (_SWEEP_TEST_SQL,), {}),
     (
@@ -1848,42 +1866,52 @@ async def test_the_nodeless_root_reap_hands_its_bound_to_the_post_commit_deliver
     assert deliveries == [_LEADER_ACQUIRE_TIMEOUT]
 
 
-# The default-on arms the saturated tick drives, with the transient-failure
-# warning each one files.
-_SATURATED_TICK_ARMS: tuple[tuple[str, str], ...] = (
-    ("wf_join_rederive", "sweep-wf-join-rederive-failed"),
-    ("wf_outbox_drain", "sweep-wf-outbox-drain-failed"),
-    ("wf_signal_sweep", "sweep-wf-signal-sweep-failed"),
-    ("wf_emit_intent_drain", "sweep-wf-emit-intent-drain-failed"),
-)
+def _isolate_workflow_specs(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Gate non-workflow rows off while admitting every ``wf_*`` row in the
+    production table, returning the workflow arm names constructed."""
+    real_spec = _leader_sweeps._SweepSpec  # pyright: ignore[reportPrivateUsage]  # Why: the production table's row type is module-private.
+    observed_wf_arms: list[str] = []
+
+    def _only_workflow(*args: object, **kwargs: object) -> Any:
+        spec: Any = real_spec(*args, **kwargs)  # pyright: ignore[reportCallIssue]  # Why: forwards the production dataclass's own signature unchanged.
+        if spec.name.startswith("wf_"):
+            observed_wf_arms.append(spec.name)
+            return spec
+        return replace(spec, gated_on=("_not_the_swept_arm",))
+
+    monkeypatch.setattr(_leader_sweeps, "_SweepSpec", _only_workflow)
+    return observed_wf_arms
 
 
 async def test_a_saturated_pool_expires_workflow_arms_without_stalling_the_tick(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A blocked checkout is one arm's timeout, never the tick's stall.
+    """Every default-on workflow arm expires cleanly on a saturated pool
+    without stalling the tick or issuing an unbounded checkout.
 
-    Each arm's checkout expires at the wired bound, the runner stamps the
-    arm's timeout and logs its warning with no false row or success sample,
-    and the arms after it still run in the same pass.
+    Because every ``wf_*`` row in the production table runs unpatched against
+    ``_ExpiringCheckoutPool``, any arm (including a newly added one) that
+    omits ``acquire_timeout`` or whose helper drops ``timeout=`` trips the
+    refusing checkout's ``AssertionError`` and aborts the tick immediately.
     """
     import structlog.testing
 
-    import taskq.workflows.api._hitl as hitl
+    from taskq.worker import _transient as transient_mod
 
-    async def _no_expired_signals(*_args: object, **_kwargs: object) -> int:
-        # The expiry arm's own checkout would fail first; scripting it empty
-        # lets the tick reach the timer arm (the second checkout of one arm).
-        return 0
-
-    monkeypatch.setattr(hitl, "sweep_expired_signals", _no_expired_signals)
-    _isolate_specs(
-        monkeypatch, *(name for name, _warn in _SATURATED_TICK_ARMS), "wf_progress_ring_prune"
-    )
+    monkeypatch.setattr(transient_mod, "DEFAULT_MAX_CONSECUTIVE_UNEXPECTED", 1)
+    _isolate_workflow_specs(monkeypatch)
     events = _record_sweep_stream(monkeypatch)
+    outer_sleeps: list[float] = []
+    real_sleep_interruptible = _leader_sweeps._sleep_interruptible  # pyright: ignore[reportPrivateUsage]  # Why: the loop's outer sleep marks the deterministic end of one complete tick.
+
+    async def _record_outer_sleep(stop: asyncio.Event, interval: float) -> None:
+        outer_sleeps.append(interval)
+        await real_sleep_interruptible(stop, interval)
+
+    monkeypatch.setattr(_leader_sweeps, "_sleep_interruptible", _record_outer_sleep)
     pool = _ExpiringCheckoutPool()
     deps = _make_deps(is_leader=True, sweep_interval=60.0)
-    # Why: the expiring double stands in for asyncpg.Pool; every isolated arm
+    # Why: the expiring double stands in for asyncpg.Pool; every workflow arm
     # meets it, and none of them gets past the checkout.
     deps.dispatcher_pool = cast("asyncpg.Pool", pool)
     deps.settings.dispatcher_command_timeout = _LEADER_ACQUIRE_TIMEOUT
@@ -1893,26 +1921,30 @@ async def test_a_saturated_pool_expires_workflow_arms_without_stalling_the_tick(
         task = asyncio.create_task(_leader_sweeps._sweep_loop(ctx, shutdown))
         try:
             await wait_for_condition(
-                lambda: ("metric_duration", "wf_progress_ring_prune") in events,
-                description="the arm after the failing ones must still run in the tick",
+                lambda: bool(outer_sleeps),
+                description="the full default-on workflow tick must finish despite checkout timeouts",
             )
         finally:
             await _stop_loop(task, shutdown, delay=0.0)
 
-    for arm, warn_event in _SATURATED_TICK_ARMS:
+    for arm in _WORKFLOW_SWEEP_ARMS:
+        assert ("metric_duration", arm) in events, f"{arm} did not run in the saturated tick"
         assert ("timeout", arm) in events, f"{arm} did not record its checkout timeout"
         assert ("success", arm) not in events, f"{arm} reported success for a checkout that expired"
         assert not [e for e in events if e[0] == "metric_rows" and e[1] == arm], (
             f"{arm} sampled rows for a statement that never committed"
         )
+        warn_event = f"sweep-{arm.replace('_', '-')}-failed"
         assert any(entry.get("event") == warn_event for entry in logs), (
-            f"{arm} did not log its transient-failure warning"
+            f"{arm} did not log its transient-failure warning ({warn_event!r})"
         )
-        assert events.index(("timeout", arm)) < events.index(
-            ("metric_duration", "wf_progress_ring_prune")
-        ), f"the tick did not continue past {arm}'s expired checkout"
 
-    assert pool.timeouts, "no workflow arm reached the pool at all"
+    assert not any(entry.get("event") == "loop-unexpected-error" for entry in logs), (
+        f"a workflow arm raised past its tolerance: {logs}"
+    )
+    assert len(pool.timeouts) >= len(_WORKFLOW_SWEEP_ARMS), (
+        f"fewer pool checkouts ran than default-on workflow arms: {pool.timeouts}"
+    )
     assert set(pool.timeouts) == {_LEADER_ACQUIRE_TIMEOUT}, (
         f"an arm's checkout was unbounded or used another bound: {pool.timeouts}"
     )
@@ -1922,18 +1954,17 @@ async def test_every_workflow_arm_hands_its_helper_the_dispatchers_command_timeo
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The leader's table wires the dispatcher's command timeout into every
-    workflow arm.
+    workflow arm and helper, including the rootless retention passes.
 
-    Each arm's closure imports its helpers lazily, so patching the module
-    attribute is the same seam production resolves through. The rootless
-    retention passes ride their own cadence, so the tick is driven until they
-    fire too: an arm left without the bound would park on a saturated pool for
-    as long as the pool stayed empty.
+    All ``wf_*`` rows in the production table are admitted and wired to
+    ``_ExpiringCheckoutPool`` so any unlisted arm or unpatched helper that
+    touches the pool fails immediately instead of passing unnoticed.
     """
     from types import ModuleType
 
     import structlog.testing
 
+    from taskq.worker import _transient as transient_mod
     from taskq.workflows import _effects, _emit, _run_reservations, _sweep
     from taskq.workflows._sweep import SweepResult
     from taskq.workflows.api import _hitl
@@ -1986,8 +2017,11 @@ async def test_every_workflow_arm_hands_its_helper_the_dispatchers_command_timeo
 
         monkeypatch.setattr(module, helper, _record)
 
-    _isolate_specs(monkeypatch, *arm_names)
+    monkeypatch.setattr(transient_mod, "DEFAULT_MAX_CONSECUTIVE_UNEXPECTED", 1)
+    observed_wf_arms = _isolate_workflow_specs(monkeypatch)
+    refusing_pool = _ExpiringCheckoutPool()
     deps = _make_deps(is_leader=True, sweep_interval=0.01)
+    deps.dispatcher_pool = cast("asyncpg.Pool", refusing_pool)
     deps.settings.dispatcher_command_timeout = _LEADER_ACQUIRE_TIMEOUT
     # The flow-history arms are period-gated off at their zero defaults.
     deps.settings.workflow_edge_retention_period = _SWEEP_TEST_RETENTION
@@ -2009,10 +2043,26 @@ async def test_every_workflow_arm_hands_its_helper_the_dispatchers_command_timeo
         finally:
             await _stop_loop(task, shutdown, delay=0.0)
 
+    assert set(observed_wf_arms) == set(arm_names), (
+        "the production workflow sweep table drifted from the listed arms: "
+        f"observed={observed_wf_arms}, expected={list(arm_names)}"
+    )
+    assert refusing_pool.timeouts == [], (
+        "an unpatched workflow helper reached the pool directly; add it to arm_helpers "
+        f"and _WORKFLOW_SWEEP_CHECKOUTS: {refusing_pool.timeouts}"
+    )
     assert {name for name, _timeout in calls} == expected, (
-        "an arm ran a helper this table does not cover: add it to the table"
+        "every listed workflow sweep helper must be invoked during the tick"
     )
     unexpected = [entry for entry in logs if entry.get("event") == "loop-unexpected-error"]
     assert unexpected == [], f"an arm raised past its tolerance: {unexpected}"
+    sweep_failures = [
+        entry
+        for entry in logs
+        if isinstance(entry.get("event"), str)
+        and entry["event"].startswith("sweep-wf-")
+        and entry["event"].endswith("-failed")
+    ]
+    assert sweep_failures == [], f"a workflow arm logged a tolerated failure: {sweep_failures}"
     unbounded = [call for call in calls if call[1] != _LEADER_ACQUIRE_TIMEOUT]
     assert unbounded == [], f"these helpers were wired with no bound or another one: {unbounded}"

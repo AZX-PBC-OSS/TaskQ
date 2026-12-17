@@ -588,6 +588,64 @@ async def test_a_loop_body_substep_checkout_timeout_reclaims_the_iteration(
     )
 
 
+async def test_an_author_exception_wrapping_a_loop_substep_checkout_timeout_exhausts_the_loop(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """An iteration body that catches a context checkout timeout and raises its
+    own exception chaining it via ``__cause__`` exhausts the loop as a body
+    failure rather than reclaiming."""
+
+    class AuthorRefusalError(RuntimeError):
+        pass
+
+    pool = OneShotCheckoutTimeoutPool(wf_pool)
+    runner_bound = 4.5
+
+    async def returns_one() -> int:
+        return 1
+
+    async def wrap_substep_timeout(ctx: StepContext, carry: Counter) -> Done[Counter]:
+        pool.expire_next_bounded_checkout()
+        try:
+            value = await ctx.substep("inner", returns_one)
+        except TimeoutError as exc:
+            raise AuthorRefusalError("author decided this loop substep timeout is fatal") from exc
+        return Done(Counter(acc=carry.acc + value))
+
+    app, name = _loop_app(wrap_substep_timeout, max_iterations=3, initial=Counter())
+    runner = FlowRunner(
+        app.get(name), cast("asyncpg.Pool", pool), wf_schema, acquire_timeout=runner_bound
+    )
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id, max_ticks=20) == "terminal"
+
+    assert pool.expired == [runner_bound]
+    ledger = await wf_conn.fetch(
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 ORDER BY id",
+        flow_id,
+    )
+    rows = [dict(row) for row in ledger]
+    assert [row for row in rows if row["status"] == "crashed"] == [], (
+        f"an author exception wrapping a machinery timeout took the reclaim path: {rows}"
+    )
+
+    node = await wf_conn.fetchrow(
+        f'SELECT status, error_class, error_message FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'counter' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    assert node["status"] == "failed", dict(node)
+    assert node["error_class"] == "LoopBodyFailure", dict(node)
+    assert "AuthorRefusalError" in (node["error_message"] or ""), dict(node)
+    assert "author decided this loop substep timeout is fatal" in (node["error_message"] or ""), (
+        dict(node)
+    )
+    root = await wf_conn.fetchval(f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', flow_id)
+    assert root == "failed"
+
+
 async def test_a_loop_body_statement_timeout_reclaims_the_iteration(
     wf_conn: asyncpg.Connection,
     wf_schema: str,

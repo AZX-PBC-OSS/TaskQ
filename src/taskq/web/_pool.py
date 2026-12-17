@@ -56,9 +56,8 @@ class BoundedPool:
     ) -> AsyncGenerator["PoolConnectionProxy"]:
         """Hand out one checkout bounded by *timeout*, or the configured bound.
 
-        *timeout* is the caller's own deadline (a workflow sweep threads the
-        dispatcher's command timeout here); ``None`` keeps the router's
-        configured ``acquire_timeout``.
+        *timeout* overrides the checkout deadline for a single caller;
+        ``None`` keeps the router's configured ``acquire_timeout``.
         """
         effective_timeout = self.acquire_timeout if timeout is None else timeout
         bound_name = (
