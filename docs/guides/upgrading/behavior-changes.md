@@ -19,14 +19,19 @@ writes, step cache, progress flush, waits, emits, finalizes, and the
 `taskq flows retry` commands) now carries a finite bound:
 `TASKQ_DISPATCHER_COMMAND_TIMEOUT` for the runner, `TASKQ_ADMIN_ACQUIRE_TIMEOUT`
 for the two operator commands. A saturated pool therefore ends the wait with
-`TimeoutError` instead of parking the worker or the command.
+`TimeoutError` instead of parking the worker or the command. The one checkout
+with a bound of its own is a `ctx.emit_batch(conn=...)` page's target
+verification: on a cold cache the machinery must confirm the pool's cluster
+identity while the caller holds the pool's connections, so that wait is capped
+at a fixed short bound (one second) rather than the dispatcher timeout.
 
 At a machinery boundary that timeout is now classified like the other transport
 faults: the attempt's ledger row records `crashed`, the node re-pends, and the
 retry budget is untouched, so the next claim completes the work. The same holds
 when the expiry happens while the body is running, in a read the body awaited
 through its own context (a substep's ledger claim, a wait's hold mint, a spawn's
-slot, an emit page, a parent or state read, the step cache): those checkouts are
+slot, an emit page, a caller-owned emit's target verification, a parent or
+state read, the step cache): those checkouts are
 machinery, so they reclaim too. A `TimeoutError` raised by a step body, a loop
 body, or a `loop_until` predicate is unchanged and still burns the retry ladder
 as an ordinary body failure.

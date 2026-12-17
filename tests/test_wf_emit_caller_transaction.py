@@ -685,8 +685,8 @@ async def test_cold_single_connection_pool_refuses_direct_emit_and_primes_runner
     """A cold direct page times out on the saturated pool; the runner primes the same tiny pool.
 
     The 1s bounded checkout keeps a ``max_size=1`` self-deadlock from hanging
-    and reports it as a TRANSIENT ``TimeoutError`` (the runner's retry ladder
-    owns pool saturation), never as the deterministic
+    and reports it as a TRANSIENT machinery ``TimeoutError`` (a dispatched
+    attempt reclaims it), never as the deterministic
     ``EmitTransactionError`` that contract refusals raise.
     """
     tiny = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
@@ -885,32 +885,36 @@ class _FaultInjectingPoolProxy:
         return getattr(self._inner, name)
 
 
-async def test_transient_pool_target_timeout_retries_instead_of_terminal_failing(
+async def test_transient_pool_target_timeout_reclaims_instead_of_burning_the_ladder(
     wf_conn: asyncpg.Connection,
     wf_pool: asyncpg.Pool,
     wf_schema: str,
 ) -> None:
-    """Transient pool saturation during target verification must retry, not terminal-fail.
+    """Transient pool saturation during target verification reclaims the attempt.
 
     If best-effort priming misses under pool saturation and the first
-    caller-owned page also hits the bounded pool-acquisition timeout, the source
-    must spend its normal retry budget and succeed once pool pressure clears
-    instead of terminal-failing on attempt 1 as a deterministic authoring error.
+    caller-owned page also hits the bounded pool-acquisition timeout, the
+    expiry is the machinery's, not the author's: attempt 1's ledger row
+    records ``crashed`` with the authoring diagnosis on the record, the node
+    re-pends with its logical attempt and retry budget unspent, and the
+    re-run completes once pool pressure clears.
     """
     from taskq.retry import RetryPolicy
 
     emit_mod._POOL_TARGETS.clear()
     try:
-        chain = _leaf_chain("retry_after_timeout")
+        chain = _leaf_chain("reclaim_after_timeout")
         # Fault 1: prime_pool_target misses under saturation;
         # Fault 2: attempt 1's _pool_target hits the 1s acquisition timeout;
-        # Subsequent acquires (attempt 2 prime + emit) succeed normally.
+        # Subsequent acquires (re-claim prime + emit) succeed normally.
         proxy_pool = _FaultInjectingPoolProxy(wf_pool, [TimeoutError(), TimeoutError()])
         attempts_seen: list[int] = []
 
         async def _source(ctx: wf.StepContext) -> None:
             attempts_seen.append(ctx.attempt)
-            child = wf.chain_start(chain, {"item": 0}, map_index=0, trace_id=f"retry-{ctx.flow_id}")
+            child = wf.chain_start(
+                chain, {"item": 0}, map_index=0, trace_id=f"reclaim-{ctx.flow_id}"
+            )
             async with wf_pool.acquire() as conn, conn.transaction():
                 await ctx.emit_batch([child], cursor={"page": 0}, conn=conn)
 
@@ -938,19 +942,56 @@ async def test_transient_pool_target_timeout_retries_instead_of_terminal_failing
         )
         try:
             flow_id = (await runner.create_flow()).flow_id
+            # The marked expiry surfaces to the driver after the reclaim.
+            with pytest.raises(TimeoutError):
+                await runner.drive(flow_id, tick=0.01, max_ticks=200)
+            crashed = await wf_conn.fetch(
+                "SELECT status::text AS status, attempt, error_class, error_message "
+                f'FROM "{wf_schema}".wf_step_ledger '
+                "WHERE flow_id = $1 AND step_key = 'src' ORDER BY attempt",
+                flow_id,
+            )
+            assert len(crashed) == 1, [dict(row) for row in crashed]
+            assert crashed[0]["status"] == "crashed", dict(crashed[0])
+            assert crashed[0]["error_class"] == "TimeoutError", dict(crashed[0])
+            assert "Prime it ahead of the transaction, or omit conn=" in (
+                crashed[0]["error_message"] or ""
+            ), dict(crashed[0])
+            node = await wf_conn.fetchrow(
+                "SELECT status::text AS status, attempt "
+                f'FROM "{wf_schema}".jobs '
+                "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'src'",
+                flow_id,
+            )
+            assert node is not None
+            assert node["status"] == "scheduled", dict(node)
+            assert node["attempt"] == 1, dict(node)
+            # Pool pressure cleared: the re-claim completes the work.
             assert await runner.drive(flow_id, tick=0.01, max_ticks=200) == "terminal"
         finally:
             await runner.aclose()
 
+        # The re-run is the SAME logical attempt: the reclaim spent no retry
+        # budget (the ladder-burn world would read [1, 2]).
+        assert attempts_seen == [1, 1], attempts_seen
+        ledger = await wf_conn.fetch(
+            "SELECT status::text AS status, attempt, error_class "
+            f'FROM "{wf_schema}".wf_step_ledger '
+            "WHERE flow_id = $1 AND step_key = 'src' ORDER BY attempt",
+            flow_id,
+        )
+        assert [dict(row) for row in ledger] == [
+            {"status": "crashed", "attempt": 1, "error_class": "TimeoutError"},
+            {"status": "succeeded", "attempt": 2, "error_class": None},
+        ], [dict(row) for row in ledger]
         row = await wf_conn.fetchrow(
-            "SELECT status::text AS status, attempt, error_class, metadata "
+            "SELECT status::text AS status, attempt, metadata "
             f'FROM "{wf_schema}".jobs '
             "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'src'",
             flow_id,
         )
         assert row is not None
         assert row["status"] == "succeeded", dict(row)
-        assert attempts_seen == [1, 2], attempts_seen
         metadata = row["metadata"]
         decoded = json.loads(metadata) if isinstance(metadata, str) else metadata
         assert decoded.get(emit_mod.EMIT_CURSOR_KEY) == {"page": 0}

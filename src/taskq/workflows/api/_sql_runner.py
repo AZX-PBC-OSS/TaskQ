@@ -988,7 +988,7 @@ async def wf_conn_fetchval(
     acquire_timeout: float | None = None,
 ) -> Any:
     """One rendered statement's single value (the runner's ad-hoc read
-    seam — the schema rendered via the estate's validator).
+    seam, with the schema rendered via the estate's validator).
 
     *acquire_timeout* bounds the pool checkout; a runner caller passes its own
     settlement bound so a saturated pool expires the read instead of parking

@@ -1491,7 +1491,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     [step_idempotency_key(row.spec.step_key) for row in rows],
                     [row.spec.priority for row in rows],
                     [row.spec.start_to_close for row in rows],
-                    # the run's flow_id — one cohort per run on the round-robin queues.
+                    # the run's flow_id; one cohort per run on the round-robin queues.
                     [str(flow_id)] * len(rows),
                     [row.spec.required_worker_schema for row in rows],
                     [row.retry_curve[0] for row in rows],

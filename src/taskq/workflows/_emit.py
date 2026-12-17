@@ -87,7 +87,7 @@ from taskq.connections import _guard_caller_conn  # pyright: ignore[reportPrivat
 from taskq.constants import wake_channel, wf_emit_capacity_channel
 from taskq.obs import get_logger, get_meter
 from taskq.workflows._fork import FORK_CHUNK
-from taskq.workflows._machinery import machinery_region
+from taskq.workflows._machinery import MachineryTimeoutError, machinery_region
 from taskq.workflows._policy import declared_retry_kind, row_retry_curve
 from taskq.workflows._sql_finalize import WF_EMIT_ROTATION_BATCH
 from taskq.workflows._types import (
@@ -689,7 +689,7 @@ type _PoolTarget = tuple[str, int]
 #: Bound on the pool checkout that resolves a pool's cluster identity: the
 #: caller already holds a connection from the same pool, so an unbounded wait
 #: deadlocks the page against its own transaction. Expiry is transient pool
-#: saturation, so it raises ``TimeoutError`` (retryable) instead of the
+#: saturation, so it reclaims (a machinery ``TimeoutError``) instead of the
 #: deterministic ``EmitTransactionError`` (terminal).
 POOL_TARGET_ACQUIRE_TIMEOUT_S: Final[float] = 1.0
 _POOL_TARGET_MAX_ENTRIES: Final[int] = 128
@@ -730,15 +730,12 @@ def _prune_closed_pool_targets() -> None:
 async def _pool_target(pool: asyncpg.Pool, *, refresh: bool = False) -> _PoolTarget:
     """Return ``(current_database, system_identifier)`` for *pool*, cached per pool.
 
-    The checkout is bounded (:data:`POOL_TARGET_ACQUIRE_TIMEOUT_S`); expiring
-    that budget is transient pool saturation, so it raises the builtin
-    ``TimeoutError`` for the retry ladder. This is the one machinery seat that
-    keeps that disposition on purpose: the expiry's likeliest cause is the
-    authoring shape the message below names (the caller holding the pool's own
-    connections across ``conn=``), so the body is retried with the diagnosis on
-    the record rather than reclaiming a claim whose author has to change the
-    call anyway. Every genuine contract refusal below stays
-    ``EmitTransactionError``.
+    The bounded checkout and the identity probe are the machinery's own work:
+    expiring either reclaims the attempt (a ``MachineryTimeoutError``) rather
+    than spending the retry ladder, with the authoring diagnosis riding the
+    marker's cause so the reclaim record still names the likeliest cause (the
+    caller holding the pool's own connections across ``conn=``). Every
+    contract refusal below stays ``EmitTransactionError``.
     """
     import asyncpg
 
@@ -749,20 +746,28 @@ async def _pool_target(pool: asyncpg.Pool, *, refresh: bool = False) -> _PoolTar
         if cached is not None and cached[0] is pool:
             return cached[1]
     try:
-        async with pool.acquire(timeout=POOL_TARGET_ACQUIRE_TIMEOUT_S) as pooled:
+        async with machinery_region(
+            pool, timeout=POOL_TARGET_ACQUIRE_TIMEOUT_S, operation="pool target verification"
+        ) as pooled:
             if not isinstance(pooled, (asyncpg.Connection, asyncpg.pool.PoolConnectionProxy)):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: a duck-typed pool must be refused, not admitted, so the runtime shape check is the guard.
                 raise _refuse_caller_transaction(
                     "the workflow pool handed out a connection that is not asyncpg's; "
                     "cluster identity cannot be verified, so conn= is refused."
                 )
             row = await pooled.fetchrow(POOL_TARGET_SQL)
-    except TimeoutError as exc:
-        raise TimeoutError(
+    except MachineryTimeoutError as marker:
+        # The expiry is the machinery's and reclaims; the diagnosis is the
+        # author's to act on, so it rides the marker's cause, which is what
+        # the reclaim records (taskq.workflows._machinery.recorded_fault).
+        # The raw expiry stays chained under the diagnosis.
+        diagnosis = TimeoutError(
             "no connection was available on the workflow pool to verify the target "
             f"(waited {POOL_TARGET_ACQUIRE_TIMEOUT_S:g}s); the caller holds the pool's "
             "connections itself, so cold-cache conn= on a saturated pool cannot be "
             "verified until it frees one. Prime it ahead of the transaction, or omit conn=."
-        ) from exc
+        )
+        diagnosis.__cause__ = marker.__cause__
+        raise marker from diagnosis
     except asyncpg.InsufficientPrivilegeError as exc:
         raise _refuse_caller_transaction(
             "workflow pool cannot read pg_control_system() to verify cluster identity; "

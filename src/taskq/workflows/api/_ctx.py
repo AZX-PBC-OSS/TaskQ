@@ -109,8 +109,8 @@ def build_step_context(
     ``JobContext`` when the fleet dispatched this attempt (so a shutdown
     or an operator cancel mid-body is visible through the frozen
     context), an embedder's ``CancelState`` on the direct door when one
-    was injected, and ``None`` — a fresh unset event at
-    ``CancelOrigin.NONE`` — for a direct/unit run that injected none.
+    was injected, and ``None`` (a fresh unset event at
+    ``CancelOrigin.NONE``) for a direct/unit run that injected none.
 
     ``acquire_timeout`` is the claim's pool-checkout bound: every machinery
     read the context's own statements make (a substep's ledger claim and
