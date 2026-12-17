@@ -48,6 +48,13 @@ class ReservationHandle:
     ``release()`` calls ``ConcurrencyReservation.release(slot_index, worker_id, pool)``,
     which frees a covered slot or deletes one marked ``draining``. Idempotent.
 
+    ``release()`` accepts a keyword-only ``pg_pool`` override so a caller whose
+    acquisition-time pool was closed by credential hot-reload can free the slot
+    through the replacement pool. Omitting it falls back to the captured
+    ``pool``. An in-memory handle (``pool is None``, backed by the in-memory
+    slot table) ignores the override entirely and stays in memory, so a live
+    pool can never misroute a release away from the store that holds the slot.
+
     ``slot_index`` is whatever ``acquire()`` returned, in practice a
     :class:`~taskq.ratelimit.reservation.SlotLease`, an ``int`` subclass that
     also carries the lease fence.  Storing and handing it back unchanged is
@@ -65,8 +72,9 @@ class ReservationHandle:
     worker_id: UUID
     pool: "asyncpg.Pool | None"
 
-    async def release(self) -> None:
-        await self.reservation.release(self.slot_index, self.worker_id, self.pool)
+    async def release(self, *, pg_pool: "asyncpg.Pool | None" = None) -> None:
+        pool = pg_pool if (pg_pool is not None and self.pool is not None) else self.pool
+        await self.reservation.release(self.slot_index, self.worker_id, pool)
 
 
 @dataclass(slots=True)
@@ -77,6 +85,12 @@ class RateLimitHandle:
     path, token consumption is permanent).  When ``refund_on_release`` is
     ``True`` (rollback path), ``release()`` refunds ``count`` tokens via
     ``primitive.refund()``.
+
+    ``release()`` accepts keyword-only ``pg_pool`` / ``redis_client`` overrides
+    so a refund can reach a replacement store after credential hot-reload.
+    Each override falls back independently to the client captured at
+    acquisition time when omitted, and the refund primitive still dispatches
+    on the store that actually paid the token.
     """
 
     name: str
@@ -89,14 +103,19 @@ class RateLimitHandle:
     count: float = 1.0
     refund_on_release: bool = True
 
-    async def release(self) -> None:
+    async def release(
+        self,
+        *,
+        pg_pool: "asyncpg.Pool | None" = None,
+        redis_client: "redis_async.Redis | None" = None,
+    ) -> None:
         if not self.refund_on_release:
             return
         await self.primitive.refund(
             self.decision,
             count=self.count,
-            redis_client=self.redis_client,
-            pg_pool=self.pg_pool,
+            redis_client=redis_client if redis_client is not None else self.redis_client,
+            pg_pool=pg_pool if pg_pool is not None else self.pg_pool,
             clock=self.clock,
             settings=self.settings,
         )

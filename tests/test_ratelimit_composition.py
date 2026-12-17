@@ -308,6 +308,174 @@ async def test_release_order_is_reverse() -> None:
     assert release_names == ["b", "a", "r"]
 
 
+# ── Live store overrides on post-actor release ─────────────────
+
+
+class _PoolRecordingReservation(ConcurrencyReservation):
+    """Reservation double that records which pool each release was routed to."""
+
+    __slots__ = ("released_pools",)
+
+    def __init__(self, name: str = "pool-routed") -> None:
+        super().__init__(name=name, slots=1, lease=timedelta(seconds=10))
+        self.released_pools: list[Any] = []
+
+    async def release(self, slot_index: int, worker_id: UUID, pool: Any = None) -> None:
+        self.released_pools.append(pool)
+
+
+class _RefundRecordingBucket(TokenBucket):
+    """Token bucket double that records the client overrides each refund received."""
+
+    __slots__ = ("refund_clients",)
+
+    def __init__(self, name: str = "tb") -> None:
+        super().__init__(name=name, capacity=10.0, refill_per_second=1.0, backend="memory")
+        self.refund_clients: list[tuple[Any, Any]] = []
+
+    async def refund(
+        self,
+        decision: RateLimitDecision,
+        *,
+        count: float = 1.0,
+        redis_client: Any = None,
+        pg_pool: Any = None,
+        clock: Any = None,
+        settings: Any = None,
+    ) -> None:
+        self.refund_clients.append((redis_client, pg_pool))
+
+
+def _rate_limit_handle(
+    bucket: TokenBucket, *, pg_pool: Any = None, redis_client: Any = None
+) -> RateLimitHandle:
+    return RateLimitHandle(
+        name=bucket.name,
+        primitive=bucket,
+        decision=RateLimitDecision(
+            allowed=True,
+            remaining=9.0,
+            retry_after=timedelta(0),
+            bucket_name=bucket.name,
+            backend="memory",
+        ),
+        redis_client=redis_client,
+        pg_pool=pg_pool,
+        clock=None,
+    )
+
+
+async def test_reservation_release_routes_through_the_live_pool() -> None:
+    """A pool-backed handle releases through the supplied pool, and falls back
+    to its acquisition-time pool when the caller supplies none."""
+    reservation = _PoolRecordingReservation()
+    acquisition_pool: Any = object()
+    replacement_pool: Any = object()
+    handle = ReservationHandle(
+        name=reservation.name,
+        reservation=reservation,
+        slot_index=0,
+        job_id=new_uuid(),
+        worker_id=new_uuid(),
+        pool=acquisition_pool,
+    )
+
+    await handle.release()
+    await handle.release(pg_pool=replacement_pool)
+
+    assert reservation.released_pools == [acquisition_pool, replacement_pool]
+
+
+async def test_in_memory_reservation_release_ignores_a_live_pool_override() -> None:
+    """An in-memory handle stays in memory: a live pool cannot misroute its
+    release away from the table that actually holds the slot."""
+    clock = FakeClock(_START)
+    reg = RateLimitRegistry()
+    reservation = _reservation("res", slots=1, clock=clock)
+    reg.register(reservation)
+    acquired = await reg.acquire_for_actor(
+        rate_limits=[],
+        reservations=["res"],
+        job_id=new_uuid(),
+        worker_id=new_uuid(),
+        clock=clock,
+    )
+    handle = acquired[0]
+    assert isinstance(handle, ReservationHandle)
+
+    # A plain object is not a pool: any attempt to release through it would
+    # raise instead of freeing the slot.
+    not_a_pool: Any = object()
+    await handle.release(pg_pool=not_a_pool)
+
+    assert await reservation.peek() == {"free_count": 1, "total_slots": 1, "held_count": 0}
+
+
+async def test_rate_limit_release_routes_refunds_through_live_clients() -> None:
+    """Both overrides reach ``primitive.refund()``; each falls back to the
+    client captured at acquisition time when omitted."""
+    bucket = _RefundRecordingBucket()
+    captured_pg: Any = object()
+    captured_redis: Any = object()
+    replacement_pg: Any = object()
+    replacement_redis: Any = object()
+    handle = _rate_limit_handle(bucket, pg_pool=captured_pg, redis_client=captured_redis)
+
+    await handle.release()
+    await handle.release(pg_pool=replacement_pg)
+    await handle.release(redis_client=replacement_redis)
+    await handle.release(pg_pool=replacement_pg, redis_client=replacement_redis)
+
+    assert bucket.refund_clients == [
+        (captured_redis, captured_pg),
+        (captured_redis, replacement_pg),
+        (replacement_redis, captured_pg),
+        (replacement_redis, replacement_pg),
+    ]
+
+
+async def test_rate_limit_release_after_actor_completion_never_refunds() -> None:
+    """The post-actor no-refund guard still wins over a supplied live client."""
+    bucket = _RefundRecordingBucket()
+    handle = _rate_limit_handle(bucket)
+    handle.refund_on_release = False
+
+    await handle.release(pg_pool=object(), redis_client=object())
+
+    assert bucket.refund_clients == []
+
+
+async def test_release_for_actor_forwards_the_live_pool_to_builtin_handles() -> None:
+    """The live pool reaches built-in handles while a custom
+    ``AcquiredResource`` is still released through its zero-argument contract.
+
+    Post-actor release disables ``RateLimitHandle`` refunds, so the forwarded
+    pool is observed on the reservation handle; the rate-limit handle's own
+    forwarding is covered by ``test_rate_limit_release_routes_refunds_through_live_clients``.
+    """
+    reg = RateLimitRegistry()
+    reservation = _PoolRecordingReservation()
+    acquisition_pool: Any = object()
+    replacement_pool: Any = object()
+    reservation_handle = ReservationHandle(
+        name=reservation.name,
+        reservation=reservation,
+        slot_index=0,
+        job_id=new_uuid(),
+        worker_id=new_uuid(),
+        pool=acquisition_pool,
+    )
+    custom_order: list[str] = []
+    custom = _RecordingHandle("custom", custom_order)
+
+    with structlog.testing.capture_logs() as logs:
+        await reg.release_for_actor([custom, reservation_handle], pg_pool=replacement_pool)
+
+    assert reservation.released_pools == [replacement_pool]
+    assert custom_order == ["custom"]
+    assert [event for event in logs if event["event"] == "ratelimit-rollback-failure"] == []
+
+
 # ── retry_after=None uses DEFAULT_RESERVATION_BACKOFF ─────────
 
 
@@ -1453,7 +1621,8 @@ async def test_release_failure_is_best_effort_without_cancellation() -> None:
 async def test_memory_reservation_release_failure_reports_memory_backend(
     refund_failures_reader: InMemoryMetricReader,
 ) -> None:
-    """A failed pool-less reservation release is attributed to its memory store."""
+    """A failed pool-less reservation release is attributed to its memory store,
+    even when a live pool override is on offer."""
 
     class _FailingReservation(ConcurrencyReservation):
         async def release(self, slot_index: int, worker_id: UUID, pool: Any = None) -> None:
@@ -1471,7 +1640,8 @@ async def test_memory_reservation_release_failure_reports_memory_backend(
         pool=None,
     )
 
-    await RateLimitRegistry().release_for_actor([handle])
+    not_a_pool: Any = object()
+    await RateLimitRegistry().release_for_actor([handle], pg_pool=not_a_pool)
 
     points = counter_data_points(refund_failures_reader, "taskq.ratelimit.refund_failures")
     assert len(points) == 1

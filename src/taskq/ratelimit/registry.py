@@ -576,16 +576,29 @@ def _report_release_failure(
     record_ratelimit_refund_failure(handle.name, backend, error_type=error_class)
 
 
-async def _release_once_bounded(handle: AcquiredResource, step_timeout: float) -> None:
-    """Run one handle release under its slice of the cleanup budget."""
+async def _release_once_bounded(
+    handle: AcquiredResource,
+    step_timeout: float,
+    pg_pool: "asyncpg.Pool | None",
+) -> None:
+    """Run one handle release under its slice of the cleanup budget.
+
+    A built-in handle takes the live *pg_pool* override (see
+    :meth:`RateLimitRegistry.release_for_actor`); any other
+    ``AcquiredResource`` keeps the protocol's zero-argument ``release()``.
+    """
     async with asyncio.timeout(step_timeout):
-        await handle.release()
+        if isinstance(handle, (ReservationHandle, RateLimitHandle)):
+            await handle.release(pg_pool=pg_pool)
+        else:
+            await handle.release()
 
 
 async def _release_handles_bounded(
     acquired: Sequence["AcquiredResource"],
     *,
     budget: _CleanupBudget,
+    pg_pool: "asyncpg.Pool | None",
     on_released: Callable[[AcquiredResource], None] | None = None,
 ) -> asyncio.CancelledError | None:
     """Release *acquired* in reverse order, one bounded attempt per handle.
@@ -606,6 +619,8 @@ async def _release_handles_bounded(
     Cancellations are absorbed until every handle has had its attempt, then
     the first is returned so the caller can re-raise it unchanged; ``on_released``
     runs after each successful release (the reservation release-wake hook).
+    *pg_pool* is forwarded to every built-in handle's release (see
+    :func:`_release_once_bounded`).
     """
     cancellation: asyncio.CancelledError | None = None
     loop = asyncio.get_running_loop()
@@ -618,7 +633,7 @@ async def _release_handles_bounded(
         # first suspension, a release that never suspends completes), and
         # the failure line reports the 0.0 slice honestly.
         step_timeout = max(0.0, (deadline - loop.time()) / remaining_steps)
-        release_task = asyncio.ensure_future(_release_once_bounded(handle, step_timeout))
+        release_task = asyncio.ensure_future(_release_once_bounded(handle, step_timeout, pg_pool))
         while True:
             # Why wait() and not shield(): wait never propagates the release
             # task's outcome, so a failure cannot replace the caller's
@@ -2825,7 +2840,11 @@ class RateLimitRegistry:
             # handle recovered from an acquire that was settled after this
             # cancellation, and the helper absorbs any cancellation that
             # lands during the release.
-            rollback_cancellation = await _release_handles_bounded(acquired, budget=budget)
+            # No pool override: every handle here was built by this attempt
+            # and already carries that attempt's exact store clients.
+            rollback_cancellation = await _release_handles_bounded(
+                acquired, budget=budget, pg_pool=None
+            )
             if rollback_cancellation is not None and not isinstance(exc, asyncio.CancelledError):
                 # A cancellation arriving while unwinding an ordinary denial is a
                 # live control signal, so it wins over the denial rather than
@@ -3190,12 +3209,20 @@ class RateLimitRegistry:
         A successful ``ReservationHandle`` release wakes local retries parked
         on that bucket (see :meth:`_notify_bucket_release`).
 
-        Why *pg_pool* is unused: each handle captured the pool it needs at
-        acquisition time, so ``handle.release()`` is self-contained. The
-        parameter mirrors :meth:`acquire_for_actor`, which does need it, so
-        the acquire/release pair reads as one symmetric surface at the call
-        site (``taskq.worker._consumer`` passes the same ``worker_pool`` to
-        both). It is public API, so it is kept rather than removed.
+        *pg_pool* is a live override for a replacement Postgres pool: when
+        credential hot-reload swaps ``deps.worker_pool`` and closes the old
+        pool, a pool-backed reservation must release through the new one or
+        its release fails against the closed pool and strands its slot.
+        Built-in handles receive it as ``release(pg_pool=pg_pool)``; ``None``
+        falls back to the pool each handle captured at acquisition time, so
+        callers that pass nothing keep the old behaviour. Two exceptions are
+        deliberate: an in-memory ``ReservationHandle`` (``pool is None``)
+        ignores the override and releases from its in-memory slot table, and
+        a custom ``AcquiredResource`` is always invoked as its protocol's
+        zero-argument ``release()``. When a ``RateLimitHandle`` is released
+        directly for rollback, its refund dispatches on the store recorded in
+        its decision, so a Redis-paid token is refunded to Redis even when a
+        pool is supplied.
         """
         for handle in acquired:
             if isinstance(handle, RateLimitHandle):
@@ -3205,6 +3232,7 @@ class RateLimitRegistry:
             acquired,
             budget=_CleanupBudget(budget=_CANCELLATION_CLEANUP_TIMEOUT_SECS),
             on_released=self._notify_released_handle,
+            pg_pool=pg_pool,
         )
         if cancellation is not None:
             raise cancellation

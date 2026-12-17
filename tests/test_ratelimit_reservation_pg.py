@@ -14,6 +14,7 @@ from uuid import UUID
 
 import asyncpg
 import pytest
+import structlog
 
 from taskq._ids import new_base62, new_uuid
 from taskq.backend._sql import build_heartbeat_sql as _build_heartbeat_sql
@@ -25,7 +26,8 @@ from taskq.exceptions import (
     ReservationSlotShapeViolation,
     ReservationUnavailable,
 )
-from taskq.ratelimit.registry import queue_concurrency_reservation_name
+from taskq.ratelimit.composition import RateLimitHandle, ReservationHandle
+from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import (
     ConcurrencyReservation,
     SlotSyncTarget,
@@ -33,6 +35,7 @@ from taskq.ratelimit.reservation import (
     sync_slots_with_conn,
     verify_reservation_slots,
 )
+from taskq.ratelimit.token_bucket import TokenBucket
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
@@ -1922,3 +1925,79 @@ async def test_a_zero_slot_partition_drain_ignores_the_current_budget(
         )
         == 0
     )
+
+
+# ── releasing through the pool that replaced a closed one ───────────
+
+
+async def test_release_after_the_acquisition_pool_closes_uses_the_live_pool(
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A credential reload that closes the acquisition-time pool must not strand
+    a held slot or its spent token.
+
+    The admission runs on one pool, that pool is closed while the handles are
+    still held (the hot-reload shape), and both releases then run against the
+    replacement pool: the reservation slot frees, the token refund lands, no
+    ``ratelimit-rollback-failure`` is logged, and a second job is admitted
+    immediately.
+    """
+    schema = module_pg_schema.schema_name
+    settings = WorkerSettings.load_from_dict(
+        {"pg_dsn": module_pg_schema.pg_dsn, "schema_name": schema}
+    )
+    old_pool = await asyncpg.create_pool(module_pg_schema.pg_dsn)
+    new_pool: asyncpg.Pool | None = None
+    try:
+        new_pool = await asyncpg.create_pool(module_pg_schema.pg_dsn)
+        bucket = queue_concurrency_reservation_name(_unique_name())
+        reservation = ConcurrencyReservation(name=bucket, slots=1, lease=_LEASE, schema=schema)
+        await reservation.ensure_slots(old_pool)
+        token_bucket = TokenBucket(
+            name=_unique_name(), capacity=2.0, refill_per_second=0.0, backend="postgres"
+        )
+        registry = RateLimitRegistry()
+        registry.register_queue_cap_reservation(reservation)
+        registry.register(token_bucket)
+
+        acquired = await registry.acquire_for_actor(
+            rate_limits=[token_bucket.name],
+            reservations=[bucket],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            pg_pool=old_pool,
+            settings=settings,
+        )
+        token_handle = next(handle for handle in acquired if isinstance(handle, RateLimitHandle))
+        spent = await token_bucket.peek(pg_pool=old_pool, settings=settings)
+        assert spent.tokens_remaining == 1.0
+
+        await old_pool.close()
+
+        with structlog.testing.capture_logs() as logs:
+            await token_handle.release(pg_pool=new_pool)
+            await registry.release_for_actor(acquired, pg_pool=new_pool)
+
+        assert [event for event in logs if event["event"] == "ratelimit-rollback-failure"] == []
+        restored = await token_bucket.peek(pg_pool=new_pool, settings=settings)
+        assert restored.tokens_remaining == 2.0
+        assert await reservation.peek(new_pool) == {
+            "free_count": 1,
+            "total_slots": 1,
+            "held_count": 0,
+        }
+
+        next_job = await registry.acquire_for_actor(
+            rate_limits=[],
+            reservations=[bucket],
+            job_id=new_uuid(),
+            worker_id=new_uuid(),
+            pg_pool=new_pool,
+            settings=settings,
+        )
+        assert isinstance(next_job[0], ReservationHandle)
+        await registry.release_for_actor(next_job, pg_pool=new_pool)
+    finally:
+        for pool in (new_pool, old_pool):
+            if pool is not None and not pool.is_closing():
+                await pool.close()
