@@ -75,31 +75,6 @@ async def _body() -> str:
     return "ran"
 
 
-async def probe_sync_reducer_accepted(pool: asyncpg.Pool, wsql: WorkflowSql) -> None:
-    # MUST_ERROR(reportArgumentType, invalid-argument-type): reducers are
-    # ``dict[str, Callable[[], Awaitable[None]]]``; a sync callable is the
-    # wrong shape (the body's await is the tx2-boundary contract). Every
-    # other kwarg is well-typed — only the violation reds (both checkers).
-    await finalize_node(
-        pool,
-        wsql,
-        flow_id=_JID,
-        job_id=_JID,
-        step_key="s",
-        worker_id=_JID,
-        attempt=1,
-        claim_epoch=0,
-        outcome="succeeded",
-        reducers={
-            "join": _sync_body
-        },  # MUST_ERROR(reportArgumentType, invalid-argument-type) (sync, not Awaitable)
-    )
-
-
-def _sync_body() -> None:
-    return None
-
-
 async def probe_bad_outcome(pool: asyncpg.Pool, wsql: WorkflowSql) -> None:
     # MUST_ERROR(reportArgumentType, invalid-argument-type): outcome is
     # Literal['succeeded','failed','cancelled','crashed','abandoned'].

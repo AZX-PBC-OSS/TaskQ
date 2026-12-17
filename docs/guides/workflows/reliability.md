@@ -84,10 +84,9 @@ The `wf_edge` table is the truth for dependencies; the `deps_pending` counter
 on a row is a cache. The maintenance sweep re-derives counters from the edge
 ledger, so a crash between the two steps is repaired without replaying work.
 
-The guarantee this gives you: a node body runs at least once, and database
-effects written through the ledger and the composite arbiter happen exactly
-once. If a reducer body raises, the transaction rolls back and the join
-re-fires later, so a reducer can run more than once. Make external side
+The guarantee this gives you: a node body runs at least once — a claim whose
+worker dies is reclaimed and re-run — and database effects written through the
+ledger and the composite arbiter happen exactly once. Make external side
 effects idempotent or route them through `ctx.substep`.
 
 ### Cancellation is fenced

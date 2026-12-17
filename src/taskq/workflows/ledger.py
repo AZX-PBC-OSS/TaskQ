@@ -38,8 +38,9 @@ regimes COMPOSE instead of racing: same slot twice → one run.
 Exactly-once
 for DB-LOCAL effects (steps share the enqueue connection pattern; the ledger
 PK physically blocks double-recording); AT-LEAST-once for external effects,
-with the ledger dedup. Join/reducer BODIES are covered by the same boundary:
-a raising reducer rolls tx2 back and the body RE-RUNS on re-fire.
+with the ledger dedup. The FIRES themselves are exactly-once: the
+``wf_join_fire`` UNIQUE makes a re-derived join fire once, so the outbox rows
+that deliver its consumers are written once.
 """
 
 from __future__ import annotations
@@ -545,10 +546,9 @@ async def insert_flow_run(
     retry_kind = declared_retry_kind(entry.retry_kind, what="flow retry_kind")
     flow_id = new_uuid()
     # the root's metadata names the workflow whose registered definition
-    # carries the run's step bodies — the sweep's fire arm resolves a healed
-    # join's reducer from that definition (D1, body-from- definition), in
-    # whatever process heals. Schema-level, not process-level: the memo in
-    # workflows/_reducers.py is a cache only.
+    # carries the run's step bodies — the sweep's fire arm checks a healed
+    # join against that definition registry (D1, body-from-definition), in
+    # whatever process heals. Schema-level, not process-level.
     root_metadata: dict[str, object] = {"flow_id": str(flow_id)}
     if entry.name:
         root_metadata["workflow"] = entry.name

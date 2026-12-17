@@ -33,13 +33,14 @@ from taskq.backend._protocol import JobId
 from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED
 from taskq.workflows import WorkflowRunError, retry_workflow_node
 from taskq.workflows._cli import FlowNodeRow, stuck_lines
-from taskq.workflows._reducers import forget_flow_reducers, register_flow_reducers
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._status import reconstruct_workflow_status
 from taskq.workflows._sweep import sweep_join_rederive
 from tests._wf_fixtures import (
+    StatementFaultPool,
     fire_count,
     node_state,
+    outbox_count,
     seed_flow,
     seed_join,
     seed_running_node,
@@ -620,14 +621,17 @@ async def test_flow_fenced_parent_on_cancelled_run_gets_no_retry_remedy(
         await retry_workflow_node(wf_pool, schema=wf_schema, flow_id=flow_id, node_key="extract")
 
 
-async def test_cancelled_parent_resolution_rolls_back_with_a_raising_reducer(
+async def test_cancelled_parent_resolution_rolls_back_with_a_late_fault(
     wf_pool: asyncpg.Pool[asyncpg.Record],
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_sql: WorkflowSql,
 ) -> None:
-    """A reducer failure later in the pass rolls back the new terminal write
-    and its event together with the fire; no half-resolution may commit."""
+    """The pass is one transaction: a connection failure in its maintenance leg
+    rolls back the new cancelled-parent resolution (its terminal write and its
+    event) together with the fire and its outbox rows. The retry through the
+    same pool commits each of them exactly once — no half-resolution may
+    commit, and no resolution may be stranded by the failed pass."""
     cancelled_flow = await seed_flow(wf_conn, wf_schema)
     cancelled = await seed_running_node(wf_conn, wf_schema, cancelled_flow, step_key="cancelled")
     unreachable = await seed_join(wf_conn, wf_schema, cancelled_flow, step_key="join", deps=1)
@@ -638,31 +642,73 @@ async def test_cancelled_parent_resolution_rolls_back_with_a_raising_reducer(
 
     fire_flow = await seed_flow(wf_conn, wf_schema)
     succeeded = await seed_running_node(wf_conn, wf_schema, fire_flow, step_key="ok")
-    firing = await seed_join(wf_conn, wf_schema, fire_flow, step_key="boom", deps=1)
+    firing = await seed_join(
+        wf_conn,
+        wf_schema,
+        fire_flow,
+        step_key="fired",
+        deps=1,
+        consumers=[
+            {
+                "step_key": "downstream",
+                "actor": "wf",
+                "queue": "default",
+                "payload": {"next": True},
+                "map_index": None,
+            }
+        ],
+    )
     await _seed_policy_edge(wf_conn, wf_schema, firing, succeeded, fire_flow, policy="collect")
     await _set_status(wf_conn, wf_schema, succeeded, "succeeded")
 
-    async def _boom() -> None:
-        raise RuntimeError("reducer rejected the batch")
-
-    register_flow_reducers(fire_flow, {"boom": _boom})
-    try:
-        with pytest.raises(RuntimeError, match="reducer rejected the batch"):
-            await sweep_join_rederive(wf_pool, wf_sql)
-    finally:
-        forget_flow_reducers(fire_flow)
+    # The pass's maintenance leg fails at the connection boundary, after the
+    # rederive's stamps and the fire arm's fire + outbox rows.
+    faulting_pool = StatementFaultPool(wf_pool, fault_statement=wf_sql.workflow_root_maintain)
+    with pytest.raises(asyncpg.InterfaceError, match="the connection dropped mid-pass"):
+        await sweep_join_rederive(faulting_pool, wf_sql)
+    assert faulting_pool.faulted, (
+        "the fault never fired — the pass never reached its maintenance leg"
+    )
+    # The fault landed AFTER the writes whose rollback is under test: a pass
+    # that faulted before the fire arm would make every assertion below pass
+    # vacuously.
+    assert wf_sql.sweep_fire in faulting_pool.observed
+    assert wf_sql.outbox_insert in faulting_pool.observed
 
     state = await node_state(wf_conn, wf_schema, unreachable)
     assert state["status"] == "pending", state
     assert state["metadata"].get("blocking_reason") == "join", state
     assert "cancelled_parent" not in state["metadata"], state
     assert await fire_count(wf_conn, wf_schema, firing) == 0
+    assert await outbox_count(wf_conn, wf_schema, firing) == 0
     events = await wf_conn.fetchval(
         f'SELECT count(*) FROM "{wf_schema}".job_events '
         "WHERE job_id = $1 AND kind = 'state_change'",
         unreachable,
     )
     assert events == 0
+
+    # The fault cleared: the same pass resolves the cancelled child and fires
+    # the join, each exactly once.
+    healed = await sweep_join_rederive(wf_pool, wf_sql)
+    assert healed.cancelled_parent == 1, healed
+    assert [f.join_job_id for f in healed.fired] == [firing], healed
+
+    resolved = await node_state(wf_conn, wf_schema, unreachable)
+    assert resolved["status"] == "cancelled", resolved
+    assert resolved["metadata"].get("cancelled_parent") == str(cancelled), resolved
+    error_class = await wf_conn.fetchval(
+        f'SELECT error_class FROM "{wf_schema}".jobs WHERE id = $1', unreachable
+    )
+    assert error_class == CANCEL_ORIGIN_PARENT_CANCELLED, error_class
+    assert await fire_count(wf_conn, wf_schema, firing) == 1
+    assert await outbox_count(wf_conn, wf_schema, firing) == 1
+    events = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".job_events '
+        "WHERE job_id = $1 AND kind = 'state_change'",
+        unreachable,
+    )
+    assert events == 1
 
 
 @pytest.mark.parametrize("policy", ["collect", "maybe"])

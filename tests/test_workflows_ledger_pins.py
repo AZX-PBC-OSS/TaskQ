@@ -6,9 +6,9 @@ double-run, the two-transaction claim, the replay that launches a second
 run), the red output recorded to ``.measurements/ledger-pin-reds.json``,
 the shipped shape green. The contract the pins state: EXACTLY-once for
 DB-local effects (the ledger claim + the ON CONFLICT path), AT-LEAST-once
-for external effects with the ledger dedup — join/reducer bodies covered
-by the same boundary (a raising reducer rolls tx2 back and the body
-RE-RUNS on re-fire).
+for external effects with the ledger dedup. The FIRES themselves are
+exactly-once: the ``wf_join_fire`` UNIQUE makes a re-derived join fire once,
+so the outbox rows that deliver its consumers are written once.
 """
 
 from __future__ import annotations

@@ -759,9 +759,9 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     async def wf_terminal_hook_settle_call() -> int:
         # The run-level terminal hook's isolated backstop: settling a run's hook
         # is bounded row work of its own, so it never rides the re-derive arm's
-        # transaction (which runs the user's reducer bodies). One bounded batch
-        # per pass over ``jobs_wf_on_terminal_pending_idx``; the drain loop pulls
-        # the remainder. The lazy import keeps the import law.
+        # transaction (which fires joins and delivers their consumers). One
+        # bounded batch per pass over ``jobs_wf_on_terminal_pending_idx``; the
+        # drain loop pulls the remainder. The lazy import keeps the import law.
         from taskq.workflows._effects import settle_terminal_hooks
         from taskq.workflows.engine import render_workflow_sql
 
@@ -1393,15 +1393,15 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             # lock-first re-derive + fire: heals the tx1→tx2 crash window (the
             # parent terminalized, the decrement/fire never ran) by reconciling
             # the counter cache from the edge ledger, firing the firable joins
-            # and running their reducer bodies (at-least-once, tx-scoped,
-            # resolved durably from the registered definition — the flow root's
-            # stamped workflow name — not from the finalizing process's
-            # memory). * wf_outbox_drain — the delivery half: inserts the fired
+            # and delivering their consumers (the fire's outbox rows ride the
+            # pass's transaction; a fired join whose stamped workflow name is
+            # not registered in this process is stamped ``body_unavailable``
+            # and warned — the deployment defect is loud, never a wedged join).
+            # * wf_outbox_drain — the delivery half: inserts the fired
             # joins' consumer rows idempotently (the composite arbiter) and
             # flips the undelivered flag in the same tx. * wf_phantom_reap —
             # fences 'running' ledger rows on terminal flows (the rows-alone
-            # reconstruction reconciles, pin 15) and drops the terminal flows'
-            # reducer-cache entries (the memo's bound). UndefinedTableError
+            # reconstruction reconciles, pin 15). UndefinedTableError
             # tolerance: a rolling deploy may run this code against a schema
             # the 01.00.24 round has not landed on yet — a per-tick warn until
             # the migration applies, never the deliberately-fatal streak (the
@@ -1419,8 +1419,8 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
         _SweepSpec(
             # wf_terminal_hook_settle — the run-level terminal hook's isolated
             # backstop, deliberately its own short arm: settlement is bounded
-            # row work and must not ride the re-derive arm's user-reducer
-            # transaction. It sits between the re-derive (whose maintenance leg
+            # row work and must not ride the re-derive arm's fire transaction.
+            # It sits between the re-derive (whose maintenance leg
             # terminalizes drained roots eagerly) and the drain that delivers
             # what it wrote, so a run settled here materializes its hook in the
             # same tick. A drain: every batch commits, so a backlog deeper than

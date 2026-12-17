@@ -233,13 +233,13 @@ async def test_pin_23_tx2_decrement_guard_deps_never_negative(
     # fence does not see — tx1's rowcount gate admitted this worker once).
     async with module_pg_pool.acquire() as tx2_conn:
         first_hits, first_fired = await engine_mod._run_tx2(  # pyright: ignore[reportPrivateUsage]  # Why: the pin drives the tx2 seam directly — the guard under mutation lives here.
-            tx2_conn, wf_sql, flow_id=flow_id, parent_id=parent, reducers=None
+            tx2_conn, wf_sql, flow_id=flow_id, parent_id=parent
         )
         assert first_hits and first_hits[0].deps_pending == 0
         assert len(first_fired) == 1
 
         second_hits, second_fired = await engine_mod._run_tx2(  # pyright: ignore[reportPrivateUsage]
-            tx2_conn, wf_sql, flow_id=flow_id, parent_id=parent, reducers=None
+            tx2_conn, wf_sql, flow_id=flow_id, parent_id=parent
         )
     engine_redlog.red(
         "pin23-decrement-guard",

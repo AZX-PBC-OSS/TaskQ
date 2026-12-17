@@ -245,12 +245,13 @@ def released_run_slots_cte_for_drained_graph(terminalized_flows_sql: str) -> str
 
 #: The ``metadata.blocking_reason`` markers that are NOT a resolution once the
 #: row's join counter is zero: a fired join keeps its retained ``join`` marker
-#: while its body executes, and a fired join whose reducer body resolved
-#: nowhere keeps the ``body_unavailable`` loudness stamp. Both rows are
-#: CLAIMABLE work, so every read that has to tell a resolved representation
-#: from live work reads this one set: the state projection below, the run-level
-#: liveness predicates (root maintenance and the gated root failure), the loop
-#: exhaust's sibling scan, and the derivation's own ``is_blocked_row``.
+#: while its body executes, and a fired join whose workflow definition is not
+#: registered in the healing process keeps the ``body_unavailable`` loudness
+#: stamp. Both rows are CLAIMABLE work, so every read that has to tell a
+#: resolved representation from live work reads this one set: the state
+#: projection below, the run-level liveness predicates (root maintenance and
+#: the gated root failure), the loop exhaust's sibling scan, and the
+#: derivation's own ``is_blocked_row``.
 #: A new non-blocking marker joins here, never as a fifth hand-written tuple.
 CLAIMABLE_MARKERS_AT_ZERO_DEPS: Final[tuple[str, ...]] = ("join", "body_unavailable")
 

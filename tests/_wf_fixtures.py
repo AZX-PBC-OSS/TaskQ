@@ -696,11 +696,10 @@ async def seed_flow(
     """The flow-run row: a jobs row, step_key = the entry marker, the run
     scope. Its status IS the run's status (the linearization point).
     ``workflow`` stamps the root's metadata with the workflow's registered
-    name — the sweep's fire arm resolves a healed join's reducer body from
-    that REGISTERED DEFINITION (the durable, cross-process leg; the
-    process-local memo is a cache). The stamp is what ``insert_flow_run``
-    writes for a named flow; the seed passes it through so the pins drive
-    the shipped shape."""
+    name — the sweep's fire arm checks a healed join's step body against that
+    REGISTERED DEFINITION (the durable, cross-process leg). The stamp is what
+    ``insert_flow_run`` writes for a named flow; the seed passes it through so
+    the pins drive the shipped shape."""
     flow_id = new_uuid()
     metadata: dict[str, object] = {"flow_id": str(flow_id)}
     if workflow:
@@ -912,6 +911,16 @@ async def fire_count(conn: asyncpg.Connection, schema: str, join_id: JobId) -> i
     )
 
 
+async def outbox_count(conn: asyncpg.Connection, schema: str, join_id: JobId) -> int:
+    """How many outbox rows the join's fire delivered (one per declared consumer)."""
+    return int(
+        await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".wf_outbox WHERE join_job_id = $1',
+            join_id,
+        )
+    )
+
+
 class StatementRecordingPool:
     """A recording proxy over a REAL pool (count, never answer).
 
@@ -962,6 +971,79 @@ class StatementRecordingPool:
                     return getattr(conn, name)
 
             yield _RecordingConn()
+
+
+class _FaultingConn:
+    """The connection half of :class:`StatementFaultPool`: every statement the
+    caller made delegates to the real connection except the one fault.
+
+    The four statement entry points are overridden rather than delegated so the
+    proxy can record what ran before the fault; ``transaction()`` is delegated
+    untouched, so the same asyncpg transaction (and its ``ROLLBACK``) is used.
+    """
+
+    def __init__(self, conn: asyncpg.Connection, owner: StatementFaultPool) -> None:
+        self._conn = conn
+        self._owner = owner
+
+    async def fetch(self, sql: str, *args: object, **kwargs: object) -> Any:
+        self._owner.observed.append(sql)
+        return await self._conn.fetch(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+    async def fetchrow(self, sql: str, *args: object, **kwargs: object) -> Any:
+        owner = self._owner
+        owner.observed.append(sql)
+        if not owner.faulted and sql == owner.fault_statement:
+            owner.faulted = True
+            raise owner.fault
+        return await self._conn.fetchrow(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+    async def execute(self, sql: str, *args: object, **kwargs: object) -> Any:
+        self._owner.observed.append(sql)
+        return await self._conn.execute(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+    async def executemany(self, sql: str, args: Any, **kwargs: object) -> Any:
+        self._owner.observed.append(sql)
+        return await self._conn.executemany(sql, args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+    def __getattr__(self, name: str) -> object:
+        # ``transaction()`` keeps the REAL connection, so a fault mid-transaction
+        # rolls back exactly as a dropped connection would.
+        return getattr(self._conn, name)
+
+
+class StatementFaultPool:
+    """A fault-injecting proxy over a REAL pool: one chosen statement fails at
+    the asyncpg boundary instead of a test-only hook inside production code.
+
+    The fault fires on the FIRST ``fetchrow`` of ``fault_statement`` and never
+    again, so a caller's transaction observes a connection failure mid-pass and
+    the retry through the same pool sees the real database. ``observed`` names
+    the statements forwarded before the fault, the evidence that the fault
+    landed after the writes the test expects to be rolled back.
+    """
+
+    def __init__(
+        self,
+        pool: asyncpg.Pool,
+        *,
+        fault_statement: str,
+        fault: BaseException | None = None,
+    ) -> None:
+        self._pool = pool
+        self.fault_statement = fault_statement
+        self.fault: BaseException = fault or asyncpg.InterfaceError(
+            "the connection dropped mid-pass"
+        )
+        #: The statements forwarded so far, in execution order.
+        self.observed: list[str] = []
+        #: True once the fault has fired (the pass under test saw it).
+        self.faulted = False
+
+    @asynccontextmanager
+    async def acquire(self, **kwargs: object) -> AsyncGenerator[Any]:
+        async with self._pool.acquire(**kwargs) as conn:  # type: ignore[arg-type]  # Why: asyncpg.Pool.acquire's kwargs forwarded verbatim.
+            yield _FaultingConn(conn, self)
 
 
 @asynccontextmanager

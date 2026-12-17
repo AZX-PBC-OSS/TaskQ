@@ -136,7 +136,6 @@ async def test_two_parent_join_survives_sweep_between_tx1_and_tx2(
         wf_sql,
         flow_id=flow_id,
         parent_id=parent_a,
-        reducers=None,
         outcome="succeeded",
     )
     assert hits_a == ()
@@ -154,7 +153,6 @@ async def test_two_parent_join_survives_sweep_between_tx1_and_tx2(
         wf_sql,
         flow_id=flow_id,
         parent_id=parent_b,
-        reducers=None,
         outcome="succeeded",
     )
     assert len(hits_b) == 1 and hits_b[0].deps_pending == 0
@@ -186,7 +184,7 @@ async def test_three_parent_join_never_fires_early_after_sweep_double_decrement(
     assert await _deps_pending(wf_conn, wf_schema, join_id) == 2
 
     hits_1, fired_1 = await _run_tx2(
-        wf_conn, wf_sql, flow_id=flow_id, parent_id=p1, reducers=None, outcome="succeeded"
+        wf_conn, wf_sql, flow_id=flow_id, parent_id=p1, outcome="succeeded"
     )
     assert len(hits_1) == 1 and hits_1[0].deps_pending == 1
     assert fired_1 == ()
@@ -194,7 +192,7 @@ async def test_three_parent_join_never_fires_early_after_sweep_double_decrement(
     # p2 completes while p3 is still running -> zero guard refuses 1 -> 0.
     await _commit_tx1(wf_conn, wf_schema, wf_sql, flow_id=flow_id, job_id=p2, step_key="p2")
     hits_2, fired_2 = await _run_tx2(
-        wf_conn, wf_sql, flow_id=flow_id, parent_id=p2, reducers=None, outcome="succeeded"
+        wf_conn, wf_sql, flow_id=flow_id, parent_id=p2, outcome="succeeded"
     )
     assert hits_2 == ()
     assert fired_2 == ()
@@ -204,7 +202,7 @@ async def test_three_parent_join_never_fires_early_after_sweep_double_decrement(
     # p3 completes -> all 3 parents are terminal -> 1 -> 0 and fires once.
     await _commit_tx1(wf_conn, wf_schema, wf_sql, flow_id=flow_id, job_id=p3, step_key="p3")
     hits_3, fired_3 = await _run_tx2(
-        wf_conn, wf_sql, flow_id=flow_id, parent_id=p3, reducers=None, outcome="succeeded"
+        wf_conn, wf_sql, flow_id=flow_id, parent_id=p3, outcome="succeeded"
     )
     assert len(hits_3) == 1 and hits_3[0].deps_pending == 0
     assert len(fired_3) == 1 and fired_3[0].join_job_id == join_id
@@ -243,7 +241,6 @@ async def test_absorbed_collect_join_survives_sweep_between_tx1_and_tx2(
         wf_sql,
         flow_id=flow_id,
         parent_id=failed_parent,
-        reducers=None,
         outcome="failed",
         step_key="branch_a",
         error_class="RuntimeError",
@@ -259,7 +256,7 @@ async def test_absorbed_collect_join_survives_sweep_between_tx1_and_tx2(
         wf_conn, wf_schema, wf_sql, flow_id=flow_id, job_id=live_parent, step_key="branch_b"
     )
     hits_l, fired_l = await _run_tx2(
-        wf_conn, wf_sql, flow_id=flow_id, parent_id=live_parent, reducers=None, outcome="succeeded"
+        wf_conn, wf_sql, flow_id=flow_id, parent_id=live_parent, outcome="succeeded"
     )
     assert len(hits_l) == 1 and hits_l[0].deps_pending == 0
     assert len(fired_l) == 1 and fired_l[0].join_job_id == join_id
@@ -288,7 +285,6 @@ async def test_decrement_zero_guard_honors_unwritten_reservation_and_failed_requ
         wf_sql,
         flow_id=flow_res,
         parent_id=static_parent,
-        reducers=None,
         outcome="succeeded",
     )
     assert hits_res == ()
@@ -316,7 +312,7 @@ async def test_decrement_zero_guard_honors_unwritten_reservation_and_failed_requ
     )
     await _commit_tx1(wf_conn, wf_schema, wf_sql, flow_id=flow_fc, job_id=ok_sib, step_key="good")
     hits_fc, fired_fc = await _run_tx2(
-        wf_conn, wf_sql, flow_id=flow_fc, parent_id=ok_sib, reducers=None, outcome="succeeded"
+        wf_conn, wf_sql, flow_id=flow_fc, parent_id=ok_sib, outcome="succeeded"
     )
     assert hits_fc == ()
     assert fired_fc == ()
@@ -347,7 +343,7 @@ async def test_decrement_zero_guard_blocks_cancelled_sibling_on_any_policy(
     )
     await _commit_tx1(wf_conn, wf_schema, wf_sql, flow_id=flow_id, job_id=ok_sib, step_key="ok")
     hits, fired = await _run_tx2(
-        wf_conn, wf_sql, flow_id=flow_id, parent_id=ok_sib, reducers=None, outcome="succeeded"
+        wf_conn, wf_sql, flow_id=flow_id, parent_id=ok_sib, outcome="succeeded"
     )
     assert hits == ()
     assert fired == ()
@@ -379,7 +375,7 @@ async def test_decrement_zero_guard_failure_terminals_respect_edge_policy(
     )
     await _commit_tx1(wf_conn, wf_schema, wf_sql, flow_id=flow_id, job_id=ok_sib, step_key="good")
     hits, fired = await _run_tx2(
-        wf_conn, wf_sql, flow_id=flow_id, parent_id=ok_sib, reducers=None, outcome="succeeded"
+        wf_conn, wf_sql, flow_id=flow_id, parent_id=ok_sib, outcome="succeeded"
     )
     if policy == "fail_closed":
         assert hits == ()
@@ -408,7 +404,7 @@ async def test_decrement_zero_guard_blocks_dangling_sibling_edge(
 
     await _commit_tx1(wf_conn, wf_schema, wf_sql, flow_id=flow_id, job_id=ok_parent, step_key="ok")
     hits, fired = await _run_tx2(
-        wf_conn, wf_sql, flow_id=flow_id, parent_id=ok_parent, reducers=None, outcome="succeeded"
+        wf_conn, wf_sql, flow_id=flow_id, parent_id=ok_parent, outcome="succeeded"
     )
     assert hits == ()
     assert fired == ()
@@ -445,7 +441,6 @@ async def test_decrement_zero_guard_releases_once_reserved_edge_is_written_and_t
         wf_sql,
         flow_id=flow_id,
         parent_id=static_parent,
-        reducers=None,
         outcome="succeeded",
     )
     assert len(hits) == 1 and hits[0].deps_pending == 0

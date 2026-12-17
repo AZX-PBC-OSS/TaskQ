@@ -29,6 +29,7 @@ from tests._wf_fixtures import (
     claim_view,
     fire_count,
     node_state,
+    outbox_count,
     seed_edge,
     seed_flow,
     seed_join,
@@ -938,65 +939,6 @@ async def test_pin_15_phantom_running_reaped(
     assert status == "fenced", status
 
 
-# ── Pin 22: the reducer cache is bounded (the reaper drops terminal flows) ──
-
-
-@pytest.mark.integration
-async def test_pin_22_reaped_flow_forgets_its_reducer_cache(
-    wf_conn: asyncpg.Connection, wf_schema: str, module_pg_pool: asyncpg.Pool, wf_sql: WorkflowSql
-) -> None:
-    """The process-local reducer cache (workflows/_reducers.py) is keyed by
-    flow id with no schema-side bound — without a caller dropping terminal
-    flows' entries it grows once per finalized flow run, per process,
-    forever (the unbounded-memo dragon on long-lived workers). The bound:
-    the phantom reaper's pass — a TERMINAL flow's joins can never fire
-    again (the fire's own flow-status leg refuses them), so its cache
-    entry is dead weight and the reap drops it. The pin rejects a reaper
-    that stops forgetting (the cache entry survives the terminal flow).
-
-    The cross-process contract this rides under (the attack file pins the
-    RED): the cache is never the source of truth — the flow root's
-    stamped workflow name resolves a healed join's body from the
-    REGISTERED DEFINITION in any process; this memo answers only for
-    flows the registry cannot resolve, in the process whose finalize
-    warmed it."""
-    from taskq.workflows._reducers import (
-        forget_flow_reducers,
-        register_flow_reducers,
-        resolve_flow_reducer,
-    )
-
-    async def body() -> None: ...
-
-    flow_id = await seed_flow(
-        wf_conn, wf_schema, status="cancelled"
-    )  # terminal flow (a cancel's flip — the G7-lawful terminal)
-    phantom = new_uuid()
-    await wf_conn.execute(
-        f'INSERT INTO "{wf_schema}".wf_step_ledger (id, flow_id, job_id, step_key, '
-        "map_index, attempt, status) VALUES ($1, $2, $3, 'a', NULL, 1, 'running')",
-        phantom,
-        flow_id,
-        new_uuid(),
-    )
-    # The finalize warmed the cache (the engine's own registration)...
-    register_flow_reducers(flow_id, {"join": body})
-    assert resolve_flow_reducer(flow_id, "join") is not None
-
-    # ...the reap (a terminal flow's ledger rows are phantoms) drops it.
-    reaped = await reap_phantom_ledger(module_pg_pool, wf_sql)
-    assert reaped >= 1, reaped
-    resolved = resolve_flow_reducer(flow_id, "join")
-    assert resolved is not None and resolved.body is None, (
-        "the terminal flow's reducer-cache entry survived the reaper's "
-        "pass — the per-process cache is unbounded (one entry per flow run "
-        "ever finalized here, forever)"
-    )
-    # Hygiene: this test's warm entry is dropped (the cache is
-    # process-global across the module's tests).
-    forget_flow_reducers(flow_id)
-
-
 # ── Pin 17: empty-join (the edge-ledger formula is load-bearing) ────────
 
 
@@ -1251,8 +1193,8 @@ async def test_pin_body_unavailable_the_unregistered_name_is_loud(
     parent = await seed_running_node(wf_conn, wf_schema, flow_id)
     await seed_edge(wf_conn, wf_schema, join_id, parent, flow_id)
     # The parent terminalizes outside the engine's finalize (the crash
-    # window): the sweep's heal is the fire arm under test; the memo is
-    # empty (a fresh flow id) and the stamped name resolves nowhere.
+    # window): the sweep's heal is the fire arm under test, and the stamped
+    # name resolves nowhere in this process.
     await wf_conn.execute(
         f"UPDATE \"{wf_schema}\".jobs SET status = 'succeeded', finished_at = now() "
         "WHERE id = $1 AND status = 'running' AND attempt = 1 AND claim_epoch = 0",
@@ -1300,4 +1242,140 @@ async def test_pin_body_unavailable_the_unregistered_name_is_loud(
         await sweep_join_rederive(module_pg_pool, wf_sql)
     assert not [e for e in second_pass_logs if e.get("event") == "sweep-join-body-unavailable"], (
         "an already-stamped fired join must not re-fire or re-warn"
+    )
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("workflow_name", [None, ""], ids=["missing", "empty"])
+async def test_missing_or_empty_workflow_name_is_loud_without_blocking_delivery(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    module_pg_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+    workflow_name: str | None,
+) -> None:
+    """A legacy root without a name stamp and an empty stamp are both loud.
+
+    Neither deployment-defect shape may suppress the fired join's consumer
+    delivery, and the warning preserves the missing or empty value for diagnosis.
+    """
+    import structlog.testing
+
+    flow_id = await seed_flow(wf_conn, wf_schema)
+    if workflow_name is not None:
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs '
+            "SET metadata = metadata || jsonb_build_object('workflow', $2::text) WHERE id = $1",
+            flow_id,
+            workflow_name,
+        )
+    join_id = await seed_join(
+        wf_conn,
+        wf_schema,
+        flow_id,
+        deps=1,
+        consumers=[
+            {
+                "step_key": "downstream",
+                "actor": "wf",
+                "queue": "default",
+                "payload": {"next": True},
+                "map_index": None,
+            }
+        ],
+    )
+    parent = await seed_running_node(wf_conn, wf_schema, flow_id)
+    await seed_edge(wf_conn, wf_schema, join_id, parent, flow_id)
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'succeeded', finished_at = now() "
+        "WHERE id = $1 AND status = 'running' AND attempt = 1 AND claim_epoch = 0",
+        parent,
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        summary = await sweep_join_rederive(module_pg_pool, wf_sql)
+
+    assert summary.firable == 1, summary
+    assert await fire_count(wf_conn, wf_schema, join_id) == 1
+    assert await outbox_count(wf_conn, wf_schema, join_id) == 1
+    state = await node_state(wf_conn, wf_schema, join_id)
+    assert state["metadata"].get("blocking_reason") == "body_unavailable", state
+    warnings = [e for e in logs if e.get("event") == "sweep-join-body-unavailable"]
+    assert len(warnings) == 1, logs
+    assert warnings[0].get("workflow_name") == workflow_name, warnings[0]
+
+
+#: The registered definition the healthy-face pin fires under.
+_REGISTERED_FLOW = "sweep_join_healthy_flow"
+
+
+async def _healthy_join_body(ctx: object) -> dict[str, object]:  # pragma: no cover - identity only
+    return {}
+
+
+@pytest.mark.integration
+async def test_a_registered_name_is_the_healthy_fire_face(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    module_pg_pool: asyncpg.Pool,
+    wf_sql: WorkflowSql,
+    engine_redlog: RedLog,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The complement of the loudness pin: a stamped name this process's
+    definition registry carries is the healthy face — the join fires, its
+    consumers are delivered, and no ``body_unavailable`` stamp or warning is
+    written. A fire arm that stamped a registered run's join would mark the
+    whole fleet's healthy work as a deployment defect."""
+    import structlog.testing
+
+    from taskq.workflows import definitions
+
+    registry = definitions.WorkflowRegistry()
+    registry.register(
+        definitions.WorkflowDef(name=_REGISTERED_FLOW, bodies={"downstream": _healthy_join_body})
+    )
+    monkeypatch.setattr(definitions, "_default_registry", registry)
+
+    flow_id = await seed_flow(wf_conn, wf_schema, workflow=_REGISTERED_FLOW)
+    join_id = await seed_join(
+        wf_conn,
+        wf_schema,
+        flow_id,
+        deps=1,
+        consumers=[
+            {
+                "step_key": "downstream",
+                "actor": "wf",
+                "queue": "default",
+                "payload": {"next": True},
+                "map_index": None,
+            }
+        ],
+    )
+    parent = await seed_running_node(wf_conn, wf_schema, flow_id)
+    await seed_edge(wf_conn, wf_schema, join_id, parent, flow_id)
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'succeeded', finished_at = now() "
+        "WHERE id = $1 AND status = 'running' AND attempt = 1 AND claim_epoch = 0",
+        parent,
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        summary = await sweep_join_rederive(module_pg_pool, wf_sql)
+
+    assert summary.firable == 1, summary
+    assert await fire_count(wf_conn, wf_schema, join_id) == 1
+    assert await outbox_count(wf_conn, wf_schema, join_id) == 1
+    state = await node_state(wf_conn, wf_schema, join_id)
+    engine_redlog.red(
+        "body-unavailable-on-a-registered-run",
+        "a registered workflow's fired join carried the deployment-defect stamp",
+        {"blocking_reason": state["metadata"].get("blocking_reason")},
+    )
+    assert state["metadata"].get("blocking_reason") != "body_unavailable", (
+        "a registered workflow's fired join was stamped as a deployment defect"
+    )
+    assert not [e for e in logs if e.get("event") == "sweep-join-body-unavailable"], (
+        "a registered workflow's fire warned the deployment-defect event"
     )

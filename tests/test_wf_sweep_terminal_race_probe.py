@@ -35,11 +35,18 @@ import pytest
 
 from taskq.backend._protocol import JobId
 from taskq.constants import CANCEL_ORIGIN_PARENT_CANCELLED
-from taskq.workflows._reducers import forget_flow_reducers, register_flow_reducers
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._sweep import SweepResult, sweep_join_rederive
 from taskq.workflows.engine import _run_tx1, _run_tx2
-from tests._wf_fixtures import fire_count, node_state, seed_flow, seed_join, seed_running_node
+from tests._wf_fixtures import (
+    StatementFaultPool,
+    fire_count,
+    node_state,
+    outbox_count,
+    seed_flow,
+    seed_join,
+    seed_running_node,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -142,7 +149,7 @@ async def test_crash_window_sweep_blocks_before_sibling_tx2(
     # The delayed sibling decrement must not resurrect the join: no fire, and
     # the counter may only move within the blocked row's own accounting.
     hits, fired = await _run_tx2(
-        wf_conn, wf_sql, flow_id=flow_id, parent_id=good, reducers=None, outcome="succeeded"
+        wf_conn, wf_sql, flow_id=flow_id, parent_id=good, outcome="succeeded"
     )
     assert fired == ()
     assert await fire_count(wf_conn, wf_schema, join_id) == 0
@@ -196,7 +203,7 @@ async def test_cancelled_parent_never_fires_across_sibling_tx2_window(
 
     # The sibling's delayed decrement must not take 1 -> 0 over a cancelled parent.
     hits, fired = await _run_tx2(
-        wf_conn, wf_sql, flow_id=flow_id, parent_id=good, reducers=None, outcome="succeeded"
+        wf_conn, wf_sql, flow_id=flow_id, parent_id=good, outcome="succeeded"
     )
     assert (hits, fired) == ((), ())
     state = await node_state(wf_conn, wf_schema, join_id)
@@ -456,16 +463,17 @@ async def test_a_contended_join_defers_the_block_and_stamps_it_once(
     assert again.blocked_required == 0, again
 
 
-async def test_a_raising_reducer_rolls_back_the_whole_pass_including_the_heal(
+async def test_a_connection_fault_rolls_back_the_whole_pass_including_the_heal(
     wf_pool: asyncpg.Pool[asyncpg.Record],
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_sql: WorkflowSql,
 ) -> None:
-    """The pass is one transaction: a fired join's body raising must roll back
-    the *same pass's* ``blocked_required`` stamp too, and the retry must heal
-    and fire exactly once. A stamp committed outside the pass would leave a
-    heal standing for a batch that never landed."""
+    """The pass is one transaction: a connection failure in its maintenance leg
+    — after the fire and the outbox rows — must roll back the *same pass's*
+    ``blocked_required`` heal stamp and the reconciled counter too, and the
+    retry must heal and fire exactly once. A stamp committed outside the pass
+    would leave a heal standing for a batch that never landed."""
     # The row this pass would heal.
     flow_heal = await seed_flow(wf_conn, wf_schema)
     bad = await seed_running_node(wf_conn, wf_schema, flow_heal, step_key="bad")
@@ -478,10 +486,25 @@ async def test_a_raising_reducer_rolls_back_the_whole_pass_including_the_heal(
         bad,
     )
 
-    # The row whose body raises, in the same batch.
+    # The row the same pass fires and delivers.
     flow_fire = await seed_flow(wf_conn, wf_schema)
     ok = await seed_running_node(wf_conn, wf_schema, flow_fire, step_key="ok")
-    fire_join = await seed_join(wf_conn, wf_schema, flow_fire, step_key="boom", deps=1)
+    fire_join = await seed_join(
+        wf_conn,
+        wf_schema,
+        flow_fire,
+        step_key="fired",
+        deps=1,
+        consumers=[
+            {
+                "step_key": "downstream",
+                "actor": "wf",
+                "queue": "default",
+                "payload": {"next": True},
+                "map_index": None,
+            }
+        ],
+    )
     await _seed_policy_edge(wf_conn, wf_schema, fire_join, ok, flow_fire, policy="collect")
     await wf_conn.execute(
         f"UPDATE \"{wf_schema}\".jobs SET status = 'succeeded', "
@@ -490,18 +513,23 @@ async def test_a_raising_reducer_rolls_back_the_whole_pass_including_the_heal(
         ok,
     )
 
-    async def _boom() -> None:
-        raise RuntimeError("the fired join's body failed")
+    faulting_pool = StatementFaultPool(wf_pool, fault_statement=wf_sql.workflow_root_maintain)
+    with pytest.raises(asyncpg.InterfaceError, match="the connection dropped mid-pass"):
+        await sweep_join_rederive(faulting_pool, wf_sql)
+    assert faulting_pool.faulted, (
+        "the fault never fired — the pass never reached its maintenance leg"
+    )
+    # The fault landed AFTER the writes whose rollback is under test: a pass
+    # that faulted before the fire arm would make every assertion below pass
+    # vacuously.
+    assert wf_sql.sweep_fire in faulting_pool.observed
+    assert wf_sql.outbox_insert in faulting_pool.observed
 
-    register_flow_reducers(flow_fire, {"boom": _boom})
-    try:
-        with pytest.raises(RuntimeError, match="the fired join's body failed"):
-            await sweep_join_rederive(wf_pool, wf_sql)
-    finally:
-        forget_flow_reducers(flow_fire)
-
-    # Nothing from that pass survived: not the fire, not the heal.
+    # Nothing from that pass survived: not the fire, not the delivery, not
+    # the counter reconciliation, not the heal.
     assert await fire_count(wf_conn, wf_schema, fire_join) == 0
+    assert await outbox_count(wf_conn, wf_schema, fire_join) == 0
+    assert (await node_state(wf_conn, wf_schema, fire_join))["deps_pending"] == 1
     rolled_back = await node_state(wf_conn, wf_schema, heal_join)
     assert rolled_back["metadata"].get("blocking_reason") == "join", rolled_back
 
@@ -513,6 +541,7 @@ async def test_a_raising_reducer_rolls_back_the_whole_pass_including_the_heal(
         "blocking_reason"
     ) == "failed_parent"
     assert await fire_count(wf_conn, wf_schema, fire_join) == 1
+    assert await outbox_count(wf_conn, wf_schema, fire_join) == 1
 
 
 async def test_a_crashed_parent_on_a_terminal_flow_is_stamped_by_one_arm_only(

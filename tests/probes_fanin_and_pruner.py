@@ -2,11 +2,10 @@
 concurrency.
 
 1. the retention coupling EXPIRY COUPLING DIRECTION: the guard holds a child's result while
-   its join is UN-FIRED. The shipped pin sweeps before the fire. The
-   race window is the OTHER arm: sweep runs BETWEEN the fire and
-   the reduce's batch read — does anything still eat the results? (The
-   body reads in the fire's own tx on both paths; the probe documents
-   the boundary and hunts the gap via the sweep's own shipped driver.)
+   its join is UN-FIRED. After the fire, the subtree may age even before
+   the fired row's later claim reads it; the fire record must remain.
+   Expired detail then refuses loudly at that read rather than becoming
+   a partial collect.
 
 2. the retention coupling the over-HOLD DIRECTION (vanilla rows): the guard must not hold
    NON-workflow rows (no edges → swept normally). A guard that over-holds
@@ -68,20 +67,16 @@ async def _seed_edge_named(
 
 
 @pytest.mark.integration
-async def test_attack_expiry_after_the_fire_before_the_reduce(
+async def test_expiry_after_fire_ages_inputs_without_erasing_fire_record(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     module_pg_pool: asyncpg.Pool,
     wf_sql: WorkflowSql,
 ) -> None:
-    """The shipped pin sweeps while the join is un-fired (the guard holds).
-    The race window: the fire has LANDED (the guard's join-wait
-    condition is now false — the join is deps=0) but the reduce's batch
-    read has not happened. Drive the SHIPPED sweep right there: does the
-    expiry eat the children's results the reduce still needs? The shipped
-    answer should be 'safe by construction' (the body reads in the fire's
-    tx) — the probe PROVES the boundary by driving the sweep in the gap
-    and checking what the record then shows."""
+    """Once the join has fired, retention may age its parents' results even
+    before the fired row's later claim reads them. The expiry sweep removes
+    those inputs without erasing the fire or reopening the join; the later
+    detail read owns the loud refusal for an input whose TTL has elapsed."""
     flow_id = await seed_flow(wf_conn, wf_schema)
     join_id = await seed_join(wf_conn, wf_schema, flow_id, step_key="red", deps=2)
     a = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="a")
@@ -114,46 +109,23 @@ async def test_attack_expiry_after_the_fire_before_the_reduce(
         "WHERE id = ANY($1)",
         [a, b],
     )
-    # join not fired yet (both decrements landed through the finalize —
-    # deps hit 0 → the finalize fired it already; the fire happened in the
-    # last child's tx2 — the gap the pin's pre-fire sweep never covers).
-    fired = await fire_count(wf_conn, wf_schema, join_id)
+    # Both decrements landed through the finalize, so the last child's tx2
+    # fired the join before the expiry pass.
+    assert await fire_count(wf_conn, wf_schema, join_id) == 1
 
-    # the join is fired (deps=0) — the guard no longer counts the rows. The
-    # results are the reduce's inputs... but the reduce already ran (the body
-    # executed inside the firing tx2 — resolve_flow_reducer → none here →
-    # body_unavailable). What does the record show after the sweep? The
-    # consumers read the JOIN's result — is the join's fired record independent
-    # of the children's rows?
+    # The join is fired (deps=0), so the guard no longer holds its parents.
     expired = await sweep_expired_results(module_pg_pool, schema=wf_schema)
     survivors = await wf_conn.fetchval(
         f'SELECT count(*) FROM "{wf_schema}".jobs WHERE id = ANY($1) AND result IS NOT NULL',
         [a, b],
     )
     join_state = await node_state(wf_conn, wf_schema, join_id)
-    print(
-        json.dumps(
-            {
-                "fired_at_finalize": fired,
-                "expired": expired,
-                "children_results_surviving": survivors,
-                "join_blocking": join_state["metadata"].get("blocking_reason"),
-                "join_deps": join_state["deps_pending"],
-            },
-            indent=2,
-        )
+    assert expired == 2, "post-fire retention must age both expired parents"
+    assert survivors == 0, "the expired parents' results must no longer remain"
+    assert await fire_count(wf_conn, wf_schema, join_id) == 1, (
+        "expiry must not erase the collect join's fire"
     )
-    # whatever the sweep eats, the fired record must already carry the delivery
-    # — the fire row exists and the join row is resolved. The reduce's own read
-    # happened in the firing tx. So: fire == 1 and the row resolvable.
-    assert fired == 1, "the collect join must have fired in the last child's tx2"
-    assert join_state["deps_pending"] == 0
-    # documented boundary: post-fire, the results are expirable rows (the
-    # TTL is their normal aging). The reduce's inputs are read in the
-    # fire's tx — the sweep cannot interleave there (single tx). The
-    # record's delivery contract survives the sweep eating the children.
-    # If the fire did not happen above (fired==0), the guard must hold the
-    # results — the shipped pin's shape, already rejected there.
+    assert join_state["deps_pending"] == 0, "expiry must not reopen the fired join"
 
 
 # ── 2: the guard must not over-hold vanilla rows ────────────────────────

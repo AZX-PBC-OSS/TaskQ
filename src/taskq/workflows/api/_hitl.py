@@ -129,7 +129,7 @@ TIMER_WAKE_SCHEMA_NAME = "TimerWake"
 # The deliver path's boundary validates the payload against the wait
 # site's declared models (the unknown-field refusal's fix) — but the wait site is
 # body code: the classes exist only where the body ran. The catalog is
-# the same D1 discipline the reducer memo uses: the process that ran the
+# process-local registration with a durable fallback: the process that ran the
 # wait site registers the models (every process in the fleet carries the
 # same definitions, so a resolve in this process validates); a cold
 # process falls back to the hold row's own ``payload_schema`` (the

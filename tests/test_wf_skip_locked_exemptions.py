@@ -80,7 +80,7 @@ async def _seed_stale_cache_join(conn: asyncpg.Connection, schema: str) -> str:
     """A due join-wait row whose deps_pending cache is STALE-HIGH (2) but
     whose parents resolve to one un-terminal (a succeeded parent, a
     pending one): the rederive seat's reconcile arm corrects the cache
-    to 1 (never firable — no reducer resolution involved). The deferred
+    to 1 (never firable — the fire arm is never reached). The deferred
     work the second phase observes landing."""
     flow_id = str(new_uuid())
     await conn.execute(

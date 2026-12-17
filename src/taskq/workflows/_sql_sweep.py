@@ -568,12 +568,11 @@ wins AS (
 )
 SELECT w.join_job_id, w.step_key, w.flow_id, w.fire_id, j.trace_id,
        j.metadata->'consumers' AS consumers,
-       -- The workflow name stamp (the reducer resolution's durable leg):
-       -- the flow root's metadata names the workflow whose registered
-       -- definition carries the fired join's reducer body — the healer
-       -- resolves the body from the definition registry via this name,
-       -- whatever process finalized (the memo is a cache, never the
-       -- source). NULL when the root predates the stamp.
+       -- The workflow name stamp: the flow root's metadata names the
+       -- workflow whose registered definition carries the fired join's step
+       -- body — the fire arm checks it against this process's definition
+       -- registry, whatever process finalized. NULL when the root predates
+       -- the stamp.
        root.metadata->>'workflow' AS workflow_name
 FROM wins w
 JOIN {schema}.jobs j ON j.id = w.join_job_id
@@ -713,10 +712,10 @@ RETURNING o.id
 """
 
 
-# The body-unavailable stamp: the fire arm
-# delivers a fired join's consumers even when no reducer body resolves —
-# at-least-once delivery is the contract — but the record must not look
-# healthy while the work was wrong. Keyed single join row; the stamp rides
+# The body-unavailable stamp: the fire arm delivers a fired join's consumers
+# even when this process's definition registry does not carry the fired row's
+# workflow — at-least-once delivery is the contract — but the record must not
+# look healthy while the work was wrong. Keyed single join row; the stamp rides
 # the fire's own transaction (a rolled-back pass rolls it back with it).
 JOIN_BODY_UNAVAILABLE_SQL = """\
 UPDATE {schema}.jobs

@@ -42,8 +42,8 @@ _RESERVED_KEY_REASONS: Final[dict[str, str]] = {
         "its own node rows"
     ),
     "workflow": (
-        "the registered workflow name the sweep resolves a healed join's reducer "
-        "from; a caller-written value names a definition the run never compiled"
+        "the registered workflow name the sweep checks a healed join's step body "
+        "against; a caller-written value names a definition the run never compiled"
     ),
     "wf_priority": (
         "the run's durable priority stamp, owned by the priority= argument (the "

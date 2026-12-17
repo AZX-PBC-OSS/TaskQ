@@ -79,8 +79,8 @@ class WorkflowDef:
     #: The maps' declared read-side aggregates, keyed by
     #: the source step key (the children's parent — the read surfaces
     #: resolve by the parent row's own step key), resolved durably at
-    #: read time (the flow root's stamped workflow name → this
-    #: registry), the same doctrine the fired join's body uses.
+    #: read time from the flow root's stamped workflow name through this
+    #: registry.
     aggregates: dict[str, AggregateFn] = field(default_factory=lambda: dict[str, AggregateFn]())
 
     def __post_init__(self) -> None:

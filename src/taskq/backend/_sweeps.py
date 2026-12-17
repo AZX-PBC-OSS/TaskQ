@@ -1138,11 +1138,10 @@ _SWEEP_RESULT_TTL_GUARD_SQL = """\
       -- while a joined node in join-wait (pending + deps_pending > 0,
       -- the join-wait representation) counts this row as a parent. The
       -- expiry passes the row by; after the join fires, the subtree
-      -- ages together (the retention). Oban-Pro's preserve_workflows
-      -- lesson, in the sweep's own WHERE: the reduce's batch read
-      -- (SELECT result ... WHERE parent_id = $1) must see EVERY
-      -- child's result when it fires — a swept result mid-map reads
-      -- NULLs/holes, the silent partial. Index-backed: the guard's
+      -- ages together (the retention). The fired row's later claim owns
+      -- the reduce's batch read: a parent whose TTL has since elapsed
+      -- fails detail decoding loudly, never as NULLs/holes or a silent
+      -- partial. Index-backed: the guard's
       -- probe rides wf_edge_parent_idx + the join-wait partial
       -- (jobs_wf_join_wait_idx), one bounded probe per candidate row.
       AND NOT EXISTS (
