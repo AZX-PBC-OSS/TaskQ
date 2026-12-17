@@ -203,8 +203,8 @@ bucket is FULL is admitted nothing this round, without the gate its
 pending rows are claimed into the shared ``max_concurrency`` consumer
 pool, denied by the post-claim ``acquire_for_actor``, and snoozed,
 spending one consumer coroutine per row per cycle on work that cannot
-run (measured: 25-45% throughput loss for a co-located healthy actor;
-pinned by
+run (zero-claim isolation while full and immediate recovery on slot
+release are pinned by
 tests/test_fleet_saturated_actor_consumer_slot_isolation.py). The gate
 is deliberately a damper, not an authority: the post-claim acquire
 remains the decision of record (a race between the read and a peer's
