@@ -7,7 +7,8 @@ node representation added without a derivation-table row reds the
 property: the totality is the test.
 
 Hypothesis is pinned in pyproject (the property test pattern of
-test_backend_property.py); the profile keeps the CI budget sane.
+test_backend_property.py); the per-test ``@settings`` bounds keep the CI
+budget sane.
 """
 
 from __future__ import annotations
