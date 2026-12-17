@@ -117,82 +117,31 @@ def _lease_renewal_threshold(
 ) -> timedelta:
     """The remaining-lease floor below which the heartbeat renews a row.
 
-    Renewing every held row on every beat rewrites ``lock_expires_at``,
-    the key of ``jobs_running_lock_expires_idx``, so every beat is a
-    non-HOT update per running row (new index entries in every index a
-    running row satisfies, fleet-wide, forever). Renewing only rows whose
-    remaining lease is at or under this threshold spaces the rewrites out.
-    Whenever the floor meets or exceeds the lease itself there is no safe
-    slack to harvest and the gate renews every row on every beat — exactly
-    the unconditional behaviour.
+    Rewriting ``lock_expires_at`` on every beat is a non-HOT update of
+    ``jobs_running_lock_expires_idx`` for every running row. Renewing only
+    rows at or below this threshold spaces those writes out; when the floor
+    meets or exceeds the lease, every row renews on every beat.
 
-    Sizing, measured against the ENFORCED failed-tick bound, not a
-    hoped-for one. The tick's whole command sequence (BEGIN, the three
-    writes, the still-held probe, the cancel hook's statements, COMMIT)
-    and its rollback-or-close teardown SHARE one
-    ``asyncio.timeout(heartbeat_command_timeout)`` budget (the close's
-    bound is recomputed from the deadline's remainder, never a second full
-    budget), and the pool acquire is bounded at ``heartbeat_interval`` —
-    so a failed tick costs at most ``acquire + one budget``, the worst
-    failed cycle (tick start to tick start) is
-    ``heartbeat_interval + heartbeat_command_timeout``, and a brownout
-    tick (contended acquire, several just-under-timeout statements, a
-    teardown) cannot exceed it. A FAILED tick is not a beat: the loop
-    retries promptly after
-    ``min(remaining, _FAILED_TICK_RETRY_FRACTION * interval)``, which only
-    ever shortens failed cycles (a failed cycle is bounded by
-    ``max(interval, tick duration)``) while keeping the next good beat
-    within ``(1 + _FAILED_TICK_RETRY_FRACTION) * interval`` of the last
-    one — the recovery that makes the ops guidance's ``heartbeat_timeout
-    >= 2x interval`` sizing actually tolerate the transient blip it
-    exists to absorb (see the wait block at the bottom of
-    ``heartbeat_loop``).
-
-    The lease must therefore outlive the last good beat's TAIL — from its
-    renewal point (mid-tick, where the gate re-stamped the lease) to the
-    next tick's start, bounded by
-    ``max(heartbeat_interval, heartbeat_command_timeout)`` — plus ``(F+1)``
-    failed cycles, where ``F = max_heartbeat_failures`` is the isolate
-    decision's consecutive-failure count and the lease must still be valid
-    at that decision:
+    A failed tick costs at most an acquire bounded by ``heartbeat_interval``
+    plus one ``heartbeat_command_timeout`` budget shared by its commands and
+    teardown. The last good beat's tail is bounded by
+    ``max(heartbeat_interval, heartbeat_command_timeout)``. With
+    ``F = max_heartbeat_failures``, the lease must cover that tail plus
+    ``F + 1`` failed cycles:
 
         threshold = max(lock_lease / 2,
                         max(interval, timeout) + (F + 1) * (interval + timeout))
 
-    Consequences: a skip happens only while remaining > threshold, so the
-    next beat's remaining is > ``threshold - worst_beat_gap`` (a
-    healthy-but-slow worker never lets a lease lapse); the worst cascade is
-    a skip at ``threshold + eps``, the last good beat's tail, and ``F+1``
-    failed beats, each cycle strictly under one worst gap, so the lease at
-    the isolate decision is > 0 by construction and a worker that recovers
-    after F failures still holds a full worst gap of lease to renew. At the
-    defaults (see settings.py, whose ``lock_lease`` validator enforces
-    ``lock_lease >= max(interval, timeout) + (F + 1) * (interval +
-    timeout)``) the floor is ``10 + 4 * (10 + 2) = 58s`` against a 60s
-    lease: the gate renews every beat, byte-identical cadence to the
-    unconditional renewal. From ``lock_lease`` ≈ 70s upward the gate saves
-    (2x at 70, 4x at 90, the ``lock_lease / 2`` arm dominating from ≈ 112);
-    raising ``heartbeat_command_timeout`` (a loaded or cross-region
-    Postgres) raises the floor with it — the gate harvests only slack that
-    actually exists.
+    Thus a skip at ``threshold + eps`` still leaves the lease valid at the
+    isolate decision. Failed-tick retries only shorten those cycles. The
+    ``lock_lease`` validator in ``settings.py`` enforces the same safety
+    floor.
 
-    The comparison itself is server-side (``lock_expires_at <=
-    statement_timestamp() + $4`` in the gated statement), on the clock
-    that stamped the lease - worker-clock skew cannot move the
-    threshold. ``statement_timestamp()`` rather than
-    ``clock_timestamp()`` is deliberate: the VOLATILE
-    ``clock_timestamp()`` bound cannot be an index condition, and the
-    gated renewal's expiry arm must drive
-    ``jobs_running_lock_expires_idx`` as an Index Cond to stay O(due
-    rows) instead of O(held rows) per beat (see
-    UPDATE_JOBS_LOCK_RENEWAL_SQL_TEMPLATE and backend/_sweeps.py's
-    module docstring, whose sweep made the same trade for the same
-    reason). ``statement_timestamp()`` is the same server clock, read
-    at the renewal statement's start - at most the tick's
-    in-transaction elapsed time (bounded by the command budget,
-    milliseconds) earlier than a ``clock_timestamp()`` read, which can
-    only make the gate renew EARLIER, the strictly safe direction of
-    that error.
+    The comparison is server-side (``lock_expires_at <=
+    statement_timestamp() + $4``), on the clock that stamped the lease.
+    ``statement_timestamp()`` keeps the expiry arm usable as an index
+    condition, unlike volatile ``clock_timestamp()``; reading at statement
+    start can only make renewal happen earlier, the safe direction.
     """
     worst_beat_gap = heartbeat_interval + heartbeat_command_timeout
     # The last good beat's tail: from its renewal point (mid-tick) to

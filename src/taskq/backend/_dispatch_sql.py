@@ -371,10 +371,9 @@ logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 #   workflow definition, which lives only in a worker whose process imported
 #   the flow definitions (the boot's registration projection —
 #   ``taskq.workflows._worker_execution``). A worker that never imported them
-#   cannot resolve any body: claiming the row buys a claim-snooze-claim loop
-#   (the actor-not-found snooze; the execution probe recorded that shape). So
-#   the fence admits flow rows ONLY when this round's worker registered itself
-#   ``workflow_execution`` capable (the workers row's metadata — stamped at
+#   cannot resolve any body: claiming the row buys a claim-snooze-claim loop.
+#   The fence therefore admits flow rows ONLY when this round's worker
+#   registered itself ``workflow_execution`` capable (the workers row's metadata — stamped at
 #   boot by the projection's own sync). The capability is DATA (one
 #   primary-key probe per round, an InitPlan off params.worker_id), never a
 #   second SQL variant: the claim statement's text is one text for every

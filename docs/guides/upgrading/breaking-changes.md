@@ -9,16 +9,16 @@ breaking change can land in a minor version bump.
 
 ### `example_host` and `example_port` settings are removed (0.4.0)
 
-Breaking for deployments that set `TASKQ_EXAMPLE_HOST` or `TASKQ_EXAMPLE_PORT`, or
-read `TaskQSettings.example_host`, `TaskQSettings.example_port`, or the same
-attributes through `WorkerSettings`.
+Breaking for code that reads `TaskQSettings.example_host`,
+`TaskQSettings.example_port`, or the same attributes through `WorkerSettings`.
 
 Neither setting was ever consumed by the library, the worker, or the admin UI:
 the example trigger app's bind address and port come directly from its uvicorn
 command (`uvicorn examples.app:app --host 0.0.0.0 --port 8000`), so these were
-dead configuration surface. Remove the environment entries and pass the bind
-address and port straight to the uvicorn command (the compose stack's `app`
-service already does); nothing else changes.
+dead configuration surface. Remove `TASKQ_EXAMPLE_HOST` and `TASKQ_EXAMPLE_PORT`
+from deployment configuration and pass the bind address and port straight to
+the uvicorn command (the compose stack's `app` service already does); nothing
+else changes.
 
 ### `loop(until=...)` predicate exceptions exhaust the loop as `LoopBodyFailure`
 
