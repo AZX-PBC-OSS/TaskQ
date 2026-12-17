@@ -742,6 +742,46 @@ def test_actor_queue_policies_reject_an_unknown_value(
     assert field_name in str(raised.value)
 
 
+# ── actor_defaults (TASKQ_ACTOR_DEFAULTS) ──────────────────────────
+
+
+def test_actor_defaults_defaults_to_literal() -> None:
+    assert TaskQSettings.load_from_dict({}).actor_defaults == "literal"
+    assert _load().actor_defaults == "literal"
+
+
+@pytest.mark.parametrize("value", ["literal", "stored"])
+def test_actor_defaults_accepts_literal_and_stored(value: str) -> None:
+    assert TaskQSettings.load_from_dict({"TASKQ_ACTOR_DEFAULTS": value}).actor_defaults == value
+    assert _load(TASKQ_ACTOR_DEFAULTS=value).actor_defaults == value
+
+
+def test_actor_defaults_accepts_stored_via_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TASKQ_PG_DSN", _DSN)
+    monkeypatch.setenv("TASKQ_ACTOR_DEFAULTS", "stored")
+    assert WorkerSettings.load().actor_defaults == "stored"
+
+
+@pytest.mark.parametrize("validate", [True, False])
+def test_actor_defaults_rejects_an_unknown_value(validate: bool) -> None:
+    """A typo fails the load on both validate modes, never falling back to literal."""
+    for model in (TaskQSettings, WorkerSettings):
+        data = {"TASKQ_ACTOR_DEFAULTS": "stored_defaults"}
+        if model is WorkerSettings:
+            data["TASKQ_PG_DSN"] = _DSN
+        with pytest.raises(DotEnvModelError) as raised:
+            model.load_from_dict(data, validate=validate)
+        assert "actor_defaults" in str(raised.value)
+
+
+def test_actor_defaults_rejects_an_unknown_env_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("TASKQ_PG_DSN", _DSN)
+    monkeypatch.setenv("TASKQ_ACTOR_DEFAULTS", "code")
+    with pytest.raises(DotEnvModelError) as raised:
+        WorkerSettings.load()
+    assert "actor_defaults" in str(raised.value)
+
+
 # ── rate_limit_pg_fallback_enabled ──────────────────────────────────
 
 

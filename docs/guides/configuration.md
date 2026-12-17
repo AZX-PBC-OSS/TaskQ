@@ -10,7 +10,7 @@ There are two settings classes:
 - `TaskQSettings`: every command and the `TaskQ` client.
 - `WorkerSettings`: adds worker-only fields.
 
-For the full list of all 194 `TASKQ_*` variables with defaults, bounds, and
+For the full list of `TASKQ_*` variables with defaults, bounds, and
 descriptions, see [Full Configuration Reference](configuration/reference.md).
 This page explains how they load and behave.
 

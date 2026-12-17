@@ -37,6 +37,7 @@ import pytest
 import structlog
 
 from taskq._ids import new_job_id
+from taskq.backend._protocol import ActorSnapshot
 from taskq.client._enqueuer import (
     SubJobEnqueuer,
     _parent_job_id_var,
@@ -208,7 +209,7 @@ class _SickDepthBackend(InMemoryBackend):
 
 
 class _SickCapBackend(InMemoryBackend):
-    async def get_actor_max_pending(self) -> dict[str, int | None]:
+    async def get_actor_snapshots(self) -> dict[str, ActorSnapshot]:
         raise RuntimeError("sick database")
 
 
@@ -834,11 +835,11 @@ class _FailsAfterFirstBackend(InMemoryBackend):
         super().__init__(clock)
         self._failed_yet = False
 
-    async def get_actor_max_pending(self) -> dict[str, int | None]:
+    async def get_actor_snapshots(self) -> dict[str, ActorSnapshot]:
         if self._failed_yet:
             raise RuntimeError("sustained outage")
         self._failed_yet = True
-        return {"test_actor": 5}
+        return {"test_actor": ActorSnapshot(queue="default", max_pending=5)}
 
 
 async def test_cap_age_grows_through_sustained_failures() -> None:

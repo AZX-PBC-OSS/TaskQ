@@ -22,6 +22,7 @@ import structlog
 from pydantic import BaseModel, TypeAdapter
 
 from taskq.actor import ActorRef
+from taskq.backend._protocol import ActorSnapshot
 from taskq.client import JobsClient
 from taskq.retry import RetryPolicy
 from taskq.testing.clock import FakeClock
@@ -158,7 +159,7 @@ async def test_refresh_failure_fails_open(
     backend = InMemoryBackend(clock=FakeClock(_NOW))
 
     class _Sick(InMemoryBackend):
-        async def get_actor_max_pending(self) -> dict[str, int | None]:
+        async def get_actor_snapshots(self) -> dict[str, ActorSnapshot]:
             raise RuntimeError("backend down")
 
     sick = _Sick.__new__(_Sick)
@@ -186,23 +187,27 @@ async def test_non_dict_capability_payload_fails_open(
     assert any(e.get("event") == "actor-queue-snapshot-refresh-failed" for e in log_events)
 
 
-def _drifted(inner: InMemoryBackend) -> InMemoryBackend:
-    """An InMemoryBackend whose get_actor_queues returns a non-dict."""
-    drifted = InMemoryBackend(clock=FakeClock(_NOW))
-    drifted.__dict__.update(inner.__dict__)
+def _drifted(inner: InMemoryBackend) -> Any:
+    """A capability-less legacy v3 double whose get_actor_queues returns a non-dict."""
 
-    async def bad_queues() -> dict[str, str]:
-        return "not a dict"  # type: ignore[return-value]  # Why: the contract drift is the case under test.
+    class _LegacyDriftedBackend:
+        def __getattr__(self, name: str) -> Any:
+            if name == "get_actor_snapshots":
+                raise AttributeError(name)
+            return getattr(inner, name)
 
-    drifted.get_actor_queues = bad_queues  # type: ignore[method-assign]
-    return drifted
+        async def get_actor_queues(self) -> dict[str, str]:
+            return "not a dict"  # type: ignore[return-value]  # Why: the contract drift is the case under test.
+
+    return _LegacyDriftedBackend()
 
 
 async def test_backend_without_the_capability_never_crashes(
     log_events: list[structlog.types.EventDict],
 ) -> None:
-    """``get_actor_queues`` is an OPTIONAL backend capability: a protocol
-    v3 backend without it enqueues normally, the note simply stays off."""
+    """The folded snapshot read and ``get_actor_queues`` are OPTIONAL staged
+    capabilities: a protocol v3 backend with neither enqueues normally and the
+    note simply stays off."""
     backend = InMemoryBackend(clock=FakeClock(_NOW))
 
     class _V3Only:
@@ -210,14 +215,13 @@ async def test_backend_without_the_capability_never_crashes(
             self._inner = inner
 
         def __getattr__(self, name: str) -> Any:
-            if name == "get_actor_queues":
-                # Structural absence: the capability this double is built
+            if name in ("get_actor_queues", "get_actor_snapshots"):
+                # Structural absence: the capabilities this double is built
                 # to omit must not fall through to the inner backend.
                 raise AttributeError(name)
             return getattr(self._inner, name)
 
-        # The one capability protocol v3 pins; deliberately no
-        # get_actor_queues.
+        # The one capability protocol v3 pins.
         async def get_actor_max_pending(self) -> dict[str, int | None]:
             return await self._inner.get_actor_max_pending()
 
@@ -239,27 +243,21 @@ async def test_no_read_amplification_on_the_hot_path(
     client = JobsClient(backend)
     ref = _make_ref()
 
-    reads = {"max_pending": 0, "queues": 0}
-    inner_get_mp = backend.get_actor_max_pending
-    inner_get_q = backend.get_actor_queues
+    reads = {"snapshots": 0}
+    inner_get_snapshots = backend.get_actor_snapshots
 
-    async def counting_mp() -> dict[str, int | None]:
-        reads["max_pending"] += 1
-        return await inner_get_mp()
+    async def counting_snapshots() -> dict[str, ActorSnapshot]:
+        reads["snapshots"] += 1
+        return await inner_get_snapshots()
 
-    async def counting_q() -> dict[str, str]:
-        reads["queues"] += 1
-        return await inner_get_q()
-
-    backend.get_actor_max_pending = counting_mp  # type: ignore[method-assign]
-    backend.get_actor_queues = counting_q  # type: ignore[method-assign]
+    object.__setattr__(backend, "get_actor_snapshots", counting_snapshots)
 
     await client.enqueue(ref, _Payload(), queue="ghost_queue")
-    assert reads == {"max_pending": 1, "queues": 1}
+    assert reads == {"snapshots": 1}
 
     with structlog.testing.capture_logs() as second_round_logs:
         await client.enqueue(ref, _Payload(), queue="ghost_queue")
-    assert reads == {"max_pending": 1, "queues": 1}, "a warm-cache enqueue must not re-read"
+    assert reads == {"snapshots": 1}, "a warm-cache enqueue must not re-read"
     assert _warnings(second_round_logs) == [], "warn-once per TTL holds on the warm path"
 
 

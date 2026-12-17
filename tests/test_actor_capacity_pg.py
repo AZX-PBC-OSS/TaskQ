@@ -12,6 +12,7 @@ which proves the same property for ``max_concurrent`` on the dispatch side.
 """
 
 import asyncio
+from datetime import UTC, datetime
 
 import pytest
 from pydantic import BaseModel
@@ -21,7 +22,9 @@ from taskq.actor_config import ActorConfig
 from taskq.actor_config_ops import set_actor_config_capacity
 from taskq.client import JobsClient
 from taskq.exceptions import MaxPendingExceededError
+from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import JobsApp
+from taskq.testing.in_memory import InMemoryBackend
 from taskq.worker.startup import sync_actor_config
 
 pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
@@ -232,3 +235,64 @@ async def test_concurrent_set_writers_on_disjoint_fields_both_land(
     assert (row["max_concurrent"], row["max_pending"], row["result_ttl"]) == (10, 20, 30.0), (
         f"concurrent disjoint-field updates lost a write: {dict(row)}"
     )
+
+
+async def test_get_actor_snapshots_pg_matches_in_memory(
+    jobs_app: JobsApp,
+) -> None:
+    """The folded snapshot read matches semantically across PostgreSQL and
+    InMemoryBackend on synced, unsynced (NULL), zero-priority, empty-tags, and
+    tagged actors, preserving tag order and turning SQL NULL into None."""
+    configs = _configs(
+        ActorConfig(
+            actor="snap_synced",
+            max_concurrent=None,
+            max_pending=7,
+            queue="default",
+            default_priority=5,
+            actor_tags=("tenant:acme", "ci"),
+        ),
+        ActorConfig(actor="snap_unsynced", max_concurrent=None, queue="default"),
+        ActorConfig(
+            actor="snap_zero",
+            max_concurrent=None,
+            max_pending=0,
+            queue="priority",
+            default_priority=0,
+            actor_tags=(),
+        ),
+        ActorConfig(
+            actor="snap_ordered",
+            max_concurrent=None,
+            queue="alpha",
+            default_priority=2,
+            actor_tags=("zeta", "alpha", "zeta"),
+        ),
+    )
+    await _sync(jobs_app, configs)
+
+    memory = InMemoryBackend(clock=FakeClock(datetime(2025, 1, 1, tzinfo=UTC)))
+    memory.register_actor_configs(configs)
+
+    expected_actors = {
+        "snap_synced",
+        "snap_unsynced",
+        "snap_zero",
+        "snap_ordered",
+    }
+    pg_snapshots = {
+        actor: snapshot
+        for actor, snapshot in (await jobs_app.backend.get_actor_snapshots()).items()
+        if actor in expected_actors
+    }
+    memory_snapshots = await memory.get_actor_snapshots()
+
+    assert pg_snapshots == memory_snapshots
+    assert set(pg_snapshots) == expected_actors
+    assert pg_snapshots["snap_zero"].default_priority == 0
+    assert pg_snapshots["snap_zero"].actor_tags == ()
+    assert pg_snapshots["snap_unsynced"].max_pending is None
+    assert pg_snapshots["snap_unsynced"].default_priority is None
+    assert pg_snapshots["snap_unsynced"].actor_tags is None
+    assert pg_snapshots["snap_synced"].actor_tags == ("tenant:acme", "ci")
+    assert pg_snapshots["snap_ordered"].actor_tags == ("zeta", "alpha")

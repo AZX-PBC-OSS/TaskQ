@@ -18,6 +18,7 @@ from uuid import UUID
 from taskq.backend._cursor import ordering_for
 from taskq.backend._filter_sql import build_filter_conditions
 from taskq.backend._protocol import (
+    ActorSnapshot,
     AttemptRow,
     EventBatch,
     EventRow,
@@ -65,6 +66,7 @@ __all__ = [
     "_get",
     "_get_actor_max_pending",
     "_get_actor_queues",
+    "_get_actor_snapshots",
     "_get_attempts",
     "_get_events",
     "_has_active_descendants",
@@ -275,6 +277,31 @@ async def _get_actor_max_pending(
     async with _bounded_checkout(pool, "get_actor_max_pending") as conn:
         records = await conn.fetch(sql.list_actor_max_pending)
     return {str(rec["actor"]): rec["max_pending"] for rec in records}
+
+
+async def _get_actor_snapshots(
+    pool: "asyncpg.Pool",
+    sql: SqlTemplates,
+) -> dict[str, ActorSnapshot]:
+    """Whole-table folded ``actor_config`` snapshot, one row per actor.
+
+    ``queue``, ``max_pending``, ``default_priority`` and ``actor_tags`` are
+    read together in one statement so the client-side capacity cache pays one
+    control-plane round trip per TTL and every field describes the same row
+    version. ``actor_tags`` materialises as an immutable tuple and SQL
+    ``NULL`` stays ``None``.
+    """
+    async with _bounded_checkout(pool, "get_actor_snapshots") as conn:
+        records = await conn.fetch(sql.list_actor_snapshots)
+    return {
+        str(rec["actor"]): ActorSnapshot(
+            queue=str(rec["queue"]),
+            max_pending=rec["max_pending"],
+            default_priority=rec["default_priority"],
+            actor_tags=tuple(rec["actor_tags"]) if rec["actor_tags"] is not None else None,
+        )
+        for rec in records
+    }
 
 
 async def _get_actor_queues(

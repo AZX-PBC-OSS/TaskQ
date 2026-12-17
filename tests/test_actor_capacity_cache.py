@@ -27,13 +27,13 @@ import asyncio
 import math
 import time
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING, cast
+from typing import TYPE_CHECKING, Any, cast
 
 import pytest
 from pydantic import BaseModel
 
 from taskq.actor import ActorRef, actor
-from taskq.backend._protocol import Backend
+from taskq.backend._protocol import ActorSnapshot, Backend
 from taskq.batch import EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client._capacity import ActorCapacityCache
@@ -44,6 +44,7 @@ from taskq.exceptions import (
     MaxPendingExceededError,
     PartialBatchError,
 )
+from taskq.settings import ActorDefaultsMode
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
 
@@ -245,6 +246,111 @@ async def test_first_use_rejects_backend_without_get_actor_max_pending() -> None
         await cache.effective_max_pending("any_actor", None)
 
 
+async def test_stored_mode_fails_fast_on_backend_without_get_actor_snapshots() -> None:
+    """Stored actor defaults require the folded snapshot read: a capability-less
+    v3 double fails fast with TypeError at first use instead of silently
+    falling back to declaration literals."""
+
+    class _LegacyBackend:
+        async def get_actor_max_pending(self) -> dict[str, int | None]:
+            return {}
+
+    cache = ActorCapacityCache(cast("Backend", _LegacyBackend()), actor_defaults="stored")
+    with pytest.raises(TypeError, match="get_actor_snapshots") as exc_info:
+        await cache.effective_max_pending("any_actor", None)
+    message = str(exc_info.value)
+    assert 'actor_defaults="stored"' in message
+    assert "_LegacyBackend" in message
+
+    peek_cache = ActorCapacityCache(cast("Backend", _LegacyBackend()), actor_defaults="stored")
+    with pytest.raises(TypeError, match="get_actor_snapshots"):
+        peek_cache.peek_actor_defaults("any_actor", literal_priority=0, literal_tags=())
+
+
+async def test_literal_mode_falls_back_to_legacy_v3_reads() -> None:
+    """A capability-less v3 double under literal mode keeps working through
+    ``get_actor_max_pending`` and the optional ``get_actor_queues``, and ignores
+    stored actor defaults."""
+
+    class _LegacyBackend:
+        def __init__(self) -> None:
+            self.max_pending_reads = 0
+            self.queue_reads = 0
+
+        async def get_actor_max_pending(self) -> dict[str, int | None]:
+            self.max_pending_reads += 1
+            return {"legacy_actor": 2}
+
+        async def get_actor_queues(self) -> dict[str, str]:
+            self.queue_reads += 1
+            return {"legacy_actor": "email"}
+
+    backend = _LegacyBackend()
+    cache = ActorCapacityCache(cast("Backend", backend))
+    assert cache.actor_defaults == "literal"
+    assert await cache.effective_max_pending("legacy_actor", None) == 2
+    assert cache.peek_actor_defaults("legacy_actor", literal_priority=9, literal_tags=("ref",)) == (
+        9,
+        ("ref",),
+    )
+    assert (backend.max_pending_reads, backend.queue_reads) == (1, 1)
+
+    await cache.refresh()
+    assert (backend.max_pending_reads, backend.queue_reads) == (1, 1)
+    cache.invalidate()
+    await cache.refresh()
+    assert (backend.max_pending_reads, backend.queue_reads) == (2, 2)
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [["not", "a", "dict"], {"legacy_actor": "2"}, {1: 2}],
+    ids=["not-a-dict", "non-int-cap", "non-string-actor"],
+)
+async def test_literal_mode_malformed_legacy_rows_fail_open(payload: object) -> None:
+    """The v3 fallback validates its payload before caching it, just as the
+    folded path does, and a malformed answer never becomes a success snapshot."""
+
+    class _LegacyBackend:
+        async def get_actor_max_pending(self) -> object:
+            return payload
+
+    cache = ActorCapacityCache(cast("Backend", _LegacyBackend()))
+
+    assert await cache.effective_max_pending("legacy_actor", 11) == 11
+    assert cache.snapshot_age() is None
+
+
+async def test_literal_mode_malformed_legacy_queues_fail_open() -> None:
+    """A malformed legacy queue mapping must not reach strict queue validation."""
+
+    class _LegacyBackend:
+        async def get_actor_max_pending(self) -> dict[str, int | None]:
+            return {"legacy_actor": 2}
+
+        async def get_actor_queues(self) -> object:
+            return {"legacy_actor": "email", 7: 9}
+
+    cache = ActorCapacityCache(cast("Backend", _LegacyBackend()), queues_strict=True)
+
+    assert await cache.effective_max_pending("legacy_actor", None) == 2
+    cache.maybe_warn_unserved_queue("ghost", actor="legacy_actor")
+    assert cache.peek_queue_caps("email") is None
+
+
+async def test_literal_mode_tolerates_backend_without_get_actor_queues() -> None:
+    """The optional queue read absent from a v3 double leaves the note off and
+    capacity resolution intact."""
+
+    class _LegacyBackend:
+        async def get_actor_max_pending(self) -> dict[str, int | None]:
+            return {"legacy_actor": 4}
+
+    cache = ActorCapacityCache(cast("Backend", _LegacyBackend()))
+    assert await cache.effective_max_pending("legacy_actor", None) == 4
+    assert cache.peek_queue_caps("email") is None
+
+
 def test_constructor_rejects_non_positive_read_timeout() -> None:
     backend = _make_backend()
     with pytest.raises(ValueError, match="read_timeout"):
@@ -319,17 +425,17 @@ async def test_refresh_failure_falls_back_to_literal_then_recovers() -> None:
     """A failed refresh must not break enqueue: fall back to the literal
     (or last-known snapshot), log, and retry no sooner than the TTL."""
     backend = _make_backend()
-    real_impl = backend.get_actor_max_pending
+    real_impl = backend.get_actor_snapshots
     calls = 0
 
-    async def flaky() -> dict[str, int | None]:
+    async def flaky() -> dict[str, ActorSnapshot]:
         nonlocal calls
         calls += 1
         if calls == 1:
             raise OSError("simulated transient PG failure")
         return await real_impl()
 
-    object.__setattr__(backend, "get_actor_max_pending", flaky)
+    object.__setattr__(backend, "get_actor_snapshots", flaky)
 
     client = JobsClient(backend, capacity_cache_ttl=0.0)
     ref = _literal_capped("cap_flaky", 1)
@@ -364,10 +470,10 @@ async def test_failed_refresh_retains_last_good_snapshot() -> None:
     with pytest.raises(MaxPendingExceededError):
         await client.enqueue(ref, _Payload(value=2))
 
-    async def always_fails() -> dict[str, int | None]:
+    async def always_fails() -> dict[str, ActorSnapshot]:
         raise OSError("down")
 
-    object.__setattr__(backend, "get_actor_max_pending", always_fails)
+    object.__setattr__(backend, "get_actor_snapshots", always_fails)
 
     # Refresh now fails on every call: the retained snapshot (cap 1)
     # must still reject the overflow - not silently reset to uncapped.
@@ -385,19 +491,19 @@ async def test_concurrent_enqueues_share_one_refresh() -> None:
     the lock makes every waiter start its own read and this fails.
     """
     backend = _make_backend()
-    real_impl = backend.get_actor_max_pending
+    real_impl = backend.get_actor_snapshots
     calls = 0
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def gated() -> dict[str, int | None]:
+    async def gated() -> dict[str, ActorSnapshot]:
         nonlocal calls
         calls += 1
         started.set()
         await release.wait()  # genuine suspension point
         return await real_impl()
 
-    object.__setattr__(backend, "get_actor_max_pending", gated)
+    object.__setattr__(backend, "get_actor_snapshots", gated)
 
     client = JobsClient(backend)  # default TTL; cache cold at gather time
     ref = _uncapped("cap_single_flight")
@@ -416,43 +522,88 @@ async def test_invalidate_during_in_flight_refresh_discards_result() -> None:
     """Behavioral contract of ``invalidate()``: "the next read refreshes
     from the backend" - even when a read was already in flight.
 
-    Scenario: a refresh reads cap=1 but its response is delayed; while
-    it is in flight the operator raises the cap to 5 and invalidates the
-    cache. When the delayed read completes it carries the PRE-change
-    snapshot. If that result were allowed to re-stamp the cache, every
-    caller would keep seeing cap=1 for another full TTL - the opposite
-    of what the invalidation was for. Callers must see cap=5 on the
-    very next read.
+    Scenario: a refresh reads cap=1 and the old actor defaults, but its
+    response is delayed; while it is in flight the operator replaces all three
+    values and invalidates the cache. When the delayed read completes it
+    carries the PRE-change snapshot. If that result were allowed to re-stamp
+    the cache, every caller would keep seeing the old values for another full
+    TTL - the opposite of what the invalidation was for. Callers must see the
+    replacements on the very next read.
     """
     backend = _make_backend()
-    backend.register_actor_config(actor="cap_inv", max_pending=1)
-    real_impl = backend.get_actor_max_pending
+    backend.register_actor_config(
+        actor="cap_inv", max_pending=1, default_priority=1, actor_tags=("before",)
+    )
+    real_impl = backend.get_actor_snapshots
     started = asyncio.Event()
     release = asyncio.Event()
 
-    async def delayed() -> dict[str, int | None]:
+    async def delayed() -> dict[str, ActorSnapshot]:
         snapshot = await real_impl()  # reads cap=1 ...
         started.set()
         await release.wait()  # ... but the response lands later
         return snapshot
 
-    object.__setattr__(backend, "get_actor_max_pending", delayed)
+    object.__setattr__(backend, "get_actor_snapshots", delayed)
 
-    cache = ActorCapacityCache(backend)  # default 5s TTL
+    cache = ActorCapacityCache(backend, actor_defaults="stored")  # default 5s TTL
     first = asyncio.create_task(cache.effective_max_pending("cap_inv", None))
     await started.wait()
 
     # Operator raises the cap and tells the cache to drop its snapshot.
-    backend.register_actor_config(actor="cap_inv", max_pending=5)
+    backend.register_actor_config(
+        actor="cap_inv", max_pending=5, default_priority=5, actor_tags=("after",)
+    )
     cache.invalidate()
 
     # The delayed pre-change read now completes.
     release.set()
     await first
+    assert cache.peek_actor_defaults("cap_inv", literal_priority=9, literal_tags=("literal",)) == (
+        9,
+        ("literal",),
+    )
 
-    # The next caller must see the operator's new value, not the
+    # The next caller must see the operator's new values, not the
     # pre-invalidation snapshot - inside the TTL window.
     assert await cache.effective_max_pending("cap_inv", None) == 5
+    assert cache.peek_actor_defaults("cap_inv", literal_priority=9, literal_tags=("literal",)) == (
+        5,
+        ("after",),
+    )
+
+
+async def test_invalidate_during_legacy_queue_read_discards_capacity_rows() -> None:
+    """The legacy fallback must not publish capacity rows before its queue read
+    has passed the same invalidation epoch check."""
+
+    class _LegacyBackend:
+        def __init__(self) -> None:
+            self.cap = 1
+            self.queue_read_started = asyncio.Event()
+            self.release_queue_read = asyncio.Event()
+
+        async def get_actor_max_pending(self) -> dict[str, int | None]:
+            return {"legacy_inv": self.cap}
+
+        async def get_actor_queues(self) -> dict[str, str]:
+            self.queue_read_started.set()
+            await self.release_queue_read.wait()
+            return {"legacy_inv": "default"}
+
+    backend = _LegacyBackend()
+    cache = ActorCapacityCache(cast("Backend", backend))
+    first = asyncio.create_task(cache.effective_max_pending("legacy_inv", None))
+    await backend.queue_read_started.wait()
+
+    backend.cap = 5
+    cache.invalidate()
+    backend.release_queue_read.set()
+    await first
+
+    assert cache.snapshot_age() is None
+    assert cache.peek_max_pending("legacy_inv", 9) == 9
+    assert await cache.effective_max_pending("legacy_inv", None) == 5
 
 
 async def test_refresh_read_timeout_fails_open_instead_of_hanging() -> None:
@@ -467,11 +618,11 @@ async def test_refresh_read_timeout_fails_open_instead_of_hanging() -> None:
     backend = _make_backend()
     never = asyncio.Event()
 
-    async def hangs() -> dict[str, int | None]:
+    async def hangs() -> dict[str, ActorSnapshot]:
         await never.wait()
         return {}
 
-    object.__setattr__(backend, "get_actor_max_pending", hangs)
+    object.__setattr__(backend, "get_actor_snapshots", hangs)
 
     cache = ActorCapacityCache(backend, read_timeout=0.05)
     start = time.monotonic()
@@ -494,12 +645,12 @@ async def test_refresh_failure_is_retried_no_more_often_than_ttl() -> None:
     backend = _make_backend()
     calls = 0
 
-    async def always_fails() -> dict[str, int | None]:
+    async def always_fails() -> dict[str, ActorSnapshot]:
         nonlocal calls
         calls += 1
         raise OSError("down")
 
-    object.__setattr__(backend, "get_actor_max_pending", always_fails)
+    object.__setattr__(backend, "get_actor_snapshots", always_fails)
 
     client = JobsClient(backend)  # default TTL 5s
     ref = _uncapped("cap_backoff")
@@ -691,6 +842,245 @@ async def test_in_memory_get_actor_max_pending_mirrors_registered_meta() -> None
     assert await backend.get_actor_max_pending() == {"mp_a": 3, "mp_b": None}
 
 
+async def test_in_memory_get_actor_snapshots_includes_actor_defaults() -> None:
+    """The folded snapshot carries queue, max_pending, default_priority and
+    actor_tags, preserving authoritative ``0`` and ``()`` while NULL stays None."""
+    backend = _make_backend()
+    backend.register_actor_config(
+        actor="snap_a",
+        queue="priority",
+        max_pending=3,
+        default_priority=0,
+        actor_tags=(),
+    )
+    backend.register_actor_config(actor="snap_b")
+
+    assert await backend.get_actor_snapshots() == {
+        "snap_a": ActorSnapshot(queue="priority", max_pending=3, default_priority=0, actor_tags=()),
+        "snap_b": ActorSnapshot(
+            queue="default", max_pending=None, default_priority=None, actor_tags=None
+        ),
+    }
+
+
+async def test_register_actor_config_validates_actor_defaults() -> None:
+    backend = _make_backend()
+    with pytest.raises(ValueError, match="default_priority"):
+        backend.register_actor_config(actor="bad_priority", default_priority=40_000)
+    with pytest.raises(ValueError, match="actor_tags"):
+        backend.register_actor_config(actor="bad_tags", actor_tags=["bad tag"])
+    with pytest.raises(TypeError, match="actor_tags"):
+        backend.register_actor_config(actor="bare_string", actor_tags=cast("Any", "ci"))
+    assert await backend.get_actor_snapshots() == {}
+
+
+@pytest.mark.parametrize("mode", ["literal", "stored"])
+async def test_refresh_reads_folded_snapshots_once_per_ttl(mode: ActorDefaultsMode) -> None:
+    """In either mode the primary path is ONE folded RPC per TTL: no legacy
+    max_pending or queue read, and a warm read or same-TTL refresh performs none."""
+    backend = _make_backend()
+    backend.register_actor_config(
+        actor="snap_once",
+        queue="email",
+        max_pending=2,
+        default_priority=3,
+        actor_tags=("ci",),
+    )
+    calls = {"snapshots": 0, "max_pending": 0, "queues": 0}
+    original_snapshots = backend.get_actor_snapshots
+    original_max_pending = backend.get_actor_max_pending
+    original_queues = backend.get_actor_queues
+
+    async def counting_snapshots() -> dict[str, ActorSnapshot]:
+        calls["snapshots"] += 1
+        return await original_snapshots()
+
+    async def counting_max_pending() -> dict[str, int | None]:
+        calls["max_pending"] += 1
+        return await original_max_pending()
+
+    async def counting_queues() -> dict[str, str]:
+        calls["queues"] += 1
+        return await original_queues()
+
+    object.__setattr__(backend, "get_actor_snapshots", counting_snapshots)
+    object.__setattr__(backend, "get_actor_max_pending", counting_max_pending)
+    object.__setattr__(backend, "get_actor_queues", counting_queues)
+
+    cache = ActorCapacityCache(backend, actor_defaults=mode)
+    assert await cache.effective_max_pending("snap_once", None) == 2
+    expected_defaults = (3, ("ci",)) if mode == "stored" else (9, ("ref",))
+    assert (
+        cache.peek_actor_defaults("snap_once", literal_priority=9, literal_tags=("ref",))
+        == expected_defaults
+    )
+    assert calls == {"snapshots": 1, "max_pending": 0, "queues": 0}
+
+    assert await cache.effective_max_pending("snap_once", None) == 2
+    await cache.refresh()
+    assert calls == {"snapshots": 1, "max_pending": 0, "queues": 0}
+
+    cache.invalidate()
+    await cache.refresh()
+    assert calls == {"snapshots": 2, "max_pending": 0, "queues": 0}
+
+
+async def test_peek_actor_defaults_literal_mode_ignores_stored_defaults() -> None:
+    backend = _make_backend()
+    backend.register_actor_config(actor="stored_actor", default_priority=0, actor_tags=())
+    cache = ActorCapacityCache(backend, actor_defaults="literal")
+    await cache.refresh()
+
+    assert cache.peek_actor_defaults("stored_actor", literal_priority=7, literal_tags=("ref",)) == (
+        7,
+        ("ref",),
+    )
+
+
+async def test_peek_actor_defaults_prefers_stored_non_null_and_falls_back() -> None:
+    backend = _make_backend()
+    backend.register_actor_config(
+        actor="zero_defaults",
+        max_pending=1,
+        default_priority=0,
+        actor_tags=(),
+    )
+    backend.register_actor_config(
+        actor="tagged_defaults", default_priority=5, actor_tags=("stored", "ci")
+    )
+    backend.register_actor_config(actor="priority_only", default_priority=2)
+    backend.register_actor_config(actor="tags_only", actor_tags=("stored",))
+    backend.register_actor_config(actor="null_defaults")
+    cache = ActorCapacityCache(backend, actor_defaults="stored")
+
+    # Cold cache falls back to the declaration.
+    assert cache.peek_actor_defaults(
+        "zero_defaults", literal_priority=9, literal_tags=("ref",)
+    ) == (9, ("ref",))
+
+    await cache.refresh()
+    assert cache.peek_actor_defaults(
+        "zero_defaults", literal_priority=9, literal_tags=("ref",)
+    ) == (0, ())
+    assert cache.peek_actor_defaults(
+        "tagged_defaults", literal_priority=9, literal_tags=("ref",)
+    ) == (5, ("stored", "ci"))
+    assert cache.peek_actor_defaults(
+        "priority_only", literal_priority=9, literal_tags=("ref",)
+    ) == (2, ("ref",))
+    assert cache.peek_actor_defaults("tags_only", literal_priority=9, literal_tags=("ref",)) == (
+        9,
+        ("stored",),
+    )
+    assert cache.peek_actor_defaults(
+        "null_defaults", literal_priority=9, literal_tags=("ref",)
+    ) == (9, ("ref",))
+    assert cache.peek_actor_defaults(
+        "missing_actor", literal_priority=9, literal_tags=("ref",)
+    ) == (9, ("ref",))
+
+    cache.invalidate()
+    assert cache.peek_actor_defaults(
+        "zero_defaults", literal_priority=9, literal_tags=("ref",)
+    ) == (9, ("ref",))
+
+
+async def test_malformed_snapshot_response_fails_open_without_poisoning_state() -> None:
+    """A malformed folded snapshot fails open: last good data survives, a cold
+    cache falls back to literals, and invalid entries never enter the cache."""
+    backend = _make_backend()
+    backend.register_actor_config(
+        actor="malformed_actor", max_pending=2, default_priority=4, actor_tags=("stored",)
+    )
+    cache = ActorCapacityCache(backend, ttl=0.0, actor_defaults="stored")
+    assert await cache.effective_max_pending("malformed_actor", None) == 2
+
+    async def malformed_entry() -> object:
+        return {"malformed_actor": "not a snapshot"}
+
+    object.__setattr__(backend, "get_actor_snapshots", malformed_entry)
+    assert await cache.effective_max_pending("malformed_actor", None) == 2
+    assert cache.peek_actor_defaults(
+        "malformed_actor", literal_priority=9, literal_tags=("ref",)
+    ) == (4, ("stored",))
+
+    cold = _make_backend()
+    cold.register_actor_config(
+        actor="malformed_actor", max_pending=2, default_priority=4, actor_tags=("stored",)
+    )
+
+    async def malformed_payload() -> object:
+        return ["not", "a", "dict"]
+
+    object.__setattr__(cold, "get_actor_snapshots", malformed_payload)
+    cold_cache = ActorCapacityCache(cold, actor_defaults="stored")
+    assert await cold_cache.effective_max_pending("malformed_actor", 11) == 11
+    assert cold_cache.peek_actor_defaults(
+        "malformed_actor", literal_priority=11, literal_tags=("literal",)
+    ) == (11, ("literal",))
+
+
+@pytest.mark.parametrize(
+    "snapshot",
+    [
+        ActorSnapshot(queue=cast("Any", 7)),
+        ActorSnapshot(queue="default", max_pending=cast("Any", "2")),
+        ActorSnapshot(queue="default", default_priority=cast("Any", "4")),
+        ActorSnapshot(queue="default", actor_tags=cast("Any", ["stored"])),
+        ActorSnapshot(queue="default", actor_tags=cast("Any", ("stored", 7))),
+    ],
+    ids=["queue", "max-pending", "default-priority", "tag-container", "tag-element"],
+)
+async def test_malformed_snapshot_fields_fail_open_without_caching(
+    snapshot: ActorSnapshot,
+) -> None:
+    """A field-level contract violation rejects the whole folded read rather
+    than admitting a partial snapshot whose bad field breaks a later caller."""
+    backend = _make_backend()
+
+    async def malformed_fields() -> dict[str, ActorSnapshot]:
+        return {"malformed_actor": snapshot}
+
+    object.__setattr__(backend, "get_actor_snapshots", malformed_fields)
+    cache = ActorCapacityCache(backend, actor_defaults="stored")
+
+    assert await cache.effective_max_pending("malformed_actor", 11) == 11
+    assert cache.snapshot_age() is None
+    assert cache.peek_actor_defaults(
+        "malformed_actor", literal_priority=11, literal_tags=("literal",)
+    ) == (11, ("literal",))
+
+
+async def test_cancelling_refresh_propagates_and_leaves_no_snapshot() -> None:
+    """Cancellation is control flow, not a transient backend failure: it must
+    reach the caller, release single-flight, and leave the next read uncached."""
+    backend = _make_backend()
+    real_impl = backend.get_actor_snapshots
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def hangs() -> dict[str, ActorSnapshot]:
+        started.set()
+        await never.wait()
+        return {}
+
+    object.__setattr__(backend, "get_actor_snapshots", hangs)
+    cache = ActorCapacityCache(backend, actor_defaults="stored")
+    refresh = asyncio.create_task(cache.refresh())
+    await started.wait()
+
+    refresh.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await refresh
+    assert cache.snapshot_age() is None
+    assert cache.peek_actor_defaults(
+        "cancelled_refresh", literal_priority=7, literal_tags=("literal",)
+    ) == (7, ("literal",))
+
+    object.__setattr__(backend, "get_actor_snapshots", real_impl)
+    assert await cache.effective_max_pending("cancelled_refresh", 7) == 7
+
+
 # ── Constructor validation ──────────────────────────────────────────────
 
 
@@ -711,3 +1101,11 @@ def test_read_timeout_nan_rejected() -> None:
     backend = _make_backend()
     with pytest.raises(ValueError, match="read_timeout"):
         ActorCapacityCache(backend, read_timeout=math.nan)
+
+
+def test_constructor_rejects_unknown_actor_defaults_mode() -> None:
+    backend = _make_backend()
+    with pytest.raises(ValueError, match="actor_defaults"):
+        ActorCapacityCache(backend, actor_defaults=cast("Any", "bogus"))
+    assert ActorCapacityCache(backend, actor_defaults="stored").actor_defaults == "stored"
+    assert ActorCapacityCache(backend).actor_defaults == "literal"

@@ -12,9 +12,14 @@ path and must not pay a query per call (the ``max_pending`` count check itself
 already costs one query when a limit is in play).
 
 :class:`ActorCapacityCache` is the deliberate compromise: one small
-whole-table read (``SELECT actor, max_pending FROM actor_config`` ,
-one row per actor) is cached in-process and reused for up to ``ttl``
-seconds. Consequences, all by design:
+whole-table read (``SELECT actor, queue, max_pending, default_priority,
+actor_tags FROM actor_config``, one row per actor) is cached in-process and
+reused for up to ``ttl`` seconds when the backend implements
+``get_actor_snapshots``. A capability-less protocol v3 double falls back to
+``get_actor_max_pending`` plus the optional ``get_actor_queues`` under
+``actor_defaults="literal"``; under ``actor_defaults="stored"`` it fails fast
+with ``TypeError`` at first use because stored actor defaults cannot be read.
+Consequences, all by design:
 
 * **Bounded staleness.** An operator change via
   ``taskq actor-config set --max-pending`` is invisible to a given
@@ -43,13 +48,14 @@ seconds. Consequences, all by design:
   pre-invalidation snapshot for another full TTL.
 * **Fail-fast on contract drift.** The first capacity resolution
   requires the backend to implement ``get_actor_max_pending``
-  (``BACKEND_PROTOCOL_VERSION`` 3) and raises ``TypeError`` if it does
-  not. A backend built against an older protocol would otherwise hit
-  ``AttributeError`` inside the fail-open handler on every refresh and
-  silently enforce code literals forever, exactly the silent drift the
-  protocol version exists to prevent. The check fires once at first
-  *use* (cached), not at construction, so partial backend doubles that
-  never exercise the enqueue path are unaffected.
+  (``BACKEND_PROTOCOL_VERSION`` 3) and, under ``actor_defaults="stored"``,
+  the folded ``get_actor_snapshots`` read, raising ``TypeError`` if
+  either is missing. A backend built against an older protocol would
+  otherwise hit ``AttributeError`` inside the fail-open handler on every
+  refresh and silently enforce code literals forever, exactly the silent
+  drift the protocol version exists to prevent. The check fires once at
+  first *use* (cached), not at construction, so partial backend doubles
+  that never exercise the enqueue path are unaffected.
 
 Resolution rule (shared by every enqueue path), given the stored value,
 the ``@actor`` literal, and an optional per-call ``max_pending=``
@@ -81,9 +87,10 @@ from typing import Any, Protocol, cast
 
 import structlog
 
-from taskq.backend._protocol import BACKEND_PROTOCOL_VERSION, Backend
+from taskq.backend._protocol import BACKEND_PROTOCOL_VERSION, ActorSnapshot, Backend
 from taskq.exceptions import UnknownQueueError
 from taskq.obs import record_capacity_refresh_failure
+from taskq.settings import ActorDefaultsMode, validate_actor_defaults_mode
 
 __all__ = [
     "DEFAULT_CAPACITY_CACHE_TTL",
@@ -131,6 +138,76 @@ class _ActorQueueReader(Protocol):
     def __call__(self) -> Coroutine[Any, Any, dict[str, str]]: ...
 
 
+class _ActorSnapshotReader(Protocol):
+    """The folded whole-table read delivered by ``get_actor_snapshots``."""
+
+    def __call__(self) -> Coroutine[Any, Any, dict[str, ActorSnapshot]]: ...
+
+
+def _validated_actor_rows(value: object) -> dict[str, int | None]:
+    """Validate a legacy ``get_actor_max_pending`` payload before caching."""
+    if not isinstance(value, dict):
+        raise TypeError(
+            f"get_actor_max_pending returned {type(value).__name__}, expected dict[str, int | None]"
+        )
+    rows: dict[str, int | None] = {}
+    for actor, cap in cast("dict[object, object]", value).items():
+        if not isinstance(actor, str) or (cap is not None and type(cap) is not int):
+            raise TypeError("get_actor_max_pending returned a malformed mapping entry")
+        rows[actor] = cap
+    return rows
+
+
+def _validated_actor_queues(value: object) -> dict[str, str]:
+    """Validate a legacy ``get_actor_queues`` payload before caching."""
+    if not isinstance(value, dict):
+        raise TypeError(
+            f"get_actor_queues returned {type(value).__name__}, expected dict[str, str]"
+        )
+    queues: dict[str, str] = {}
+    for actor, queue in cast("dict[object, object]", value).items():
+        if not isinstance(actor, str) or type(queue) is not str:
+            raise TypeError("get_actor_queues returned a malformed mapping entry")
+        queues[actor] = queue
+    return queues
+
+
+def _validated_actor_snapshots(value: object) -> dict[str, ActorSnapshot]:
+    """Validate a folded ``get_actor_snapshots`` payload before caching."""
+    if not isinstance(value, dict):
+        raise TypeError(
+            f"get_actor_snapshots returned {type(value).__name__}, expected dict[str, ActorSnapshot]"
+        )
+    snapshots: dict[str, ActorSnapshot] = {}
+    for actor, snapshot in cast("dict[object, object]", value).items():
+        if not isinstance(actor, str):
+            raise TypeError("get_actor_snapshots returned a non-string actor key")
+        if not isinstance(snapshot, ActorSnapshot):
+            raise TypeError(
+                f"get_actor_snapshots returned {type(snapshot).__name__} for {actor!r}, "
+                "expected ActorSnapshot"
+            )
+        queue: object = snapshot.queue
+        max_pending: object = snapshot.max_pending
+        default_priority: object = snapshot.default_priority
+        actor_tags: object = snapshot.actor_tags
+        if type(queue) is not str:
+            raise TypeError(f"get_actor_snapshots returned a non-string queue for {actor!r}")
+        if max_pending is not None and type(max_pending) is not int:
+            raise TypeError(f"get_actor_snapshots returned a non-int max_pending for {actor!r}")
+        if default_priority is not None and type(default_priority) is not int:
+            raise TypeError(
+                f"get_actor_snapshots returned a non-int default_priority for {actor!r}"
+            )
+        if actor_tags is not None and (
+            type(actor_tags) is not tuple
+            or any(type(tag) is not str for tag in cast("tuple[object, ...]", actor_tags))
+        ):
+            raise TypeError(f"get_actor_snapshots returned non-tuple actor_tags for {actor!r}")
+        snapshots[actor] = snapshot
+    return snapshots
+
+
 DEFAULT_CAPACITY_CACHE_TTL: float = 5.0
 """Seconds a snapshot is reused before the next read refreshes it."""
 
@@ -145,11 +222,13 @@ enqueue latency becomes an outage.
 
 
 class ActorCapacityCache:
-    """TTL-bounded snapshot of ``actor_config.max_pending`` for one backend.
+    """TTL-bounded snapshot of ``actor_config`` for one backend.
 
-    One instance per client process (``JobsClient`` owns one;
-    ``SubJobEnqueuer`` accepts one or builds its own). Not shared across
-    threads or event loops, the owning client's loop drives it.
+    Carries stored ``max_pending``, queue assignments, and (when the backend
+    implements the folded read) actor defaults. One instance per client
+    process (``JobsClient`` owns one; ``SubJobEnqueuer`` accepts one or builds
+    its own). Not shared across threads or event loops, the owning client's
+    loop drives it.
     """
 
     def __init__(
@@ -160,6 +239,7 @@ class ActorCapacityCache:
         read_timeout: float = DEFAULT_CAPACITY_READ_TIMEOUT,
         queues_strict: bool = False,
         env_queues: Sequence[str] | None = None,
+        actor_defaults: ActorDefaultsMode = "literal",
     ) -> None:
         if ttl < 0:
             raise ValueError(f"capacity cache ttl must be >= 0, got {ttl!r}")
@@ -170,6 +250,7 @@ class ActorCapacityCache:
         self._backend = backend
         self._ttl = ttl
         self._read_timeout = read_timeout
+        self._actor_defaults: ActorDefaultsMode = validate_actor_defaults_mode(actor_defaults)
         # Strict queue-name validation (TASKQ_QUEUES_STRICT): when True,
         # the unserved-queue verdict below refuses (UnknownQueueError)
         # instead of warning. One knob, one predicate, no parallel
@@ -191,6 +272,9 @@ class ActorCapacityCache:
         # optional get_actor_queues read (None: no snapshot, the
         # unserved-queue note stays off — see maybe_warn_unserved_queue).
         self._queues: dict[str, str] | None = None
+        # The folded actor_config snapshot when the backend implements
+        # get_actor_snapshots; empty while cold or after invalidation.
+        self._snapshots: dict[str, ActorSnapshot] = {}
         # queue -> monotonic timestamp of the last unserved-queue warning,
         # the warn-once-per-TTL state maybe_warn_unserved_queue reads.
         self._unserved_warned_at: dict[str, float] = {}
@@ -211,29 +295,44 @@ class ActorCapacityCache:
         self._lock = asyncio.Lock()
         self._backend_checked = False
 
+    @property
+    def actor_defaults(self) -> ActorDefaultsMode:
+        """The configured actor-defaults source mode (``literal`` or ``stored``)."""
+        return self._actor_defaults
+
     def _stale(self) -> bool:
         return self._refreshed_at is None or (time.monotonic() - self._refreshed_at) >= self._ttl
 
     async def _refresh(self) -> None:
+        self._ensure_backend_checked()
         if not self._stale():
             return
         async with self._lock:
             if not self._stale():
                 return  # another task refreshed while we waited
             epoch = self._epoch
+            rows: dict[str, int | None] = {}
+            snapshots: dict[str, ActorSnapshot] = {}
+            queues: dict[str, str] = {}
+            via_snapshots = False
             try:
                 # wait_for bounds the whole read, pool acquisition
                 # included. Without it an exhausted pool blocks here
                 # (asyncpg acquire has no default timeout) while the lock
                 # is held, stacking up every enqueue in the process.
-                rows = await asyncio.wait_for(
-                    self._backend.get_actor_max_pending(), timeout=self._read_timeout
-                )
-                if not isinstance(rows, dict):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: mirrors _refresh_queues's runtime guard against mock auto-vivification or contract drift so a non-dict never poisons self._rows.
-                    raise TypeError(
-                        f"get_actor_max_pending returned {type(rows).__name__}, "
-                        "expected dict[str, int | None]"
+                snapshot_reader = getattr(self._backend, "get_actor_snapshots", None)
+                if callable(snapshot_reader):
+                    reader = cast("_ActorSnapshotReader", snapshot_reader)
+                    value = await asyncio.wait_for(reader(), timeout=self._read_timeout)
+                    snapshots = _validated_actor_snapshots(value)
+                    rows = {actor: snap.max_pending for actor, snap in snapshots.items()}
+                    queues = {actor: snap.queue for actor, snap in snapshots.items()}
+                    via_snapshots = True
+                else:
+                    raw_rows = await asyncio.wait_for(
+                        self._backend.get_actor_max_pending(), timeout=self._read_timeout
                     )
+                    rows = _validated_actor_rows(raw_rows)
             except Exception as exc:
                 # Fail-open: keep the last good snapshot (or empty → the
                 # caller's literal). Stamping refreshed_at bounds the
@@ -259,9 +358,16 @@ class ActorCapacityCache:
                     error=str(exc),
                     has_snapshot=has_snapshot,
                     degraded_to_literal=not has_snapshot,
+                    actor_defaults=self._actor_defaults,
                     ttl_seconds=self._ttl,
                 )
             else:
+                if not via_snapshots and epoch == self._epoch:
+                    # Legacy v3 capability-less double under literal mode: the
+                    # optional queue read rides the same refresh cadence. Do
+                    # not publish capacity state until this await has also
+                    # passed the invalidation epoch check below.
+                    await self._refresh_queues(epoch)
                 if epoch == self._epoch:
                     self._rows = rows
                     self._has_snapshot = True
@@ -270,12 +376,13 @@ class ActorCapacityCache:
                     # sustained-failure regime shows the data's real age
                     # instead of reading stale as fresh.
                     self._last_success_at = time.monotonic()
-                    # The served-queue set rides the same refresh cadence:
-                    # one small whole-table read per TTL, beside the
-                    # max_pending read, never per enqueue (the enqueue hot
-                    # path pays no round trip for the unserved-queue note,
-                    # see maybe_warn_unserved_queue).
-                    await self._refresh_queues(epoch)
+                    if via_snapshots:
+                        self._snapshots = snapshots
+                        self._queues = queues
+                    else:
+                        # Actor defaults are never consulted from the legacy
+                        # snapshot in literal mode.
+                        self._snapshots = {}
             if epoch != self._epoch:
                 # invalidate() fired while the read was in flight: the
                 # result may predate the change the caller wanted
@@ -284,7 +391,8 @@ class ActorCapacityCache:
             self._refreshed_at = time.monotonic()
 
     async def _refresh_queues(self, epoch: int) -> None:
-        """Refresh the served-queue snapshot, best-effort, fail-open.
+        """Refresh the served-queue snapshot for the legacy fallback path,
+        best-effort, fail-open.
 
         ``get_actor_queues`` is an OPTIONAL backend capability: a backend
         built against an older protocol (or a test double) simply does not
@@ -300,19 +408,10 @@ class ActorCapacityCache:
             self._queues = None
             return
         try:
-            queues = await asyncio.wait_for(reader(), timeout=self._read_timeout)
-            if not isinstance(queues, dict):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime guard against callers that bypass the type checker (mock auto-vivification, contract drift) — the same discipline _build_ref's runtime guards follow.
-                # Contract-drift guard, the same fail-open warning the
-                # read-failure path uses. Test doubles auto-vivify the
-                # attribute into a mock whose "return" is not a dict (a
-                # MagicMock's awaited call), and a backend bug could hand
-                # back anything: storing a non-dict would turn the note's
-                # snapshot lookup into a TypeError on the hot enqueue
-                # path, the enqueue-quiet failure the note exists to
-                # prevent.
-                raise TypeError(
-                    f"get_actor_queues returned {type(queues).__name__}, expected dict[str, str]"
-                )
+            raw_queues = await asyncio.wait_for(reader(), timeout=self._read_timeout)
+            # Reject the whole malformed payload before it can reach strict
+            # queue validation or the backpressure read on the hot path.
+            queues = _validated_actor_queues(raw_queues)
         except Exception as exc:
             self._queues = None
             logger.warning(
@@ -447,16 +546,18 @@ class ActorCapacityCache:
         )
 
     async def refresh(self) -> None:
-        """Refresh the snapshot if stale; never raises.
+        """Refresh the snapshot if stale; backend read failures fail open.
 
         The read-side entry point (the backpressure read warms the
         snapshot through this before peeking): the same single-flight,
         TTL-bounded, fail-open refresh every enqueue pays — at most one
         small whole-table read per ``ttl`` per process, a failed or
         timed-out read keeps the last good snapshot (or none) and logs
-        its warning at the 1/ttl rate. The queue-assignment snapshot
-        rides the same cadence when the backend implements the optional
-        ``get_actor_queues`` read.
+        its warning at the 1/ttl rate. The queue-assignment snapshot rides
+        the folded read, or the optional legacy ``get_actor_queues`` read on
+        a capability-less v3 double. Contract drift (a missing required
+        backend method) still raises :class:`TypeError` from the first-use
+        capability check.
         """
         await self._refresh()
 
@@ -482,9 +583,9 @@ class ActorCapacityCache:
         CURRENT snapshot — zero I/O, no refresh, no lock, never raises.
 
         Returns ``None`` when no snapshot is available (no successful
-        refresh yet, or the backend lacks the optional
-        ``get_actor_queues`` read / its read failed) — the caller's
-        fail-open posture reads that as the backpressure snapshot's
+        refresh yet, or a capability-less backend's optional queue read is
+        absent or failed) — the caller's fail-open posture reads that as the
+        backpressure snapshot's
         ``unknown`` state, never a fabricated verdict. Returns an EMPTY
         dict when the snapshot is live but no ``actor_config`` row
         routes *queue* (the unserved-queue corner,
@@ -531,6 +632,36 @@ class ActorCapacityCache:
         self._ensure_backend_checked()
         await self._refresh()
         return self._resolve(actor, literal, per_call)
+
+    def peek_actor_defaults(
+        self,
+        actor_name: str,
+        *,
+        literal_priority: int,
+        literal_tags: tuple[str, ...],
+    ) -> tuple[int, tuple[str, ...]]:
+        """Resolve *actor_name*'s effective ``(priority, tags)`` from the
+        CURRENT snapshot — zero I/O, no refresh, no lock, never raises.
+
+        Under ``actor_defaults="literal"`` this always returns the
+        declaration's own values. Under ``"stored"`` a non-NULL stored
+        ``default_priority`` (including ``0``) and non-NULL stored
+        ``actor_tags`` (including ``()``) win over the declaration, while
+        SQL ``NULL``, a missing row, or a cold cache falls back to the
+        declaration. Like :meth:`peek_max_pending`, callers warm the
+        snapshot with an async resolution or :meth:`refresh` first.
+        """
+        self._ensure_backend_checked()
+        if self._actor_defaults == "literal":
+            return (literal_priority, literal_tags)
+        snapshot = self._snapshots.get(actor_name)
+        if snapshot is None:
+            return (literal_priority, literal_tags)
+        priority = (
+            snapshot.default_priority if snapshot.default_priority is not None else literal_priority
+        )
+        tags = snapshot.actor_tags if snapshot.actor_tags is not None else literal_tags
+        return (priority, tags)
 
     def peek_max_pending(self, actor: str, literal: int | None) -> int | None:
         """Resolve *actor*'s effective cap from the CURRENT snapshot ,
@@ -611,11 +742,10 @@ class ActorCapacityCache:
 
     def _ensure_backend_checked(self) -> None:
         # Check at first use (cached), not per-call, this runs on the hot
-        # enqueue path. Why hasattr rather than callable(): test doubles
-        # (MagicMock et al.) auto-vivify attributes, often as non-callable
-        # children, those doubles are fine. The drift case this guards is
-        # a backend class built before the method existed, where the
-        # attribute is genuinely absent.
+        # enqueue path. For the pinned get_actor_max_pending read, hasattr
+        # (not callable()) keeps auto-vivifying test doubles working; for
+        # the opt-in get_actor_snapshots read, callable() also catches a
+        # double that sets the attribute to None.
         if not self._backend_checked:
             if not hasattr(self._backend, "get_actor_max_pending"):
                 raise TypeError(
@@ -624,6 +754,17 @@ class ActorCapacityCache:
                     "against an older protocol would silently enforce @actor literals "
                     "forever through this cache's fail-open path, failing fast at "
                     "first use instead. Implement the method or upgrade the backend."
+                )
+            if self._actor_defaults == "stored" and not callable(
+                getattr(self._backend, "get_actor_snapshots", None)
+            ):
+                raise TypeError(
+                    f"{type(self._backend).__name__} does not implement get_actor_snapshots, "
+                    'which is required when actor_defaults="stored" '
+                    f"(BACKEND_PROTOCOL_VERSION {BACKEND_PROTOCOL_VERSION}). Stored actor "
+                    "defaults cannot be read through the legacy get_actor_max_pending "
+                    "surface. Implement get_actor_snapshots or set "
+                    "TASKQ_ACTOR_DEFAULTS=literal."
                 )
             self._backend_checked = True
 
@@ -649,4 +790,5 @@ class ActorCapacityCache:
         # must not survive an explicit invalidation (an operator who just
         # registered the actor calls this to make the note go quiet now).
         self._queues = None
+        self._snapshots = {}
         self._unserved_warned_at.clear()

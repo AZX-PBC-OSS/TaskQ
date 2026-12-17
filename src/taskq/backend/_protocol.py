@@ -88,6 +88,7 @@ __all__ = [
     "OPERATOR_SNOOZE_REFUSAL_VALUES",
     "QUEUE_MODES",
     "SNOOZE_OUTCOME_VALUES",
+    "ActorSnapshot",
     "AttemptOutcome",
     "AttemptRow",
     "Backend",
@@ -582,6 +583,21 @@ statement returns its verdict as a text label, and the backend narrows that
 label through this set so a typo in the CASE raises loudly instead of
 labelling a refusal with a value no caller handles.
 """
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ActorSnapshot:
+    """One actor's folded ``actor_config`` row, read as a single snapshot.
+
+    ``None`` means the stored column is SQL ``NULL`` (unsynced, cleared, or a
+    legacy bare-name seed), distinct from authoritative ``max_pending = 0``,
+    ``default_priority = 0`` and ``actor_tags = ()``.
+    """
+
+    queue: str
+    max_pending: int | None = None
+    default_priority: int | None = None
+    actor_tags: tuple[str, ...] | None = None
 
 
 @dataclass(frozen=True, slots=True)

@@ -17,7 +17,7 @@ from pydantic import BaseModel, TypeAdapter
 
 from taskq._ids import new_uuid
 from taskq.actor import ActorRef, actor
-from taskq.backend._protocol import BatchRow, EnqueueArgs, JobId, JobRow
+from taskq.backend._protocol import ActorSnapshot, BatchRow, EnqueueArgs, JobId, JobRow
 from taskq.batch import BatchHandle, EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client._enqueuer import (
@@ -1686,10 +1686,10 @@ async def test_enqueue_batch_without_extras_validates_all_items_before_backend_i
     )
     capacity_reads = 0
     batch_reads = 0
-    original_capacity_read = backend.get_actor_max_pending
+    original_capacity_read = backend.get_actor_snapshots
     original_batch_read = backend.get_batch
 
-    async def _counting_capacity_read() -> dict[str, int | None]:
+    async def _counting_capacity_read() -> dict[str, ActorSnapshot]:
         nonlocal capacity_reads
         capacity_reads += 1
         return await original_capacity_read()
@@ -1699,7 +1699,7 @@ async def test_enqueue_batch_without_extras_validates_all_items_before_backend_i
         batch_reads += 1
         return await original_batch_read(batch_id)
 
-    backend.get_actor_max_pending = _counting_capacity_read  # type: ignore[method-assign]  # Why: invalid input must be refused before the capacity snapshot's backend read.
+    object.__setattr__(backend, "get_actor_snapshots", _counting_capacity_read)
     backend.get_batch = _counting_batch_read  # type: ignore[method-assign]  # Why: the autonomous arm's membership lookup is also backend I/O.
 
     with pytest.raises(expected):
@@ -1728,14 +1728,14 @@ async def test_enqueue_batch_extras_validates_payloads_before_buffering_or_writi
     ref = _make_actor_ref()
     bad_payload = _OtherPayload()
     capacity_reads = 0
-    original_capacity_read = backend.get_actor_max_pending
+    original_capacity_read = backend.get_actor_snapshots
 
-    async def _counting_capacity_read() -> dict[str, int | None]:
+    async def _counting_capacity_read() -> dict[str, ActorSnapshot]:
         nonlocal capacity_reads
         capacity_reads += 1
         return await original_capacity_read()
 
-    backend.get_actor_max_pending = _counting_capacity_read  # type: ignore[method-assign]  # Why: invalid input must be refused before the capacity snapshot's backend read.
+    object.__setattr__(backend, "get_actor_snapshots", _counting_capacity_read)
 
     expected_actor = ref.name if invalid == "item" else "batch_finalizer"
     expected_index = 0 if invalid == "item" else 1
@@ -1813,14 +1813,14 @@ async def test_enqueue_batch_extras_rejects_invalid_idempotency_before_buffering
     )
     ref = _make_actor_ref()
     capacity_reads = 0
-    original_capacity_read = backend.get_actor_max_pending
+    original_capacity_read = backend.get_actor_snapshots
 
-    async def _counting_capacity_read() -> dict[str, int | None]:
+    async def _counting_capacity_read() -> dict[str, ActorSnapshot]:
         nonlocal capacity_reads
         capacity_reads += 1
         return await original_capacity_read()
 
-    backend.get_actor_max_pending = _counting_capacity_read  # type: ignore[method-assign]  # Why: invalid input must be refused before the capacity snapshot's backend read.
+    object.__setattr__(backend, "get_actor_snapshots", _counting_capacity_read)
 
     with pytest.raises(ValueError, match=r"idempotency_key.*must not be empty"):
         await enqueuer.enqueue_batch(

@@ -167,6 +167,14 @@ def test_choice_fields_keep_member_validation_for_whitespace_only_values(
     assert "2, 3" in str(refusal.value)
 
 
+def test_actor_defaults_blank_values_fall_back_to_literal() -> None:
+    """Empty and whitespace-only TASKQ_ACTOR_DEFAULTS values resolve to the
+    default rollout mode, and the generated env example documents the field."""
+    for blank in ("", "   ", "\t"):
+        assert _load({"TASKQ_ACTOR_DEFAULTS": blank}).actor_defaults == "literal"
+    assert "TASKQ_ACTOR_DEFAULTS" in generate_env_example(WorkerSettings)
+
+
 def test_defaults_load_with_every_non_optional_field_populated() -> None:
     """The default load leaves no non-Optional field None.
 
