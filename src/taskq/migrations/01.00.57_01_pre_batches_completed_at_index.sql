@@ -1,36 +1,20 @@
--- The completed-batch prune's access path.
--- Forward-only; there is no down migration. To revert, drop the index. The
--- literal "{schema}" token is substituted at apply time by the migration
--- runner.
+-- Partial covering index for completed-batch retention pruning.
+-- Forward-only; there is no down migration. The literal "{schema}" token is
+-- substituted at apply time by the migration runner.
 --
--- WHY. The daily leader sweep prunes finished batches that are past retention
--- and hold no member job: it takes a bounded window of rows where
--- completed_at IS NOT NULL AND completed_at < cutoff and no job's metadata
--- names the batch. Nothing indexed completed_at, so every candidate window
--- walked the whole batches table - the active batches it must never delete and
--- the completed batches still inside retention included. This partial B-tree
--- keys only the completed population, so the cutoff is a range condition that
--- stops at the retention boundary and the candidate read's cost follows the
--- eligible window rather than the table size.
+-- Keying completed_at with WHERE completed_at IS NOT NULL excludes active rows
+-- so retention pruning stops at the cutoff boundary. Including id lets the
+-- candidate scan stay index-only once vacuum updates the visibility map.
+-- PostgreSQL derives completed_at IS NOT NULL from a strict range comparison
+-- such as completed_at < $1; the prune query must keep a sargable
+-- null-rejecting comparison that implies this index predicate, and this
+-- predicate must remain implied by the query.
 --
--- WHY THE INCLUDED COLUMN. id is the only batch column the candidate window
--- reads after locating a row, so including it makes the candidate scan
--- index-only once vacuum has set the visibility map.
---
--- WHY THE PREDICATE IS REPEATED IN THE QUERY. A partial index serves a query
--- only when the planner can prove the query's quals imply its predicate, so
--- _PRUNE_OLD_BATCHES_SQL in src/taskq/backend/_batch_sql.py states
--- "completed_at IS NOT NULL" verbatim beside its cutoff bound. A change to
--- either side must change both.
---
--- LOCK SCOPE. CREATE INDEX CONCURRENTLY takes only ShareUpdateExclusive on
--- "{schema}".batches: reads, writes, and batch completion proceed while the
--- index builds, and ddl_lock_timeout bounds the wait for that lock. The
--- no-transaction directive is required for the concurrent form; the file is a
--- single statement, so a failure leaves only an INVALID index, which the
--- runner's name-keyed preflight drops and rebuilds on the next run. batches is
--- never a TimescaleDB hypertable or a native partitioned table in this schema,
--- so a concurrent build is always possible and there is no blocking fallback.
+-- CREATE INDEX CONCURRENTLY takes ShareUpdateExclusive (reads and writes
+-- proceed; ddl_lock_timeout bounds the wait) and requires no-transaction. A
+-- failed single-statement build leaves only an INVALID index, which the runner
+-- drops and rebuilds on the next run. batches is never a hypertable or
+-- partitioned table, so no blocking fallback is declared.
 --
 -- Revert DDL:
 --   DROP INDEX CONCURRENTLY IF EXISTS "{schema}".batches_completed_at_idx;

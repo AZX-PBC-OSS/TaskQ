@@ -1243,24 +1243,23 @@ CREATE INDEX CONCURRENTLY IF NOT EXISTS batches_completed_at_idx
     WHERE completed_at IS NOT NULL;
 ```
 
-Why: the daily leader sweep prunes finished batches past retention that hold no
-member job. The statement takes a bounded window of rows where `completed_at` is
-set and older than the cutoff and no job's metadata names the batch, then deletes
-at most that window per execution. The backend repeats the statement until a
-short window drains the eligible set. Nothing indexed `completed_at`, so every
-candidate window walked the whole `batches` table, the active batches it must
-never delete and the completed batches still inside retention included. The
-partial index keys only the completed population, so the cutoff is a range
-condition that stops at the retention boundary and the candidate read's cost
-follows the eligible backlog rather than the table size. `id` is the only batch
-column the window reads once a row is located, so including it lets the candidate
-scan stay inside the index once vacuum has set the visibility map.
+Why: the daily leader sweep calls `prune_old_batches` to delete finished
+batches past retention that hold no member job. Each execution selects a
+bounded window of rows where `completed_at` is older than the cutoff and no
+job's metadata names the batch, then deletes those windowed rows by primary
+key. The backend repeats the statement until a short window drains the eligible
+set. Nothing indexed `completed_at`, so every window previously walked the
+whole `batches` table, including active batches it can never delete and
+completed batches still inside retention. The partial index keys only the
+completed population so the candidate scan stops at the retention boundary, and
+including `id` lets that scan stay inside the index once vacuum has set the
+visibility map. Paired with primary-key deletion of the windowed ids, each
+bounded prune execution scales with the batch window rather than the table size.
 
-The predicate is the one the prune statement states verbatim. A partial index
-serves a query only when the planner can prove the query's conditions imply its
-predicate, so `_PRUNE_OLD_BATCHES_SQL` in `src/taskq/backend/_batch_sql.py`
-spells `completed_at IS NOT NULL` beside its cutoff bound; a change to either
-side must change both.
+PostgreSQL derives `completed_at IS NOT NULL` from the strict cutoff comparison
+(`completed_at < cutoff`), so the partial index applies as long as
+`prune_old_batches` keeps a sargable, null-rejecting comparison that implies
+the index predicate and the index predicate remains implied by the query.
 
 The file is a single `CREATE INDEX CONCURRENTLY` statement, so it takes only
 `ShareUpdateExclusive` on `batches`: reads, writes, and batch completion proceed

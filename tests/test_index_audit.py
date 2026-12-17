@@ -10,10 +10,12 @@ taskq.backend._sweeps / taskq.worker.cron_loop:
    no-op. The audit set spans the cancel/cascade round (01.00.06_01),
    the triage round (01.00.51), the archive failure-history index
    (01.00.56_01) and the completed-batch prune index (01.00.57_01);
-   the transactional 01.00.06_01 ledger
-   record is pinned too (plain CREATE INDEX by deliberate choice: the
-   CONCURRENTLY form deadlocks with the migration advisory lock - see the
-   migration header).
+   the transactional 01.00.06_01 ledger record is pinned as shipped
+   (it predates the runner's non-blocking pg_try_advisory_lock poll loop,
+   which keeps waiting sessions transaction- and snapshot-free so newer
+   migrations such as 01.00.56_01 and 01.00.57_01 safely use
+   CREATE INDEX CONCURRENTLY without 40P01 WaitForOlderSnapshots
+   deadlocks).
 2. Plan pins - bulk-seeded (the same discipline as
    test_postgres_max_pending.py: plans are only stable at realistic
    volumes), each audited statement's EXPLAIN names the index it is
@@ -320,12 +322,11 @@ async def test_audit_migration_is_transactional_and_reapplies_cleanly(pg_dsn: st
         await _drop_schema(conn, schema)
         await migrate_mod.apply_pending(conn, schema=schema)
 
-        # The ledger must record the transactional apply: this file
-        # deliberately uses plain CREATE INDEX inside the per-file
-        # transaction (the no-transaction concurrently form deadlocks
-        # with apply_pending_locked's advisory-lock serialization -
-        # see the migration header); tests/test_migrations_unit.py pins
-        # this file's transactional status and the exact no-transaction allowlist.
+        # The ledger must record the transactional apply: 01.00.06_01 shipped
+        # as plain CREATE INDEX before the runner adopted non-blocking
+        # pg_try_advisory_lock polling and remains checksum-frozen as
+        # transactional; tests/test_migrations_unit.py pins this file's
+        # transactional status and the exact no-transaction allowlist.
         use_txn = await conn.fetchval(
             f'SELECT use_transaction FROM "{schema}".schema_migrations '
             "WHERE version = '01.00.06_01:pre'"
@@ -490,11 +491,11 @@ async def test_batches_completed_at_index_has_the_planned_shape(pg_dsn: str) -> 
     The daily prune selects a bounded window of completed batches older than
     retention, so ``completed_at`` is the range key and ``id`` - the only batch
     column the window reads once a row is located - rides as an included column
-    so the candidate scan can stay inside the index. The predicate is the one
-    ``_PRUNE_OLD_BATCHES_SQL`` states verbatim; this pin fails if the migration's
-    key, included column, or predicate drifts from what the prune spells, in
-    which case the planner can no longer prove the partial index applies and the
-    statement walks the whole table again.
+    so the candidate scan can stay inside the index. PostgreSQL derives
+    ``completed_at IS NOT NULL`` from the strict cutoff comparison
+    (``completed_at < $1``); this pin fails if the migration's key, included
+    column, or predicate drifts so that active rows enter the index or the
+    prune's cutoff comparison no longer implies the partial index predicate.
     """
     schema = f"idx_audit_batch_shape_{new_base62()}".lower()
     conn = await asyncpg.connect(pg_dsn)
@@ -524,9 +525,10 @@ async def test_batches_completed_at_index_has_the_planned_shape(pg_dsn: str) -> 
         assert row["key_columns"] == 1
         assert row["total_columns"] == 2, "the INCLUDE column is part of the planned shape"
         assert list(row["columns"]) == ["completed_at", "id"]
-        assert row["predicate"] == "(completed_at IS NOT NULL)", (
-            "the prune only proves this partial index applies while its predicate "
-            "repeats the statement's own qual verbatim. "
+        normalized_predicate = re.sub(r"\s+", " ", (row["predicate"] or "").strip().strip("()"))
+        assert normalized_predicate == "completed_at IS NOT NULL", (
+            "the partial index predicate must stay implied by the prune's strict "
+            "cutoff comparison and exclude active rows with NULL completed_at. "
             f"Predicate: {row['predicate']}"
         )
     finally:
@@ -1318,16 +1320,14 @@ async def test_cleanup_stale_workers_bound_is_index_qualified(
 async def test_batch_prune_window_rides_the_completed_at_index(
     audit_schema: Any, pg_dsn: str
 ) -> None:
-    """The daily batch prune's candidate window seeks
-    batches_completed_at_idx with the retention cutoff as an Index Cond.
+    """The daily batch prune seeks batches_completed_at_idx and deletes by key
+    without scanning the whole batches table.
 
-    Each statement deletes at most one bounded window, and the backend repeats it
-    to drain the eligible set, so the candidate scan must stop at the retention
-    boundary instead of walking every batch the table holds - the active batches
-    it never deletes and the completed batches still
-    inside retention included. Only the candidate CTE is pinned:
-    PostgreSQL hashes the outer DELETE's id set against a scan of the table,
-    which is a legitimate shape and not the read this index serves.
+    Each statement deletes at most one bounded window, and the backend repeats
+    it to drain the eligible set. The candidate CTE must stop at the retention
+    boundary via batches_completed_at_idx, and the outer DELETE must probe
+    batches by primary key for only the windowed ids so the complete statement
+    never falls back to a sequential scan of batches.
     """
     schema, _ = audit_schema
     conn = await asyncpg.connect(pg_dsn)
@@ -1339,6 +1339,9 @@ async def test_batch_prune_window_rides_the_completed_at_index(
             DEFAULT_CHUNK_SIZE,
         )
         _assert_index_scan_with_cond(plan, "batches_completed_at_idx", "completed_at <")
+        assert not re.search(r"Seq Scan on batches\b", plan), (
+            f"batch prune regressed to a sequential scan on batches:\n{plan}"
+        )
     finally:
         await conn.close()
 
@@ -1346,18 +1349,23 @@ async def test_batch_prune_window_rides_the_completed_at_index(
 async def test_batch_prune_prepared_window_stays_on_the_completed_at_index(
     audit_schema: Any, pg_dsn: str
 ) -> None:
-    """The pooled connection's prepared form keeps the cutoff index-served.
+    """The pooled connection's generic prepared plan keeps the cutoff and
+    outer delete index-served.
 
     asyncpg caches server-side prepared statements, so the daily prune can
-    settle into a generic plan after repeated executions. Exercise that plan
-    form with the production statement and parameter types. The warmups delete
-    inside a transaction that rolls back, leaving the shared corpus unchanged.
+    settle into a generic plan after repeated executions. Force the generic
+    plan inside the transaction (mirroring the failure-window generic-plan pin)
+    and assert the bind parameter ``$1`` remains an Index Cond on
+    batches_completed_at_idx with no sequential scan of batches. The warmups
+    delete inside a transaction that rolls back, leaving the shared corpus
+    unchanged.
     """
     schema, _ = audit_schema
     conn = await asyncpg.connect(pg_dsn)
     tx = conn.transaction()
     await tx.start()
     try:
+        await conn.execute("SET LOCAL plan_cache_mode = force_generic_plan")
         execute = (
             "EXECUTE taskq_pin_batch_prune("
             f"statement_timestamp() - interval '{DEFAULT_PRUNE_RETENTION.days} days', "
@@ -1370,7 +1378,10 @@ async def test_batch_prune_prepared_window_stays_on_the_completed_at_index(
             execute,
             execute,
         )
-        _assert_index_scan_with_cond(plan, "batches_completed_at_idx", "completed_at <")
+        _assert_index_scan_with_cond(plan, "batches_completed_at_idx", "completed_at < $1")
+        assert not re.search(r"Seq Scan on batches\b", plan), (
+            f"prepared generic batch prune regressed to a sequential scan on batches:\n{plan}"
+        )
     finally:
         await tx.rollback()
         await conn.close()

@@ -374,8 +374,12 @@ WHERE 1=1"""
 # member-probe): LIMIT $2 caps one call's DELETE, and MATERIALIZED stops the
 # planner from inlining the LIMIT-ed CTE into the DELETE in a way that could
 # remove more rows than the LIMIT. No ORDER BY: any qualifying completed batch
-# may be deleted in any order. The count comes from a COUNT over the DELETE's
-# RETURNING set rather than materialising ids the caller only counts.
+# may be deleted in any order. The outer DELETE filters on
+# `id = ANY (ARRAY(SELECT id FROM candidate))` (the _dlq.py / _cancel_bulk.py
+# restriction form) so PostgreSQL probes batches_pkey for only the windowed
+# ids instead of hash-semi-joining a sequential scan of batches. The count
+# comes from a COUNT over the DELETE's RETURNING set rather than materialising
+# ids the caller only counts.
 _PRUNE_OLD_BATCHES_SQL = """\
 WITH candidate AS MATERIALIZED (
     SELECT id
@@ -390,7 +394,7 @@ WITH candidate AS MATERIALIZED (
 ),
 deleted AS (
     DELETE FROM "{schema}".batches
-    WHERE id IN (SELECT id FROM candidate)
+    WHERE id = ANY (ARRAY(SELECT id FROM candidate))
     RETURNING id
 )
 SELECT count(*)::int FROM deleted"""
