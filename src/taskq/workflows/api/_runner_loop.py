@@ -449,7 +449,7 @@ class LoopOps(_LoopHost):
         failure they are)."""
         from taskq._json import loads as _loads
         from taskq.workflows.api._loop import Done, Refine
-        from taskq.workflows.api._runner_codec import rehydrate_carry
+        from taskq.workflows.api._runner_codec import LoopCarryContractError, rehydrate_carry
         from taskq.workflows.api._sql_loop import (
             LOOP_ADVANCE_SQL,
             LOOP_ERROR_BODY,
@@ -699,7 +699,16 @@ class LoopOps(_LoopHost):
                 # as any other wrong-typed carry. (before the body boundary: a
                 # contract refusal is the declaration's bug — the machinery's
                 # own loud error, never a body failure to absorb.)
-                carry = rehydrate_carry(spec.carry_type, carry, committed=carry_committed)
+                try:
+                    carry = rehydrate_carry(spec.carry_type, carry, committed=carry_committed)
+                except TimeoutError as exc:
+                    # Rehydration invokes the declared model's author validator,
+                    # not a database statement. Keep that deterministic failure
+                    # out of the driver's machinery timeout classifier.
+                    raise LoopCarryContractError(
+                        "the loop's declared carry could not be re-hydrated: "
+                        "the author's validator raised TimeoutError"
+                    ) from exc
                 try:
                     # a loop body declaring one param beyond (ctx, carry)
                     # receives the runner's deps instance — the same instance

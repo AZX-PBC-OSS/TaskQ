@@ -47,6 +47,7 @@ from tests._wf_fixtures import (
     MEASUREMENTS,
     OneShotCheckoutTimeoutPool,
     StatementRecordingPool,
+    StatementTimeoutPool,
     expire_holds,
     runtime_refusal_builder,
 )
@@ -285,6 +286,57 @@ async def test_skip_predicate_decided_at_dispatch(
     assert row is not None
     assert row["status"] == "succeeded"  # the v1 skip semantics: succeed with the record
     assert "skipped" in (row["result"] or "")
+
+
+async def test_a_skip_gate_flow_input_checkout_timeout_reclaims_the_attempt(
+    wf_conn: asyncpg.Connection, wf_schema: str, module_pg_schema: Any
+) -> None:
+    """The skip gate's flow-input read is machinery, not part of the predicate.
+
+    Its checkout follows the result-state read, so both acquisitions must carry
+    the marker that keeps a saturated pool off the author's retry ladder.
+    """
+    app = WorkflowApp()
+
+    async def guarded(ctx: StepContext) -> dict[str, int]:
+        return {"n": 1}
+
+    @app.workflow("skip_input_checkout_timeout_flow")
+    def skip_input_checkout_timeout_flow() -> Promise[object]:
+        return build(step(guarded, key="guarded", skip=lambda state: False))
+
+    async with await StatementTimeoutPool.create(module_pg_schema.pg_dsn) as pool:
+        runner = FlowRunner(
+            app.get("skip_input_checkout_timeout_flow"),
+            cast("asyncpg.Pool", pool),
+            wf_schema,
+            acquire_timeout=3.5,
+        )
+        flow_id = (await runner.create_flow()).flow_id
+        pool.expire_matching("SELECT payload FROM")
+        with pytest.raises(TimeoutError):
+            await runner.drive(flow_id)
+
+        assert len(pool.expired) == 1
+        ledger = await wf_conn.fetch(
+            f'SELECT status, error_class FROM "{wf_schema}".wf_step_ledger '
+            "WHERE flow_id = $1 AND step_key = 'guarded' ORDER BY attempt",
+            flow_id,
+        )
+        assert [dict(row) for row in ledger] == [
+            {"status": "crashed", "error_class": "TimeoutError"}
+        ]
+        node = await wf_conn.fetchrow(
+            f'SELECT status, attempt FROM "{wf_schema}".jobs '
+            "WHERE step_key = 'guarded' AND (metadata->>'flow_id')::uuid = $1",
+            flow_id,
+        )
+        assert node is not None
+        assert node["status"] == "scheduled"
+        assert node["attempt"] == 1
+
+        assert await runner.drive(flow_id, max_ticks=20) == "terminal"
+        assert await runner.result(flow_id) == {"n": 1}
 
 
 async def test_retry_classifier_routes_by_kind(

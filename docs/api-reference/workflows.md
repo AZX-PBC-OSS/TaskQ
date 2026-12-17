@@ -258,9 +258,9 @@ body. What a page that then passes `conn=` sees depends on why the prime missed:
 a restricted `pg_control_system` role is an authoring or configuration error and
 is refused deterministically with `EmitTransactionError`, while a saturated pool
 is transient and raises the builtin `TimeoutError` after the one-second bounded
-checkout. The runner's retry ladder retries that once the pool frees a
-connection, so pool pressure never terminal-fails a source on its first attempt.
-A page that does not pass `conn=` is unaffected either way. A writable physical
+checkout. The runner reclaims the attempt without spending its retry budget, so
+the next claim completes the source once the pool frees a connection. A page
+that does not pass `conn=` is unaffected either way. A writable physical
 clone from `pg_basebackup` or PITR keeps the same `system_identifier`, so this
 check cannot tell it apart from the primary cluster; point `conn` at the pool's
 own cluster yourself.

@@ -27,7 +27,7 @@ from taskq.worker.shutdown import drain_local_queue_to_pending
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._types import EmitChild
 from taskq.workflows.api._ctx import build_step_context
-from tests._wf_fixtures import seed_flow
+from tests._wf_fixtures import StatementTimeoutPool, seed_flow
 from tests.test_wf_emit_tx_pins import claim_source, make_source, page_children
 
 pytestmark = pytest.mark.integration
@@ -997,6 +997,89 @@ async def test_transient_pool_target_timeout_reclaims_instead_of_burning_the_lad
         assert decoded.get(emit_mod.EMIT_CURSOR_KEY) == {"page": 0}
     finally:
         emit_mod._POOL_TARGETS.clear()
+
+
+@pytest.mark.parametrize(
+    ("statement", "cursor_only"),
+    [
+        ("pg_control_system()", False),
+        ("SELECT metadata FROM", False),
+        ("pg_advisory_xact_lock", False),
+        ("INSERT INTO", False),
+        ("RELEASE SAVEPOINT", False),
+        ("SELECT metadata OPERATOR", True),
+    ],
+    ids=[
+        "preflight",
+        "source_metadata",
+        "admission_lock",
+        "page_write",
+        "savepoint_release",
+        "cursor_read",
+    ],
+)
+async def test_a_caller_owned_emit_statement_timeout_reclaims_the_attempt(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    module_pg_schema: Any,
+    statement: str,
+    cursor_only: bool,
+) -> None:
+    """Every statement on the caller-owned emit path is machinery.
+
+    The caller supplies the connection, but TaskQ still owns the preflight,
+    admission, page, cursor, and savepoint statements. Their timeout reclaims
+    rather than becoming an authoring failure on the source body.
+    """
+    chain = _leaf_chain("caller_statement_timeout")
+
+    async def _source(ctx: wf.StepContext) -> None:
+        child = wf.chain_start(chain, {"item": 0}, map_index=0, trace_id=f"t-{ctx.flow_id}")
+        async with pool.acquire() as conn, conn.transaction():
+            if not pool.expired:
+                pool.expire_matching(statement)
+            if cursor_only:
+                await ctx.cursor(conn=conn)
+            else:
+                await ctx.emit_batch([child], cursor={"page": 0}, conn=conn)
+
+    statement_key = statement.replace(" ", "_")
+    name, app = f"caller_statement_timeout_{statement_key}_{new_uuid().hex[:8]}", wf.WorkflowApp()
+
+    @app.workflow(name)
+    def _wf() -> wf.Promise[object]:
+        return wf.build(wf.chain_source(chain, _source, key="src", max_attempts=2))
+
+    async with await StatementTimeoutPool.create(module_pg_schema.pg_dsn) as pool:
+        runner = wf.FlowRunner(app.get(name), pool, wf_schema, lock_lease=_LEASE)
+        try:
+            flow_id = (await runner.create_flow()).flow_id
+            with pytest.raises(TimeoutError):
+                await runner.drive(flow_id, max_ticks=20)
+
+            assert len(pool.expired) == 1
+            ledger = await wf_conn.fetch(
+                "SELECT status::text AS status, error_class "
+                f'FROM "{wf_schema}".wf_step_ledger '
+                "WHERE flow_id = $1 AND step_key = 'src' ORDER BY attempt",
+                flow_id,
+            )
+            assert [dict(row) for row in ledger] == [
+                {"status": "crashed", "error_class": "TimeoutError"}
+            ], [dict(row) for row in ledger]
+            node = await wf_conn.fetchrow(
+                "SELECT status::text AS status, attempt "
+                f'FROM "{wf_schema}".jobs '
+                "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'src'",
+                flow_id,
+            )
+            assert node is not None
+            assert node["status"] == "scheduled", dict(node)
+            assert node["attempt"] == 1, dict(node)
+
+            assert await runner.drive(flow_id, max_ticks=30) == "terminal"
+        finally:
+            await runner.aclose()
 
 
 async def test_prime_pool_target_swallows_closing_pool_interface_error_at_runner_seam(

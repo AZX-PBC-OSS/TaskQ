@@ -667,6 +667,77 @@ async def test_a_hold_statement_timeout_reclaims_without_burning_the_ladder(
     assert await runner.drive(flow_id, until="held") == "held"
 
 
+class _CheckoutReleaseTimeoutPool:
+    """Delegate acquisition, then expire once while releasing the checkout."""
+
+    def __init__(self, inner: asyncpg.Pool) -> None:
+        self._inner = inner
+        self.expired = False
+        self._armed = False
+
+    def expire_next_release(self) -> None:
+        self._armed = True
+
+    def acquire(self, **kwargs: object) -> Any:
+        acquired = self._inner.acquire(**kwargs)  # type: ignore[arg-type]
+        outer = self
+
+        class _ReleaseTimeout:
+            async def __aenter__(self) -> Any:
+                return await acquired.__aenter__()
+
+            async def __aexit__(self, *args: object) -> None:
+                await acquired.__aexit__(*args)
+                if outer._armed and not outer.expired:
+                    outer.expired = True
+                    raise TimeoutError("simulated checkout release timeout")
+
+        return _ReleaseTimeout()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+async def test_a_hold_checkout_release_timeout_reclaims_without_burning_the_ladder(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """Releasing an acquire-only checkout is machinery too.
+
+    The wait's payload validation and redaction stay author code, but a timeout
+    returning its connection to the pool must not be charged to the author.
+    """
+    pool = _CheckoutReleaseTimeoutPool(wf_pool)
+    app = WorkflowApp()
+
+    async def release_during_hold(ctx: StepContext, params: Ingest) -> Any:
+        pool.expire_next_release()
+        return await ctx.wait_signal(Approval, timeout_s=120.0)
+
+    @app.workflow("hold_checkout_release_timeout_flow")
+    def hold_flow() -> Promise[object]:
+        return build(step(release_during_hold, Ingest(doc_id="d1"), key="review"))
+
+    runner = FlowRunner(app.get("hold_checkout_release_timeout_flow"), pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    with pytest.raises(TimeoutError):
+        await runner.drive(flow_id, max_ticks=1)
+
+    assert pool.expired
+    rows = await wf_conn.fetch(
+        f'SELECT status, error_class FROM "{wf_schema}".wf_step_ledger WHERE flow_id = $1',
+        flow_id,
+    )
+    assert [dict(row) for row in rows] == [{"status": "crashed", "error_class": "TimeoutError"}]
+    node = await wf_conn.fetchrow(
+        f'SELECT status, attempt FROM "{wf_schema}".jobs '
+        "WHERE step_key = 'review' AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    assert (node["status"], node["attempt"]) == ("scheduled", 1)
+    assert await runner.drive(flow_id, until="held") == "held"
+
+
 async def test_the_hold_redactor_comes_from_the_compiled_declaration(
     wf_conn: asyncpg.Connection, wf_pool: asyncpg.Pool, wf_schema: str
 ) -> None:

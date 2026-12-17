@@ -27,7 +27,7 @@ import asyncpg
 from taskq._json import loads as _json_loads
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.workflows._childflow import CtxSpawnOps
-from taskq.workflows._machinery import machinery_region
+from taskq.workflows._machinery import machinery_region, machinery_statement
 from taskq.workflows._progress import ProgressEmitter, validate_emission
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._types import EmitChild
@@ -376,8 +376,14 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         statement = render_sql(SOURCE_CURSOR_SQL_TEMPLATE, self._wsql.schema)
         if conn is not None:
             async with caller_conn_guard(conn):
-                await verify_caller_transaction(conn, self._pool)
-                raw = await conn.fetchval(statement, self.job_id, EMIT_CURSOR_KEY)
+                await machinery_statement(
+                    verify_caller_transaction(conn, self._pool),
+                    operation="caller transaction preflight",
+                )
+                raw = await machinery_statement(
+                    conn.fetchval(statement, self.job_id, EMIT_CURSOR_KEY),
+                    operation="caller-owned cursor read",
+                )
         else:
             async with machinery_region(
                 self._pool, timeout=self._acquire_timeout, operation="emit cursor read"

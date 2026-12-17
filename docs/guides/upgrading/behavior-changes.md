@@ -43,11 +43,18 @@ machinery's own statements that expiry is a database stall, so it reclaims with
 the same `crashed` row and unspent budget; the runner's default pool sets no
 `command_timeout`, so this only changes behaviour when one is configured.
 
+Best-effort progress flushes, automatic projections, and cache or receipt writes
+keep their existing degradation contract: a bounded failure is logged and the
+node continues rather than reclaiming. The finite wait still prevents those
+optional writes from parking the attempt on a saturated pool.
+
 The boundary is the machinery's own database work, never the author's code the
 machinery calls on the way: an input serializer, a keyed payload or child-result
 model's validator, or a signal payload schema hook that raises `TimeoutError` is
-still the author's failure and still spends the ladder, because reclaiming a
-deterministic failure would never spend an attempt.
+still the author's failure, never a machinery reclaim. When that hook runs inside
+a step or loop body's await, its `TimeoutError` still spends the retry ladder.
+At a declaration or finalization seat outside that await, it surfaces as the
+existing authoring refusal instead, not as a `crashed` machinery attempt.
 
 ### Plain sub-batch deferred replay runs as one bulk write
 

@@ -110,6 +110,87 @@ class SingleCheckoutTimeoutPool:
         return self._inner.acquire(timeout=timeout)
 
 
+class StatementTimeoutPool:
+    """Expire the first statement matching a caller-selected SQL fragment.
+
+    Arming happens inside the workflow body, so earlier create and claim
+    statements run normally. The matching statement raises the same builtin
+    ``TimeoutError`` asyncpg produces when its ``command_timeout`` expires;
+    every later statement delegates to PostgreSQL. Connections are customized
+    through asyncpg's public ``connection_class`` hook, never its internals.
+    """
+
+    def __init__(self, pool: asyncpg.Pool | None = None) -> None:
+        self._pool = pool
+        self._fragment: str | None = None
+        self.expired: list[str] = []
+
+    @classmethod
+    async def create(cls, dsn: str) -> StatementTimeoutPool:
+        controller = cls(None)
+
+        class _TimeoutConnection(asyncpg.Connection):
+            def _check(self, sql: str) -> None:
+                if controller._fragment is not None and controller._fragment in sql:
+                    controller.expired.append(sql)
+                    controller._fragment = None
+                    raise TimeoutError("simulated machinery statement timeout")
+
+            async def fetch(self, query: str, *args: object, **kwargs: object) -> Any:
+                self._check(query)
+                return await super().fetch(query, *args, **kwargs)  # type: ignore[arg-type]
+
+            async def fetchrow(self, query: str, *args: object, **kwargs: object) -> Any:
+                self._check(query)
+                return await super().fetchrow(query, *args, **kwargs)  # type: ignore[arg-type]
+
+            async def fetchval(self, query: str, *args: object, **kwargs: object) -> Any:
+                self._check(query)
+                return await super().fetchval(query, *args, **kwargs)  # type: ignore[arg-type]
+
+            async def execute(self, query: str, *args: object, **kwargs: object) -> Any:
+                self._check(query)
+                return await super().execute(query, *args, **kwargs)  # type: ignore[arg-type]
+
+            async def executemany(self, command: str, *args: object, **kwargs: object) -> Any:
+                self._check(command)
+                return await super().executemany(command, *args, **kwargs)  # type: ignore[arg-type]
+
+            def transaction(self, *args: object, **kwargs: object) -> Any:
+                transaction = super().transaction(*args, **kwargs)  # type: ignore[arg-type]
+                check = self._check
+
+                class _Transaction:
+                    async def __aenter__(self) -> Any:
+                        return await transaction.__aenter__()
+
+                    async def __aexit__(self, *exc: object) -> Any:
+                        await transaction.__aexit__(*exc)
+                        check("RELEASE SAVEPOINT")
+
+                return _Transaction()
+
+        pool = await asyncpg.create_pool(dsn, connection_class=_TimeoutConnection)
+        controller._pool = pool
+        return controller
+
+    def expire_matching(self, fragment: str) -> None:
+        self._fragment = fragment
+
+    async def close(self) -> None:
+        assert self._pool is not None
+        await self._pool.close()
+
+    async def __aenter__(self) -> StatementTimeoutPool:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.close()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._pool, name)
+
+
 class OneShotCheckoutTimeoutPool:
     """A pass-through pool whose next BOUNDED checkout expires once.
 

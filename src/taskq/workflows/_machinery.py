@@ -105,7 +105,9 @@ async def machinery_checkout(
     try:
         yield conn
     finally:
-        await acquired.__aexit__(None, None, None)
+        await machinery_statement(
+            acquired.__aexit__(None, None, None), operation=f"{operation} release"
+        )
 
 
 @contextlib.asynccontextmanager

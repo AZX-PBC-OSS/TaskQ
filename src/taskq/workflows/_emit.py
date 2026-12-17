@@ -87,7 +87,7 @@ from taskq.connections import _guard_caller_conn  # pyright: ignore[reportPrivat
 from taskq.constants import wake_channel, wf_emit_capacity_channel
 from taskq.obs import get_logger, get_meter
 from taskq.workflows._fork import FORK_CHUNK
-from taskq.workflows._machinery import MachineryTimeoutError, machinery_region
+from taskq.workflows._machinery import MachineryTimeoutError, machinery_region, machinery_statement
 from taskq.workflows._policy import declared_retry_kind, row_retry_curve
 from taskq.workflows._sql_finalize import WF_EMIT_ROTATION_BATCH
 from taskq.workflows._types import (
@@ -761,10 +761,10 @@ async def _pool_target(pool: asyncpg.Pool, *, refresh: bool = False) -> _PoolTar
         # the reclaim records (taskq.workflows._machinery.recorded_fault).
         # The raw expiry stays chained under the diagnosis.
         diagnosis = TimeoutError(
-            "no connection was available on the workflow pool to verify the target "
-            f"(waited {POOL_TARGET_ACQUIRE_TIMEOUT_S:g}s); the caller holds the pool's "
-            "connections itself, so cold-cache conn= on a saturated pool cannot be "
-            "verified until it frees one. Prime it ahead of the transaction, or omit conn=."
+            "the workflow pool could not verify its target "
+            f"(waited {POOL_TARGET_ACQUIRE_TIMEOUT_S:g}s); on a saturated pool the "
+            "caller holds the pool's connections itself, so cold-cache conn= cannot "
+            "be verified until one frees. Prime it ahead of the transaction, or omit conn=."
         )
         diagnosis.__cause__ = marker.__cause__
         raise marker from diagnosis
@@ -1353,8 +1353,11 @@ async def emit_batch(
     if conn is None:
         return await _run_page()
     # The caller-owned door's outermost leg: one unit of work per connection.
+    # Every statement below is machinery, including the savepoint's control
+    # statements. The page builds no author models and invokes no author
+    # callables, so the whole pure operation can carry one marker.
     async with caller_conn_guard(conn):
-        return await _run_page()
+        return await machinery_statement(_run_page(), operation="caller-owned emit page")
 
 
 async def _emit_page(

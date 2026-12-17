@@ -31,7 +31,7 @@ from typing import Any, cast
 
 import asyncpg
 import pytest
-from pydantic import BaseModel
+from pydantic import BaseModel, model_validator
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobId
@@ -481,6 +481,47 @@ async def test_a_loop_until_timeout_is_a_body_failure_never_a_reclaim(
     assert crashed == 0, "a body-boundary TimeoutError took the machinery reclaim"
     root = await wf_conn.fetchval(f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', flow_id)
     assert root == "failed"
+
+
+async def test_a_carry_validator_timeout_is_an_author_failure_never_a_reclaim(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """Rehydrating the declared carry invokes the author's model validator.
+
+    That deterministic author failure must surface as a carry contract refusal,
+    never as a crashed machinery attempt the driver can reclaim forever.
+    """
+
+    class DeadlineCarry(BaseModel):
+        acc: int = 0
+
+        @model_validator(mode="after")
+        def _deadline(self) -> DeadlineCarry:
+            raise TimeoutError("the author's carry validation deadline")
+
+    async def never_runs(ctx: StepContext, carry: DeadlineCarry) -> Done[DeadlineCarry]:
+        raise AssertionError("the carry validator must refuse before the body runs")
+
+    app, name = _loop_app(
+        never_runs,
+        max_iterations=3,
+        initial=DeadlineCarry.model_construct(),
+        name="carry_validator_timeout",
+    )
+    from taskq.workflows.api._runner_codec import LoopCarryContractError
+
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    with pytest.raises(LoopCarryContractError, match="declared carry") as exc_info:
+        await runner.drive(flow_id, max_ticks=1)
+    assert isinstance(exc_info.value.__cause__, TimeoutError)
+
+    crashed = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".wf_step_ledger '
+        "WHERE flow_id = $1 AND status = 'crashed'",
+        flow_id,
+    )
+    assert crashed == 0, "an author model's TimeoutError took the machinery reclaim"
 
 
 @pytest.mark.parametrize("grouped", [False, True], ids=["direct", "task_group"])

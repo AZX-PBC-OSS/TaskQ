@@ -3546,9 +3546,20 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 # activates the bigint identity without a worker restart.
                 async with self.pool.acquire(timeout=self._acquire_timeout) as probe_conn:
                     map_ceiling = await resolve_map_index_domain(probe_conn, self.schema)
-            fork = self._map_fork(
-                row, node, fork_source, run_priority=run_priority, map_index_ceiling=map_ceiling
-            )
+            try:
+                fork = self._map_fork(
+                    row, node, fork_source, run_priority=run_priority, map_index_ceiling=map_ceiling
+                )
+            except TimeoutError as exc:
+                # The fork runs after the body boundary, but its keyed payload
+                # validation and encoding still invoke author code. No database
+                # statement runs in _map_fork, so this is never a machinery wait.
+                from taskq.workflows.api._graph import WorkflowBuildError
+
+                raise WorkflowBuildError(
+                    f"map fork {row['step_key']!r} could not process the author's "
+                    "payload: the author's validator or serializer raised TimeoutError"
+                ) from exc
         elif node is not None and node.map_arms is not None:
             # the typed route's fork — built at the body path from
             # the live elements (the arm dispatch reads the element's
@@ -4418,7 +4429,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         return status or "missing"
 
     async def _flow_input(self, flow_id: JobId) -> object:
-        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
+        async with machinery_region(
+            self.pool, timeout=self._acquire_timeout, operation="flow input read"
+        ) as conn:
             raw = await conn.fetchval(render_sql(FLOW_PAYLOAD_SQL_TEMPLATE, self.schema), flow_id)
         return decode_flow_input(raw)
 
