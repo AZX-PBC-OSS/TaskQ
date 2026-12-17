@@ -62,6 +62,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from tors import content_hash
 
 from taskq._json import dumps_jsonb_str
+from taskq.workflows._machinery import machinery_region
 from taskq.workflows.api._runner_codec import encode_data_arg
 
 if TYPE_CHECKING:
@@ -141,6 +142,7 @@ async def lookup_step_cache(
     wsql: WorkflowSql,
     *,
     address: str,
+    acquire_timeout: float | None = None,
 ) -> CachedStep | None:
     """The claim path's lookup: the row's freshness leg is
     ``expires_at > clock_timestamp()`` — the DB clock is the
@@ -155,7 +157,9 @@ async def lookup_step_cache(
     from taskq._json import loads as _json_loads
     from taskq.workflows.api._sql_runner import render_sql
 
-    async with pool.acquire() as conn:
+    async with machinery_region(
+        pool, timeout=acquire_timeout, operation="step cache lookup"
+    ) as conn:
         row = await conn.fetchrow(render_sql(STEP_CACHE_LOOKUP_SQL, wsql.schema), address)
     if row is None:
         return None
@@ -189,6 +193,7 @@ async def store_step_cache(
     envelope: dict[str, object],
     run_id: JobId,
     ttl_s: float,
+    acquire_timeout: float | None = None,
 ) -> bool:
     """The terminal-succeeded store: the result envelope + the receipt
     (the producing run's id) + the in-DB expiry.
@@ -201,7 +206,7 @@ async def store_step_cache(
     (the winner's report; the loser's is its own terminal's echo)."""
     from taskq.workflows.api._sql_runner import render_sql
 
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         tag = await conn.fetchval(
             render_sql(STEP_CACHE_STORE_SQL, wsql.schema),
             address,
@@ -236,6 +241,7 @@ async def merge_cache_receipt(
     *,
     job_id: JobId,
     receipt: dict[str, object],
+    acquire_timeout: float | None = None,
 ) -> None:
     """RECEIPT's write: the metadata merge
     — one statement, called after the finalize applied (the projection's
@@ -243,7 +249,7 @@ async def merge_cache_receipt(
     node failure; the LEDGER owns the state)."""
     from taskq.workflows.api._sql_runner import render_sql
 
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         await conn.execute(
             render_sql(STEP_CACHE_RECEIPT_SQL, wsql.schema),
             job_id,

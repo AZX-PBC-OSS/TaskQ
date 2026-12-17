@@ -87,6 +87,7 @@ from taskq.connections import _guard_caller_conn  # pyright: ignore[reportPrivat
 from taskq.constants import wake_channel, wf_emit_capacity_channel
 from taskq.obs import get_logger, get_meter
 from taskq.workflows._fork import FORK_CHUNK
+from taskq.workflows._machinery import machinery_region
 from taskq.workflows._policy import declared_retry_kind, row_retry_curve
 from taskq.workflows._sql_finalize import WF_EMIT_ROTATION_BATCH
 from taskq.workflows._types import (
@@ -731,8 +732,13 @@ async def _pool_target(pool: asyncpg.Pool, *, refresh: bool = False) -> _PoolTar
 
     The checkout is bounded (:data:`POOL_TARGET_ACQUIRE_TIMEOUT_S`); expiring
     that budget is transient pool saturation, so it raises the builtin
-    ``TimeoutError`` for the retry ladder. Every genuine contract refusal
-    below stays ``EmitTransactionError``.
+    ``TimeoutError`` for the retry ladder. This is the one machinery seat that
+    keeps that disposition on purpose: the expiry's likeliest cause is the
+    authoring shape the message below names (the caller holding the pool's own
+    connections across ``conn=``), so the body is retried with the diagnosis on
+    the record rather than reclaiming a claim whose author has to change the
+    call anyway. Every genuine contract refusal below stays
+    ``EmitTransactionError``.
     """
     import asyncpg
 
@@ -908,7 +914,9 @@ async def _page_reader(
     if conn is not None:
         yield conn
         return
-    async with pool.acquire(timeout=acquire_timeout) as reader:
+    async with machinery_region(
+        pool, timeout=acquire_timeout, operation="emit page read"
+    ) as reader:
         yield reader
 
 
@@ -930,7 +938,10 @@ async def _emit_scope(
                 ) from exc
             yield conn
         return
-    async with pool.acquire(timeout=acquire_timeout) as pooled, pooled.transaction():
+    async with (
+        machinery_region(pool, timeout=acquire_timeout, operation="emit page write") as pooled,
+        pooled.transaction(),
+    ):
         yield pooled
 
 
@@ -1409,7 +1420,9 @@ async def _emit_page(
         if conn is not None:
             bound = await resolve_map_index_domain(conn, wsql.schema)
         else:
-            async with pool.acquire(timeout=acquire_timeout) as probe_conn:
+            async with machinery_region(
+                pool, timeout=acquire_timeout, operation="emit map-index probe"
+            ) as probe_conn:
                 bound = await resolve_map_index_domain(probe_conn, wsql.schema)
 
     valid: list[EmitChild] = []

@@ -94,6 +94,7 @@ from pydantic import BaseModel, ValidationError
 from taskq._ids import new_uuid
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.backend.statemachine import TERMINAL_STATUSES
+from taskq.workflows._machinery import machinery_checkout, machinery_region, machinery_statement
 from taskq.workflows._sql_status import ordinary_member_predicate
 from taskq.workflows.api._ctx_wait import (
     Expired,
@@ -321,6 +322,8 @@ class _SpawnHost(Protocol):
     _ledger_id: JobId | None
     _loop_iteration: int | None
     _map_index: int | None
+    #: The context's pool-checkout bound, threaded from the runner that built it.
+    _acquire_timeout: float | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -337,6 +340,8 @@ class JoinSite:
     attempt: int
     ledger_id: JobId | None
     claim_epoch: int
+    #: The spawning context's pool-checkout bound (the join's own reads take it).
+    acquire_timeout: float | None = None
 
 
 class ChildHandle[G: BaseModel]:
@@ -389,20 +394,29 @@ class ChildHandle[G: BaseModel]:
         on it."""
         site = self._site
         signal_name = f"{CHILD_JOIN_SIGNAL_PREFIX}{self.flow_id}"
-        async with site.pool.acquire() as conn:
+        # The checkout is the acquire alone: this block validates the child's
+        # result through the parent's declared model and builds the hold's
+        # payload schema, both author code. Every statement that is the
+        # machinery's is marked one at a time.
+        async with machinery_checkout(
+            site.pool, timeout=site.acquire_timeout, operation="child join"
+        ) as conn:
             # the child's terminal read first — a terminal child needs no hold
             # at all (this is the resume's pure row-replay face, and the
             # crash-mid-wait's wake: the successor's body re-executes, reads,
             # joins).
-            root = await conn.fetchrow(
-                render_sql(_CHILD_ROOT_STATUS_SQL, site.wsql.schema), self.flow_id
+            root = await machinery_statement(
+                conn.fetchrow(render_sql(_CHILD_ROOT_STATUS_SQL, site.wsql.schema), self.flow_id),
+                operation="child join root read",
             )
             if root is not None:
                 status = str(root["status"])
                 if status == "succeeded":
                     return await self._ok_result(conn)
                 if status in ("failed", "crashed", "abandoned"):
-                    return await self._failed_result(conn, status)
+                    return await machinery_statement(
+                        self._failed_result(conn, status), operation="child join failure read"
+                    )
                 if status == "cancelled":
                     return ChildCancelled(flow_id=str(self.flow_id))
 
@@ -412,18 +426,21 @@ class ChildHandle[G: BaseModel]:
             # door marker rides the read: the sweep's rows read 'timeout',
             # the operator abandon's payload marker reads 'operator' (the
             # same member either way — the fail-close).
-            abandoned = await conn.fetchrow(
-                render_sql(
-                    "SELECT id, hold_epoch, "
-                    "COALESCE(payload->>'abandoned_by', 'timeout') AS abandoned_by "
-                    "FROM {schema}.wf_signals "
-                    "WHERE workflow_id = $1 AND node_key = $2 AND signal_name = $3 "
-                    "AND status = 'abandoned' ORDER BY hold_epoch DESC LIMIT 1",
-                    site.wsql.schema,
+            abandoned = await machinery_statement(
+                conn.fetchrow(
+                    render_sql(
+                        "SELECT id, hold_epoch, "
+                        "COALESCE(payload->>'abandoned_by', 'timeout') AS abandoned_by "
+                        "FROM {schema}.wf_signals "
+                        "WHERE workflow_id = $1 AND node_key = $2 AND signal_name = $3 "
+                        "AND status = 'abandoned' ORDER BY hold_epoch DESC LIMIT 1",
+                        site.wsql.schema,
+                    ),
+                    site.flow_id,
+                    site.node_key,
+                    signal_name,
                 ),
-                site.flow_id,
-                site.node_key,
-                signal_name,
+                operation="child join abandoned read",
             )
             if abandoned is not None:
                 # the face marker is claim-scoped (the same document the wait
@@ -441,12 +458,15 @@ class ChildHandle[G: BaseModel]:
                 # ``child_join_face_*`` the previous release wrote, which now
                 # reads as no marker at all).
                 face_key = f"child_join_replay_{site.attempt}"
-                marker = await read_claim_marker(
-                    conn,
-                    schema=site.wsql.schema,
-                    job_id=site.job_id,
-                    key=face_key,
-                    claim_epoch=site.claim_epoch,
+                marker = await machinery_statement(
+                    read_claim_marker(
+                        conn,
+                        schema=site.wsql.schema,
+                        job_id=site.job_id,
+                        key=face_key,
+                        claim_epoch=site.claim_epoch,
+                    ),
+                    operation="child join face marker read",
                 )
                 hold_epoch = int(abandoned["hold_epoch"])
                 if marker.get("hold_epoch") != hold_epoch:
@@ -456,13 +476,16 @@ class ChildHandle[G: BaseModel]:
                         node_key=site.node_key,
                         claim_epoch=site.claim_epoch,
                     )
-                    await write_claim_marker(
-                        conn,
-                        schema=site.wsql.schema,
-                        job_id=site.job_id,
-                        key=face_key,
-                        claim_epoch=site.claim_epoch,
-                        marker={"hold_epoch": hold_epoch},
+                    await machinery_statement(
+                        write_claim_marker(
+                            conn,
+                            schema=site.wsql.schema,
+                            job_id=site.job_id,
+                            key=face_key,
+                            claim_epoch=site.claim_epoch,
+                            marker={"hold_epoch": hold_epoch},
+                        ),
+                        operation="child join face marker write",
                     )
                     return Expired(
                         signal=signal_name,
@@ -473,16 +496,19 @@ class ChildHandle[G: BaseModel]:
 
                     # this join already registered (the resume's re-execution before
             # the wake) — idempotent, never a second registration of one wait.
-            held_row = await conn.fetchrow(
-                render_sql(
-                    "SELECT id, signal_name, expires_at FROM {schema}.wf_signals "
-                    "WHERE workflow_id = $1 AND node_key = $2 AND signal_name = $3 "
-                    "AND status = 'held' ORDER BY hold_epoch DESC LIMIT 1",
-                    site.wsql.schema,
+            held_row = await machinery_statement(
+                conn.fetchrow(
+                    render_sql(
+                        "SELECT id, signal_name, expires_at FROM {schema}.wf_signals "
+                        "WHERE workflow_id = $1 AND node_key = $2 AND signal_name = $3 "
+                        "AND status = 'held' ORDER BY hold_epoch DESC LIMIT 1",
+                        site.wsql.schema,
+                    ),
+                    site.flow_id,
+                    site.node_key,
+                    signal_name,
                 ),
-                site.flow_id,
-                site.node_key,
-                signal_name,
+                operation="child join held read",
             )
             from taskq.workflows.api._hitl import mark_awaited, reassert_hold, register_hold
 
@@ -492,15 +518,21 @@ class ChildHandle[G: BaseModel]:
                 # A missed park wrote nothing — a newer claim owns the row —
                 # so the unwind is the fresh mint's fence label, never "held".
                 if site.ledger_id is not None:
-                    await mark_awaited(conn, site.wsql.schema, site.ledger_id)
-                parked = await reassert_hold(
-                    conn,
-                    schema=site.wsql.schema,
-                    node_id=site.job_id,
-                    hold_id=held_row["id"],
-                    signal_name=str(held_row["signal_name"]),
-                    expires_at=held_row["expires_at"],
-                    claim_epoch=site.claim_epoch,
+                    await machinery_statement(
+                        mark_awaited(conn, site.wsql.schema, site.ledger_id),
+                        operation="child join ledger mark",
+                    )
+                parked = await machinery_statement(
+                    reassert_hold(
+                        conn,
+                        schema=site.wsql.schema,
+                        node_id=site.job_id,
+                        hold_id=held_row["id"],
+                        signal_name=str(held_row["signal_name"]),
+                        expires_at=held_row["expires_at"],
+                        claim_epoch=site.claim_epoch,
+                    ),
+                    operation="child join hold reassert",
                 )
                 if not parked:
                     raise HoldMintFencedError(node_id=site.job_id, claim_epoch=site.claim_epoch)
@@ -510,15 +542,21 @@ class ChildHandle[G: BaseModel]:
             # hold — the payload contract is the child's declared result
             # model (mandatory at hold time — the audit hole's law).
             if site.ledger_id is not None:
-                await mark_awaited(conn, site.wsql.schema, site.ledger_id)
-            epoch = await conn.fetchval(
-                render_sql(
-                    "SELECT COALESCE(MAX(hold_epoch), 0) + 1 FROM {schema}.wf_signals "
-                    "WHERE workflow_id = $1 AND node_key = $2",
-                    site.wsql.schema,
+                await machinery_statement(
+                    mark_awaited(conn, site.wsql.schema, site.ledger_id),
+                    operation="child join ledger mark",
+                )
+            epoch = await machinery_statement(
+                conn.fetchval(
+                    render_sql(
+                        "SELECT COALESCE(MAX(hold_epoch), 0) + 1 FROM {schema}.wf_signals "
+                        "WHERE workflow_id = $1 AND node_key = $2",
+                        site.wsql.schema,
+                    ),
+                    site.flow_id,
+                    site.node_key,
                 ),
-                site.flow_id,
-                site.node_key,
+                operation="child join epoch read",
             )
             hold_id = await register_hold(
                 conn,
@@ -535,6 +573,7 @@ class ChildHandle[G: BaseModel]:
                 timeout_s=timeout_s,
                 context={"kind": "child_join", "child_flow_id": str(self.flow_id)},
                 claim_epoch=site.claim_epoch,
+                operation="child join hold register",
             )
         raise NodeHeldError(hold_id=str(hold_id), signal_names=(signal_name,))
 
@@ -571,10 +610,13 @@ class ChildHandle[G: BaseModel]:
                 f"the child flow {self.flow_id} names no terminal — the spawn "
                 "refuses a terminal-less child (the join could never read a result)"
             )
-        row = await conn.fetchrow(
-            render_sql(_CHILD_TERMINAL_RESULT_SQL, self._site.wsql.schema),
-            self._terminal_key,
-            self.flow_id,
+        row = await machinery_statement(
+            conn.fetchrow(
+                render_sql(_CHILD_TERMINAL_RESULT_SQL, self._site.wsql.schema),
+                self._terminal_key,
+                self.flow_id,
+            ),
+            operation="child result read",
         )
         if row is None:
             # The child's root said ``succeeded`` and its terminal row is
@@ -590,14 +632,17 @@ class ChildHandle[G: BaseModel]:
                     "terminal row is missing (purged or never written)"
                 ),
             )
-        decoded = await decode_result_with_detail(
-            conn,
-            self._site.wsql.schema,
-            node_id=row["id"],  # pyright: ignore[reportUnknownArgumentType]  # Why: the asyncpg Record's members are Unknown; the statement's SELECT names the columns.
-            raw=row["result"],  # pyright: ignore[reportUnknownArgumentType]  # Why: same walk.
-            metadata=row["metadata"],  # pyright: ignore[reportUnknownArgumentType]  # Why: same walk.
-            step_key=str(row["step_key"]),  # pyright: ignore[reportUnknownArgumentType]  # Why: same walk.
-            result_expired=bool(row["result_expired"]),  # pyright: ignore[reportUnknownArgumentType]  # Why: same walk.
+        decoded = await machinery_statement(
+            decode_result_with_detail(
+                conn,
+                self._site.wsql.schema,
+                node_id=row["id"],  # pyright: ignore[reportUnknownArgumentType]  # Why: the asyncpg Record's members are Unknown; the statement's SELECT names the columns.
+                raw=row["result"],  # pyright: ignore[reportUnknownArgumentType]  # Why: same walk.
+                metadata=row["metadata"],  # pyright: ignore[reportUnknownArgumentType]  # Why: same walk.
+                step_key=str(row["step_key"]),  # pyright: ignore[reportUnknownArgumentType]  # Why: same walk.
+                result_expired=bool(row["result_expired"]),  # pyright: ignore[reportUnknownArgumentType]  # Why: same walk.
+            ),
+            operation="child result detail re-read",
         )
         try:
             result = self._result_model.model_validate(decoded)
@@ -860,7 +905,9 @@ class CtxSpawnOps(_SpawnHost):
         # is the typed refusal, never a silent respawn (a respawn would
         # run the child's side effects twice while the parent reads
         # succeeded).
-        async with self._pool.acquire() as conn:
+        async with machinery_region(
+            self._pool, timeout=self._acquire_timeout, operation="spawn dangling receipt"
+        ) as conn:
             dangling = await conn.fetchval(
                 render_sql(_DANGLING_RECEIPT_SQL, self._wsql.schema), self.flow_id
             )
@@ -878,7 +925,9 @@ class CtxSpawnOps(_SpawnHost):
                 # the ancestor chain read from the rows' parent links — one walk serves
         # both (a cycle's walk reaches the cap and fires the same bound).
         bound = DEFAULT_SPAWN_MAX_DEPTH if max_depth is None else max_depth
-        async with self._pool.acquire() as conn:
+        async with machinery_region(
+            self._pool, timeout=self._acquire_timeout, operation="spawn ancestor chain"
+        ) as conn:
             chain = await conn.fetch(
                 render_sql(_ANCESTOR_CHAIN_SQL, self._wsql.schema), self.flow_id, bound
             )
@@ -995,7 +1044,9 @@ class CtxSpawnOps(_SpawnHost):
                     "without the real claim epoch would leave the spawn slot's reset "
                     "law inert; pass the claim's granted epoch."
                 )
-            async with self._pool.acquire() as conn:
+            async with machinery_region(
+                self._pool, timeout=self._acquire_timeout, operation="spawn slot claim"
+            ) as conn:
                 slot = await conn.fetchval(
                     render_sql(_SPAWN_SLOT_CLAIM_SQL, self._wsql.schema),
                     self.job_id,
@@ -1019,11 +1070,11 @@ class CtxSpawnOps(_SpawnHost):
             compiled_obj,
             self._pool,
             self._wsql.schema,
-            # the descendant's bundle inherits its parent's topology (the same
-            # way the worker default deadline threads): a child-flow spawn
-            # rides this pool, so its run-key claim must settle the server the
-            # same way the parent's does.
+            # The descendant inherits its parent's topology and checkout bound:
+            # its create is part of this attempt's machinery, not a new worker
+            # with independent settings.
             prefer_sql=self._wsql.prefer_sql,
+            acquire_timeout=self._acquire_timeout,
         )
         claim = await child_runner.create_flow(
             input=input,
@@ -1034,6 +1085,7 @@ class CtxSpawnOps(_SpawnHost):
                 "parent_step_key": self.node_key,
             },
             _inherited_reservation_lineage=inherited_reservation_lineage,
+            _checkout_operation="child create",
         )
         handle = ChildHandle[G](
             site=JoinSite(
@@ -1045,6 +1097,7 @@ class CtxSpawnOps(_SpawnHost):
                 attempt=self.attempt,
                 ledger_id=self._ledger_id,
                 claim_epoch=self.claim_epoch,
+                acquire_timeout=self._acquire_timeout,
             ),
             flow_id=claim.flow_id,
             result_model=result,
@@ -1052,7 +1105,9 @@ class CtxSpawnOps(_SpawnHost):
         )
 
         # the ensure-append is dedup'd (an adoption re-run never duplicates).
-        async with self._pool.acquire() as conn:
+        async with machinery_region(
+            self._pool, timeout=self._acquire_timeout, operation="spawn receipt"
+        ) as conn:
             await conn.execute(
                 render_sql(_CHILD_RECEIPT_ENSURE_SQL, self._wsql.schema),
                 self.job_id,

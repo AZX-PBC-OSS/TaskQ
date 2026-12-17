@@ -40,6 +40,7 @@ from taskq._json import dumps_jsonb_str
 from taskq.backend._protocol import JobId
 from taskq.obs import get_logger, safe_str
 from taskq.workflows._capture import redact_capture
+from taskq.workflows._machinery import machinery_region, recorded_fault
 from taskq.workflows._progress import MESSAGE_TERMINAL_MAX
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows.api._runner_errors import WorkflowRunError
@@ -77,6 +78,7 @@ class WorkflowSteps:
         redact: Callable[[str], str] | None = None,
         legacy_step_key: str | None = None,
         legacy_iteration_key: str | None = None,
+        acquire_timeout: float | None = None,
     ) -> None:
         self._pool = pool
         self._wsql = wsql
@@ -88,6 +90,8 @@ class WorkflowSteps:
         self._redact = redact
         self._legacy_step_key = legacy_step_key
         self._legacy_iteration_key = legacy_iteration_key
+        #: The owning context's pool-checkout bound; ``None`` keeps the pool's own.
+        self._acquire_timeout = acquire_timeout
 
     async def step(
         self,
@@ -110,8 +114,13 @@ class WorkflowSteps:
             return await fn(*args, **kwargs)
 
         # the memoized read + the claim are ~1 ms statements; the connection
-        # releases the moment they land — the body runs unwired.
-        async with self._pool.acquire() as conn:
+        # releases the moment they land, so the body runs unwired. The block is
+        # the machinery's whole (an expired checkout or statement reclaims
+        # rather than charging the author's ladder for a saturated pool); ``fn``
+        # runs after it.
+        async with machinery_region(
+            self._pool, timeout=self._acquire_timeout, operation="substep claim"
+        ) as conn:
             memo = await memoized_substep_result(
                 conn,
                 self._wsql,
@@ -180,15 +189,21 @@ class WorkflowSteps:
         try:
             result = await fn(*args, **kwargs)
         except Exception as exc:
+            # ``fn`` may itself call context helpers, so the failure can be a
+            # machinery checkout's expiry rather than the author's own: record
+            # what the reclaim records (the original TimeoutError), never this
+            # module's marker class, and let the marker keep unwinding to the
+            # node's machinery boundary.
+            recorded = recorded_fault(exc)
             error_message = redact_capture(
-                safe_str(exc),
+                safe_str(recorded),
                 redact=self._redact,
                 fail_closed=True,
                 flow_id=str(self._flow_id),
                 step_key=claim.step_key,
             )[:MESSAGE_TERMINAL_MAX]
             await self._record_terminal(
-                name, claim, "failed", None, type(exc).__name__, error_message
+                name, claim, "failed", None, type(recorded).__name__, error_message
             )
             raise
         # the memoized replay reads terminal rows — a claim left 'running'
@@ -251,12 +266,18 @@ class WorkflowSteps:
                 "read projection and records no terminal"
             )
         row: asyncpg.Record | None = None
-        async with self._pool.acquire() as conn:
+        # the author's result is encoded BEFORE the connection is taken: a
+        # serializer is the author's code, so its failure stays theirs and the
+        # marked region carries the machinery's writes only.
+        encoded = self._encode_step_result(result)
+        async with machinery_region(
+            self._pool, timeout=self._acquire_timeout, operation="substep terminal"
+        ) as conn:
             written = await conn.fetchval(
                 self._wsql.ledger_terminal_by_id,
                 claim.ledger_id,
                 status,
-                self._encode_step_result(result),
+                encoded,
                 error_class,
                 error_message,
                 None,

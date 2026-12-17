@@ -62,7 +62,9 @@ class BoundedPool:
         """
         effective_timeout = self.acquire_timeout if timeout is None else timeout
         bound_name = (
-            "TASKQ_ADMIN_ACQUIRE_TIMEOUT" if timeout is None else "the caller's checkout bound"
+            "TASKQ_ADMIN_ACQUIRE_TIMEOUT"
+            if timeout is None or effective_timeout == self.acquire_timeout
+            else "the caller's checkout bound"
         )
         acquired = False
         try:

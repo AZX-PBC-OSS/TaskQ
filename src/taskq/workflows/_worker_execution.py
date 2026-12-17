@@ -1813,6 +1813,7 @@ async def _write_cancelled_terminal(
             # rely on the durable exact-marker sweep.
             emit_capacity=compiled is not None
             and run_pays_emit_capacity(cast("EmitCapacityDeclaration", compiled)),
+            acquire_timeout=acquire_timeout,
         ),
         stage="finalize_node",
     )
@@ -1829,7 +1830,7 @@ async def _write_cancelled_terminal(
     if final.intent_created:
         await _finalize_within(
             acquire_timeout,
-            wake_emit_backpressure(pool, wsql, flow_id=flow_id),
+            wake_emit_backpressure(pool, wsql, flow_id=flow_id, acquire_timeout=acquire_timeout),
             stage="wake_emit_backpressure",
         )
     try:
@@ -1849,6 +1850,7 @@ async def _write_cancelled_terminal(
                     # job and ledger rows.
                     "error_class": final.error_class or error_class,
                 },
+                acquire_timeout=acquire_timeout,
             ),
             stage="project_auto_event",
         )
@@ -1899,7 +1901,8 @@ async def execute_flow_job(
     default — an undeclared row's body runs unbounded.
 
     ``cancel_state`` is the attempt's live cancel carrier. ``acquire_timeout``
-    bounds out-of-band operator-cancel terminal checkouts. ``on_node_classification``
+    bounds the runner's machinery and step-context checkouts, including the
+    out-of-band operator-cancel terminal. ``on_node_classification``
     reports whether the claimed row is a workflow node. ``prefer_sql`` declares
     whether *pool* sits behind a transaction-mode pooler. ``lock_lease`` is the
     worker's claim lease (``lock_lease`` in :class:`~taskq.settings.WorkerSettings`):

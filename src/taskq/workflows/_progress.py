@@ -257,6 +257,7 @@ class ProgressEmitter:
         cadence_s: float = FLUSH_CADENCE_S,
         schema_decl: type[Any] | None = None,
         enabled: bool = True,
+        acquire_timeout: float | None = None,
     ) -> None:
         self._pool = pool
         self._wsql = wsql
@@ -266,6 +267,9 @@ class ProgressEmitter:
         self._cadence_s = cadence_s
         self._schema_decl = schema_decl
         self._enabled = enabled
+        #: The flush's pool-checkout bound, threaded from the runner that owns
+        #: the attempt. ``None`` keeps the pool's own bound.
+        self._acquire_timeout = acquire_timeout
         # the body's emission calls; the attempted non-empty flushes,
         # including attempts a rollback discarded; the stream appends
         # whose durable group committed; the ring's drop-oldest
@@ -398,7 +402,7 @@ class ProgressEmitter:
             self._pending_n = 0
         self.flushes += 1
         try:
-            async with self._pool.acquire() as conn:
+            async with self._pool.acquire(timeout=self._acquire_timeout) as conn:
                 # ONE transaction over the three durable statements: the
                 # stream append/trim, the progress-state upsert, and the
                 # stream-counter upsert are one logical record; a
@@ -563,6 +567,7 @@ async def project_auto_event(
     kind: str,
     payload: dict[str, Any],
     ring_bound: int = PROGRESS_RING_BOUND,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The engine's node-start/terminal PROJECTION (decision b): the same
     stream, the ``class='auto'`` discriminator, the one seq space. The
@@ -578,14 +583,17 @@ async def project_auto_event(
     (the durable pair is atomic: a cancellation rolls both back); the
     knock rides after the commit — an auto-class trim that vanished
     uncounted would be the
-    honest-pair's lie (appended == retained + dropped, both classes)."""
+    honest-pair's lie (appended == retained + dropped, both classes).
+
+    *acquire_timeout* bounds the pool checkout; ``None`` keeps the pool's own
+    bound."""
     if kind not in KIND_VOCABULARY:
         raise ValueError(
             f"kind {kind!r} is outside the closed vocabulary "
             f"({sorted(KIND_VOCABULARY)}) — the stream's vocabulary is "
             "closed by design"
         )
-    async with pool.acquire() as conn:
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         # ONE transaction over the durable pair: the append and its
         # stream-counter upsert are one record; a cancellation between
         # them would commit a stream row the counters never count. The

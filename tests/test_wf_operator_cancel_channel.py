@@ -284,7 +284,7 @@ async def test_notify_pool_checkout_is_inside_the_transport_bound(
     import taskq.workflows.api._runner_exit as exit_mod
 
     class _HangingPool:
-        def acquire(self) -> _HangingPool:
+        def acquire(self, *, timeout: float | None = None) -> _HangingPool:
             return self
 
         async def __aenter__(self) -> _HangingPool:

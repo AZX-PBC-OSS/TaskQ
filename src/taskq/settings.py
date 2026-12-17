@@ -731,8 +731,10 @@ class TaskQSettings(DotEnvConfig):
         "connection wedged, or a black-holed broker, answers the request with "
         "503 (Retry-After: 2) - or fails closed on SAML callback - after this "
         "long instead of hanging it - and every other request behind it - until "
-        "the client gives up. The query itself is bounded by the pool's "
-        "command_timeout.",
+        "the client gives up. The `taskq flows cancel` and `taskq flows retry` "
+        "commands bound their pool checkouts by the same value, so a saturated "
+        "pool fails the command instead of hanging it. The query itself is "
+        "bounded by the pool's command_timeout.",
         validator=_finite_float,
     )
     schedule_drain_statement_timeout_ms: float = Field(
@@ -1992,7 +1994,10 @@ class WorkerSettings(TaskQSettings):
         "connections (election, cron, monitor), and the single deadline "
         "wrapped around each period-1 leader-loop iteration (scheduled_wake, "
         "cron): a stalled PG errors the iteration instead of hanging the "
-        "loop past its staleness budget. Checked at load time when the "
+        "loop past its staleness budget. It is also the workflow runner's "
+        "settlement bound: a dispatched workflow attempt's own claim, ledger, "
+        "step-cache, progress, wait, and step-context pool checkouts wait at "
+        "most this long. Checked at load time when the "
         "watchdog is enabled: timeout + the 1.0s leader-loop period must be "
         "< max(period x watchdog_tick_grace_factor, watchdog_stale_floor) "
         "for the period-1 leader loops (scheduled_wake, cron), so a "

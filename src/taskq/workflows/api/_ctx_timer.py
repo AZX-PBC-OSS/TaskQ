@@ -49,6 +49,7 @@ from typing import Literal
 from pydantic import BaseModel
 
 from taskq._json import loads as _json_loads
+from taskq.workflows._machinery import machinery_region
 from taskq.workflows.api._ctx_wait import (
     UNIFORM_LOOP_WAIT_RULE,
     HoldMintFencedError,
@@ -221,10 +222,14 @@ class CtxTimerOps(WaitHost):
         # records 'awaited' (never 'failed') — the timer's resume burns
         # no attempt, exactly as the human hold's does.
         if self._ledger_id is not None:
-            async with self._pool.acquire() as conn:
+            async with machinery_region(
+                self._pool, timeout=self._acquire_timeout, operation="timer ledger mark"
+            ) as conn:
                 await mark_awaited(conn, self._wsql.schema, self._ledger_id)
 
-        async with self._pool.acquire() as conn:
+        async with machinery_region(
+            self._pool, timeout=self._acquire_timeout, operation="timer hold"
+        ) as conn:
             # The kind/iteration read — the wait machinery's own shape (the
             # answer queue is this site's own — the timer's reserved
             # name filters the queue; the loop's counter is the advance

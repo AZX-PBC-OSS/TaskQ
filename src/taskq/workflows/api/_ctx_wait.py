@@ -19,6 +19,7 @@ from pydantic import BaseModel
 
 from taskq._json import dumps_jsonb_str
 from taskq._json import loads as _json_loads
+from taskq.workflows._machinery import machinery_checkout, machinery_region, machinery_statement
 from taskq.workflows.api._runner_errors import ClaimEpochMissingError
 from taskq.workflows.api._sql_runner import render_sql
 
@@ -285,6 +286,8 @@ class WaitHost(Protocol):
     _wait_call_seq: int
     _pool: asyncpg.Pool
     _wsql: WorkflowSql
+    #: The context's pool-checkout bound (threaded from the runner).
+    _acquire_timeout: float | None
     _is_loop: bool
     _ledger_id: JobId | None
     #: The map item's index (the F2 fix's identity leg: a map
@@ -450,7 +453,9 @@ class CtxWaitOps(WaitHost):
         # records 'awaited' (never 'failed' — the ladder counts failed
         # only).
         if self._ledger_id is not None:
-            async with self._pool.acquire() as conn:
+            async with machinery_region(
+                self._pool, timeout=self._acquire_timeout, operation="wait ledger mark"
+            ) as conn:
                 await mark_awaited(conn, self._wsql.schema, self._ledger_id)
 
         # two facts, both structural. (1) the answer queue: the
@@ -468,15 +473,24 @@ class CtxWaitOps(WaitHost):
         # consumptions under its own ordinal key, so one site's
         # consumption can never advance another site's position past its
         # own answer.
-        async with self._pool.acquire() as conn:
-            row_meta = await conn.fetchrow(
-                render_sql(
-                    "SELECT metadata->>'kind' AS kind, "
-                    "(metadata->>'iteration')::int AS iteration "
-                    "FROM {schema}.jobs WHERE id = $1",
-                    self._wsql.schema,
+        # The checkout is the acquire alone: this block builds the payload
+        # schema from the site's models and coerces a delivered answer, both
+        # author code. Every statement that is the machinery's is marked one at
+        # a time.
+        async with machinery_checkout(
+            self._pool, timeout=self._acquire_timeout, operation="wait hold"
+        ) as conn:
+            row_meta = await machinery_statement(
+                conn.fetchrow(
+                    render_sql(
+                        "SELECT metadata->>'kind' AS kind, "
+                        "(metadata->>'iteration')::int AS iteration "
+                        "FROM {schema}.jobs WHERE id = $1",
+                        self._wsql.schema,
+                    ),
+                    self.job_id,
                 ),
-                self.job_id,
+                operation="wait hold shape read",
             )
             is_loop_kind = row_meta is not None and row_meta["kind"] == "loop"
             row_iteration = (
@@ -499,12 +513,15 @@ class CtxWaitOps(WaitHost):
             # their count inside one claim.
             cursor = row_iteration
             if not is_loop_kind:
-                marker = await read_claim_marker(
-                    conn,
-                    schema=self._wsql.schema,
-                    job_id=self.job_id,
-                    key=f"hold_replay_signal_{self.attempt}_{seq}",
-                    claim_epoch=self.claim_epoch,
+                marker = await machinery_statement(
+                    read_claim_marker(
+                        conn,
+                        schema=self._wsql.schema,
+                        job_id=self.job_id,
+                        key=f"hold_replay_signal_{self.attempt}_{seq}",
+                        claim_epoch=self.claim_epoch,
+                    ),
+                    operation="wait hold cursor read",
                 )
                 cursor = int(marker.get("n", 0))
             # every wait-site read carries the map index: a map sibling's
@@ -514,20 +531,23 @@ class CtxWaitOps(WaitHost):
             # plain step's NULL map_index exact. every read also carries
             # the call identity (the same `site_call_ids`): the queue is
             # the site's own delivered answers, never another call's.
-            queue = await conn.fetch(
-                render_sql(
-                    "SELECT id, payload, hold_epoch FROM {schema}.wf_signals "
-                    "WHERE workflow_id = $1 AND node_key = $2 AND signal_name = ANY($3) "
-                    "AND map_index IS NOT DISTINCT FROM $4::bigint "
-                    "AND (call_id = ANY($5) OR call_id NOT LIKE 'call:%:%') "
-                    "AND status = 'delivered' ORDER BY hold_epoch ",
-                    self._wsql.schema,
+            queue = await machinery_statement(
+                conn.fetch(
+                    render_sql(
+                        "SELECT id, payload, hold_epoch FROM {schema}.wf_signals "
+                        "WHERE workflow_id = $1 AND node_key = $2 AND signal_name = ANY($3) "
+                        "AND map_index IS NOT DISTINCT FROM $4::bigint "
+                        "AND (call_id = ANY($5) OR call_id NOT LIKE 'call:%:%') "
+                        "AND status = 'delivered' ORDER BY hold_epoch ",
+                        self._wsql.schema,
+                    ),
+                    self.flow_id,
+                    self.node_key,
+                    [*names, "|".join(names)],
+                    self._map_index,
+                    site_call_ids,
                 ),
-                self.flow_id,
-                self.node_key,
-                [*names, "|".join(names)],
-                self._map_index,
-                site_call_ids,
+                operation="wait hold queue read",
             )
             if is_loop_kind and cursor > len(queue):
                 # the iteration cursor may never run past the answer queue. The
@@ -566,13 +586,16 @@ class CtxWaitOps(WaitHost):
                         node_key=self.node_key,
                         claim_epoch=self.claim_epoch,
                     )
-                    await write_claim_marker(
-                        conn,
-                        schema=self._wsql.schema,
-                        job_id=self.job_id,
-                        key=f"hold_replay_signal_{self.attempt}_{seq}",
-                        claim_epoch=self.claim_epoch,
-                        marker={"n": cursor + 1},
+                    await machinery_statement(
+                        write_claim_marker(
+                            conn,
+                            schema=self._wsql.schema,
+                            job_id=self.job_id,
+                            key=f"hold_replay_signal_{self.attempt}_{seq}",
+                            claim_epoch=self.claim_epoch,
+                            marker={"n": cursor + 1},
+                        ),
+                        operation="wait hold cursor write",
                     )
                 # the resumed body's answer identity — the epoch of the hold
                 # this wait consumed (the body asserting on ctx sees which
@@ -588,21 +611,24 @@ class CtxWaitOps(WaitHost):
             # (wf_signals_hold_identity_uniq keys on resolved_at IS NULL),
             # so the lookup is index-eligible and a resolved hold is never
             # mistaken for a standing one.
-            held_row = await conn.fetchrow(
-                render_sql(
-                    "SELECT id, signal_name, expires_at FROM {schema}.wf_signals "
-                    "WHERE workflow_id = $1 AND node_key = $2 AND signal_name = ANY($3) "
-                    "AND COALESCE(map_index, -1) = COALESCE($4::bigint, -1) "
-                    "AND (call_id = ANY($5) OR call_id NOT LIKE 'call:%:%') "
-                    "AND status = 'held' AND resolved_at IS NULL "
-                    "ORDER BY hold_epoch DESC LIMIT 1",
-                    self._wsql.schema,
+            held_row = await machinery_statement(
+                conn.fetchrow(
+                    render_sql(
+                        "SELECT id, signal_name, expires_at FROM {schema}.wf_signals "
+                        "WHERE workflow_id = $1 AND node_key = $2 AND signal_name = ANY($3) "
+                        "AND COALESCE(map_index, -1) = COALESCE($4::bigint, -1) "
+                        "AND (call_id = ANY($5) OR call_id NOT LIKE 'call:%:%') "
+                        "AND status = 'held' AND resolved_at IS NULL "
+                        "ORDER BY hold_epoch DESC LIMIT 1",
+                        self._wsql.schema,
+                    ),
+                    self.flow_id,
+                    self.node_key,
+                    [*names, "|".join(names)],
+                    self._map_index,
+                    site_call_ids,
                 ),
-                self.flow_id,
-                self.node_key,
-                [*names, "|".join(names)],
-                self._map_index,
-                site_call_ids,
+                operation="wait hold held read",
             )
             if held_row is not None:
                 # this claim re-entered onto the standing hold: park the row
@@ -610,14 +636,17 @@ class CtxWaitOps(WaitHost):
                 # one of the names rather than the joined one). A missed park
                 # wrote nothing — the row belongs to a newer claim — so the
                 # unwind is the fresh mint's own fence label, never "held".
-                parked = await reassert_hold(
-                    conn,
-                    schema=self._wsql.schema,
-                    node_id=self.job_id,
-                    hold_id=held_row["id"],
-                    signal_name=str(held_row["signal_name"]),
-                    expires_at=held_row["expires_at"],
-                    claim_epoch=self.claim_epoch,
+                parked = await machinery_statement(
+                    reassert_hold(
+                        conn,
+                        schema=self._wsql.schema,
+                        node_id=self.job_id,
+                        hold_id=held_row["id"],
+                        signal_name=str(held_row["signal_name"]),
+                        expires_at=held_row["expires_at"],
+                        claim_epoch=self.claim_epoch,
+                    ),
+                    operation="wait hold reassert",
                 )
                 if not parked:
                     raise HoldMintFencedError(node_id=self.job_id, claim_epoch=self.claim_epoch)
@@ -636,22 +665,25 @@ class CtxWaitOps(WaitHost):
             # site-disjoint by call_id its only remaining effect was a
             # same-attempt re-execution minting past the face, and its read's
             # fall-through was unreachable. the rows are the truth.)
-            abandoned_row = await conn.fetchrow(
-                render_sql(
-                    "SELECT id, hold_epoch, "
-                    "COALESCE(payload->>'abandoned_by', 'timeout') AS abandoned_by "
-                    "FROM {schema}.wf_signals "
-                    "WHERE workflow_id = $1 AND node_key = $2 AND signal_name = ANY($3) "
-                    "AND map_index IS NOT DISTINCT FROM $4::bigint "
-                    "AND (call_id = ANY($5) OR call_id NOT LIKE 'call:%:%') "
-                    "AND status = 'abandoned' ORDER BY hold_epoch DESC LIMIT 1",
-                    self._wsql.schema,
+            abandoned_row = await machinery_statement(
+                conn.fetchrow(
+                    render_sql(
+                        "SELECT id, hold_epoch, "
+                        "COALESCE(payload->>'abandoned_by', 'timeout') AS abandoned_by "
+                        "FROM {schema}.wf_signals "
+                        "WHERE workflow_id = $1 AND node_key = $2 AND signal_name = ANY($3) "
+                        "AND map_index IS NOT DISTINCT FROM $4::bigint "
+                        "AND (call_id = ANY($5) OR call_id NOT LIKE 'call:%:%') "
+                        "AND status = 'abandoned' ORDER BY hold_epoch DESC LIMIT 1",
+                        self._wsql.schema,
+                    ),
+                    self.flow_id,
+                    self.node_key,
+                    [*names, "|".join(names)],
+                    self._map_index,
+                    site_call_ids,
                 ),
-                self.flow_id,
-                self.node_key,
-                [*names, "|".join(names)],
-                self._map_index,
-                site_call_ids,
+                operation="wait hold abandoned read",
             )
             if abandoned_row is not None:
                 # the expiry member returns — the closed union's second
@@ -676,21 +708,26 @@ class CtxWaitOps(WaitHost):
             # fix): siblings of one source mint independent epoch
             # sequences (the pre-fix shared mint collided the
             # siblings' epochs onto one row).
-            epoch = await conn.fetchval(
-                render_sql(
-                    "SELECT COALESCE(MAX(hold_epoch), 0) + 1 FROM {schema}.wf_signals "
-                    "WHERE workflow_id = $1 AND node_key = $2 "
-                    "AND map_index IS NOT DISTINCT FROM $3::bigint",
-                    self._wsql.schema,
+            epoch = await machinery_statement(
+                conn.fetchval(
+                    render_sql(
+                        "SELECT COALESCE(MAX(hold_epoch), 0) + 1 FROM {schema}.wf_signals "
+                        "WHERE workflow_id = $1 AND node_key = $2 "
+                        "AND map_index IS NOT DISTINCT FROM $3::bigint",
+                        self._wsql.schema,
+                    ),
+                    self.flow_id,
+                    self.node_key,
+                    self._map_index,
                 ),
-                self.flow_id,
-                self.node_key,
-                self._map_index,
+                operation="wait hold epoch read",
             )
             schema_ref: dict[str, object] = {
                 m.__name__: m.model_json_schema()
                 for m in models  # pyright: ignore[reportAttributeAccessIssue]
             }
+            # register_hold marks its own statements: its context redaction
+            # invokes the author's hook and must stay outside those marks.
             hold_id = await register_hold(
                 conn,
                 schema=self._wsql.schema,
@@ -709,6 +746,7 @@ class CtxWaitOps(WaitHost):
                 redact=self._redact,
                 map_index=self._map_index,
                 claim_epoch=self.claim_epoch,
+                operation="wait hold register",
             )
         raise NodeHeldError(hold_id=str(hold_id), signal_names=names)
 
@@ -741,7 +779,9 @@ class CtxWaitOps(WaitHost):
         the payload rides the ROW; the author never hand-rolls a side
         table). The read is the sibling's own: the
         map_index filter keeps a map sibling off a sibling's answers."""
-        async with self._pool.acquire() as conn:
+        async with machinery_region(
+            self._pool, timeout=self._acquire_timeout, operation="signal read"
+        ) as conn:
             row = await conn.fetchrow(
                 render_sql(
                     "SELECT payload, status FROM {schema}.wf_signals "

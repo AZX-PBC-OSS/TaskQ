@@ -12,6 +12,7 @@ from taskq.backend._protocol import ConnLike, JobId
 from taskq.backend._sql import WAKE_NOTIFY_QUEUES_SQL
 from taskq.constants import wake_channel
 from taskq.obs import get_logger, record_chain_barrier_settled
+from taskq.workflows._machinery import machinery_region
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows.api._ctx import StepContext
 from taskq.workflows.api._runner_errors import ChainBarrierConservationError
@@ -202,7 +203,11 @@ def chain_barrier_body(
                 "report — the barrier's source is not a chain_source in this "
                 "workflow's graph, so no emitted record could ever be accounted"
             )
-        async with ctx._pool.acquire() as conn:  # pyright: ignore[reportPrivateUsage]  # Why: engine-internal barrier read using the claim's pool.
+        async with machinery_region(
+            ctx._pool,  # pyright: ignore[reportPrivateUsage]  # Why: engine-internal barrier read using the claim's pool.
+            timeout=ctx._acquire_timeout,  # pyright: ignore[reportPrivateUsage]  # Why: the claim's own checkout bound rides the context.
+            operation="chain barrier summary",
+        ) as conn:
             row = await conn.fetchrow(
                 ctx._wsql.chain_barrier_summary,  # pyright: ignore[reportPrivateUsage]  # Why: engine-internal SQL bundle carried on StepContext.
                 ctx.flow_id,

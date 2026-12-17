@@ -72,6 +72,8 @@ class _ExitHost(Protocol):
     # Host-side gate for bounded-run emit-capacity probes and post-COMMIT
     # drain triggering.
     _emit_capacity: bool
+    #: The runner's pool-checkout bound (its own settlement deadline).
+    _acquire_timeout: float
 
     async def _drain_created_intent(self, flow_id: JobId, intent_created: bool) -> None: ...
 
@@ -132,6 +134,7 @@ class ExitOps(_ExitHost):
             ledger_claimed_at=ledger_claimed_at,
             emit_capacity=self._emit_capacity,
             exit_descendants=descendants,
+            acquire_timeout=self._acquire_timeout,
         )
         await self._drain_created_intent(flow_id, exit_final.intent_created)
         return exit_final
@@ -184,6 +187,7 @@ class ExitOps(_ExitHost):
             node_key=node_key,
             reason=reason,
             principal=principal,
+            acquire_timeout=self._acquire_timeout,
         )
         return granted > 0
 
@@ -204,6 +208,7 @@ async def _cancel_one_run(
     flow_id: JobId,
     reason: str | None,
     principal: Any,
+    acquire_timeout: float | None = None,
 ) -> int:
     """one run's cancel (the tx the two verbs share): the root flip is
     the linearization point; every non-terminal node + held signal
@@ -218,7 +223,10 @@ async def _cancel_one_run(
     rows still running after the statement get a post-COMMIT cancel
     NOTIFY aimed at the worker holding each one — the sub-second wake-up;
     their own ``cancel_phase`` / ``cancel_requested_at`` columns stay the
-    durable request when the knock is lost."""
+    durable request when the knock is lost.
+
+    *acquire_timeout* bounds this run's own pool checkout.
+    """
     from taskq.audit import bound_reason, principal_subject
     from taskq.workflows.api._hitl import cancel_run_signals
 
@@ -235,7 +243,7 @@ async def _cancel_one_run(
     }
     cancel_record_param = _jsonb(cancel_record)
 
-    async with pool.acquire() as conn, conn.transaction():
+    async with pool.acquire(timeout=acquire_timeout) as conn, conn.transaction():
         # the cancel's flip is a mutation — the event names it.
         flipped = await conn.fetchrow(
             render_sql(CANCEL_ROOT_SQL_TEMPLATE, schema),
@@ -291,18 +299,25 @@ async def _cancel_one_run(
         # leader's outbox drain is the durable backstop for the delivery.
         from taskq.workflows._effects import deliver_settled_terminal_intents
 
-        await deliver_settled_terminal_intents(pool, wsql)
+        await deliver_settled_terminal_intents(pool, wsql, timeout=acquire_timeout)
     # POST-COMMIT, strictly: the knock only ever names a committed request,
     # and a transport failure or timeout degrades to the warning below —
     # the cancel call itself already succeeded.
     await _notify_cancel_targets(
-        schema=schema, pool=pool, targets=_notify_targets_from(notify_targets)
+        schema=schema,
+        pool=pool,
+        targets=_notify_targets_from(notify_targets),
+        acquire_timeout=acquire_timeout,
     )
     return int(held) + 1
 
 
 async def _notify_cancel_targets(
-    *, schema: str, pool: CheckoutPool, targets: Sequence[Any]
+    *,
+    schema: str,
+    pool: CheckoutPool,
+    targets: Sequence[Any],
+    acquire_timeout: float | None = None,
 ) -> None:
     """Wake the workers holding rows a cancel just left running.
 
@@ -325,7 +340,7 @@ async def _notify_cancel_targets(
         # not hold an already-committed cancel forever before the execute's
         # own bound gets a chance to run. One outer bound covers both.
         async with asyncio.timeout(CANCEL_NOTIFY_TRANSPORT_TIMEOUT_S):
-            async with pool.acquire() as notify_conn:
+            async with pool.acquire(timeout=acquire_timeout) as notify_conn:
                 await fire_cancel_notify(notify_conn, NOTIFY_STATEMENT, channels, payloads)
         record_cancel_notify_sent(schema, len(channels))
     except Exception:  # Why: the cancel is already committed; a NOTIFY is transport, and the heartbeat poll is the durable backstop (the shared cancel-notify contract).
@@ -362,6 +377,7 @@ async def cancel_cascade(
     flow_id: JobId,
     reason: str | None,
     principal: Any,
+    acquire_timeout: float | None = None,
 ) -> int:
     """The WORKLIST WALK, never
     Python recursion (the pre-fix shape recursed per child — a
@@ -394,11 +410,12 @@ async def cancel_cascade(
                 f"cascaded from {flow_id}: {reason or 'cancel_workflow'}" if cascaded else reason
             ),
             principal=principal,
+            acquire_timeout=acquire_timeout,
         )
         # both directions — the rows' law + the receipts' accelerator. ,
         # collected after the run's own cancel committed: the parent's cancel
         # is the linearization point, the children's cancels follow it.
-        async with pool.acquire() as conn:
+        async with pool.acquire(timeout=acquire_timeout) as conn:
             child_rows = await conn.fetch(
                 render_sql(CHILD_FLOWS_OF_RUN_SQL_TEMPLATE, schema), current
             )
@@ -413,6 +430,7 @@ async def cancel_workflow_run(
     flow_id: JobId,
     reason: str | None = None,
     principal: Any = None,
+    acquire_timeout: float | None = None,
 ) -> int:
     """P3 rule 4's cancel: the flow flip is the linearization
     point; every non-terminal node + held signal resolves in the same
@@ -425,7 +443,12 @@ async def cancel_workflow_run(
     terminal root updates nothing). the AUDIT (G4): "who cancelled
     this" is a ROW, not a log line."""
     return await cancel_cascade(
-        pool, schema=schema, flow_id=flow_id, reason=reason, principal=principal
+        pool,
+        schema=schema,
+        flow_id=flow_id,
+        reason=reason,
+        principal=principal,
+        acquire_timeout=acquire_timeout,
     )
 
 
@@ -437,6 +460,7 @@ async def retry_workflow_node(
     node_key: str,
     reason: str | None = None,
     principal: Any = None,
+    acquire_timeout: float | None = None,
 ) -> int:
     """MANUAL RESUME, id-addressed: the ExitOps' own CAS
     statements for the caller that addresses the run BY ID (no compiled
@@ -470,7 +494,7 @@ async def retry_workflow_node(
     count beside the key's)."""
     from taskq.audit import record_admin_action
 
-    async with pool.acquire() as conn, conn.transaction():
+    async with pool.acquire(timeout=acquire_timeout) as conn, conn.transaction():
         # the lock is the serialization point. A cancel's root flip now either
         # landed before this read (the refusal below sees it) or waits behind
         # this transaction's commit (the cancel's cascade then flips the
@@ -588,5 +612,5 @@ async def retry_workflow_node(
         # leader's outbox drain is the durable backstop for the delivery.
         from taskq.workflows._effects import deliver_settled_terminal_intents
 
-        await deliver_settled_terminal_intents(pool, wsql)
+        await deliver_settled_terminal_intents(pool, wsql, timeout=acquire_timeout)
     return len(rows)

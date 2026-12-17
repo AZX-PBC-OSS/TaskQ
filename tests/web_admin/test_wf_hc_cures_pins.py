@@ -516,7 +516,7 @@ class _SpyPool:
         self._real = real
         self._fire = fire
 
-    def acquire(self) -> _SpyAcquire:
+    def acquire(self, *, timeout: float | None = None) -> _SpyAcquire:
         return _SpyAcquire(self._real, self._fire)
 
 

@@ -6327,6 +6327,7 @@ def flows_cancel(
                 f'SELECT 1 FROM "{settings.schema_name}".jobs '  # noqa: S608  # Why: schema identifier-validated above.
                 "WHERE id = $1 AND step_key = '__flow__'",
                 parsed,
+                timeout=settings.admin_acquire_timeout,
             )
             if exists is None:
                 typer.echo(
@@ -6346,6 +6347,7 @@ def flows_cancel(
                     flow_id=JobId(parsed),
                     reason=reason,
                     principal=_cli_principal(),
+                    acquire_timeout=settings.admin_acquire_timeout,
                 )
             if stopped:
                 typer.echo(
@@ -6389,6 +6391,7 @@ def flows_retry(
                         node_key=node,
                         reason=reason,
                         principal=_cli_principal(),
+                        acquire_timeout=settings.admin_acquire_timeout,
                     )
             except WorkflowRunError as exc:
                 typer.echo(str(exc), err=True)

@@ -980,10 +980,20 @@ RETURNING j.id
 """.replace("__barrier_source_key__", WF_BARRIER_SOURCE_KEY)
 
 
-async def wf_conn_fetchval(pool: asyncpg.Pool, schema: str, query: str, *args: object) -> Any:
+async def wf_conn_fetchval(
+    pool: asyncpg.Pool,
+    schema: str,
+    query: str,
+    *args: object,
+    acquire_timeout: float | None = None,
+) -> Any:
     """One rendered statement's single value (the runner's ad-hoc read
-    seam — the schema rendered via the estate's validator)."""
-    async with pool.acquire() as conn:
+    seam — the schema rendered via the estate's validator).
+
+    *acquire_timeout* bounds the pool checkout; a runner caller passes its own
+    settlement bound so a saturated pool expires the read instead of parking
+    the attempt's claim."""
+    async with pool.acquire(timeout=acquire_timeout) as conn:
         return await conn.fetchval(render_sql(query, schema), *args)
 
 

@@ -34,6 +34,8 @@ class _ChainHost(Protocol):
     #: Host-side gate for bounded-run emit-capacity probes and post-COMMIT
     #: drain triggering.
     _emit_capacity: bool
+    #: The runner's pool-checkout bound (its own settlement deadline).
+    _acquire_timeout: float
 
     async def _drain_created_intent(self, flow_id: JobId, intent_created: bool) -> None: ...
 
@@ -102,6 +104,7 @@ class ChainOps(_ChainHost):
             ledger_id=ledger_id,
             ledger_claimed_at=ledger_claimed_at,
             emit_capacity=self._emit_capacity,
+            acquire_timeout=self._acquire_timeout,
         )
         await self._drain_created_intent(flow_id, chain_final.intent_created)
         return chain_final

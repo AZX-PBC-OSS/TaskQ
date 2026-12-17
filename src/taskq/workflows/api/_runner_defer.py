@@ -160,6 +160,8 @@ class _DeferHost(Protocol):
     # Host-side gate for bounded-run emit-capacity probes and post-COMMIT
     # drain triggering.
     _emit_capacity: bool
+    #: The runner's pool-checkout bound (its own settlement deadline).
+    _acquire_timeout: float
 
     async def _drain_created_intent(self, flow_id: JobId, intent_created: bool) -> None: ...
 
@@ -221,6 +223,7 @@ async def defer_row_law(
     source_logical_attempt: int | None = None,
     iteration_rest: tuple[JobId, Any] | None = None,
     flow_id: JobId | None = None,
+    acquire_timeout: float | None = None,
 ) -> _DeferOutcome:
     """the ROW LAW + the LEDGER'S TRUTH, one transaction (the terminal-atomicity law's own
     shape — a split write leaves the row 'scheduled' with the ledger
@@ -250,6 +253,8 @@ async def defer_row_law(
     ledger row, so the deferred iteration's claim must rest 'awaited'
     (or 'fenced' when the deferral was) in the SAME transaction — never a
     running row left beside the resumed claim's own row.
+
+    *acquire_timeout* bounds this transaction's pool checkout.
     """
     if (backpressure is None) != (disposition != "emit_backpressure"):
         raise ValueError("EmitBackpressure and its disposition must be supplied together")
@@ -258,7 +263,7 @@ async def defer_row_law(
 
         validate_retry_after_delay(delay)
     park_intent_created = False
-    async with pool.acquire() as conn, conn.transaction():
+    async with pool.acquire(timeout=acquire_timeout) as conn, conn.transaction():
         if backpressure is not None:
             from taskq.workflows.api._sql_runner import render_sql
 
@@ -455,6 +460,7 @@ async def route_defer_terminal(
     error_message: str,
     terminal_effect: TerminalEffect | None = None,
     terminal_reason: TerminalEffectReason = "retry_exhausted",
+    acquire_timeout: float | None = None,
 ) -> str | None:
     """the TERMINAL VERDICTS' SHARED ROUTE (the wf terminal door's own
     mechanics — the ledger's terminal + the door + the projection ride):
@@ -505,6 +511,7 @@ async def route_defer_terminal(
         ledger_claimed_at=ledger_claimed_at,
         terminal_effect=terminal_effect,
         terminal_reason=terminal_reason,
+        acquire_timeout=acquire_timeout,
     )
     if final.applied:
         await project_auto(
@@ -544,6 +551,7 @@ async def policy_retry_defer(
     redact: Callable[[str], str] | None,
     project_auto: Any,
     terminal_effect: TerminalEffect | None = None,
+    acquire_timeout: float | None = None,
 ) -> str:
     """Apply one bounded workflow-classifier non-consuming advertised retry."""
     from taskq.workflows._policy import RetryDeferralBudgetExceeded
@@ -561,6 +569,7 @@ async def policy_retry_defer(
         signal_name=signal_name,
         ledger_id=ledger_id,
         ledger_claimed_at=ledger_claimed_at,
+        acquire_timeout=acquire_timeout,
     )
     verdict = verdict_outcome.verdict
     if verdict in ("deferred", "fenced"):
@@ -590,6 +599,7 @@ async def policy_retry_defer(
         error_message=error_message,
         terminal_effect=None if cancelled else terminal_effect,
         terminal_reason="non_consuming_exhausted",
+        acquire_timeout=acquire_timeout,
     )
     if committed_outcome is None:
         return "fenced"
@@ -659,6 +669,7 @@ class DeferOps(_DeferHost):
             backpressure=exc if isinstance(exc, EmitBackpressure) else None,
             source_logical_attempt=source_logical_attempt,
             flow_id=flow_id,
+            acquire_timeout=self._acquire_timeout,
         )
         verdict_text = outcome.verdict
 
@@ -728,6 +739,7 @@ class DeferOps(_DeferHost):
             error_class=error_class,
             error_message=error_message,
             terminal_effect=self._terminal_effect_for(None, row) if exhausted else None,
+            acquire_timeout=self._acquire_timeout,
         )
         outcome = committed_outcome or "fenced"
         if outcome == "cancelled":

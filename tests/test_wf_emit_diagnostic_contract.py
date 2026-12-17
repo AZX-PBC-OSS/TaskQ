@@ -306,6 +306,7 @@ class TestParkLedgerCorruptionIsTyped:
         runner.pool = module_pg_pool  # type: ignore[attr-defined]  # Why: the park door's own dependencies; the control's subject is the verdict raise, not the host graph.
         runner.wsql = wsql  # type: ignore[attr-defined]  # Why: ditto — the statement bundle.
         runner._worker_id = claim.worker_id  # type: ignore[attr-defined]  # Why: the park's fence binds the claim's worker id.
+        runner._acquire_timeout = 5.0  # type: ignore[attr-defined]  # Why: the mixin host's finite checkout bound.
         with pytest.raises(EmitCapacityCorruptionError) as exc_info:
             await runner._defer_step(  # type: ignore[attr-defined]  # Why: the control/cancel door under test — the same private-drive shape the shipped cancel-fenced park control uses.
                 flow_id,

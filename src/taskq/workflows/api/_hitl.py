@@ -53,6 +53,7 @@ from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.exceptions import ReservedTimerNamespaceError
 from taskq.obs import get_logger
 from taskq.workflows._capture import redact_hold_context
+from taskq.workflows._machinery import machinery_statement, machinery_transaction
 from taskq.workflows._types import duration_seconds, validate_map_index_identity
 from taskq.workflows.api._ctx_wait import HoldMintFencedError
 from taskq.workflows.api._runner_errors import WorkflowRunError
@@ -656,6 +657,7 @@ async def register_hold(
     expires_at: datetime | None = None,
     map_index: int | None = None,
     claim_epoch: int,
+    operation: str = "hold register",
 ) -> JobId:
     """Register one hold: a NEW epoch mints a NEW row (multi-hold — the
     same signal name can hold again; the stale-payload dragon dies
@@ -738,7 +740,10 @@ async def register_hold(
     if map_index is not None:
         validate_map_index_identity(map_index)
     hold_id = JobId(new_uuid())
-    deadline = await _deadline_expr(conn, timeout_s, expires_at=expires_at)
+    deadline = await machinery_statement(
+        _deadline_expr(conn, timeout_s, expires_at=expires_at),
+        operation=f"{operation} deadline",
+    )
     # the masked dict is the insert's payload (a mask that broke the JSON shape
     # degrades to the masked text record — the operator still reads a scrubbed
     # row).
@@ -756,7 +761,7 @@ async def register_hold(
             if isinstance(parsed, dict)
             else {"context": dumps_jsonb_str(masked)}
         )
-    async with conn.transaction():
+    async with machinery_transaction(conn, operation=operation):
         # the held representation + the held marker FIRST: the claimable
         # query's exclusion (the worker releases the slot) is the claim-fenced
         # conditional write, so a body whose lease lapsed — or whose node a
@@ -765,12 +770,15 @@ async def register_hold(
         # arbiter collision from masquerading as this claim's fence, and
         # follows the jobs → wf_signals lock order the deliver, resolve,
         # abandon and cancel doors already hold.
-        parked = await conn.fetchval(
-            _render(_HOLD_HOLD_NODE_SQL, schema),
-            node_id,
-            dumps_jsonb_str({"hold": str(hold_id), "held_signal": signal_name}),
-            deadline,
-            claim_epoch,
+        parked = await machinery_statement(
+            conn.fetchval(
+                _render(_HOLD_HOLD_NODE_SQL, schema),
+                node_id,
+                dumps_jsonb_str({"hold": str(hold_id), "held_signal": signal_name}),
+                deadline,
+                claim_epoch,
+            ),
+            operation=f"{operation} park",
         )
         if parked is None:
             # the fenced mint: the row this execution claimed now belongs to
@@ -787,20 +795,23 @@ async def register_hold(
                 claim_epoch=claim_epoch,
             )
             raise HoldMintFencedError(node_id=node_id, claim_epoch=claim_epoch)
-        created_at = await conn.fetchval(
-            _render(_HOLD_INSERT_SQL, schema),
-            hold_id,
-            workflow_id,
-            node_key,
-            signal_name,
-            hold_epoch,
-            map_index,
-            call_id,
-            dumps_jsonb_str(
-                payload_doc
-            ),  # the payload arrives at deliver (deliver-no-drop); the context is redacted here
-            dumps_jsonb_str(payload_schema) if payload_schema else None,
-            deadline,
+        created_at = await machinery_statement(
+            conn.fetchval(
+                _render(_HOLD_INSERT_SQL, schema),
+                hold_id,
+                workflow_id,
+                node_key,
+                signal_name,
+                hold_epoch,
+                map_index,
+                call_id,
+                dumps_jsonb_str(
+                    payload_doc
+                ),  # the payload arrives at deliver (deliver-no-drop); the context is redacted here
+                dumps_jsonb_str(payload_schema) if payload_schema else None,
+                deadline,
+            ),
+            operation=f"{operation} insert",
         )
         # transactional: the NOTIFY rides this tx, so a rolled-back hold-create
         # is silent; the payload carries the schema + the pointer, never the
@@ -812,18 +823,21 @@ async def register_hold(
         # pending surfaces (the listener's backfill, HitlClient.list) split on
         # the same prefix.
         if not starts_with_timer(signal_name):
-            await _broadcast(
-                conn,
-                HOLD_CREATED_CHANNEL,
-                {
-                    "schema": schema,
-                    "flow_id": str(workflow_id),
-                    "run_id": str(workflow_id),
-                    "hold_id": str(hold_id),
-                    "signal": signal_name,
-                    "node_key": node_key,
-                    "created_at": created_at.isoformat(),
-                },
+            await machinery_statement(
+                _broadcast(
+                    conn,
+                    HOLD_CREATED_CHANNEL,
+                    {
+                        "schema": schema,
+                        "flow_id": str(workflow_id),
+                        "run_id": str(workflow_id),
+                        "hold_id": str(hold_id),
+                        "signal": signal_name,
+                        "node_key": node_key,
+                        "created_at": created_at.isoformat(),
+                    },
+                ),
+                operation=f"{operation} notify",
             )
     return hold_id
 

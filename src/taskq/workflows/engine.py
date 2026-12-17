@@ -1070,6 +1070,7 @@ async def finalize_node(
     terminal_reason: TerminalEffectReason = "retry_exhausted",
     skip_fan_in: bool = False,
     exit_descendants: Sequence[str] = (),
+    acquire_timeout: float | None = None,
 ) -> FinalizeResult:
     """Finalize one workflow node: tx1 then (rowcount-gated) tx2.
 
@@ -1100,7 +1101,11 @@ async def finalize_node(
     *exit_descendants* is the early exit's compiled skip closure. Its rows
     terminalize in the same tx1 as the exited node, so neither a barrier nor
     an ordinary consumer can run in a terminal-to-skip gap; a cancelled or
-    fenced exit writes no skips."""
+    fenced exit writes no skips.
+
+    *acquire_timeout* bounds each of the two pool checkouts (tx1, tx2) and the
+    post-commit terminal delivery, so a saturated pool expires the finalize
+    instead of parking a claimed row indefinitely."""
     if outcome == "failed" and isinstance(redact, _Unset):
         raise TypeError(
             "finalize_node(..., outcome='failed') requires an explicit redact= "
@@ -1177,7 +1182,7 @@ async def finalize_node(
         )
 
     async def _tx1() -> _Tx1Outcome:
-        async with pool.acquire() as conn:
+        async with pool.acquire(timeout=acquire_timeout) as conn:
             return await _run_tx1(
                 conn,
                 wsql,
@@ -1222,7 +1227,7 @@ async def finalize_node(
         attempt_targets: list[dict[str, Any]] = []
         attempt_settles: list[BarrierSettle] = []
         attempt_terminal_hooks: list[JobId] = []
-        async with pool.acquire() as conn:
+        async with pool.acquire(timeout=acquire_timeout) as conn:
             result = await _run_tx2(
                 conn,
                 wsql,
@@ -1258,7 +1263,7 @@ async def finalize_node(
         # strictly post-commit and best-effort; the leader remains its backstop.
         from taskq.workflows._effects import deliver_settled_terminal_intents
 
-        await deliver_settled_terminal_intents(pool, wsql)
+        await deliver_settled_terminal_intents(pool, wsql, timeout=acquire_timeout)
     if settles:
         # Publish settlement counters/logs strictly after tx2 commits.
         from taskq.workflows._barrier import record_chain_barrier_settlements
@@ -1275,7 +1280,12 @@ async def finalize_node(
             _notify_cancel_targets,  # pyright: ignore[reportPrivateUsage]  # Why: one transport owner for every cancel seat — the helper stays in the module whose transport pins cover it.
         )
 
-        await _notify_cancel_targets(schema=wsql.schema, pool=pool, targets=notify_targets)
+        await _notify_cancel_targets(
+            schema=wsql.schema,
+            pool=pool,
+            targets=notify_targets,
+            acquire_timeout=acquire_timeout,
+        )
     return FinalizeResult(
         applied=True,
         attempt=attempt,

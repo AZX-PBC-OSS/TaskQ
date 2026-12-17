@@ -83,7 +83,14 @@ def is_infra_fault(exc: BaseException) -> bool:
     ``ConnectionError`` exhausts the loop as the body failure it is (the
     body cannot forge an infra fault; the STRANDED-FLOW wedge — 20
     crashed rows, a ``running`` flow forever — is the rejected variant,
-    kept red by the attack probe)."""
+    covered by the body-failure control tests). ``TimeoutError`` is here for the same
+    reason: at a machinery boundary it can only be a bounded checkout or
+    statement that ran out of time. Either can expire while the body is running,
+    and both reach this boundary as the machinery's own
+    :class:`taskq.workflows._machinery.MachineryTimeoutError` marker: the body
+    boundaries re-raise that marker unclassified rather than reading the class
+    of an exception the body raised, so a body's own ``TimeoutError`` never
+    reaches this classifier and a body cannot forge a reclaim."""
     import asyncpg as _asyncpg
 
     infra: tuple[type[BaseException], ...] = (
@@ -92,6 +99,7 @@ def is_infra_fault(exc: BaseException) -> bool:
         _asyncpg.exceptions.AdminShutdownError,
         _asyncpg.exceptions.CannotConnectNowError,
         ConnectionError,
+        TimeoutError,
     )
     return isinstance(exc, infra)
 
@@ -285,6 +293,8 @@ class _LadderHost(Protocol):
     # Host-side gate for bounded-run emit-capacity probes and post-COMMIT
     # drain triggering.
     _emit_capacity: bool
+    #: The runner's pool-checkout bound (its own settlement deadline).
+    _acquire_timeout: float
 
     async def _drain_created_intent(self, flow_id: JobId, intent_created: bool) -> None: ...
 
@@ -471,6 +481,7 @@ class LadderOps(_LadderHost):
                     flow_id,
                     row["step_key"],
                     row["map_index"],
+                    acquire_timeout=self._acquire_timeout,
                 )
             )
         override = (
@@ -510,6 +521,7 @@ class LadderOps(_LadderHost):
                 redact=self._redact_hook(),
                 project_auto=self._project_auto,
                 terminal_effect=self._terminal_effect_for(node, row),
+                acquire_timeout=self._acquire_timeout,
             )
             return (
                 "deferred"
@@ -538,7 +550,7 @@ class LadderOps(_LadderHost):
         # attempt; a stale row cannot report a retry it did not write.
         cancel_fenced_class: str | None = None
         if not deterministic:
-            async with self.pool.acquire() as conn, conn.transaction():
+            async with self.pool.acquire(timeout=self._acquire_timeout) as conn, conn.transaction():
                 disposition = await repend_attempt(
                     conn,
                     self.wsql,
@@ -630,6 +642,7 @@ class LadderOps(_LadderHost):
             terminal_reason=(
                 "non_retryable" if retry_kind == "non_retryable" else "retry_exhausted"
             ),
+            acquire_timeout=self._acquire_timeout,
         )
         await self._drain_created_intent(flow_id, final.intent_created)
         if final.applied:
@@ -719,6 +732,7 @@ class LadderOps(_LadderHost):
                 flow_id,
                 row["step_key"],
                 row["map_index"],
+                acquire_timeout=self._acquire_timeout,
             )
         )
         # Deadline enforcement stays outside the author classifier. Its policy
@@ -729,7 +743,7 @@ class LadderOps(_LadderHost):
             else 0.05 * (2**failed_count)
         )
         exhausted = retry_kind == "non_retryable" or failed_count + 1 >= max_attempts
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn, conn.transaction():
             rec = await conn.fetchrow(
                 render_sql(NODE_DEADLINE_REPEND_SQL, self.schema),
                 row["id"],
@@ -817,6 +831,7 @@ class LadderOps(_LadderHost):
                     "cancelled while past its start_to_close "
                     "(the operator's cancel outranks the deadline)"
                 ),
+                acquire_timeout=self._acquire_timeout,
             )
             logger.info(
                 "node.deadline-cancelled" if committed == "cancelled" else "node.deadline-fenced",
@@ -852,6 +867,7 @@ class LadderOps(_LadderHost):
                 emit_capacity=self._emit_capacity,
                 terminal_effect=self._terminal_effect_for(node, row),
                 terminal_reason="deadline",
+                acquire_timeout=self._acquire_timeout,
             )
             await self._drain_created_intent(flow_id, final.intent_created)
             committed_cancel = final.applied and final.outcome == "cancelled"
@@ -916,7 +932,7 @@ class LadderOps(_LadderHost):
         One fault, one semantics: the identical fault at either
         finalize face takes the identical seat — never a second patched
         boundary."""
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn, conn.transaction():
             await repend_attempt(
                 conn,
                 self.wsql,

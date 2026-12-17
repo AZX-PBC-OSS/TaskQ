@@ -29,6 +29,7 @@ from taskq.exceptions import RetryAfter, Snooze
 from taskq.obs import get_logger, safe_str
 from taskq.workflows._capture import redact_capture
 from taskq.workflows._emit import EmitBackpressure
+from taskq.workflows._machinery import MachineryTimeoutError, recorded_fault
 from taskq.workflows._progress import MESSAGE_TERMINAL_MAX, ProgressEmitter
 from taskq.workflows._types import FinalizeResult
 from taskq.workflows.api._attempt import AttemptClaim, repend_attempt
@@ -223,6 +224,7 @@ class LoopOps(_LoopHost):
             ledger_claimed_at=ledger_claimed_at,
             iteration_rest=iteration_rest,
             flow_id=flow_id,
+            acquire_timeout=self._acquire_timeout,
         )
         verdict_text = outcome.verdict
 
@@ -271,6 +273,7 @@ class LoopOps(_LoopHost):
                 outcome="cancelled",
                 error_class=WORKFLOW_CANCELLED_CLASS,
                 error_message="cancelled while deferring (the operator's cancel outranks the deferral)",
+                acquire_timeout=self._acquire_timeout,
             )
             outcome = committed or "fenced"
             logger.info(
@@ -411,7 +414,7 @@ class LoopOps(_LoopHost):
                     flow_id,
                     row,
                     attempt,
-                    exc,
+                    recorded_fault(exc),
                     claim_epoch=claim_epoch,
                     ledger_id=ledger_id,
                     ledger_claimed_at=ledger_claimed_at,
@@ -458,7 +461,7 @@ class LoopOps(_LoopHost):
         )
         from taskq.workflows.ledger import claim_step_ledger, memoized_step_result
 
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             state = await conn.fetchrow(
                 render_loop_sql(LOOP_NODE_STATE_SQL, self.schema), row["id"]
             )
@@ -490,7 +493,7 @@ class LoopOps(_LoopHost):
                 "carry": initial_carry,
                 "max_iterations": spec.max_iterations,
             }
-            async with self.pool.acquire() as conn:
+            async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
                 await conn.execute(
                     render_loop_sql(LOOP_INIT_SQL, self.schema),
                     row["id"],
@@ -506,7 +509,7 @@ class LoopOps(_LoopHost):
         if "iteration" not in meta and spec.budget_s is not None:
             remaining = int(spec.budget_s * 1000)
         elif state["budget_deadline"] is not None:
-            async with self.pool.acquire() as conn:
+            async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
                 remaining = await conn.fetchval(
                     render_loop_sql(LOOP_REMAINING_SQL, self.schema), row["id"]
                 )
@@ -585,7 +588,7 @@ class LoopOps(_LoopHost):
             # idempotency ledger per-iteration — the ledger's contract
             # unchanged); the memo: a terminal iteration replays (the
             # crash recovery reads the row — never a re-run body).
-            async with self.pool.acquire() as memo_conn:
+            async with self.pool.acquire(timeout=self._acquire_timeout) as memo_conn:
                 memo = await memoized_step_result(
                     memo_conn,
                     self.wsql,
@@ -641,7 +644,7 @@ class LoopOps(_LoopHost):
                     redact=None,
                 )
             else:
-                async with self.pool.acquire() as conn:
+                async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
                     iteration_claim = await claim_step_ledger(
                         conn,
                         self.wsql,
@@ -681,6 +684,7 @@ class LoopOps(_LoopHost):
                     claim_epoch=claim_epoch,
                     loop_iteration=iteration,
                     cancel_state=cancel_state,
+                    acquire_timeout=self._acquire_timeout,
                 )
                 # the carry's typed contract, at the one point a carry reaches
                 # a body: re-hydrated through the declared type's validator —
@@ -726,7 +730,7 @@ class LoopOps(_LoopHost):
                         claim_epoch=fenced.claim_epoch,
                         iteration=iteration,
                     )
-                    async with self.pool.acquire() as conn:
+                    async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
                         if ledger_id is not None:
                             await conn.execute(
                                 self.wsql.ledger_fence_by_id,
@@ -792,7 +796,19 @@ class LoopOps(_LoopHost):
                         ),
                     )
                     return verdict if verdict != "deferred" else None
+                except MachineryTimeoutError:
+                    # The iteration's body awaited a machinery checkout or
+                    # statement that expired (a substep claim, a wait, a spawn,
+                    # an emit page). The loop's exhaustion face is for the
+                    # AUTHOR's failures; a saturated pool or a stalled database
+                    # must reclaim instead of terminalizing the run as if the
+                    # body had broken. It escapes to the driver's machinery
+                    # boundary, which reclaims with the ladder unburned.
+                    raise
                 except Exception as exc:
+                    machinery_timeout = find_embedded_exception(exc, (MachineryTimeoutError,))
+                    if machinery_timeout is not None:
+                        raise machinery_timeout from machinery_timeout.__cause__
                     # every exception crossing it is a body failure — the
                     # loop's typed failure (the named class, the flow
                     # terminalized in the same tx). The escape-point contract:
@@ -899,7 +915,7 @@ class LoopOps(_LoopHost):
             # write . the claim identity's fence rides the statement: a zombie
             # driver's advance — its claim lapsed, the loop reclaimed — is
             # refused, its stale payload never moves the counter backward.
-            async with self.pool.acquire() as conn:
+            async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
                 advanced = await conn.fetchval(
                     render_loop_sql(LOOP_ADVANCE_SQL, self.schema),
                     row["id"],
@@ -1066,7 +1082,7 @@ class LoopOps(_LoopHost):
                 "iteration terminal requires the exact claim (id + instant) the "
                 "driver's own claim returned"
             )
-        async with self.pool.acquire() as conn:
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             await conn.execute(
                 self.wsql.ledger_terminal_by_id,
                 iteration_claim.ledger_id,
@@ -1091,14 +1107,18 @@ class LoopOps(_LoopHost):
         ledger_claimed_at: Any = None,
     ) -> None:
         """The MACHINERY reclaim (the smuggle contract's other half): an infra
-        fault raised by the DRIVER'S own statements — never by the body
-        — records 'crashed' and re-pends without burning the ladder
-        (the vanilla lease machinery re-claims from the ledger). The
-        escape-point contract's beneficiary: the body cannot reach this
-        arm (its exceptions exhaust the loop as the body failure they
-        are), so reclaim stays UNBOUNDED-BY-the-BODY — a poison body
-        cannot wedge the flow through the classifier."""
-        async with self.pool.acquire() as conn, conn.transaction():
+        fault raised by the DRIVER'S own statements records 'crashed' and
+        re-pends without burning the ladder (the vanilla lease machinery
+        re-claims from the ledger). The escape-point contract's beneficiary: a
+        body that raises ConnectionError still exhausts the loop as the body
+        failure it is, so reclaim stays unbounded by the body: a poison body
+        cannot wedge the flow through the classifier. The one body-adjacent
+        arrival is a :class:`MachineryTimeoutError`, raised by the machinery's
+        own checkout or statement while the iteration body awaits a context
+        helper: that is the machinery's fault, and the body cannot forge it
+        (the marker is not reachable from authoring code; a body's own
+        TimeoutError exhausts)."""
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn, conn.transaction():
             await repend_attempt(
                 conn,
                 self.wsql,
@@ -1215,7 +1235,7 @@ class LoopOps(_LoopHost):
             flow_id=str(flow_id),
             step_key=str(row["step_key"]),
         )[:MESSAGE_TERMINAL_MAX]
-        async with self.pool.acquire() as conn, conn.transaction():
+        async with self.pool.acquire(timeout=self._acquire_timeout) as conn, conn.transaction():
             # THE ROOT-FIRST SNAPSHOT: take the run root's arbitration lock
             # before the exhaust statement, so any child a concurrent fork
             # committed while this transaction waited is visible to the
@@ -1319,12 +1339,19 @@ class LoopOps(_LoopHost):
         if terminal_intent_created:
             from taskq.workflows._effects import deliver_settled_terminal_intents
 
-            await deliver_settled_terminal_intents(self.pool, self.wsql)
+            await deliver_settled_terminal_intents(
+                self.pool, self.wsql, timeout=self._acquire_timeout
+            )
         if not cancelled_run and notify_targets:
             # STRICTLY POST-COMMIT: the siblings this exhaustion marked
             # cooperatively are still running; the knock tells their workers the
             # mark landed (the heartbeat cancel poll is the durable backstop).
-            await _notify_cancel_targets(schema=self.schema, pool=self.pool, targets=notify_targets)
+            await _notify_cancel_targets(
+                schema=self.schema,
+                pool=self.pool,
+                targets=notify_targets,
+                acquire_timeout=self._acquire_timeout,
+            )
         if cancelled_run:
             # The cancelled run's terminal, through the engine's own door: the
             # step ledger, the attempt record, the state_change event, the

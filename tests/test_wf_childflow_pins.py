@@ -20,13 +20,16 @@ not on the context); the capture rides
 from __future__ import annotations
 
 import json
-from typing import Any
+from datetime import timedelta
+from typing import Any, cast
 
 import asyncpg
 import pytest
-from pydantic import BaseModel
+from asyncpg.transaction import Transaction
+from pydantic import BaseModel, model_validator
 
 from taskq.backend._protocol import JobId
+from taskq.ratelimit.refs import KeyedReservationRef
 from taskq.workflows import (
     ChildCancelled,
     ChildFailed,
@@ -41,7 +44,9 @@ from taskq.workflows import (
     build,
     step,
 )
+from taskq.workflows.api import _runner as flow_runner_module
 from taskq.workflows.engine import render_workflow_sql
+from tests._wf_fixtures import OneShotCheckoutTimeoutPool, StatementRecordingPool
 
 # ── the app pairs: every test builds its own (the D1 registry is
 # global — the workflow names are UNIQUE per test... and one name per
@@ -270,6 +275,282 @@ class TestSpawnJoinHappyPath:
         # never the parent's.
         probe = await _node_row(wf_conn, wf_schema, child_flow_id, "probe")
         assert probe["status"] == "succeeded"
+
+
+class TestSpawnCheckoutBound:
+    async def test_spawn_and_join_inherit_the_parent_runners_checkout_bound(
+        self, wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
+    ) -> None:
+        """The nested runner that creates the child and the join's own reads
+        use the parent attempt's configured bound, not the runner default."""
+        _child_app("childflow_child_checkout_bound").get("childflow_child_checkout_bound")
+        parent_app = _parent_app(
+            "childflow_child_checkout_bound", name="childflow_parent_checkout_bound"
+        )
+        recording = StatementRecordingPool(wf_pool)
+        runner = FlowRunner(
+            parent_app.get("childflow_parent_checkout_bound"),
+            cast("asyncpg.Pool", recording),
+            wf_schema,
+            acquire_timeout=2.75,
+        )
+        flow_id = (await runner.create_flow()).flow_id
+
+        await _spawn_and_hold(runner, flow_id)
+
+        parent_node = await _node_row(wf_conn, wf_schema, flow_id, "spawn_join")
+        assert parent_node["status"] == "pending"
+        _child_flow_id(parent_node)
+        assert recording.timeouts, "the spawn and join made no pool checkouts"
+        assert set(recording.timeouts) == {2.75}, (
+            "a child-create or join checkout left the parent runner's bound: "
+            f"{sorted({str(value) for value in recording.timeouts})}"
+        )
+
+    async def test_a_child_create_checkout_timeout_reclaims_the_parent_attempt(
+        self,
+        wf_pool: asyncpg.Pool,
+        wf_schema: str,
+        wf_conn: asyncpg.Connection,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """The nested create is spawn machinery, not author code: an expired
+        child-create checkout reclaims the parent without spending its ladder."""
+        child_name = "childflow_child_create_timeout"
+        _child_app(child_name).get(child_name)
+        parent_app = _parent_app(child_name, name="childflow_parent_create_timeout")
+        pool = OneShotCheckoutTimeoutPool(wf_pool)
+        runner = FlowRunner(
+            parent_app.get("childflow_parent_create_timeout"),
+            cast("asyncpg.Pool", pool),
+            wf_schema,
+            acquire_timeout=2.75,
+        )
+        flow_id = (await runner.create_flow()).flow_id
+        original_create = FlowRunner.create_flow
+
+        async def expire_child_create(self: FlowRunner, *args: Any, **kwargs: Any) -> Any:
+            if self.compiled.name == child_name:
+                pool.expire_next_bounded_checkout()
+            return await original_create(self, *args, **kwargs)
+
+        monkeypatch.setattr(FlowRunner, "create_flow", expire_child_create)
+        with pytest.raises(TimeoutError):
+            await _spawn_and_hold(runner, flow_id)
+
+        assert pool.expired == [2.75]
+        ledger = await wf_conn.fetch(
+            f'SELECT status, error_class FROM "{wf_schema}".wf_step_ledger '
+            "WHERE flow_id = $1 AND step_key = 'spawn_join' ORDER BY attempt",
+            flow_id,
+        )
+        assert [dict(row) for row in ledger] == [
+            {"status": "crashed", "error_class": "TimeoutError"}
+        ]
+        parent_node = await wf_conn.fetchrow(
+            f'SELECT status, attempt FROM "{wf_schema}".jobs '
+            "WHERE step_key = 'spawn_join' AND (metadata->>'flow_id')::uuid = $1",
+            flow_id,
+        )
+        assert parent_node is not None
+        assert parent_node["status"] == "scheduled"
+        assert parent_node["attempt"] == 1
+
+    @pytest.mark.parametrize("failure_site", ["root_insert", "commit"])
+    async def test_a_child_create_statement_timeout_reclaims_the_parent_attempt(
+        self,
+        wf_pool: asyncpg.Pool,
+        wf_schema: str,
+        wf_conn: asyncpg.Connection,
+        monkeypatch: pytest.MonkeyPatch,
+        failure_site: str,
+    ) -> None:
+        """The create's own writes are machinery: a statement that expires
+        inside the child create reclaims the parent rather than charging the
+        author's body for a stalled database."""
+        child_name = f"childflow_child_create_statement_{failure_site}"
+        parent_name = f"childflow_parent_create_statement_{failure_site}"
+        _child_app(child_name).get(child_name)
+        parent_app = _parent_app(child_name, name=parent_name)
+        runner = FlowRunner(parent_app.get(parent_name), wf_pool, wf_schema)
+        flow_id = (await runner.create_flow()).flow_id
+        original_insert = flow_runner_module.insert_flow_run
+        expired: list[str] = []
+
+        async def expire_root_insert(*args: Any, **kwargs: Any) -> Any:
+            entry = kwargs["entry"]
+            if failure_site == "root_insert" and entry.name == child_name and not expired:
+                expired.append(entry.name)
+                raise TimeoutError("the create's root insert expired")
+            return await original_insert(*args, **kwargs)
+
+        monkeypatch.setattr(flow_runner_module, "insert_flow_run", expire_root_insert)
+        if failure_site == "commit":
+            original_create = FlowRunner.create_flow
+            original_exit = Transaction.__aexit__
+            in_child_create = False
+
+            async def track_child_create(self: FlowRunner, *args: Any, **kwargs: Any) -> Any:
+                nonlocal in_child_create
+                if self.compiled.name != child_name:
+                    return await original_create(self, *args, **kwargs)
+                in_child_create = True
+                try:
+                    return await original_create(self, *args, **kwargs)
+                finally:
+                    in_child_create = False
+
+            async def expire_child_commit(
+                transaction: Transaction, extype: Any, exc: Any, tb: Any
+            ) -> Any:
+                if in_child_create and extype is None and not expired:
+                    expired.append("commit")
+                    raise TimeoutError("the create's commit expired")
+                return await original_exit(transaction, extype, exc, tb)
+
+            monkeypatch.setattr(FlowRunner, "create_flow", track_child_create)
+            monkeypatch.setattr(Transaction, "__aexit__", expire_child_commit)
+        with pytest.raises(TimeoutError):
+            await _spawn_and_hold(runner, flow_id)
+
+        assert expired == [child_name if failure_site == "root_insert" else "commit"]
+        ledger = await wf_conn.fetch(
+            f'SELECT status, error_class FROM "{wf_schema}".wf_step_ledger '
+            "WHERE flow_id = $1 AND step_key = 'spawn_join' ORDER BY attempt",
+            flow_id,
+        )
+        assert [dict(row) for row in ledger] == [
+            {"status": "crashed", "error_class": "TimeoutError"}
+        ]
+        parent_node = await wf_conn.fetchrow(
+            f'SELECT status, attempt FROM "{wf_schema}".jobs '
+            "WHERE step_key = 'spawn_join' AND (metadata->>'flow_id')::uuid = $1",
+            flow_id,
+        )
+        assert parent_node is not None
+        assert parent_node["status"] == "scheduled"
+        assert parent_node["attempt"] == 1
+
+    async def test_a_timeout_from_the_childs_keyed_payload_model_burns_the_ladder(
+        self, wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
+    ) -> None:
+        """Child creation validates dictionary input for its keyed reservation.
+        That author model's timeout is not a child-create statement fault."""
+        child_name = "childflow_child_keyed_deadline"
+
+        class DeadlineProbe(BaseModel):
+            doc_id: str
+
+            @model_validator(mode="after")
+            def _deadline(self) -> DeadlineProbe:
+                raise TimeoutError("the author's keyed-payload validation deadline")
+
+        keyed = KeyedReservationRef.typed(
+            DeadlineProbe,
+            base_name="child-input-deadline",
+            key_fn=lambda payload: payload.doc_id,
+            slots=1,
+            lease=timedelta(seconds=30),
+        )
+        child_app = WorkflowApp()
+
+        @child_app.actor(queue="cpu", max_attempts=1)
+        async def probe(ctx: StepContext) -> SubReport:
+            return SubReport(findings=["unreachable"])
+
+        @child_app.workflow(child_name)
+        def child() -> Promise[object]:
+            return build(step(probe, key="probe", reservations=[keyed]))
+
+        child_app.get(child_name)
+
+        async def deadline_body(ctx: StepContext, params: ParentIn) -> ParentOut:
+            await ctx.spawn_flow(
+                child_name,
+                input={"doc_id": params.doc_id},
+                result=SubReport,
+            )
+            raise AssertionError("unreachable: the keyed payload model always times out")
+
+        parent_app = _parent_app(
+            child_name,
+            body=deadline_body,
+            name="childflow_parent_keyed_deadline",
+        )
+        runner = FlowRunner(parent_app.get("childflow_parent_keyed_deadline"), wf_pool, wf_schema)
+        flow_id = (await runner.create_flow()).flow_id
+        outcome = await runner.drive(flow_id, until="terminal", max_ticks=12)
+        assert outcome == "terminal"
+
+        node = await wf_conn.fetchrow(
+            f'SELECT status, error_class FROM "{wf_schema}".jobs '
+            "WHERE step_key = 'spawn_join' AND (metadata->>'flow_id')::uuid = $1",
+            flow_id,
+        )
+        assert node is not None
+        assert (node["status"], node["error_class"]) == ("failed", "TimeoutError"), dict(node)
+        rows = await wf_conn.fetch(
+            f'SELECT status FROM "{wf_schema}".wf_step_ledger WHERE flow_id = $1',
+            flow_id,
+        )
+        statuses = [row["status"] for row in rows]
+        assert statuses.count("failed") == 3, statuses
+        assert "crashed" not in statuses, statuses
+
+    async def test_a_timeout_from_the_parents_result_model_burns_the_ladder(
+        self, wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
+    ) -> None:
+        """The join validates the child's result through the PARENT's declared
+        model while it holds the joined connection, and that model's validator
+        is author code. Its ``TimeoutError`` is the author's failure: the
+        parent's ladder spends its attempts and the node fails, instead of the
+        attempt reclaiming forever on a deterministic validator."""
+        _child_app("childflow_child_result_deadline").get("childflow_child_result_deadline")
+
+        class DeadlineReport(BaseModel):
+            findings: list[str]
+
+            @model_validator(mode="after")
+            def _deadline(self) -> DeadlineReport:
+                raise TimeoutError("the parent's own result-model deadline")
+
+        async def deadline_body(ctx: StepContext, params: ParentIn) -> ParentOut:
+            handle = await ctx.spawn_flow(
+                "childflow_child_result_deadline",
+                input=SubProbe(doc_id=params.doc_id),
+                result=DeadlineReport,
+            )
+            await handle.wait()
+            raise AssertionError(
+                "unreachable: the result model always times out"
+            )  # pragma: no cover
+
+        parent_app = _parent_app(
+            "childflow_child_result_deadline",
+            body=deadline_body,
+            name="childflow_parent_result_deadline",
+        )
+        flow_id, outcome, _runner = await _run_parent_to_terminal(
+            parent_app, wf_pool, wf_schema, "childflow_parent_result_deadline"
+        )
+        assert outcome == "terminal"
+
+        node = await wf_conn.fetchrow(
+            f'SELECT status, error_class FROM "{wf_schema}".jobs '
+            "WHERE step_key = 'spawn_join' AND (metadata->>'flow_id')::uuid = $1",
+            flow_id,
+        )
+        assert node is not None
+        assert (node["status"], node["error_class"]) == ("failed", "TimeoutError"), dict(node)
+        rows = await wf_conn.fetch(
+            f'SELECT status FROM "{wf_schema}".wf_step_ledger WHERE flow_id = $1',
+            flow_id,
+        )
+        statuses = [row["status"] for row in rows]
+        assert statuses.count("failed") == 3, statuses
+        assert "crashed" not in statuses, (
+            f"an author model's TimeoutError was marked as machinery: {statuses}"
+        )
 
 
 class TestSpawnValidationReuse:

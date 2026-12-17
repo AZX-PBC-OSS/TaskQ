@@ -60,13 +60,14 @@ class SpawnHostSentinel:
 
 
 class StubSpawnHost:
-    """All ten ``_SpawnHost`` fields as inert sentinels: a harmless ``self.*``
+    """All eleven ``_SpawnHost`` fields as inert sentinels: a harmless ``self.*``
     read before a spawn refusal costs nothing, and the first real use (a
     method call, a query) raises. The workflow pin suites' one spawn-host
     double — a new ``_SpawnHost`` field lands here once, not in three
     hand-maintained mirrors."""
 
     __slots__ = (
+        "_acquire_timeout",
         "_ledger_id",
         "_loop_iteration",
         "_map_index",
@@ -91,6 +92,7 @@ class StubSpawnHost:
         self._ledger_id = sentinel
         self._loop_iteration = None
         self._map_index = None
+        self._acquire_timeout = None
 
 
 class SingleCheckoutTimeoutPool:
@@ -106,6 +108,50 @@ class SingleCheckoutTimeoutPool:
         if len(self.timeouts) == self._fail_on:
             raise TimeoutError("simulated pool exhaustion")
         return self._inner.acquire(timeout=timeout)
+
+
+class OneShotCheckoutTimeoutPool:
+    """A pass-through pool whose next BOUNDED checkout expires once.
+
+    ``expire_next_bounded_checkout()`` arms it: the next
+    ``acquire(timeout=<finite>)``, which is the runner's own settlement bound,
+    spends its entry raising ``TimeoutError``, exactly what asyncpg raises when
+    no connection arrives inside the caller's bound, and every later checkout
+    delegates to PostgreSQL.
+    A body arms it to model a pool that saturates the instant the attempt's own
+    machinery runs. Unbounded checkouts keep working, so the arm can never be
+    spent by a caller that passes no bound.
+    """
+
+    def __init__(self, inner: asyncpg.Pool) -> None:
+        self._inner = inner
+        self.expired: list[float] = []
+        self._armed = False
+
+    def expire_next_bounded_checkout(self) -> None:
+        self._armed = True
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        if self._armed and timeout is not None:
+            self._armed = False
+            self.expired.append(timeout)
+            return _RefusingCheckout()
+        return self._inner.acquire(timeout=timeout)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _RefusingCheckout:
+    """The asyncpg shape of a refused checkout: ``acquire()`` returns a
+    context manager and the wait for a connection happens on entry
+    (``PoolAcquireContext.__aenter__``), never at the call itself."""
+
+    async def __aenter__(self) -> Any:
+        raise TimeoutError("no pool connection arrived inside the caller's bound")
+
+    async def __aexit__(self, *args: object) -> None:
+        return None
 
 
 def runtime_refusal_builder(fn: Callable[[], object]) -> Callable[[], Promise[object]]:
@@ -787,10 +833,13 @@ class StatementRecordingPool:
         self._pool = pool
         self.scoped_statements: list[tuple[int, str]] = []
         self.statements: list[tuple[str, tuple[object, ...]]] = []
+        #: The checkout bound every acquisition asked for (``None`` = unbounded).
+        self.timeouts: list[float | None] = []
 
     @asynccontextmanager
     async def acquire(self, **kwargs: object) -> AsyncGenerator[Any]:
         recorder = self
+        self.timeouts.append(cast("float | None", kwargs.get("timeout")))
         async with self._pool.acquire(**kwargs) as conn:  # type: ignore[arg-type]  # Why: asyncpg.Pool.acquire's kwargs forwarded verbatim.
             # The public backend PID identifies the physical connection across
             # pool acquisitions; proxy/object identity would not.

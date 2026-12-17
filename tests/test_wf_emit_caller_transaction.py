@@ -854,14 +854,21 @@ async def test_prime_failure_only_refuses_the_conn_owned_page(
 
 
 class _FaultInjectingPoolProxy:
-    """Minimal delegating pool proxy that faults bounded target-probe acquires."""
+    """Minimal delegating pool proxy that faults the target probe's acquires.
+
+    Only the probe's own bound (:data:`emit_mod.POOL_TARGET_ACQUIRE_TIMEOUT_S`)
+    is faulted: the runner bounds every checkout it makes (its create, claim and
+    settlement seats carry the run's settlement bound), so matching on "any
+    bounded acquire" would spend the injected fault on the run's own create
+    instead of the target verification these tests are about.
+    """
 
     def __init__(self, inner: asyncpg.Pool, faults: list[Exception]) -> None:
         self._inner = inner
         self._faults = list(faults)
 
     def acquire(self, *, timeout: float | None = None) -> Any:
-        if timeout is not None and self._faults:
+        if timeout == emit_mod.POOL_TARGET_ACQUIRE_TIMEOUT_S and self._faults:
             exc = self._faults.pop(0)
 
             class _FailingAcquire:

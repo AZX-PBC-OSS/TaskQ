@@ -288,7 +288,12 @@ async def test_the_notify_counter_counts_the_pg_notify_calls_it_declares(
 
     class _Pool:
         @contextlib.asynccontextmanager
-        async def acquire(self) -> AsyncGenerator[_Conn]:
+        async def acquire(
+            self,
+            *,
+            # Why: mirrors asyncpg.Pool.acquire, the seam the notifier checks out through.
+            timeout: float | None = None,  # noqa: ASYNC109
+        ) -> AsyncGenerator[_Conn]:
             yield _Conn()
 
     target = {

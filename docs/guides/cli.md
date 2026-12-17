@@ -357,7 +357,9 @@ taskq flows retry <run_id> <node> --reason "dependency fixed"
 
 `cancel` runs the engine's cancel cascade. `retry` re-opens a failed node and
 its blocked closure. Other terminal node states, cancelled runs, and a
-`__flow__` root need a new run under a new `run_key`.
+`__flow__` root need a new run under a new `run_key`. Both bound each pool
+checkout by `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (5 seconds by default), so a
+saturated or wedged pool fails the command instead of hanging it.
 
 `list`, `status`, and `holds` are read-only and safe against production.
 

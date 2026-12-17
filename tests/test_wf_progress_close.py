@@ -52,7 +52,7 @@ class _BlockedPool:
         self.started = asyncio.Event()
         self.release = asyncio.Event()
 
-    def acquire(self) -> _BlockedAcquire:
+    def acquire(self, *, timeout: float | None = None) -> _BlockedAcquire:
         return _BlockedAcquire(self.started, self.release)
 
 

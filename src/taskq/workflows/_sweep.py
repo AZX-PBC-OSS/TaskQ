@@ -1544,5 +1544,6 @@ async def sweep_loop_budget(
             schema=wsql.schema,
             pool=pool,
             targets=list(notify_targets_by_pair.values()),
+            acquire_timeout=acquire_timeout,
         )
     return exhausted
