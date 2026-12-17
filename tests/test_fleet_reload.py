@@ -23,12 +23,12 @@ import asyncpg
 import pytest
 import structlog
 
-import taskq.worker.deps as worker_deps
 from taskq._ids import new_base62
 from taskq.backend._protocol import JobId
 from taskq.connections import PoolFactory
 from taskq.ratelimit.registry import RateLimitRegistry, queue_concurrency_reservation_name
 from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq.testing.assertions import wait_for_condition
 from taskq.worker.deps import reload_credentials
 from taskq.worker.queue_ops import set_queue_max_concurrent
 from tests._fleet import Fleet, FleetPayload, fleet_actor_config, open_fleet
@@ -51,29 +51,6 @@ def _reloadable_worker_pool(pg_dsn: str) -> PoolFactory:
         return await asyncpg.create_pool(pg_dsn, min_size=1, max_size=4)
 
     return _create
-
-
-async def _await_pool_closed(old_pool: asyncpg.Pool) -> None:
-    """Wait for the reload's background drain to close *old_pool*.
-
-    ``reload_credentials`` closes each retired resource on its own task (the
-    drain is what waits for that pool's admitted claims), so joining the
-    module's drain registry is the deterministic signal instead of a timing
-    assumption about how soon the close will happen. A drain that already
-    finished before this call is gone from the registry by design - the pool
-    answers ``is_closing()`` for that case.
-    """
-    if not old_pool.is_closing():
-        # Why: the drain registry is the only completion signal a caller can await;
-        # the close itself is background by design. Filtered to this test's loop so
-        # another module's lingering drain can never be joined across loops.
-        loop = asyncio.get_running_loop()
-        drains = [
-            task for task in worker_deps._drain_tasks if not task.done() and task.get_loop() is loop
-        ]
-        assert drains, "the reload left the retired pool open with no drain pending"
-        await asyncio.gather(*drains)
-    assert old_pool.is_closing(), "the reload did not close the pool it retired"
 
 
 async def _status_of(fleet: Fleet, job_id: JobId) -> str:
@@ -256,7 +233,11 @@ async def test_a_reserved_job_returns_its_slot_after_the_reload_closes_the_old_p
                 await reload_credentials(pod.deps)
                 # Closed BEFORE the body finishes, so the release below is genuinely a
                 # release against the pool the reload retired.
-                await _await_pool_closed(old_pool)
+                await wait_for_condition(
+                    old_pool.is_closing,
+                    description="the reload's drain closed the retired worker pool",
+                )
+                assert old_pool.is_closing()
                 assert pod.deps.worker_pool is not old_pool, "the reload never rotated the pool"
 
                 allow_finish.set()

@@ -7,6 +7,27 @@ the recent additions.
 
 ## Unreleased
 
+### Live `pg_pool` overrides on rate-limit release and `consume_one_job`
+
+Silent for standard workers and callers that omit `pg_pool` or pass `deps=None`;
+observable for direct callers of `RateLimitRegistry.release_for_actor` or
+`consume_one_job` that pass an explicit `pg_pool` or `worker_pool`.
+
+`RateLimitRegistry.release_for_actor(..., pg_pool=...)` previously ignored a
+caller-supplied `pg_pool`. It now honors a non-`None` `pg_pool` as a live
+override for built-in Postgres reservation and rate-limit handles so in-flight
+releases can run on a replacement pool after credential hot-reload. Passing a
+pool bound to a different schema or an already-closed pool now fails the
+release instead of acting as a no-op; omitting `pg_pool` (or passing `None`)
+keeps the previous fallback to the pool captured at acquisition time.
+
+Direct callers of `consume_one_job(deps=..., worker_pool=...)` now resolve
+`deps.worker_pool` authoritatively whenever `deps` is provided for rate-limit
+acquisition and release as well as post-actor writes, instead of using the
+explicit `worker_pool` argument for rate-limit calls. Distinct caller-supplied
+`redis_client` overrides on rate-limit acquire are still preserved when
+`redis_client_is_worker_owned=False`.
+
 ### Workflow machinery pool checkouts are bounded, and an expired one reclaims
 
 Silent for runs whose database stays reachable; visible when the pool is

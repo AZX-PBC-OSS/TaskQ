@@ -1464,6 +1464,12 @@ async def consume_one_job(
     for the success path and wraps the entire block in
     ``asyncio.shield`` per G8.
 
+    When ``deps`` is provided, it is authoritative for ``worker_pool`` and
+    fan-out ``redis_client``. The explicit ``worker_pool`` and
+    ``redis_client`` arguments act as fallbacks when ``deps is None``, while
+    a distinct caller-supplied ``redis_client`` is still honored on
+    rate-limit acquire when ``redis_client_is_worker_owned`` is ``False``.
+
     Rate-limit / reservation acquire-release wrapping ( through
     ): when ``rate_limit_registry`` is provided and the actor
     declares ``rate_limits`` or ``reservations``,
