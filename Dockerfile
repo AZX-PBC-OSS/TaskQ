@@ -46,7 +46,7 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # ── runtime ─────────────────────────────────────────────────────────────
 # Same trixie distro family as the builder, so the venv's compiled
 # extensions and bytecode land on a matching interpreter and libc.
-FROM python:3.13-slim-trixie AS runtime
+FROM python:3.15-slim-trixie AS runtime
 
 # Non-root, no home writes, no shell needs beyond the image defaults.
 # Apply Debian security updates in the runtime layer so OS-level fixes
