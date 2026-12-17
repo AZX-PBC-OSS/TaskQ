@@ -219,7 +219,7 @@ async def test_pin_3_concurrent_step_claims_one_winner(
         assert all(c.status == "running" for c in claims)
 
 
-# ── Pin 4: run-key-replay (G2's arbiter is the rememberer) ──────────────
+# ── Pin 4: run-key-replay (the run-key arbiter is the rememberer) ───────
 
 
 @pytest.mark.integration
@@ -235,7 +235,7 @@ async def test_pin_4_run_key_replay_one_run(
     one run row; every caller gets the EXISTING run's id. The '202 + a new
     run' variant (the founding incident's rejected shape) reds."""
     flow = FlowStandIn()
-    key = "nightly:2026-10-07T03:00:00Z"  # the cron-slot key (G3)
+    key = "nightly:2026-10-07T03:00:00Z"  # the cron-slot key
 
     # 10 racing inserts, one key — one run row; every caller gets the same id.
     results = await asyncio.gather(

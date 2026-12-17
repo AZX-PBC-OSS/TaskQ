@@ -1,8 +1,6 @@
 # ruff: noqa: S608  # Why: every query's schema identifier comes from the fixture-validated schema name and every value is $-bound; only the f-string interpolation of the schema is flagged.
-"""The §6 drain-ceiling controls (RULING_718_DIFF Ruling 2 + correction
-layer 1's C2) and the census's per-transaction D accounting (Ruling 1 /
-A10), driven against real PostgreSQL on the real
-``wake_emit_backpressure`` primitive.
+"""Drain-ceiling controls and per-transaction drain census accounting, driven
+against real PostgreSQL on the real ``wake_emit_backpressure`` primitive.
 
 The controls carry their own independent instruments — a connection-proxy
 JOURNAL that counts actual transaction entries, admission/root/intent lock
@@ -10,16 +8,15 @@ statement executions, per-transaction notifications, and read-point pairs,
 plus a real LISTEN connection that counts delivered queue wakes. Neither
 instrument reads :data:`taskq.workflows._emit.COUNTERS`; the census's own
 numbers are asserted against them, so a census bump in the wrong place
-(the invocation-level D the correction layer forbids) or a ceiling shape
+(invocation-level counting instead of per-transaction) or a ceiling shape
 that hides its work cannot pass.
 
 Red carriers (each preserved as a named control):
 * exactly 200 fitting waiters, no 201st: the fixed shape completes in ONE
   transaction (D=1, 402 = 2*(200+1) read executions, one admission/root
   /intent lock set, the handled mark committed in that same transaction);
-  the pre-ceiling-fix shape (and the no-final-observation mutant) opens a
-  second transaction — journalled, and, once Ruling 1's per-transaction
-  bump has landed, visible in ``flow_drains`` 2 -> 1.
+  the no-final-observation mutant opens a second transaction — journalled
+  and visible in ``flow_drains`` 2 -> 1.
 * 201 fitting waiters: the ceiling transaction commits exactly 200 wins
   (per-transaction notifications [200, 1]) and leaves the intent pending;
   the second transaction grants exactly one and completes from its fresh
@@ -53,8 +50,7 @@ _DEFERRED_AT = "2026-11-18T09:30:00.123456+00:00"
 
 
 def _park_meta(flow_id: str, *, width: int, bound: int) -> dict[str, Any]:
-    """The exact-park marker metadata (the §2.2 representation's own
-    keys — the same shape the product's park write puts on a row)."""
+    """The exact-park marker metadata matching the product's park write."""
     return {
         "flow_id": flow_id,
         "blocking_reason": "backpressure",
@@ -359,7 +355,7 @@ class TestDrainCeiling:
         assert journal.intent_locks == 1, journal
         assert journal.notifications == 200, journal
         assert journal.notifications_per_tx == [200], journal
-        # D IS PER ENTERED TRANSACTION (A10): the census agrees with the
+        # Drain count is per entered transaction: the census agrees with the
         # independent journal.
         assert snap["flow_drains"] == journal.transactions == 1, (snap, journal)
         assert snap["fitted_grants"] == 200, snap

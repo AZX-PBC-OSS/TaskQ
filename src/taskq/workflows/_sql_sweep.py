@@ -737,7 +737,7 @@ RETURNING id
 PHANTOM_REAP_SQL = """\
 UPDATE {schema}.wf_step_ledger l
 SET status = 'fenced',
-    -- A ctx.substep row (its key starts with its own job id, #743) keeps
+    -- A ctx.substep row (its key starts with its own job id) keeps
     -- its claim instant: the exclusion below reads the OWNING job's lease,
     -- which a substep can outlive (the duplicate refusal's orphan is still
     -- inside fn after its node failed). Its fence is provisional: the
@@ -915,7 +915,7 @@ FROM reaped
 # wedge's own: terminal rows need no fence and running rows are the
 # lease machinery's.
 #
-# The live-hold filter rides the CTE, ahead of the LIMIT (issue #748):
+# The live-hold filter rides the CTE, ahead of the LIMIT:
 # ids are time-ordered, so a batch of older standing holds taking the
 # window would starve every newer dead stamp forever, and the fleet's
 # dispatch fence never claims a stamped row. It is a NOT EXISTS because

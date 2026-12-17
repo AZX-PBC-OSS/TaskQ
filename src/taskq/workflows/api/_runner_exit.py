@@ -440,7 +440,7 @@ async def cancel_workflow_run(
     the crash-safe direction is the law, the receipts the accelerator).
     Running children take the existing two-phase cooperative cancel;
     terminal rows untouched; IDEMPOTENT (cancel twice = one cancel — a
-    terminal root updates nothing). the AUDIT (G4): "who cancelled
+    terminal root updates nothing). Auditability: "who cancelled
     this" is a ROW, not a log line.
 
     ``acquire_timeout`` bounds each pool checkout the cancel and its cascade

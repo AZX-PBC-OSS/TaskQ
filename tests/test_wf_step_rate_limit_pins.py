@@ -191,7 +191,7 @@ def test_step_carries_its_rate_limits(cons2_redlog: RedLog) -> None:
 
 
 def test_route_arms_carry_their_own_rate_limits(cons2_redlog: RedLog) -> None:
-    """The per-arm buckets (R4's placement sibling): the gpu arm's
+    """Per-arm rate-limit buckets: the gpu arm's
     children ride the gpu bucket, the io arm's the io bucket — the ROWS
     name their arm's admission terms."""
     app = WorkflowApp()
@@ -536,7 +536,7 @@ async def test_the_no_registry_fast_path_still_passes_through(
     assert plain.acquired == [] and plain.denied is None
 
 
-# ── the pin flows' bodies (module-level, D1-registered) ──────────────────
+# ── the pin flows' bodies (module-level, registry-registered) ────────────
 
 
 async def _ocr_body(ctx: StepContext, params: Ingest) -> Report:

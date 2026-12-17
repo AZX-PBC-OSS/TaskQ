@@ -1037,7 +1037,7 @@ _SWEEP_3_BODY = """\
 --
 -- THE EXACT-PARK EXCLUSION: a scheduled row carrying the live
 -- EmitBackpressure marker is never the scheduler's to promote — the
--- #718 guard trigger (01.00.42_01) refuses the transition server-side for
+-- park-guard trigger (01.00.42_01) refuses the transition server-side for
 -- old binaries, and this NOT-core leg keeps the new binary from ever
 -- trying. A winning reserved promotion installs the versioned
 -- reservation and removes the marker, so genuinely promoted rows pass.
@@ -1133,17 +1133,13 @@ freed AS (
 SELECT (SELECT count(*) FROM purged) + (SELECT count(*) FROM freed) AS released"""
 
 _SWEEP_RESULT_TTL_GUARD_SQL = """\
-      -- THE WORKFLOW-LIVENESS GUARD (the expiry-eats-children face): a
-      -- child row's result may not expire while its join is UN-FIRED —
-      -- while a joined node in join-wait (pending + deps_pending > 0,
-      -- the join-wait representation) counts this row as a parent. The
-      -- expiry passes the row by; after the join fires, the subtree
-      -- ages together (the retention). The fired row's later claim owns
-      -- the reduce's batch read: a parent whose TTL has since elapsed
-      -- fails detail decoding loudly, never as NULLs/holes or a silent
-      -- partial. Index-backed: the guard's
-      -- probe rides wf_edge_parent_idx + the join-wait partial
-      -- (jobs_wf_join_wait_idx), one bounded probe per candidate row.
+      -- Workflow join-wait retention guard: hold a parent row's result while
+      -- any downstream join still waits on it (status='pending',
+      -- deps_pending > 0, blocking_reason='join'). Once the join fires
+      -- (deps_pending drops to 0), this guard no longer holds the parent
+      -- rows; if a parent result expires before a later claim reads it,
+      -- detail decoding fails loudly rather than returning partial results.
+      -- Index-backed via wf_edge_parent_idx and jobs_wf_join_wait_idx.
       AND NOT EXISTS (
           SELECT 1
           FROM "{schema}".wf_edge e
@@ -1473,7 +1469,7 @@ def _render_event_ttl_sql(schema: str, floor: datetime | None) -> str:
 # the reclaim's INSERT moved the ledger, and the two writers never moved
 # together). The event and the re-pend still fire: the reclaim happened and is
 # audited; what never happened is the execution a crashed attempt row would
-# assert - the exact fabrication issue 458's refund exists to keep out of the
+# assert - the exact fabrication the claim-refund path exists to keep out of the
 # ledger. A row whose attempt never started owes the ledger nothing.
 _RECLAIM_ATTEMPTS_BATCH_SQL = """\
 WITH holder AS (

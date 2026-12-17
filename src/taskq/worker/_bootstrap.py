@@ -527,7 +527,7 @@ def _slot_pool_factory(
     # The slot pool is dialed from the direct DSN (a per-actor transaction
     # cannot survive a transaction-mode pooler), so its floor follows the
     # static-DSN answer; a provider-backed slot pool re-authenticates on
-    # every replacement, so 'auto' keeps its floor at 0 (#1323).
+    # every replacement, so 'auto' keeps its floor at 0.
     slot_floor = resolve_pool_min_size(
         settings.pool_min_size, provider_backed=pg_credential_provider is not None
     )
@@ -3010,7 +3010,7 @@ async def _main(
 
         structlog.contextvars.bind_contextvars(worker_id=str(worker_id))
 
-        # Boot-failure deregistration backstop (the dramatiq #441 shape):
+        # Boot-failure deregistration backstop:
         # from here until the TaskGroup's finally takes over, any raise
         # (an actor-config drift refusal, the queues.max_concurrent
         # missing-column refusal, a queue-cap sync failure, a cron

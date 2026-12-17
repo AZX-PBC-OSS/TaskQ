@@ -1073,7 +1073,7 @@ async def prune_wf_join_fire(
     rows can carry: the root's age subsumes the row clocks); the
     NULL-stamped terminal root is SKIPPED (never doomed) and the
     observation fires the rate-limited ``wf-retention-null-finished-at``
-    tripwire (the conservative shape, R2). ``retention`` is
+    tripwire (the conservative shape). ``retention`` is
     the zero-means-off sentinel (default off — flow history prunes only
     when the operator opts in). The rootless class is
     :func:`prune_wf_join_fire_rootless`'s own pass."""

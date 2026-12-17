@@ -2022,8 +2022,8 @@ class MaintenanceLeader:
                 self._resign_fence = None
             return False
         self._deps.lead(term)
-        # The takeover half of the stale-auto-disable recovery (issue #460's
-        # deploy window): an old leader's unmarked auto-disable can land
+        # The takeover half of stale-auto-disable recovery during a rolling
+        # deploy: an old leader's unmarked auto-disable can land
         # after every new pod has booted, so the boot pass has already run
         # when it appears. The new leader inherits the cron table at this
         # instant and re-applies the boot pass's ownership predicates, the

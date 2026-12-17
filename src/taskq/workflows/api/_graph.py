@@ -583,9 +583,9 @@ class Exit[T]:
 
 @dataclass(frozen=True, slots=True)
 class RouteArm[R]:
-    """one typed route arm: the arm's body + the PER-ARM placement
-    override (R4 — ``processA`` on the gpu queue, ``processB`` on the io
-    queue) + the PER-ARM admission terms
+    """One typed route arm: the arm's body + per-arm placement
+    override (``processA`` on the gpu queue, ``processB`` on the io
+    queue) + per-arm admission terms
     (``rate_limits=[TokenBucket(...)]``; "5 concurrent" is not
     "50/min" under varying latency). The generic ``R`` is the arm body's
     declared return — the route's join promise solves its
@@ -743,8 +743,7 @@ class NodeDecl:
     #: ``jobs.start_to_close`` column (nullable, no default —
     #: migrations/01.00.00_01:85), and the runner's body enforcement reads the
     #: row (the same ``_enforce_start_to_close`` the vanilla consumer runs —
-    #: the #791 conflation fix, the unwind budget, the hostile-finally handling
-    #: inherited). the resolution law per row, first non-``None`` wins: this
+    #: preserving the body-TimeoutError vs deadline split, unwind budget, and hostile-finally handling). the resolution law per row, first non-``None`` wins: this
     #: declaration > the actor handle's (folded in at the wiring when this is
     #: None) > the row's NULL > the worker's ``default_start_to_close`` (the
     #: enforcement-time fallback — the ``_effective_start_to_close`` chain's
@@ -1985,8 +1984,8 @@ def route[S, R](
     union MEMBERS' types to the arm bodies — each element runs ITS type's
     arm as a FRESH job (per-item ledger identity, the fork's child row
     NAMING its arm: ``<source>.item:<module.qualname>``), the children
-    feed the derived ``<source>.join`` (the join-back BY CONSTRUCTION —
-    R2's), and the join packs the arms' returns VERBATIM — the TYPED SUM
+    feed the derived ``<source>.join`` (joined back by construction),
+    and the join packs the arms' returns VERBATIM — the TYPED SUM
     (``Promise[list[R]]``, R solved to the union of the arms' returns).
     VERBATIM means one join element per child, the arm's return as-is:
     an arm returning ``Report`` packs ``list[Report]``; an arm returning
@@ -2011,7 +2010,7 @@ def route[S, R](
     refused at build (``E15-route-totality`` — the duck-shaped hole is
     the exact face the route closes).
 
-    TOTALITY IS the FENCE (R1), at THREE doors: the wiring verb refuses a
+    Totality is enforced at three boundaries: the wiring verb refuses a
     non-total route (missing/unknown members, NAMED) before any row
     exists; the validator's ``E15-route-totality`` re-proves the fence
     from the compiled graph (checker-independently — the compiled graph

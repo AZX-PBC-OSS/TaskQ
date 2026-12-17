@@ -62,8 +62,8 @@ def test_pin_11_redact_before_persist(
 ) -> None:
     """A canary in the fixture payload, the ``redact=fn`` hook configured,
     the node fails → the capture row must contain no canary. The hook
-    composes after the chain (chain → hook, unconditional). the NEGATIVE
-    ARM (TORS-REV-0.16 §G1): the hook never receives the raw canary on its
+    composes after the chain (chain → hook, unconditional). Negative
+    invariant: the hook never receives the raw canary on its
     own input, and an identity hook preserves the chain's masks on the
     persisted capture. The hook's own return value persists, so a hook must
     not reintroduce sensitive text from elsewhere. the RED is a real
@@ -251,7 +251,7 @@ def test_code_version_and_cache_address_exact_digests() -> None:
     assert cache_address(code_version, [rehydrated_model]) == expected_model_cache
 
 
-# ── Pin 16: body-from-definition (D1) ───────────────────────────────────
+# ── Pin 16: body-from-definition ────────────────────────────────────────
 
 
 def test_pin_16_body_from_definition(
@@ -262,7 +262,7 @@ def test_pin_16_body_from_definition(
     definition (the claim-CAS loser runs the defined body, never the
     per-call variant). the RED is a real mutation of the shipped resolver:
     the dispatch's body resolution swapped for a per-call MAP lookup (the
-    D1 hazard) — the loser of the claim CAS runs the WRONG body."""
+    double-dispatch hazard) — the loser of the claim CAS runs the WRONG body."""
     import taskq.workflows.definitions as definitions_module
     from taskq.workflows.definitions import (
         WorkflowDef,
@@ -294,12 +294,12 @@ def test_pin_16_body_from_definition(
     monkeypatch.undo()
     engine_redlog.red(
         "pin16-body-from-definition",
-        "per-call body map (the D1 hazard: the CAS loser runs the wrong body)",
+        "per-call body map (double-dispatch hazard: the CAS loser runs the wrong body)",
         {"loser_body": "MUTATED", "shipped": "the registered definition's body"},
     )
     assert loser_mutated is mutated_body, (
         "the per-call-map mutation must hand the dispatch the WRONG body — "
-        "the red comparator is broken (D1's registry resolution is load-bearing)"
+        "the red comparator is broken (registry resolution is load-bearing)"
     )
 
 

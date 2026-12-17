@@ -446,7 +446,7 @@ def join_parent_failed_required_predicate(parent_alias: str, edge_alias: str) ->
 # the admin page's status panel and the wf-progress gauge share the same
 # read (the query-count pin). The flow root row itself (step_key='__flow__')
 # is the run's linearization point, read beside the nodes (its status is
-# the reported status the G7 always-on assertion reconstructs against),
+# the reported status the always-on status-truth assertion reconstructs against),
 # never counted among them — the WHERE names that (the root's own status
 # is not a node's status, and counting it manufactured a phantom one).
 # The two exact clauses (step_key <> '__flow__' + the flow link present)

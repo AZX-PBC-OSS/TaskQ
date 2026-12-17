@@ -36,7 +36,7 @@ REAL crash recovery is the reclaim of a ``running`` row whose holder
 died WITH budget remaining — that row re-pends and never carries the
 crash terminal, so ``crashed`` is never the reclaim's input (the old
 row-1 comment claimed it was, and the wedge was the proof: a
-{succeeded, crashed} run derived ``running`` forever — G7 green on a
+{succeeded, crashed} run derived ``running`` forever — status truth green on a
 dead run, retention holding the corpse forever, because no sweep arm
 touches a crashed row and the derivation refused to terminalize it).
 The asymmetry doctrine: a wedge (the flow never terminal) is the state
@@ -170,7 +170,7 @@ def derive_workflow_status(nodes: tuple[NodeView, ...]) -> WorkflowStatus:
     #    ``running`` forever.
     if any(n.status == "running" for n in nodes) or any(n.cancel_in_flight for n in nodes):
         return "running"
-    # 2. the absorbed failures come first (B2): an absorbed failure derives
+    # 2. Absorbed failures come first: an absorbed failure derives
     #    through its parent's outcome — the failed row below reads only
     #    non-absorbed failures (counts_failed).
     if any(n.counts_failed for n in nodes):
@@ -209,7 +209,7 @@ def derive_workflow_status(nodes: tuple[NodeView, ...]) -> WorkflowStatus:
 #   * the never-granted read re-draws the terminal CLASS for the
 #     cancelled/crashed/abandoned rows (their terminal fact rides the
 #     row itself; the append keeps the existing behavior).
-# This is what makes the G7 always-on assertion lawful in every workflow
+# This is what makes the always-on status-truth assertion lawful in every workflow
 # integration test (the reconstruction helper the fixture calls; the docs
 # state the rule).
 

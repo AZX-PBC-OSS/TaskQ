@@ -230,7 +230,7 @@ _HELD_APP_STATE: dict[str, Any] = {}
 
 @pytest.fixture
 async def held_app(module_pg_pool: Any, module_pg_schema: ModulePgSchema) -> Any:
-    """The D1 registry registers the workflow once per process (a second
+    """The workflow registry registers each workflow once per process (a second
     registration is the refused shadow) — the app lives in module state;
     each test seeds its own flow from the same runner."""
     schema = module_pg_schema.schema_name
@@ -768,15 +768,11 @@ async def test_the_finalize_fence_writes_the_ledger_by_claim_identity(
     map_index, attempt, claim_epoch, status='running')`` with the epoch
     bound from the claim view and the row's ``updated_at`` threaded as
     ``ledger_claimed_at`` — exactly what ``claim_step_ledger`` RETURNs
-    and every production caller threads to the finalize. The pre-#718
-    seed omitted the epoch (it matched only because
-    ``seed_running_node`` stamps epoch 0 and the column defaults to 0)
-    and threaded no instant (main's fence tolerated a NULL instant; the
-    #718 re-keying made the guard strict — a NULL instant is the DESIGNED
-    stale refusal).
+    and every production caller threads to the finalize. A NULL claim
+    instant is refused as stale by the strict ledger fence.
 
-    The by-attempt fence leg of the pre-#718 probe is gone with the #718
-    ledger re-keying (the epoch arbiter can carry several rows per
+    The old by-attempt fence fallback was removed when the ledger was
+    re-keyed by claim epoch (the epoch arbiter can carry several rows per
     (flow, step, attempt), and an update keyed on those four alone
     rewrote the parked attempt's 'awaited' history beside the current
     row) — there is no four-expression fallback in current production,
@@ -920,7 +916,7 @@ async def test_the_finalize_fence_writes_the_ledger_by_claim_identity(
     # id would leave the claim's history row 'running' beside the
     # terminal node — the split state the ledger-terminal-atomic rule
     # forbids — and no by-attempt fallback may key a write it cannot pin
-    # to its own claim row (the #718 re-keying deleted the fallback).
+    # to its own claim row (epoch-keyed ledger rows have no fallback).
     # Every production caller threads its claim's RETURNING id; the
     # refusal is the identity-less caller's shape only. ──
     node2 = await seed_running_node(clean_pg_conn, schema, flow_id, step_key="fenced2")

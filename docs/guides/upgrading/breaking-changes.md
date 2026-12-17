@@ -15,7 +15,9 @@ Breaking for code that reads `TaskQSettings.example_host`,
 Neither setting was ever consumed by the library, the worker, or the admin UI:
 the example trigger app's bind address and port come directly from its uvicorn
 command (`uvicorn examples.app:app --host 0.0.0.0 --port 8000`), so these were
-dead configuration surface. Remove `TASKQ_EXAMPLE_HOST` and `TASKQ_EXAMPLE_PORT`
+dead configuration surface. Leftover `TASKQ_EXAMPLE_HOST` and
+`TASKQ_EXAMPLE_PORT` environment variables are ignored by `TaskQSettings` and
+`WorkerSettings` and flagged by `taskq doctor` as unknown settings. Remove them
 from deployment configuration and pass the bind address and port straight to
 the uvicorn command (the compose stack's `app` service already does); nothing
 else changes.

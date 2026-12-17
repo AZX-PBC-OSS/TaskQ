@@ -580,9 +580,8 @@ async def test_edge_join_scale_curve_across_the_bound(
         await _drop_flow(wf_conn, wf_schema, flow_id)
 
     # cost(n) ≈ base + marginal x n — the marginal derived from the two
-    # endpoint points; the middle point's residual is the record (P1's
-    # 1000-point was the outlier; this run's outlier is named, not averaged
-    # away).
+    # endpoint points; the middle point's residual is recorded directly
+    # rather than averaged away.
     (n1, _d1, ms1), (n2, _d2, ms2), (n3, _d3, ms3) = points
     marginal_us_per_edge = (ms3 - ms1) / ((n3 - n1) * 1e-3) if n3 > n1 else 0.0
     base_ms = ms1 - marginal_us_per_edge * n1 / 1e3

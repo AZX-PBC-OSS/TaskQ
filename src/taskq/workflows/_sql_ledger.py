@@ -176,9 +176,9 @@ LIMIT 1
 """
 
 
-# The ctx.substep memo read (#743): the latest TERMINAL row of THIS job under
+# The ctx.substep memo read: the latest TERMINAL row of THIS job under
 # its scoped key ``<job id>[.iter<n>]/<name>`` ($2[1]) or, for a run in flight
-# across the upgrade, the pre-#743 bare name ($2[2], when present). The
+# across the upgrade, the legacy bare name ($2[2], when present). The
 # job_id leg keeps the bare leg from adopting another node's row (it is
 # redundant for the scoped key, which embeds the job). $5 is the loop
 # iteration's claim key ``<loop>.iter<n>`` inside a loop body (NULL
@@ -233,7 +233,7 @@ SET status = $2,
 WHERE id = $1
   AND (status IN ('running', 'awaited', 'crashed')
        -- Two exact-claim exceptions may convert a fence. The phantom reap's
-       -- provisional fence on a ctx.substep row (#743) keeps that row's claim
+       -- provisional fence on a ctx.substep row keeps that row's claim
        -- instant, so the call whose fn outlived its node still records its
        -- outcome. A cancelled terminal may also convert a phantom-fenced
        -- node/loop row: the leader's reap can run just before its cancelled-

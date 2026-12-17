@@ -94,13 +94,16 @@ async def _spawn(
     tag: str,
     *,
     pause_second_chunk: bool,
+    extra_env: dict[str, str] | None = None,
 ) -> Any:
     from tests.system_e2e._harness import spawn_joined_worker
 
-    extra_env: dict[str, str] = {"TASKQ_QUEUES": _QUEUES, "TASKQ_MAX_CONCURRENCY": "32"}
+    env: dict[str, str] = {"TASKQ_QUEUES": _QUEUES, "TASKQ_MAX_CONCURRENCY": "32"}
     if pause_second_chunk:
         # The pod's own test-only pause, installed by the entry module's proxy.
-        extra_env[entry.SECOND_CHUNK_PAUSE_ENV] = "45"
+        env[entry.SECOND_CHUNK_PAUSE_ENV] = "45"
+    if extra_env:
+        env.update(extra_env)
     return await spawn_joined_worker(
         conn,
         pg_dsn,
@@ -108,7 +111,7 @@ async def _spawn(
         tag=tag,
         entry="tests.system_e2e._emit_saturation_worker",
         log_sink=str(log_dir / f"emit-saturation-system-{tag}.worker.log"),
-        extra_env=extra_env,
+        extra_env=env,
     )
 
 
@@ -223,21 +226,14 @@ async def test_rotation_ceiling_kill_recovers_all_600_waiters(
         # the pinned 2-connection dispatcher pool (at most two drains run
         # concurrently, so at most two chunk-1s interleave before a
         # chunk-2 pauses).
-        from tests.system_e2e._harness import spawn_joined_worker
-
-        victim = await spawn_joined_worker(
+        victim = await _spawn(
             conn,
             pg_dsn,
             schema,
-            tag="rotation-ceiling-victim",
-            entry="tests.system_e2e._emit_saturation_worker",
-            log_sink=str(log_dir / "emit-saturation-system-rotation-ceiling-victim.worker.log"),
-            extra_env={
-                "TASKQ_QUEUES": _QUEUES,
-                "TASKQ_MAX_CONCURRENCY": "32",
-                "TASKQ_DISPATCHER_POOL_SIZE": "2",
-                entry.SECOND_CHUNK_PAUSE_ENV: "45",
-            },
+            log_dir,
+            "rotation-ceiling-victim",
+            pause_second_chunk=True,
+            extra_env={"TASKQ_DISPATCHER_POOL_SIZE": "2"},
         )
 
         # Wait for the source terminal's COMMIT behind the lock: the

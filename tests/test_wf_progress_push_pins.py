@@ -171,7 +171,7 @@ async def test_the_listener_backfills_the_zero_window_and_dedups(
     wf_sql: Any,
     module_pg_schema: Any,
 ) -> None:
-    """The zero-window construction (the #316 pattern, generalized): the
+    """The zero-window LISTEN-before-backfill construction: the
     emissions written before the listener starts are announced by the
     BACKFILL (source=backfill) — LISTEN first, then the snapshot; the
     backfill ends with one reconcile snapshot (the last_seqs the dedup

@@ -159,7 +159,7 @@ async def test_pin_5_sweep_fire_refuses_post_cancel(
     assert join2_meta["blocking_reason"] == "flow_dead", join2_state
 
 
-# ── Pin 2: the dispatch fence (P3 rule 4's second leg, in the claim) ────
+# ── Pin 2: the dispatch fence (post-cancel claim refusal) ───────────────
 
 
 @pytest.mark.integration
@@ -363,10 +363,7 @@ async def test_pin_2_dispatch_fence_refuses_post_cancel_claim(
     # ``true`` — the mutation, composed on the rendered statement (the same
     # shape the production dispatch runs). The unregistered worker then claims
     # the still-pending ``live2`` row: the leg is load-bearing, the damage
-    # observed and recorded in a scratch capture. (The external source-level
-    # scenario — the mutation in ``_WF_EXEC_CAPABLE_CTE`` itself, this pin red
-    # at the refusal above — is captured in
-    # ``.measurements/attack/R2-red-exec-capable-leg.txt``.)
+    # observed and recorded in a scratch capture.
     mutated_sql = DISPATCH_STRICT_FIFO_SQL.format(schema=wf_schema).replace(
         "           false\n         ) AS capable",
         "           true\n         ) AS capable",
@@ -433,7 +430,7 @@ async def test_pin_21_sweep_arms_wired_into_the_maintenance_loop(
     ordering and per-row discipline assertions live in
     ``tests/test_leader_sweep_tick_table.py``.
 
-    The second leg is the §16.1 import law: a fresh interpreter importing
+    The second leg is the lazy-import boundary: a fresh interpreter importing
     the worker module must leave ``taskq.workflows`` unimported (the arms
     ride per-call imports; a module-scope import of the package in the
     sweep loop is the rejected shape)."""
@@ -921,7 +918,7 @@ async def test_pin_15_phantom_running_reaped(
     shipped arm reaps any phantom: status → 'fenced'."""
     flow_id = await seed_flow(
         wf_conn, wf_schema, status="cancelled"
-    )  # terminal flow (a cancel's flip — the G7-lawful terminal)
+    )  # terminal flow (a cancel's flip)
     phantom = new_uuid()
     await wf_conn.execute(
         f'INSERT INTO "{wf_schema}".wf_step_ledger (id, flow_id, job_id, step_key, '
@@ -1218,7 +1215,7 @@ async def test_pin_body_unavailable_the_unregistered_name_is_loud(
     # operator surface.
     state = await node_state(wf_conn, wf_schema, join_id)
     engine_redlog.red(
-        "r2-2-body-unavailable",
+        "body-unavailable-unregistered-workflow",
         "the silent fire (no stamp, no warn) — the rejected shape",
         {
             "blocking_reason": state["metadata"].get("blocking_reason"),
@@ -1226,8 +1223,8 @@ async def test_pin_body_unavailable_the_unregistered_name_is_loud(
         },
     )
     assert state["metadata"].get("blocking_reason") == "body_unavailable", (
-        "the fired join's record looks healthy while its body never ran — "
-        "the operator must see the defect (R2-2)"
+        "the fired join's record looks healthy while its workflow definition is missing — "
+        "the operator must see the defect"
     )
     warn_events = [e for e in logs if e.get("event") == "sweep-join-body-unavailable"]
     assert warn_events, "the unresolvable body must warn LOUDLY, never silently"

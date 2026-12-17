@@ -199,8 +199,8 @@ _SELECT_STILL_HELD_SQL_TEMPLATE = (
 # re-pends and hands the row to the fleet directly, the reconcile's tick
 # has already run its renewal, so the disowned row keeps the lease it
 # holds until it lapses and Sweep 1 owns the reclaim with its own
-# attempt rows, reclaim events and budget predicates (issue 418's
-# recovery contract, preserved).
+# attempt rows, reclaim events and budget predicates (preserving the
+# standard reclaim recovery contract).
 #
 # The refund is exactly-once per claim. Within a process the tick's
 # exclusion array folds the disowned set, so the refunded row stops

@@ -1479,7 +1479,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             # SIGKILL wedge's repair): the hold's state decides — still 'held' →
             # the held representation stands; delivered/abandoned/
             # cancelled/absent → the stamp cleared + the row re-claims.
-            # a drain (issue #748): the fleet's dispatch fence never claims
+            # Bounded drain: the fleet's dispatch fence never claims
             # a stamped row, so this arm is a dead stamp's only repair; the
             # predicate self-consumes (a cleared row loses the stamp; a live
             # hold never takes a batch slot), so the drain stops on the
@@ -1737,7 +1737,7 @@ async def _sweep_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             # wf_node_progress_retention — the progress state's
             # flow-history arm (the state channel outlives its flows;
             # the flow is reached through the node's jobs row). The
-            # stream's fold (R3): this arm's statement deletes the doomed
+            # Stream rows fold in here: this arm's statement deletes the doomed
             # flows' wf_node_stream rows too, and its rootless pass runs
             # the stream's orphan walk off the stream's own cursor —
             # one pass, two batch-bounded deletes/walks (documented).

@@ -2012,7 +2012,7 @@ async def fence_not_draining_parked_sources(
                 fenced_ids,
                 WORKFLOW_NOT_DRAINING_CLASS,
             )
-        # THE ONE ATTRIBUTE CONTRACT (M-3's correction): both seats (this
+        # Shared attribute contract: both seats (this
         # cascade seat and the maintenance seat) emit exactly
         # ``error_class`` — the same constant — so an error_class
         # -filtered alert sees every refusal.

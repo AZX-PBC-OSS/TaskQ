@@ -1269,11 +1269,11 @@ async def test_start_to_close_timeout_is_counted_and_its_duration_labelled(
     once, and the process-duration sample carries the attempt's outcome so
     a budget-length timeout is not folded into the success distribution.
 
-    The actor must genuinely run past its start_to_close: since the
-    #791-conflation fix, a body-RAISED TimeoutError routes as the body's
-    own failure (no timeouts metric), so the deadline here does the
-    raising (the job's start_to_close is 0 by default; the actor sleeps
-    past the enforcement's clock and the sentinel fires)."""
+    The actor must genuinely run past its start_to_close: a body-raised
+    TimeoutError routes as the body's own failure (no timeouts metric),
+    so the deadline here does the raising (the job's start_to_close is 0
+    by default; the actor sleeps past the enforcement's clock and the
+    sentinel fires)."""
     from taskq.testing.otel import histogram_points
 
     async def slow_actor(payload: _Payload, ctx: JobContext[_Payload]) -> None:

@@ -952,7 +952,7 @@ WHERE flow_id = $1
 RETURNING flow_id
 """
 
-#: The rotation bound (L-3's ONE shared constant): the global
+#: The shared rotation batch bound: the global
 #: pending-intent selection's SQL ``LIMIT``, the marker sweep's per-call
 #: flow batch, and both Python short-selection checks all read THIS value
 #: — if the SQL LIMIT ever exceeded the Python literal, every selection
@@ -1720,8 +1720,8 @@ RETURNING j.id
 # is resolved by the cascade's block stamp (never by a decrement: the
 # join must not become firable over a failed parent).
 #
-# the flow-alive guard is the fence, not the policy (the phase-2 attack's
-# flow-fenced arm): when the flow is already terminal (the fail_closed leg flipped it
+# The flow-alive guard is the fence, not the policy (flow-fenced arm):
+# when the flow is already terminal (the fail_closed leg flipped it
 # in this same tx), the refusing decrement is a fenced resolution — and a
 # fenced decrement is not absorption. The edge's declared policy alone
 # absorbs nothing: the sweep's flow-fenced arm (REDERIVE_SWEEP_SQL) gives

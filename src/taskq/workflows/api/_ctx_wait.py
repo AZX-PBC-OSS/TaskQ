@@ -703,11 +703,9 @@ class CtxWaitOps(WaitHost):
                     hold_id=str(abandoned_row["id"]),
                     abandoned_by=str(abandoned_row["abandoned_by"]),  # pyright: ignore[reportArgumentType]  # Why: the row's COALESCE vocabulary is the writer's own closed pair ('timeout'/'operator') — the member's Literal re-validates it.
                 )
-            # A new hold: a new epoch (the count of this name's holds —
-            # the identity's mint). the mint is per map sibling (the F2
-            # fix): siblings of one source mint independent epoch
-            # sequences (the pre-fix shared mint collided the
-            # siblings' epochs onto one row).
+            # A new hold: a new epoch (the count of this name's holds).
+            # The mint is per map sibling so siblings of one source mint
+            # independent epoch sequences instead of colliding onto one row.
             epoch = await machinery_statement(
                 conn.fetchval(
                     render_sql(

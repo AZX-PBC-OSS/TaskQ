@@ -15,7 +15,7 @@ The spawn's run key is
 segment is ``{node_key}.iter{i}`` (the iteration's ledger key), and on a
 map item it is ``{node_key}.item{m}`` (the sibling's ``map_index``; map
 items share one ``step_key``) — under the child's own
-``workflow-run:<child name>`` scope — the G2 arbiter is the rememberer.
+``workflow-run:<child name>`` scope — the run-key arbiter is the rememberer.
 The SLOT is the spawn site's identity, STABLE ACROSS RETRIES: the body
 re-executes from the top (the hold's resume, the retry's reclaim) and
 re-derives the same keys — the arbiter conflict ADOPTS the same child,

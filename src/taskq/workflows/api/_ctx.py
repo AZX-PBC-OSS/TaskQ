@@ -197,7 +197,7 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
     _map_index: int | None = None
     _is_loop: bool = False
     #: The loop body's iteration (``None`` outside a loop body): substep
-    #: records (#743) and unkeyed spawn slot cursors/run keys are scoped to it.
+    #: records and unkeyed spawn slot cursors/run keys are scoped to it.
     _loop_iteration: int | None = None
     _ledger_id: JobId | None = None
     #: The registered workflow's name (the signal-model catalog's
@@ -526,8 +526,8 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
             else f"{self.job_id}.iter{self._loop_iteration}"
         )
         key = f"{scope}/{name}"
-        # pre-#743 rows carried the bare name (remove this leg once no pre-#743
-        # live run can exist); the node's own claim rows and a loop's
+        # Legacy pre-scoping rows carried the bare name (remove this leg once
+        # no pre-upgrade live run can exist); the node's own claim rows and a loop's
         # <key>.iter<n> rows (every n: a lapsed driver can see a later one) share
         # that spelling, so they are never a legacy record; n is the driver's
         # canonical ASCII integer, so a look-alike name keeps its legacy leg

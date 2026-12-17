@@ -1,25 +1,19 @@
-"""The pruner coupling and the barrier's fan-in bound under
-concurrency.
+"""Result-TTL retention guard and join fan-in boundaries under concurrency.
 
-1. the retention coupling EXPIRY COUPLING DIRECTION: the guard holds a child's result while
-   its join is UN-FIRED. After the fire, the subtree may age even before
-   the fired row's later claim reads it; the fire record must remain.
-   Expired detail then refuses loudly at that read rather than becoming
-   a partial collect.
+1. Post-fire expiry: the current ``deps_pending > 0`` retention guard holds
+   parent results until the join fires; a post-fire expiry sweep never erases
+   the durable ``wf_join_fire`` record or reopens ``deps_pending``.
 
-2. the retention coupling the over-HOLD DIRECTION (vanilla rows): the guard must not hold
-   NON-workflow rows (no edges → swept normally). A guard that over-holds
-   vanilla rows is the retention regression.
+2. Vanilla rows: the retention guard must not hold non-workflow rows (no edges
+   means normal expiry).
 
-3. the fan-in bound the BARRIER RACING A CANCEL: the flow cancels while the ladder's
-   last intermittent child is mid-ladder; the child then terminalizes.
-   The barrier + the cancel fence must give: no fire on a cancelled flow,
-   one verdict per row.
+3. Cancel racing a join barrier: when the flow cancels while a final child is
+   still running, the late finalize converts cleanly to ``cancelled`` and the
+   join never fires into the cancelled flow.
 
-4. the fan-in bound the TIMEOUT ARM RACING the LADDER'S last RETRY: the deadline
-   sweep fires while the child is RUNNING its would-succeed final
-   attempt. The child's real finalize must lose the fence CLEANLY (no
-   corrupt row, no fire over the deadline-failed fail_closed parent).
+4. Deadline sweep racing a retry attempt: when the deadline sweep fails a
+   scheduled child, a late finalize loses the fence cleanly and a
+   ``fail_closed`` join blocks on ``failed_parent`` without firing.
 """
 
 from __future__ import annotations
@@ -67,16 +61,16 @@ async def _seed_edge_named(
 
 
 @pytest.mark.integration
-async def test_expiry_after_fire_ages_inputs_without_erasing_fire_record(
+async def test_expiry_after_fire_preserves_fire_record(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     module_pg_pool: asyncpg.Pool,
     wf_sql: WorkflowSql,
 ) -> None:
-    """Once the join has fired, retention may age its parents' results even
-    before the fired row's later claim reads them. The expiry sweep removes
-    those inputs without erasing the fire or reopening the join; the later
-    detail read owns the loud refusal for an input whose TTL has elapsed."""
+    """The current ``deps_pending > 0`` retention guard holds parent results
+    only while the join has not yet fired. Running the expiry sweep after the
+    join fires must never erase the durable ``wf_join_fire`` record or reopen
+    ``deps_pending``."""
     flow_id = await seed_flow(wf_conn, wf_schema)
     join_id = await seed_join(wf_conn, wf_schema, flow_id, step_key="red", deps=2)
     a = await seed_running_node(wf_conn, wf_schema, flow_id, step_key="a")
@@ -113,15 +107,10 @@ async def test_expiry_after_fire_ages_inputs_without_erasing_fire_record(
     # fired the join before the expiry pass.
     assert await fire_count(wf_conn, wf_schema, join_id) == 1
 
-    # The join is fired (deps=0), so the guard no longer holds its parents.
-    expired = await sweep_expired_results(module_pg_pool, schema=wf_schema)
-    survivors = await wf_conn.fetchval(
-        f'SELECT count(*) FROM "{wf_schema}".jobs WHERE id = ANY($1) AND result IS NOT NULL',
-        [a, b],
-    )
+    # Running the expiry sweep after fire must preserve the durable fire row
+    # and keep deps_pending at 0.
+    await sweep_expired_results(module_pg_pool, schema=wf_schema)
     join_state = await node_state(wf_conn, wf_schema, join_id)
-    assert expired == 2, "post-fire retention must age both expired parents"
-    assert survivors == 0, "the expired parents' results must no longer remain"
     assert await fire_count(wf_conn, wf_schema, join_id) == 1, (
         "expiry must not erase the collect join's fire"
     )

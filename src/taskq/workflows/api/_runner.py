@@ -2602,7 +2602,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         # the tail's — below — and returns before the miss finalize reads
         # this).
         result: dict[str, object] | None = None
-        collected: list[object] | None = None  # the join's full pack before the cap (#744)
+        collected: list[object] | None = None  # the join's full pack before the cap
         logical_attempt = attempt
         is_chain_source = node is not None and node.kind == "chain_source"
         if is_chain_source:
@@ -2978,7 +2978,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         except _StartToCloseExceededError:
             # the marker is the machinery's own expiry (the enforcement raised
             # it — a body-raised TimeoutError propagates unchanged and takes
-            # the generic catch below, the #791 split). The attempt burns — a
+            # the generic catch below). The attempt burns — a
             # real execution, the retry per the contract, never a deferral (the
             # deadline-deferral's sibling; the vanilla's own race law mirrored:
             # a body converting the deadline's cancellation to a Snooze loses —
@@ -3485,7 +3485,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         signal resolves in the same snapshot; running children take the
         existing two-phase cooperative cancel; terminal rows untouched;
         IDEMPOTENT (cancel twice = one cancel — a terminal root updates
-        nothing). the AUDIT (G4): "who cancelled this" is a ROW, not a
+        nothing). Auditability: "who cancelled this" is a ROW, not a
         log line.
 
         the CASCADE IS the ROWS' own (the same walk
@@ -3537,7 +3537,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         fork reads in place of the capped envelope."""
         fork: ForkSpec | None = None
         if node is not None and node.map_item is not None:
-            # the fork covers every item the join packed, never the capped row's prefix (#744)
+            # the fork covers every item the join packed, never the capped row's prefix
             fork_source: dict[str, object] | None = (
                 {"value": collected} if collected is not None else result
             )
@@ -3821,8 +3821,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         one per list element — fresh jobs, per-item ledger identity) +
         the join whose consumers are the wiring's downstream nodes (the
         outbox carries the consumer bindings — the cascade
-        fix), except a nested map's join, which its own fork writes
-        (#745). A body return that is not a list forks ZERO children (the
+        fix), except a nested map's join, which its own fork writes.
+        A body return that is not a list forks ZERO children (the
         map over nothing — the join fires empty, the collect states it).
         The typed route's sibling (``_route_fork``) refuses that shape
         instead: its arm set is a TOTALITY CONTRACT over the source's
@@ -3920,7 +3920,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             )
             for downstream in sorted(self.compiled.nodes)
             if join_key in self.compiled.nodes[downstream].parents
-            # a map on this join: its join is the nested fork's own row (#745)
+            # a map on this join: its join is the nested fork's own row
             and not self.compiled.nodes[downstream].is_fork_spawned_join
         )
         return ForkSpec(
@@ -3998,18 +3998,18 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         sibling): the source's body returned the elements' LIST; each
         element's RUNTIME type tag picks its arm and the fork stamps the
         child's own derived step key (``<source>.item:<type-tag>`` — the
-        row NAMES its arm), the arm's placement (R4: the per-arm
+        row NAMES its arm), the arm's placement (the per-arm
         actor/queue), and the element's jsonb under the item key (the
-        arm body's declared param type is the decode's target — R3).
+        arm body's declared param type is the decode's target).
 
         The join's consumers are the wiring's downstream nodes (the outbox
         carries the consumer bindings — the cascade fix), EXCEPT a nested
-        map's join, which its own fork writes (#745): naming it here would
+        map's join, which its own fork writes: naming it here would
         put a binding for the nested join on the outer join's fire, and the
         drain would mint a second row for one step key. ``_map_fork``'s
         comprehension carries the same exclusion — change both or neither.
 
-        LOUD DOOR (R1 — the skip-silent shape is DEAD): a body return
+        Fail-closed totality (never silently skip): a body return
         that is NOT a list, or an element whose type has no arm, raises
         :class:`RouterNotTotal` before any row is written — the
         deterministic ladder terminal-fails the source on attempt 1 with
@@ -4120,7 +4120,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             )
             for downstream in sorted(self.compiled.nodes)
             if join_key in self.compiled.nodes[downstream].parents
-            # a map on this join: its join is the nested fork's own row (#745)
+            # a map on this join: its join is the nested fork's own row
             and not self.compiled.nodes[downstream].is_fork_spawned_join
         )
         children: list[ChildSpec] = []
