@@ -5175,32 +5175,51 @@ class _HoldAfterRowReturnConn(_HoldBeforeRowReturnConn):
         return result
 
 
-class _HoldAfterRestoreMaxReadConn:
-    """Pause after the behavior restore's live ``max(id)`` read has executed
-    and before the sequence anchor's setval, the seam a writer must not be
-    able to commit through on an empty restored table."""
+class _HoldAfterFinalAnchorSeqReadConn:
+    """Arm at the ``job_events`` row return, then pause after the behavior
+    restore's final anchor has read the live sequence state and before its
+    ``setval`` -- the read-to-setval gap inside the anchor's ``SHARE ROW
+    EXCLUSIVE`` transaction that a writer must not be able to commit
+    through on an empty restored table.
+
+    Arming at the row return skips the two earlier identical-shaped reads
+    inside the swap transaction (its source ``max(id)`` and its own
+    anchor's sequence-state read), so the hold lands on the final anchor's
+    sequence-state read and nowhere else."""
 
     def __init__(self, inner: asyncpg.Connection, *, schema: str) -> None:
         self._inner = inner
-        self._max_read = f'SELECT max(id) FROM "{schema}".job_events'
+        self._seq_state_read = f'SELECT last_value, is_called FROM "{schema}".job_events_id_seq'
+        self._row_return_prefix = f'INSERT INTO "{schema}"."job_events"'
+        self._row_return_source = f'FROM "{schema}"."job_events__hypertable_trash"'
+        self._armed = False
         self.reached = asyncio.Event()
         self.release = asyncio.Event()
 
-    async def fetchval(self, sql: str, *args: Any) -> Any:
-        result = await self._inner.fetchval(sql, *args)
-        if sql.strip() == self._max_read:
+    async def execute(self, sql: str, *args: Any) -> str:
+        result = await self._inner.execute(sql, *args)
+        statement = sql.strip()
+        if (
+            not self._armed
+            and statement.startswith(self._row_return_prefix)
+            and self._row_return_source in statement
+        ):
+            self._armed = True
+        return result
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        result = await self._inner.fetchrow(sql, *args)
+        if self._armed and sql.strip() == self._seq_state_read:
+            self._armed = False
             self.reached.set()
             await self.release.wait()
         return result
 
-    async def execute(self, sql: str, *args: Any) -> str:
-        return await self._inner.execute(sql, *args)
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        return await self._inner.fetchval(sql, *args)
 
     async def fetch(self, sql: str, *args: Any) -> list[Any]:
         return await self._inner.fetch(sql, *args)
-
-    async def fetchrow(self, sql: str, *args: Any) -> Any:
-        return await self._inner.fetchrow(sql, *args)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._inner, name)
@@ -5859,6 +5878,134 @@ async def test_disable_sequence_covers_ids_deleted_before_the_copy(
         )
         assert await conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events') == (
             remaining_events + 1
+        )
+        await _assert_no_disable_debris(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+@pytest.mark.parametrize(
+    ("source_is_plain", "in_caller_transaction"),
+    [(False, False), (True, False), (True, True)],
+    ids=["hypertable", "plain", "plain-caller-transaction"],
+)
+async def test_disable_sequence_covers_a_legacy_uncalled_position_on_an_empty_source(
+    timescale_dsn: str,
+    source_is_plain: bool,
+    in_caller_transaction: bool,
+) -> None:
+    """An empty source's uncalled legacy anchor is not a fresh sequence.
+
+    The former empty-table anchor could persist ``setval(last_value, false)``
+    after retention removed every restored row. A later disable must carry
+    that position forward over either a hypertable or an already-plain source.
+    """
+    schema = "tslegacyuncalled_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _enable_for_disable_test(conn, timescale_dsn, schema, n_events=0)
+        if source_is_plain:
+            await disable_hypertables(
+                conn,
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        legacy_anchor = 17
+        await conn.execute(
+            "SELECT setval($1::regclass, $2, false)",
+            f'"{schema}".job_events_id_seq',
+            legacy_anchor,
+        )
+        parent_id = await conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
+        assert parent_id is not None
+
+        async def disable_and_insert() -> int:
+            await disable_hypertables(
+                conn,
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+            return int(
+                await conn.fetchval(
+                    f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind) '
+                    "VALUES ($1, clock_timestamp(), 'state_change') RETURNING id",
+                    parent_id,
+                )
+            )
+
+        if in_caller_transaction:
+            async with conn.transaction():
+                new_id = await disable_and_insert()
+        else:
+            new_id = await disable_and_insert()
+
+        assert new_id > legacy_anchor, (
+            "an uncalled legacy position above one must remain a forward-only ceiling"
+        )
+        await _assert_no_disable_debris(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_recovery_sequence_covers_a_legacy_uncalled_position_on_a_trash_copy(
+    timescale_dsn: str,
+) -> None:
+    """Crash convergence must advance past an uncalled legacy trash anchor.
+
+    Retention can leave the retired sequence at ``setval(N, false)`` after
+    emptying its trash. Treating that position as fresh restarts the live
+    table at ID 1 and reissues IDs the prune watermark already passed.
+    """
+    schema = "tslegacytrash_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _enable_for_disable_test(conn, timescale_dsn, schema, n_events=0)
+        await disable_hypertables(
+            conn,
+            schema=schema,
+            settings=_vanilla_settings(timescale_dsn, schema),
+        )
+        # Crash debris: a plain live (empty) event table plus the trash a
+        # legacy swap left behind, its retired id sequence parked at the
+        # uncalled legacy empty-table anchor.
+        await conn.execute(
+            f'CREATE TABLE "{schema}".job_events__hypertable_trash '
+            f'AS SELECT * FROM "{schema}".job_events WHERE false'
+        )
+        await conn.execute(f'CREATE SEQUENCE "{schema}".job_events_id_seq__hypertable_trash')
+        await conn.execute(
+            f'ALTER SEQUENCE "{schema}".job_events_id_seq__hypertable_trash '
+            f'OWNED BY "{schema}".job_events__hypertable_trash.id'
+        )
+        legacy_anchor = 17
+        await conn.execute(
+            "SELECT setval($1::regclass, $2, false)",
+            f'"{schema}".job_events_id_seq__hypertable_trash',
+            legacy_anchor,
+        )
+        parent_id = await conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
+        assert parent_id is not None
+
+        await disable_hypertables(
+            conn,
+            schema=schema,
+            settings=_vanilla_settings(timescale_dsn, schema),
+        )
+        new_id = int(
+            await conn.fetchval(
+                f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind) '
+                "VALUES ($1, clock_timestamp(), 'state_change') RETURNING id",
+                parent_id,
+            )
+        )
+
+        assert new_id > legacy_anchor, (
+            "an uncalled legacy trash position above one must remain a forward-only ceiling"
+        )
+        assert not await _relation_exists(conn, schema, "job_events_id_seq__hypertable_trash"), (
+            "convergence must drop the retired sequence with its trash"
         )
         await _assert_no_disable_debris(conn, schema)
     finally:
@@ -6603,19 +6750,27 @@ async def test_empty_crash_copy_does_not_reset_event_sequence(
 async def test_final_anchor_on_an_empty_restored_table_is_atomic_across_read_and_setval(
     timescale_dsn: str,
 ) -> None:
-    """Two writers around the behavior restore's empty-table anchor must
+    """Two writers around the behavior restore's final anchor must
     both land, on distinct ids.
 
-    An anchor that reads the restored maximum and later resets a used
-    sequence's ``is_called`` flag as two separate unlocked statements hands
-    the second writer the very id the first one committed between them:
-    ``GREATEST`` protects the numeric value, never the flag, so the next
-    ``nextval`` reissues it and the insert dies on the primary key. The
-    behavior restore wraps the read and the setval in one short ``SHARE
-    ROW EXCLUSIVE`` transaction on ``job_events`` (an indexed maximum
-    probe and one ``setval``, never the foreign-key validation that
-    follows), so a writer either commits before the read (and is seen by
-    it) or parks on the lock and draws a fresh id after it.
+    The final anchor re-anchors the event id sequence over an empty
+    restored table with ``setval(..., is_called => false)`` so the first
+    insert takes the anchor value again. The anchor's ``is_called``
+    argument is bound in Python from its own earlier sequence-state read:
+    a writer committing before that read is absorbed (the flag is seen
+    true and preserved), but one committing between the read and the
+    ``setval`` leaves the flag stale-bound false -- the ``setval`` resets
+    it and the NEXT insert reissues the first writer's id on the primary
+    key (``GREATEST`` protects the numeric value, never the flag). The
+    behavior restore closes that gap by holding one short ``SHARE ROW
+    EXCLUSIVE`` transaction on ``job_events`` across the state read and
+    the ``setval`` (an indexed maximum probe, one catalog lookup, and one
+    ``setval`` -- never the foreign-key validation that follows), so a
+    writer either commits before the state read (and is seen by it) or
+    parks on the lock and draws a fresh id after the anchor commits. The
+    proxy parks the disable exactly inside that gap -- after the final
+    anchor's sequence-state read has executed -- so the second writer's
+    insert is the reissue detector.
     """
     schema = "tsfinalanchor_" + new_uuid().hex[:12]
     setup_conn = await asyncpg.connect(timescale_dsn)
@@ -6623,7 +6778,7 @@ async def test_final_anchor_on_an_empty_restored_table_is_atomic_across_read_and
     writer_conn = await asyncpg.connect(timescale_dsn)
     disable_task: asyncio.Task[HypertableReport] | None = None
     writer_task: asyncio.Task[int] | None = None
-    hold = _HoldAfterRestoreMaxReadConn(disable_conn, schema=schema)
+    hold = _HoldAfterFinalAnchorSeqReadConn(disable_conn, schema=schema)
     try:
         await _enable_for_disable_test(setup_conn, timescale_dsn, schema, n_events=0)
         parent_id = await setup_conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
@@ -6646,10 +6801,11 @@ async def test_final_anchor_on_an_empty_restored_table_is_atomic_across_read_and
                 )
             )
             # The anchored restore holds SHARE ROW EXCLUSIVE on job_events
-            # across the parked read, so the writer parks on that lock; an
-            # unlocked anchor lets the writer commit straight into the gap.
-            # Drive off whichever state is live (a bounded either/or wait,
-            # never a blind sleep).
+            # across the parked sequence-state read and its setval, so the
+            # writer parks on that lock; an unlocked anchor lets the writer
+            # commit straight into the read-to-setval gap. Drive off
+            # whichever state is live (a bounded either/or wait, never a
+            # blind sleep).
             deadline = asyncio.get_running_loop().time() + 30
             while not writer_task.done():
                 if await _event_writer_waiting_on_lock(setup_conn, schema):

@@ -2074,13 +2074,23 @@ async def _restore_vanilla_behaviors(conn: asyncpg.Connection, schema: str) -> b
         # being forward-only), and a SHARE ROW EXCLUSIVE taken here would
         # be retained the same way -- every event writer blocked for the
         # rest of the disable. A re-anchor over live rows is safe without
-        # that lock, and an empty live table holds no id to reissue, so the
-        # empty-table re-anchor is skipped there.
-        event_max_id = await conn.fetchval(
+        # that lock. An empty table needs no row-derived anchor, but an
+        # uncalled legacy position above 1 must still advance; fresh and
+        # already-called empty sequences remain untouched.
+        event_id_ceiling = await conn.fetchval(
             f'SELECT max(id) FROM "{schema}".job_events'  # noqa: S608  # Why: schema is _IDENT_RE-validated; table name is module-owned.
         )
-        if event_max_id is not None:
-            await _anchor_event_id_sequence(conn, schema, max_id=event_max_id)
+        if event_id_ceiling is None and await conn.fetchval(
+            "SELECT to_regclass($1) IS NOT NULL", f'"{schema}".job_events_id_seq'
+        ):
+            sequence_state = await conn.fetchrow(
+                f'SELECT last_value, is_called FROM "{schema}".job_events_id_seq'  # noqa: S608  # Why: validated schema and module-owned sequence name.
+            )
+            assert sequence_state is not None
+            if not sequence_state["is_called"]:
+                event_id_ceiling = _sequence_forward_ceiling(sequence_state)
+        if event_id_ceiling is not None:
+            await _anchor_event_id_sequence(conn, schema, max_id=event_id_ceiling)
     else:
 
         async def anchor_final_event_sequence() -> None:
@@ -2249,6 +2259,17 @@ async def _owned_id_sequence_name(conn: asyncpg.Connection, schema: str, table: 
     return None if value is None else str(value)
 
 
+def _sequence_forward_ceiling(sequence_state: asyncpg.Record) -> int | None:
+    """The position a restored sequence must not move behind.
+
+    A fresh sequence starts at 1 uncalled and contributes no ceiling. An
+    uncalled position above 1 is instead a persisted legacy empty-table
+    anchor; treating it as fresh would reopen every lower ID.
+    """
+    last_value = int(sequence_state["last_value"])
+    return last_value if sequence_state["is_called"] or last_value > 1 else None
+
+
 async def _anchor_event_id_sequence(
     conn: asyncpg.Connection, schema: str, *, max_id: int | None
 ) -> None:
@@ -2256,9 +2277,10 @@ async def _anchor_event_id_sequence(
 
     *max_id* is the highest restored event id, or None when the restored
     table was empty. GREATEST of the sequence's own state and ``max_id``
-    stays forward-only. An already-called sequence keeps ``is_called`` true
-    even on an empty table, so the next insert cannot reissue its last
-    allocated ID; a genuinely fresh sequence still hands out its first ID.
+    stays forward-only. On an empty table an already-called sequence stays
+    called and an uncalled legacy anchor becomes called, so the next insert
+    cannot reissue its last allocated ID; a genuinely fresh sequence still
+    hands out its first ID.
     """
     if not await conn.fetchval(
         "SELECT to_regclass($1) IS NOT NULL", f'"{schema}".job_events_id_seq'
@@ -2270,21 +2292,19 @@ async def _anchor_event_id_sequence(
     # The catalog check above and this read name the same owned sequence.
     assert sequence_state is not None
     await conn.execute(
-        """
+        f"""
         SELECT setval(
             $1::regclass,
             GREATEST(
-                (SELECT COALESCE(last_value, 1) FROM pg_sequences
-                 WHERE schemaname = $2 AND sequencename = 'job_events_id_seq'),
-                $3
+                (SELECT last_value FROM "{schema}"."job_events_id_seq"),
+                $2
             ),
-            $4
+            $3
         )
-        """,
+        """,  # noqa: S608  # Why: validated schema and module-owned sequence name; pg_sequences hides an uncalled last_value.
         f'"{schema}".job_events_id_seq',
-        schema,
         max_id if max_id is not None else 1,
-        max_id is not None or bool(sequence_state["is_called"]),
+        max_id is not None or _sequence_forward_ceiling(sequence_state) is not None,
     )
 
 
@@ -2382,11 +2402,9 @@ async def _anchor_plain_event_sequence_over_crash_copies(
             # A sequence the catalogs just named exists, and a select over
             # it returns exactly one row.
             assert sequence_state is not None
-            # is_called false means the sequence never issued an id, so the
-            # trash holds none of its ids: no ceiling, the same answer an
-            # empty trash's max(id) would give.
-            if sequence_state["is_called"]:
-                trash_ceiling = int(sequence_state["last_value"])
+            # Only a fresh sequence (1, uncalled) contributes no ceiling.
+            # An uncalled legacy anchor above 1 still has to move forward.
+            trash_ceiling = _sequence_forward_ceiling(sequence_state)
         max_id = max(
             (candidate for candidate in (heap_max_id, trash_ceiling) if candidate is not None),
             default=None,
@@ -2972,8 +2990,7 @@ async def _restore_vanilla_table(
                     f'SELECT last_value, is_called FROM "{schema}"."{source_sequence_name}"'  # noqa: S608
                 )
                 assert source_sequence is not None
-                if source_sequence["is_called"]:
-                    source_sequence_ceiling = int(source_sequence["last_value"])
+                source_sequence_ceiling = _sequence_forward_ceiling(source_sequence)
             # Cover rows left only in the heap and allocations whose rows were
             # deleted before the copy: max(id) alone would reissue those IDs.
             event_max_id = max(
