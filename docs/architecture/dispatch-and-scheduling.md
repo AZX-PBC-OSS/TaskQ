@@ -439,8 +439,10 @@ it is spent, resigns the row through the fence, fenced on the current win's term
 a peer that already took over is never deleted. The anchor is cleared by a
 successful assume or by an observed election loss, so a pod that re-wins while
 still broken hands the row straight back. One failed open inside the window costs
-nothing: the own-row path's cheap route back, a credential reload, is what that
-window preserves.
+nothing: the own-row path's cheap route back after a transient connection drop
+or reconnect blip is what that window preserves (scheduled and SIGHUP
+credential reloads on an active leader rotate connections in place without
+stepping down).
 
 Failover time at the defaults:
 

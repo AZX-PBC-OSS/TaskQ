@@ -248,9 +248,12 @@ Caller-owned resources passed as `pool=`, `redis_client=`, `notify_conn=`, or
 A running leader rotates `leader_conn` together with its dedicated monitor and
 cron connections in place on fresh credentials. Leadership is the fenced
 `maintenance_leader` lease row, so the rotation keeps the role, its lease and
-its leader-sampled metrics intact instead of forcing a demotion and re-election;
-the retired connections drain after their in-flight statements finish, and the
-courtesy advisory lock moves to the replacement `leader_conn`.
+its leader-sampled metrics intact instead of forcing a demotion and re-election.
+The retired connections drain (bounded by `drain_timeout`, terminating if an
+in-flight statement outlives the bound), and the leader then makes a best-effort
+attempt to reacquire the courtesy advisory lock on the replacement `leader_conn`
+(logging `leader-advisory-lock-unavailable` if the lock is not immediately
+available, without dropping leadership).
 
 Programmatic reload:
 

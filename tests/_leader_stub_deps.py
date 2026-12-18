@@ -32,6 +32,8 @@ def stub_deps(stub: SimpleNamespace, *, term: LeaderTerm | None = None) -> Worke
     """
     if hasattr(stub, "leader_conn") and not hasattr(stub, "leader_conn_factory"):
         stub.leader_conn_factory = None
+    if hasattr(stub, "leader_conn_factory") and not hasattr(stub, "leader_conn"):
+        stub.leader_conn = None
     if (hasattr(stub, "leader_conn") or hasattr(stub, "leader_conn_factory")) and not hasattr(
         stub, "leader_conn_lock"
     ):

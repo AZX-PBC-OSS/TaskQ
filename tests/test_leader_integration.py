@@ -10,7 +10,6 @@ intervals (10.0 s) would make each test wait ~12 s.
 
 import asyncio
 import logging
-from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -2023,19 +2022,6 @@ async def _leader_pids(deps: WorkerDeps, leader: MaintenanceLeader) -> tuple[int
     )
 
 
-async def _wait_for_async(
-    condition: Callable[[], Awaitable[bool]],
-    *,
-    description: str,
-    timeout: float = 8.0,  # noqa: ASYNC109  # Why: a per-call poll bound mirrors taskq.testing.assertions.wait_for_condition.
-) -> None:
-    deadline = asyncio.get_running_loop().time() + timeout
-    while not await condition():
-        if asyncio.get_running_loop().time() >= deadline:
-            pytest.fail(f"timed out waiting for {description}")
-        await asyncio.sleep(0.05)
-
-
 async def _pids_absent(deps: WorkerDeps, pids: tuple[int, ...]) -> bool:
     async with deps.dispatcher_pool.acquire() as conn:
         count = await conn.fetchval(
@@ -2134,13 +2120,17 @@ async def test_leader_reload_rotates_all_leader_connections_in_place(
                     assert deps.is_leader.demotion_count == demotion_count
                     assert deps.leader_term is not None
                     assert deps.leader_term.elected_at == elected
-                    await _wait_for_async(
+                    await wait_for_condition(
                         lambda previous=previous: _pids_absent(deps, previous),
                         description="old leader sessions closed",
+                        poll_interval=0.05,
+                        timeout=8.0,
                     )
-                    await _wait_for_async(
+                    await wait_for_condition(
                         _sessions_at_baseline,
                         description="session count returns to baseline",
+                        poll_interval=0.05,
+                        timeout=8.0,
                     )
                     probe = await asyncpg.connect(pg_dsn)
                     try:
@@ -2245,9 +2235,11 @@ async def test_leader_reload_partial_cron_failure_recovers_on_next_reload(
                 assert partial_pids[0] != old_pids[0]
                 assert partial_pids[1] != old_pids[1]
                 assert partial_pids[2] == old_pids[2]
-                await _wait_for_async(
+                await wait_for_condition(
                     lambda: _pids_absent(deps, (old_pids[0], old_pids[1])),
                     description="rotated leader sessions closed",
+                    poll_interval=0.05,
+                    timeout=8.0,
                 )
                 assert await _pids_absent(deps, (old_pids[2],)) is False
                 failures = _structured_events(caplog, "credential-reload-resource-failed")
@@ -2261,9 +2253,11 @@ async def test_leader_reload_partial_cron_failure_recovers_on_next_reload(
                 assert deps.is_leader.is_set()
                 assert deps.is_leader.demotion_count == demotion_count
                 assert deps.leader_term is not None and deps.leader_term.elected_at == elected
-                await _wait_for_async(
+                await wait_for_condition(
                     lambda: _pids_absent(deps, old_pids),
                     description="old leader sessions closed after recovery",
+                    poll_interval=0.05,
+                    timeout=8.0,
                 )
                 assert _events(caplog, "leader-conn-died") == []
                 assert _events(caplog, "leadership-lost") == []
