@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import enum
 from datetime import timedelta
+from math import ceil
 from typing import Any, cast
 
 import asyncpg
@@ -28,6 +29,7 @@ from taskq._json import dumps_str
 from taskq._json import loads as _json_loads
 from taskq.backend._protocol import EVENT_KIND_DECISION, JobId
 from taskq.client._taskq import TaskQ
+from taskq.constants import DEFAULT_EVENT_WRITER_BATCH_SIZE
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.workflows import (
     Chain,
@@ -51,6 +53,8 @@ from taskq.workflows import (
 )
 from taskq.workflows.api._graph import route_child_key
 from taskq.workflows.chain import DONE, type_tag
+from taskq.workflows.engine import render_workflow_sql
+from tests._wf_fixtures import StatementFaultPool, StatementRecordingPool
 
 pytestmark = pytest.mark.integration
 
@@ -118,6 +122,35 @@ async def _map_seeds(ctx: StepContext) -> list[str]:
 
 async def _map_item(ctx: StepContext, item: str) -> str:
     return item.upper()
+
+
+_WIDE_EXIT_TAIL_WIDTH = DEFAULT_EVENT_WRITER_BATCH_SIZE * 2 + 5
+
+
+async def _wide_exit_head(ctx: StepContext, doc: Ingest) -> Report:
+    return Report(n=1)
+
+
+async def _wide_exit_stop(ctx: StepContext, report: Report) -> Exit[Report]:
+    return Exit(report)
+
+
+async def _wide_exit_tail(ctx: StepContext, report: Report) -> Report:
+    raise AssertionError("an exit-skipped tail must not run")
+
+
+def _wide_exit_workflow(name: str) -> Any:
+    app = WorkflowApp()
+
+    @app.workflow(name)
+    def _flow() -> Promise[object]:
+        current = step(_wide_exit_head, Ingest(doc_id="d1"), key="head")
+        exited = step(_wide_exit_stop, current, key="stop")
+        for index in range(_WIDE_EXIT_TAIL_WIDTH):
+            exited = step(_wide_exit_tail, exited, key=f"tail-{index:03d}")
+        return build(exited)
+
+    return app.get(name)
 
 
 async def _map_tail(ctx: StepContext, items: list[str]) -> dict[str, object]:
@@ -539,6 +572,80 @@ async def test_exit_persists_exit_metadata_and_skip_records_and_events(
     assert skip_event["detail"]["data"] == {"source": "b"}
 
 
+async def test_wide_exit_batches_skipped_decision_events(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A wide early exit persists one ``step.skipped`` event per skipped
+    descendant in bounded batch inserts rather than one transaction per row."""
+    compiled = _wide_exit_workflow("wf_decisions_wide_exit")
+    recording = StatementRecordingPool(wf_pool)
+    runner = FlowRunner(compiled, cast("asyncpg.Pool", recording), wf_schema)
+    claim = await runner.create_flow()
+    assert claim.created
+    assert await runner.drive(claim.flow_id) == "terminal"
+
+    events = await _decision_events(wf_conn, wf_schema, claim.flow_id)
+    assert events[0]["detail"]["name"] == "exit.selected"
+    skipped_events = events[1:]
+    assert len(skipped_events) == _WIDE_EXIT_TAIL_WIDTH
+    assert {event["detail"]["name"] for event in skipped_events} == {"step.skipped"}
+    assert {event["detail"]["outcome"] for event in skipped_events} == {"exit"}
+    assert {event["step_key"] for event in skipped_events} == {
+        f"tail-{index:03d}" for index in range(_WIDE_EXIT_TAIL_WIDTH)
+    }
+    assert len({event["job_id"] for event in skipped_events}) == _WIDE_EXIT_TAIL_WIDTH
+
+    wsql = render_workflow_sql(wf_schema)
+    batch_rows = [
+        len(cast("list[object]", args[0]))
+        for sql, args in recording.statements
+        if sql == wsql.decision_event_batch_insert
+    ]
+    assert len(batch_rows) == ceil(_WIDE_EXIT_TAIL_WIDTH / DEFAULT_EVENT_WRITER_BATCH_SIZE)
+    assert sum(batch_rows) == _WIDE_EXIT_TAIL_WIDTH
+    assert max(batch_rows) <= DEFAULT_EVENT_WRITER_BATCH_SIZE
+
+
+async def test_wide_exit_stops_skipped_events_after_first_batch_failure(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A post-commit decision write failure stops the remaining batches
+    promptly, logs one warning, and leaves the committed run untouched."""
+    compiled = _wide_exit_workflow("wf_decisions_wide_exit_fault")
+    wsql = render_workflow_sql(wf_schema)
+    faulting = StatementFaultPool(wf_pool, fault_statement=wsql.decision_event_batch_insert)
+    runner = FlowRunner(compiled, cast("asyncpg.Pool", faulting), wf_schema)
+    claim = await runner.create_flow()
+    assert claim.created
+
+    with capture_logs() as logs:
+        assert await runner.drive(claim.flow_id) == "terminal"
+
+    assert faulting.faulted
+    assert faulting.observed.count(wsql.decision_event_batch_insert) == 1
+    failures = [entry for entry in logs if entry["event"] == "decision-persist-failed"]
+    assert len(failures) == 1
+    assert failures[0]["log_level"] == "warning"
+    assert failures[0]["decision_name"] == "step.skipped"
+    assert failures[0]["error_class"] == "InterfaceError"
+
+    events = await _decision_events(wf_conn, wf_schema, claim.flow_id)
+    assert [event["detail"]["name"] for event in events] == ["exit.selected"]
+    root = await wf_conn.fetchrow(
+        f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1', claim.flow_id
+    )
+    assert root is not None and root["status"] == "succeeded"
+    skipped_rows = await wf_conn.fetch(
+        f'SELECT id, status, result FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key LIKE 'tail-%'",
+        claim.flow_id,
+    )
+    assert len(skipped_rows) == _WIDE_EXIT_TAIL_WIDTH
+    assert all(row["status"] == "succeeded" for row in skipped_rows)
+    assert all(_decode(row["result"])["skipped"] is True for row in skipped_rows)
+    assert failures[0]["job_id"] in {str(row["id"]) for row in skipped_rows}
+
+
 # ── Loop outcome metadata and events ───────────────────────────────────
 
 
@@ -913,6 +1020,10 @@ async def test_step_decision_write_uses_runner_statement_deadline(
     def _flow() -> Promise[object]:
         return build(step(annotate, Ingest(doc_id="d1"), key="annotate"))
 
+    # The short checkout bound must measure the blocked statement, not TCP
+    # connection setup. Establish both connections before one is held for the lock.
+    async with wf_pool.acquire() as _warm_lock, wf_pool.acquire() as _warm_drive:
+        pass
     runner = FlowRunner(
         app.get("wf_decisions_bounded_write"), wf_pool, wf_schema, acquire_timeout=0.05
     )

@@ -1,13 +1,15 @@
 # Web
 
-The admin UI router, the enqueue router, the progress streaming router, and
-the health router.
+The admin UI router, the enqueue router, the progress streaming router, the
+standalone runs JSON router, and the health router.
 
 `taskq.web` is an empty module with a docstring, so it renders no members. The
 directives below target the concrete submodules. The [Admin UI
 guide](../guides/admin-ui.md), the [Progress and streaming
-guide](../guides/progress.md), and the [language-neutral enqueue
-guide](../guides/enqueue-contract.md) are the task-oriented walkthroughs.
+guide](../guides/progress.md), the [language-neutral enqueue
+guide](../guides/enqueue-contract.md), and the [Run review, decisions, and
+actor lineage guide](../guides/run-review-and-lineage.md) are the
+task-oriented walkthroughs.
 
 ## Enqueue router
 
@@ -37,6 +39,15 @@ including the `client=` wiring rules and the six resource parameters it makes
 mutually exclusive. For what an already-open stream does across a credential
 rotation, see [What follows a credential
 rotation](../guides/progress.md).
+
+## Runs JSON router
+
+::: taskq.web.runs
+
+The [Run review, decisions, and actor lineage
+guide](../guides/run-review-and-lineage.md) covers mounting, fail-closed
+authentication, per-resource authorization, endpoint parameters, and response
+shapes.
 
 ## Admin UI router factory
 

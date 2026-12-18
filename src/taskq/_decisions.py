@@ -419,6 +419,43 @@ def _bounded_decision_data(
     return view.value
 
 
+@dataclass(frozen=True, slots=True)
+class _ValidatedDecision:
+    name: str
+    outcome: str
+    reason: str | None
+    correlation_key: str | None
+    alternatives: list[str]
+    data: dict[str, object] | None
+    data_exceeds_cap: bool
+
+
+def _validate_decision(
+    *,
+    name: object,
+    outcome: object,
+    reason: object,
+    correlation_key: object,
+    alternatives: object,
+    data: object,
+) -> _ValidatedDecision:
+    validated_name = _validate_name(name)
+    validated_outcome = _validate_outcome(outcome)
+    validated_reason = _validate_optional_str(reason, what="reason")
+    validated_correlation_key = _validate_optional_str(correlation_key, what="correlation_key")
+    validated_alternatives = _validate_alternatives(alternatives)
+    normalized_data, raw_data_exceeds_cap = _normalize_data(data)
+    return _ValidatedDecision(
+        name=validated_name,
+        outcome=validated_outcome,
+        reason=validated_reason,
+        correlation_key=validated_correlation_key,
+        alternatives=validated_alternatives,
+        data=normalized_data,
+        data_exceeds_cap=raw_data_exceeds_cap,
+    )
+
+
 def _build_envelope(
     *,
     coordinates: DecisionCoordinates,
@@ -446,6 +483,98 @@ def _build_envelope(
     }
 
 
+def _encode_envelope(
+    validated: _ValidatedDecision,
+    *,
+    coordinates: DecisionCoordinates,
+    redact: Callable[[str], str] | None,
+) -> dict[str, object]:
+    redacted_reason = (
+        None
+        if validated.reason is None
+        else _bound_redacted_text(
+            redact_text(validated.reason, redact=redact), MAX_DECISION_REASON_CHARS
+        )
+    )
+    redacted_correlation_key = (
+        None
+        if validated.correlation_key is None
+        else _bound_redacted_text(
+            redact_text(validated.correlation_key, redact=redact),
+            MAX_DECISION_CORRELATION_KEY_CHARS,
+        )
+    )
+    redacted_alternatives = [
+        _bound_redacted_text(redact_text(item, redact=redact), MAX_DECISION_ALTERNATIVE_CHARS)
+        for item in validated.alternatives
+    ]
+    prepared_data = (
+        None
+        if validated.data is None
+        else _bounded_decision_data(
+            validated.data, raw_exceeds_cap=validated.data_exceeds_cap, redact=redact
+        )
+    )
+    return _build_envelope(
+        coordinates=coordinates,
+        name=validated.name,
+        outcome=validated.outcome,
+        reason=redacted_reason,
+        alternatives=redacted_alternatives,
+        correlation_key=redacted_correlation_key,
+        data=prepared_data,
+    )
+
+
+def prepare_decision_envelope(
+    *,
+    coordinates: DecisionCoordinates,
+    name: str,
+    outcome: str,
+    reason: str | None = None,
+    alternatives: Sequence[str] | None = None,
+    data: Mapping[str, object] | BaseModel | None = None,
+    correlation_key: str | None = None,
+    redact: Callable[[str], str] | None = None,
+) -> dict[str, object]:
+    """Validate, redact, bound, and encode one decision envelope without persisting.
+
+    Shared by :func:`record_decision` and batch engine emitters so every
+    persisted record carries the same validated version-1 envelope and bounds.
+    """
+    validated = _validate_decision(
+        name=name,
+        outcome=outcome,
+        reason=reason,
+        correlation_key=correlation_key,
+        alternatives=alternatives,
+        data=data,
+    )
+    return _encode_envelope(validated, coordinates=coordinates, redact=redact)
+
+
+def log_decision_persist_failure(
+    log: structlog.stdlib.BoundLogger,
+    *,
+    decision_name: str,
+    exc: Exception,
+) -> str:
+    """Log the classified persistence warning and bump its metric.
+
+    Returns the exception class name carried on the receipt.
+    """
+    error_class = type(exc).__name__
+    log.warning(
+        DECISION_PERSIST_FAILED_EVENT,
+        kind="decision",
+        decision_name=decision_name,
+        error_class=error_class,
+        error_message=safe_exception_message(exc),
+    )
+    record_decision_persist_failure(error_class)
+    return error_class
+
+
 async def record_decision(
     *,
     sink: DecisionSink | None,
@@ -468,12 +597,14 @@ async def record_decision(
     context. Sink failures are caught, logged as a classified warning, and
     counted in ``taskq.decision.persist_failures``; they never fail the actor.
     """
-    validated_name = _validate_name(name)
-    validated_outcome = _validate_outcome(outcome)
-    validated_reason = _validate_optional_str(reason, what="reason")
-    validated_correlation_key = _validate_optional_str(correlation_key, what="correlation_key")
-    validated_alternatives = _validate_alternatives(alternatives)
-    normalized_data, raw_data_exceeds_cap = _normalize_data(data)
+    validated = _validate_decision(
+        name=name,
+        outcome=outcome,
+        reason=reason,
+        correlation_key=correlation_key,
+        alternatives=alternatives,
+        data=data,
+    )
 
     if coordinates.origin == "actor":
         if state.actor_decisions >= MAX_ACTOR_DECISIONS_PER_ATTEMPT:
@@ -494,52 +625,10 @@ async def record_decision(
             log.debug(DECISION_NO_SINK_EVENT, kind="decision")
         return DecisionReceipt(persisted=False, dropped_reason="no_sink")
 
-    redacted_reason = (
-        None
-        if validated_reason is None
-        else _bound_redacted_text(
-            redact_text(validated_reason, redact=redact), MAX_DECISION_REASON_CHARS
-        )
-    )
-    redacted_correlation_key = (
-        None
-        if validated_correlation_key is None
-        else _bound_redacted_text(
-            redact_text(validated_correlation_key, redact=redact),
-            MAX_DECISION_CORRELATION_KEY_CHARS,
-        )
-    )
-    redacted_alternatives = [
-        _bound_redacted_text(redact_text(item, redact=redact), MAX_DECISION_ALTERNATIVE_CHARS)
-        for item in validated_alternatives
-    ]
-    prepared_data = (
-        None
-        if normalized_data is None
-        else _bounded_decision_data(
-            normalized_data, raw_exceeds_cap=raw_data_exceeds_cap, redact=redact
-        )
-    )
-    envelope = _build_envelope(
-        coordinates=coordinates,
-        name=validated_name,
-        outcome=validated_outcome,
-        reason=redacted_reason,
-        alternatives=redacted_alternatives,
-        correlation_key=redacted_correlation_key,
-        data=prepared_data,
-    )
+    envelope = _encode_envelope(validated, coordinates=coordinates, redact=redact)
     try:
         event_id = await sink.append_decision_event(coordinates.job_id, envelope)
     except Exception as exc:  # Why: sink/database errors are best-effort and must never fail the actor; BaseException (cancellation, shutdown) still propagates.
-        error_class = type(exc).__name__
-        log.warning(
-            DECISION_PERSIST_FAILED_EVENT,
-            kind="decision",
-            decision_name=validated_name,
-            error_class=error_class,
-            error_message=safe_exception_message(exc),
-        )
-        record_decision_persist_failure(error_class)
+        error_class = log_decision_persist_failure(log, decision_name=validated.name, exc=exc)
         return DecisionReceipt(persisted=False, error_class=error_class)
     return DecisionReceipt(persisted=True, event_id=event_id)

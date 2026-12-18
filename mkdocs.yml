@@ -138,6 +138,7 @@ nav:
       - Production Workflows:
           - Reliability & Admission: guides/workflows/reliability.md
           - Running & Operations: guides/workflows/operations.md
+          - Run Review, Decisions & Lineage: guides/run-review-and-lineage.md
       - Patterns & Migrations:
           - Pattern Catalog: guides/patterns.md
           - Agent Fleets (LLM-gated): guides/agent-fleet.md

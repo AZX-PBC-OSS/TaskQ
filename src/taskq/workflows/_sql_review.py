@@ -20,11 +20,92 @@ from typing import Final
 from taskq._sql_render import render as shared_render
 from taskq.constants import require_schema
 from taskq.workflows._childflow import CHILD_FLOWS_OF_RUN_SQL_TEMPLATE
-from taskq.workflows._sql_status import WORKFLOW_NODES_SQL, ordinary_member_predicate
+from taskq.workflows._sql_status import (
+    CLAIMABLE_MARKERS_SQL,
+    COMPLETE_MEMBER_STATUSES_SQL,
+    FAILURE_TERMINAL_STATUSES_SQL,
+    absorbed_projection,
+    ordinary_member_predicate,
+)
 
 __all__ = ["ReviewSql", "review_sql"]
 
 _SQL_CACHE_SIZE: Final[int] = 32
+
+#: Aggregate one run's node derivation facts and per-status counts without
+#: streaming the node rows into Python. The held join reads every held signal
+#: for the run, so truncating the hold summary projection never changes the
+#: derived status.
+_RUN_NODE_SUMMARY_TEMPLATE: Final[str] = (
+    """\
+WITH held AS (
+    SELECT DISTINCT s.node_key, s.map_index
+    FROM "{schema}".wf_signals s
+    WHERE s.workflow_id = $1::uuid
+      AND s.status = 'held'
+),
+grouped AS (
+    SELECT n.status,
+           count(*)::bigint AS count,
+           bool_or(n.status = 'running') AS has_running,
+           bool_or(n.status IN __failure_terminal_statuses__ AND NOT n.absorbed)
+               AS has_unabsorbed_failed,
+           bool_or(
+               n.status = 'pending'
+               AND (
+                   n.held
+                   OR n.deps_pending > 0
+                   OR (
+                       n.blocking_reason IS NOT NULL
+                       AND n.blocking_reason NOT IN (__claimable_markers__)
+                   )
+               )
+           ) AS has_blocked,
+           bool_or(n.status = 'cancelled') AS has_cancelled,
+           bool_or(n.status IN __complete_member_statuses__ OR n.absorbed)
+               AS all_complete
+    FROM (
+        SELECT j.status::text AS status,
+               j.deps_pending,
+               j.metadata->>'blocking_reason' AS blocking_reason,
+               (h.node_key IS NOT NULL) AS held,
+               """
+    + absorbed_projection("j")
+    + """ AS absorbed
+        FROM "{schema}".jobs j
+        LEFT JOIN held h
+          ON h.node_key = j.step_key
+         AND h.map_index IS NOT DISTINCT FROM j.map_index
+        WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
+          AND j.metadata ? 'flow_id'
+          AND j.step_key <> '__flow__'
+          AND """
+    + ordinary_member_predicate("j")
+    + """
+    ) n
+    GROUP BY n.status
+)
+SELECT
+    COALESCE(sum(g.count), 0)::bigint AS step_count,
+    COALESCE(bool_or(g.has_running), false) AS has_running,
+    COALESCE(bool_or(g.has_unabsorbed_failed), false) AS has_unabsorbed_failed,
+    COALESCE(bool_or(g.has_blocked), false) AS has_blocked,
+    COALESCE(bool_and(g.all_complete), false) AS all_complete,
+    COALESCE(bool_or(g.has_cancelled), false) AS has_cancelled,
+    COALESCE(
+        jsonb_object_agg(g.status, g.count ORDER BY g.status),
+        '{}'::jsonb
+    ) AS steps_by_status
+FROM grouped g
+"""
+)
+_RUN_NODE_SUMMARY_SQL: Final[str] = (
+    _RUN_NODE_SUMMARY_TEMPLATE.replace(
+        "__failure_terminal_statuses__", FAILURE_TERMINAL_STATUSES_SQL
+    )
+    .replace("__claimable_markers__", CLAIMABLE_MARKERS_SQL)
+    .replace("__complete_member_statuses__", COMPLETE_MEMBER_STATUSES_SQL)
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -34,7 +115,7 @@ class ReviewSql:
     runs_page: str
     runs_page_after: str
     run_root: str
-    run_nodes: str
+    run_node_summary: str
     run_holds: str
     run_child_flows: str
     root_payload: str
@@ -298,16 +379,17 @@ SELECT j.id, j.actor, j.queue, j.status, j.created_at, j.started_at,
 FROM "{schema}".jobs j
 WHERE j.id = $1::uuid AND j.step_key = '__flow__'
 """,
-        run_nodes=shared_render(WORKFLOW_NODES_SQL, schema),
+        run_node_summary=shared_render(_RUN_NODE_SUMMARY_SQL, schema),
         run_holds=f"""
 SELECT s.id, s.node_key, s.signal_name, s.hold_epoch, s.map_index, s.status,
        s.created_at, s.expires_at, s.resolved_at
 FROM "{schema}".wf_signals s
 WHERE s.workflow_id = $1::uuid
 ORDER BY s.id ASC
+LIMIT $2
 """,
         run_child_flows=shared_render(CHILD_FLOWS_OF_RUN_SQL_TEMPLATE, schema)
-        + " ORDER BY cid ASC",
+        + " ORDER BY cid ASC LIMIT $2",
         root_payload=f"""
 SELECT j.payload, j.metadata->>'workflow' AS workflow
 FROM "{schema}".jobs j

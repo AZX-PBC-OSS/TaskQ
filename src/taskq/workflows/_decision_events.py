@@ -22,18 +22,23 @@ from taskq._decisions import (
     DecisionAttemptState,
     DecisionCoordinates,
     DecisionReceipt,
+    log_decision_persist_failure,
+    prepare_decision_envelope,
 )
 from taskq._decisions import record_decision as _record_decision
 from taskq._io_redact import WalkBudget, bounded_value_view
 from taskq._json import dumps_jsonb_str, dumps_str
-from taskq.backend._protocol import JobId
+from taskq.backend._protocol import EVENT_KIND_DECISION, JobId
+from taskq.constants import DEFAULT_EVENT_WRITER_BATCH_SIZE
 from taskq.obs import get_logger
 from taskq.workflows._capture import redact_capture
 
 if TYPE_CHECKING:
     import asyncpg
 
+    from taskq.backend._protocol import ConnLike
     from taskq.workflows._sql import WorkflowSql
+    from taskq.workflows._types import SkippedNode
 
 __all__ = [
     "PoolDecisionSink",
@@ -43,6 +48,7 @@ __all__ = [
     "emit_loop_completed",
     "emit_route_decisions",
     "emit_step_skipped",
+    "emit_step_skipped_batch",
     "exit_metadata",
     "loop_outcome_metadata",
     "route_metadata",
@@ -96,20 +102,41 @@ class PoolDecisionSink:
         self._wsql = wsql
         self._acquire_timeout = acquire_timeout
 
+    async def _arm_statement_timeout(self, conn: ConnLike) -> None:
+        if self._acquire_timeout is not None:
+            timeout_ms = max(1, int(self._acquire_timeout * 1000))
+            await conn.execute("SELECT set_config('statement_timeout', $1, true)", str(timeout_ms))
+
     async def append_decision_event(self, job_id: JobId, envelope: dict[str, object]) -> int:
         async with (
             self._pool.acquire(timeout=self._acquire_timeout) as conn,
             conn.transaction(),
         ):
-            if self._acquire_timeout is not None:
-                timeout_ms = max(1, int(self._acquire_timeout * 1000))
-                await conn.execute(
-                    "SELECT set_config('statement_timeout', $1, true)", str(timeout_ms)
-                )
+            await self._arm_statement_timeout(conn)
             event_id = await conn.fetchval(
                 self._wsql.decision_event_insert, job_id, dumps_jsonb_str(envelope)
             )
         return int(event_id)
+
+    async def append_decision_events(
+        self, entries: Sequence[tuple[JobId, dict[str, object]]]
+    ) -> None:
+        """Append a batch of decision rows in one bounded transaction."""
+        if not entries:
+            return
+        job_ids = [job_id for job_id, _ in entries]
+        payloads = [dumps_jsonb_str(envelope) for _, envelope in entries]
+        async with (
+            self._pool.acquire(timeout=self._acquire_timeout) as conn,
+            conn.transaction(),
+        ):
+            await self._arm_statement_timeout(conn)
+            await conn.execute(
+                self._wsql.decision_event_batch_insert,
+                job_ids,
+                payloads,
+                EVENT_KIND_DECISION,
+            )
 
 
 def route_metadata(
@@ -303,6 +330,65 @@ async def emit_step_skipped(
         claim_epoch=claim_epoch,
         acquire_timeout=acquire_timeout,
     )
+
+
+async def emit_step_skipped_batch(
+    pool: asyncpg.Pool,
+    wsql: WorkflowSql,
+    *,
+    skipped: Sequence[SkippedNode],
+    cause: SkipCause,
+    source: str,
+    attempt: int | None = None,
+    claim_epoch: int | None = None,
+    acquire_timeout: float | None = None,
+) -> None:
+    """Emit one ``step.skipped`` record per skipped node in bounded batches.
+
+    Best-effort post-commit: each batch is one short transaction and the first
+    persistence failure stops the remaining batches rather than multiplying
+    the outage. Per-row events and their envelopes are unchanged.
+    """
+    if not skipped:
+        return
+    sink = PoolDecisionSink(pool, wsql, acquire_timeout=acquire_timeout)
+    for start in range(0, len(skipped), DEFAULT_EVENT_WRITER_BATCH_SIZE):
+        batch = skipped[start : start + DEFAULT_EVENT_WRITER_BATCH_SIZE]
+        entries = [
+            (
+                node.job_id,
+                prepare_decision_envelope(
+                    coordinates=DecisionCoordinates(
+                        job_id=node.job_id,
+                        origin="engine",
+                        step_key=node.step_key,
+                        map_index=node.map_index,
+                        attempt=attempt,
+                        claim_epoch=claim_epoch,
+                    ),
+                    name=STEP_SKIPPED_DECISION,
+                    outcome=cause,
+                    data={"source": source},
+                ),
+            )
+            for node in batch
+        ]
+        try:
+            await sink.append_decision_events(entries)
+        except Exception as exc:  # Why: decision persistence is best-effort post-commit, so a failed batch stops the rest instead of multiplying the outage.
+            log_decision_persist_failure(
+                logger.bind(
+                    job_id=str(batch[0].job_id),
+                    origin="engine",
+                    cause=cause,
+                    source=source,
+                    batch_size=len(batch),
+                    remaining=len(skipped) - start - len(batch),
+                ),
+                decision_name=STEP_SKIPPED_DECISION,
+                exc=exc,
+            )
+            return
 
 
 async def emit_loop_completed(

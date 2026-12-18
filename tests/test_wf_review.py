@@ -19,8 +19,11 @@ from uuid import UUID
 import asyncpg
 import pytest
 from pydantic import BaseModel
+from tors import content_hash
 
 from taskq import BoundedValueView, WalkBudget
+from taskq._ids import new_job_id
+from taskq._json import dumps_jsonb_str
 from taskq.backend._protocol import JobId
 from taskq.backend.postgres import PostgresBackend
 from taskq.workflows import (
@@ -219,6 +222,132 @@ async def _fan_item(ctx: StepContext, item: str) -> str:
 
 async def _large_tail(ctx: StepContext, items: list[str]) -> dict[str, object]:
     return {"count": len(items), "blob": _large_blob()}
+
+
+async def _seed_review_node(
+    conn: asyncpg.Connection,
+    schema: str,
+    run_id: JobId,
+    step_key: str,
+    status: str,
+    *,
+    job_id: JobId | None = None,
+    deps_pending: int = 0,
+    blocking_reason: str | None = None,
+) -> JobId:
+    node_id = job_id or new_job_id()
+    metadata: dict[str, object] = {"flow_id": str(run_id)}
+    if blocking_reason is not None:
+        metadata["blocking_reason"] = blocking_reason
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, "
+        "step_key, deps_pending, metadata, fairness_key) "
+        "VALUES ($1, 'wf', 'default', '{}'::jsonb, 3, 'transient', $2, $3, $4, "
+        "$5::jsonb, $6)",
+        node_id,
+        status,
+        step_key,
+        deps_pending,
+        dumps_jsonb_str(metadata),
+        str(run_id),
+    )
+    return node_id
+
+
+@pytest.mark.integration
+async def test_get_run_derives_status_and_counts_for_every_job_status(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    cases = (
+        ((), "pending"),
+        (("pending",), "pending"),
+        (("scheduled",), "pending"),
+        (("running", "failed"), "running"),
+        (("failed",), "failed"),
+        (("crashed",), "failed"),
+        (("abandoned",), "failed"),
+        (("cancelled",), "cancelled"),
+        (("succeeded", "succeeded"), "complete"),
+    )
+    reviewer = RunReviewer(wf_pool, wf_schema)
+
+    for statuses, expected_status in cases:
+        run_id = await seed_flow(wf_conn, wf_schema)
+        for index, status in enumerate(statuses):
+            await _seed_review_node(wf_conn, wf_schema, run_id, f"node-{index}", status)
+
+        run = await reviewer.get_run(run_id)
+        assert run is not None
+        assert run.derived_status == expected_status
+        assert run.step_count == len(statuses)
+        assert run.steps_by_status == {
+            status: statuses.count(status) for status in sorted(set(statuses))
+        }
+
+
+@pytest.mark.integration
+async def test_get_run_derives_absorbed_failure_through_parent_outcome(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    run_id = await seed_flow(wf_conn, wf_schema)
+    parent_id = new_job_id()
+    child_id = new_job_id()
+    for job_id, step_key, status in (
+        (parent_id, "parent", "failed"),
+        (child_id, "child", "succeeded"),
+    ):
+        await _seed_review_node(wf_conn, wf_schema, run_id, step_key, status, job_id=job_id)
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".wf_edge '
+        "(child_id, parent_id, flow_id, failure_policy) "
+        "VALUES ($1, $2, $3, 'collect')",
+        child_id,
+        parent_id,
+        run_id,
+    )
+
+    run = await RunReviewer(wf_pool, wf_schema).get_run(run_id)
+    assert run is not None
+    assert run.derived_status == "complete"
+    assert run.steps_by_status == {"failed": 1, "succeeded": 1}
+
+
+@pytest.mark.integration
+async def test_get_run_distinguishes_join_wait_from_claimable_join(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    blocked_run = await seed_flow(wf_conn, wf_schema)
+    await _seed_review_node(
+        wf_conn,
+        wf_schema,
+        blocked_run,
+        "join",
+        "pending",
+        deps_pending=1,
+        blocking_reason="join",
+    )
+    claimable_run = await seed_flow(wf_conn, wf_schema)
+    await _seed_review_node(
+        wf_conn,
+        wf_schema,
+        claimable_run,
+        "join",
+        "pending",
+        blocking_reason="join",
+    )
+    reviewer = RunReviewer(wf_pool, wf_schema)
+
+    blocked = await reviewer.get_run(blocked_run)
+    claimable = await reviewer.get_run(claimable_run)
+    assert blocked is not None and blocked.derived_status == "blocked"
+    assert claimable is not None and claimable.derived_status == "pending"
 
 
 # ── Test pool instrumentation ───────────────────────────────────────────
@@ -575,6 +704,68 @@ async def test_get_run_reports_hold_summary_and_pending_upstream_stub(
 
 
 @pytest.mark.integration
+async def test_get_run_bounds_holds_and_child_links_without_losing_derived_status(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    run_id = await seed_flow(wf_conn, wf_schema, status="running", workflow="wf_bounded_review")
+    held_node = new_job_id()
+    held_hold_id = UUID(int=101)
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, max_attempts, '
+        "retry_kind, status, step_key, metadata, fairness_key) "
+        "VALUES ($1, 'wf', 'default', '{}'::jsonb, 3, 'transient', 'pending', 'waiting', "
+        "$2::jsonb, $3)",
+        held_node,
+        dumps_jsonb_str({"flow_id": str(run_id), "hold": str(held_hold_id)}),
+        str(run_id),
+    )
+    await wf_conn.execute(
+        f'''INSERT INTO "{wf_schema}".wf_signals
+                (id, workflow_id, node_key, signal_name, hold_epoch, map_index, call_id,
+                 status, created_at, resolved_at)
+            SELECT u.id, $1::uuid, 'earlier', 'Report', 1, NULL,
+                   'call-' || u.ord::text, 'delivered', now(), now()
+            FROM unnest($2::uuid[]) WITH ORDINALITY AS u(id, ord)''',
+        run_id,
+        [UUID(int=index) for index in range(1, 101)],
+    )
+    await wf_conn.execute(
+        f'''INSERT INTO "{wf_schema}".wf_signals
+                (id, workflow_id, node_key, signal_name, hold_epoch, map_index, call_id, status)
+            VALUES ($1, $2, 'waiting', 'Report', 1, NULL, 'call-held', 'held')''',
+        held_hold_id,
+        run_id,
+    )
+    await wf_conn.execute(
+        f'''WITH children AS (
+                SELECT uuidv7() AS id FROM generate_series(1, 101)
+            )
+            INSERT INTO "{wf_schema}".jobs
+                (id, actor, queue, payload, max_attempts, retry_kind, status, step_key,
+                 metadata, idempotency_scope, idempotency_key)
+            SELECT id, 'flow', 'default', '{{}}'::jsonb, 3, 'transient', 'pending', '__flow__',
+                   jsonb_build_object('flow_id', id::text, 'workflow', 'wf_bounded_child',
+                                      'parent_flow_id', $1::text),
+                   'workflow-run', 'flow:' || id::text
+            FROM children''',
+        str(run_id),
+    )
+
+    run = await RunReviewer(wf_pool, wf_schema).get_run(run_id)
+    assert run is not None
+    assert run.holds_truncated is True
+    assert len(run.holds) == 100
+    assert {hold.status for hold in run.holds} == {"delivered"}
+    assert run.derived_status == "blocked"
+    assert run.step_count == 1
+    assert run.steps_by_status == {"pending": 1}
+    assert run.child_flow_ids_truncated is True
+    assert len(run.child_flow_ids) == 100
+
+
+@pytest.mark.integration
 async def test_run_review_links_parent_and_child_flows(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
@@ -658,11 +849,24 @@ async def test_iteration_targets_read_ledger_results_and_filter_decisions(
     done_io = await reviewer.get_step_io(claim.flow_id, StepTarget("counter", iteration=1))
     assert final_io is not None and final_io.result == 1
     assert refine_io is not None and refine_io.result == {"done": False, "feedback": 1}
+    assert refine_io.wf_loop_outcome == {"outcome": "refine", "iteration": 0}
+    assert refine_io.result_size_bytes == len(dumps_jsonb_str(refine_io.result).encode())
+    assert refine_io.wf_result_hash == {
+        "algorithm": "tors-content-hash-v1",
+        "value": content_hash(refine_io.result),
+    }
     assert done_io is not None and done_io.result == {"done": True, "payload": 1}
+    assert done_io.wf_loop_outcome == {"outcome": "done", "iteration": 1}
+    assert done_io.result_size_bytes == len(dumps_jsonb_str(done_io.result).encode())
+    assert done_io.wf_result_hash == {
+        "algorithm": "tors-content-hash-v1",
+        "value": content_hash(done_io.result),
+    }
 
     refine_view = await reviewer.get_step_io_view(claim.flow_id, StepTarget("counter", iteration=0))
     assert refine_view is not None and refine_view.result is not None
     assert refine_view.result.value == {"done": False, "feedback": 1}
+    assert refine_view.wf_loop_outcome == {"outcome": "refine", "iteration": 0}
     assert await reviewer.get_step_io(claim.flow_id, StepTarget("counter", iteration=99)) is None
     assert (
         await reviewer.get_step_io_view(claim.flow_id, StepTarget("counter", iteration=99)) is None
@@ -687,6 +891,43 @@ async def test_iteration_targets_read_ledger_results_and_filter_decisions(
     assert [item.wf_loop_outcome for item in steps.items if item.step_key == "counter"] == [
         {"outcome": "done", "iteration": 1}
     ]
+
+
+@pytest.mark.integration
+async def test_failed_iteration_preserves_payload_without_success_outcome_or_hash(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    async def body(ctx: StepContext, carry: int) -> Done[int] | Refine[int]:
+        if carry == 0:
+            return Refine(1)
+        return cast("Done[int]", {"shape": "not-a-loop-result"})
+
+    app = WorkflowApp()
+
+    @app.workflow("wf_review_failed_iteration")
+    def _flow() -> Promise[object]:
+        return build(loop("counter", body, initial=0, max_iterations=4))
+
+    runner = FlowRunner(app.get("wf_review_failed_iteration"), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+    assert await runner.drive(claim.flow_id) == "terminal"
+    reviewer = RunReviewer(wf_pool, wf_schema)
+
+    failed = await reviewer.get_step_io(claim.flow_id, StepTarget("counter", iteration=1))
+    assert failed is not None
+    assert failed.status == "failed"
+    assert failed.error_class == "LoopBodyShapeError"
+    assert failed.result == {"shape": {"shape": "not-a-loop-result"}}
+    assert failed.has_result is True
+    assert failed.result_size_bytes == len(dumps_jsonb_str(failed.result).encode())
+    assert failed.wf_result_hash is None
+    assert failed.wf_loop_outcome is None
+
+    refined = await reviewer.get_step_io(claim.flow_id, StepTarget("counter", iteration=0))
+    assert refined is not None
+    assert refined.result == {"done": False, "feedback": 1}
+    assert refined.wf_loop_outcome == {"outcome": "refine", "iteration": 0}
 
 
 @pytest.mark.integration
@@ -762,7 +1003,9 @@ FROM ids"""
     checks = (
         ("runs_page", sql.runs_page, (None, None, 51)),
         ("runs_page_after", sql.runs_page_after, (None, None, run_id, 51)),
-        ("run_child_flows", sql.run_child_flows, (run_id,)),
+        ("run_node_summary", sql.run_node_summary, (run_id,)),
+        ("run_holds", sql.run_holds, (run_id, 101)),
+        ("run_child_flows", sql.run_child_flows, (run_id, 101)),
     )
     for name, statement, args in checks:
         record = await wf_conn.fetchrow(

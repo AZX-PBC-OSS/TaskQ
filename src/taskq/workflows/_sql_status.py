@@ -273,6 +273,15 @@ FAILURE_TERMINAL_STATUSES_SQL: Final[str] = (
     "(" + ",".join(f"'{s}'" for s in sorted(TERMINAL_STATUSES - {"succeeded", "cancelled"})) + ")"
 )
 
+#: The statuses that count as complete-class members in the derivation's
+#: terminal-complete row after the crashed/abandoned fold: every terminal
+#: status except cancelled, plus the collector's skipped vocabulary.
+COMPLETE_MEMBER_STATUSES_SQL: Final[str] = (
+    "("
+    + ",".join(f"'{s}'" for s in sorted((set(TERMINAL_STATUSES) - {"cancelled"}) | {"skipped"}))
+    + ")"
+)
+
 
 # ── the absorption record (the flow-fenced join fix) ──────
 # One predicate, and every rendering site applies its own status gate:

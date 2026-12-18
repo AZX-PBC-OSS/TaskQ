@@ -2,7 +2,7 @@
 
 TaskQ's recorded job transitions are appended to ``taskq.job_events``. Today's
 writers emit ``state_change``, ``cancel_request`` and ``decision`` (structured
-actor decision records); the column also documents
+actor and workflow-engine decision records); the column also documents
 ``heartbeat_miss`` and ``progress`` for future or third-party writers. This
 module tails that log from a caller-persisted ``event_id`` cursor and yields
 :class:`EventRow` objects::

@@ -1,5 +1,6 @@
 """Negative BOLA isolation tests for ``taskq.web.runs`` over real PostgreSQL."""
 
+# ruff: noqa: S608  # Why: the test schema identifier is fixture-derived and validated; every caller value is $N-bound.
 from __future__ import annotations
 
 import asyncio
@@ -266,6 +267,99 @@ async def test_run_review_bounds_related_child_link_authorization(
     assert set(body["child_flow_ids"]) <= {str(child) for child in children}
     assert body["family_links_incomplete"] is True
     assert len(calls) == 101
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("with_authorize_run", [False, True], ids=["no-hook", "hook"])
+async def test_run_review_bounds_holds_and_child_links_in_every_hook_mode(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    with_authorize_run: bool,
+) -> None:
+    schema = module_pg_schema.schema_name
+    parent = new_job_id()
+    children = [new_job_id() for _ in range(101)]
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        parent,
+        step_key="__flow__",
+        status="pending",
+        metadata={"flow_id": str(parent), "workflow": "wf_bounded_http"},
+    )
+    for child in children:
+        await seed_job(
+            clean_pg_conn,
+            schema,
+            child,
+            step_key="__flow__",
+            status="pending",
+            metadata={
+                "flow_id": str(child),
+                "workflow": "wf_bounded_http",
+                "parent_flow_id": str(parent),
+            },
+        )
+    held_node = new_job_id()
+    held_hold_id = UUID(int=101)
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        held_node,
+        step_key="waiting",
+        status="pending",
+        metadata={"flow_id": str(parent), "hold": str(held_hold_id)},
+    )
+    await clean_pg_conn.execute(
+        f'''INSERT INTO "{schema}".wf_signals
+                (id, workflow_id, node_key, signal_name, hold_epoch, map_index, call_id,
+                 status, created_at, resolved_at)
+            SELECT u.id, $1::uuid, 'earlier', 'Report', 1, NULL,
+                   'call-' || u.ord::text, 'delivered', now(), now()
+            FROM unnest($2::uuid[]) WITH ORDINALITY AS u(id, ord)''',
+        parent,
+        [UUID(int=index) for index in range(1, 101)],
+    )
+    await clean_pg_conn.execute(
+        f'''INSERT INTO "{schema}".wf_signals
+                (id, workflow_id, node_key, signal_name, hold_epoch, map_index, call_id, status)
+            VALUES ($1, $2, 'waiting', 'Report', 1, NULL, 'call-held', 'held')''',
+        held_hold_id,
+        parent,
+    )
+    calls: list[tuple[UUID, str]] = []
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        calls.append((run_id, action))
+        return True
+
+    router = create_router(
+        runs_pool,
+        schema=schema,
+        authorize_run=_authorize_run if with_authorize_run else None,
+    )
+    async with _client(router) as client:
+        response = await client.get(f"/runs/{parent}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["derived_status"] == "blocked"
+    assert body["holds_truncated"] is True
+    assert len(body["holds"]) == 100
+    assert {hold["status"] for hold in body["holds"]} == {"delivered"}
+    assert str(held_hold_id) not in response.text
+    assert body["child_flow_ids_truncated"] is True
+    assert body["family_links_incomplete"] is True
+    assert len(body["child_flow_ids"]) == 100
+    assert set(body["child_flow_ids"]) <= {str(child) for child in children}
+    if with_authorize_run:
+        assert len(calls) == 101
+        assert calls[0] == (parent, "read")
+        assert {run_id for run_id, _ in calls[1:]} <= set(children)
+    else:
+        assert calls == []
 
 
 @pytest.mark.integration

@@ -23,7 +23,6 @@ processing or cancellation never holds a transaction or a pooled connection.
 from __future__ import annotations
 
 import math
-from collections import Counter
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -34,6 +33,7 @@ from uuid import UUID
 from taskq._decisions import DecisionPage, DecisionRecord, Page
 from taskq._ids import canonical_job_id
 from taskq._io_redact import BoundedValueView, WalkBudget, bounded_value_view
+from taskq._json import dumps_jsonb_str
 from taskq._json import loads as _json_loads
 from taskq._query import InvalidQueryError
 from taskq.backend._protocol import EVENT_KIND_DECISION, EventRow, JobId, JobStatus
@@ -46,8 +46,13 @@ from taskq.connections import (
 )
 from taskq.constants import BIGINT_MAX, require_schema
 from taskq.inspection import decisions_possibly_pruned
+from taskq.workflows._cache import result_hash_metadata
 from taskq.workflows._sql_review import ReviewSql, review_sql
-from taskq.workflows._status import NodeView, WorkflowStatus, derive_workflow_status
+from taskq.workflows._status import (
+    WorkflowStatus,
+    WorkflowStatusFacts,
+    derive_workflow_status_from_facts,
+)
 from taskq.workflows.api._runner_codec import decode_flow_input, decode_result
 from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
 from taskq.workflows.api._sql_runner import INPUT_KEY, ITEM_KEY, WF_ARGS_KEY
@@ -86,6 +91,8 @@ _DEFAULT_ACQUIRE_TIMEOUT_S: Final[float] = 5.0
 _DEFAULT_WALK_BUDGET: Final[WalkBudget] = WalkBudget()
 DEFAULT_STATEMENT_TIMEOUT_S: Final[float] = 5.0
 _INLINE_PARENT_BATCH_SIZE: Final[int] = 16
+_MAX_RUN_HOLDS: Final[int] = 100
+_MAX_RUN_CHILD_FLOW_LINKS: Final[int] = 100
 _INT64_MAX: Final[int] = BIGINT_MAX
 _INPUT_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset({INPUT_KEY, WF_ARGS_KEY, ITEM_KEY})
 
@@ -144,6 +151,8 @@ class RunReview:
     step_count: int
     steps_by_status: dict[str, int]
     holds: tuple[HoldSummary, ...]
+    child_flow_ids_truncated: bool = False
+    holds_truncated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -733,34 +742,49 @@ class RunReviewer:
         return root is not None
 
     async def get_run(self, run_id: JobId | UUID | str) -> RunReview | None:
-        """Return one run's summary, derived status, family links, and holds."""
+        """Return one run's summary, derived status, bounded family links, and holds.
+
+        Node status and counts are computed in PostgreSQL, so the query never
+        streams the full node set into Python. Hold summaries and child flow
+        links are each bounded at 100 rows and carry explicit truncation
+        flags; the derived status still reads every node and held signal.
+        """
         run = _coerce_job_id(run_id, what="run_id")
         async with self._read_session() as conn:
             root = await conn.fetchrow(self._sql.run_root, run)
             if root is None:
                 return None
-            node_rows = await conn.fetch(self._sql.run_nodes, run)
-            hold_rows = await conn.fetch(self._sql.run_holds, run)
-            child_rows = await conn.fetch(self._sql.run_child_flows, run)
-
-        holds = tuple(_hold_summary_from_record(row) for row in hold_rows)
-        held_keys = {(hold.node_key, hold.map_index) for hold in holds if hold.status == "held"}
-        node_views: list[NodeView] = []
-        for row in node_rows:
-            step_key = str(row["step_key"])
-            map_index = _optional_int(row["map_index"])
-            node_views.append(
-                NodeView(
-                    status=str(row["status"]),
-                    deps_pending=int(row["deps_pending"] or 0),
-                    blocking_reason=_optional_str(row["blocking_reason"]),
-                    held=(step_key, map_index) in held_keys,
-                    absorbed=bool(row["absorbed"]),
-                )
+            node_summary = await conn.fetchrow(self._sql.run_node_summary, run)
+            hold_rows = await conn.fetch(self._sql.run_holds, run, _MAX_RUN_HOLDS + 1)
+            child_rows = await conn.fetch(
+                self._sql.run_child_flows, run, _MAX_RUN_CHILD_FLOW_LINKS + 1
             )
-        derived = derive_workflow_status(tuple(node_views))
-        status_counts = Counter(str(row["status"]) for row in node_rows)
-        child_flow_ids = tuple(_row_job_id(row["cid"]) for row in child_rows)
+
+        if node_summary is None:
+            raise RuntimeError("run node summary query returned no row")
+        raw_counts = (
+            jsonb_to_dict(
+                node_summary["steps_by_status"], column="run_node_summary.steps_by_status"
+            )
+            or {}
+        )
+        steps_by_status = {
+            str(status): int(cast("int", count)) for status, count in sorted(raw_counts.items())
+        }
+        derived = derive_workflow_status_from_facts(
+            WorkflowStatusFacts(
+                node_count=int(node_summary["step_count"]),
+                has_running=bool(node_summary["has_running"]),
+                has_unabsorbed_failed=bool(node_summary["has_unabsorbed_failed"]),
+                has_blocked=bool(node_summary["has_blocked"]),
+                all_complete=bool(node_summary["all_complete"]),
+                has_cancelled=bool(node_summary["has_cancelled"]),
+            )
+        )
+        holds = tuple(_hold_summary_from_record(row) for row in hold_rows[:_MAX_RUN_HOLDS])
+        child_flow_ids = tuple(
+            _row_job_id(row["cid"]) for row in child_rows[:_MAX_RUN_CHILD_FLOW_LINKS]
+        )
         return RunReview(
             run_id=JobId(root["id"]),
             workflow=_optional_str(root["workflow"]),
@@ -778,9 +802,11 @@ class RunReviewer:
             parent_node_id=canonical_job_id(root["parent_node_id_text"]),
             parent_step_key=_optional_str(root["parent_step_key"]),
             child_flow_ids=child_flow_ids,
-            step_count=len(node_rows),
-            steps_by_status=dict(sorted(status_counts.items())),
+            step_count=int(node_summary["step_count"]),
+            steps_by_status=steps_by_status,
             holds=holds,
+            child_flow_ids_truncated=len(child_rows) > _MAX_RUN_CHILD_FLOW_LINKS,
+            holds_truncated=len(hold_rows) > _MAX_RUN_HOLDS,
         )
 
     async def list_steps(
@@ -1224,9 +1250,44 @@ class RunReviewer:
                 if capture is not None:
                     capture_attempt = int(iteration_row["attempt"])
                     capture_status = str(iteration_row["status"])
+                iteration_succeeded = str(iteration_row["status"]) == "succeeded"
+                iteration_doc = _json_object(target_result)
+                iteration_result_json = (
+                    None
+                    if target_result is None
+                    else dumps_jsonb_str(
+                        _json_loads(target_result)
+                        if isinstance(target_result, str)
+                        else target_result
+                    )
+                )
                 summary = replace(
                     summary,
                     has_result=target_result is not None,
+                    result_size_bytes=(
+                        None
+                        if iteration_result_json is None
+                        else len(iteration_result_json.encode("utf-8"))
+                    ),
+                    # The row carries the loop's final transition. An iteration
+                    # target must describe the ledger iteration being returned.
+                    wf_loop_outcome=(
+                        {
+                            "outcome": (
+                                "done"
+                                if iteration_doc is not None and iteration_doc.get("done") is True
+                                else "refine"
+                            ),
+                            "iteration": target.iteration,
+                        }
+                        if iteration_succeeded
+                        else None
+                    ),
+                    wf_result_hash=(
+                        None
+                        if iteration_result_json is None or not iteration_succeeded
+                        else result_hash_metadata(iteration_result_json)
+                    ),
                 )
             else:
                 capture_row = await conn.fetchrow(

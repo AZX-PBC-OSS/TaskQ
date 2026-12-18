@@ -35,7 +35,7 @@ from taskq.constants import (
 from taskq.obs import get_logger
 from taskq.workflows._decision_events import (
     emit_exit_selected,
-    emit_step_skipped,
+    emit_step_skipped_batch,
     exit_metadata,
 )
 from taskq.workflows._sql import BLOCKING_REASON_CHAIN_BARRIER
@@ -167,17 +167,14 @@ class ExitOps(_ExitHost):
                 skipped_keys=[node.step_key for node in exit_final.skipped],
                 acquire_timeout=self._acquire_timeout,
             )
-            for skipped_node in exit_final.skipped:
-                await emit_step_skipped(
-                    self.pool,
-                    self.wsql,
-                    job_id=skipped_node.job_id,
-                    step_key=skipped_node.step_key,
-                    map_index=skipped_node.map_index,
-                    cause="exit",
-                    source=step_key,
-                    acquire_timeout=self._acquire_timeout,
-                )
+            await emit_step_skipped_batch(
+                self.pool,
+                self.wsql,
+                skipped=exit_final.skipped,
+                cause="exit",
+                source=step_key,
+                acquire_timeout=self._acquire_timeout,
+            )
         return exit_final
 
     def _descendants_of(self, node_key: str) -> set[str]:

@@ -107,7 +107,6 @@ _MAX_STEPS_LIMIT: Final[int] = 200
 _MAX_TRACE_LIMIT: Final[int] = 200
 _MAX_DECISIONS_LIMIT: Final[int] = 100
 _MAX_TREE_NODES: Final[int] = 200
-_MAX_CHILD_FLOW_LINKS: Final[int] = 100
 _PG_UNAVAILABLE_DETAIL: Final[str] = "postgres_unavailable"
 _RETRY_AFTER_HEADERS: Final[dict[str, str]] = {"Retry-After": "2"}
 
@@ -181,12 +180,15 @@ class HoldSummaryResponse(_ResponseModel):
 
 
 class RunReviewResponse(_ResponseModel):
-    """One run's summary facts, derived status, family links, and holds.
+    """One run's summary facts, derived status, bounded family links, and holds.
 
     ``family_links_incomplete`` is true when a parent or child flow link (or
     the parent node/step provenance tied to a denied parent flow) was withheld
-    because ``authorize_run`` denied the linked run, or when the bounded child
-    link projection omitted links beyond its cap.
+    because ``authorize_run`` denied the linked run, or when child flow links
+    exceeded their projection cap (in every authorization mode).
+    ``child_flow_ids_truncated`` and ``holds_truncated`` name the capped
+    projections directly. Derived status and counts always read the complete
+    node and held-signal facts, even when holds are truncated.
     """
 
     run_id: UUID
@@ -205,10 +207,12 @@ class RunReviewResponse(_ResponseModel):
     parent_node_id: UUID | None = None
     parent_step_key: str | None = None
     child_flow_ids: list[UUID] = Field(default_factory=list[UUID])
+    child_flow_ids_truncated: bool = False
     family_links_incomplete: bool = False
     step_count: int
     steps_by_status: dict[str, int] = Field(default_factory=dict[str, int])
     holds: list[HoldSummaryResponse] = Field(default_factory=list[HoldSummaryResponse])
+    holds_truncated: bool = False
 
 
 class StepSummaryResponse(_ResponseModel):
@@ -727,9 +731,11 @@ def create_router(
         allows access. On direct run routes it runs before any PostgreSQL
         query; on ``GET /runs`` it filters the bounded window alongside
         *authorize_list_runs* and fails closed with HTTP 403 when
-        *authorize_list_runs* is omitted. Related parent links and at most 100
-        child flow links are also checked with action ``"read"``; denied or
-        over-cap links are withheld and ``family_links_incomplete`` is set.
+        *authorize_list_runs* is omitted. Related parent links and the bounded
+        100-child-link projection are also checked with action ``"read"``;
+        denied or over-cap links are withheld and ``family_links_incomplete``
+        is set. Run detail also bounds hold summaries at 100 rows and reports
+        ``holds_truncated`` without changing the derived status.
     authorize_list_runs:
         Optional async collection hook ``(request) -> bool`` invoked before
         querying ``GET /runs``.
@@ -891,15 +897,17 @@ def create_router(
 
     async def _run_review_response(request: Request, run: RunReview) -> RunReviewResponse:
         response = RunReviewResponse.model_validate(run)
+        update: dict[str, Any] = {}
+        if run.child_flow_ids_truncated:
+            update["family_links_incomplete"] = True
         if authorize_run is None:
-            return response
+            return response.model_copy(update=update) if update else response
         related_ids: list[UUID] = []
         if run.parent_flow_id is not None:
             related_ids.append(cast("UUID", run.parent_flow_id))
-        bounded_child_ids = run.child_flow_ids[:_MAX_CHILD_FLOW_LINKS]
+        bounded_child_ids = run.child_flow_ids
         related_ids.extend(cast("UUID", child_id) for child_id in bounded_child_ids)
         allowed = await _related_run_authorization(request, related_ids, operation="run_links")
-        update: dict[str, Any] = {}
         parent_id = cast("UUID | None", run.parent_flow_id)
         if parent_id is not None and not allowed[parent_id]:
             update.update(

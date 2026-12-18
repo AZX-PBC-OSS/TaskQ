@@ -5,7 +5,9 @@ than what it shows: write actions, CSRF, dedicated connection pools, mounting
 under a path or sub-application, content security, and programmatic settings.
 
 For the quick start, the views, and authentication, see
-[Admin UI](../admin-ui.md).
+[Admin UI](../admin-ui.md). For run review, decisions, actor lineage, and the
+standalone read-only JSON API, see
+[Run review, decisions, and actor lineage](../run-review-and-lineage.md).
 
 ## Enabling write actions
 
@@ -199,6 +201,52 @@ The parameters that matter most:
 `include_in_schema=True` is for API explorers, not code generation. SSE wire
 formats are not expressible as JSON schema, and GET/HEAD route pairs can
 produce duplicate `operationId` values.
+
+### Run review JSON router beside the Admin UI
+
+The Admin UI's workflow and job pages consume `RunReviewer` and `JobInspector`.
+An embedding application that also wants the read-only JSON API can mount
+`taskq.web.runs.create_router` beside the Admin UI. The runs router has its own
+fail-closed auth gate (`TASKQ_RUNS_REQUIRE_AUTH`), per-resource authorization
+hooks, and always-redacted responses, and every response carries
+`Cache-Control: no-store`.
+
+```python no-exec - needs a host pool, auth dependency, and authorization hooks
+from fastapi import FastAPI
+
+from taskq.web.admin import create_router as create_admin_router
+from taskq.web.admin import setup_admin_state
+from taskq.web.runs import create_router as create_runs_router
+
+admin_bundle = create_admin_router(
+    pg_pool,
+    schema="taskq",
+    auth_dependency=require_operator,
+    workflow_app=workflow_app,
+    base_path="/admin",
+)
+runs_router = create_runs_router(
+    pg_pool,
+    schema="taskq",
+    workflow_app=workflow_app,
+    auth_dependency=require_operator,
+    authorize_list_runs=can_list_runs,
+    authorize_run=can_read_run,
+    authorize_job=can_read_job,
+)
+app = FastAPI()
+setup_admin_state(app, admin_bundle)
+app.include_router(admin_bundle.router, prefix="/admin")
+app.include_router(runs_router)
+```
+
+Pass the same `workflow_app` to both routers when workflow definitions declare a
+`redact=` hook, so Admin pages and JSON responses apply the same redaction. The
+Admin run page renders the graph, step trace, node decisions, resolved upstream
+inputs, and job links. The job page renders actor lineage and recorded
+decisions. See [Run review, decisions, and actor lineage](../run-review-and-lineage.md)
+for the endpoint reference, authorization rules, and the `RunReviewer` and
+`JobInspector` Python surfaces.
 
 ### Lifespan wiring
 
@@ -461,6 +509,8 @@ route and can replace the header; append rather than assign if you own one.
 ## Related documentation
 
 - [Admin UI](../admin-ui.md): quick start, views, and authentication.
+- [Run review, decisions, and actor lineage](../run-review-and-lineage.md):
+  `RunReviewer`, `JobInspector`, decision records, and the runs JSON router.
 - [FastAPI integration](../fastapi.md): the app factory and lifespan recipe.
 - [SSO](../sso.md): OIDC and SAML dependencies for `auth_dependency`.
 - [Progress](../progress.md): the per-job progress router and SSE.

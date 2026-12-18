@@ -295,7 +295,7 @@ schema, and nothing is in `public`.
 |---|---|---|
 | `jobs` | Current snapshot of every live and terminal job, including the retry curve stamped at enqueue (`retry_base_seconds`, `retry_cap_seconds`, `retry_backoff`, `retry_jitter`) so a reclaim can reconstruct the policy. | Enqueue, dispatch claim, consumer terminal writes, sweeps |
 | `job_attempts` | Per-attempt history, keyed `(job_id, attempt)`, cascading from its job. | Consumer, reclaim and deadline sweeps, heartbeat isolate |
-| `job_events` | Immutable append-only transition, cancel, heartbeat, and progress log. The cursor `watch_events` and `poll_reclaim_events` resume from. | Consumer, sweeps, cancel and retry paths, progress flush |
+| `job_events` | Immutable append-only transition, cancel, heartbeat, progress, and decision log. The cursor `watch_events` and `poll_reclaim_events` resume from. | Consumer, sweeps, cancel and retry paths, progress flush, decision writers |
 | `job_events_prune_state` | The event-retention watermark: the highest `job_events` id a retention deleter has committed at or below. A stream cursor behind it fails visibly. | Event-retention and terminal-prune sweeps |
 | `jobs_archive`, `job_attempts_archive` | Terminal rows moved out of the hot tables by the daily prune sweep, then hard-deleted by archive expiry once `expire_at` passes. | Prune and archive-expiry sweeps |
 | `workers` | Worker liveness and membership: hostname, pid, queues, `worker_label`, `workgroup_instance`, `last_seen_at`. | Worker heartbeat, `cleanup_stale_workers` |
@@ -364,7 +364,7 @@ distinguishing sub-types such as `DeadlineExceeded`, `WorkerCrashed`, and
 `MaxAttemptsExceeded`.
 
 `job_events` is append-only and immutable. `kind` is one of `state_change`,
-`cancel_request`, `heartbeat_miss`, or `progress`, and `detail` holds the
+`cancel_request`, `heartbeat_miss`, `progress`, or `decision`, and `detail` holds the
 kind-specific payload. Rows are deleted by cascade when their parent job is
 pruned and are never archived, which is why the admin job-detail page shows an
 empty event log for an archived job and displays an archived banner.
