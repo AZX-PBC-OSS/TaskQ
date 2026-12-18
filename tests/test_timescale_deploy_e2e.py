@@ -20,16 +20,22 @@ The pinned surface:
 * the disable mirror: the deployed-and-converted schema goes back to
   vanilla with every row counted and every traded-away behavior
   restored (the restored PK rejects duplicates, the restored FK rejects
-  orphan attempts).
+  orphan attempts);
+* the disable CLI under parent/child lock contention: a real subprocess
+  waits out a concurrent ``jobs`` delete and still converges cleanly.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import os
 import subprocess
 import sys
 import uuid
 from collections.abc import Iterator
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import asyncpg
@@ -41,10 +47,14 @@ from taskq.testing._shared_containers import creator_labels, with_ephemeral_data
 from taskq.testing.assertions import plain_cli_output
 from taskq.testing.pg import create_running_job
 from taskq.timescale import disable_hypertables
-from tests.test_timescaledb_hypertables import _TIMESCALE_IMAGE_DEFAULT
+from tests._pg_locks import wait_for_lock_waiter
+from tests.test_timescaledb_hypertables import _TIMESCALE_IMAGE_DEFAULT, _seed_history
 
 _PG_IMAGE = os.environ.get("TASKQ_TEST_PG_IMAGE") or "postgres:18-alpine"
 _TIMESCALE_IMAGE = os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or _TIMESCALE_IMAGE_DEFAULT
+# Why: pytest's ``pythonpath`` only binds this checkout's ``src`` inside the
+# test process; subprocesses need it on PYTHONPATH to import this tree's taskq.
+_REPO_SRC = Path(__file__).resolve().parents[1] / "src"
 
 
 @pytest.fixture(scope="module")
@@ -113,18 +123,25 @@ def _invoke_migrate_disable_hypertables(
     return _invoke_migrate(dsn, schema, ["migrate", "disable-hypertables"], flag=flag)
 
 
-def _invoke_migrate(
-    dsn: str, schema: str, argv: list[str], *, flag: bool
-) -> subprocess.CompletedProcess[str]:
+def _migrate_env(dsn: str, schema: str, *, flag: bool) -> dict[str, str]:
     env = {
         **os.environ,
         "TASKQ_PG_DSN": dsn,
         "TASKQ_SCHEMA_NAME": schema,
         "TASKQ_TIMESCALEDB_HYPERTABLES": "true" if flag else "false",
     }
+    env["PYTHONPATH"] = os.pathsep.join(
+        part for part in (os.fspath(_REPO_SRC), env.get("PYTHONPATH")) if part
+    )
+    return env
+
+
+def _invoke_migrate(
+    dsn: str, schema: str, argv: list[str], *, flag: bool
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(  # noqa: S603  # Why: static argv from sys.executable; no shell.
         [sys.executable, "-m", "taskq", *argv],
-        env=env,
+        env=_migrate_env(dsn, schema, flag=flag),
         capture_output=True,
         text=True,
         timeout=120,
@@ -142,6 +159,21 @@ async def _hypertables(conn: asyncpg.Connection, schema: str) -> set[str]:
 
 async def _drop_schema(conn: asyncpg.Connection, schema: str) -> None:
     await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+
+
+async def _spawn_migrate_disable_hypertables(dsn: str, schema: str) -> asyncio.subprocess.Process:
+    """Start one REAL ``migrate disable-hypertables`` subprocess without
+    blocking the event loop, so a lock competitor can interleave with it."""
+    return await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "taskq",
+        "migrate",
+        "disable-hypertables",
+        env=_migrate_env(dsn, schema, flag=False),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+    )
 
 
 # ── The happy deploy ─────────────────────────────────────────────────────
@@ -598,3 +630,127 @@ async def test_disable_hypertables_cli_subprocess_end_to_end(deploy_dsn: str) ->
     finally:
         await _drop_schema(conn, schema)
         await conn.close()
+
+
+@pytest.mark.asyncio
+async def test_disable_hypertables_cli_under_parent_child_lock_contention(
+    deploy_dsn: str, deploy_schema: str
+) -> None:
+    """The real CLI disable waits out a concurrent ``jobs`` row lock and
+    cascading delete, then converges with exact surviving rows, no
+    hypertables, policies, or debris, and an idempotent second run."""
+    schema = deploy_schema
+    first = _invoke_migrate_up(deploy_dsn, schema, flag=True)
+    assert first.returncode == 0, f"stderr: {first.stderr}"
+
+    conn = await asyncpg.connect(deploy_dsn)
+    contender = await asyncpg.connect(deploy_dsn)
+    process: asyncio.subprocess.Process | None = None
+    contender_tx: Any = None
+    try:
+        seeded = await _seed_history(conn, schema, n_events=20, n_archive=5, n_attempts=5)
+        contender_job = new_uuid()
+        now = datetime.now(UTC)
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs (id, actor, queue, payload, max_attempts, '
+            "retry_kind, status, scheduled_at, schedule_to_close) "
+            "VALUES ($1, 'test_actor', 'default', '{}'::jsonb, 3, 'transient', "
+            "'succeeded', $2, $3)",
+            contender_job,
+            now,
+            now + timedelta(hours=1),
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".job_attempts (job_id, attempt, started_at, '
+            "finished_at, outcome, metadata) "
+            "VALUES ($1, 1, now(), now() + interval '1 minute', 'succeeded', '{}'::jsonb)",
+            contender_job,
+        )
+
+        contender_tx = contender.transaction()
+        await contender_tx.start()
+        await contender.execute(
+            f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE', contender_job
+        )
+        await contender.execute(f'DELETE FROM "{schema}".jobs WHERE id = $1', contender_job)
+
+        process = await _spawn_migrate_disable_hypertables(deploy_dsn, schema)
+        try:
+            await wait_for_lock_waiter(
+                conn,
+                query_fragment="LOCK TABLE",
+                schema=schema,
+                timeout_s=60,
+            )
+            await contender_tx.commit()
+            contender_tx = None
+            stdout, stderr = await asyncio.wait_for(process.communicate(), 120)
+        finally:
+            if contender_tx is not None:
+                with contextlib.suppress(Exception):
+                    await contender_tx.rollback()
+            if process.returncode is None:
+                process.kill()
+                await process.wait()
+        rendered_err = stderr.decode()
+        assert process.returncode == 0, f"stderr: {rendered_err}"
+        assert "disabled hypertables on 3 table(s)" in plain_cli_output(stdout.decode())
+
+        assert await _hypertables(conn, schema) == set()
+        assert (
+            await conn.fetchval(
+                "SELECT count(*) FROM timescaledb_information.jobs WHERE hypertable_schema = $1",
+                schema,
+            )
+            == 0
+        ), "no policy may survive the CLI disable under contention"
+        expected_counts = {
+            "jobs": 10,
+            "job_attempts": 0,
+            "job_events": seeded["job_events"],
+            "jobs_archive": seeded["jobs_archive"],
+            "job_attempts_archive": seeded["job_attempts_archive"],
+        }
+        for table, expected in expected_counts.items():
+            actual = await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"')
+            assert actual == expected, (
+                f"every surviving {table} row must match the contender delete: {actual} of {expected}"
+            )
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts WHERE job_id = $1',
+                contender_job,
+            )
+            == 0
+        ), "the committed cascading delete must remove the contender's attempt"
+        for debris in (
+            "jobs_archive__hypertable_trash",
+            "jobs_archive__restore",
+            "job_attempts_archive__hypertable_trash",
+            "job_attempts_archive__restore",
+            "job_events__hypertable_trash",
+            "job_events__restore",
+        ):
+            assert not await conn.fetchval(
+                "SELECT to_regclass($1) IS NOT NULL", f'"{schema}"."{debris}"'
+            ), f"{debris} must be gone after the CLI disable"
+        assert not await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
+            f"{schema}__vanilla",
+        ), "the staging schema must be gone after the CLI disable"
+
+        again = _invoke_migrate_disable_hypertables(deploy_dsn, schema, flag=False)
+        assert again.returncode == 0, f"stderr: {again.stderr}"
+        assert "already plain" in plain_cli_output(again.stdout)
+        assert await _hypertables(conn, schema) == set()
+        for table, expected in expected_counts.items():
+            actual = await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"')
+            assert actual == expected, f"the idempotent rerun must preserve {table} rows"
+    finally:
+        if process is not None and process.returncode is None:
+            process.kill()
+            with contextlib.suppress(Exception):
+                await process.wait()
+        await _drop_schema(conn, schema)
+        await conn.close()
+        await contender.close()

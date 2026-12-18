@@ -104,7 +104,12 @@ bounded.
 The conversion is setup-time, idempotent DDL outside the checksummed migration
 ledger. Re-running a deploy converges the schema. A changed chunk interval is
 re-asserted for future chunks only; existing chunks keep the interval they were
-created with.
+created with. Each table-conversion metadata statement is retried on
+PostgreSQL deadlocks (`40P01`) up to three attempts with backoff, logging
+`timescale-ddl-deadlock-retry`; the archive foreign-key drop pre-locks
+`jobs_archive` before `job_attempts_archive` in `ACCESS EXCLUSIVE` mode. The
+conversion never holds `jobs` locked across `create_hypertable(migrate_data =>
+TRUE)`.
 
 A hypertable requires the partition column in every unique constraint, so
 `jobs_archive`'s primary key becomes `UNIQUE (id, finished_at)`. The
@@ -241,24 +246,34 @@ The disable path:
 2. Removes every registered policy, idempotently and refusing to swap tables
    under a live policy.
 3. Copies rows into a restore table and verifies the count, exercising the read
-   path and decompressing compressed chunks before any name changes.
-4. Renames the hypertable to `{table}__hypertable_trash`, which is instant and
-   leaves rows in both places.
-5. Moves a vanilla table built by the bundled migrations into the freed name,
-   so primary keys, indexes, foreign keys, column order, and defaults match a
-   schema that never converted.
-6. Restores the rows from the trash and verifies both copies before dropping
+   path and decompressing compressed chunks before any name changes. The bulk
+   row copies run outside every `ACCESS EXCLUSIVE` lock.
+4. Runs the short metadata swap in one transaction (a savepoint inside a
+   caller-owned transaction): parent-first `ACCESS EXCLUSIVE` pre-lock of the
+   outbound foreign-key parents and the hypertable recursively (without
+   `ONLY`), the instant rename of the hypertable to
+   `{table}__hypertable_trash`, deterministic FK-first name cleanup, moving a
+   vanilla table built by the bundled migrations into the freed name, the
+   metadata-only post-move statements, and the `job_events` sequence anchor.
+   PostgreSQL deadlocks (`40P01`) on this swap are retried up to three attempts
+   with backoff, logging `timescale-ddl-deadlock-retry` at warning level;
+   non-deadlock errors propagate immediately.
+5. Restores the rows from the trash and verifies both copies before dropping
    the trash.
-7. Restores the `job_attempts_archive` foreign key. When the key is missing or
-   was left `NOT VALID`, a live-only census runs once more inside the
-   transaction that creates or validates it, with both archive tables locked
-   against archive writers. A key that is already validated needs neither the
-   lock nor the census.
+6. Restores the `job_events -> jobs` and `job_attempts_archive -> jobs_archive`
+   foreign keys under parent-first `SHARE ROW EXCLUSIVE` locks, skipping a key
+   that is already validated without locking. For the archive key, a live-only
+   census runs once more inside the transaction that creates or validates it.
+   Both foreign-key restorations retry only PostgreSQL deadlocks (`40P01`) up
+   to three attempts with backoff.
 
 No copy is dropped while any of its rows lacks a live twin, so a crash leaves
 every row in a live table or a recoverable copy. Before rebuilding the staging
 schema or starting a fresh swap, the next run finishes the crashed swap under
-the same count and twin verification.
+the same count and twin verification. Crash convergence, orphan absorption
+(after severing any legacy outbound foreign keys first), and staging
+foreign-key drops use the same parent-first locking and bounded `40P01` retry
+primitives.
 
 Inside a caller-owned transaction, the vanilla table is filled before the
 metadata swap takes its locks so the bulk copy does not run under

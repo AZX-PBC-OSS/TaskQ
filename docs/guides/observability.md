@@ -347,6 +347,7 @@ Every line carries the job and worker context when it applies (`job_id`,
 | `heartbeat-tick-failure` | warning | a heartbeat tick failed; the worker isolates after `TASKQ_MAX_HEARTBEAT_FAILURES` |
 | `heartbeat-lease-renewal-skipped` | warning | a beat could not renew rows that will expire before the next beat |
 | `terminal-write-retry` | warning | a terminal write hit an infrastructure error and is retrying |
+| `timescale-ddl-deadlock-retry` | warning | a hypertable DDL statement hit a PostgreSQL deadlock (`40P01`) and is retrying; carries `operation`, `schema`, `table`, `attempt`, `max_attempts`, `backoff_seconds`, and `detail` when the server supplies it |
 | `terminal-write-ack-lost-recovered` | warning | a committed outcome was confirmed after a lost acknowledgement |
 | `terminal-write-failed` | error | no committed outcome was confirmed; lease reclaim owns the row |
 | `pool-conn-dead-on-acquire` | warning | the pool handed out a connection the server had killed |

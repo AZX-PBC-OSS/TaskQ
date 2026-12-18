@@ -3332,10 +3332,11 @@ class _AwaitedArchiveWriteConn:
       DELETE of one parent row (the archive expiry sweep's own statement)
       creates a parentless attempt past every earlier census; the next one
       is the locked final census.
-    * ``during-convergence``: the restore heap's ``LOCK TABLE``. Crash
-      convergence is absorbing attempt debris into the live table here, and
-      the delete lands after the preflight census passed, so the
-      post-convergence census is the one that must see the orphan.
+    * ``during-convergence``: the restore heap's ``LOCK TABLE ... IN ACCESS
+      EXCLUSIVE MODE``. Crash convergence is absorbing attempt debris into
+      the live table here, and the delete lands after the preflight census
+      passed, so the post-convergence census is the one that must see the
+      orphan.
 
     The write is awaited, so it is committed before the disable continues:
     no sleep and no timing luck decides the outcome.
@@ -3369,7 +3370,7 @@ class _AwaitedArchiveWriteConn:
         return (
             statement.startswith("LOCK TABLE")
             and '"job_attempts_archive__restore"' in statement
-            and "IN EXCLUSIVE MODE" in statement
+            and "IN ACCESS EXCLUSIVE MODE" in statement
         )
 
     async def execute(self, sql: str, *args: Any) -> str:
@@ -3592,6 +3593,8 @@ class _FinalCensusLockConn:
             not self._fired
             and statement.startswith("LOCK TABLE")
             and "SHARE ROW EXCLUSIVE MODE" in statement
+            and f'"{self._schema}"."jobs_archive"' in statement
+            and f'"{self._schema}"."job_attempts_archive"' in statement
         ):
             self._fired = True
             pid = await self._inner.fetchval("SELECT pg_backend_pid()")
@@ -3814,7 +3817,7 @@ class _WindowWriterConn:
 
     The serialization claim under test: ``_absorb_orphan_rows``' final
     twin check and its ``DROP TABLE`` share one transaction behind
-    ``LOCK TABLE ... IN EXCLUSIVE MODE``, so the one writer that could
+    ``LOCK TABLE ... IN ACCESS EXCLUSIVE MODE``, so the one writer that could
     otherwise destroy a row silently — a worker transaction that opened
     the orphan before the trash rename and commits after — cannot land a
     commit inside the window. This proxy proves the claim deterministically,
@@ -3884,7 +3887,7 @@ class _WindowWriterConn:
 async def test_absorb_lock_holds_the_drop_window_shut_against_a_live_writer(
     timescale_dsn: str,
 ) -> None:
-    """The absorb's ``LOCK TABLE ... IN EXCLUSIVE MODE`` serialization pin.
+    """The absorb's ``LOCK TABLE ... IN ACCESS EXCLUSIVE MODE`` serialization pin.
 
     enable -> seed -> disable through a proxy that, the instant the
     absorb's ``LOCK TABLE`` on the trash arrives, fires a real concurrent
@@ -5749,6 +5752,62 @@ async def test_caller_transaction_reconciles_writes_during_row_copy(
         await writer_conn.close()
 
 
+async def test_caller_transaction_reconciles_updates_during_row_copy(
+    timescale_dsn: str,
+) -> None:
+    """A committed event update must not lose to the older restore-heap row.
+
+    Admin cancellation folds the operator principal into an existing event
+    after the cancel commits. If that update lands during the unlocked copy,
+    the locked reconciliation must carry the new detail rather than keeping
+    the restore heap's stale natural-key twin.
+    """
+    schema = "tsrowupdate_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        event_id = await setup_conn.fetchval(
+            f'SELECT id FROM "{schema}".job_events ORDER BY id LIMIT 1'
+        )
+        assert event_id is not None
+        proxy = _HoldAfterRowCopyConn(disable_conn, schema=schema, table="job_events")
+
+        async def _disable_in_caller_transaction() -> None:
+            async with disable_conn.transaction(isolation="read_committed"):
+                await disable_hypertables(
+                    proxy,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                    schema=schema,
+                    settings=_vanilla_settings(timescale_dsn, schema),
+                )
+
+        disable_task = asyncio.create_task(_disable_in_caller_transaction())
+        try:
+            await asyncio.wait_for(proxy.reached.wait(), 60)
+            await writer_conn.execute(
+                f'UPDATE "{schema}".job_events '
+                "SET detail = jsonb_build_object('principal_subject', $2::text) "
+                "WHERE id = $1",
+                event_id,
+                "ops-admin@example.com",
+            )
+        finally:
+            proxy.release.set()
+            await asyncio.wait_for(disable_task, 60)
+
+        detail = await setup_conn.fetchval(
+            f'SELECT detail FROM "{schema}".job_events WHERE id = $1', event_id
+        )
+        assert json.loads(detail)["principal_subject"] == "ops-admin@example.com"
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await writer_conn.close()
+
+
 async def test_autocommit_disable_anchor_sees_writer_commit_under_stable_session(
     timescale_dsn: str,
 ) -> None:
@@ -5897,6 +5956,580 @@ async def test_disable_swap_propagates_non_deadlock_failures_without_retry(
             "job_attempts_archive",
         }
         assert not await _relation_exists(conn, schema, "jobs_archive__hypertable_trash")
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_enable_archive_foreign_key_drop_locks_parent_before_child(
+    timescale_dsn: str,
+) -> None:
+    """The archive FK drop on enable pre-locks the parent archive before
+    its child attempts table, shown by ``pg_locks`` under a conflicting
+    holder on the parent.
+
+    A competitor holds ``ROW EXCLUSIVE`` on ``jobs_archive`` while
+    ``enable_hypertables`` runs. The enable waits for
+    ``AccessExclusiveLock`` on ``jobs_archive`` and holds none on
+    ``job_attempts_archive``; releasing the competitor lets the enable
+    converge with zero retries."""
+    schema = "tsenableorder_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    enable_conn = await asyncpg.connect(timescale_dsn)
+    contender = await asyncpg.connect(timescale_dsn)
+    enable_task: asyncio.Task[HypertableReport] | None = None
+    competitor_tx: Any = None
+    try:
+        await _migrate(setup_conn, schema)
+        pid_enable = await enable_conn.fetchval("SELECT pg_backend_pid()")
+        competitor_tx = contender.transaction()
+        await competitor_tx.start()
+        await contender.execute(f'LOCK TABLE "{schema}"."jobs_archive" IN ROW EXCLUSIVE MODE')
+        with structlog.testing.capture_logs() as captured:
+            enable_task = asyncio.create_task(
+                enable_hypertables(
+                    enable_conn,
+                    schema=schema,
+                    settings=_ts_settings(timescale_dsn, schema),
+                )
+            )
+            try:
+                await wait_for_lock_waiter(
+                    setup_conn,
+                    query_fragment="LOCK TABLE",
+                    schema=schema,
+                    timeout_s=30,
+                )
+                locks = await setup_conn.fetch(
+                    """
+                    SELECT l.mode, l.granted, c.relname, n.nspname
+                    FROM pg_locks l
+                    LEFT JOIN pg_class c ON c.oid = l.relation
+                    LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE l.pid = $1 AND l.relation IS NOT NULL
+                    """,
+                    pid_enable,
+                )
+                assert any(
+                    row["nspname"] == schema
+                    and row["relname"] == "jobs_archive"
+                    and row["mode"] == "AccessExclusiveLock"
+                    and not row["granted"]
+                    for row in locks
+                ), f"the enable must wait on the parent archive: {locks}"
+                held_on_child = [
+                    row
+                    for row in locks
+                    if row["nspname"] == schema
+                    and row["relname"] == "job_attempts_archive"
+                    and row["mode"] == "AccessExclusiveLock"
+                ]
+                assert held_on_child == [], (
+                    "while waiting on jobs_archive the enable must hold no "
+                    f"AccessExclusiveLock on job_attempts_archive: {held_on_child}"
+                )
+                await competitor_tx.rollback()
+                competitor_tx = None
+                report = await asyncio.wait_for(enable_task, 60)
+                enable_task = None
+            finally:
+                if enable_task is not None and not enable_task.done():
+                    enable_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await enable_task
+                if competitor_tx is not None:
+                    with contextlib.suppress(Exception):
+                        await competitor_tx.rollback()
+        assert not [
+            event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
+        ], "the ordered enable must complete with zero deadlock retries"
+        assert set(report.converted) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        assert await _hypertable_names(setup_conn, schema) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        archive_fks = await setup_conn.fetchval(
+            "SELECT count(*) FROM pg_constraint con "
+            "JOIN pg_class cl ON cl.oid = con.conrelid "
+            "JOIN pg_namespace n ON n.oid = cl.relnamespace "
+            "WHERE n.nspname = $1 AND cl.relname = 'job_attempts_archive' "
+            "AND con.contype = 'f'",
+            schema,
+        )
+        assert archive_fks == 0, "the archive FK must be dropped by the enable"
+    finally:
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await enable_conn.close()
+        await contender.close()
+
+
+async def test_restore_job_events_foreign_key_locks_parent_before_child(
+    timescale_dsn: str,
+) -> None:
+    """The ``job_events -> jobs`` foreign key restoration locks the parent
+    ``jobs`` before ``job_events`` in ``SHARE ROW EXCLUSIVE MODE``.
+
+    A vanilla schema missing the event foreign key goes through
+    ``disable_hypertables`` while a competitor holds ``ROW EXCLUSIVE`` on
+    ``jobs``. The disable waits on ``jobs`` and holds no ``ShareRowExclusiveLock``
+    on ``job_events``; on release the validated foreign key is restored."""
+    schema = "tseventfklock_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    contender = await asyncpg.connect(timescale_dsn)
+    disable_task: asyncio.Task[HypertableReport] | None = None
+    competitor_tx: Any = None
+    try:
+        await _migrate(setup_conn, schema)
+        await setup_conn.execute(
+            f'ALTER TABLE "{schema}".job_events DROP CONSTRAINT job_events_job_id_fkey'
+        )
+        pid_disable = await disable_conn.fetchval("SELECT pg_backend_pid()")
+        competitor_tx = contender.transaction()
+        await competitor_tx.start()
+        await contender.execute(f'LOCK TABLE "{schema}"."jobs" IN ROW EXCLUSIVE MODE')
+        with structlog.testing.capture_logs() as captured:
+            disable_task = asyncio.create_task(
+                disable_hypertables(
+                    disable_conn,
+                    schema=schema,
+                    settings=_vanilla_settings(timescale_dsn, schema),
+                )
+            )
+            try:
+                await wait_for_lock_waiter(
+                    setup_conn,
+                    query_fragment=["LOCK TABLE", f'"{schema}"."jobs"'],
+                    schema=schema,
+                    timeout_s=60,
+                )
+                locks = await setup_conn.fetch(
+                    """
+                    SELECT l.mode, l.granted, c.relname, n.nspname
+                    FROM pg_locks l
+                    LEFT JOIN pg_class c ON c.oid = l.relation
+                    LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE l.pid = $1 AND l.relation IS NOT NULL
+                    """,
+                    pid_disable,
+                )
+                assert any(
+                    row["nspname"] == schema
+                    and row["relname"] == "jobs"
+                    and row["mode"] == "ShareRowExclusiveLock"
+                    and not row["granted"]
+                    for row in locks
+                ), f"the restoration must wait on the parent jobs: {locks}"
+                held_on_child = [
+                    row
+                    for row in locks
+                    if row["nspname"] == schema
+                    and row["relname"] == "job_events"
+                    and row["mode"] == "ShareRowExclusiveLock"
+                ]
+                assert held_on_child == [], (
+                    "while waiting on jobs the restoration must hold no "
+                    f"ShareRowExclusiveLock on job_events: {held_on_child}"
+                )
+                await competitor_tx.rollback()
+                competitor_tx = None
+                report = await asyncio.wait_for(disable_task, 120)
+                disable_task = None
+            finally:
+                if disable_task is not None and not disable_task.done():
+                    disable_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await disable_task
+                if competitor_tx is not None:
+                    with contextlib.suppress(Exception):
+                        await competitor_tx.rollback()
+        assert not [
+            event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
+        ], "the ordered foreign key restoration must complete with zero deadlock retries"
+        assert report.converted == ()
+        validated = await setup_conn.fetchval(
+            "SELECT c.convalidated FROM pg_constraint c "
+            "JOIN pg_class t ON t.oid = c.conrelid "
+            "JOIN pg_namespace n ON n.oid = t.relnamespace "
+            "WHERE c.conname = 'job_events_job_id_fkey' AND c.contype = 'f' "
+            "AND n.nspname = $1 AND t.relname = 'job_events'",
+            schema,
+        )
+        assert validated is True, "the event foreign key must be restored and validated"
+    finally:
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await contender.close()
+
+
+async def _seed_orphan_job_events_with_foreign_key(
+    conn: asyncpg.Connection, schema: str, *, drop_one_live_event: bool = False
+) -> Any | None:
+    """Create a crashed orphan copy that still carries the event FK.
+
+    Returns the deleted live event id when *drop_one_live_event* removes one
+    row from the live table to force the next absorb to re-insert it."""
+    await conn.execute(
+        f'CREATE TABLE "{schema}".job_events__restore AS SELECT * FROM "{schema}".job_events'
+    )
+    await conn.execute(
+        f'ALTER TABLE "{schema}".job_events__restore '
+        f"ADD CONSTRAINT job_events_job_id_fkey FOREIGN KEY (job_id) "
+        f'REFERENCES "{schema}".jobs (id) ON DELETE CASCADE'
+    )
+    if not drop_one_live_event:
+        return None
+    missing_id = await conn.fetchval(f'SELECT id FROM "{schema}".job_events ORDER BY id LIMIT 1')
+    assert missing_id is not None
+    await conn.execute(f'DELETE FROM "{schema}".job_events WHERE id = $1', missing_id)
+    return missing_id
+
+
+async def test_absorb_severs_legacy_orphan_foreign_keys_under_deadlock_retry(
+    timescale_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A legacy orphan carrying an outbound FK is severed first in its own
+    parent-first retryable transaction; an injected ``40P01`` there is
+    retried cleanly with every row preserved and no orphan debris."""
+    schema = "tslegacyfk_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(conn, timescale_dsn, schema)
+        await _seed_orphan_job_events_with_foreign_key(conn, schema)
+        monkeypatch.setattr(timescale_mod, "deadlock_backoff_seconds", lambda *a, **kw: 0.0)
+        proxy = _DeadlockFaultConn(
+            conn,
+            predicate=lambda sql: (
+                sql.strip().startswith("ALTER TABLE")
+                and "DROP CONSTRAINT" in sql
+                and f'"{schema}"."job_events__restore"' in sql
+            ),
+            failures=1,
+            exception_factory=lambda: _deadlock_error(
+                detail="injected legacy foreign key deadlock"
+            ),
+        )
+        with structlog.testing.capture_logs() as captured:
+            report = await disable_hypertables(
+                proxy,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        assert len(proxy.raised) == 1
+        assert proxy.matched == 2, "the FK severing statement must run again after rollback"
+        retries = [
+            event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
+        ]
+        assert len(retries) == 1
+        retry = retries[0]
+        assert retry["operation"] == "sever_orphan_foreign_keys"
+        assert retry["schema"] == schema
+        assert retry["table"] == "job_events__restore"
+        assert retry["attempt"] == 1
+        assert retry["max_attempts"] == 3
+        assert retry["detail"] == "injected legacy foreign key deadlock"
+        assert set(report.converted) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        assert await _hypertable_names(conn, schema) == set()
+        for table, count in seeded.items():
+            assert await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"') == count
+        assert not await _relation_exists(conn, schema, "job_events__restore")
+        await _assert_no_disable_debris(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_absorb_orphan_rows_retries_deadlock_without_row_loss(
+    timescale_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An injected ``40P01`` on the absorb's drop rolls back and re-runs the
+    lock, twin-guarded insert, final count and drop, preserving the missing
+    live row with zero orphan debris."""
+    schema = "tsabsorbretry_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(conn, timescale_dsn, schema)
+        missing_id = await _seed_orphan_job_events_with_foreign_key(
+            conn, schema, drop_one_live_event=True
+        )
+        assert missing_id is not None
+        monkeypatch.setattr(timescale_mod, "deadlock_backoff_seconds", lambda *a, **kw: 0.0)
+        proxy = _DeadlockFaultConn(
+            conn,
+            predicate=lambda sql: (
+                sql.strip().startswith("DROP TABLE") and f'"{schema}"."job_events__restore"' in sql
+            ),
+            failures=1,
+            exception_factory=lambda: _deadlock_error(detail="injected orphan drop deadlock"),
+        )
+        with structlog.testing.capture_logs() as captured:
+            report = await disable_hypertables(
+                proxy,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        assert len(proxy.raised) == 1
+        retries = [
+            event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
+        ]
+        assert len(retries) == 1
+        retry = retries[0]
+        assert retry["operation"] == "absorb_orphan_rows"
+        assert retry["schema"] == schema
+        assert retry["table"] == "job_events"
+        assert retry["detail"] == "injected orphan drop deadlock"
+        assert set(report.converted) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        assert await _hypertable_names(conn, schema) == set()
+        for table, count in seeded.items():
+            assert await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"') == count
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_events WHERE id = $1', missing_id
+            )
+            == 1
+        ), "the row missing from the live table must survive the retried absorb"
+        assert not await _relation_exists(conn, schema, "job_events__restore")
+        await _assert_no_disable_debris(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_disable_compressed_archive_chunk_recovers_from_trash_drop_deadlock(
+    timescale_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real compressed archive chunk survives a disable round trip whose
+    trash drop hits an injected ``40P01``: the failed transaction rolls back,
+    retries, and converges with exact rows and zero debris."""
+    schema = "tscompressedretry_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        await enable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+        now = datetime.now(UTC)
+        job_id = await _seed_archived_parent_with_attempt(
+            conn,
+            schema,
+            finished_at=now - timedelta(days=3),
+            expire_at=now + timedelta(days=365),
+        )
+        await conn.execute(
+            "SELECT compress_chunk(c, if_not_compressed => true) "
+            f"FROM show_chunks('\"{schema}\".jobs_archive') c"
+        )
+        compressed = await conn.fetchval(
+            "SELECT count(*) FROM timescaledb_information.chunks "
+            "WHERE hypertable_schema = $1 AND hypertable_name = 'jobs_archive' "
+            "AND is_compressed",
+            schema,
+        )
+        assert compressed >= 1, "the fixture must compress a real archive chunk"
+        monkeypatch.setattr(timescale_mod, "deadlock_backoff_seconds", lambda *a, **kw: 0.0)
+        proxy = _DeadlockFaultConn(
+            conn,
+            predicate=lambda sql: (
+                sql.strip().startswith("DROP TABLE")
+                and f'"{schema}"."jobs_archive__hypertable_trash"' in sql
+            ),
+            failures=1,
+            exception_factory=lambda: _deadlock_error(
+                detail="injected compressed trash drop deadlock"
+            ),
+        )
+        with structlog.testing.capture_logs() as captured:
+            report = await disable_hypertables(
+                proxy,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        assert len(proxy.raised) == 1
+        retries = [
+            event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
+        ]
+        assert len(retries) == 1
+        retry = retries[0]
+        assert retry["operation"] == "absorb_orphan_rows"
+        assert retry["schema"] == schema
+        assert retry["table"] == "jobs_archive"
+        assert retry["detail"] == "injected compressed trash drop deadlock"
+        assert set(report.converted) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        assert await _hypertable_names(conn, schema) == set()
+        assert await conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive') == 1
+        assert await conn.fetchval(f'SELECT count(*) FROM "{schema}".job_attempts_archive') == 1
+        assert await conn.fetchval(f'SELECT id FROM "{schema}".jobs_archive') == job_id
+        assert (
+            await conn.fetchval(
+                "SELECT count(*) FROM timescaledb_information.chunks WHERE hypertable_schema = $1",
+                schema,
+            )
+            == 0
+        ), "dropping the hypertable trash must drop its compressed chunks"
+        await _assert_no_disable_debris(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_enable_retries_deadlocks_at_conversion_statement_boundaries(
+    timescale_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Enable retries both a pre-locked foreign-key drop and hypertable
+    creation, then converges every table without leaving conversion debris."""
+    schema = "tsenableretry_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        monkeypatch.setattr(timescale_mod, "deadlock_backoff_seconds", lambda *a, **kw: 0.0)
+        create_fault = _DeadlockFaultConn(
+            conn,
+            predicate=lambda sql: sql.strip().startswith("SELECT create_hypertable("),
+            failures=1,
+            exception_factory=lambda: _deadlock_error(detail="injected conversion deadlock"),
+        )
+        archive_fault = _DeadlockFaultConn(
+            create_fault,
+            predicate=lambda sql: (
+                "DROP CONSTRAINT IF EXISTS job_attempts_archive_job_id_fkey" in sql
+                and f'"{schema}".job_attempts_archive' in sql
+            ),
+            failures=1,
+            exception_factory=lambda: _deadlock_error(detail="injected archive drop deadlock"),
+        )
+
+        with structlog.testing.capture_logs() as captured:
+            report = await enable_hypertables(
+                archive_fault,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_ts_settings(timescale_dsn, schema),
+            )
+
+        assert len(create_fault.raised) == 1
+        assert len(archive_fault.raised) == 1
+        retries = [
+            event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
+        ]
+        assert len(retries) == 2
+        assert {event["operation"] for event in retries} == {
+            "create_hypertable",
+            "drop_archive_attempts_foreign_key",
+        }
+        assert set(report.converted) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        assert await _hypertable_names(conn, schema) == set(report.converted)
+        assert (
+            await conn.fetchval(
+                "SELECT count(*) FROM pg_constraint con "
+                "JOIN pg_class t ON t.oid = con.conrelid "
+                "JOIN pg_namespace n ON n.oid = t.relnamespace "
+                "WHERE n.nspname = $1 AND t.relname = 'job_attempts_archive' "
+                "AND con.contype = 'f'",
+                schema,
+            )
+            == 0
+        )
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_disable_retries_deadlocks_while_restoring_vanilla_foreign_keys(
+    timescale_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The event key's existing NOT VALID state and the absent archive key
+    are both converged to validated keys when their restoration retries."""
+    schema = "tsfkretry_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        await _seed_parent_with_event(conn, schema, occurred_at=datetime.now(UTC))
+        await conn.execute(
+            f'ALTER TABLE "{schema}".job_events DROP CONSTRAINT job_events_job_id_fkey'
+        )
+        await conn.execute(
+            f'ALTER TABLE "{schema}".job_events ADD CONSTRAINT job_events_job_id_fkey '
+            f'FOREIGN KEY (job_id) REFERENCES "{schema}".jobs (id) '
+            "ON DELETE CASCADE NOT VALID"
+        )
+        await conn.execute(
+            f'ALTER TABLE "{schema}".job_attempts_archive '
+            "DROP CONSTRAINT job_attempts_archive_job_id_fkey"
+        )
+        monkeypatch.setattr(timescale_mod, "deadlock_backoff_seconds", lambda *a, **kw: 0.0)
+        archive_fault = _DeadlockFaultConn(
+            conn,
+            predicate=lambda sql: (
+                "ADD CONSTRAINT job_attempts_archive_job_id_fkey" in sql
+                and f'"{schema}"."job_attempts_archive"' in sql
+            ),
+            failures=1,
+            exception_factory=lambda: _deadlock_error(detail="injected archive restore deadlock"),
+        )
+        event_fault = _DeadlockFaultConn(
+            archive_fault,
+            predicate=lambda sql: (
+                sql.strip().startswith("ALTER TABLE")
+                and "VALIDATE CONSTRAINT job_events_job_id_fkey" in sql
+                and f'"{schema}".job_events' in sql
+            ),
+            failures=1,
+            exception_factory=lambda: _deadlock_error(detail="injected event restore deadlock"),
+        )
+
+        with structlog.testing.capture_logs() as captured:
+            report = await disable_hypertables(
+                event_fault,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+
+        assert len(event_fault.raised) == 1
+        assert len(archive_fault.raised) == 1
+        retries = [
+            event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
+        ]
+        assert len(retries) == 2
+        assert {event["operation"] for event in retries} == {
+            "restore_job_events_foreign_key",
+            "restore_archive_attempts_foreign_key",
+        }
+        assert report.converted == ()
+        assert report.archive_foreign_key_restored is True
+        validated = await conn.fetch(
+            "SELECT c.conname, c.convalidated FROM pg_constraint c "
+            "JOIN pg_class t ON t.oid = c.conrelid "
+            "JOIN pg_namespace n ON n.oid = t.relnamespace "
+            "WHERE n.nspname = $1 AND c.conname IN "
+            "('job_events_job_id_fkey', 'job_attempts_archive_job_id_fkey')",
+            schema,
+        )
+        assert {row["conname"]: row["convalidated"] for row in validated} == {
+            "job_events_job_id_fkey": True,
+            "job_attempts_archive_job_id_fkey": True,
+        }
+        await _assert_no_disable_debris(conn, schema)
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()
