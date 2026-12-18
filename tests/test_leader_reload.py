@@ -1211,6 +1211,50 @@ async def test_renew_transport_error_on_rotated_conn_neither_logs_nor_demotes() 
     assert not any(e.get("event") in {"leader-lease-renew-failed", "leadership-lost"} for e in logs)
 
 
+async def test_renewal_conn_loss_rechecks_leader_connection_under_lock(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A reload that replaces a closed leader conn fences stale conn-loss cleanup."""
+    new_leader = FakeConn(fetchval_result=True)
+    new_monitor = FakeConn()
+    new_cron = FakeConn()
+    factory = _sequence_conn_factory([new_leader, new_monitor, new_cron])
+    leader, deps, old_leader, old_monitor, old_cron, term = await _make_reloadable_leader(
+        factory=factory
+    )
+    old_leader.terminate()
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]  # Why: rotate through the production credential-reload seam.
+    deps.leader_reload_fn = hook
+    original_step_down = leader._step_down  # pyright: ignore[reportPrivateUsage]  # Why: interleave the reload at the cleanup boundary.
+
+    async def rotate_before_step_down(reason: str, **kwargs: Any) -> None:
+        reloaded, failed = await hook(drain_timeout=0.5, factory_timeout=0.5)
+        assert reloaded == ["leader_conn", "leader_monitor_conn", "cron_conn"]
+        assert failed == []
+        await original_step_down(reason, **kwargs)
+
+    monkeypatch.setattr(leader, "_step_down", rotate_before_step_down)
+    _elect, renew_sql, _resign = build_leader_lease_sql(deps.settings.schema_name)
+
+    try:
+        should_sleep = await leader._renew_term(  # pyright: ignore[reportPrivateUsage]
+            term, renew_sql, UnexpectedLoopErrorGuard("test")
+        )
+
+        assert should_sleep is False
+        assert deps.is_leader.is_set()
+        assert deps.leader_term is term
+        assert deps.is_leader.demotion_count == 0
+        assert deps.leader_conn is new_leader
+        assert leader._leader_monitor_conn is new_monitor  # pyright: ignore[reportPrivateUsage]
+        assert leader._cron_conn is new_cron  # pyright: ignore[reportPrivateUsage]
+        for conn in (new_leader, new_monitor, new_cron):
+            assert not conn.is_closed()
+    finally:
+        await wait_for(old_monitor.closed_event, description="old monitor conn drained")
+        await wait_for(old_cron.closed_event, description="old cron conn drained")
+
+
 async def test_live_renewal_internal_client_error_cleans_up_before_fatal_guard() -> None:
     """A live protocol desync retires its generation even when the guard is fatal."""
     old_conn = _SwapOnRenewConn("internal_client_error")

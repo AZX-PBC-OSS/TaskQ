@@ -2816,7 +2816,11 @@ class MaintenanceLeader:
             # Nothing to renew on. Standing down now rather than waiting out
             # the trust window lets this cycle rebuild the conn and re-enter
             # the election, which is the fastest route back to leading.
-            await self._step_down("conn_lost", expected_demotion_count=gen)
+            await self._step_down(
+                "conn_lost",
+                expected_conn=conn,
+                expected_demotion_count=gen,
+            )
             return False
         try:
             async with self._use_leader_conn(conn):
