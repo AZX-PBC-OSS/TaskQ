@@ -537,8 +537,8 @@ class LoopOps(_LoopHost):
         carry_committed = iteration > 0
 
         max_wall = 10_000  # the driver's own bound (a hang is a defect with no stack)
-        # Iteration contexts are fresh, but their actor decisions belong to this
-        # one node-attempt execution and share its 64-record budget.
+        # Iteration contexts are fresh, but actor decisions within this drive
+        # share one 64-record budget.
         decision_state = DecisionAttemptState()
         for _ in range(max_wall):
             # Author-supplied predicate code has its own boundary: every
