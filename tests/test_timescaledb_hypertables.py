@@ -27,16 +27,18 @@ import contextlib
 import json
 import os
 import uuid
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
 import asyncpg
 import pytest
+import structlog.testing
 from pydantic import BaseModel
 from typer.testing import CliRunner
 
+from taskq import timescale as timescale_mod
 from taskq._ids import new_uuid
 from taskq.actor import ActorRef, actor
 from taskq.backend._pg_capabilities import probe_pg_capabilities
@@ -66,6 +68,7 @@ from taskq.timescale import (
     enable_hypertables,
 )
 from taskq.worker.leader import archive_expiry_sweep, prune_terminal_jobs
+from tests._pg_locks import wait_for_lock_waiter
 
 pytestmark = [pytest.mark.integration, pytest.mark.timescale]
 
@@ -2824,20 +2827,19 @@ async def _crash_copy(
 
 
 async def _assert_no_staging_schema(conn: asyncpg.Connection, schema: str) -> None:
-    """The disable never reached the staging build, so no scratch schema
-    exists for it."""
+    """No vanilla staging scratch schema remains."""
     assert not await conn.fetchval(
         "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
         f"{schema}__vanilla",
-    ), "a refused disable must not build the staging schema"
+    ), "a disable must not leave the vanilla staging schema behind"
 
 
 async def _assert_no_disable_debris(conn: asyncpg.Connection, schema: str) -> None:
-    """A refused disable leaves the schema byte-identical: no crash copy of
-    any kind and no staging schema."""
+    """The schema carries no disable crash copy of any kind and no staging
+    scratch schema."""
     for copy in _ARCHIVE_CRASH_COPIES:
         assert not await _relation_exists(conn, schema, copy), (
-            f"a refused disable must not create or leave {copy}"
+            f"a disable must not create or leave {copy}"
         )
     await _assert_no_staging_schema(conn, schema)
 
@@ -4818,5 +4820,1083 @@ async def test_archive_failure_index_applies_to_a_converted_hypertable_and_answe
     finally:
         await plain.execute(f'DROP SCHEMA IF EXISTS "{vanilla}" CASCADE')
         await plain.close()
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+# ── Hypertable DDL deadlock recovery and lock ordering ────────────────────
+
+
+def _deadlock_error(detail: str | None = None) -> asyncpg.DeadlockDetectedError:
+    exc = asyncpg.DeadlockDetectedError("deadlock detected")
+    if detail is not None:
+        exc.detail = detail
+    return exc
+
+
+def _is_swap_rename(sql: str, schema: str, table: str) -> bool:
+    statement = sql.strip()
+    return (
+        statement.startswith("ALTER TABLE")
+        and "RENAME TO" in statement
+        and f'"{schema}"."{table}"' in statement
+    )
+
+
+class _DeadlockFaultConn:
+    """A forwarding proxy that injects deterministic exceptions at a statement
+    boundary, raising before the statement reaches the server."""
+
+    def __init__(
+        self,
+        inner: asyncpg.Connection,
+        *,
+        predicate: Callable[[str], bool],
+        failures: int,
+        exception_factory: Callable[[], BaseException] | None = None,
+    ) -> None:
+        self._inner = inner
+        self._predicate = predicate
+        self._failures_left = failures
+        self._exception_factory: Callable[[], BaseException] = exception_factory or _deadlock_error
+        self.matched = 0
+        self.raised: list[BaseException] = []
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        if self._predicate(sql):
+            self.matched += 1
+            if self._failures_left > 0:
+                self._failures_left -= 1
+                exc = self._exception_factory()
+                self.raised.append(exc)
+                raise exc
+        return await self._inner.execute(sql, *args)
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        return await self._inner.fetchval(sql, *args)
+
+    async def fetch(self, sql: str, *args: Any) -> list[Any]:
+        return await self._inner.fetch(sql, *args)
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        return await self._inner.fetchrow(sql, *args)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _HoldBeforeLockConn:
+    """Pause before executing the swap's ``LOCK TABLE`` statement."""
+
+    def __init__(self, inner: asyncpg.Connection, *, schema: str, table: str) -> None:
+        self._inner = inner
+        self._schema = schema
+        self._table = table
+        self.reached = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        statement = sql.strip()
+        if statement.startswith("LOCK TABLE") and f'"{self._schema}"."{self._table}"' in statement:
+            self.reached.set()
+            await self.release.wait()
+        return await self._inner.execute(sql, *args)
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        return await self._inner.fetchval(sql, *args)
+
+    async def fetch(self, sql: str, *args: Any) -> list[Any]:
+        return await self._inner.fetch(sql, *args)
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        return await self._inner.fetchrow(sql, *args)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _HoldAfterRowCopyConn:
+    """Pause after copying the live source, before the caller-path swap lock."""
+
+    def __init__(self, inner: asyncpg.Connection, *, schema: str, table: str) -> None:
+        self._inner = inner
+        self._schema = schema
+        self._staging = f"{schema}__vanilla"
+        self._table = table
+        self.reached = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        result = await self._inner.execute(sql, *args)
+        statement = sql.strip()
+        if (
+            statement.startswith("INSERT INTO")
+            and "WHERE NOT EXISTS" in statement
+            and f'"{self._schema}"."{self._table}"' in statement
+            and f'"{self._staging}"."{self._table}"' in statement
+        ):
+            self.reached.set()
+            await self.release.wait()
+        return result
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        return await self._inner.fetchval(sql, *args)
+
+    async def fetch(self, sql: str, *args: Any) -> list[Any]:
+        return await self._inner.fetch(sql, *args)
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        return await self._inner.fetchrow(sql, *args)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _HoldAfterSetSchemaConn:
+    """A forwarding proxy that pauses the swap transaction right after the
+    staging table's ``SET SCHEMA`` statement has executed and before its next
+    statement (the sequence anchor)."""
+
+    def __init__(self, inner: asyncpg.Connection, *, schema: str, table: str) -> None:
+        self._inner = inner
+        self._staging = f"{schema}__vanilla"
+        self._table = table
+        self.reached = asyncio.Event()
+        self.release = asyncio.Event()
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        result = await self._inner.execute(sql, *args)
+        statement = sql.strip()
+        if (
+            statement.startswith("ALTER TABLE")
+            and "SET SCHEMA" in statement
+            and f'"{self._staging}"."{self._table}"' in statement
+        ):
+            self.reached.set()
+            await self.release.wait()
+        return result
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        return await self._inner.fetchval(sql, *args)
+
+    async def fetch(self, sql: str, *args: Any) -> list[Any]:
+        return await self._inner.fetch(sql, *args)
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        return await self._inner.fetchrow(sql, *args)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+async def _enable_for_disable_test(
+    conn: asyncpg.Connection,
+    dsn: str,
+    schema: str,
+    *,
+    n_events: int = 20,
+    n_archive: int = 5,
+    n_attempts: int = 5,
+) -> dict[str, int]:
+    await _migrate(conn, schema)
+    await enable_hypertables(conn, schema=schema, settings=_ts_settings(dsn, schema))
+    await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+    return await _seed_history(
+        conn, schema, n_events=n_events, n_archive=n_archive, n_attempts=n_attempts
+    )
+
+
+async def _chunk_relations(
+    conn: asyncpg.Connection, schema: str, table: str
+) -> list[tuple[str, str]]:
+    rows = await conn.fetch(
+        "SELECT chunk_schema, chunk_name FROM timescaledb_information.chunks "
+        "WHERE hypertable_schema = $1 AND hypertable_name = $2 ORDER BY chunk_name",
+        schema,
+        table,
+    )
+    return [(str(row["chunk_schema"]), str(row["chunk_name"])) for row in rows]
+
+
+async def _assert_matches_fresh_vanilla(conn: asyncpg.Connection, schema: str) -> None:
+    fresh = "tsfresh_" + new_uuid().hex[:12]
+    try:
+        await _migrate(conn, fresh)
+        for table in ("job_events", "jobs_archive", "job_attempts_archive"):
+            restored = await _shape_of(conn, schema, table)
+            vanilla = await _shape_of(conn, fresh, table)
+            assert restored == vanilla, (
+                f"the restored {table} must be byte-equal to a fresh vanilla migration's shape:\n"
+                f"restored={restored}\nfresh={vanilla}"
+            )
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{fresh}" CASCADE')
+
+
+async def test_disable_lock_order_waits_on_parent_jobs_before_job_events(
+    timescale_dsn: str,
+) -> None:
+    """Canonical parent-first lock order under a live jobs writer/delete.
+
+    The competitor holds a ``jobs`` row lock and a cascading ``DELETE FROM
+    jobs`` on its connection while the disable reaches the ``job_events``
+    metadata swap. The disable must wait for ``AccessExclusiveLock`` on
+    ``jobs`` before requesting any lock on ``job_events`` or its chunks;
+    both then complete with zero deadlocks, exact surviving rows, and the
+    byte-equal vanilla shape."""
+    schema = "tslockorder_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    contender = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        # The contender deletes a job with a live attempt row (a real cascade)
+        # but no event rows: a concurrent delete of event rows would race the
+        # pre-lock row copy by design.
+        contender_job = new_uuid()
+        await _seed_parent_job(setup_conn, schema, contender_job)
+        await setup_conn.execute(
+            f"""INSERT INTO "{schema}".job_attempts (job_id, attempt, started_at,
+                finished_at, outcome, metadata)
+            VALUES ($1, 1, now(), now() + interval '1 minute', 'succeeded', '{{}}'::jsonb)""",
+            contender_job,
+        )
+        event_chunks = await _chunk_relations(setup_conn, schema, "job_events")
+        assert event_chunks, "the fixture must have a real job_events chunk"
+        chunk_oids = {
+            await setup_conn.fetchval(
+                "SELECT to_regclass($1)::oid", f'"{chunk_schema}"."{chunk_name}"'
+            )
+            for chunk_schema, chunk_name in event_chunks
+        }
+        pid_disable = await disable_conn.fetchval("SELECT pg_backend_pid()")
+
+        with structlog.testing.capture_logs() as captured:
+            disable_task = asyncio.create_task(
+                disable_hypertables(
+                    disable_conn,
+                    schema=schema,
+                    settings=_vanilla_settings(timescale_dsn, schema),
+                )
+            )
+            try:
+                async with contender.transaction():
+                    await contender.execute(
+                        f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE', contender_job
+                    )
+                    await contender.execute(
+                        f'DELETE FROM "{schema}".jobs WHERE id = $1', contender_job
+                    )
+                    await wait_for_lock_waiter(
+                        setup_conn,
+                        query_fragment="LOCK TABLE",
+                        schema=schema,
+                        timeout_s=30,
+                    )
+                    locks = await setup_conn.fetch(
+                        """
+                        SELECT l.relation, l.mode, l.granted, c.relname, n.nspname
+                        FROM pg_locks l
+                        LEFT JOIN pg_class c ON c.oid = l.relation
+                        LEFT JOIN pg_namespace n ON n.oid = c.relnamespace
+                        WHERE l.pid = $1 AND l.relation IS NOT NULL
+                        """,
+                        pid_disable,
+                    )
+                    assert any(
+                        row["nspname"] == schema
+                        and row["relname"] == "jobs"
+                        and row["mode"] == "AccessExclusiveLock"
+                        and not row["granted"]
+                        for row in locks
+                    ), f"the disable must wait for AccessExclusiveLock on jobs: {locks}"
+                    held_on_events = [
+                        row
+                        for row in locks
+                        if row["granted"]
+                        and row["mode"] == "AccessExclusiveLock"
+                        and (
+                            (row["nspname"] == schema and row["relname"] == "job_events")
+                            or row["relation"] in chunk_oids
+                        )
+                    ]
+                    assert held_on_events == [], (
+                        "while waiting on jobs the disable must hold no AccessExclusiveLock "
+                        f"on job_events or its chunks: {held_on_events}"
+                    )
+                report = await asyncio.wait_for(disable_task, 60)
+            finally:
+                if not disable_task.done():
+                    disable_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await disable_task
+
+        assert not [
+            event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
+        ], "the ordered flow must complete with zero deadlock retries"
+        assert set(report.converted) == {"job_events", "jobs_archive", "job_attempts_archive"}
+        assert await _hypertable_names(setup_conn, schema) == set()
+        assert await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs') == 10
+        assert (
+            await setup_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts WHERE job_id = $1',
+                contender_job,
+            )
+            == 0
+        ), "the executed cascading delete must remove the contender's attempt row"
+        assert await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events') == 20
+        assert (
+            await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive')
+            == seeded["jobs_archive"]
+        )
+        assert (
+            await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_attempts_archive')
+            == seeded["job_attempts_archive"]
+        )
+        await _assert_matches_fresh_vanilla(setup_conn, schema)
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await contender.close()
+
+
+async def test_disable_lock_order_waits_on_archive_chunk_before_indexes(
+    timescale_dsn: str,
+) -> None:
+    """Archive chunk heap-before-index lock order under a concurrent
+    ``SHARE UPDATE EXCLUSIVE`` (ANALYZE-shaped) holder.
+
+    The holder locks a real ``jobs_archive`` chunk in
+    ``SHARE UPDATE EXCLUSIVE MODE``. The disable waits for
+    ``AccessExclusiveLock`` on the chunk while holding none on the chunk's
+    indexes; once the holder releases, the disable completes cleanly with
+    exact rows and zero debris."""
+    schema = "tschunkorder_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    holder = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        chunks = await _chunk_relations(setup_conn, schema, "jobs_archive")
+        assert chunks, "the fixture must have a real archive chunk"
+        chunk_schema, chunk_name = chunks[0]
+        chunk_oid = await setup_conn.fetchval(
+            "SELECT to_regclass($1)::oid", f'"{chunk_schema}"."{chunk_name}"'
+        )
+        index_oids = {
+            int(row["indexrelid"])
+            for row in await setup_conn.fetch(
+                "SELECT indexrelid FROM pg_index WHERE indrelid = $1", chunk_oid
+            )
+        }
+        assert index_oids, "the archive chunk must carry its migrated indexes"
+        pid_disable = await disable_conn.fetchval("SELECT pg_backend_pid()")
+
+        with structlog.testing.capture_logs() as captured:
+            disable_task = asyncio.create_task(
+                disable_hypertables(
+                    disable_conn,
+                    schema=schema,
+                    settings=_vanilla_settings(timescale_dsn, schema),
+                )
+            )
+            try:
+                async with holder.transaction():
+                    await holder.execute(
+                        f'LOCK TABLE "{chunk_schema}"."{chunk_name}" IN SHARE UPDATE EXCLUSIVE MODE'
+                    )
+                    await wait_for_lock_waiter(
+                        setup_conn,
+                        query_fragment=["LOCK TABLE", f'"{schema}"."jobs_archive"'],
+                        schema=schema,
+                        timeout_s=30,
+                    )
+                    locks = await setup_conn.fetch(
+                        """
+                        SELECT l.relation, l.mode, l.granted
+                        FROM pg_locks l
+                        WHERE l.pid = $1 AND l.relation IS NOT NULL
+                        """,
+                        pid_disable,
+                    )
+                    assert any(
+                        row["relation"] == chunk_oid
+                        and row["mode"] == "AccessExclusiveLock"
+                        and not row["granted"]
+                        for row in locks
+                    ), f"the disable must wait on the archive chunk heap: {locks}"
+                    touched_indexes = [row for row in locks if row["relation"] in index_oids]
+                    assert touched_indexes == [], (
+                        "the chunk heap must be the first contention point, before any chunk "
+                        f"index lock: {touched_indexes}"
+                    )
+                report = await asyncio.wait_for(disable_task, 60)
+            finally:
+                if not disable_task.done():
+                    disable_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await disable_task
+
+        assert not [
+            event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
+        ]
+        assert set(report.converted) == {"job_events", "jobs_archive", "job_attempts_archive"}
+        assert await _hypertable_names(setup_conn, schema) == set()
+        for table, count in seeded.items():
+            assert await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"') == count
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await holder.close()
+
+
+async def test_disable_recovers_from_real_postgresql_deadlock(
+    timescale_dsn: str,
+) -> None:
+    """A real PostgreSQL ``40P01`` on the swap transaction is retried cleanly.
+
+    Connection B holds ``SHARE UPDATE EXCLUSIVE`` on a real ``job_events``
+    chunk. Connection A, with a short ``deadlock_timeout``, runs the disable
+    and blocks on that chunk after holding ``jobs``; B then requests
+    ``ACCESS SHARE`` on ``jobs``, forming a real deadlock cycle that aborts
+    A's swap transaction. A retries and succeeds once B releases, emitting
+    the structured retry warning and leaving exact rows with zero debris."""
+    schema = "tsdeadlock_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    holder = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        chunks = await _chunk_relations(setup_conn, schema, "job_events")
+        assert chunks, "the fixture must have a real job_events chunk"
+        chunk_schema, chunk_name = chunks[0]
+        await disable_conn.execute("SET deadlock_timeout = '50ms'")
+        await holder.execute("SET deadlock_timeout = '5s'")
+        pid_disable = await disable_conn.fetchval("SELECT pg_backend_pid()")
+
+        holder_tx = holder.transaction()
+        await holder_tx.start()
+        holder_rolled_back = False
+        holder_request: asyncio.Task[str] | None = None
+        with structlog.testing.capture_logs() as captured:
+            disable_task = asyncio.create_task(
+                disable_hypertables(
+                    disable_conn,
+                    schema=schema,
+                    settings=_vanilla_settings(timescale_dsn, schema),
+                )
+            )
+            try:
+                await holder.execute(
+                    f'LOCK TABLE "{chunk_schema}"."{chunk_name}" IN SHARE UPDATE EXCLUSIVE MODE'
+                )
+                await wait_for_lock_waiter(
+                    setup_conn,
+                    query_fragment="LOCK TABLE",
+                    schema=schema,
+                    timeout_s=30,
+                )
+                held = await setup_conn.fetch(
+                    """
+                    SELECT l.mode, l.granted, c.relname, n.nspname
+                    FROM pg_locks l
+                    JOIN pg_class c ON c.oid = l.relation
+                    JOIN pg_namespace n ON n.oid = c.relnamespace
+                    WHERE l.pid = $1
+                    """,
+                    pid_disable,
+                )
+                assert any(
+                    row["nspname"] == schema
+                    and row["relname"] == "jobs"
+                    and row["mode"] == "AccessExclusiveLock"
+                    and row["granted"]
+                    for row in held
+                ), f"the disable must hold jobs before waiting on the chunk: {held}"
+                assert any(
+                    row["nspname"] == chunk_schema
+                    and row["relname"] == chunk_name
+                    and row["mode"] == "AccessExclusiveLock"
+                    and not row["granted"]
+                    for row in held
+                ), f"the disable must wait on the real job_events chunk: {held}"
+                holder_request = asyncio.create_task(
+                    holder.execute(f'LOCK TABLE "{schema}"."jobs" IN ACCESS SHARE MODE')
+                )
+                await asyncio.wait_for(holder_request, 30)
+                await holder_tx.rollback()
+                holder_rolled_back = True
+                report = await asyncio.wait_for(disable_task, 60)
+            finally:
+                if holder_request is not None and not holder_request.done():
+                    holder_request.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await holder_request
+                if not disable_task.done():
+                    disable_task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await disable_task
+                if not holder_rolled_back:
+                    with contextlib.suppress(Exception):
+                        await holder_tx.rollback()
+
+        retries = [
+            event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
+        ]
+        assert len(retries) == 1, f"one deadlock victim should produce one retry: {retries}"
+        retry = retries[0]
+        assert retry.get("log_level") == "warning"
+        assert retry["operation"] == "swap_table_metadata"
+        assert retry["schema"] == schema
+        assert retry["table"] == "job_events"
+        assert retry["attempt"] == 1
+        assert retry["max_attempts"] == 3
+        assert isinstance(retry["backoff_seconds"], float)
+        assert retry.get("detail"), "the real server deadlock detail must be carried"
+        assert set(report.converted) == {"job_events", "jobs_archive", "job_attempts_archive"}
+        assert await _hypertable_names(setup_conn, schema) == set()
+        for table, count in seeded.items():
+            assert await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"') == count
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await holder.close()
+
+
+async def test_disable_blocks_job_events_insert_until_anchored_swap_commits(
+    timescale_dsn: str,
+) -> None:
+    """The sequence-anchor publication race is closed by the atomic swap.
+
+    The disable pauses immediately after ``SET SCHEMA`` inside the metadata
+    transaction and launches a concurrent ``INSERT INTO job_events``. The
+    insert blocks on the held lock instead of receiving ``id = 1``; after the
+    anchor and commit it gets an id strictly past the historical maximum and
+    every historical and concurrent row survives with distinct ids."""
+    schema = "tsanchor_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        historical_ids = [
+            int(row["id"])
+            for row in await setup_conn.fetch(f'SELECT id FROM "{schema}".job_events ORDER BY id')
+        ]
+        assert historical_ids and max(historical_ids) >= 1
+        max_before = max(historical_ids)
+        parent_id = await setup_conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
+        assert parent_id is not None
+        proxy = _HoldAfterSetSchemaConn(disable_conn, schema=schema, table="job_events")
+        disable_task = asyncio.create_task(
+            disable_hypertables(
+                proxy,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        )
+        writer_task: asyncio.Task[Any] | None = None
+        try:
+            await asyncio.wait_for(proxy.reached.wait(), 60)
+            writer_task = asyncio.create_task(
+                writer_conn.fetchval(
+                    f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind) '
+                    "VALUES ($1, clock_timestamp(), 'state_change') RETURNING id",
+                    parent_id,
+                )
+            )
+            await wait_for_lock_waiter(
+                setup_conn,
+                query_fragment="INSERT INTO",
+                schema=schema,
+                timeout_s=30,
+            )
+            assert not writer_task.done(), (
+                "the concurrent insert must block until the anchored swap commits"
+            )
+            proxy.release.set()
+            report = await asyncio.wait_for(disable_task, 60)
+            new_id = int(await asyncio.wait_for(writer_task, 60))
+        finally:
+            proxy.release.set()
+            if writer_task is not None and not writer_task.done():
+                writer_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await writer_task
+            if not disable_task.done():
+                disable_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await disable_task
+
+        assert new_id > max_before, (
+            f"the concurrent insert must get an id past the trash maximum {max_before}, got {new_id}"
+        )
+        assert new_id != 1, "the moved-in staging sequence must never publish id = 1"
+        rows = await setup_conn.fetch(f'SELECT id FROM "{schema}".job_events ORDER BY id')
+        ids = [int(row["id"]) for row in rows]
+        assert len(ids) == len(set(ids)) == seeded["job_events"] + 1
+        assert set(historical_ids) < set(ids)
+        assert new_id in ids
+        assert set(report.converted) == {"job_events", "jobs_archive", "job_attempts_archive"}
+        assert await _hypertable_names(setup_conn, schema) == set()
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await writer_conn.close()
+
+
+async def test_disable_swap_rolls_back_partial_metadata_before_retry(
+    timescale_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deadlock after the schema move rolls back every earlier metadata
+    change before the retry, rather than reusing a half-swapped table."""
+    schema = "tspartialswap_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(conn, timescale_dsn, schema)
+        monkeypatch.setattr(timescale_mod, "deadlock_backoff_seconds", lambda *a, **kw: 0.0)
+        proxy = _DeadlockFaultConn(
+            conn,
+            predicate=lambda sql: (
+                "ALTER COLUMN status TYPE" in sql and f'"{schema}".jobs_archive' in sql
+            ),
+            failures=1,
+            exception_factory=lambda: _deadlock_error(detail="injected post-move deadlock"),
+        )
+
+        with structlog.testing.capture_logs() as captured:
+            report = await disable_hypertables(
+                proxy,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+
+        assert proxy.matched == 2, "the post-move statement must run again after savepoint rollback"
+        retries = [
+            event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
+        ]
+        assert len(retries) == 1
+        assert retries[0]["operation"] == "swap_table_metadata"
+        assert retries[0]["table"] == "jobs_archive"
+        assert retries[0]["detail"] == "injected post-move deadlock"
+        assert set(report.converted) == {"job_events", "jobs_archive", "job_attempts_archive"}
+        assert await _hypertable_names(conn, schema) == set()
+        for table, count in seeded.items():
+            assert await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"') == count
+        await _assert_matches_fresh_vanilla(conn, schema)
+        await _assert_no_disable_debris(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_disable_swap_recovers_from_transient_deadlock(
+    timescale_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Two injected deadlocks on the swap metadata transaction are absorbed by
+    the bounded retry and attempt 3 succeeds with structured warnings."""
+    schema = "tsretry_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(conn, timescale_dsn, schema)
+        monkeypatch.setattr(timescale_mod, "deadlock_backoff_seconds", lambda *a, **kw: 0.0)
+        proxy = _DeadlockFaultConn(
+            conn,
+            predicate=lambda sql: _is_swap_rename(sql, schema, "job_events"),
+            failures=2,
+            exception_factory=lambda: _deadlock_error(detail="injected swap deadlock"),
+        )
+        with structlog.testing.capture_logs() as captured:
+            report = await disable_hypertables(
+                proxy,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        assert proxy.matched == 3
+        retries = [
+            event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
+        ]
+        assert len(retries) == 2
+        assert [event["attempt"] for event in retries] == [1, 2]
+        for event in retries:
+            assert event.get("log_level") == "warning"
+            assert event["operation"] == "swap_table_metadata"
+            assert event["schema"] == schema
+            assert event["table"] == "job_events"
+            assert event["max_attempts"] == 3
+            assert event["backoff_seconds"] == 0.0
+            assert event["detail"] == "injected swap deadlock"
+        assert set(report.converted) == {"job_events", "jobs_archive", "job_attempts_archive"}
+        assert await _hypertable_names(conn, schema) == set()
+        for table, count in seeded.items():
+            assert await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"') == count
+        await _assert_no_disable_debris(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_disable_swap_deadlock_exhaustion_leaves_live_source_and_converges(
+    timescale_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Three injected deadlocks exhaust the bounded retry with the original
+    error intact, leave the source hypertable live with no trash copy, and a
+    clean next disable absorbs the leftover restore heap and converges."""
+    schema = "tsexhaust_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(conn, timescale_dsn, schema)
+        monkeypatch.setattr(timescale_mod, "deadlock_backoff_seconds", lambda *a, **kw: 0.0)
+        proxy = _DeadlockFaultConn(
+            conn,
+            predicate=lambda sql: _is_swap_rename(sql, schema, "jobs_archive"),
+            failures=3,
+            exception_factory=lambda: _deadlock_error(detail="injected exhaustion deadlock"),
+        )
+        with (
+            structlog.testing.capture_logs() as captured,
+            pytest.raises(asyncpg.DeadlockDetectedError) as exc_info,
+        ):
+            await disable_hypertables(
+                proxy,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        assert proxy.matched == 3
+        assert exc_info.value is proxy.raised[-1]
+        assert exc_info.value.detail == "injected exhaustion deadlock"
+        retries = [
+            event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
+        ]
+        assert [event["attempt"] for event in retries] == [1, 2]
+        assert await _hypertable_names(conn, schema) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }, "the failed swap must leave every source table as its live hypertable"
+        for trash in (
+            "jobs_archive__hypertable_trash",
+            "job_attempts_archive__hypertable_trash",
+            "job_events__hypertable_trash",
+        ):
+            assert not await _relation_exists(conn, schema, trash)
+        assert await _relation_exists(conn, schema, "jobs_archive__restore"), (
+            "the pre-copy restore heap from the failed attempt remains recoverable"
+        )
+        for table, count in seeded.items():
+            assert await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"') == count
+
+        report = await disable_hypertables(
+            conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+        )
+        assert set(report.converted) == {"job_events", "jobs_archive", "job_attempts_archive"}
+        assert await _hypertable_names(conn, schema) == set()
+        for table, count in seeded.items():
+            assert await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"') == count
+        await _assert_no_disable_debris(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_disable_swap_deadlock_recovers_inside_caller_transaction(
+    timescale_dsn: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deadlock after the caller-path drops rolls back the whole swap
+    savepoint, retries cleanly, and preserves the outer transaction."""
+    schema = "tssavepoint_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(conn, timescale_dsn, schema)
+        await conn.execute(f'CREATE TABLE "{schema}".txn_markers (seq integer PRIMARY KEY)')
+        monkeypatch.setattr(timescale_mod, "deadlock_backoff_seconds", lambda *a, **kw: 0.0)
+        proxy = _DeadlockFaultConn(
+            conn,
+            predicate=lambda sql: "SELECT setval(" in sql,
+            failures=1,
+            exception_factory=lambda: _deadlock_error(detail="injected savepoint deadlock"),
+        )
+        with structlog.testing.capture_logs() as captured:
+            async with conn.transaction():
+                await conn.execute(f'INSERT INTO "{schema}".txn_markers VALUES (1)')
+                report = await disable_hypertables(
+                    proxy,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                    schema=schema,
+                    settings=_vanilla_settings(timescale_dsn, schema),
+                )
+                await conn.execute(f'INSERT INTO "{schema}".txn_markers VALUES (2)')
+        assert proxy.matched == 3, "the swap anchor retries before the final behavior anchor"
+        retries = [
+            event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
+        ]
+        assert len(retries) == 1
+        assert retries[0]["attempt"] == 1
+        assert retries[0]["detail"] == "injected savepoint deadlock"
+        markers = [
+            row["seq"]
+            for row in await conn.fetch(f'SELECT seq FROM "{schema}".txn_markers ORDER BY seq')
+        ]
+        assert markers == [1, 2]
+        assert set(report.converted) == {"job_events", "jobs_archive", "job_attempts_archive"}
+        assert await _hypertable_names(conn, schema) == set()
+        for table, count in seeded.items():
+            assert await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"') == count
+        await _assert_matches_fresh_vanilla(conn, schema)
+        await _assert_no_disable_debris(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_disable_rolls_back_with_caller_transaction(
+    timescale_dsn: str,
+) -> None:
+    """Rolling back the caller restores every hypertable, row, shape, and
+    registered policy, leaving no caller-path staging or drop debris."""
+    schema = "tscallerrollback_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(conn, timescale_dsn, schema)
+        tables = ("jobs_archive", "job_attempts_archive", "job_events")
+        original_shapes = {table: await _shape_of(conn, schema, table) for table in tables}
+        original_policies = await _registered_policies(conn, schema)
+        assert original_policies
+
+        transaction = conn.transaction()
+        await transaction.start()
+        try:
+            await disable_hypertables(
+                conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+            )
+        finally:
+            await transaction.rollback()
+
+        assert await _hypertable_names(conn, schema) == set(tables)
+        for table, count in seeded.items():
+            assert await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"') == count
+            assert await _shape_of(conn, schema, table) == original_shapes[table]
+        assert await _registered_policies(conn, schema) == original_policies
+        await _assert_no_disable_debris(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_caller_transaction_reconciles_writes_during_row_copy(
+    timescale_dsn: str,
+) -> None:
+    """A READ COMMITTED writer commits after the unlocked copy's snapshot
+    and before the caller-path swap lock; the locked reconciliation must
+    carry its row across without blocking the writer."""
+    schema = "tsrowreturnlock_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        max_before = await setup_conn.fetchval(f'SELECT max(id) FROM "{schema}".job_events')
+        parent_id = await setup_conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
+        assert max_before is not None and parent_id is not None
+        # Bound the competing write so a retained swap lock fails the test instead of hanging it.
+        await writer_conn.execute("SET lock_timeout = '5s'")
+        proxy = _HoldAfterRowCopyConn(disable_conn, schema=schema, table="job_events")
+
+        async def _disable_in_caller_transaction() -> None:
+            async with disable_conn.transaction(isolation="read_committed"):
+                await disable_hypertables(
+                    proxy,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                    schema=schema,
+                    settings=_vanilla_settings(timescale_dsn, schema),
+                )
+
+        disable_task = asyncio.create_task(_disable_in_caller_transaction())
+        writer_task: asyncio.Task[Any] | None = None
+        try:
+            await asyncio.wait_for(proxy.reached.wait(), 60)
+            writer_task = asyncio.create_task(
+                writer_conn.fetchval(
+                    f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind) '
+                    "VALUES ($1, clock_timestamp(), 'state_change') RETURNING id",
+                    parent_id,
+                )
+            )
+            new_id = int(await asyncio.wait_for(writer_task, 30))
+        finally:
+            proxy.release.set()
+            if writer_task is not None and not writer_task.done():
+                writer_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await writer_task
+            await asyncio.wait_for(disable_task, 60)
+
+        assert new_id > max_before
+        await _assert_no_disable_debris(setup_conn, schema)
+        assert await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events') == (
+            seeded["job_events"] + 1
+        )
+    finally:
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await writer_conn.close()
+
+
+async def test_autocommit_disable_anchor_sees_writer_commit_under_stable_session(
+    timescale_dsn: str,
+) -> None:
+    """A top-level swap transaction reads ``max(id)`` after a concurrent writer
+    commits while the lock is pending, even when the session default isolation
+    is REPEATABLE READ."""
+    schema = "tsstableautocommit_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        parent_id = await setup_conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
+        assert parent_id is not None
+        await disable_conn.execute(
+            "SET SESSION CHARACTERISTICS AS TRANSACTION ISOLATION LEVEL REPEATABLE READ"
+        )
+        proxy = _HoldBeforeLockConn(disable_conn, schema=schema, table="job_events")
+
+        async def _disable() -> None:
+            await disable_hypertables(
+                proxy,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+
+        disable_task = asyncio.create_task(_disable())
+        try:
+            await asyncio.wait_for(proxy.reached.wait(), 60)
+            writer_id = int(
+                await writer_conn.fetchval(
+                    f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind) '
+                    "VALUES ($1, clock_timestamp(), 'state_change') RETURNING id",
+                    parent_id,
+                )
+            )
+        finally:
+            proxy.release.set()
+            await asyncio.wait_for(disable_task, 60)
+
+        assert await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events') == (
+            seeded["job_events"] + 1
+        )
+        next_id = int(
+            await setup_conn.fetchval(
+                f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind) '
+                "VALUES ($1, clock_timestamp(), 'state_change') RETURNING id",
+                parent_id,
+            )
+        )
+        assert next_id > writer_id
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await writer_conn.close()
+
+
+@pytest.mark.parametrize("transaction_isolation", ["repeatable_read", "serializable"])
+async def test_caller_transaction_refuses_stable_snapshot_before_writes(
+    timescale_dsn: str,
+    transaction_isolation: Literal["repeatable_read", "serializable"],
+) -> None:
+    """A stable-snapshot caller transaction cannot reconcile rows committed
+    during the unlocked copy, so it is refused before any mutation."""
+    schema = "tsstablesnapshot_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        tables = ("jobs_archive", "job_attempts_archive", "job_events")
+        shapes_before = {table: await _shape_of(setup_conn, schema, table) for table in tables}
+        policies_before = await _registered_policies(setup_conn, schema)
+        assert policies_before, "the conversion must register policies worth preserving"
+        async with disable_conn.transaction(isolation=transaction_isolation):
+            # Pin the stable snapshot before disable_hypertables runs.
+            await disable_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events')
+            with pytest.raises(TimescaleDBUnavailableError, match="read committed"):
+                await disable_hypertables(
+                    disable_conn,
+                    schema=schema,
+                    settings=_vanilla_settings(timescale_dsn, schema),
+                )
+            assert await disable_conn.fetchval("SELECT 1") == 1
+        assert await _hypertable_names(setup_conn, schema) == set(tables)
+        for table, count in seeded.items():
+            assert await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"') == count
+            assert await _shape_of(setup_conn, schema, table) == shapes_before[table]
+        assert await _registered_policies(setup_conn, schema) == policies_before
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+
+
+@pytest.mark.parametrize("failure_kind", ["runtime", "cancelled"])
+async def test_disable_swap_propagates_non_deadlock_failures_without_retry(
+    timescale_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_kind: str,
+) -> None:
+    """Non-40P01 errors and cancellation propagate immediately on attempt 1
+    with zero retries and no retry warning."""
+    schema = "tsnondeadlock_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _enable_for_disable_test(conn, timescale_dsn, schema)
+        monkeypatch.setattr(timescale_mod, "deadlock_backoff_seconds", lambda *a, **kw: 0.0)
+        if failure_kind == "runtime":
+            expected: type[BaseException] = RuntimeError
+
+            def factory() -> BaseException:
+                return RuntimeError("injected non-deadlock failure")
+        else:
+            expected = asyncio.CancelledError
+
+            def factory() -> BaseException:
+                return asyncio.CancelledError()
+
+        proxy = _DeadlockFaultConn(
+            conn,
+            predicate=lambda sql: _is_swap_rename(sql, schema, "jobs_archive"),
+            failures=1,
+            exception_factory=factory,
+        )
+        with (
+            structlog.testing.capture_logs() as captured,
+            pytest.raises(expected) as exc_info,
+        ):
+            await disable_hypertables(
+                proxy,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        assert proxy.matched == 1
+        assert exc_info.value is proxy.raised[0]
+        assert not [
+            event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
+        ]
+        assert await conn.fetchval("SELECT 1") == 1, "the connection must stay usable"
+        assert await _hypertable_names(conn, schema) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }
+        assert not await _relation_exists(conn, schema, "jobs_archive__hypertable_trash")
+    finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()

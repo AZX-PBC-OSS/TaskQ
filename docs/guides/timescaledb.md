@@ -260,6 +260,14 @@ every row in a live table or a recoverable copy. Before rebuilding the staging
 schema or starting a fresh swap, the next run finishes the crashed swap under
 the same count and twin verification.
 
+Inside a caller-owned transaction, the vanilla table is filled before the
+metadata swap takes its locks so the bulk copy does not run under
+savepoint-retained `ACCESS EXCLUSIVE` locks; rows committed during that copy
+are reconciled under the swap lock. That reconciliation requires a
+`READ COMMITTED` caller transaction: PostgreSQL cannot advance a stable
+snapshot under `REPEATABLE READ` or `SERIALIZABLE`, so `disable_hypertables`
+refuses those transactions before any write.
+
 ### Parentless archive attempts
 
 A converted schema has no `job_attempts_archive` to `jobs_archive` foreign key,
