@@ -105,8 +105,6 @@ Design notes
 """
 
 import asyncio
-import functools
-import inspect
 import math
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable, Coroutine, Mapping
@@ -121,7 +119,6 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 from sse_starlette.event import ServerSentEvent
 from sse_starlette.sse import EventSourceResponse
-from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from taskq import _json
 from taskq._ids import canonical_job_id
@@ -150,6 +147,13 @@ from taskq.progress._tree import (
 )
 from taskq.settings import TaskQSettings
 from taskq.web import _stream_broker
+from taskq.web._authorization import AuthAllowed as _AuthAllowed
+from taskq.web._authorization import AuthDenied as _AuthDenied
+from taskq.web._authorization import AuthFailed as _AuthFailed
+from taskq.web._authorization import AuthHttpError as _AuthHttpError
+from taskq.web._authorization import AuthOutcome as _JobAuthOutcome
+from taskq.web._authorization import AuthTimedOut as _AuthTimedOut
+from taskq.web._authorization import evaluate_authorization, is_async_callable
 from taskq.web._client_wiring import (
     client_pool_readiness,
     client_pool_resolver,
@@ -524,48 +528,6 @@ def _progress_frame(*, status: str, data: str) -> ServerSentEvent:
     )
 
 
-def _is_async_callable(obj: object) -> bool:
-    """Return ``True`` when *obj* is a coroutine function or async callable object."""
-    if not callable(obj):
-        return False
-    target: object = obj
-    while isinstance(target, functools.partial):
-        target = target.func
-    if inspect.iscoroutinefunction(target):
-        return True
-    if inspect.isfunction(target) or inspect.ismethod(target) or inspect.isclass(target):
-        return False
-    return inspect.iscoroutinefunction(type(target).__call__)
-
-
-@dataclass(frozen=True, slots=True)
-class _AuthAllowed:
-    pass
-
-
-@dataclass(frozen=True, slots=True)
-class _AuthDenied:
-    pass
-
-
-@dataclass(frozen=True, slots=True)
-class _AuthHttpError:
-    exc: StarletteHTTPException
-
-
-@dataclass(frozen=True, slots=True)
-class _AuthTimedOut:
-    timeout_seconds: float
-
-
-@dataclass(frozen=True, slots=True)
-class _AuthFailed:
-    exc: Exception
-
-
-type _JobAuthOutcome = _AuthAllowed | _AuthDenied | _AuthHttpError | _AuthTimedOut | _AuthFailed
-
-
 async def _evaluate_job_authorization(
     check: Callable[[], Awaitable[bool]],
 ) -> _JobAuthOutcome:
@@ -580,21 +542,7 @@ async def _evaluate_job_authorization(
     ``BaseException`` (including ``asyncio.CancelledError``) propagates
     unchanged.
     """
-    timeout_secs = _JOB_AUTHORIZATION_TIMEOUT_SECS
-    timeout_cm = asyncio.timeout(timeout_secs)
-    try:
-        async with timeout_cm:
-            result: object = await check()
-    except StarletteHTTPException as exc:
-        return _AuthHttpError(exc=exc)
-    except TimeoutError as exc:
-        if timeout_cm.expired():
-            return _AuthTimedOut(timeout_seconds=timeout_secs)
-        return _AuthFailed(exc=exc)
-    except Exception as exc:
-        return _AuthFailed(exc=exc)
-
-    return _AuthAllowed() if result is True else _AuthDenied()
+    return await evaluate_authorization(check, timeout_secs=_JOB_AUTHORIZATION_TIMEOUT_SECS)
 
 
 async def _authorize_job_request(
@@ -1901,7 +1849,7 @@ def create_router(
         settings_to_resolve = mapping_settings
     resolved_settings = resolve_router_settings(settings_to_resolve)
 
-    if authorize_job is not None and not _is_async_callable(authorize_job):
+    if authorize_job is not None and not is_async_callable(authorize_job):
         raise TypeError(
             "authorize_job must be an async def callable (coroutine function, "
             "bound async method, functools.partial wrapping one, or callable "

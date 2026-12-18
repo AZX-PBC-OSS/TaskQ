@@ -772,6 +772,9 @@ ignore = [
 # user-supplied values use $N parameter binding — only the schema identifier
 # is interpolated.
 "src/taskq/web/progress.py" = ["B008", "S608"]
+# FastAPI Depends()/Query() in the standalone runs router factory is the same
+# declarative-injection pattern as web/admin and progress.
+"src/taskq/web/runs.py" = ["B008"]
 # FastAPI Depends() in example route handlers is the same idiomatic injection
 # pattern as web/admin — declarative metadata, not a real mutable default.
 "examples/*.py" = ["B008"]

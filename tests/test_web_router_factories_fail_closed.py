@@ -48,6 +48,7 @@ import taskq.web
 pytestmark = [pytest.mark.fastapi]
 _KNOWN_FACTORIES: dict[str, str] = {
     "taskq.web.progress.create_router": "tests/web_progress/test_auth_gate.py",
+    "taskq.web.runs.create_router": "tests/web_runs/test_auth_gate.py",
     "taskq.web.admin._factory.create_router": "tests/web_admin/test_factory.py",
     "taskq.web.enqueue.create_router": "tests/test_web_enqueue.py",
 }

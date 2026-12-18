@@ -35,6 +35,7 @@ from taskq._decisions import DecisionPage, DecisionRecord, Page
 from taskq._ids import canonical_job_id
 from taskq._io_redact import BoundedValueView, WalkBudget, bounded_value_view
 from taskq._json import loads as _json_loads
+from taskq._query import InvalidQueryError
 from taskq.backend._protocol import EVENT_KIND_DECISION, EventRow, JobId, JobStatus
 from taskq.backend._records import jsonb_to_dict
 from taskq.backend._retention_floor import RetentionPolicyProbe, probe_decision_retention_state
@@ -364,9 +365,9 @@ def _validate_filter_text(value: object, *, what: str) -> str | None:
     if not isinstance(value, str):
         raise TypeError(f"{what} must be a str or None, got {type(value).__name__}")
     if not value:
-        raise ValueError(f"{what} must be non-empty")
+        raise InvalidQueryError(f"{what} must be non-empty")
     if "\x00" in value:
-        raise ValueError(f"{what} must not contain NUL bytes")
+        raise InvalidQueryError(f"{what} must not contain NUL bytes")
     return value
 
 
@@ -424,7 +425,7 @@ def _parse_job_cursor(cursor: object) -> JobId | None:
     if isinstance(cursor, str):
         parsed = canonical_job_id(cursor)
         if parsed is None:
-            raise ValueError(f"cursor must be a canonical job id string, got {cursor!r}")
+            raise InvalidQueryError(f"cursor must be a canonical job id string, got {cursor!r}")
         return parsed
     raise TypeError(f"cursor must be a UUID, str, or None, got {type(cursor).__name__}")
 
@@ -436,16 +437,23 @@ def _parse_decision_cursor(cursor: object) -> tuple[datetime, int] | None:
         raise TypeError(f"cursor must be a str or None, got {type(cursor).__name__}")
     occurred_text, separator, event_text = cursor.rpartition("|")
     if not separator or not event_text.isascii() or not event_text.isdigit():
-        raise ValueError(f"cursor must be a canonical decision cursor, got {cursor!r}")
-    event_id = int(event_text)
+        raise InvalidQueryError(f"cursor must be a canonical decision cursor, got {cursor!r}")
+    try:
+        event_id = int(event_text)
+    except ValueError as exc:
+        raise InvalidQueryError(
+            f"cursor event id must fit in a PostgreSQL bigint, got {cursor!r}"
+        ) from exc
     if event_id > _INT64_MAX:
-        raise ValueError(f"cursor event id must fit in a PostgreSQL bigint, got {cursor!r}")
+        raise InvalidQueryError(f"cursor event id must fit in a PostgreSQL bigint, got {cursor!r}")
     try:
         occurred_at = datetime.fromisoformat(occurred_text)
     except ValueError as exc:
-        raise ValueError(f"cursor must be a canonical decision cursor, got {cursor!r}") from exc
+        raise InvalidQueryError(
+            f"cursor must be a canonical decision cursor, got {cursor!r}"
+        ) from exc
     if occurred_at.tzinfo is None or occurred_at.utcoffset() is None:
-        raise ValueError(f"cursor timestamp must be timezone-aware, got {cursor!r}")
+        raise InvalidQueryError(f"cursor timestamp must be timezone-aware, got {cursor!r}")
     return occurred_at, event_id
 
 
@@ -456,13 +464,13 @@ def _parse_trace_cursor(cursor: object) -> tuple[datetime, str] | None:
         raise TypeError(f"cursor must be a str or None, got {type(cursor).__name__}")
     occurred_text, separator, sort_key = cursor.rpartition("|")
     if not separator or not sort_key:
-        raise ValueError(f"cursor must be a canonical trace cursor, got {cursor!r}")
+        raise InvalidQueryError(f"cursor must be a canonical trace cursor, got {cursor!r}")
     try:
         occurred_at = datetime.fromisoformat(occurred_text)
     except ValueError as exc:
-        raise ValueError(f"cursor must be a canonical trace cursor, got {cursor!r}") from exc
+        raise InvalidQueryError(f"cursor must be a canonical trace cursor, got {cursor!r}") from exc
     if occurred_at.tzinfo is None or occurred_at.utcoffset() is None:
-        raise ValueError(f"cursor timestamp must be timezone-aware, got {cursor!r}")
+        raise InvalidQueryError(f"cursor timestamp must be timezone-aware, got {cursor!r}")
     return occurred_at, sort_key
 
 
@@ -716,6 +724,13 @@ class RunReviewer:
         items = [_run_summary_from_record(row) for row in page_rows]
         next_cursor = self.cursor_for_run(items[-1]) if has_more and items else None
         return Page(items=items, next_cursor=next_cursor)
+
+    async def run_exists(self, run_id: JobId | UUID | str) -> bool:
+        """Return whether *run_id* names a workflow root without loading its node rollup."""
+        run = _coerce_job_id(run_id, what="run_id")
+        async with self._read_session() as conn:
+            root = await conn.fetchrow(self._sql.run_root, run)
+        return root is not None
 
     async def get_run(self, run_id: JobId | UUID | str) -> RunReview | None:
         """Return one run's summary, derived status, family links, and holds."""

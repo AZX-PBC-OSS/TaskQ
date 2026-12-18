@@ -1,0 +1,707 @@
+"""Negative BOLA isolation tests for ``taskq.web.runs`` over real PostgreSQL."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+from uuid import UUID
+
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")
+
+import asyncpg
+from fastapi import HTTPException, Request
+
+import taskq.web.runs as runs_mod
+from taskq._ids import new_job_id
+from taskq.testing.fixtures import ModulePgSchema
+from taskq.web.runs import create_router
+from tests._wf_fixtures import seed_flow
+from tests.web_runs._fixtures import asgi_client as _client
+from tests.web_runs._fixtures import seed_job
+
+pytestmark = [pytest.mark.fastapi, pytest.mark.integration]
+
+
+async def _seed_parent_child_flows(
+    conn: asyncpg.Connection, schema: str
+) -> tuple[UUID, UUID, UUID]:
+    parent, child, parent_node = new_job_id(), new_job_id(), new_job_id()
+    await seed_job(
+        conn,
+        schema,
+        parent,
+        step_key="__flow__",
+        metadata={"flow_id": str(parent), "workflow": "wf_family"},
+    )
+    await seed_job(
+        conn,
+        schema,
+        child,
+        step_key="__flow__",
+        metadata={
+            "flow_id": str(child),
+            "workflow": "wf_family",
+            "parent_flow_id": str(parent),
+            "parent_node_id": str(parent_node),
+            "parent_step_key": "spawn",
+        },
+    )
+    return parent, child, parent_node
+
+
+@pytest.mark.integration
+async def test_runs_collection_hides_denied_runs_and_anchors_on_authorized_item(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    created = [
+        await seed_flow(clean_pg_conn, schema, status="pending", workflow="wf_bola")
+        for _ in range(5)
+    ]
+    denied = {created[1], created[3]}
+    list_calls: list[str] = []
+    run_checks: list[UUID] = []
+
+    async def _authorize_list_runs(request: Request) -> bool:
+        _ = request
+        list_calls.append("called")
+        return True
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> object:
+        _ = request
+        assert action == "read"
+        run_checks.append(run_id)
+        if run_id == created[1]:
+            return 1
+        return run_id != created[3]
+
+    router = create_router(
+        runs_pool,
+        schema=schema,
+        authorize_list_runs=_authorize_list_runs,
+        authorize_run=_authorize_run,  # pyright: ignore[reportArgumentType]  # Why: collection filtering must reject truthy non-boolean results.
+    )
+    async with _client(router) as client:
+        seen: list[str] = []
+        cursor: str | None = None
+        while True:
+            params: dict[str, Any] = {"workflow": "wf_bola", "limit": 2}
+            if cursor is not None:
+                params["cursor"] = cursor
+            response = await client.get("/runs", params=params)
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "no-store"
+            for denied_id in denied:
+                assert str(denied_id) not in response.text
+            body = response.json()
+            seen.extend(item["run_id"] for item in body["items"])
+            cursor = body["next_cursor"]
+            if cursor is None:
+                break
+            assert cursor not in {str(denied_id) for denied_id in denied}
+
+    expected_order = [str(run_id) for run_id in reversed(created) if run_id not in denied]
+    assert seen == expected_order
+    assert len(list_calls) == 2
+    assert set(run_checks) == set(created)
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("denied_relation", ["parent", "child"])
+async def test_denied_related_flow_id_does_not_leak_through_authorized_run_links(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    denied_relation: str,
+) -> None:
+    schema = module_pg_schema.schema_name
+    parent, child, parent_node = await _seed_parent_child_flows(clean_pg_conn, schema)
+    denied = parent if denied_relation == "parent" else child
+    allowed = child if denied_relation == "parent" else parent
+
+    async def _authorize_list_runs(request: Request) -> bool:
+        _ = request
+        return True
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        return run_id != denied
+
+    router = create_router(
+        runs_pool,
+        schema=schema,
+        authorize_list_runs=_authorize_list_runs,
+        authorize_run=_authorize_run,
+    )
+    async with _client(router) as client:
+        detail = await client.get(f"/runs/{allowed}")
+        collection = None
+        if denied_relation == "parent":
+            collection = await client.get("/runs", params={"workflow": "wf_family"})
+
+    assert detail.status_code == 200
+    assert detail.headers["cache-control"] == "no-store"
+    assert str(allowed) in detail.text
+    assert str(denied) not in detail.text
+    detail_body = detail.json()
+    if denied_relation == "parent":
+        assert detail_body["parent_flow_id"] is None
+        assert detail_body["parent_node_id"] is None
+        assert detail_body["parent_step_key"] is None
+        assert str(parent_node) not in detail.text
+    else:
+        assert detail_body["child_flow_ids"] == []
+    assert detail_body["family_links_incomplete"] is True
+
+    if collection is not None:
+        assert collection.status_code == 200
+        assert collection.headers["cache-control"] == "no-store"
+        assert str(allowed) in collection.text
+        assert str(denied) not in collection.text
+        items = collection.json()["items"]
+        item = next(entry for entry in items if entry["run_id"] == str(allowed))
+        assert item["parent_flow_id"] is None
+        assert item["family_links_incomplete"] is True
+
+
+@pytest.mark.integration
+async def test_allowed_related_flow_links_are_retained_and_marked_complete(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    parent, child, parent_node = await _seed_parent_child_flows(clean_pg_conn, schema)
+    calls: list[tuple[UUID, str]] = []
+
+    async def _authorize_list_runs(request: Request) -> bool:
+        _ = request
+        return True
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = request
+        calls.append((run_id, action))
+        return True
+
+    router = create_router(
+        runs_pool,
+        schema=schema,
+        authorize_list_runs=_authorize_list_runs,
+        authorize_run=_authorize_run,
+    )
+    async with _client(router) as client:
+        parent_detail = await client.get(f"/runs/{parent}")
+        child_detail = await client.get(f"/runs/{child}")
+        collection = await client.get("/runs", params={"workflow": "wf_family"})
+
+    assert parent_detail.status_code == 200
+    parent_body = parent_detail.json()
+    assert parent_body["child_flow_ids"] == [str(child)]
+    assert parent_body["family_links_incomplete"] is False
+
+    assert child_detail.status_code == 200
+    child_body = child_detail.json()
+    assert child_body["parent_flow_id"] == str(parent)
+    assert child_body["parent_node_id"] == str(parent_node)
+    assert child_body["parent_step_key"] == "spawn"
+    assert child_body["family_links_incomplete"] is False
+
+    assert collection.status_code == 200
+    items = {item["run_id"]: item for item in collection.json()["items"]}
+    assert items[str(child)]["parent_flow_id"] == str(parent)
+    assert items[str(child)]["family_links_incomplete"] is False
+    assert items[str(parent)]["parent_flow_id"] is None
+    assert items[str(parent)]["family_links_incomplete"] is False
+    assert (parent, "read") in calls
+    assert (child, "read") in calls
+
+
+@pytest.mark.integration
+async def test_run_review_bounds_related_child_link_authorization(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    parent = new_job_id()
+    children = [new_job_id() for _ in range(101)]
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        parent,
+        step_key="__flow__",
+        metadata={"flow_id": str(parent), "workflow": "wf_family"},
+    )
+    for child in children:
+        await seed_job(
+            clean_pg_conn,
+            schema,
+            child,
+            step_key="__flow__",
+            metadata={
+                "flow_id": str(child),
+                "workflow": "wf_family",
+                "parent_flow_id": str(parent),
+            },
+        )
+    calls: list[UUID] = []
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        calls.append(run_id)
+        return True
+
+    router = create_router(runs_pool, schema=schema, authorize_run=_authorize_run)
+    async with _client(router) as client:
+        response = await client.get(f"/runs/{parent}")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body["child_flow_ids"]) == 100
+    assert set(body["child_flow_ids"]) <= {str(child) for child in children}
+    assert body["family_links_incomplete"] is True
+    assert len(calls) == 101
+
+
+@pytest.mark.integration
+async def test_runs_collection_all_denied_window_returns_empty_truncated_no_cursor(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    created = [
+        await seed_flow(clean_pg_conn, schema, status="pending", workflow="wf_window")
+        for _ in range(33)
+    ]
+    denied = set(created[1:])
+
+    async def _authorize_list_runs(request: Request) -> bool:
+        _ = request
+        return True
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        return run_id not in denied
+
+    router = create_router(
+        runs_pool,
+        schema=schema,
+        authorize_list_runs=_authorize_list_runs,
+        authorize_run=_authorize_run,
+    )
+    async with _client(router) as client:
+        response = await client.get("/runs", params={"workflow": "wf_window", "limit": 1})
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"items": [], "next_cursor": None, "truncated": True}
+    for denied_id in denied:
+        assert str(denied_id) not in response.text
+
+
+@pytest.mark.integration
+async def test_tree_strips_denied_ancestor_sibling_and_descendant_without_uuid_leaks(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    root, mid_denied, requested, sibling_denied, child_allowed, child_denied, grandchild = (
+        new_job_id() for _ in range(7)
+    )
+    await seed_job(clean_pg_conn, schema, root)
+    await seed_job(
+        clean_pg_conn, schema, mid_denied, parent_id=root, metadata={"root_job_id": str(root)}
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        requested,
+        parent_id=mid_denied,
+        metadata={"root_job_id": str(root)},
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        sibling_denied,
+        parent_id=root,
+        metadata={"root_job_id": str(root)},
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        child_allowed,
+        parent_id=requested,
+        metadata={"root_job_id": str(root)},
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        child_denied,
+        parent_id=requested,
+        metadata={"root_job_id": str(root)},
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        grandchild,
+        parent_id=child_denied,
+        metadata={"root_job_id": str(root)},
+    )
+    denied_false = {mid_denied, sibling_denied}
+    calls: list[tuple[UUID, str]] = []
+
+    async def _authorize_job(request: Request, job_id: UUID, action: str) -> bool:
+        _ = request
+        calls.append((job_id, action))
+        if job_id in denied_false:
+            return False
+        if job_id == child_denied:
+            raise HTTPException(status_code=404, detail="no such job")
+        return True
+
+    router = create_router(
+        runs_pool,
+        schema=schema,
+        authorize_job=_authorize_job,
+    )
+    async with _client(router) as client:
+        response = await client.get(f"/jobs/{requested}/tree")
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    node_ids = {node["job_id"] for node in body["nodes"]}
+    assert node_ids == {str(requested), str(child_allowed)}
+    by_id = {node["job_id"]: node for node in body["nodes"]}
+    assert by_id[str(requested)]["parent_id"] is None
+    assert by_id[str(requested)]["root_job_id"] == str(requested)
+    assert by_id[str(child_allowed)]["parent_id"] == str(requested)
+    assert by_id[str(child_allowed)]["root_job_id"] == str(requested)
+    assert body["root_job_id"] == str(requested)
+    assert body["lineage_complete"] is False
+    assert body["truncated"] is True
+    assert body["incomplete_reason"] == "unauthorized"
+    for stripped in (root, mid_denied, sibling_denied, child_denied, grandchild):
+        assert str(stripped) not in response.text
+    assert all(action == "read" for _, action in calls)
+    called_ids = [job_id for job_id, _ in calls]
+    assert called_ids.count(requested) == 1
+    for related in (root, mid_denied, sibling_denied, child_allowed, child_denied, grandchild):
+        assert called_ids.count(related) == 1
+
+
+@pytest.mark.integration
+async def test_tree_truncation_clears_references_to_omitted_ancestors(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    root, requested = new_job_id(), new_job_id()
+    await seed_job(clean_pg_conn, schema, root)
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        requested,
+        parent_id=root,
+        metadata={"root_job_id": str(root)},
+    )
+    calls: list[UUID] = []
+
+    async def _authorize_job(request: Request, job_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        calls.append(job_id)
+        return job_id != root
+
+    router = create_router(runs_pool, schema=schema, authorize_job=_authorize_job)
+    async with _client(router) as client:
+        response = await client.get(f"/jobs/{requested}/tree", params={"max_nodes": 1})
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert [node["job_id"] for node in body["nodes"]] == [str(requested)]
+    assert body["nodes"][0]["parent_id"] is None
+    assert body["nodes"][0]["root_job_id"] == str(requested)
+    assert body["root_job_id"] == str(requested)
+    assert body["lineage_complete"] is False
+    assert body["truncated"] is True
+    assert body["incomplete_reason"] == "node_limit"
+    assert str(root) not in response.text
+    assert calls == [requested]
+
+
+@pytest.mark.integration
+async def test_tree_keeps_authorized_ancestors_across_hidden_connectors(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    root, authorized_parent, connector, requested = (new_job_id() for _ in range(4))
+    flow_id = new_job_id()
+    await seed_job(clean_pg_conn, schema, root)
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        authorized_parent,
+        parent_id=root,
+        metadata={"root_job_id": str(root)},
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        connector,
+        parent_id=authorized_parent,
+        metadata={"root_job_id": str(root), "flow_id": str(flow_id)},
+        step_key="internal_step",
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        requested,
+        parent_id=connector,
+        metadata={"root_job_id": str(root)},
+    )
+
+    async def _authorize_job(request: Request, job_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        return job_id != root
+
+    router = create_router(runs_pool, schema=schema, authorize_job=_authorize_job)
+    async with _client(router) as client:
+        response = await client.get(f"/jobs/{requested}/tree")
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    body = response.json()
+    assert {node["job_id"] for node in body["nodes"]} == {
+        str(authorized_parent),
+        str(requested),
+    }
+    assert body["root_job_id"] == str(authorized_parent)
+    by_id = {node["job_id"]: node for node in body["nodes"]}
+    assert by_id[str(authorized_parent)]["parent_id"] is None
+    assert by_id[str(authorized_parent)]["root_job_id"] == str(authorized_parent)
+    assert by_id[str(requested)]["parent_id"] is None
+    assert by_id[str(requested)]["root_job_id"] == str(authorized_parent)
+    assert body["lineage_complete"] is False
+    assert body["truncated"] is True
+    assert body["incomplete_reason"] == "unauthorized"
+    assert str(root) not in response.text
+    assert str(connector) not in response.text
+
+
+@pytest.mark.integration
+async def test_tree_authorization_runs_with_bounded_concurrency(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    root = new_job_id()
+    await seed_job(clean_pg_conn, schema, root)
+    children = [new_job_id() for _ in range(12)]
+    for child in children:
+        await seed_job(
+            clean_pg_conn,
+            schema,
+            child,
+            parent_id=root,
+            metadata={"root_job_id": str(root)},
+        )
+    active = 0
+    max_active = 0
+
+    async def _authorize_job(request: Request, job_id: UUID, action: str) -> bool:
+        nonlocal active, max_active
+        _ = (request, job_id, action)
+        active += 1
+        max_active = max(max_active, active)
+        await asyncio.sleep(0)
+        active -= 1
+        return True
+
+    router = create_router(runs_pool, schema=schema, authorize_job=_authorize_job)
+    async with _client(router) as client:
+        response = await client.get(f"/jobs/{root}/tree")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert {node["job_id"] for node in body["nodes"]} == {
+        str(root),
+        *(str(child) for child in children),
+    }
+    assert body["lineage_complete"] is True
+    assert 1 <= max_active <= 8
+
+
+@pytest.mark.integration
+async def test_tree_related_node_authorization_timeout_is_503(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schema = module_pg_schema.schema_name
+    root, child = new_job_id(), new_job_id()
+    await seed_job(clean_pg_conn, schema, root)
+    await seed_job(
+        clean_pg_conn, schema, child, parent_id=root, metadata={"root_job_id": str(root)}
+    )
+
+    async def _authorize_job(request: Request, job_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        if job_id == child:
+            await asyncio.Event().wait()
+        return True
+
+    monkeypatch.setattr(runs_mod, "_AUTHORIZATION_TIMEOUT_SECS", 0.02)
+    router = create_router(runs_pool, schema=schema, authorize_job=_authorize_job)
+    async with _client(router) as client:
+        response = await client.get(f"/jobs/{root}/tree")
+
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "2"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"detail": "authorization unavailable"}
+
+
+@pytest.mark.integration
+async def test_children_pagination_hides_denied_children_without_cursor_leak(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    parent = new_job_id()
+    children = [new_job_id() for _ in range(7)]
+    await seed_job(clean_pg_conn, schema, parent)
+    for child in children:
+        await seed_job(
+            clean_pg_conn,
+            schema,
+            child,
+            parent_id=parent,
+            metadata={"root_job_id": str(parent)},
+        )
+    denied = {children[1], children[3]}
+
+    async def _authorize_job(request: Request, job_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        if job_id == children[1]:
+            return False
+        if job_id == children[3]:
+            raise HTTPException(status_code=403, detail="denied")
+        return True
+
+    router = create_router(runs_pool, schema=schema, authorize_job=_authorize_job)
+    async with _client(router) as client:
+        seen: list[str] = []
+        cursor: str | None = None
+        while True:
+            params: dict[str, Any] = {"limit": 2}
+            if cursor is not None:
+                params["cursor"] = cursor
+            response = await client.get(f"/jobs/{parent}/children", params=params)
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "no-store"
+            for denied_id in denied:
+                assert str(denied_id) not in response.text
+            body = response.json()
+            seen.extend(item["job_id"] for item in body["items"])
+            cursor = body["next_cursor"]
+            if cursor is None:
+                break
+            assert cursor not in {str(denied_id) for denied_id in denied}
+
+    expected = [str(child) for child in children if child not in denied]
+    assert seen == expected
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("deny_root", [False, True])
+async def test_children_root_reference_respects_authorization(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    deny_root: bool,
+) -> None:
+    schema = module_pg_schema.schema_name
+    root, parent, child = (new_job_id() for _ in range(3))
+    await seed_job(clean_pg_conn, schema, root)
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        parent,
+        parent_id=root,
+        metadata={"root_job_id": str(root)},
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        child,
+        parent_id=parent,
+        metadata={"root_job_id": str(root)},
+    )
+
+    async def _authorize_job(request: Request, job_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        return not (deny_root and job_id == root)
+
+    router = create_router(runs_pool, schema=schema, authorize_job=_authorize_job)
+    async with _client(router) as client:
+        response = await client.get(f"/jobs/{parent}/children")
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    if deny_root:
+        assert str(root) not in response.text
+    body = response.json()
+    assert [item["job_id"] for item in body["items"]] == [str(child)]
+    assert body["items"][0]["parent_id"] == str(parent)
+    assert body["items"][0]["root_job_id"] == str(parent if deny_root else root)
+    assert body["next_cursor"] is None
+    assert body["truncated"] is deny_root
+
+
+@pytest.mark.integration
+async def test_children_all_denied_window_returns_empty_truncated_no_cursor(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    parent = new_job_id()
+    children = [new_job_id() for _ in range(33)]
+    await seed_job(clean_pg_conn, schema, parent)
+    for child in children:
+        await seed_job(
+            clean_pg_conn,
+            schema,
+            child,
+            parent_id=parent,
+            metadata={"root_job_id": str(parent)},
+        )
+    denied = set(children[:32])
+
+    async def _authorize_job(request: Request, job_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        return job_id not in denied
+
+    router = create_router(runs_pool, schema=schema, authorize_job=_authorize_job)
+    async with _client(router) as client:
+        response = await client.get(f"/jobs/{parent}/children", params={"limit": 1})
+
+    assert response.status_code == 200
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"items": [], "next_cursor": None, "truncated": True}
+    for denied_id in denied:
+        assert str(denied_id) not in response.text

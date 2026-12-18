@@ -647,17 +647,20 @@ async def test_postgres_tree_excludes_workflow_nodes_without_losing_actor_lineag
 
     assert root_tree is not None
     assert [node.job_id for node in root_tree.nodes] == [root, actor_child, actor_grandchild]
+    assert root_tree.connector_links == ((workflow_node, root),)
     assert root_tree.lineage_complete is True
     assert root_tree.truncated is False
     assert root_tree.incomplete_reason is None
     assert child_tree is not None
     assert [node.job_id for node in child_tree.nodes] == [root, actor_child, actor_grandchild]
+    assert child_tree.connector_links == ((workflow_node, root),)
     assert child_tree.lineage_complete is True
     assert child_tree.truncated is False
     assert child_tree.incomplete_reason is None
     assert grandchild_tree is not None
     assert grandchild_tree.lineage_complete is True
     assert [node.job_id for node in grandchild_tree.nodes] == [root, actor_child, actor_grandchild]
+    assert grandchild_tree.connector_links == ((workflow_node, root),)
     assert await inspector.get_job_tree(workflow_node) is None
 
 
@@ -711,12 +714,14 @@ async def test_postgres_tree_includes_actor_siblings_below_a_workflow_root(
         actor_sibling,
         actor_grandchild,
     ]
+    assert tree.connector_links == ((workflow_root, None),)
     assert tree.lineage_complete is True
     assert tree.truncated is False
     assert tree.incomplete_reason is None
     assert sibling_tree is not None
     assert sibling_tree.root_job_id == workflow_root
     assert sibling_tree.nodes == tree.nodes
+    assert sibling_tree.connector_links == tree.connector_links
 
 
 @pytest.mark.integration
@@ -756,9 +761,11 @@ async def test_postgres_tree_orders_branches_through_nested_workflow_connectors(
     expected = [root, actor_a, sibling, actor_b]
     assert root_tree is not None
     assert [node.job_id for node in root_tree.nodes] == expected
+    assert root_tree.connector_links == ((workflow_node, actor_a),)
     assert root_tree.lineage_complete is True
     assert nested_tree is not None
     assert [node.job_id for node in nested_tree.nodes] == expected
+    assert nested_tree.connector_links == ((workflow_node, actor_a),)
     assert nested_tree.lineage_complete is True
 
 
@@ -788,11 +795,13 @@ async def test_postgres_tree_bounds_wide_workflow_connector_scan_honestly(
 
     assert complete is not None
     assert [node.job_id for node in complete.nodes] == [root]
+    assert complete.connector_links == ()
     assert complete.lineage_complete is True
     assert complete.truncated is False
     assert complete.incomplete_reason is None
     assert bounded is not None
     assert [node.job_id for node in bounded.nodes] == [root]
+    assert bounded.connector_links == ()
     assert bounded.lineage_complete is False
     assert bounded.truncated is True
     assert bounded.incomplete_reason == "node_limit"

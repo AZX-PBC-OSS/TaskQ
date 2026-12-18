@@ -24,6 +24,7 @@ from uuid import UUID
 
 from taskq._decisions import DecisionPage, DecisionRecord, Page
 from taskq._ids import canonical_job_id
+from taskq._query import InvalidQueryError
 from taskq.backend._protocol import EVENT_KIND_DECISION, EventRow, JobId, JobStatus
 from taskq.backend._records import jsonb_to_dict
 from taskq.backend._retention_floor import (
@@ -96,7 +97,12 @@ class JobTreeView:
     configured bound or cycle cut the walk.
     ``truncated`` is true when nodes were omitted by a bound or a cycle;
     ``incomplete_reason`` names the first boundary encountered, or ``None``
-    when the lineage is complete.
+    when the lineage is complete. ``connector_links`` carries structural
+    ``(connector_job_id, parent_job_id)`` edges for internal workflow rows on
+    paths from returned nodes to their included ancestors. Those rows stay out
+    of ``nodes`` and out of HTTP lineage responses; consumers that filter
+    ``nodes`` use the links to preserve physical connectivity across omitted
+    connectors.
     """
 
     requested_job_id: JobId
@@ -105,6 +111,7 @@ class JobTreeView:
     lineage_complete: bool
     truncated: bool
     incomplete_reason: LineageIncompleteReason | None = None
+    connector_links: tuple[tuple[JobId, JobId | None], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -486,7 +493,7 @@ def _parse_job_cursor(cursor: str | UUID | None) -> JobId | None:
         return JobId(cursor)
     parsed = canonical_job_id(cursor)
     if parsed is None:
-        raise ValueError(f"cursor must be a canonical job id string, got {cursor!r}")
+        raise InvalidQueryError(f"cursor must be a canonical job id string, got {cursor!r}")
     return parsed
 
 
@@ -497,16 +504,23 @@ def _parse_decision_cursor(cursor: object) -> DecisionCursor | None:
         raise TypeError(f"cursor must be a str or None, got {type(cursor).__name__}")
     occurred_text, separator, event_text = cursor.rpartition("|")
     if not separator or not event_text.isascii() or not event_text.isdigit():
-        raise ValueError(f"cursor must be a canonical decision cursor, got {cursor!r}")
-    event_id = int(event_text)
+        raise InvalidQueryError(f"cursor must be a canonical decision cursor, got {cursor!r}")
+    try:
+        event_id = int(event_text)
+    except ValueError as exc:
+        raise InvalidQueryError(
+            f"cursor event id must fit in a PostgreSQL bigint, got {cursor!r}"
+        ) from exc
     if event_id > _INT64_MAX:
-        raise ValueError(f"cursor event id must fit in a PostgreSQL bigint, got {cursor!r}")
+        raise InvalidQueryError(f"cursor event id must fit in a PostgreSQL bigint, got {cursor!r}")
     try:
         occurred_at = datetime.fromisoformat(occurred_text)
     except ValueError as exc:
-        raise ValueError(f"cursor must be a canonical decision cursor, got {cursor!r}") from exc
+        raise InvalidQueryError(
+            f"cursor must be a canonical decision cursor, got {cursor!r}"
+        ) from exc
     if occurred_at.tzinfo is None or occurred_at.utcoffset() is None:
-        raise ValueError(f"cursor timestamp must be timezone-aware, got {cursor!r}")
+        raise InvalidQueryError(f"cursor timestamp must be timezone-aware, got {cursor!r}")
     return DecisionCursor(occurred_at=occurred_at, event_id=event_id)
 
 
@@ -1003,17 +1017,37 @@ class JobInspector:
             or descendants.cycle_detected
         )
         lineage_complete = incomplete_reason is None and not truncated
+        physical_rows = (*chain, *descendants.physical_rows)
+        physical_by_id: dict[JobId, JobLineageRow] = {}
+        for row in physical_rows:
+            physical_by_id.setdefault(row.job_id, row)
+        connector_parents: dict[JobId, JobId | None] = {}
+        for row in rows:
+            parent_id = row.parent_id
+            seen_ids = {row.job_id}
+            while (
+                parent_id is not None
+                and parent_id not in included_ids
+                and parent_id not in seen_ids
+            ):
+                parent_row = physical_by_id.get(parent_id)
+                if parent_row is None or not parent_row.is_workflow_node:
+                    break
+                connector_parents.setdefault(parent_row.job_id, parent_row.parent_id)
+                seen_ids.add(parent_row.job_id)
+                parent_id = parent_row.parent_id
         return JobTreeView(
             requested_job_id=requested_id,
             root_job_id=chain[-1].job_id,
             nodes=_order_tree_rows(
                 rows,
                 root_job_id=chain[-1].job_id,
-                physical_rows=(*chain, *descendants.physical_rows),
+                physical_rows=physical_rows,
             ),
             lineage_complete=lineage_complete,
             truncated=truncated,
             incomplete_reason=incomplete_reason,
+            connector_links=tuple(sorted(connector_parents.items(), key=lambda item: item[0])),
         )
 
     async def list_children(

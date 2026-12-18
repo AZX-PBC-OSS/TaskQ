@@ -119,6 +119,13 @@ _ANOMALY_REPRESENTATIVES = (
     # statement): the progress stream has stalled, which an operator watching
     # for lost telemetry needs at every events level.
     "progress-flush-tick-timeout",
+    # The standalone runs router's unauthenticated mount, authorization
+    # timeouts/failures, PostgreSQL outage, and unexpected request failure.
+    "runs-router-no-auth",
+    "runs-authorization-timeout",
+    "runs-authorization-failed",
+    "runs-postgres-unavailable",
+    "runs-request-failed",
     "migration-concurrent-index-failed",
     "migrate-status-invalid-index-check-failed",
     "timescale-ddl-deadlock-retry",

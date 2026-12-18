@@ -1,0 +1,1289 @@
+"""Standalone fail-closed JSON router for run review, decisions, and lineage.
+
+``taskq.web.runs.create_router`` exposes the workflow run review, resolved
+step I/O, decision history, and actor lineage inspection services as a
+standalone FastAPI JSON router an external application can mount without the
+HTML Admin UI. It is backed directly by :class:`~taskq.workflows.RunReviewer`
+and :class:`~taskq.inspection.JobInspector`; every run, step, decision, and
+lineage response is redacted and walk-budgeted, and every response carries
+``Cache-Control: no-store``.
+
+The router fails closed: without ``auth_dependency`` outside a development
+environment it refuses construction unless ``TASKQ_RUNS_REQUIRE_AUTH=false``
+is set explicitly, and a mount without authentication always logs a warning.
+Host-supplied authorization hooks are async callables evaluated under one
+bounded request deadline with exact-``True`` semantics. Per-resource hooks
+never bypass the auth dependency, and collection or lineage responses are
+bounded, filtered, and non-leaking: denied rows are omitted from bodies and
+cursor tokens, and stripped lineage nodes leave no UUID behind in any field.
+
+``taskq.workflows`` is imported lazily inside request handlers so importing
+``taskq`` or ``taskq.web.runs`` never pulls in the workflow engine.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import functools
+from collections.abc import Awaitable, Callable, Mapping, Sequence
+from datetime import datetime
+from typing import TYPE_CHECKING, Any, Final, Literal, assert_never, cast
+from uuid import UUID
+
+import asyncpg
+from fastapi import APIRouter, Depends, HTTPException, Query, Request
+from fastapi.encoders import jsonable_encoder
+from fastapi.exceptions import RequestValidationError
+from fastapi.responses import JSONResponse
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field
+from starlette.exceptions import HTTPException as StarletteHTTPException
+
+from taskq._json_response import orjson_response_class
+from taskq._query import InvalidQueryError
+from taskq.backend._protocol import JobId, JobStatus
+from taskq.constants import BIGINT_MAX, require_schema
+from taskq.inspection import JobInspector
+from taskq.obs import get_logger
+from taskq.settings import TaskQSettings
+from taskq.web._authorization import (
+    AuthAllowed,
+    AuthDenied,
+    AuthFailed,
+    AuthHttpError,
+    AuthOutcome,
+    AuthTimedOut,
+    evaluate_authorization,
+    is_async_callable,
+)
+from taskq.web._client_wiring import (
+    client_pool_resolver,
+    reject_client_resource_conflicts,
+    resolve_client_schema,
+)
+from taskq.web._readiness import AdminPoolUnavailableError
+from taskq.web._settings import resolve_router_settings
+
+if TYPE_CHECKING:
+    # Why: the runs router must stay importable without loading the workflow
+    # engine at module scope; these names are for typing only and resolved
+    # lazily at call time.
+    from taskq.client import TaskQ
+    from taskq.inspection import JobTreeView, LineageNode
+    from taskq.workflows import RunReview, RunReviewer, RunSummary, StepTarget, WorkflowApp
+
+__all__ = [
+    "JobAuthorizer",
+    "ListRunsAuthorizer",
+    "RunAuthorizer",
+    "create_router",
+]
+
+logger = get_logger("taskq.web.runs")
+
+_OrjsonJSONResponse: type[JSONResponse] = orjson_response_class()
+
+type RunAction = Literal["read", "read_io"]
+type RunAuthorizer = Callable[[Request, UUID, RunAction], Awaitable[bool]]
+type ListRunsAuthorizer = Callable[[Request], Awaitable[bool]]
+type JobAuthorizer = Callable[[Request, UUID, Literal["read"]], Awaitable[bool]]
+type LineageResponseIncompleteReason = Literal[
+    "missing_parent",
+    "archived_parent",
+    "depth_limit",
+    "node_limit",
+    "cycle",
+    "unauthorized",
+]
+
+_AUTHORIZATION_TIMEOUT_SECS: Final[float] = 5.0
+_AUTHORIZATION_CONCURRENCY: Final[int] = 8
+_AUTHORIZED_WINDOW_FACTOR: Final[int] = 4
+_AUTHORIZED_WINDOW_MIN_SCAN: Final[int] = 32
+_AUTHORIZED_WINDOW_MAX_SCAN: Final[int] = 100
+_MAX_RUNS_LIMIT: Final[int] = 100
+_MAX_CHILDREN_LIMIT: Final[int] = 100
+_MAX_STEPS_LIMIT: Final[int] = 200
+_MAX_TRACE_LIMIT: Final[int] = 200
+_MAX_DECISIONS_LIMIT: Final[int] = 100
+_MAX_TREE_NODES: Final[int] = 200
+_MAX_CHILD_FLOW_LINKS: Final[int] = 100
+_PG_UNAVAILABLE_DETAIL: Final[str] = "postgres_unavailable"
+_RETRY_AFTER_HEADERS: Final[dict[str, str]] = {"Retry-After": "2"}
+
+#: asyncpg connection failures, server-side statement timeouts, and socket
+#: errors are the same unavailable-database condition the sibling web
+#: surfaces answer with 503; a SQL error remains this code's bug (500).
+_POSTGRES_OUTAGE_EXCEPTIONS: Final[tuple[type[BaseException], ...]] = (
+    asyncpg.exceptions.PostgresConnectionError,
+    asyncpg.exceptions.CannotConnectNowError,
+    asyncpg.exceptions.TooManyConnectionsError,
+    asyncpg.exceptions.QueryCanceledError,
+    asyncpg.exceptions.InterfaceError,
+    ConnectionError,
+    OSError,
+    TimeoutError,
+)
+
+
+# ------------------------------------------------------------------
+# Response schemas
+# ------------------------------------------------------------------
+
+
+class _ResponseModel(BaseModel):
+    model_config = ConfigDict(from_attributes=True)
+
+
+class BoundedValueResponse(_ResponseModel):
+    """A display value after the bounded walk and redaction chain."""
+
+    value: Any = None
+    truncated: bool
+    note: str | None = None
+    nodes_walked: int = 0
+    chars_served: int = 0
+
+
+class RunSummaryResponse(_ResponseModel):
+    """One workflow-run collection row.
+
+    ``family_links_incomplete`` is true when ``parent_flow_id`` was withheld
+    because ``authorize_run`` denied the linked parent run, so a missing link
+    cannot be mistaken for a run that never had one.
+    """
+
+    run_id: UUID
+    workflow: str | None = None
+    actor: str
+    queue: str
+    root_status: JobStatus
+    created_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    cancel_requested_at: datetime | None = None
+    parent_flow_id: UUID | None = None
+    family_links_incomplete: bool = False
+
+
+class HoldSummaryResponse(_ResponseModel):
+    """One hold row's payload-free summary inside a run review."""
+
+    hold_id: UUID
+    node_key: str
+    signal_name: str
+    hold_epoch: int
+    map_index: int | None = None
+    status: str
+    created_at: datetime
+    expires_at: datetime | None = None
+    resolved_at: datetime | None = None
+
+
+class RunReviewResponse(_ResponseModel):
+    """One run's summary facts, derived status, family links, and holds.
+
+    ``family_links_incomplete`` is true when a parent or child flow link (or
+    the parent node/step provenance tied to a denied parent flow) was withheld
+    because ``authorize_run`` denied the linked run, or when the bounded child
+    link projection omitted links beyond its cap.
+    """
+
+    run_id: UUID
+    workflow: str | None = None
+    actor: str
+    queue: str
+    root_status: JobStatus
+    derived_status: str
+    created_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    cancel_requested_at: datetime | None = None
+    error_class: str | None = None
+    error_message: str | None = None
+    parent_flow_id: UUID | None = None
+    parent_node_id: UUID | None = None
+    parent_step_key: str | None = None
+    child_flow_ids: list[UUID] = Field(default_factory=list[UUID])
+    family_links_incomplete: bool = False
+    step_count: int
+    steps_by_status: dict[str, int] = Field(default_factory=dict[str, int])
+    holds: list[HoldSummaryResponse] = Field(default_factory=list[HoldSummaryResponse])
+
+
+class StepSummaryResponse(_ResponseModel):
+    """One workflow step row's metadata-only summary."""
+
+    job_id: UUID
+    step_key: str
+    status: JobStatus
+    map_index: int | None = None
+    parent_id: UUID | None = None
+    attempt: int = 0
+    max_attempts: int = 1
+    created_at: datetime | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    error_class: str | None = None
+    error_message: str | None = None
+    blocking_reason: str | None = None
+    wf_route: dict[str, object] | None = None
+    wf_skip: dict[str, object] | None = None
+    wf_exit: dict[str, object] | None = None
+    wf_loop_outcome: dict[str, object] | None = None
+    wf_cache_hit: dict[str, object] | None = None
+    wf_collect_truncated: dict[str, object] | None = None
+    wf_result_hash: dict[str, object] | None = None
+    result_size_bytes: int | None = None
+    has_result: bool = False
+
+
+class UpstreamInputResponse(_ResponseModel):
+    """One redacted upstream parent input in a step I/O view."""
+
+    parent_id: UUID
+    step_key: str
+    status: JobStatus
+    map_index: int | None = None
+    result_size_bytes: int | None = None
+    value: BoundedValueResponse | None = None
+    omitted_reason: str | None = None
+
+
+class StepIOViewResponse(StepSummaryResponse):
+    """The always-redacted, walk-budgeted presentation step I/O view."""
+
+    input: BoundedValueResponse | None = None
+    result: BoundedValueResponse | None = None
+    capture: BoundedValueResponse | None = None
+    capture_attempt: int | None = None
+    capture_status: str | None = None
+    capture_suppressed: bool = False
+    capture_pruned: bool = False
+    upstream: list[UpstreamInputResponse] = Field(default_factory=list[UpstreamInputResponse])
+
+
+class DecisionRecordResponse(_ResponseModel):
+    """One durable decision record from the ``job_events`` ledger."""
+
+    job_id: UUID
+    event_id: int
+    occurred_at: datetime
+    origin: str
+    name: str
+    outcome: str
+    reason: str | None = None
+    alternatives: list[str] = Field(default_factory=list[str])
+    correlation_key: str | None = None
+    data: Any = None
+    step_key: str | None = None
+    map_index: int | None = None
+    attempt: int | None = None
+    claim_epoch: int | None = None
+    iteration: int | None = None
+
+
+class DecisionPageResponse(_ResponseModel):
+    """One keyset page of decision records plus its retention signal."""
+
+    items: list[DecisionRecordResponse] = Field(default_factory=list[DecisionRecordResponse])
+    next_cursor: str | None = None
+    decisions_possibly_pruned: bool = False
+
+
+class TraceEventResponse(_ResponseModel):
+    """One chronological entry in a run's execution trace."""
+
+    occurred_at: datetime
+    kind: str
+    job_id: UUID
+    step_key: str | None = None
+    map_index: int | None = None
+    status: JobStatus | None = None
+    decision: DecisionRecordResponse | None = None
+
+
+class RunPageResponse(_ResponseModel):
+    """One page of workflow run summaries."""
+
+    items: list[RunSummaryResponse] = Field(default_factory=list[RunSummaryResponse])
+    next_cursor: str | None = None
+    truncated: bool = False
+
+
+class StepSummaryPageResponse(_ResponseModel):
+    """One page of workflow step summaries."""
+
+    items: list[StepSummaryResponse] = Field(default_factory=list[StepSummaryResponse])
+    next_cursor: str | None = None
+
+
+class TraceEventPageResponse(_ResponseModel):
+    """One page of chronological trace events."""
+
+    items: list[TraceEventResponse] = Field(default_factory=list[TraceEventResponse])
+    next_cursor: str | None = None
+
+
+class LineageNodeResponse(_ResponseModel):
+    """One actor job row in a lineage tree or direct-children page."""
+
+    job_id: UUID
+    parent_id: UUID | None = None
+    root_job_id: UUID | None = None
+    actor: str
+    queue: str
+    status: JobStatus
+    step_key: str | None = None
+    attempt: int = 0
+    max_attempts: int = 1
+    created_at: datetime | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+
+
+class JobTreeResponse(_ResponseModel):
+    """The reconstructed actor lineage tree around one requested job."""
+
+    requested_job_id: UUID
+    root_job_id: UUID
+    nodes: list[LineageNodeResponse] = Field(default_factory=list[LineageNodeResponse])
+    lineage_complete: bool
+    truncated: bool
+    incomplete_reason: LineageResponseIncompleteReason | None = None
+
+
+class LineageChildrenPageResponse(_ResponseModel):
+    """One page of direct hot-table children.
+
+    ``truncated`` also reports that a denied root reference was recomputed to
+    the authorized direct parent.
+    """
+
+    items: list[LineageNodeResponse] = Field(default_factory=list[LineageNodeResponse])
+    next_cursor: str | None = None
+    truncated: bool = False
+
+
+# ------------------------------------------------------------------
+# Helpers
+# ------------------------------------------------------------------
+
+
+def _postgres_unavailable() -> HTTPException:
+    return HTTPException(
+        status_code=503,
+        detail=_PG_UNAVAILABLE_DETAIL,
+        headers=_RETRY_AFTER_HEADERS,
+    )
+
+
+def _bad_request(exc: Exception) -> HTTPException:
+    return HTTPException(status_code=400, detail=str(exc))
+
+
+def _cache_control_headers(headers: Mapping[str, str] | None = None) -> dict[str, str]:
+    merged = {
+        name: value for name, value in (headers or {}).items() if name.lower() != "cache-control"
+    }
+    merged["Cache-Control"] = "no-store"
+    return merged
+
+
+def _error_response(
+    status_code: int,
+    detail: object,
+    headers: Mapping[str, str] | None = None,
+) -> JSONResponse:
+    return _OrjsonJSONResponse(
+        status_code=status_code,
+        content={"detail": detail},
+        headers=_cache_control_headers(headers),
+    )
+
+
+def _authorized_window_size(limit: int) -> int:
+    return min(
+        max(limit * _AUTHORIZED_WINDOW_FACTOR, _AUTHORIZED_WINDOW_MIN_SCAN),
+        _AUTHORIZED_WINDOW_MAX_SCAN,
+    )
+
+
+def _select_authorized_page[T](
+    items: Sequence[T],
+    allowed: Sequence[bool],
+    *,
+    limit: int,
+    db_has_more: bool,
+) -> tuple[list[T], bool, bool]:
+    """Select the authorized page slice and whether its cursor must anchor.
+
+    Returns ``(included, needs_cursor_anchor, truncated)``. The cursor anchor
+    is required only when an included item exists and either more authorized
+    items were withheld by the page limit or the DB window had further rows.
+    An entirely denied window with more DB rows answers empty and truncated
+    with no cursor, never a cursor pointing into the denied window.
+    """
+    authorized = [item for item, ok in zip(items, allowed, strict=True) if ok]
+    included = authorized[:limit]
+    if not included:
+        return [], False, db_has_more
+    needs_cursor = len(authorized) > limit or db_has_more
+    return included, needs_cursor, False
+
+
+def _record_authorization_failure(operation: str, resource_id: UUID | None, exc: Exception) -> None:
+    logger.error(
+        "runs-authorization-failed",
+        operation=operation,
+        resource_id=None if resource_id is None else str(resource_id),
+        error_type=type(exc).__name__,
+        exc_info=exc,
+    )
+
+
+def _record_authorization_timeout(
+    operation: str, resource_id: UUID | None, timeout_seconds: float
+) -> None:
+    logger.warning(
+        "runs-authorization-timeout",
+        operation=operation,
+        resource_id=None if resource_id is None else str(resource_id),
+        timeout_seconds=timeout_seconds,
+    )
+
+
+async def _require_authorization(
+    check: Callable[[], Awaitable[bool]],
+    *,
+    operation: str,
+    resource_id: UUID | None,
+) -> None:
+    """Enforce a direct-resource authorization hook, failing closed."""
+    outcome = await evaluate_authorization(check, timeout_secs=_AUTHORIZATION_TIMEOUT_SECS)
+    match outcome:
+        case AuthAllowed():
+            return
+        case AuthDenied():
+            raise HTTPException(status_code=403, detail="not authorized")
+        case AuthHttpError(exc=exc):
+            raise exc
+        case AuthTimedOut(timeout_seconds=timeout_seconds):
+            _record_authorization_timeout(operation, resource_id, timeout_seconds)
+            raise HTTPException(
+                status_code=503,
+                detail="authorization unavailable",
+                headers=_RETRY_AFTER_HEADERS,
+            )
+        case AuthFailed(exc=exc):
+            _record_authorization_failure(operation, resource_id, exc)
+            raise HTTPException(status_code=500, detail="authorization failed") from exc
+        case _:
+            assert_never(outcome)
+
+
+async def _authorized_flags(
+    checks: Sequence[tuple[UUID, Callable[[], Awaitable[bool]]]],
+    *,
+    operation: str,
+) -> list[bool]:
+    """Evaluate per-item authorization hooks under one bounded request deadline.
+
+    Checks share a 5-second deadline and run at most eight at a time. A 403 or
+    404 ``HTTPException`` and any non-``True`` return mark that item denied;
+    a timeout aborts the whole request with 503, an unexpected failure with
+    500, and any other host ``HTTPException`` propagates unchanged.
+    """
+    if not checks:
+        return []
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _AUTHORIZATION_TIMEOUT_SECS
+    semaphore = asyncio.Semaphore(_AUTHORIZATION_CONCURRENCY)
+
+    async def _evaluate_one(check: Callable[[], Awaitable[bool]]) -> AuthOutcome:
+        async with semaphore:
+            remaining = deadline - loop.time()
+            if remaining <= 0:
+                return AuthTimedOut(timeout_seconds=_AUTHORIZATION_TIMEOUT_SECS)
+            return await evaluate_authorization(check, timeout_secs=remaining)
+
+    async with asyncio.TaskGroup() as task_group:
+        tasks = [task_group.create_task(_evaluate_one(check)) for _, check in checks]
+    outcomes = [task.result() for task in tasks]
+    flags: list[bool] = []
+    for (resource_id, _), outcome in zip(checks, outcomes, strict=True):
+        match outcome:
+            case AuthAllowed():
+                flags.append(True)
+            case AuthDenied():
+                flags.append(False)
+            case AuthHttpError(exc=exc):
+                if exc.status_code in (403, 404):
+                    flags.append(False)
+                else:
+                    raise exc
+            case AuthTimedOut(timeout_seconds=timeout_seconds):
+                _record_authorization_timeout(operation, resource_id, timeout_seconds)
+                raise HTTPException(
+                    status_code=503,
+                    detail="authorization unavailable",
+                    headers=_RETRY_AFTER_HEADERS,
+                )
+            case AuthFailed(exc=exc):
+                _record_authorization_failure(operation, resource_id, exc)
+                raise HTTPException(status_code=500, detail="authorization failed") from exc
+            case _:
+                assert_never(outcome)
+    return flags
+
+
+def _parse_target(step_key: str, map_index: int | None) -> StepTarget:
+    from taskq.workflows import StepTarget
+
+    try:
+        raw: str | tuple[str, int] = (step_key, map_index) if map_index is not None else step_key
+        return StepTarget.parse(raw)
+    except (TypeError, ValueError) as exc:
+        raise _bad_request(exc) from exc
+
+
+def _decision_target(step_key: str | None, map_index: int | None) -> StepTarget | None:
+    if step_key is None:
+        if map_index is not None:
+            raise HTTPException(status_code=400, detail="map_index requires step_key")
+        return None
+    return _parse_target(step_key, map_index)
+
+
+def _prune_tree_response(
+    tree: JobTreeView,
+    *,
+    requested_job_id: UUID,
+    allowed_by_job_id: Mapping[UUID, bool],
+) -> JobTreeResponse:
+    """Map a lineage tree to its response model, stripping unauthorized nodes.
+
+    Only visible nodes in the authorized connected component around
+    *requested_job_id* remain. Connectivity uses the physical lineage edges
+    carried by the tree, traversing hidden internal workflow connectors (which
+    are never emitted). A denied visible node blocks traversal through it.
+    Every ``parent_id`` and ``root_job_id`` that pointed outside the kept
+    visible set is cleared or recomputed to the highest kept visible ancestor,
+    so no stripped or internal connector UUID survives in any response field.
+    """
+    requested_id = JobId(requested_job_id)
+    nodes = list(tree.nodes)
+    visible_nodes: dict[JobId, LineageNode] = {node.job_id: node for node in nodes}
+    stripped_ids = {
+        node_id for node_id in visible_nodes if not allowed_by_job_id.get(node_id, False)
+    }
+    connector_parents: dict[JobId, JobId | None] = dict(tree.connector_links)
+    known_ids = set(visible_nodes) | set(connector_parents)
+    physical_parent: dict[JobId, JobId | None] = {}
+    for node_id, node in visible_nodes.items():
+        physical_parent[node_id] = node.parent_id if node.parent_id in known_ids else None
+    for connector_id, connector_parent_id in connector_parents.items():
+        physical_parent[connector_id] = (
+            connector_parent_id if connector_parent_id in known_ids else None
+        )
+
+    adjacency: dict[JobId, set[JobId]] = {node_id: set() for node_id in known_ids}
+    for child_id, parent_id in physical_parent.items():
+        if parent_id is not None:
+            adjacency[child_id].add(parent_id)
+            adjacency[parent_id].add(child_id)
+
+    kept_ids: set[JobId] = set()
+    visited: set[JobId] = set()
+    stack: list[JobId] = [requested_id]
+    while stack:
+        current = stack.pop()
+        if current in visited:
+            continue
+        visited.add(current)
+        if current in visible_nodes:
+            if not allowed_by_job_id.get(current, False):
+                continue
+            kept_ids.add(current)
+        stack.extend(
+            neighbor
+            for neighbor in adjacency.get(current, ())
+            if neighbor not in visited
+            and (neighbor in connector_parents or allowed_by_job_id.get(neighbor, False))
+        )
+
+    parent_ids: dict[JobId, JobId | None] = {
+        job_id: (
+            visible_nodes[job_id].parent_id if visible_nodes[job_id].parent_id in kept_ids else None
+        )
+        for job_id in kept_ids
+    }
+
+    def _highest_kept_ancestor(job_id: JobId) -> JobId:
+        current = job_id
+        seen = {current}
+        parent = physical_parent.get(current)
+        while parent is not None and parent not in seen:
+            seen.add(parent)
+            if parent in visible_nodes:
+                if parent not in kept_ids:
+                    return current
+                current = parent
+            parent = physical_parent.get(parent)
+        return current
+
+    pruned_nodes: list[LineageNodeResponse] = []
+    for node in nodes:
+        if node.job_id not in kept_ids:
+            continue
+        new_parent = parent_ids[node.job_id]
+        original_root = node.root_job_id
+        if original_root is None:
+            new_root: JobId | None = None
+        elif original_root in kept_ids:
+            new_root = original_root
+        else:
+            new_root = _highest_kept_ancestor(node.job_id)
+        pruned_nodes.append(
+            LineageNodeResponse.model_validate(node).model_copy(
+                update={"parent_id": new_parent, "root_job_id": new_root}
+            )
+        )
+
+    root_job_id = (
+        tree.root_job_id if tree.root_job_id in kept_ids else _highest_kept_ancestor(requested_id)
+    )
+    stripped_any = bool(stripped_ids)
+    return JobTreeResponse(
+        requested_job_id=tree.requested_job_id,
+        root_job_id=root_job_id,
+        nodes=pruned_nodes,
+        lineage_complete=False if stripped_any else tree.lineage_complete,
+        truncated=True if stripped_any else tree.truncated,
+        incomplete_reason="unauthorized" if stripped_any else tree.incomplete_reason,
+    )
+
+
+# ------------------------------------------------------------------
+# Public factory
+# ------------------------------------------------------------------
+
+
+def create_router(
+    pg_pool: asyncpg.Pool | None = None,
+    *,
+    schema: str | None = None,
+    settings: TaskQSettings | Mapping[str, str | None] | None = None,
+    client: TaskQ | None = None,
+    workflow_app: WorkflowApp | None = None,
+    auth_dependency: Callable[..., Any] | None = None,
+    authorize_run: RunAuthorizer | None = None,
+    authorize_list_runs: ListRunsAuthorizer | None = None,
+    authorize_job: JobAuthorizer | None = None,
+    resolve_pg_pool: Callable[..., asyncpg.Pool | Awaitable[asyncpg.Pool | None] | None]
+    | None = None,
+    include_in_schema: bool = True,
+    route_class: type[APIRoute] = APIRoute,
+) -> APIRouter:
+    """Return a standalone fail-closed JSON ``APIRouter`` for run review.
+
+    Mount without a prefix to serve ``/runs``, ``/runs/{run_id}``,
+    ``/runs/{run_id}/input``, ``/runs/{run_id}/steps``,
+    ``/runs/{run_id}/trace``, ``/runs/{run_id}/steps/{step_key}/io``,
+    ``/runs/{run_id}/decisions``, ``/jobs/{job_id}/tree``,
+    ``/jobs/{job_id}/children``, and ``/jobs/{job_id}/decisions``.
+
+    Parameters
+    ----------
+    pg_pool:
+        asyncpg connection pool the inspection services read through. May be
+        omitted when *resolve_pg_pool* or *client* supplies the live pool.
+    schema:
+        PostgreSQL schema name. Defaults to *settings*' ``schema_name`` or to
+        *client*'s own schema when one is given.
+    settings:
+        A loaded :class:`~taskq.settings.TaskQSettings`, a mapping of setting
+        names to raw values, or ``None`` for the environment cascade. The
+        resolved instance drives the fail-closed auth gate, schema default,
+        and the bounded pool checkout timeout.
+    client:
+        A :class:`taskq.client.TaskQ` the router should serve from. The client
+        supplies the live pool and schema. Combining it with *pg_pool* or
+        *resolve_pg_pool* raises ``ValueError``, and a closed client answers
+        ``503 postgres_unavailable`` with ``Retry-After: 2``. The router never
+        closes the client.
+    workflow_app:
+        Optional :class:`~taskq.workflows.WorkflowApp` whose declared
+        ``redact=`` hooks apply to the run input and step I/O views. Imported
+        lazily by the request handlers.
+    auth_dependency:
+        Optional FastAPI dependency applied to every route. Outside a dev
+        environment omitting it raises ``RuntimeError`` unless the resolved
+        ``runs_require_auth`` is false; serving without auth always logs a
+        warning.
+    authorize_run:
+        Optional async per-run hook ``(request, run_id, action) -> bool`` with
+        ``action`` in ``"read"`` or ``"read_io"``. Only an exact ``True``
+        allows access. On direct run routes it runs before any PostgreSQL
+        query; on ``GET /runs`` it filters the bounded window alongside
+        *authorize_list_runs* and fails closed with HTTP 403 when
+        *authorize_list_runs* is omitted. Related parent links and at most 100
+        child flow links are also checked with action ``"read"``; denied or
+        over-cap links are withheld and ``family_links_incomplete`` is set.
+    authorize_list_runs:
+        Optional async collection hook ``(request) -> bool`` invoked before
+        querying ``GET /runs``.
+    authorize_job:
+        Optional async per-job hook ``(request, job_id, action) -> bool``
+        invoked with ``action="read"`` before querying job lineage/decisions.
+        On ``GET /jobs/{job_id}/tree`` it also authorizes every other node in
+        the returned tree and strips denied or disconnected nodes; on
+        ``GET /jobs/{job_id}/children`` it filters the bounded child window
+        and recomputes denied root references to the authorized direct parent.
+    resolve_pg_pool:
+        Optional per-request live pool resolver, used instead of *pg_pool*.
+    include_in_schema:
+        Whether the routes appear in the host application's OpenAPI schema
+        (default ``True``).
+    route_class:
+        The ``APIRoute`` subclass every route is built with. The router wraps
+        it to translate database outages, authorization failures, and
+        validation errors into a consistent JSON error envelope carrying
+        ``Cache-Control: no-store``.
+    """
+    settings_to_resolve = settings
+    if isinstance(settings, Mapping) and (schema is not None or client is not None):
+        mapping_settings = dict(settings)
+        mapping_settings["schema_name"] = None
+        settings_to_resolve = mapping_settings
+    resolved_settings = resolve_router_settings(settings_to_resolve)
+
+    for hook_name, hook in (
+        ("authorize_run", authorize_run),
+        ("authorize_list_runs", authorize_list_runs),
+        ("authorize_job", authorize_job),
+    ):
+        if hook is not None and not is_async_callable(hook):
+            raise TypeError(
+                f"{hook_name} must be an async def callable (coroutine function, "
+                "bound async method, functools.partial wrapping one, or callable "
+                f"object with async def __call__), got {type(hook).__name__}"
+            )
+
+    if auth_dependency is None:
+        if not resolved_settings.is_dev_environment and resolved_settings.runs_require_auth:
+            raise RuntimeError(
+                "runs router requires auth_dependency in non-dev environments "
+                "(set TASKQ_RUNS_REQUIRE_AUTH=false when loading the router settings "
+                "to disable)"
+            )
+        suppressed_by = (
+            "TASKQ_ENVIRONMENT is a dev environment, so the fail-closed startup check did not run"
+            if resolved_settings.is_dev_environment
+            else "TASKQ_RUNS_REQUIRE_AUTH is false, so the fail-closed startup check was suppressed"
+        )
+        logger.warning(
+            "runs-router-no-auth",
+            environment=resolved_settings.environment,
+            detail=(
+                "the runs router is being served with no authentication: "
+                f"{suppressed_by}. The run review, step I/O, decision, and job "
+                "lineage endpoints are reachable by anyone who can reach this "
+                "port. Pass auth_dependency to create_router, or set "
+                "TASKQ_ENVIRONMENT to the real environment when loading the "
+                "router settings so startup fails closed."
+            ),
+        )
+
+    reject_client_resource_conflicts(
+        client=client,
+        pg_pool=pg_pool,
+        resolve_pg_pool=resolve_pg_pool,
+        router_name="runs",
+        client_resources="PostgreSQL pool, schema, and live pool resolver",
+    )
+    effective_schema = require_schema(
+        resolve_client_schema(schema, client, resolved_settings.schema_name)
+    )
+    if client is not None:
+        resolve_pg_pool = client_pool_resolver(client)
+    if pg_pool is None and resolve_pg_pool is None:
+        raise ValueError(
+            "runs create_router: pass pg_pool or resolve_pg_pool; the routes "
+            "have nothing to read without a PostgreSQL pool"
+        )
+
+    acquire_timeout = resolved_settings.admin_acquire_timeout
+
+    def _constructed_pool() -> asyncpg.Pool | None:
+        return pg_pool
+
+    _resolve_pool: Callable[..., Any] = (
+        resolve_pg_pool if resolve_pg_pool is not None else _constructed_pool
+    )
+
+    def _get_pool(pool: asyncpg.Pool | None = Depends(_resolve_pool)) -> asyncpg.Pool:
+        if pool is None:
+            raise _postgres_unavailable()
+        return pool
+
+    def _build_reviewer(pool: asyncpg.Pool) -> RunReviewer:
+        from taskq.workflows import RunReviewer
+
+        return RunReviewer(
+            pool,
+            effective_schema,
+            workflow_app=workflow_app,
+            acquire_timeout=acquire_timeout,
+        )
+
+    def _build_inspector(pool: asyncpg.Pool) -> JobInspector:
+        return JobInspector(pool, effective_schema, acquire_timeout=acquire_timeout)
+
+    async def _authorize_run_request(request: Request, run_id: UUID, action: RunAction) -> None:
+        if authorize_run is not None:
+            await _require_authorization(
+                functools.partial(authorize_run, request, run_id, action),
+                operation="run",
+                resource_id=run_id,
+            )
+
+    async def _authorize_job_request(request: Request, job_id: UUID) -> None:
+        if authorize_job is not None:
+            await _require_authorization(
+                functools.partial(authorize_job, request, job_id, "read"),
+                operation="job",
+                resource_id=job_id,
+            )
+
+    async def _related_run_authorization(
+        request: Request, run_ids: Sequence[UUID], *, operation: str
+    ) -> dict[UUID, bool]:
+        unique_ids = list(dict.fromkeys(run_ids))
+        if authorize_run is None or not unique_ids:
+            return dict.fromkeys(unique_ids, True)
+        checks = [
+            (related_id, functools.partial(authorize_run, request, related_id, "read"))
+            for related_id in unique_ids
+        ]
+        flags = await _authorized_flags(checks, operation=operation)
+        return dict(zip(unique_ids, flags, strict=True))
+
+    async def _run_summary_responses(
+        request: Request, items: Sequence[RunSummary]
+    ) -> list[RunSummaryResponse]:
+        responses = [RunSummaryResponse.model_validate(item) for item in items]
+        if authorize_run is None:
+            return responses
+        parent_ids = [
+            cast("UUID", item.parent_flow_id) for item in items if item.parent_flow_id is not None
+        ]
+        allowed = await _related_run_authorization(request, parent_ids, operation="run_list_links")
+        filtered: list[RunSummaryResponse] = []
+        for item, response in zip(items, responses, strict=True):
+            parent_id = cast("UUID | None", item.parent_flow_id)
+            if parent_id is not None and not allowed[parent_id]:
+                response = response.model_copy(
+                    update={"parent_flow_id": None, "family_links_incomplete": True}
+                )
+            filtered.append(response)
+        return filtered
+
+    async def _run_review_response(request: Request, run: RunReview) -> RunReviewResponse:
+        response = RunReviewResponse.model_validate(run)
+        if authorize_run is None:
+            return response
+        related_ids: list[UUID] = []
+        if run.parent_flow_id is not None:
+            related_ids.append(cast("UUID", run.parent_flow_id))
+        bounded_child_ids = run.child_flow_ids[:_MAX_CHILD_FLOW_LINKS]
+        related_ids.extend(cast("UUID", child_id) for child_id in bounded_child_ids)
+        allowed = await _related_run_authorization(request, related_ids, operation="run_links")
+        update: dict[str, Any] = {}
+        parent_id = cast("UUID | None", run.parent_flow_id)
+        if parent_id is not None and not allowed[parent_id]:
+            update.update(
+                parent_flow_id=None,
+                parent_node_id=None,
+                parent_step_key=None,
+            )
+        child_flow_ids = [
+            cast("UUID", child_id)
+            for child_id in bounded_child_ids
+            if allowed[cast("UUID", child_id)]
+        ]
+        if len(child_flow_ids) != len(run.child_flow_ids):
+            update["child_flow_ids"] = child_flow_ids
+        if update:
+            update["family_links_incomplete"] = True
+            return response.model_copy(update=update)
+        return response
+
+    async def _require_run_exists(reviews: RunReviewer, run_id: UUID) -> None:
+        if not await reviews.run_exists(run_id):
+            raise HTTPException(status_code=404, detail="run not found")
+
+    class _RunsRoute(route_class):
+        """Translate boundary failures and stamp every response uncacheable."""
+
+        def get_route_handler(self) -> Callable[..., Any]:
+            original_handler = super().get_route_handler()
+
+            async def runs_route_handler(request: Request) -> Any:
+                try:
+                    response = await original_handler(request)
+                except AdminPoolUnavailableError:
+                    return _error_response(503, _PG_UNAVAILABLE_DETAIL, _RETRY_AFTER_HEADERS)
+                except _POSTGRES_OUTAGE_EXCEPTIONS as exc:
+                    logger.warning(
+                        "runs-postgres-unavailable",
+                        error_type=type(exc).__name__,
+                        exc_info=exc,
+                    )
+                    return _error_response(503, _PG_UNAVAILABLE_DETAIL, _RETRY_AFTER_HEADERS)
+                except RequestValidationError as exc:
+                    return _error_response(
+                        422,
+                        jsonable_encoder(exc.errors()),
+                    )
+                except StarletteHTTPException as exc:
+                    return _error_response(
+                        exc.status_code,
+                        jsonable_encoder(exc.detail),
+                        exc.headers,
+                    )
+                except Exception as exc:
+                    logger.error(
+                        "runs-request-failed",
+                        error_type=type(exc).__name__,
+                        exc_info=exc,
+                    )
+                    return _error_response(500, "internal server error")
+                response.headers["Cache-Control"] = "no-store"
+                return response
+
+            return runs_route_handler
+
+    router_kwargs: dict[str, Any] = {
+        "tags": ["runs"],
+        "route_class": _RunsRoute,
+        "default_response_class": _OrjsonJSONResponse,
+        "include_in_schema": include_in_schema,
+    }
+    if auth_dependency is not None:
+        router_kwargs["dependencies"] = [Depends(auth_dependency)]
+    router = APIRouter(**router_kwargs)
+
+    # ------------------------------------------------------------------
+    # Workflow run routes
+    # ------------------------------------------------------------------
+
+    @router.get("/runs", response_model=RunPageResponse)
+    async def list_runs(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        request: Request,
+        workflow: str | None = Query(default=None, min_length=1),
+        status: JobStatus | None = Query(default=None),
+        cursor: str | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=_MAX_RUNS_LIMIT),
+        pool: asyncpg.Pool = Depends(_get_pool),
+    ) -> RunPageResponse:
+        """List workflow runs in creation order (newest first)."""
+        if authorize_run is not None and authorize_list_runs is None:
+            raise HTTPException(
+                status_code=403,
+                detail="run collection authorization is required when authorize_run is configured",
+            )
+        if authorize_list_runs is not None:
+            await _require_authorization(
+                functools.partial(authorize_list_runs, request),
+                operation="run_list",
+                resource_id=None,
+            )
+        reviews = _build_reviewer(pool)
+        if authorize_run is None:
+            try:
+                page = await reviews.list_runs(
+                    workflow=workflow, status=status, cursor=cursor, limit=limit
+                )
+            except InvalidQueryError as exc:
+                raise _bad_request(exc) from exc
+            return RunPageResponse(
+                items=await _run_summary_responses(request, page.items),
+                next_cursor=page.next_cursor,
+            )
+        window_limit = _authorized_window_size(limit)
+        try:
+            window = await reviews.list_runs(
+                workflow=workflow, status=status, cursor=cursor, limit=window_limit
+            )
+        except InvalidQueryError as exc:
+            raise _bad_request(exc) from exc
+
+        checks = [
+            (
+                item.run_id,
+                functools.partial(authorize_run, request, item.run_id, "read"),
+            )
+            for item in window.items
+        ]
+        allowed = await _authorized_flags(checks, operation="run_list")
+        included, needs_cursor, truncated = _select_authorized_page(
+            window.items,
+            allowed,
+            limit=limit,
+            db_has_more=window.next_cursor is not None,
+        )
+        next_cursor = reviews.cursor_for_run(included[-1]) if needs_cursor and included else None
+        return RunPageResponse(
+            items=await _run_summary_responses(request, included),
+            next_cursor=next_cursor,
+            truncated=truncated,
+        )
+
+    @router.get("/runs/{run_id}", response_model=RunReviewResponse)
+    async def get_run(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        run_id: UUID,
+        request: Request,
+        pool: asyncpg.Pool = Depends(_get_pool),
+    ) -> RunReviewResponse:
+        """Return one workflow run's summary, derived status, links, and holds."""
+        await _authorize_run_request(request, run_id, "read")
+        reviews = _build_reviewer(pool)
+        run = await reviews.get_run(run_id)
+        if run is None:
+            raise HTTPException(status_code=404, detail="run not found")
+        return await _run_review_response(request, run)
+
+    @router.get("/runs/{run_id}/input", response_model=BoundedValueResponse)
+    async def get_run_input(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        run_id: UUID,
+        request: Request,
+        pool: asyncpg.Pool = Depends(_get_pool),
+    ) -> BoundedValueResponse:
+        """Return the run input redacted and walk-budgeted for display."""
+        await _authorize_run_request(request, run_id, "read_io")
+        reviews = _build_reviewer(pool)
+        await _require_run_exists(reviews, run_id)
+        view = await reviews.get_run_input_view(run_id)
+        return BoundedValueResponse.model_validate(view)
+
+    @router.get("/runs/{run_id}/steps", response_model=StepSummaryPageResponse)
+    async def list_steps(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        run_id: UUID,
+        request: Request,
+        cursor: str | UUID | None = Query(default=None),
+        limit: int = Query(default=200, ge=1, le=_MAX_STEPS_LIMIT),
+        pool: asyncpg.Pool = Depends(_get_pool),
+    ) -> StepSummaryPageResponse:
+        """List a run's workflow step summaries without reading payload or result."""
+        await _authorize_run_request(request, run_id, "read")
+        reviews = _build_reviewer(pool)
+        await _require_run_exists(reviews, run_id)
+        try:
+            page = await reviews.list_steps(run_id, cursor=cursor, limit=limit)
+        except InvalidQueryError as exc:
+            raise _bad_request(exc) from exc
+        return StepSummaryPageResponse(
+            items=[StepSummaryResponse.model_validate(item) for item in page.items],
+            next_cursor=page.next_cursor,
+        )
+
+    @router.get("/runs/{run_id}/trace", response_model=TraceEventPageResponse)
+    async def get_trace(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        run_id: UUID,
+        request: Request,
+        cursor: str | None = Query(default=None),
+        limit: int = Query(default=200, ge=1, le=_MAX_TRACE_LIMIT),
+        pool: asyncpg.Pool = Depends(_get_pool),
+    ) -> TraceEventPageResponse:
+        """List a run's chronological step lifecycle and decision trace."""
+        await _authorize_run_request(request, run_id, "read")
+        reviews = _build_reviewer(pool)
+        await _require_run_exists(reviews, run_id)
+        try:
+            page = await reviews.get_trace(run_id, cursor=cursor, limit=limit)
+        except InvalidQueryError as exc:
+            raise _bad_request(exc) from exc
+        return TraceEventPageResponse(
+            items=[TraceEventResponse.model_validate(item) for item in page.items],
+            next_cursor=page.next_cursor,
+        )
+
+    @router.get(
+        "/runs/{run_id}/steps/{step_key}/io",
+        response_model=StepIOViewResponse,
+    )
+    async def get_step_io(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        run_id: UUID,
+        step_key: str,
+        request: Request,
+        map_index: int | None = Query(default=None, ge=0, le=BIGINT_MAX),
+        pool: asyncpg.Pool = Depends(_get_pool),
+    ) -> StepIOViewResponse:
+        """Return one step's redacted, walk-budgeted I/O and resolved upstream inputs."""
+        await _authorize_run_request(request, run_id, "read_io")
+        target = _parse_target(step_key, map_index)
+        reviews = _build_reviewer(pool)
+        view = await reviews.get_step_io_view(run_id, target)
+        if view is None:
+            raise HTTPException(status_code=404, detail="step not found")
+        return StepIOViewResponse.model_validate(view)
+
+    @router.get("/runs/{run_id}/decisions", response_model=DecisionPageResponse)
+    async def list_run_decisions(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        run_id: UUID,
+        request: Request,
+        step_key: str | None = Query(default=None, min_length=1),
+        map_index: int | None = Query(default=None, ge=0, le=BIGINT_MAX),
+        cursor: str | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=_MAX_DECISIONS_LIMIT),
+        pool: asyncpg.Pool = Depends(_get_pool),
+    ) -> DecisionPageResponse:
+        """List a run's durable decisions, optionally filtered to one step."""
+        await _authorize_run_request(request, run_id, "read")
+        target = _decision_target(step_key, map_index)
+        reviews = _build_reviewer(pool)
+        await _require_run_exists(reviews, run_id)
+        try:
+            page = await reviews.list_decisions(run_id, target=target, cursor=cursor, limit=limit)
+        except InvalidQueryError as exc:
+            raise _bad_request(exc) from exc
+        return DecisionPageResponse(
+            items=[DecisionRecordResponse.model_validate(item) for item in page.items],
+            next_cursor=page.next_cursor,
+            decisions_possibly_pruned=page.decisions_possibly_pruned,
+        )
+
+    # ------------------------------------------------------------------
+    # Job lineage and decision routes
+    # ------------------------------------------------------------------
+
+    @router.get("/jobs/{job_id}/tree", response_model=JobTreeResponse)
+    async def get_job_tree(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        job_id: UUID,
+        request: Request,
+        max_nodes: int = Query(default=_MAX_TREE_NODES, ge=1, le=_MAX_TREE_NODES),
+        pool: asyncpg.Pool = Depends(_get_pool),
+    ) -> JobTreeResponse:
+        """Return the actor lineage tree around one job."""
+        await _authorize_job_request(request, job_id)
+        inspector = _build_inspector(pool)
+        tree = await inspector.get_job_tree(job_id, max_nodes=max_nodes)
+        if tree is None:
+            raise HTTPException(status_code=404, detail="job not found")
+        if authorize_job is None:
+            return JobTreeResponse.model_validate(tree)
+        related_ids: list[UUID] = []
+        seen_ids: set[UUID] = {job_id}
+        for node in tree.nodes:
+            related_id = cast("UUID", node.job_id)
+            if related_id in seen_ids:
+                continue
+            seen_ids.add(related_id)
+            related_ids.append(related_id)
+        checks = [
+            (
+                related_id,
+                functools.partial(authorize_job, request, related_id, "read"),
+            )
+            for related_id in related_ids
+        ]
+        allowed_flags = await _authorized_flags(checks, operation="job_tree")
+        allowed_by_job_id: dict[UUID, bool] = {job_id: True}
+        for (related_id, _), allowed in zip(checks, allowed_flags, strict=True):
+            allowed_by_job_id[related_id] = allowed
+        return _prune_tree_response(
+            tree,
+            requested_job_id=job_id,
+            allowed_by_job_id=allowed_by_job_id,
+        )
+
+    @router.get("/jobs/{job_id}/children", response_model=LineageChildrenPageResponse)
+    async def list_children(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        job_id: UUID,
+        request: Request,
+        cursor: str | UUID | None = Query(default=None),
+        limit: int = Query(default=50, ge=1, le=_MAX_CHILDREN_LIMIT),
+        pool: asyncpg.Pool = Depends(_get_pool),
+    ) -> LineageChildrenPageResponse:
+        """List one page of a job's direct hot-table children."""
+        await _authorize_job_request(request, job_id)
+        inspector = _build_inspector(pool)
+        if authorize_job is None:
+            try:
+                page = await inspector.list_children(job_id, cursor=cursor, limit=limit)
+            except InvalidQueryError as exc:
+                raise _bad_request(exc) from exc
+            return LineageChildrenPageResponse(
+                items=[LineageNodeResponse.model_validate(item) for item in page.items],
+                next_cursor=page.next_cursor,
+            )
+        window_limit = _authorized_window_size(limit)
+        try:
+            window = await inspector.list_children(job_id, cursor=cursor, limit=window_limit)
+        except InvalidQueryError as exc:
+            raise _bad_request(exc) from exc
+        checks = [
+            (
+                child.job_id,
+                functools.partial(authorize_job, request, child.job_id, "read"),
+            )
+            for child in window.items
+        ]
+        allowed = await _authorized_flags(checks, operation="job_children")
+        included, needs_cursor, truncated = _select_authorized_page(
+            window.items,
+            allowed,
+            limit=limit,
+            db_has_more=window.next_cursor is not None,
+        )
+        next_cursor = str(included[-1].job_id) if needs_cursor and included else None
+        responses = [LineageNodeResponse.model_validate(item) for item in included]
+        root_ids = list(
+            dict.fromkeys(
+                cast("UUID", item.root_job_id)
+                for item in included
+                if item.root_job_id is not None and item.root_job_id != job_id
+            )
+        )
+        root_checks = [
+            (root_id, functools.partial(authorize_job, request, root_id, "read"))
+            for root_id in root_ids
+        ]
+        root_flags = await _authorized_flags(root_checks, operation="job_children_roots")
+        root_allowed = dict(zip(root_ids, root_flags, strict=True))
+        filtered: list[LineageNodeResponse] = []
+        for item, response in zip(included, responses, strict=True):
+            root_id = cast("UUID | None", item.root_job_id)
+            if root_id is not None and root_id != job_id and not root_allowed[root_id]:
+                response = response.model_copy(update={"root_job_id": job_id})
+                truncated = True
+            filtered.append(response)
+        return LineageChildrenPageResponse(
+            items=filtered,
+            next_cursor=next_cursor,
+            truncated=truncated,
+        )
+
+    @router.get("/jobs/{job_id}/decisions", response_model=DecisionPageResponse)
+    async def list_job_decisions(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
+        job_id: UUID,
+        request: Request,
+        cursor: str | None = Query(default=None),
+        limit: int = Query(default=100, ge=1, le=_MAX_DECISIONS_LIMIT),
+        pool: asyncpg.Pool = Depends(_get_pool),
+    ) -> DecisionPageResponse:
+        """List one page of a job's durable recorded decisions."""
+        await _authorize_job_request(request, job_id)
+        inspector = _build_inspector(pool)
+        try:
+            page = await inspector.list_decisions(job_id, cursor=cursor, limit=limit)
+        except InvalidQueryError as exc:
+            raise _bad_request(exc) from exc
+        return DecisionPageResponse(
+            items=[DecisionRecordResponse.model_validate(item) for item in page.items],
+            next_cursor=page.next_cursor,
+            decisions_possibly_pruned=page.decisions_possibly_pruned,
+        )
+
+    return router

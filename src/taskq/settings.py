@@ -726,6 +726,15 @@ class TaskQSettings(DotEnvConfig):
         "before the body is read, and chunked or understated bodies are cut "
         "off during the read.",
     )
+    runs_require_auth: bool = Field(
+        default=True,
+        description="TASKQ_RUNS_REQUIRE_AUTH. When True (the default), "
+        "taskq.web.runs.create_router raises RuntimeError if auth_dependency "
+        "is None in a non-dev environment, failing closed. Set to False to "
+        "suppress the error and allow unauthenticated run-review, step-I/O, "
+        "decision, and job-lineage endpoints in non-dev (not recommended - "
+        "only for deployments that authenticate at the ingress).",
+    )
     admin_host: str = Field(
         default="0.0.0.0",  # noqa: S104  # Why: default bind address for the admin UI server; production deployments override via TASKQ_ADMIN_HOST env var.
         description="TASKQ_ADMIN_HOST. Bind address for ``taskq ui serve``.",
