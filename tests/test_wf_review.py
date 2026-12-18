@@ -1,0 +1,997 @@
+"""Behavioural contract for workflow run review: StepTarget and RunReviewer.
+
+Covers target parsing, metadata-only run/step/trace/decision reads, raw versus
+always-redacted presentation I/O, two-tier bounded parent hydration with honest
+``UpstreamInput`` stubs, batched parent streaming without held transactions or
+N+1 queries, and zero-TOAST summary/trace queries against real PostgreSQL.
+"""
+
+# ruff: noqa: S608  # Why: the test schema identifier is fixture-derived and validated; every caller value is $N-bound.
+from __future__ import annotations
+
+import hashlib
+import json
+from dataclasses import dataclass
+from datetime import timedelta
+from typing import Any, cast
+from uuid import UUID
+
+import asyncpg
+import pytest
+from pydantic import BaseModel
+
+from taskq import BoundedValueView, WalkBudget
+from taskq.backend._protocol import JobId
+from taskq.backend.postgres import PostgresBackend
+from taskq.workflows import (
+    ChildOk,
+    Done,
+    Exit,
+    Expired,
+    FlowRunner,
+    Promise,
+    Refine,
+    RouteArm,
+    RunReviewer,
+    StepContext,
+    StepIOView,
+    StepTarget,
+    UpstreamInput,
+    WorkflowApp,
+    build,
+    loop,
+    map_source,
+    route,
+    sink,
+    step,
+)
+from taskq.workflows.api._graph import route_child_key
+from taskq.workflows.chain import type_tag
+from tests._wf_fixtures import seed_flow
+
+_CANARY_SECRET = "sk-reviewcanary12345"
+_CUSTOM_TOKEN = "CUSTOM_TOKEN"
+
+
+# ── StepTarget parsing ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("raw", "iteration", "expected"),
+    [
+        pytest.param("ingest", None, StepTarget("ingest"), id="string"),
+        pytest.param("ingest", 2, StepTarget("ingest", iteration=2), id="string-iteration"),
+        pytest.param(("items", 3), None, StepTarget("items", map_index=3), id="tuple"),
+        pytest.param(
+            StepTarget("loop", iteration=1), None, StepTarget("loop", iteration=1), id="target"
+        ),
+        pytest.param(
+            StepTarget("ingest"),
+            4,
+            StepTarget("ingest", iteration=4),
+            id="target-iteration",
+        ),
+        pytest.param(
+            "media.item:app.ImageItem",
+            None,
+            StepTarget("media.item:app.ImageItem"),
+            id="derived-key",
+        ),
+        pytest.param(("items", 0), None, StepTarget("items", map_index=0), id="zero-index"),
+    ],
+)
+def test_step_target_parse_accepts_valid_forms(
+    raw: str | tuple[str, int] | StepTarget,
+    iteration: int | None,
+    expected: StepTarget,
+) -> None:
+    assert StepTarget.parse(raw, iteration=iteration) == expected
+
+
+@pytest.mark.parametrize(
+    ("raw", "iteration", "expected_exc"),
+    [
+        pytest.param("", None, ValueError, id="empty"),
+        pytest.param("   ", None, ValueError, id="whitespace"),
+        pytest.param("__flow__", None, ValueError, id="reserved-root"),
+        pytest.param("bad\x00key", None, ValueError, id="nul"),
+        pytest.param("bad/key", None, ValueError, id="forbidden-slash"),
+        pytest.param(" bad", None, ValueError, id="leading-space"),
+        pytest.param(("items", -1), None, ValueError, id="negative-map-index"),
+        pytest.param(("items", 1), 2, ValueError, id="map-and-iteration"),
+        pytest.param(("items", True), None, TypeError, id="bool-map-index"),
+        pytest.param(("items", 1.5), None, TypeError, id="float-map-index"),
+        pytest.param(("items",), None, ValueError, id="short-tuple"),
+        pytest.param(("items", 1, 2), None, ValueError, id="long-tuple"),
+        pytest.param("loop", -1, ValueError, id="negative-iteration"),
+        pytest.param("loop", True, TypeError, id="bool-iteration"),
+        pytest.param(["items", 0], None, TypeError, id="list-not-tuple"),
+        pytest.param(42, None, TypeError, id="non-target"),
+    ],
+)
+def test_step_target_parse_rejects_invalid_forms(
+    raw: object,
+    iteration: int | None,
+    expected_exc: type[Exception],
+) -> None:
+    with pytest.raises(expected_exc):
+        StepTarget.parse(cast("Any", raw), iteration=iteration)
+
+
+def test_step_target_rejects_duplicate_iteration_and_direct_conflict() -> None:
+    with pytest.raises(ValueError, match="iteration"):
+        StepTarget.parse(StepTarget("loop", iteration=1), iteration=2)
+    with pytest.raises(ValueError, match="map_index and iteration"):
+        StepTarget("step", map_index=0, iteration=1)
+
+
+# ── Integration workflow bodies ─────────────────────────────────────────
+
+
+class Ingest(BaseModel):
+    doc_id: str
+    secret: str
+
+
+class ImageItem(BaseModel):
+    doc_id: str
+
+
+class AudioItem(BaseModel):
+    doc_id: str
+
+
+class ImageResult(BaseModel):
+    doc_id: str
+    ocr: str
+
+
+class AudioResult(BaseModel):
+    doc_id: str
+    transcript: str
+
+
+class Report(BaseModel):
+    n: int
+    note: str | None = None
+
+
+def _mask_custom(text: str) -> str:
+    return text.replace(_CUSTOM_TOKEN, "[custom]")
+
+
+async def _media_source(ctx: StepContext, doc: Ingest) -> list[ImageItem | AudioItem]:
+    await ctx.record_decision(
+        "source.intake",
+        "accepted",
+        reason=f"doc {doc.doc_id} {_CUSTOM_TOKEN}",
+        alternatives=["accept", "reject"],
+        data={"secret": doc.secret, "marker": _CUSTOM_TOKEN},
+    )
+    return [ImageItem(doc_id=doc.doc_id)]
+
+
+async def _process_image(ctx: StepContext, item: ImageItem) -> ImageResult:
+    return ImageResult(doc_id=item.doc_id, ocr=f"{_CUSTOM_TOKEN}:{item.doc_id}")
+
+
+async def _process_audio(ctx: StepContext, item: AudioItem) -> AudioResult:
+    return AudioResult(doc_id=item.doc_id, transcript=item.doc_id)
+
+
+async def _combine(ctx: StepContext, items: list[object]) -> Report:
+    return Report(n=len(items), note=_CUSTOM_TOKEN)
+
+
+async def _never_runs(ctx: StepContext, report: Report) -> Report:
+    raise AssertionError("a skipped step body must never run")
+
+
+async def _early_exit(ctx: StepContext, report: Report) -> Exit[Report]:
+    return Exit(Report(n=report.n + 40, note="exit"))
+
+
+async def _tail_never_runs(ctx: StepContext, report: Report) -> Report:
+    raise AssertionError("an exit-skipped downstream step must never run")
+
+
+def _always_skip(_state: object) -> bool:
+    return True
+
+
+def _large_blob() -> str:
+    """512 KiB of deterministic low-compressibility text."""
+    digest = b"review-blob-seed"
+    chunks: list[str] = []
+    for _ in range(4_096):
+        digest = hashlib.sha512(digest).digest()
+        chunks.append(digest.hex())
+    return "".join(chunks)
+
+
+async def _fan_seeds(ctx: StepContext) -> list[str]:
+    return [f"item-{index}" for index in range(60)]
+
+
+async def _fan_item(ctx: StepContext, item: str) -> str:
+    return item.upper()
+
+
+async def _large_tail(ctx: StepContext, items: list[str]) -> dict[str, object]:
+    return {"count": len(items), "blob": _large_blob()}
+
+
+# ── Test pool instrumentation ───────────────────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class _Statement:
+    method: str
+    sql: str
+    args: tuple[object, ...]
+
+
+class _RecordingConnection:
+    def __init__(self, inner: Any, owner: _RecordingPool) -> None:
+        self._inner = inner
+        self._owner = owner
+
+    def transaction(self, *args: object, **kwargs: object) -> Any:
+        return self._inner.transaction(*args, **kwargs)
+
+    def __getattr__(self, name: str) -> Any:
+        attr = getattr(self._inner, name)
+        if name not in ("fetch", "fetchrow", "fetchval"):
+            return attr
+
+        async def _recorded(*args: object, **kwargs: object) -> Any:
+            sql = str(args[0]) if args else ""
+            self._owner.statements.append(_Statement(name, sql, tuple(args[1:])))
+            return await attr(*args, **kwargs)
+
+        return _recorded
+
+
+class _RecordingAcquire:
+    def __init__(self, pool: _RecordingPool, inner: Any) -> None:
+        self._pool = pool
+        self._inner = inner
+
+    async def __aenter__(self) -> _RecordingConnection:
+        conn = await self._inner.__aenter__()
+        self._pool.active += 1
+        return _RecordingConnection(conn, self._pool)
+
+    async def __aexit__(self, *exc_info: object) -> bool:
+        try:
+            return bool(await self._inner.__aexit__(*exc_info))
+        finally:
+            self._pool.active -= 1
+
+
+class _RecordingPool:
+    """Pool proxy recording every row-fetch statement and active checkout count."""
+
+    def __init__(self, inner: asyncpg.Pool) -> None:
+        self._inner = inner
+        self.statements: list[_Statement] = []
+        self.active = 0
+
+    def acquire(self, *, timeout: float | None = None) -> _RecordingAcquire:
+        return _RecordingAcquire(self, self._inner.acquire(timeout=timeout))
+
+
+# ── Multi-step workflow review ──────────────────────────────────────────
+
+
+@pytest.mark.integration
+async def test_run_reviewer_reads_multi_step_workflow(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app = WorkflowApp()
+
+    @app.workflow("wf_review_main", redact=_mask_custom)
+    def _flow() -> Promise[object]:
+        source = step(
+            _media_source,
+            Ingest(doc_id="doc-1", secret=_CANARY_SECRET),
+            key="media",
+        )
+        routed = route(
+            source,
+            {
+                ImageItem: RouteArm(body=_process_image),
+                AudioItem: RouteArm(body=_process_audio),
+            },
+        )
+        joined = step(_combine, routed, key="combine")
+        skipped = step(_never_runs, joined, key="optional", skip=_always_skip)
+        exited = step(_early_exit, joined, key="finish")
+        tail = step(_tail_never_runs, exited, key="tail")
+        sink(skipped, tail)
+        return build(exited)
+
+    runner = FlowRunner(app.get("wf_review_main"), wf_pool, wf_schema)
+    claim = await runner.create_flow(input=Ingest(doc_id="doc-1", secret=_CANARY_SECRET))
+    assert claim.created
+    assert await runner.drive(claim.flow_id) == "terminal"
+    run_id = claim.flow_id
+
+    reviewer = RunReviewer(wf_pool, wf_schema, workflow_app=app)
+
+    runs = await reviewer.list_runs(workflow="wf_review_main")
+    assert [summary.run_id for summary in runs.items] == [run_id]
+    summary = runs.items[0]
+    assert summary.workflow == "wf_review_main"
+    assert summary.root_status == "succeeded"
+    assert isinstance(reviewer.cursor_for_run(summary), str)
+
+    run = await reviewer.get_run(run_id)
+    assert run is not None
+    assert run.run_id == run_id
+    assert run.workflow == "wf_review_main"
+    assert run.root_status == "succeeded"
+    assert run.derived_status == "complete"
+    assert run.parent_flow_id is None
+    assert run.child_flow_ids == ()
+    assert run.step_count > 0
+    assert sum(run.steps_by_status.values()) == run.step_count
+    assert run.holds == ()
+    assert await reviewer.get_run(JobId(UUID(int=0))) is None
+
+    image_tag = type_tag(ImageItem)
+    audio_tag = type_tag(AudioItem)
+    route_target = route_child_key("media", image_tag)
+    steps = await reviewer.list_steps(run_id)
+    by_key = {(item.step_key, item.map_index): item for item in steps.items}
+    media = by_key[("media", None)]
+    assert media.wf_route == {
+        "chosen": [{"arm": image_tag, "target": route_target}],
+        "skipped": [audio_tag],
+    }
+    assert media.has_result is True
+    assert media.result_size_bytes is not None and media.result_size_bytes > 0
+    assert media.wf_result_hash is not None
+    assert media.wf_result_hash["algorithm"] == "tors-content-hash-v1"
+    assert ("media.join", None) in by_key
+    assert by_key[("optional", None)].wf_skip == {
+        "cause": "predicate",
+        "source": "optional",
+    }
+    finish = by_key[("finish", None)]
+    assert finish.wf_exit is not None
+    assert finish.wf_exit["exit_from"] == "finish"
+    assert by_key[("tail", None)].wf_skip == {"cause": "exit", "source": "finish"}
+
+    trace = await reviewer.get_trace(run_id)
+    assert trace.items
+    assert all(
+        earlier.occurred_at <= later.occurred_at
+        for earlier, later in zip(trace.items, trace.items[1:], strict=False)
+    )
+    kinds = {event.kind for event in trace.items}
+    assert {"step.created", "step.started", "step.finished", "decision"} <= kinds
+    decision_names = {event.name for event in trace.items if event.kind == "decision"}
+    assert {"source.intake", "route.selected", "route.rejected", "exit.selected"} <= decision_names
+    actor_event = next(
+        event for event in trace.items if event.kind == "decision" and event.name == "source.intake"
+    )
+    assert actor_event.decision is not None
+    assert actor_event.origin == "actor"
+    assert actor_event.reason is not None and "[custom]" in actor_event.reason
+    assert _CUSTOM_TOKEN not in actor_event.reason
+    assert _CANARY_SECRET not in str(actor_event.data)
+
+    # Trace pagination walks the complete timeline without duplicates.
+    traced: list[tuple[Any, str]] = []
+    cursor: str | None = None
+    while True:
+        page = await reviewer.get_trace(run_id, cursor=cursor, limit=5)
+        traced.extend((event.occurred_at, event.name) for event in page.items)
+        cursor = page.next_cursor
+        if cursor is None:
+            break
+    assert len(traced) == len(trace.items)
+    assert traced == [(event.occurred_at, event.name) for event in trace.items]
+
+    decisions = await reviewer.list_decisions(run_id)
+    assert decisions.decisions_possibly_pruned is False
+    assert decisions.next_cursor is None
+    assert {decision.name for decision in decisions.items} >= {
+        "source.intake",
+        "route.selected",
+        "route.rejected",
+        "exit.selected",
+        "step.skipped",
+    }
+    actor_decision = next(d for d in decisions.items if d.name == "source.intake")
+    assert actor_decision.reason is not None and "[custom]" in actor_decision.reason
+    assert _CANARY_SECRET not in str(actor_decision.data)
+    media_decisions = await reviewer.list_decisions(run_id, target=StepTarget.parse("media"))
+    assert media_decisions.items
+    assert all(decision.step_key == "media" for decision in media_decisions.items)
+    skip_decisions = await reviewer.list_decisions(run_id, target=StepTarget.parse("optional"))
+    assert [decision.name for decision in skip_decisions.items] == ["step.skipped"]
+
+    # Decision pagination preserves order and anchors the next page on the last row.
+    first_page = await reviewer.list_decisions(run_id, limit=2)
+    assert len(first_page.items) == 2 and first_page.next_cursor is not None
+    second_page = await reviewer.list_decisions(run_id, cursor=first_page.next_cursor, limit=2)
+    assert second_page.items
+    assert (second_page.items[0].occurred_at, second_page.items[0].event_id) > (
+        first_page.items[-1].occurred_at,
+        first_page.items[-1].event_id,
+    )
+
+    raw_input = await reviewer.get_run_input(run_id)
+    assert raw_input == {"doc_id": "doc-1", "secret": _CANARY_SECRET}
+    input_view = await reviewer.get_run_input_view(run_id)
+    assert isinstance(input_view, BoundedValueView)
+    assert isinstance(input_view.value, dict)
+    assert input_view.value["doc_id"] == "doc-1"
+    assert _CANARY_SECRET not in json.dumps(input_view.value)
+
+    raw_source = await reviewer.get_step_io(run_id, "media")
+    assert raw_source is not None
+    assert raw_source.input == {
+        "wf_input": {"doc_id": "doc-1", "secret": _CANARY_SECRET},
+        "wf_args": [{"doc_id": "doc-1", "secret": _CANARY_SECRET}],
+    }
+    assert raw_source.result == [{"doc_id": "doc-1"}]
+
+    source_view = await reviewer.get_step_io_view(run_id, "media")
+    assert source_view is not None
+    assert source_view.input is not None
+    assert _CANARY_SECRET not in json.dumps(source_view.input.value)
+
+    raw_combine = await reviewer.get_step_io(run_id, StepTarget.parse("combine"))
+    assert raw_combine is not None
+    assert raw_combine.result == {"n": 1, "note": _CUSTOM_TOKEN}
+    assert raw_combine.upstream
+    assert raw_combine.upstream[0].step_key == "media.join"
+    assert _CUSTOM_TOKEN in json.dumps(raw_combine.upstream[0].value)
+
+    combine_view = await reviewer.get_step_io_view(run_id, StepTarget.parse("combine"))
+    assert combine_view is not None
+    assert combine_view.result is not None
+    assert combine_view.result.value == {"n": 1, "note": "[custom]"}
+    assert combine_view.upstream
+    assert combine_view.upstream[0].value is not None
+    assert _CUSTOM_TOKEN not in json.dumps(combine_view.upstream[0].value.value)
+    assert "[custom]" in json.dumps(combine_view.upstream[0].value.value)
+
+    assert await reviewer.get_step_io(run_id, "missing") is None
+    assert await reviewer.get_step_io_view(run_id, "missing") is None
+
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".job_events '
+        "SET occurred_at = clock_timestamp() - interval '2 days' WHERE id = $1",
+        actor_decision.event_id,
+    )
+    deleted = await PostgresBackend.sweep_expired_events(
+        wf_conn,
+        schema=wf_schema,
+        retention=timedelta(hours=1),
+        batch_size=100,
+    )
+    assert deleted == 1
+    pruned = await reviewer.list_decisions(run_id)
+    assert pruned.decisions_possibly_pruned is True
+    assert "source.intake" not in {item.name for item in pruned.items}
+
+
+@pytest.mark.integration
+async def test_step_io_view_does_not_reapply_workflow_hook_to_capture(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    def _prefix_hook(text: str) -> str:
+        return f"hook:{text}"
+
+    app = WorkflowApp()
+
+    async def fail_body(ctx: StepContext, doc: Ingest) -> None:
+        raise RuntimeError(f"boom {_CUSTOM_TOKEN} {doc.secret}")
+
+    @app.workflow("wf_review_capture", capture_policy="errors-only", redact=_prefix_hook)
+    def _flow() -> Promise[object]:
+        return build(
+            step(
+                fail_body,
+                Ingest(doc_id="doc-1", secret=_CANARY_SECRET),
+                key="boom",
+                max_attempts=1,
+            )
+        )
+
+    runner = FlowRunner(app.get("wf_review_capture"), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+    assert await runner.drive(claim.flow_id) == "terminal"
+    reviewer = RunReviewer(wf_pool, wf_schema, workflow_app=app)
+
+    raw = await reviewer.get_step_io(claim.flow_id, "boom")
+    assert raw is not None and raw.capture is not None
+    raw_error = raw.capture["error"]
+    assert isinstance(raw_error, str) and raw_error.startswith("hook:")
+    assert not raw_error.startswith("hook:hook:")
+
+    view = await reviewer.get_step_io_view(claim.flow_id, "boom")
+    assert view is not None and view.capture is not None
+    capture = view.capture.value
+    assert isinstance(capture, dict)
+    error = capture["error"]
+    assert isinstance(error, str) and error.startswith("hook:")
+    assert not error.startswith("hook:hook:")
+    assert _CANARY_SECRET not in json.dumps(capture)
+
+
+@pytest.mark.integration
+async def test_get_run_reports_hold_summary_and_pending_upstream_stub(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app = WorkflowApp()
+
+    async def review_body(ctx: StepContext) -> Report:
+        outcome = await ctx.wait_signal((Report,), timeout_s=120.0)
+        if isinstance(outcome, Expired):
+            raise AssertionError("the hold expired before the review assertions ran")
+        return outcome
+
+    async def tail_body(ctx: StepContext, report: Report) -> Report:
+        return report
+
+    @app.workflow("wf_review_hold")
+    def _flow() -> Promise[object]:
+        review = step(review_body, key="review")
+        return build(step(tail_body, review, key="tail"))
+
+    runner = FlowRunner(app.get("wf_review_hold"), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+    await runner.drive(claim.flow_id, until="held")
+    reviewer = RunReviewer(wf_pool, wf_schema)
+
+    run = await reviewer.get_run(claim.flow_id)
+    assert run is not None
+    assert run.derived_status == "blocked"
+    assert len(run.holds) == 1
+    hold = run.holds[0]
+    assert hold.node_key == "review"
+    assert hold.signal_name == "Report"
+    assert hold.hold_epoch == 1
+    assert hold.map_index is None
+    assert hold.status == "held"
+    assert hold.expires_at is not None
+    assert hold.resolved_at is None
+
+    tail = await reviewer.get_step_io_view(claim.flow_id, "tail")
+    assert tail is not None
+    assert len(tail.upstream) == 1
+    assert tail.upstream[0].step_key == "review"
+    assert tail.upstream[0].value is None
+    assert tail.upstream[0].omitted_reason == "not_succeeded"
+
+
+@pytest.mark.integration
+async def test_run_review_links_parent_and_child_flows(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app = WorkflowApp()
+
+    async def child_body(ctx: StepContext) -> Report:
+        return Report(n=1)
+
+    @app.workflow("wf_review_child")
+    def _child_flow() -> Promise[object]:
+        return build(step(child_body, key="child_step"))
+
+    async def parent_body(ctx: StepContext) -> Report:
+        handle = await ctx.spawn_flow("wf_review_child", result=Report)
+        outcome = await handle.wait()
+        match outcome:
+            case ChildOk(result=result):
+                return result
+            case _:
+                raise AssertionError(f"child flow did not succeed: {outcome!r}")
+
+    @app.workflow("wf_review_parent")
+    def _parent_flow() -> Promise[object]:
+        return build(step(parent_body, key="spawn"))
+
+    app.get("wf_review_child")
+    runner = FlowRunner(app.get("wf_review_parent"), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+    assert await runner.drive(claim.flow_id) == "terminal"
+    reviewer = RunReviewer(wf_pool, wf_schema)
+
+    parent = await reviewer.get_run(claim.flow_id)
+    assert parent is not None
+    assert len(parent.child_flow_ids) == 1
+    child_id = parent.child_flow_ids[0]
+    child = await reviewer.get_run(child_id)
+    assert child is not None
+    assert child.parent_flow_id == claim.flow_id
+    assert child.parent_step_key == "spawn"
+    spawn = next(
+        item
+        for item in (await reviewer.list_steps(claim.flow_id)).items
+        if item.step_key == "spawn"
+    )
+    assert child.parent_node_id == spawn.job_id
+    assert child.child_flow_ids == ()
+
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET metadata = metadata - 'child_flows' WHERE id = $1",
+        spawn.job_id,
+    )
+    without_receipt = await reviewer.get_run(claim.flow_id)
+    assert without_receipt is not None
+    assert without_receipt.child_flow_ids == (child_id,)
+
+
+@pytest.mark.integration
+async def test_iteration_targets_read_ledger_results_and_filter_decisions(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    async def body(ctx: StepContext, carry: int) -> Done[int] | Refine[int]:
+        await ctx.record_decision("loop.tick", "ok", data={"carry": carry})
+        return Done(carry) if carry >= 1 else Refine(carry + 1)
+
+    app = WorkflowApp()
+
+    @app.workflow("wf_review_iterations")
+    def _flow() -> Promise[object]:
+        return build(loop("counter", body, initial=0, max_iterations=4))
+
+    runner = FlowRunner(app.get("wf_review_iterations"), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+    assert await runner.drive(claim.flow_id) == "terminal"
+    reviewer = RunReviewer(wf_pool, wf_schema)
+
+    final_io = await reviewer.get_step_io(claim.flow_id, "counter")
+    refine_io = await reviewer.get_step_io(claim.flow_id, StepTarget("counter", iteration=0))
+    done_io = await reviewer.get_step_io(claim.flow_id, StepTarget("counter", iteration=1))
+    assert final_io is not None and final_io.result == 1
+    assert refine_io is not None and refine_io.result == {"done": False, "feedback": 1}
+    assert done_io is not None and done_io.result == {"done": True, "payload": 1}
+
+    refine_view = await reviewer.get_step_io_view(claim.flow_id, StepTarget("counter", iteration=0))
+    assert refine_view is not None and refine_view.result is not None
+    assert refine_view.result.value == {"done": False, "feedback": 1}
+    assert await reviewer.get_step_io(claim.flow_id, StepTarget("counter", iteration=99)) is None
+    assert (
+        await reviewer.get_step_io_view(claim.flow_id, StepTarget("counter", iteration=99)) is None
+    )
+
+    refine_decisions = await reviewer.list_decisions(
+        claim.flow_id, target=StepTarget("counter", iteration=0)
+    )
+    done_decisions = await reviewer.list_decisions(
+        claim.flow_id, target=StepTarget("counter", iteration=1)
+    )
+    assert {(item.name, item.outcome) for item in refine_decisions.items} == {
+        ("loop.tick", "ok"),
+        ("loop.completed", "refine"),
+    }
+    assert {(item.name, item.outcome) for item in done_decisions.items} == {
+        ("loop.tick", "ok"),
+        ("loop.completed", "done"),
+    }
+
+    steps = await reviewer.list_steps(claim.flow_id)
+    assert [item.wf_loop_outcome for item in steps.items if item.step_key == "counter"] == [
+        {"outcome": "done", "iteration": 1}
+    ]
+
+
+@pytest.mark.integration
+async def test_list_runs_pages_in_creation_order_and_anchors_on_returned_summary(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    seeded = [
+        await seed_flow(wf_conn, wf_schema, status="pending", workflow="wf_paged") for _ in range(3)
+    ]
+    reviewer = RunReviewer(wf_pool, wf_schema)
+
+    first = await reviewer.list_runs(workflow="wf_paged", limit=2)
+    assert len(first.items) == 2
+    assert first.next_cursor == reviewer.cursor_for_run(first.items[-1])
+    second = await reviewer.list_runs(workflow="wf_paged", cursor=first.next_cursor, limit=2)
+    assert len(second.items) == 1
+    assert second.next_cursor is None
+    assert [item.run_id for item in (*first.items, *second.items)] == list(reversed(seeded))
+    assert (await reviewer.list_runs(workflow="wf_paged", status="failed")).items == []
+
+
+def _plan_nodes(plan: Any) -> list[dict[str, Any]]:
+    entry = plan[0] if isinstance(plan, list) else json.loads(plan)[0]
+    nodes: list[dict[str, Any]] = []
+
+    def walk(node: dict[str, Any]) -> None:
+        nodes.append(node)
+        for child in node.get("Plans", []) or []:
+            walk(child)
+
+    walk(entry["Plan"])
+    return nodes
+
+
+@pytest.mark.integration
+async def test_run_listing_and_child_flow_queries_avoid_sequential_jobs_scans(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+) -> None:
+    run_id = await seed_flow(wf_conn, wf_schema, status="pending", workflow="wf_indexed")
+    await wf_conn.execute(
+        f"""\
+INSERT INTO "{wf_schema}".jobs (
+    id, actor, queue, payload, max_attempts, retry_kind, status, priority,
+    scheduled_at, schedule_to_close, metadata
+)
+SELECT uuidv7(), 'test_actor', 'default', '{{}}'::jsonb, 3, 'transient',
+       'pending', 0, now(), now() + interval '1 hour', '{{}}'::jsonb
+FROM generate_series(1, 3000)"""
+    )
+    await wf_conn.execute(
+        f"""\
+WITH ids AS (
+    SELECT uuidv7() AS id FROM generate_series(1, 100)
+)
+INSERT INTO "{wf_schema}".jobs (
+    id, actor, queue, payload, max_attempts, retry_kind, status, step_key,
+    metadata, idempotency_scope, idempotency_key
+)
+SELECT id, 'flow', 'default', '{{}}'::jsonb, 3, 'transient', 'pending', '__flow__',
+       jsonb_build_object('flow_id', id::text, 'workflow', 'wf_indexed'),
+       'workflow-run', 'flow:' || id::text
+FROM ids"""
+    )
+    await wf_conn.execute(f'ANALYZE "{wf_schema}".jobs')
+    from taskq.workflows._sql_review import (  # pyright: ignore[reportPrivateUsage]  # Why: EXPLAIN must audit the production statements.
+        review_sql,
+    )
+
+    sql = review_sql(wf_schema)
+    checks = (
+        ("runs_page", sql.runs_page, (None, None, 51)),
+        ("runs_page_after", sql.runs_page_after, (None, None, run_id, 51)),
+        ("run_child_flows", sql.run_child_flows, (run_id,)),
+    )
+    for name, statement, args in checks:
+        record = await wf_conn.fetchrow(
+            f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {statement}", *args
+        )
+        assert record is not None, f"{name}: EXPLAIN returned no row"
+        nodes = _plan_nodes(record[0])
+        sequential_scans = [
+            node
+            for node in nodes
+            if node.get("Node Type") == "Seq Scan" and node.get("Relation Name") == "jobs"
+        ]
+        assert not sequential_scans, (
+            f"{name} performed a sequential scan on jobs: {json.dumps(nodes, default=str)[:800]}"
+        )
+        if name.startswith("runs_page"):
+            full_sorts = [node for node in nodes if node.get("Node Type") == "Sort"]
+            assert not full_sorts, (
+                f"{name} sorted the run collection instead of walking an ordered index: "
+                f"{json.dumps(full_sorts, default=str)[:800]}"
+            )
+
+
+# ── Large payload and large fan-in ──────────────────────────────────────
+
+
+@pytest.mark.integration
+async def test_large_payload_fan_in_zero_toast_bounded_view_and_batched_stream(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app = WorkflowApp()
+
+    @app.workflow("wf_review_large")
+    def _flow() -> Promise[object]:
+        seeds = step(_fan_seeds, key="seeds")
+        mapped = map_source(seeds, _fan_item)
+        return build(step(_large_tail, mapped, key="tail"))
+
+    runner = FlowRunner(app.get("wf_review_large"), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+    assert await runner.drive(claim.flow_id) == "terminal"
+    run_id = claim.flow_id
+    join_key = "seeds.join"
+
+    # The large result row is genuinely TOASTed and incompressible enough to
+    # make a direct detoast read measurably larger in buffers.
+    big_job = await wf_conn.fetchrow(
+        f'SELECT id, result_size_bytes FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'tail'",
+        run_id,
+    )
+    assert big_job is not None
+    assert int(big_job["result_size_bytes"]) >= 512 * 1024
+
+    recording_pool = _RecordingPool(wf_pool)
+    reviewer = RunReviewer(recording_pool, wf_schema)
+    steps = await reviewer.list_steps(run_id)
+    assert any(item.step_key == "tail" and item.has_result for item in steps.items)
+    trace = await reviewer.get_trace(run_id)
+    assert trace.items
+
+    async def _explain_blocks(sql: str, args: tuple[object, ...]) -> tuple[int, str]:
+        rows = await wf_conn.fetch(
+            f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {sql}",
+            *args,
+        )
+        plan_json = json.loads(rows[0][0])
+        plan = plan_json[0]["Plan"]
+        blocks = int(plan["Shared Hit Blocks"]) + int(plan["Shared Read Blocks"])
+        return blocks, json.dumps(plan_json)
+
+    target_stream_pool = _RecordingPool(wf_pool)
+    async for _ in RunReviewer(target_stream_pool, wf_schema).iter_step_inputs(
+        run_id, StepTarget.parse("tail")
+    ):
+        pass
+    target_statement = target_stream_pool.statements[0]
+    prepared_target = await wf_conn.prepare(target_statement.sql)
+    projected_columns = {attribute.name for attribute in prepared_target.get_attributes()}
+    assert {"payload", "result"}.isdisjoint(projected_columns), (
+        "streaming parent inputs must not detoast the target's payload or result"
+    )
+
+    captured = list(recording_pool.statements)
+    assert len(captured) == 2
+    large_plans: list[tuple[_Statement, int, str]] = []
+    for statement in captured:
+        blocks, plan_dump = await _explain_blocks(statement.sql, statement.args)
+        large_plans.append((statement, blocks, plan_dump))
+    direct_blocks, _ = await _explain_blocks(
+        f'SELECT length(result::text) FROM "{wf_schema}".jobs WHERE id = $1',
+        (big_job["id"],),
+    )
+    assert direct_blocks > 20, "the large result must be stored out of line in TOAST"
+
+    # The same production statements over the same rows with the large result
+    # removed inside a rolled-back transaction: a detoasting query's buffer
+    # count would drop by roughly direct_blocks when the value disappears.
+    tx = wf_conn.transaction()
+    await tx.start()
+    try:
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs SET result = NULL WHERE id = $1',
+            big_job["id"],
+        )
+        for statement, blocks, plan_dump in large_plans:
+            baseline_blocks, _ = await _explain_blocks(statement.sql, statement.args)
+            assert blocks <= baseline_blocks + 16, (
+                f"{statement.method} touched {blocks} buffers with the large result "
+                f"present vs {baseline_blocks} without it (direct detoast: "
+                f"{direct_blocks}); the summary query must not detoast result; "
+                f"plan={plan_dump[:3000]}"
+            )
+    finally:
+        await tx.rollback()
+
+    view = await reviewer.get_step_io_view(run_id, StepTarget.parse(join_key))
+    assert isinstance(view, StepIOView)
+    assert view is not None
+    assert len(view.upstream) == 60
+    hydrated = [item for item in view.upstream if item.omitted_reason is None]
+    stubbed = [item for item in view.upstream if item.omitted_reason is not None]
+    assert len(hydrated) == 50
+    assert len(stubbed) == 10
+    assert all(isinstance(item, UpstreamInput) for item in view.upstream)
+    assert all(item.omitted_reason == "parent_limit" for item in stubbed)
+    assert all(item.value is None for item in stubbed)
+    assert all(item.value is not None for item in hydrated)
+
+    budgeted_view = await reviewer.get_step_io_view(
+        run_id,
+        StepTarget.parse(join_key),
+        max_parents=60,
+        max_parent_bytes=1,
+    )
+    assert budgeted_view is not None
+    assert all(item.omitted_reason == "budget_exceeded" for item in budgeted_view.upstream)
+
+    per_parent_cap = max(item.result_size_bytes or 0 for item in view.upstream)
+    assert per_parent_cap > 0
+    individually_eligible = await reviewer.get_step_io_view(
+        run_id,
+        StepTarget.parse(join_key),
+        max_parents=60,
+        max_parent_bytes=per_parent_cap,
+    )
+    assert individually_eligible is not None
+    assert all(item.omitted_reason is None for item in individually_eligible.upstream), (
+        "max_parent_bytes caps each parent, not the sum of all parent results"
+    )
+
+    raw_limited = await reviewer.get_step_io(
+        run_id,
+        StepTarget.parse(join_key),
+        max_total_bytes=1,
+    )
+    assert raw_limited is not None
+    assert all(item.omitted_reason == "budget_exceeded" for item in raw_limited.upstream)
+
+    raw_aggregate = await reviewer.get_step_io(
+        run_id,
+        StepTarget.parse(join_key),
+        max_total_bytes=per_parent_cap,
+    )
+    assert raw_aggregate is not None
+    assert any(item.omitted_reason is None for item in raw_aggregate.upstream)
+    assert any(item.omitted_reason == "budget_exceeded" for item in raw_aggregate.upstream)
+
+    paginated_step_ids = []
+    step_cursor: str | None = None
+    while True:
+        step_page = await reviewer.list_steps(run_id, cursor=step_cursor, limit=7)
+        paginated_step_ids.extend(item.job_id for item in step_page.items)
+        step_cursor = step_page.next_cursor
+        if step_cursor is None:
+            break
+    assert paginated_step_ids == [item.job_id for item in steps.items]
+
+    large_view = await reviewer.get_step_io_view(
+        run_id,
+        StepTarget.parse("tail"),
+        budget=WalkBudget(max_chars=1_000),
+    )
+    assert large_view is not None
+    assert large_view.result is not None
+    assert large_view.result.truncated is True
+    assert large_view.result.chars_served <= 1_000
+
+    # Stream all parent inputs in batches; each batch releases its checkout
+    # before any item is yielded and never issues one query per parent.
+    stream_pool = _RecordingPool(wf_pool)
+    stream_reviewer = RunReviewer(stream_pool, wf_schema)
+    streamed: list[tuple[JobId, object, str | None]] = []
+    async for item in stream_reviewer.iter_step_inputs(run_id, StepTarget.parse(join_key)):
+        assert stream_pool.active == 0, (
+            "iter_step_inputs must release its connection before yielding"
+        )
+        streamed.append((item.parent_id, item.value, item.omitted_reason))
+    assert len(streamed) == 60
+    assert {value for _, value, _ in streamed} == {f"ITEM-{i}" for i in range(60)}
+    assert all(reason is None for _, _, reason in streamed)
+    assert len({parent_id for parent_id, _, _ in streamed}) == 60
+    assert len(stream_pool.statements) <= 6, (
+        "60 parents must stream in ordered batches of 16 (one target + one manifest "
+        f"+ four hydration queries), not one query per parent: moved {len(stream_pool.statements)}"
+    )
+    assert all(stream_pool.statements)
+
+    expired_parent_id = view.upstream[0].parent_id
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET result_expires_at = clock_timestamp() - interval '1 second' WHERE id = $1",
+        expired_parent_id,
+    )
+    assert await PostgresBackend.sweep_expired_results(wf_conn, schema=wf_schema) == 1
+    expired_view = await reviewer.get_step_io_view(
+        run_id,
+        StepTarget.parse(join_key),
+        max_parents=60,
+        max_parent_bytes=per_parent_cap,
+    )
+    assert expired_view is not None
+    expired_by_id = {item.parent_id: item for item in expired_view.upstream}
+    assert expired_by_id[expired_parent_id].omitted_reason == "result_expired"
+    assert expired_by_id[expired_parent_id].value is None
+    assert all(
+        item.omitted_reason is None
+        for parent_id, item in expired_by_id.items()
+        if parent_id != expired_parent_id
+    )

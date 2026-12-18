@@ -1,0 +1,1329 @@
+"""Workflow run inspection: summaries, traces, decisions, and resolved step I/O.
+
+:class:`RunReviewer` is the public inspection service for workflow runs. It
+reads summary, trace, and decision views without ever projecting ``payload`` or
+``result`` (zero TOAST reads), and loads full step I/O on demand through a
+two-tier bounded parent hydration pass: a zero-TOAST parent manifest followed by
+ordered ``WHERE id = ANY($1::uuid[])`` batches whose count and bytes are bounded.
+
+Trusted raw Python callers use :meth:`RunReviewer.get_run_input` and
+:meth:`RunReviewer.get_step_io`. Presentation callers (HTTP and Admin) use
+:meth:`RunReviewer.get_run_input_view` and :meth:`RunReviewer.get_step_io_view`,
+which are always redacted through the shared chain plus the workflow's
+``redact=`` hook when a ``workflow_app`` is supplied and walk-budgeted with
+:class:`~taskq._io_redact.WalkBudget`.
+
+Every PostgreSQL read runs inside its own bounded checkout and a
+``REPEATABLE READ READ ONLY`` transaction carrying a server-side
+``statement_timeout``. :meth:`RunReviewer.iter_step_inputs` fetches each parent
+batch in a separate bounded checkout and releases it before yielding, so caller
+processing or cancellation never holds a transaction or a pooled connection.
+"""
+
+from __future__ import annotations
+
+import math
+from collections import Counter
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, replace
+from datetime import datetime
+from typing import TYPE_CHECKING, Final, Literal, cast
+from uuid import UUID
+
+from taskq._decisions import DecisionPage, DecisionRecord, Page
+from taskq._ids import canonical_job_id
+from taskq._io_redact import BoundedValueView, WalkBudget, bounded_value_view
+from taskq._json import loads as _json_loads
+from taskq.backend._protocol import EVENT_KIND_DECISION, EventRow, JobId, JobStatus
+from taskq.backend._records import jsonb_to_dict
+from taskq.backend._retention_floor import RetentionPolicyProbe, probe_decision_retention_state
+from taskq.backend.statemachine import TERMINAL_STATUSES
+from taskq.connections import (
+    CheckoutPool,
+    _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the one bounded checkout/release implementation; a local copy would drift from its release discipline.
+)
+from taskq.constants import BIGINT_MAX, require_schema
+from taskq.inspection import decisions_possibly_pruned
+from taskq.workflows._sql_review import ReviewSql, review_sql
+from taskq.workflows._status import NodeView, WorkflowStatus, derive_workflow_status
+from taskq.workflows.api._runner_codec import decode_flow_input, decode_result
+from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
+from taskq.workflows.api._sql_runner import INPUT_KEY, ITEM_KEY, WF_ARGS_KEY
+from taskq.workflows.targets import StepTarget
+
+if TYPE_CHECKING:
+    import asyncpg
+
+    from taskq.workflows.api._app import WorkflowApp
+
+__all__ = [
+    "HoldSummary",
+    "OmittedReason",
+    "ResolvedInput",
+    "ResolvedStepIO",
+    "RunReview",
+    "RunReviewer",
+    "RunSummary",
+    "StepIOView",
+    "StepSummary",
+    "TraceEvent",
+    "TraceKind",
+    "UpstreamInput",
+]
+
+type OmittedReason = Literal[
+    "budget_exceeded",
+    "parent_limit",
+    "result_expired",
+    "not_succeeded",
+]
+type TraceKind = Literal["step.created", "step.started", "step.finished", "decision"]
+
+#: The bound checkout/pool-acquire default (matches the sibling inspection read seams).
+_DEFAULT_ACQUIRE_TIMEOUT_S: Final[float] = 5.0
+_DEFAULT_WALK_BUDGET: Final[WalkBudget] = WalkBudget()
+DEFAULT_STATEMENT_TIMEOUT_S: Final[float] = 5.0
+_INLINE_PARENT_BATCH_SIZE: Final[int] = 16
+_INT64_MAX: Final[int] = BIGINT_MAX
+_INPUT_PAYLOAD_KEYS: Final[frozenset[str]] = frozenset({INPUT_KEY, WF_ARGS_KEY, ITEM_KEY})
+
+
+@dataclass(frozen=True, slots=True)
+class RunSummary:
+    """One row of a workflow-run collection page (zero payload/result reads)."""
+
+    run_id: JobId
+    workflow: str | None
+    actor: str
+    queue: str
+    root_status: JobStatus
+    created_at: datetime
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    cancel_requested_at: datetime | None = None
+    parent_flow_id: JobId | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class HoldSummary:
+    """One hold row's payload-free summary inside a run review."""
+
+    hold_id: JobId
+    node_key: str
+    signal_name: str
+    hold_epoch: int
+    map_index: int | None
+    status: str
+    created_at: datetime
+    expires_at: datetime | None = None
+    resolved_at: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class RunReview:
+    """One run's summary facts, derived status, family links, and holds."""
+
+    run_id: JobId
+    workflow: str | None
+    actor: str
+    queue: str
+    root_status: JobStatus
+    derived_status: WorkflowStatus
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    cancel_requested_at: datetime | None
+    error_class: str | None
+    error_message: str | None
+    parent_flow_id: JobId | None
+    parent_node_id: JobId | None
+    parent_step_key: str | None
+    child_flow_ids: tuple[JobId, ...]
+    step_count: int
+    steps_by_status: dict[str, int]
+    holds: tuple[HoldSummary, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class StepSummary:
+    """One workflow step row's metadata-only summary (zero TOAST reads)."""
+
+    job_id: JobId
+    step_key: str
+    status: JobStatus
+    map_index: int | None = None
+    parent_id: JobId | None = None
+    attempt: int = 0
+    max_attempts: int = 1
+    created_at: datetime | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
+    error_class: str | None = None
+    error_message: str | None = None
+    blocking_reason: str | None = None
+    wf_route: dict[str, object] | None = None
+    wf_skip: dict[str, object] | None = None
+    wf_exit: dict[str, object] | None = None
+    wf_loop_outcome: dict[str, object] | None = None
+    wf_cache_hit: dict[str, object] | None = None
+    wf_collect_truncated: dict[str, object] | None = None
+    wf_result_hash: dict[str, object] | None = None
+    result_size_bytes: int | None = None
+    has_result: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedInput:
+    """One raw upstream parent input in a target step's resolved I/O."""
+
+    parent_id: JobId
+    step_key: str
+    status: JobStatus
+    map_index: int | None = None
+    result_size_bytes: int | None = None
+    value: object | None = None
+    omitted_reason: OmittedReason | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class UpstreamInput:
+    """One presentation upstream parent input in a :class:`StepIOView`."""
+
+    parent_id: JobId
+    step_key: str
+    status: JobStatus
+    map_index: int | None = None
+    result_size_bytes: int | None = None
+    value: BoundedValueView | None = None
+    omitted_reason: OmittedReason | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ResolvedStepIO(StepSummary):
+    """Trusted raw Python input/output/capture plus resolved upstream inputs."""
+
+    input: object | None = None
+    result: object | None = None
+    capture: dict[str, object] | None = None
+    capture_attempt: int | None = None
+    capture_status: str | None = None
+    capture_suppressed: bool = False
+    capture_pruned: bool = False
+    upstream: tuple[ResolvedInput, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class StepIOView(StepSummary):
+    """The always-redacted, walk-budgeted presentation step I/O view."""
+
+    input: BoundedValueView | None = None
+    result: BoundedValueView | None = None
+    capture: BoundedValueView | None = None
+    capture_attempt: int | None = None
+    capture_status: str | None = None
+    capture_suppressed: bool = False
+    capture_pruned: bool = False
+    upstream: tuple[UpstreamInput, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class TraceEvent:
+    """One chronological entry in a run's execution trace.
+
+    ``status`` is the row's terminal/current status on ``step.finished`` and
+    decision events; the earlier lifecycle timestamps carry ``None`` because
+    the row does not store point-in-time historical statuses.
+    """
+
+    occurred_at: datetime
+    kind: TraceKind
+    job_id: JobId
+    step_key: str | None
+    map_index: int | None = None
+    status: JobStatus | None = None
+    decision: DecisionRecord | None = None
+
+    @property
+    def name(self) -> str:
+        """The decision name, or the lifecycle event kind for non-decision rows."""
+        return self.decision.name if self.decision is not None else self.kind
+
+    @property
+    def origin(self) -> str | None:
+        """The decision origin (``actor`` or ``engine``), or ``None`` for lifecycle rows."""
+        return self.decision.origin if self.decision is not None else None
+
+    @property
+    def outcome(self) -> str | None:
+        """The decision outcome, or ``None`` for lifecycle rows."""
+        return self.decision.outcome if self.decision is not None else None
+
+    @property
+    def reason(self) -> str | None:
+        """The decision reason, or ``None`` when absent or not a decision."""
+        return self.decision.reason if self.decision is not None else None
+
+    @property
+    def data(self) -> object:
+        """The decision's redacted data payload, or ``None`` for lifecycle rows."""
+        return self.decision.data if self.decision is not None else None
+
+
+@dataclass(frozen=True, slots=True)
+class _ParentManifestRow:
+    parent_id: JobId
+    step_key: str
+    map_index: int | None
+    status: JobStatus
+    result_size_bytes: int | None
+    result_missing: bool
+
+
+@dataclass(frozen=True, slots=True)
+class _RawStepIO:
+    summary: StepSummary
+    workflow: str | None
+    input: object | None
+    result: object | None
+    capture: dict[str, object] | None
+    capture_attempt: int | None
+    capture_status: str | None
+    capture_suppressed: bool
+    capture_pruned: bool
+    upstream: tuple[ResolvedInput, ...]
+
+
+def _validate_timeout(timeout: object, *, what: str) -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise TypeError(f"{what} must be a positive finite number, got {type(timeout).__name__}")
+    value = float(timeout)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{what} must be a positive finite number, got {timeout!r}")
+    return value
+
+
+def _statement_timeout_ms(timeout: float) -> int:
+    return min(max(1, int(timeout * 1000)), 2_147_483_647)
+
+
+def _coerce_job_id(value: object, *, what: str = "job_id") -> JobId:
+    if isinstance(value, UUID):
+        return JobId(value)
+    if isinstance(value, str):
+        canonical = canonical_job_id(value)
+        if canonical is None:
+            raise ValueError(f"{what} must be a canonical UUID string, got {value!r}")
+        return canonical
+    raise TypeError(f"{what} must be a UUID or canonical UUID string, got {type(value).__name__}")
+
+
+def _row_job_id(value: object) -> JobId:
+    if isinstance(value, UUID):
+        return JobId(value)
+    return JobId(UUID(str(value)))
+
+
+def _validate_limit(limit: object, *, what: str = "limit") -> int:
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise TypeError(f"{what} must be an int, got {type(limit).__name__}")
+    if limit <= 0:
+        raise ValueError(f"{what} must be positive, got {limit}")
+    return limit
+
+
+def _validate_batch_size(batch_size: object) -> int:
+    if isinstance(batch_size, bool) or not isinstance(batch_size, int):
+        raise TypeError(f"batch_size must be an int, got {type(batch_size).__name__}")
+    if batch_size <= 0:
+        raise ValueError(f"batch_size must be positive, got {batch_size}")
+    return batch_size
+
+
+def _validate_non_negative_optional(value: object, *, what: str) -> int | None:
+    if value is None:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{what} must be an int or None, got {type(value).__name__}")
+    if value < 0:
+        raise ValueError(f"{what} must be non-negative, got {value}")
+    return value
+
+
+def _validate_non_negative_int(value: object, *, what: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise TypeError(f"{what} must be an int, got {type(value).__name__}")
+    if value < 0:
+        raise ValueError(f"{what} must be non-negative, got {value}")
+    return value
+
+
+def _validate_filter_text(value: object, *, what: str) -> str | None:
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise TypeError(f"{what} must be a str or None, got {type(value).__name__}")
+    if not value:
+        raise ValueError(f"{what} must be non-empty")
+    if "\x00" in value:
+        raise ValueError(f"{what} must not contain NUL bytes")
+    return value
+
+
+def _validate_budget(budget: object) -> WalkBudget:
+    if not isinstance(budget, WalkBudget):
+        raise TypeError(f"budget must be a WalkBudget, got {type(budget).__name__}")
+    return budget
+
+
+def _optional_int(value: object) -> int | None:
+    if value is None:
+        return None
+    return int(cast("int", value))
+
+
+def _optional_str(value: object) -> str | None:
+    if value is None:
+        return None
+    return str(value)
+
+
+def _json_object(raw: object) -> dict[str, object] | None:
+    if isinstance(raw, dict):
+        return cast("dict[str, object]", raw)
+    if isinstance(raw, str):
+        try:
+            decoded: object = _json_loads(raw)
+        except ValueError:
+            return None
+        return cast("dict[str, object]", decoded) if isinstance(decoded, dict) else None
+    return None
+
+
+def _decode_result_value(raw: object, *, node_id: JobId, step_key: str) -> object:
+    if raw is None:
+        return None
+    try:
+        return decode_result(raw, node_id=node_id, step_key=step_key)
+    except WorkflowResultDetailUnavailableError:
+        # The review surface still shows a malformed/non-envelope result rather
+        # than refusing the whole row; the engine's decode contract is pinned in
+        # its own seam and this fallback only unwraps a non-dict json scalar/list.
+        return cast("object", _json_loads(raw) if isinstance(raw, str) else raw)
+
+
+def _fetch_limit(limit: int) -> int:
+    return min(limit + 1, _INT64_MAX)
+
+
+def _parse_job_cursor(cursor: object) -> JobId | None:
+    if cursor is None:
+        return None
+    if isinstance(cursor, UUID):
+        return JobId(cursor)
+    if isinstance(cursor, str):
+        parsed = canonical_job_id(cursor)
+        if parsed is None:
+            raise ValueError(f"cursor must be a canonical job id string, got {cursor!r}")
+        return parsed
+    raise TypeError(f"cursor must be a UUID, str, or None, got {type(cursor).__name__}")
+
+
+def _parse_decision_cursor(cursor: object) -> tuple[datetime, int] | None:
+    if cursor is None:
+        return None
+    if not isinstance(cursor, str):
+        raise TypeError(f"cursor must be a str or None, got {type(cursor).__name__}")
+    occurred_text, separator, event_text = cursor.rpartition("|")
+    if not separator or not event_text.isascii() or not event_text.isdigit():
+        raise ValueError(f"cursor must be a canonical decision cursor, got {cursor!r}")
+    event_id = int(event_text)
+    if event_id > _INT64_MAX:
+        raise ValueError(f"cursor event id must fit in a PostgreSQL bigint, got {cursor!r}")
+    try:
+        occurred_at = datetime.fromisoformat(occurred_text)
+    except ValueError as exc:
+        raise ValueError(f"cursor must be a canonical decision cursor, got {cursor!r}") from exc
+    if occurred_at.tzinfo is None or occurred_at.utcoffset() is None:
+        raise ValueError(f"cursor timestamp must be timezone-aware, got {cursor!r}")
+    return occurred_at, event_id
+
+
+def _parse_trace_cursor(cursor: object) -> tuple[datetime, str] | None:
+    if cursor is None:
+        return None
+    if not isinstance(cursor, str):
+        raise TypeError(f"cursor must be a str or None, got {type(cursor).__name__}")
+    occurred_text, separator, sort_key = cursor.rpartition("|")
+    if not separator or not sort_key:
+        raise ValueError(f"cursor must be a canonical trace cursor, got {cursor!r}")
+    try:
+        occurred_at = datetime.fromisoformat(occurred_text)
+    except ValueError as exc:
+        raise ValueError(f"cursor must be a canonical trace cursor, got {cursor!r}") from exc
+    if occurred_at.tzinfo is None or occurred_at.utcoffset() is None:
+        raise ValueError(f"cursor timestamp must be timezone-aware, got {cursor!r}")
+    return occurred_at, sort_key
+
+
+def _run_summary_from_record(rec: asyncpg.Record) -> RunSummary:
+    return RunSummary(
+        run_id=JobId(rec["id"]),
+        workflow=_optional_str(rec["workflow"]),
+        actor=str(rec["actor"]),
+        queue=str(rec["queue"]),
+        root_status=cast("JobStatus", rec["status"]),
+        created_at=rec["created_at"],
+        started_at=rec["started_at"],
+        finished_at=rec["finished_at"],
+        cancel_requested_at=rec["cancel_requested_at"],
+        parent_flow_id=canonical_job_id(rec["parent_flow_id_text"]),
+    )
+
+
+def _hold_summary_from_record(rec: asyncpg.Record) -> HoldSummary:
+    return HoldSummary(
+        hold_id=JobId(rec["id"]),
+        node_key=str(rec["node_key"]),
+        signal_name=str(rec["signal_name"]),
+        hold_epoch=int(rec["hold_epoch"]),
+        map_index=_optional_int(rec["map_index"]),
+        status=str(rec["status"]),
+        created_at=rec["created_at"],
+        expires_at=rec["expires_at"],
+        resolved_at=rec["resolved_at"],
+    )
+
+
+def _step_summary_from_record(rec: asyncpg.Record) -> StepSummary:
+    return StepSummary(
+        job_id=JobId(rec["id"]),
+        step_key=str(rec["step_key"]),
+        status=cast("JobStatus", rec["status"]),
+        map_index=_optional_int(rec["map_index"]),
+        parent_id=None if rec["parent_id"] is None else _row_job_id(rec["parent_id"]),
+        attempt=int(rec["attempt"] or 0),
+        max_attempts=int(rec["max_attempts"] or 1),
+        created_at=rec["created_at"],
+        started_at=rec["started_at"],
+        finished_at=rec["finished_at"],
+        error_class=_optional_str(rec["error_class"]),
+        error_message=_optional_str(rec["error_message"]),
+        blocking_reason=_optional_str(rec["blocking_reason"]),
+        wf_route=_json_object(rec["wf_route"]),
+        wf_skip=_json_object(rec["wf_skip"]),
+        wf_exit=_json_object(rec["wf_exit"]),
+        wf_loop_outcome=_json_object(rec["wf_loop_outcome"]),
+        wf_cache_hit=_json_object(rec["wf_cache_hit"]),
+        wf_collect_truncated=_json_object(rec["wf_collect_truncated"]),
+        wf_result_hash=_json_object(rec["wf_result_hash"]),
+        result_size_bytes=_optional_int(rec["result_size_bytes"]),
+        has_result=bool(rec["has_result"]),
+    )
+
+
+def _parent_manifest_row_from_record(rec: asyncpg.Record) -> _ParentManifestRow:
+    return _ParentManifestRow(
+        parent_id=JobId(rec["id"]),
+        step_key=str(rec["step_key"]),
+        map_index=_optional_int(rec["map_index"]),
+        status=cast("JobStatus", rec["status"]),
+        result_size_bytes=_optional_int(rec["result_size_bytes"]),
+        result_missing=bool(rec["result_missing"]),
+    )
+
+
+def _trace_event_from_record(rec: asyncpg.Record) -> TraceEvent:
+    kind = str(rec["kind"])
+    occurred_at: datetime = rec["occurred_at"]
+    job_id = JobId(rec["job_id"])
+    step_key = _optional_str(rec["step_key"])
+    map_index = _optional_int(rec["map_index"])
+    status = cast("JobStatus | None", rec["status"])
+    if kind == "decision":
+        event_id = int(rec["decision_event_id"])
+        detail = jsonb_to_dict(rec["detail"], column="job_events.detail") or {}
+        record = DecisionRecord.from_event(
+            EventRow(
+                event_id=event_id,
+                job_id=job_id,
+                occurred_at=occurred_at,
+                kind=EVENT_KIND_DECISION,
+                detail=detail,
+            )
+        )
+        return TraceEvent(
+            occurred_at=occurred_at,
+            kind="decision",
+            job_id=job_id,
+            step_key=step_key,
+            map_index=map_index,
+            status=status,
+            decision=record,
+        )
+    return TraceEvent(
+        occurred_at=occurred_at,
+        kind=cast("TraceKind", kind),
+        job_id=job_id,
+        step_key=step_key,
+        map_index=map_index,
+        status=status,
+    )
+
+
+def _plan_parent_hydration(
+    manifest: Sequence[_ParentManifestRow],
+    *,
+    max_parents: int | None,
+    max_parent_bytes: int | None,
+    max_total_bytes: int | None,
+) -> tuple[list[tuple[_ParentManifestRow, OmittedReason | None]], list[_ParentManifestRow]]:
+    """Choose which manifest parents hydrate inline and name the rest honestly."""
+    plan: list[tuple[_ParentManifestRow, OmittedReason | None]] = []
+    selected: list[_ParentManifestRow] = []
+    hydrated = 0
+    used_bytes = 0
+    for row in manifest:
+        if row.status != "succeeded":
+            plan.append((row, "not_succeeded"))
+            continue
+        if row.result_missing:
+            plan.append((row, "result_expired"))
+            continue
+        if max_parents is not None and hydrated >= max_parents:
+            plan.append((row, "parent_limit"))
+            continue
+        size = row.result_size_bytes or 0
+        if max_parent_bytes is not None and size > max_parent_bytes:
+            plan.append((row, "budget_exceeded"))
+            continue
+        if max_total_bytes is not None and used_bytes + size > max_total_bytes:
+            plan.append((row, "budget_exceeded"))
+            continue
+        plan.append((row, None))
+        selected.append(row)
+        hydrated += 1
+        used_bytes += size
+    return plan, selected
+
+
+def _manifest_omission_reason(row: _ParentManifestRow) -> OmittedReason | None:
+    if row.status != "succeeded":
+        return "not_succeeded"
+    if row.result_missing:
+        return "result_expired"
+    return None
+
+
+class RunReviewer:
+    """Read workflow run summaries, traces, decisions, and resolved step I/O.
+
+    Construct with a PostgreSQL pool and schema (the same positional convention
+    as :class:`~taskq.workflows.api._hitl.HitlClient`). Supplying
+    ``workflow_app`` enables the workflow's declared ``redact=`` hook on the
+    presentation views; omitting it keeps the built-in redaction chain only.
+    """
+
+    def __init__(
+        self,
+        pool: CheckoutPool,
+        schema: str,
+        *,
+        workflow_app: WorkflowApp | None = None,
+        acquire_timeout: float | None = None,
+    ) -> None:
+        require_schema(schema)
+        self._pool = pool
+        self._schema = schema
+        self._sql: ReviewSql = review_sql(schema)
+        self._workflow_app = workflow_app
+        self._acquire_timeout = _validate_timeout(
+            _DEFAULT_ACQUIRE_TIMEOUT_S if acquire_timeout is None else acquire_timeout,
+            what="acquire_timeout",
+        )
+        self._statement_timeout_ms = _statement_timeout_ms(DEFAULT_STATEMENT_TIMEOUT_S)
+        self._redact_hooks: dict[str, Callable[[str], str]] = {}
+
+    @asynccontextmanager
+    async def _read_session(self) -> AsyncGenerator[asyncpg.pool.PoolConnectionProxy]:
+        checkout = _bounded_checkout(
+            cast("asyncpg.Pool", self._pool),
+            "run_reviewer",
+            acquire_timeout=self._acquire_timeout,
+        )
+        async with (
+            checkout as conn,
+            conn.transaction(isolation="repeatable_read", readonly=True),
+        ):
+            await conn.execute(
+                "SELECT set_config('statement_timeout', $1, true), "
+                "set_config('plan_cache_mode', 'force_custom_plan', true)",
+                f"{self._statement_timeout_ms}ms",
+            )
+            yield conn
+
+    def _hook_for(self, workflow_name: str | None) -> Callable[[str], str] | None:
+        if self._workflow_app is None or not workflow_name:
+            return None
+        cached = self._redact_hooks.get(workflow_name)
+        if cached is not None:
+            return cached
+        app = self._workflow_app
+        if not app.has(workflow_name):
+            return None
+        compiled = app.get(workflow_name)
+        hook = getattr(compiled, "redact", None)
+        if not callable(hook):
+            return None
+        typed_hook = cast("Callable[[str], str]", hook)
+        self._redact_hooks[workflow_name] = typed_hook
+        return typed_hook
+
+    @staticmethod
+    def cursor_for_run(summary: RunSummary) -> str:
+        """Return the opaque keyset cursor that anchors the next run page on *summary*."""
+        return str(summary.run_id)
+
+    async def list_runs(
+        self,
+        *,
+        workflow: str | None = None,
+        status: str | None = None,
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> Page[RunSummary]:
+        """Return one creation-order keyset page of workflow runs (zero TOAST reads)."""
+        workflow_filter = _validate_filter_text(workflow, what="workflow")
+        status_filter = _validate_filter_text(status, what="status")
+        after = _parse_job_cursor(cursor)
+        page_limit = _validate_limit(limit)
+        fetch_limit = _fetch_limit(page_limit)
+        async with self._read_session() as conn:
+            if after is None:
+                rows = await conn.fetch(
+                    self._sql.runs_page, workflow_filter, status_filter, fetch_limit
+                )
+            else:
+                rows = await conn.fetch(
+                    self._sql.runs_page_after,
+                    workflow_filter,
+                    status_filter,
+                    after,
+                    fetch_limit,
+                )
+        has_more = len(rows) > page_limit
+        page_rows = rows[:page_limit]
+        items = [_run_summary_from_record(row) for row in page_rows]
+        next_cursor = self.cursor_for_run(items[-1]) if has_more and items else None
+        return Page(items=items, next_cursor=next_cursor)
+
+    async def get_run(self, run_id: JobId | UUID | str) -> RunReview | None:
+        """Return one run's summary, derived status, family links, and holds."""
+        run = _coerce_job_id(run_id, what="run_id")
+        async with self._read_session() as conn:
+            root = await conn.fetchrow(self._sql.run_root, run)
+            if root is None:
+                return None
+            node_rows = await conn.fetch(self._sql.run_nodes, run)
+            hold_rows = await conn.fetch(self._sql.run_holds, run)
+            child_rows = await conn.fetch(self._sql.run_child_flows, run)
+
+        holds = tuple(_hold_summary_from_record(row) for row in hold_rows)
+        held_keys = {(hold.node_key, hold.map_index) for hold in holds if hold.status == "held"}
+        node_views: list[NodeView] = []
+        for row in node_rows:
+            step_key = str(row["step_key"])
+            map_index = _optional_int(row["map_index"])
+            node_views.append(
+                NodeView(
+                    status=str(row["status"]),
+                    deps_pending=int(row["deps_pending"] or 0),
+                    blocking_reason=_optional_str(row["blocking_reason"]),
+                    held=(step_key, map_index) in held_keys,
+                    absorbed=bool(row["absorbed"]),
+                )
+            )
+        derived = derive_workflow_status(tuple(node_views))
+        status_counts = Counter(str(row["status"]) for row in node_rows)
+        child_flow_ids = tuple(_row_job_id(row["cid"]) for row in child_rows)
+        return RunReview(
+            run_id=JobId(root["id"]),
+            workflow=_optional_str(root["workflow"]),
+            actor=str(root["actor"]),
+            queue=str(root["queue"]),
+            root_status=cast("JobStatus", root["status"]),
+            derived_status=derived,
+            created_at=root["created_at"],
+            started_at=root["started_at"],
+            finished_at=root["finished_at"],
+            cancel_requested_at=root["cancel_requested_at"],
+            error_class=_optional_str(root["error_class"]),
+            error_message=_optional_str(root["error_message"]),
+            parent_flow_id=canonical_job_id(root["parent_flow_id_text"]),
+            parent_node_id=canonical_job_id(root["parent_node_id_text"]),
+            parent_step_key=_optional_str(root["parent_step_key"]),
+            child_flow_ids=child_flow_ids,
+            step_count=len(node_rows),
+            steps_by_status=dict(sorted(status_counts.items())),
+            holds=holds,
+        )
+
+    async def list_steps(
+        self,
+        run_id: JobId | UUID | str,
+        *,
+        cursor: str | UUID | None = None,
+        limit: int = 200,
+    ) -> Page[StepSummary]:
+        """Return one creation-order keyset page of step summaries (zero TOAST reads)."""
+        run = _coerce_job_id(run_id, what="run_id")
+        after = _parse_job_cursor(cursor)
+        page_limit = _validate_limit(limit)
+        fetch_limit = _fetch_limit(page_limit)
+        async with self._read_session() as conn:
+            if after is None:
+                rows = await conn.fetch(self._sql.steps_page, run, fetch_limit)
+            else:
+                rows = await conn.fetch(self._sql.steps_page_after, run, after, fetch_limit)
+        has_more = len(rows) > page_limit
+        page_rows = rows[:page_limit]
+        items = [_step_summary_from_record(row) for row in page_rows]
+        next_cursor = str(items[-1].job_id) if has_more and items else None
+        return Page(items=items, next_cursor=next_cursor)
+
+    async def get_trace(
+        self,
+        run_id: JobId | UUID | str,
+        *,
+        cursor: str | None = None,
+        limit: int = 200,
+    ) -> Page[TraceEvent]:
+        """Return one chronological page of step lifecycle and decision events."""
+        run = _coerce_job_id(run_id, what="run_id")
+        after = _parse_trace_cursor(cursor)
+        page_limit = _validate_limit(limit)
+        fetch_limit = _fetch_limit(page_limit)
+        async with self._read_session() as conn:
+            rows = await conn.fetch(
+                self._sql.trace_page,
+                run,
+                None if after is None else after[0],
+                None if after is None else after[1],
+                fetch_limit,
+            )
+        has_more = len(rows) > page_limit
+        page_rows = rows[:page_limit]
+        items = [_trace_event_from_record(row) for row in page_rows]
+        next_cursor: str | None = None
+        if has_more and page_rows:
+            last = page_rows[-1]
+            next_cursor = f"{last['occurred_at'].isoformat()}|{last['sort_key']}"
+        return Page(items=items, next_cursor=next_cursor)
+
+    async def get_run_input(self, run_id: JobId | UUID | str) -> object:
+        """Return the run's trusted raw Python input (``None`` when absent)."""
+        run = _coerce_job_id(run_id, what="run_id")
+        async with self._read_session() as conn:
+            row = await conn.fetchrow(self._sql.root_payload, run)
+        if row is None:
+            return None
+        return decode_flow_input(row["payload"])
+
+    async def get_run_input_view(
+        self,
+        run_id: JobId | UUID | str,
+        *,
+        budget: WalkBudget = _DEFAULT_WALK_BUDGET,
+    ) -> BoundedValueView:
+        """Return the run input redacted and walk-budgeted for presentation."""
+        run = _coerce_job_id(run_id, what="run_id")
+        validated_budget = _validate_budget(budget)
+        async with self._read_session() as conn:
+            row = await conn.fetchrow(self._sql.root_payload, run)
+        if row is None:
+            raw_input: object = None
+            workflow: str | None = None
+        else:
+            raw_input = decode_flow_input(row["payload"])
+            workflow = _optional_str(row["workflow"])
+        hook = self._hook_for(workflow)
+        return bounded_value_view(raw_input, budget=validated_budget, redact=hook)
+
+    async def list_decisions(
+        self,
+        run_id: JobId | UUID | str,
+        *,
+        target: StepTarget | str | tuple[str, int] | None = None,
+        cursor: str | None = None,
+        limit: int = 100,
+    ) -> DecisionPage:
+        """Return one keyset page of durable decisions for a run, optionally step-scoped."""
+        run = _coerce_job_id(run_id, what="run_id")
+        parsed_target = None if target is None else StepTarget.parse(target)
+        after = _parse_decision_cursor(cursor)
+        page_limit = _validate_limit(limit)
+        fetch_limit = _fetch_limit(page_limit)
+        step_filter = None if parsed_target is None else parsed_target.step_key
+        map_filter = (
+            None
+            if parsed_target is None or parsed_target.map_index is None
+            else str(parsed_target.map_index)
+        )
+        iteration_filter = (
+            None
+            if parsed_target is None or parsed_target.iteration is None
+            else str(parsed_target.iteration)
+        )
+        async with self._read_session() as conn:
+            if after is None:
+                rows = await conn.fetch(
+                    self._sql.decisions_page,
+                    run,
+                    EVENT_KIND_DECISION,
+                    step_filter,
+                    map_filter,
+                    iteration_filter,
+                    fetch_limit,
+                )
+            else:
+                rows = await conn.fetch(
+                    self._sql.decisions_page_after,
+                    run,
+                    EVENT_KIND_DECISION,
+                    step_filter,
+                    map_filter,
+                    iteration_filter,
+                    after[0],
+                    after[1],
+                    fetch_limit,
+                )
+            context = await conn.fetchrow(self._sql.decisions_context, run)
+            policy = RetentionPolicyProbe()
+            if context is not None and bool(context["timescaledb_present"]):
+                policy = await probe_decision_retention_state(
+                    conn, self._schema, "job_events", "occurred_at"
+                )
+        events = tuple(
+            EventRow(
+                event_id=int(row["event_id"]),
+                job_id=JobId(row["job_id"]),
+                occurred_at=row["occurred_at"],
+                kind=EVENT_KIND_DECISION,
+                detail=jsonb_to_dict(row["detail"], column="job_events.detail") or {},
+            )
+            for row in rows
+        )
+        has_more = len(events) > page_limit
+        page_events = events[:page_limit]
+        records = [DecisionRecord.from_event(event) for event in page_events]
+        next_cursor = (
+            f"{page_events[-1].occurred_at.isoformat()}|{page_events[-1].event_id}"
+            if has_more and page_events
+            else None
+        )
+        watermark = 0 if context is None else int(context["pruned_through_id"])
+        pruned_updated_at = None if context is None else context["pruned_updated_at"]
+        job_created_at = None if context is None else context["job_created_at"]
+        possibly_pruned = decisions_possibly_pruned(
+            watermark=watermark,
+            pruned_updated_at=pruned_updated_at,
+            job_created_at=job_created_at,
+            policy_horizon=policy.horizon,
+            policy_probe_ambiguous=policy.ambiguous,
+            earliest_retained_chunk_start=policy.earliest_chunk_start,
+            decision_times=tuple(event.occurred_at for event in events),
+        )
+        return DecisionPage(
+            items=records,
+            next_cursor=next_cursor,
+            decisions_possibly_pruned=possibly_pruned,
+        )
+
+    async def get_step_io(
+        self,
+        run_id: JobId | UUID | str,
+        target: StepTarget | str | tuple[str, int],
+        *,
+        include_upstream: bool = True,
+        max_parents: int | None = None,
+        max_total_bytes: int = 64 * 1024 * 1024,
+    ) -> ResolvedStepIO | None:
+        """Return the trusted raw Python I/O and resolved upstream inputs for one step."""
+        parsed_target = StepTarget.parse(target)
+        validated_max_parents = _validate_non_negative_optional(max_parents, what="max_parents")
+        validated_max_total = _validate_non_negative_int(max_total_bytes, what="max_total_bytes")
+        raw = await self._load_target_io(
+            run_id,
+            parsed_target,
+            include_upstream=include_upstream,
+            max_parents=validated_max_parents,
+            max_parent_bytes=None,
+            max_total_bytes=validated_max_total,
+        )
+        if raw is None:
+            return None
+        summary = raw.summary
+        return ResolvedStepIO(
+            job_id=summary.job_id,
+            step_key=summary.step_key,
+            status=summary.status,
+            map_index=summary.map_index,
+            parent_id=summary.parent_id,
+            attempt=summary.attempt,
+            max_attempts=summary.max_attempts,
+            created_at=summary.created_at,
+            started_at=summary.started_at,
+            finished_at=summary.finished_at,
+            error_class=summary.error_class,
+            error_message=summary.error_message,
+            blocking_reason=summary.blocking_reason,
+            wf_route=summary.wf_route,
+            wf_skip=summary.wf_skip,
+            wf_exit=summary.wf_exit,
+            wf_loop_outcome=summary.wf_loop_outcome,
+            wf_cache_hit=summary.wf_cache_hit,
+            wf_collect_truncated=summary.wf_collect_truncated,
+            wf_result_hash=summary.wf_result_hash,
+            result_size_bytes=summary.result_size_bytes,
+            has_result=summary.has_result,
+            input=raw.input,
+            result=raw.result,
+            capture=raw.capture,
+            capture_attempt=raw.capture_attempt,
+            capture_status=raw.capture_status,
+            capture_suppressed=raw.capture_suppressed,
+            capture_pruned=raw.capture_pruned,
+            upstream=raw.upstream,
+        )
+
+    async def get_step_io_view(
+        self,
+        run_id: JobId | UUID | str,
+        target: StepTarget | str | tuple[str, int],
+        *,
+        include_upstream: bool = True,
+        max_parents: int | None = 50,
+        max_parent_bytes: int = 512 * 1024,
+        budget: WalkBudget = _DEFAULT_WALK_BUDGET,
+    ) -> StepIOView | None:
+        """Return the always-redacted, walk-budgeted presentation I/O for one step."""
+        parsed_target = StepTarget.parse(target)
+        validated_max_parents = _validate_non_negative_optional(max_parents, what="max_parents")
+        validated_max_bytes = _validate_non_negative_int(max_parent_bytes, what="max_parent_bytes")
+        validated_budget = _validate_budget(budget)
+        raw = await self._load_target_io(
+            run_id,
+            parsed_target,
+            include_upstream=include_upstream,
+            max_parents=validated_max_parents,
+            max_parent_bytes=validated_max_bytes,
+            max_total_bytes=None,
+        )
+        if raw is None:
+            return None
+        hook = self._hook_for(raw.workflow)
+
+        def _view(value: object | None) -> BoundedValueView | None:
+            if value is None:
+                return None
+            return bounded_value_view(value, budget=validated_budget, redact=hook)
+
+        upstream_views: list[UpstreamInput] = []
+        for item in raw.upstream:
+            if item.omitted_reason is not None:
+                upstream_views.append(
+                    UpstreamInput(
+                        parent_id=item.parent_id,
+                        step_key=item.step_key,
+                        status=item.status,
+                        map_index=item.map_index,
+                        result_size_bytes=item.result_size_bytes,
+                        value=None,
+                        omitted_reason=item.omitted_reason,
+                    )
+                )
+            else:
+                upstream_views.append(
+                    UpstreamInput(
+                        parent_id=item.parent_id,
+                        step_key=item.step_key,
+                        status=item.status,
+                        map_index=item.map_index,
+                        result_size_bytes=item.result_size_bytes,
+                        value=bounded_value_view(item.value, budget=validated_budget, redact=hook),
+                        omitted_reason=None,
+                    )
+                )
+        # Capture persisted after the built-in chain and workflow hook. Reapply
+        # only the built-in display chain so a non-idempotent hook runs once.
+        capture_view = (
+            None
+            if raw.capture is None
+            else bounded_value_view(raw.capture, budget=validated_budget)
+        )
+        summary = raw.summary
+        return StepIOView(
+            job_id=summary.job_id,
+            step_key=summary.step_key,
+            status=summary.status,
+            map_index=summary.map_index,
+            parent_id=summary.parent_id,
+            attempt=summary.attempt,
+            max_attempts=summary.max_attempts,
+            created_at=summary.created_at,
+            started_at=summary.started_at,
+            finished_at=summary.finished_at,
+            error_class=summary.error_class,
+            error_message=summary.error_message,
+            blocking_reason=summary.blocking_reason,
+            wf_route=summary.wf_route,
+            wf_skip=summary.wf_skip,
+            wf_exit=summary.wf_exit,
+            wf_loop_outcome=summary.wf_loop_outcome,
+            wf_cache_hit=summary.wf_cache_hit,
+            wf_collect_truncated=summary.wf_collect_truncated,
+            wf_result_hash=summary.wf_result_hash,
+            result_size_bytes=summary.result_size_bytes,
+            has_result=summary.has_result,
+            input=_view(raw.input),
+            result=_view(raw.result),
+            capture=capture_view,
+            capture_attempt=raw.capture_attempt,
+            capture_status=raw.capture_status,
+            capture_suppressed=raw.capture_suppressed,
+            capture_pruned=raw.capture_pruned,
+            upstream=tuple(upstream_views),
+        )
+
+    async def iter_step_inputs(
+        self,
+        run_id: JobId | UUID | str,
+        target: StepTarget | str | tuple[str, int],
+        *,
+        batch_size: int = _INLINE_PARENT_BATCH_SIZE,
+    ) -> AsyncIterator[ResolvedInput]:
+        """Stream every upstream parent input in bounded batches without holding a checkout.
+
+        Each hydration batch runs in its own bounded ``READ ONLY`` checkout
+        that is released before any item is yielded, so caller validation or
+        cancellation never holds a transaction or a connection.
+        """
+        run = _coerce_job_id(run_id, what="run_id")
+        parsed_target = StepTarget.parse(target)
+        size = _validate_batch_size(batch_size)
+        job_id = await self._fetch_target_job_id(run, parsed_target)
+        if job_id is None:
+            return
+        manifest = await self._fetch_parent_manifest(job_id)
+        for start in range(0, len(manifest), size):
+            chunk = manifest[start : start + size]
+            eligible_ids = [
+                row.parent_id
+                for row in chunk
+                if row.status == "succeeded" and not row.result_missing
+            ]
+            raw_values: dict[JobId, object] = {}
+            if eligible_ids:
+                raw_values = await self._fetch_parent_values(eligible_ids)
+            decoded: dict[JobId, object] = {}
+            for row in chunk:
+                if row.parent_id in raw_values:
+                    raw_value = raw_values[row.parent_id]
+                    if raw_value is not None:
+                        decoded[row.parent_id] = _decode_result_value(
+                            raw_value,
+                            node_id=row.parent_id,
+                            step_key=row.step_key,
+                        )
+            for row in chunk:
+                omission = _manifest_omission_reason(row)
+                if omission is None and row.parent_id not in decoded:
+                    omission = "result_expired"
+                yield ResolvedInput(
+                    parent_id=row.parent_id,
+                    step_key=row.step_key,
+                    status=row.status,
+                    map_index=row.map_index,
+                    result_size_bytes=row.result_size_bytes,
+                    value=None if omission is not None else decoded[row.parent_id],
+                    omitted_reason=omission,
+                )
+
+    async def _fetch_target_job_id(self, run: JobId, target: StepTarget) -> JobId | None:
+        async with self._read_session() as conn:
+            if target.map_index is None:
+                rec = await conn.fetchrow(self._sql.step_target_id_static, run, target.step_key)
+            else:
+                rec = await conn.fetchrow(
+                    self._sql.step_target_id_map, run, target.step_key, target.map_index
+                )
+        return None if rec is None else _row_job_id(rec["id"])
+
+    async def _fetch_parent_manifest(self, job_id: JobId) -> tuple[_ParentManifestRow, ...]:
+        async with self._read_session() as conn:
+            rows = await conn.fetch(self._sql.parent_manifest, job_id)
+        return tuple(_parent_manifest_row_from_record(row) for row in rows)
+
+    async def _fetch_parent_values(self, ids: Sequence[JobId]) -> dict[JobId, object]:
+        async with self._read_session() as conn:
+            rows = await conn.fetch(self._sql.hydrate_parents, list(ids))
+        return {JobId(row["id"]): row["result"] for row in rows}
+
+    async def _load_target_io(
+        self,
+        run_id: JobId | UUID | str,
+        target: StepTarget,
+        *,
+        include_upstream: bool,
+        max_parents: int | None,
+        max_parent_bytes: int | None,
+        max_total_bytes: int | None,
+    ) -> _RawStepIO | None:
+        run = _coerce_job_id(run_id, what="run_id")
+        async with self._read_session() as conn:
+            if target.map_index is None:
+                rec = await conn.fetchrow(self._sql.step_target_static, run, target.step_key)
+            else:
+                rec = await conn.fetchrow(
+                    self._sql.step_target_map, run, target.step_key, target.map_index
+                )
+            if rec is None:
+                return None
+            job_id = _row_job_id(rec["id"])
+            workflow = _optional_str(rec["workflow"])
+            summary = _step_summary_from_record(rec)
+            target_result = rec["result"]
+            capture: dict[str, object] | None = None
+            capture_attempt: int | None = None
+            capture_status: str | None = None
+            capture_pruned = False
+            if target.iteration is not None:
+                iteration_key = f"{target.step_key}.iter{target.iteration}"
+                iteration_row = await conn.fetchrow(
+                    self._sql.iteration_ledger, job_id, iteration_key
+                )
+                if iteration_row is None:
+                    return None
+                target_result = iteration_row["result"]
+                capture = _json_object(iteration_row["capture"])
+                if capture is not None:
+                    capture_attempt = int(iteration_row["attempt"])
+                    capture_status = str(iteration_row["status"])
+                summary = replace(
+                    summary,
+                    has_result=target_result is not None,
+                )
+            else:
+                capture_row = await conn.fetchrow(
+                    self._sql.ledger_after_terminal_capture_failed, job_id
+                )
+                if capture_row is None:
+                    capture_row = await conn.fetchrow(
+                        self._sql.ledger_after_terminal_capture, job_id
+                    )
+                if capture_row is not None:
+                    capture = _json_object(capture_row["capture"])
+                    if capture is not None:
+                        capture_attempt = int(capture_row["attempt"])
+                        capture_status = str(capture_row["status"])
+                if capture is None and summary.status == "failed" and summary.attempt > 0:
+                    context = await conn.fetchrow(self._sql.capture_pruned_context, job_id, run)
+                    has_ledger = bool(context["has_ledger"]) if context is not None else False
+                    root_status = (
+                        _optional_str(context["root_status"]) if context is not None else None
+                    )
+                    capture_pruned = (
+                        not has_ledger
+                        and root_status is not None
+                        and root_status in TERMINAL_STATUSES
+                    )
+            capture_suppressed = (
+                summary.status == "failed" and capture is None and not capture_pruned
+            )
+            payload_doc = _json_object(rec["payload"])
+            raw_input: object | None = None
+            if payload_doc is not None:
+                wired = {
+                    key: value for key, value in payload_doc.items() if key in _INPUT_PAYLOAD_KEYS
+                }
+                if wired:
+                    raw_input = wired
+            raw_result = (
+                None
+                if target_result is None
+                else _decode_result_value(target_result, node_id=job_id, step_key=target.step_key)
+            )
+            upstream: tuple[ResolvedInput, ...] = ()
+            if include_upstream:
+                manifest_rows = await conn.fetch(self._sql.parent_manifest, job_id)
+                manifest = tuple(_parent_manifest_row_from_record(row) for row in manifest_rows)
+                plan, selected = _plan_parent_hydration(
+                    manifest,
+                    max_parents=max_parents,
+                    max_parent_bytes=max_parent_bytes,
+                    max_total_bytes=max_total_bytes,
+                )
+                selected_ids = [row.parent_id for row in selected]
+                raw_by_id: dict[JobId, object] = {}
+                for start in range(0, len(selected_ids), _INLINE_PARENT_BATCH_SIZE):
+                    batch = selected_ids[start : start + _INLINE_PARENT_BATCH_SIZE]
+                    rows = await conn.fetch(self._sql.hydrate_parents, batch)
+                    for row in rows:
+                        raw_by_id[JobId(row["id"])] = row["result"]
+                resolved: list[ResolvedInput] = []
+                for row, reason in plan:
+                    if reason is not None:
+                        resolved.append(
+                            ResolvedInput(
+                                parent_id=row.parent_id,
+                                step_key=row.step_key,
+                                status=row.status,
+                                map_index=row.map_index,
+                                result_size_bytes=row.result_size_bytes,
+                                value=None,
+                                omitted_reason=reason,
+                            )
+                        )
+                        continue
+                    raw_parent = raw_by_id.get(row.parent_id)
+                    if raw_parent is None:
+                        resolved.append(
+                            ResolvedInput(
+                                parent_id=row.parent_id,
+                                step_key=row.step_key,
+                                status=row.status,
+                                map_index=row.map_index,
+                                result_size_bytes=row.result_size_bytes,
+                                value=None,
+                                omitted_reason="result_expired",
+                            )
+                        )
+                        continue
+                    resolved.append(
+                        ResolvedInput(
+                            parent_id=row.parent_id,
+                            step_key=row.step_key,
+                            status=row.status,
+                            map_index=row.map_index,
+                            result_size_bytes=row.result_size_bytes,
+                            value=_decode_result_value(
+                                raw_parent,
+                                node_id=row.parent_id,
+                                step_key=row.step_key,
+                            ),
+                            omitted_reason=None,
+                        )
+                    )
+                upstream = tuple(resolved)
+        return _RawStepIO(
+            summary=summary,
+            workflow=workflow,
+            input=raw_input,
+            result=raw_result,
+            capture=capture,
+            capture_attempt=capture_attempt,
+            capture_status=capture_status,
+            capture_suppressed=capture_suppressed,
+            capture_pruned=capture_pruned,
+            upstream=upstream,
+        )

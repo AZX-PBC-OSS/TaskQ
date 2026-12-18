@@ -1265,13 +1265,13 @@ WITH receipt_children AS (
     SELECT DISTINCT (e.val)::uuid AS cid
     FROM {schema}.jobs j
     CROSS JOIN LATERAL jsonb_array_elements_text(j.metadata->'child_flows') AS e(val)
-    WHERE (j.metadata->>'flow_id')::uuid = $1
+    WHERE j.metadata @> jsonb_build_object('flow_id', $1::uuid)
       AND j.metadata ? 'child_flows'
 ), row_children AS (
     SELECT (metadata->>'flow_id')::uuid AS cid
     FROM {schema}.jobs
     WHERE step_key = '__flow__'
-      AND (metadata->>'parent_flow_id')::uuid = $1
+      AND metadata @> jsonb_build_object('parent_flow_id', $1::uuid)
       AND metadata ? 'flow_id'
 )
 SELECT DISTINCT cid FROM (

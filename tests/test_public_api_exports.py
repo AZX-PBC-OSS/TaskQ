@@ -1123,6 +1123,56 @@ def test_wf_aggregate_read_surfaces_are_public_on_workflows_only() -> None:
     assert workflows_mod.read_map_aggregate is progress_read_mod.read_map_aggregate
 
 
+def test_wf_review_surfaces_are_public_on_workflows_only() -> None:
+    """``RunReviewer`` and its target/result/view carriers are public on
+    ``taskq.workflows`` (the surface the HTTP and Admin layers consume),
+    and stay off the top-level package so ``import taskq`` remains free of
+    ``taskq.workflows``."""
+    import taskq.workflows as workflows_mod
+    import taskq.workflows.review as review_mod
+    import taskq.workflows.targets as targets_mod
+
+    review_exports = (
+        "HoldSummary",
+        "OmittedReason",
+        "ResolvedInput",
+        "ResolvedStepIO",
+        "RunReview",
+        "RunReviewer",
+        "RunSummary",
+        "StepIOView",
+        "StepSummary",
+        "TraceEvent",
+        "TraceKind",
+        "UpstreamInput",
+    )
+    for name in (*review_exports, "StepTarget"):
+        assert name in workflows_mod.__all__, f"taskq.workflows.{name} missing from __all__"
+        assert not hasattr(taskq, name), f"taskq.{name} must stay workflows-scoped"
+        assert name not in taskq.__all__
+    for name in review_exports:
+        assert getattr(workflows_mod, name) is getattr(review_mod, name)
+        assert not name.startswith("_")
+    assert workflows_mod.StepTarget is targets_mod.StepTarget
+
+    for handler in (
+        "list_runs",
+        "get_run",
+        "list_steps",
+        "get_trace",
+        "get_run_input",
+        "get_run_input_view",
+        "get_step_io",
+        "iter_step_inputs",
+        "get_step_io_view",
+        "list_decisions",
+        "cursor_for_run",
+    ):
+        assert callable(getattr(workflows_mod.RunReviewer, handler)), handler
+    assert dataclasses.is_dataclass(workflows_mod.StepTarget)
+    assert hasattr(workflows_mod.StepTarget, "__slots__")
+
+
 def test_migration_start_callback_error_is_public_on_the_migrate_module_only() -> None:
     """The ``on_migration_start`` failure type is part of the public
     ``taskq.migrate`` surface, matching every sibling migrate exception, and is
