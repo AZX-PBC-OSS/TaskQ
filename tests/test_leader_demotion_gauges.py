@@ -43,11 +43,13 @@ import taskq.obs._otel as otel_mod
 from taskq._ids import new_uuid
 from taskq.backend._protocol import Backend
 from taskq.backend.clock import SystemClock
+from taskq.testing.assertions import wait_for
 from taskq.testing.otel import collect_metrics, setup_meter
 from taskq.worker._watchdog import LoopLiveness
 from taskq.worker.deps import LeaderFlag
 from taskq.worker.leader import MaintenanceLeader
 from tests._leader_stub_deps import stub_deps
+from tests.test_leader import FakeConn
 
 _LEADER_ONLY_GAUGES: tuple[str, ...] = (
     "taskq.queue.depth",
@@ -1163,38 +1165,6 @@ async def test_partition_sampler_multi_batch_final_checkout_demotion_fence(
     assert actual == expected_values
 
 
-class _RotationConn:
-    def __init__(self, *, lock_result: bool = True) -> None:
-        self.lock_result = lock_result
-        self.closed = False
-        self.terminated = False
-        self.closed_event = asyncio.Event()
-        self.fetchval_calls: list[tuple[str, tuple[object, ...]]] = []
-
-    async def fetchval(self, sql: str, *args: object) -> object:
-        self.fetchval_calls.append((sql, args))
-        if "pg_try_advisory_lock" in sql:
-            return self.lock_result
-        return 1
-
-    def get_server_version(self) -> object:
-        import asyncpg
-
-        return asyncpg.types.ServerVersion(18, 0, 6, "final", 0)
-
-    async def close(self) -> None:
-        self.closed = True
-        self.closed_event.set()
-
-    def terminate(self) -> None:
-        self.terminated = True
-        self.closed = True
-        self.closed_event.set()
-
-    def is_closed(self) -> bool:
-        return self.closed
-
-
 async def test_in_place_reload_preserves_leader_sampled_gauges_and_leadership(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1211,10 +1181,10 @@ async def test_in_place_reload_preserves_leader_sampled_gauges_and_leadership(
     obs_mod.update_disabled_schedules_count(3)
     obs_mod.update_wf_progress_cache({("demo_wf", "blocked"): 1})
 
-    old_leader = _RotationConn()
-    old_monitor = _RotationConn()
-    old_cron = _RotationConn()
-    replacements = [_RotationConn(), _RotationConn(), _RotationConn()]
+    old_leader = FakeConn(fetchval_result=True)
+    old_monitor = FakeConn()
+    old_cron = FakeConn()
+    replacements = [FakeConn(fetchval_result=True), FakeConn(), FakeConn()]
     index = 0
 
     async def factory() -> object:
@@ -1250,12 +1220,13 @@ async def test_in_place_reload_preserves_leader_sampled_gauges_and_leadership(
     ] == [30.0]
     assert [p.value for p in _points(reader, "taskq.cron.disabled_schedules")] == [3]
     assert [p.value for p in _points(reader, "taskq.wf_progress_nodes_total")] == [1]
-    await asyncio.gather(old_monitor.closed_event.wait(), old_cron.closed_event.wait())
+    await wait_for(old_monitor.closed_event, description="old monitor conn drained")
+    await wait_for(old_cron.closed_event, description="old cron conn drained")
 
 
 def _leader_with_factory(
     is_leader: LeaderFlag,
-    old_leader: _RotationConn,
+    old_leader: FakeConn,
     factory: object,
 ) -> MaintenanceLeader:
     deps = stub_deps(

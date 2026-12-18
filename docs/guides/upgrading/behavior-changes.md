@@ -26,10 +26,11 @@ maintenance leader now registers a reload hook that rotates `leader_conn`,
   re-election cycle.
 - **Changed log signature and resource labels:** healthy reloads no longer emit
   `WARNING leader-conn-died` or `WARNING leadership-lost` for the leader
-  connection. The `INFO credentials-reloaded` summary now includes
-  `"leader_conn"`, `"leader_monitor_conn"`, and `"cron_conn"` in `resources`
-  (and reports per-slot failures individually in `failed` while leaving the
-  remaining connections and leadership active).
+  connection. For active open slots on a leading worker, the
+  `INFO credentials-reloaded` summary includes `"leader_conn"`,
+  `"leader_monitor_conn"`, and `"cron_conn"` in `resources` (omitting slots
+  that are absent or skipped, and reporting per-slot failures individually in
+  `failed` while leaving the remaining connections and leadership active).
 - **Best-effort advisory-lock PID handoff:** after the retired `leader_conn`
   drains and closes, the leader makes a bounded best-effort attempt to
   reacquire the courtesy `pg_try_advisory_lock` on the replacement `leader_conn`

@@ -733,7 +733,8 @@ class WorkerDeps:
     Connection opens and rotations build and probe outside this lock (using a
     staged lease slot) and hold it only for synchronous state inspection,
     publication and lease promotion so a slow credential provider or probe
-    cannot stall emergency demotion or teardown.
+    cannot stall emergency demotion or teardown. Emergency demotion and cron
+    cancellation also perform bounded connection closes under this lock.
     """
     drain_failures: int = 0
     """Count of jobs that reached a non-success terminal state during

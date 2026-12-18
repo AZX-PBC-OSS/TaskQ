@@ -1050,8 +1050,7 @@ class MaintenanceLeader:
             except TimeoutError as exc:
                 if conn is not None:
                     conn.terminate()
-                expired = getattr(deadline, "expired", None)
-                if callable(expired) and expired():
+                if deadline.expired():
                     raise _FactoryCallTimeoutError(str(exc)) from exc
                 raise
             except BaseException:
@@ -2721,10 +2720,6 @@ class MaintenanceLeader:
         # renewal is what keeps this pod leading, and the window to recover a
         # transient failure is only as long as the trust left.
         await asyncio.sleep(min(1.0, remaining))
-        if not unexpected and self._conn_or_generation_changed(
-            expected_conn, expected_demotion_count
-        ):
-            return False
         return False
 
     async def _watchdog_loop(self, shutdown: asyncio.Event) -> None:

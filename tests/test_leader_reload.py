@@ -11,7 +11,7 @@ import contextlib
 from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock
 
 import asyncpg
@@ -1880,3 +1880,93 @@ async def test_in_place_reload_cancellation_during_probe_terminates_new_conn(
     assert new_leader.terminated or new_leader.is_closed()
     assert deps.leader_conn is old_leader
     assert not old_leader.is_closed()
+
+
+async def test_in_place_reload_cancellation_while_waiting_for_publish_lock_terminates_conn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling a reload parked on a contended publish lock must terminate
+    the built replacement connection, roll back its staged lease, and keep the
+    live connection and its active lease intact."""
+
+    class _ContentionTrackingLock(asyncio.Lock):
+        def __init__(self) -> None:
+            super().__init__()
+            self.waiter_parked = asyncio.Event()
+
+        async def acquire(self) -> Literal[True]:
+            if self.locked():
+                self.waiter_parked.set()
+            return await super().acquire()
+
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
+    deps.owns_leader_conn = True
+    lock = _ContentionTrackingLock()
+    deps.leader_conn_lock = lock
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    deps.leader_conn_factory = make_dedicated_conn_factory(
+        "postgresql://u:p@h:5432/db", provider, reload_schedule=schedule
+    )
+
+    old_leader = FakeConn(fetchval_result=True)
+    new_leader = FakeConn(fetchval_result=True)
+    connect_started = asyncio.Event()
+    allow_connect = asyncio.Event()
+    connect_calls = 0
+
+    async def fake_connect(**_kwargs: object) -> FakeConn:
+        nonlocal connect_calls
+        connect_calls += 1
+        if connect_calls == 1:
+            return old_leader
+        connect_started.set()
+        await allow_connect.wait()
+        return new_leader
+
+    monkeypatch.setattr(asyncpg, "connect", fake_connect)
+    deps.leader_conn = None
+    deps.leader_conn = await leader._open_leader_conn()  # pyright: ignore[reportPrivateUsage]
+    assert deps.leader_conn is old_leader
+    assert schedule.lease_duration == 120
+    assert schedule.interval == 60.0
+
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() + 60.0,
+        )
+    )
+    provider.lease_duration = 60
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+    reload_task = asyncio.create_task(hook(drain_timeout=0.5, factory_timeout=5.0))
+    try:
+        await wait_for(connect_started, description="replacement connect entered")
+        async with lock:
+            allow_connect.set()
+            await wait_for(
+                lock.waiter_parked,
+                description="reload task parked on contended leader_conn_lock",
+            )
+            assert not reload_task.done()
+            assert schedule.lease_duration == 60
+            assert not new_leader.is_closed()
+            assert not new_leader.terminated
+            reload_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reload_task
+    finally:
+        allow_connect.set()
+        if not reload_task.done():
+            reload_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await reload_task
+
+    assert new_leader.terminated
+    assert new_leader.is_closed()
+    assert deps.leader_conn is old_leader
+    assert not old_leader.is_closed()
+    assert deps.is_leader.is_set()
+    assert schedule.lease_duration == 120
+    assert schedule.interval == 60.0

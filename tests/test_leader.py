@@ -4179,14 +4179,21 @@ async def test_an_open_timeout_after_driver_success_closes_the_replacement(
         leader._cron_conn = stale_conn  # type: ignore[assignment]  # Why: the real factory returns this module's asyncpg connection double.
     assert schedule.interval == 60.0
 
-    @asynccontextmanager
-    async def expired_timeout(_seconds: float) -> AsyncGenerator[None]:
-        try:
-            yield
-        finally:
+    class _ExpiredTimeout:
+        def __init__(self, _seconds: float) -> None:
+            self._expired = False
+
+        def expired(self) -> bool:
+            return self._expired
+
+        async def __aenter__(self) -> "_ExpiredTimeout":
+            return self
+
+        async def __aexit__(self, *_exc: object) -> None:
+            self._expired = True
             raise TimeoutError
 
-    patch_ns(monkeypatch, leader_mod, "asyncio", timeout=expired_timeout)
+    patch_ns(monkeypatch, leader_mod, "asyncio", timeout=_ExpiredTimeout)
     provider.lease_duration = 7200
     with pytest.raises(TimeoutError):
         if slot == "leader":
