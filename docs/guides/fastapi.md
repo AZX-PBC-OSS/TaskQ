@@ -12,6 +12,8 @@ its own reference page:
   route table.
 - [Progress and streaming](progress.md) for the progress router, SSE, and
   per-job authorization.
+- [Language-neutral enqueue](enqueue-contract.md) for the HTTP enqueue
+  router's wire contract and the packaged raw SQL contract.
 - [SSO](sso.md) for OIDC and SAML session auth.
 - [Testing](testing.md) for `InMemoryBackend`, `FakeClock`, and fixtures.
 

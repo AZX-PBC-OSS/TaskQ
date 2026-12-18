@@ -384,7 +384,7 @@ Settings for `taskq.web.enqueue.create_router`.
 | Environment Variable | Field | Type | Default | Bounds / Notes | Description |
 |---|---|---|---|---|---|
 | `TASKQ_ENQUEUE_REQUIRE_AUTH` | `enqueue_require_auth` | bool | `true` | | Fails closed when the enqueue router is mounted without an auth dependency or `TASKQ_ENQUEUE_TOKEN` outside a development environment. |
-| `TASKQ_ENQUEUE_TOKEN` | `enqueue_token` | secret | unset | non-empty printable ASCII, no spaces/tabs/control characters | Bearer token for the enqueue router when no explicit `auth_dependency` is passed. Distinct from the admin and health credentials. |
+| `TASKQ_ENQUEUE_TOKEN` | `enqueue_token` | secret | unset | empty loads as unset; otherwise printable ASCII with no spaces/tabs/control characters | Bearer token for the enqueue router when no explicit `auth_dependency` is passed. Distinct from the admin and health credentials. |
 | `TASKQ_ENQUEUE_MAX_BODY_BYTES` | `enqueue_max_body_bytes` | int | `1048576` | `64` to `104857600`, bytes | Largest HTTP enqueue request body accepted. Declared lengths above the bound fail before the body is read; chunked or understated bodies are cut off during the read. |
 
 ## OIDC and SAML SSO

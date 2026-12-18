@@ -82,6 +82,13 @@ markdown_extensions:
       line_spans: __span
       pygments_lang_class: true
   - pymdownx.inlinehilite
+  # snippets embeds the packaged SQL contracts verbatim in the enqueue-contract
+  # guide, so the published SQL can never drift from src/taskq/contracts/.
+  # check_paths makes a missing or renamed contract file fail the strict build
+  # instead of silently publishing a placeholder.
+  - pymdownx.snippets:
+      base_path: [src]
+      check_paths: true
   - pymdownx.tabbed:
       alternate_style: true
   - pymdownx.tasklist:
@@ -114,6 +121,7 @@ nav:
           - Lifecycle Events: guides/lifecycle-events.md
       - Web & Tools:
           - FastAPI Integration: guides/fastapi.md
+          - Language-Neutral Enqueue: guides/enqueue-contract.md
           - Admin UI: guides/admin-ui.md
           - Embedding & Configuring Admin UI: guides/admin-ui/configuration-and-embedding.md
           - SSO / SAML: guides/sso.md
