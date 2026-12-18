@@ -5,6 +5,18 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.1](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.5.0...v0.5.1) (2026-12-18)
+
+
+### Bug Fixes
+
+* **leader:** eliminate watchdog and leader connection close races during demotion and reload ([#1104](https://github.com/AZX-PBC-OSS/TaskQ/issues/1104)) ([857f414](https://github.com/AZX-PBC-OSS/TaskQ/commit/857f41425b9ce708f1c115165d2ecb77f605c1b0)), closes [#1097](https://github.com/AZX-PBC-OSS/TaskQ/issues/1097)
+
+
+### Performance Improvements
+
+* **admin:** avoid compiling lazily included host routers during setup and mount lookup ([#1098](https://github.com/AZX-PBC-OSS/TaskQ/issues/1098)) ([15915b4](https://github.com/AZX-PBC-OSS/TaskQ/commit/15915b4b20e9c6f9d33f81785f35704ccdbab797))
+
 ## [0.5.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.4.2...v0.5.0) (2026-12-18)
 
 
