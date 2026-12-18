@@ -682,6 +682,17 @@ class MaintenanceLeader:
             return True
         return conn is not None and self._deps.leader_conn is not conn
 
+    def _is_stale_internal_client_error(self, exc: BaseException, *, stale: bool) -> bool:
+        """Whether *exc* is expected protocol teardown on a stale slot/generation.
+
+        ``InternalClientError`` is deliberately not in ``TRANSIENT_PG_ERRORS``:
+        on a live connection it is a canary for a ``_conn_gate`` bypass and
+        must stay loud. On a slot or generation already retired, however, it
+        is the ordinary asyncpg report of a wire result arriving after close
+        began and must stay quiet.
+        """
+        return stale and isinstance(exc, asyncpg.InternalClientError)
+
     def wake_election(self) -> None:
         """Request an immediate election attempt (the resign-broadcast seam).
 
@@ -1068,7 +1079,13 @@ class MaintenanceLeader:
                 terminate_open(conn)
             raise
 
-    async def _close_leader_owned_conns(self, *, mid_run: bool = True) -> None:
+    async def _close_leader_owned_conns(
+        self,
+        *,
+        mid_run: bool = True,
+        expected_cron_conn: asyncpg.Connection | None = None,
+        expected_demotion_count: int | None = None,
+    ) -> None:
         """Demote, detach the dedicated conns, then retire them bounded.
 
         Two call contexts: mid-run demotion (watchdog/election/cron
@@ -1078,8 +1095,18 @@ class MaintenanceLeader:
         ordinary shutdown never pages as an unexpected mid-run close
         timeout. Demotion and slot/lease detachment happen atomically under
         ``leader_conn_lock``; the drain and close run outside it.
+
+        The optional fences reject a stale caller: when a reload already
+        rotated ``cron_conn`` or leadership already turned over, the call is
+        a no-op so the replacement generation stays untouched.
         """
         async with self._deps.leader_conn_lock:
+            if expected_cron_conn is not None and self._cron_conn is not expected_cron_conn:
+                return
+            if expected_demotion_count is not None and (
+                self._demotion_count() != expected_demotion_count
+            ):
+                return
             self._demote()
             detached = self._detach_leader_conns(("cron_conn", "leader_monitor_conn"))
         await self._retire_detached_conns(
@@ -1787,6 +1814,7 @@ class MaintenanceLeader:
         error: str | None = None,
         expected_conn: asyncpg.Connection | None = None,
         expected_demotion_count: int | None = None,
+        expected_monitor_conn: asyncpg.Connection | None = None,
     ) -> None:
         """Give up leadership and stop acting on it, for *reason*.
 
@@ -1801,10 +1829,11 @@ class MaintenanceLeader:
         close is certain and bounded. The next cycle rebuilds the conn and
         re-enters the election as an ordinary candidate.
 
-        ``expected_conn`` / ``expected_demotion_count`` fence a stale error
-        report synchronously before :meth:`_demote`: when a concurrent reload
-        retired the failing connection or leadership already turned over, this
-        call is a no-op so the live connection and role stay untouched.
+        ``expected_conn`` / ``expected_monitor_conn`` and
+        ``expected_demotion_count`` fence a stale error report synchronously
+        before :meth:`_demote`: when a concurrent reload retired the failing
+        connection or leadership already turned over, this call is a no-op so
+        the live connection and role stay untouched.
         """
         # A leadership loss the connection caused keeps its own kind: an
         # operator triaging a failover needs to tell "this pod's link to PG
@@ -1813,6 +1842,11 @@ class MaintenanceLeader:
         died = _LEADER_CONN_DEATH_REASONS.get(reason)
         async with self._deps.leader_conn_lock:
             if self._conn_or_generation_changed(expected_conn, expected_demotion_count):
+                return
+            if (
+                expected_monitor_conn is not None
+                and self._leader_monitor_conn is not expected_monitor_conn
+            ):
                 return
             self._demote()
             detached = self._detach_leader_conns(
@@ -2357,8 +2391,15 @@ class MaintenanceLeader:
                     # Backstop (see _transient.py): tolerated + logged a few
                     # times, then deliberately fatal; cleanup mirrors the
                     # transient path since conn state is unknown.
+                    if self._is_stale_internal_client_error(
+                        retry_exc,
+                        stale=self._conn_or_generation_changed(retry_conn, attempt_gen),
+                    ):
+                        continue
                     await self._election_attempt_failed(
-                        retry_exc, expected_demotion_count=attempt_gen
+                        retry_exc,
+                        expected_conn=retry_conn,
+                        expected_demotion_count=attempt_gen,
                     )
                     guard.unexpected(retry_exc)
                     await self._wait_next_tick(self._deps.settings.heartbeat_interval)
@@ -2391,7 +2432,16 @@ class MaintenanceLeader:
                 # Backstop (see _transient.py): tolerated + logged a few
                 # times, then deliberately fatal; cleanup mirrors the
                 # transient path since conn state is unknown.
-                await self._election_attempt_failed(exc, expected_demotion_count=attempt_gen)
+                if self._is_stale_internal_client_error(
+                    exc,
+                    stale=self._conn_or_generation_changed(active_conn, attempt_gen),
+                ):
+                    continue
+                await self._election_attempt_failed(
+                    exc,
+                    expected_conn=active_conn,
+                    expected_demotion_count=attempt_gen,
+                )
                 guard.unexpected(exc)
                 await self._wait_next_tick(self._deps.settings.heartbeat_interval)
                 continue
@@ -2417,11 +2467,26 @@ class MaintenanceLeader:
                 try:
                     assumed = await self._assume_leadership(election, attempt_started)
                 except TRANSIENT_PG_ERRORS as exc:
-                    await self._election_attempt_failed(exc, won_row=True)
+                    await self._election_attempt_failed(
+                        exc,
+                        won_row=True,
+                        expected_conn=active_conn,
+                        expected_demotion_count=attempt_gen,
+                    )
                     await self._wait_next_tick(self._deps.settings.heartbeat_interval)
                     continue
                 except Exception as exc:
-                    await self._election_attempt_failed(exc, won_row=True)
+                    if self._is_stale_internal_client_error(
+                        exc,
+                        stale=self._conn_or_generation_changed(active_conn, attempt_gen),
+                    ):
+                        continue
+                    await self._election_attempt_failed(
+                        exc,
+                        won_row=True,
+                        expected_conn=active_conn,
+                        expected_demotion_count=attempt_gen,
+                    )
                     guard.unexpected(exc)
                     await self._wait_next_tick(self._deps.settings.heartbeat_interval)
                     continue
@@ -2813,9 +2878,10 @@ class MaintenanceLeader:
         expected_demotion_count: int | None = None,
     ) -> bool:
         """Back off inside the remaining trust, or stand down once it is spent."""
-        if not unexpected and self._conn_or_generation_changed(
-            expected_conn, expected_demotion_count
-        ):
+        stale = self._conn_or_generation_changed(expected_conn, expected_demotion_count)
+        if not unexpected and stale:
+            return False
+        if self._is_stale_internal_client_error(exc, stale=stale):
             return False
         log.warning(
             "leader-lease-renew-failed",
@@ -2823,8 +2889,20 @@ class MaintenanceLeader:
             worker_id=str(self._worker_id),
             error=repr(exc),
         )
+        live_internal_client_error = unexpected and isinstance(exc, asyncpg.InternalClientError)
+        if live_internal_client_error:
+            # A live protocol desync makes this generation's conn state
+            # unknown. Retire it before a fatal guard can skip cleanup.
+            await self._step_down(
+                "renew_failed",
+                error=repr(exc),
+                expected_conn=expected_conn,
+                expected_demotion_count=expected_demotion_count,
+            )
         if unexpected:
             guard.unexpected(exc)
+        if live_internal_client_error:
+            return False
         remaining = term.trusted_until - asyncio.get_running_loop().time()
         if remaining <= 0:
             if unexpected:
@@ -2869,24 +2947,40 @@ class MaintenanceLeader:
                 gen = self._demotion_count()
                 try:
                     with self._conn_gate.hold(conn):
-                        await conn.fetchval("SELECT 1")
+                        async with asyncio.timeout(self._deps.settings.dispatcher_command_timeout):
+                            await conn.fetchval("SELECT 1")
                     guard.ok()
                 except TRANSIENT_PG_ERRORS as exc:
                     if self._leader_monitor_conn is not conn or self._demotion_count() != gen:
                         continue
                     await self._step_down(
-                        "probe_failed", error=repr(exc), expected_demotion_count=gen
+                        "probe_failed",
+                        error=repr(exc),
+                        expected_demotion_count=gen,
+                        expected_monitor_conn=conn,
                     )
                     break
                 except Exception as exc:
                     # Backstop (see _transient.py): tolerated + logged a few
                     # times, then deliberately fatal. Rotation fences only the
                     # cleanup; a permanent failure must still reach the guard.
-                    if self._leader_monitor_conn is not conn or self._demotion_count() != gen:
-                        guard.unexpected(exc)
+                    stale = self._leader_monitor_conn is not conn or self._demotion_count() != gen
+                    if self._is_stale_internal_client_error(exc, stale=stale):
                         continue
-                    await self._step_down("probe_failed", error=repr(exc))
+                    if not stale:
+                        await self._step_down(
+                            "probe_failed",
+                            error=repr(exc),
+                            expected_demotion_count=gen,
+                            expected_monitor_conn=conn,
+                        )
                     guard.unexpected(exc)
+                    if not stale:
+                        break
+                    continue
+                if not self._deps.is_leader.is_set() or self._demotion_count() != gen:
+                    # A fast re-election is a new generation, not an in-place
+                    # rotation: skip the old probe's cadence sleep for it.
                     break
                 await _sleep_interruptible(shutdown, _WATCHDOG_INTERVAL_SECS)
             # Leaving the inner loop means the gate closed: demotion (the
@@ -3346,7 +3440,10 @@ class MaintenanceLeader:
                     # reload already retired must not demote or close the
                     # replacement.
                     if self._cron_conn is conn and self._demotion_count() == gen:
-                        await self._close_leader_owned_conns()
+                        await self._close_leader_owned_conns(
+                            expected_cron_conn=conn,
+                            expected_demotion_count=gen,
+                        )
                         log.warning(
                             "cron-conn-lost",
                             kind="cron_conn_lost",
@@ -3378,18 +3475,24 @@ class MaintenanceLeader:
                 # loop's historical blanket catch), then deliberately fatal
                 # rather than retrying a real bug forever. Cleanup and log
                 # before guard.unexpected so the fatal iteration still drops
-                # the conn and the cron-specific log survives. Only the
-                # close is fenced on the rotation generation - permanent
-                # failures are never suppressed because the conn rotated.
-                if self._cron_conn is conn and self._demotion_count() == gen:
-                    await self._close_leader_owned_conns()
-                log.warning(
-                    "cron-tick-failed",
-                    kind="cron_tick_unexpected",
-                    worker_id=str(self._worker_id),
-                    error=repr(exc),
-                )
-                guard.unexpected(exc)
+                # the conn and the cron-specific log survives. A stale
+                # InternalClientError is old-generation protocol teardown and
+                # stays quiet; every other failure still logs and reaches the
+                # guard while its cleanup is fenced on the rotation generation.
+                stale = self._cron_conn is not conn or self._demotion_count() != gen
+                if not self._is_stale_internal_client_error(exc, stale=stale):
+                    if not stale:
+                        await self._close_leader_owned_conns(
+                            expected_cron_conn=conn,
+                            expected_demotion_count=gen,
+                        )
+                    log.warning(
+                        "cron-tick-failed",
+                        kind="cron_tick_unexpected",
+                        worker_id=str(self._worker_id),
+                        error=repr(exc),
+                    )
+                    guard.unexpected(exc)
             except asyncio.CancelledError:
                 # A cancellation ends this loop (run()'s TaskGroup is
                 # unwinding); the classification branches above never see

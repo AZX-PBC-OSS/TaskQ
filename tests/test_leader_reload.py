@@ -1143,6 +1143,8 @@ class _SwapOnRenewConn(FakeConn):
                 raise asyncpg.InterfaceError("retired connection")
             if self.outcome == "permanent":
                 raise ValueError("programming failure")
+            if self.outcome == "internal_client_error":
+                raise asyncpg.InternalClientError("got result for unknown protocol state 3")
         return await super().fetchval(sql, *args)
 
 
@@ -1207,6 +1209,42 @@ async def test_renew_transport_error_on_rotated_conn_neither_logs_nor_demotes() 
     assert deps.is_leader.is_set()
     assert deps.leader_term is term
     assert not any(e.get("event") in {"leader-lease-renew-failed", "leadership-lost"} for e in logs)
+
+
+async def test_live_renewal_internal_client_error_cleans_up_before_fatal_guard() -> None:
+    """A live protocol desync retires its generation even when the guard is fatal."""
+    old_conn = _SwapOnRenewConn("internal_client_error")
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(leader_conn=old_conn)
+    deps.owns_leader_conn = True
+    old_monitor = FakeConn()
+    old_cron = FakeConn()
+    leader._leader_monitor_conn = old_monitor  # pyright: ignore[reportAttributeAccessIssue]
+    leader._cron_conn = old_cron  # pyright: ignore[reportAttributeAccessIssue]
+    term = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 60.0,
+    )
+    deps.lead(term)
+
+    _elect, renew_sql, _resign = build_leader_lease_sql(deps.settings.schema_name)
+    with (
+        structlog.testing.capture_logs() as logs,
+        pytest.raises(asyncpg.InternalClientError),
+    ):
+        await leader._renew_term(  # pyright: ignore[reportPrivateUsage]
+            term,
+            renew_sql,
+            UnexpectedLoopErrorGuard("test", max_consecutive=1),
+        )
+
+    assert not deps.is_leader.is_set()
+    assert deps.is_leader.demotion_count == 1
+    assert deps.leader_conn is None
+    assert leader._leader_monitor_conn is None  # pyright: ignore[reportPrivateUsage]
+    assert leader._cron_conn is None  # pyright: ignore[reportPrivateUsage]
+    for conn in (old_conn, old_monitor, old_cron):
+        assert conn.is_closed()
+    assert any(e.get("event") == "loop-unexpected-error" for e in logs)
 
 
 async def test_renew_term_lost_after_conn_swap_still_demotes() -> None:
@@ -1321,6 +1359,455 @@ async def test_step_down_generation_and_connection_fences_reject_stale_errors() 
     )
     assert not deps.is_leader.is_set()
     assert new_leader.is_closed()
+
+
+@pytest.mark.parametrize("stale_fence", ["cron_conn", "demotion_count"])
+async def test_close_leader_owned_conns_rejects_stale_fences(stale_fence: str) -> None:
+    """A stale cron conn or generation call must not touch the replacement."""
+    leader, deps, _old_leader, _old_monitor, old_cron, term = await _make_reloadable_leader(
+        leading=False
+    )
+    deps.owns_leader_conn = True
+    deps.lead(term)
+    initial_gen = deps.is_leader.demotion_count
+
+    if stale_fence == "cron_conn":
+        replacement_cron = FakeConn()
+        leader._cron_conn = replacement_cron  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: the replacement generation's slot is the guard target and FakeConn stands in for asyncpg.Connection.
+        expected_cron_conn = old_cron
+        expected_demotion_count = initial_gen
+    else:
+        deps.stop_leading()
+        replacement_leader = FakeConn(fetchval_result=True)
+        replacement_monitor = FakeConn()
+        replacement_cron = FakeConn()
+        deps.leader_conn = replacement_leader  # type: ignore[assignment]  # Why: simulate a replacement generation published by a reload.
+        leader._leader_monitor_conn = replacement_monitor  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: the replacement generation's slot is the guard target and FakeConn stands in for asyncpg.Connection.
+        leader._cron_conn = replacement_cron  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: the replacement generation's slot is the guard target and FakeConn stands in for asyncpg.Connection.
+        deps.lead(
+            LeaderTerm(
+                elected_at=datetime.now(UTC),
+                trusted_until=asyncio.get_running_loop().time() + 60.0,
+            )
+        )
+        expected_cron_conn = replacement_cron
+        expected_demotion_count = initial_gen
+
+    before_leader = deps.leader_conn
+    before_monitor = leader._leader_monitor_conn  # pyright: ignore[reportPrivateUsage]  # Why: the replacement generation's monitor slot is checked by identity.
+    before_cron = leader._cron_conn  # pyright: ignore[reportPrivateUsage]  # Why: the replacement generation's cron slot is checked by identity.
+
+    with structlog.testing.capture_logs() as logs:
+        await leader._close_leader_owned_conns(  # pyright: ignore[reportPrivateUsage]
+            expected_cron_conn=expected_cron_conn,
+            expected_demotion_count=expected_demotion_count,
+        )
+
+    assert deps.is_leader.is_set()
+    assert deps.leader_conn is before_leader
+    assert leader._leader_monitor_conn is before_monitor  # pyright: ignore[reportPrivateUsage]
+    assert leader._cron_conn is before_cron  # pyright: ignore[reportPrivateUsage]
+    assert before_monitor is not None and not before_monitor.is_closed()
+    assert before_cron is not None and not before_cron.is_closed()
+    assert before_leader is not None and not before_leader.is_closed()
+    assert not any(e.get("event") == "leadership-lost" for e in logs)
+
+
+async def test_watchdog_stale_unexpected_probe_cannot_demote_replacement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The watchdog's unexpected-error step-down is fenced on its generation."""
+    leader, deps, old_leader, _old_monitor, old_cron, term = await _make_reloadable_leader(
+        leading=False
+    )
+    deps.owns_leader_conn = True
+    deps.lead(term)
+    shutdown = asyncio.Event()
+
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    class _GatedRaisingMonitor(FakeConn):
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if sql.strip().upper() == "SELECT 1":
+                probe_started.set()
+                await release_probe.wait()
+                raise ValueError("probe bug")
+            return await super().fetchval(sql, *args)
+
+    monitor = _GatedRaisingMonitor()
+    leader._leader_monitor_conn = monitor  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+    step_down_entered = asyncio.Event()
+    original_step_down = leader._step_down  # pyright: ignore[reportPrivateUsage]
+
+    async def observe_step_down(*args: object, **kwargs: object) -> None:
+        step_down_entered.set()
+        await original_step_down(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(leader, "_step_down", observe_step_down)
+
+    with structlog.testing.capture_logs() as logs:
+        watchdog_task = asyncio.create_task(leader._watchdog_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+        await deps.leader_conn_lock.acquire()
+        try:
+            await wait_for(probe_started, description="watchdog probe in flight")
+            release_probe.set()
+            await asyncio.wait_for(step_down_entered.wait(), timeout=2.0)
+
+            deps.stop_leading()
+            replacement_leader = FakeConn(fetchval_result=True)
+            replacement_monitor = FakeConn()
+            replacement_cron = FakeConn()
+            deps.leader_conn = replacement_leader  # type: ignore[assignment]  # Why: simulate a replacement generation published while the stale error is waiting on the lock.
+            leader._leader_monitor_conn = replacement_monitor  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+            leader._cron_conn = replacement_cron  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+            deps.lead(
+                LeaderTerm(
+                    elected_at=datetime.now(UTC),
+                    trusted_until=asyncio.get_running_loop().time() + 60.0,
+                )
+            )
+            shutdown.set()
+        finally:
+            deps.leader_conn_lock.release()
+
+        await asyncio.wait_for(watchdog_task, timeout=5.0)
+
+    assert deps.is_leader.is_set()
+    assert deps.is_leader.demotion_count == 1
+    assert deps.leader_conn is replacement_leader
+    assert leader._leader_monitor_conn is replacement_monitor  # pyright: ignore[reportPrivateUsage]
+    assert leader._cron_conn is replacement_cron  # pyright: ignore[reportPrivateUsage]
+    for conn in (replacement_leader, replacement_monitor, replacement_cron):
+        assert not conn.is_closed()
+    assert not monitor.is_closed()
+    assert not old_leader.is_closed()
+    assert not old_cron.is_closed()
+    assert any(e.get("event") == "loop-unexpected-error" for e in logs)
+    assert not any(e.get("event") == "leadership-lost" for e in logs)
+
+
+@pytest.mark.parametrize(
+    "error",
+    [asyncpg.InterfaceError("retired monitor"), ValueError("probe bug")],
+    ids=["transient", "unexpected"],
+)
+async def test_watchdog_error_cleanup_rechecks_monitor_under_lock(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """A monitor rotated while cleanup waits for the lock stays live."""
+    leader, deps, old_leader, _old_monitor, old_cron, term = await _make_reloadable_leader()
+    shutdown = asyncio.Event()
+    probe_started = asyncio.Event()
+    release_probe = asyncio.Event()
+
+    class _GatedRaisingMonitor(FakeConn):
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if sql.strip().upper() == "SELECT 1":
+                probe_started.set()
+                await release_probe.wait()
+                raise error
+            return await super().fetchval(sql, *args)
+
+    monitor = _GatedRaisingMonitor()
+    leader._leader_monitor_conn = monitor  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+    step_down_entered = asyncio.Event()
+    original_step_down = leader._step_down  # pyright: ignore[reportPrivateUsage]
+
+    async def observe_step_down(*args: object, **kwargs: object) -> None:
+        step_down_entered.set()
+        await original_step_down(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(leader, "_step_down", observe_step_down)
+    replacement_monitor = FakeConn()
+
+    with structlog.testing.capture_logs() as logs:
+        watchdog_task = asyncio.create_task(leader._watchdog_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+        await deps.leader_conn_lock.acquire()
+        try:
+            await wait_for(probe_started, description="watchdog probe in flight")
+            release_probe.set()
+            await asyncio.wait_for(step_down_entered.wait(), timeout=2.0)
+            leader._leader_monitor_conn = replacement_monitor  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: publish the same-generation replacement while cleanup is lock-blocked.
+            shutdown.set()
+        finally:
+            deps.leader_conn_lock.release()
+
+        await asyncio.wait_for(watchdog_task, timeout=5.0)
+
+    assert deps.is_leader.is_set()
+    assert deps.is_leader.demotion_count == 0
+    assert deps.leader_term is term
+    assert deps.leader_conn is old_leader
+    assert leader._leader_monitor_conn is replacement_monitor  # pyright: ignore[reportPrivateUsage]
+    for conn in (old_leader, old_cron, replacement_monitor):
+        assert not conn.is_closed()
+    assert any(e.get("event") == "loop-unexpected-error" for e in logs) is isinstance(
+        error, ValueError
+    )
+
+
+@pytest.mark.parametrize(
+    "error",
+    [asyncpg.InterfaceError("transient"), ValueError("bug")],
+    ids=["transient", "unexpected"],
+)
+async def test_stale_won_row_assume_failure_does_not_demote_replacement(
+    monkeypatch: pytest.MonkeyPatch, error: Exception
+) -> None:
+    """Won-row election cleanup is fenced on the attempt's generation and slot."""
+    leader, deps, old_leader, old_monitor, old_cron, _term = await _make_reloadable_leader(
+        leading=False
+    )
+    deps.owns_leader_conn = True
+    deps.leader_conn = old_leader  # type: ignore[assignment]  # Why: the election attempt rides the rigged initial leader conn.
+    shutdown = asyncio.Event()
+    replacement: tuple[FakeConn, FakeConn] | None = None
+
+    async def failing_assume(election: object, attempt_started: float) -> bool:
+        nonlocal replacement
+        deps.stop_leading()
+        replacement_monitor = FakeConn()
+        replacement_cron = FakeConn()
+        leader._leader_monitor_conn = replacement_monitor  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+        leader._cron_conn = replacement_cron  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+        deps.lead(
+            LeaderTerm(
+                elected_at=datetime.now(UTC),
+                trusted_until=asyncio.get_running_loop().time() + 60.0,
+            )
+        )
+        replacement = (replacement_monitor, replacement_cron)
+        shutdown.set()
+        raise error
+
+    monkeypatch.setattr(leader, "_assume_leadership", failing_assume)
+
+    with structlog.testing.capture_logs() as logs:
+        await asyncio.wait_for(leader._election_loop(shutdown), timeout=5.0)  # pyright: ignore[reportPrivateUsage]
+
+    assert replacement is not None
+    replacement_monitor, replacement_cron = replacement
+    assert deps.is_leader.is_set()
+    assert deps.is_leader.demotion_count == 1
+    assert deps.leader_conn is old_leader
+    assert leader._leader_monitor_conn is replacement_monitor  # pyright: ignore[reportPrivateUsage]
+    assert leader._cron_conn is replacement_cron  # pyright: ignore[reportPrivateUsage]
+    for conn in (old_leader, replacement_monitor, replacement_cron):
+        assert not conn.is_closed()
+    assert not old_monitor.is_closed()
+    assert not old_cron.is_closed()
+    assert any(e.get("event") == "election-attempt-failed" for e in logs)
+    assert any(e.get("event") == "loop-unexpected-error" for e in logs) is isinstance(
+        error, ValueError
+    )
+
+
+def _matrix_error(case: str) -> BaseException:
+    if case == "transient":
+        return asyncpg.InterfaceError("transient connection loss")
+    if case == "internal_client_error":
+        return asyncpg.InternalClientError("got result for unknown protocol state 3")
+    if case == "value":
+        return ValueError("unexpected bug")
+    return RuntimeError("unexpected bug")
+
+
+def _matrix_term() -> LeaderTerm:
+    return LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 60.0,
+    )
+
+
+async def _prepare_matrix_leader() -> tuple[MaintenanceLeader, WorkerDeps, FakeConn, asyncio.Event]:
+    leader, deps, _backend, old_leader, _pool, shutdown = await _make_leader()
+    deps.owns_leader_conn = True
+    return leader, deps, old_leader, shutdown
+
+
+def _advance_matrix_generation(
+    leader: MaintenanceLeader, deps: WorkerDeps
+) -> tuple[FakeConn, FakeConn, FakeConn]:
+    deps.stop_leading()
+    replacement_leader = FakeConn(fetchval_result=True)
+    replacement_monitor = FakeConn()
+    replacement_cron = FakeConn()
+    deps.leader_conn = replacement_leader  # type: ignore[assignment]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+    leader._leader_monitor_conn = replacement_monitor  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+    leader._cron_conn = replacement_cron  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+    deps.lead(_matrix_term())
+    return replacement_leader, replacement_monitor, replacement_cron
+
+
+_MATRIX_RECOVERY_EVENTS = {
+    "loop-unexpected-error",
+    "leadership-lost",
+    "leader-conn-died",
+    "cron-conn-lost",
+    "cron-tick-failed",
+    "election-attempt-failed",
+    "leader-lease-renew-failed",
+}
+
+
+async def _run_matrix_scenario(
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    loop_name: str,
+    state: str,
+    error_case: str,
+) -> tuple[
+    list[Any],
+    WorkerDeps,
+    MaintenanceLeader,
+    FakeConn,
+    FakeConn,
+    FakeConn,
+    tuple[FakeConn, FakeConn, FakeConn] | None,
+]:
+    error = _matrix_error(error_case)
+    replacement: tuple[FakeConn, FakeConn, FakeConn] | None = None
+
+    if loop_name == "watchdog":
+        leader, deps, old_leader, shutdown = await _prepare_matrix_leader()
+
+        class _RaisingMonitor(FakeConn):
+            async def fetchval(self, sql: str, *args: object) -> object:
+                nonlocal replacement
+                if sql.strip().upper() == "SELECT 1":
+                    if state == "stale":
+                        replacement = _advance_matrix_generation(leader, deps)
+                    shutdown.set()
+                    raise error
+                return await super().fetchval(sql, *args)
+
+        old_monitor = _RaisingMonitor()
+        old_cron = FakeConn()
+        leader._leader_monitor_conn = old_monitor  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+        leader._cron_conn = old_cron  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+        deps.lead(_matrix_term())
+        with structlog.testing.capture_logs() as logs:
+            await asyncio.wait_for(leader._watchdog_loop(shutdown), timeout=5.0)  # pyright: ignore[reportPrivateUsage]
+        return logs, deps, leader, old_leader, old_monitor, old_cron, replacement
+
+    if loop_name == "cron":
+        leader, deps, old_leader, shutdown = await _prepare_matrix_leader()
+        old_monitor = FakeConn()
+        old_cron = FakeConn()
+        leader._leader_monitor_conn = old_monitor  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+        leader._cron_conn = old_cron  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+        deps.lead(_matrix_term())
+
+        async def fake_tick(conn: object, *_args: object, **_kwargs: object) -> int:
+            nonlocal replacement
+            if conn is old_cron:
+                if state == "stale":
+                    replacement = _advance_matrix_generation(leader, deps)
+                shutdown.set()
+                raise error
+            return 0
+
+        monkeypatch.setattr(leader_mod, "tick_cron", fake_tick)
+        with structlog.testing.capture_logs() as logs:
+            await asyncio.wait_for(leader._cron_loop(shutdown), timeout=5.0)  # pyright: ignore[reportPrivateUsage]
+        return logs, deps, leader, old_leader, old_monitor, old_cron, replacement
+
+    if loop_name == "election":
+        leader, deps, _unused_leader, shutdown = await _prepare_matrix_leader()
+
+        class _RaisingElectConn(FakeConn):
+            async def fetchrow(self, sql: str, *args: object) -> object | None:
+                nonlocal replacement
+                if _is_elect_statement(sql):
+                    if state == "stale":
+                        replacement = _advance_matrix_generation(leader, deps)
+                    shutdown.set()
+                    raise error
+                return await super().fetchrow(sql, *args)
+
+        old_leader = _RaisingElectConn(fetchval_result=True)
+        deps.leader_conn = old_leader  # type: ignore[assignment]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+        old_monitor = FakeConn()
+        old_cron = FakeConn()
+        leader._leader_monitor_conn = old_monitor  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+        leader._cron_conn = old_cron  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+        with structlog.testing.capture_logs() as logs:
+            await asyncio.wait_for(leader._election_loop(shutdown), timeout=5.0)  # pyright: ignore[reportPrivateUsage]
+        return logs, deps, leader, old_leader, old_monitor, old_cron, replacement
+
+    leader, deps, old_leader, _shutdown = await _prepare_matrix_leader()
+    old_monitor = FakeConn()
+    old_cron = FakeConn()
+    leader._leader_monitor_conn = old_monitor  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+    leader._cron_conn = old_cron  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+    deps.lead(_matrix_term())
+    expired_term = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() - 1.0,
+    )
+    if state == "stale":
+        replacement = _advance_matrix_generation(leader, deps)
+    guard = UnexpectedLoopErrorGuard("leader.election")
+    with structlog.testing.capture_logs() as logs:
+        should_sleep = await leader._renew_failed(  # pyright: ignore[reportPrivateUsage]
+            expired_term,
+            error,
+            guard=guard,
+            unexpected=error_case != "transient",
+            expected_conn=old_leader,  # type: ignore[arg-type]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+            expected_demotion_count=0,
+        )
+    assert should_sleep is False
+    return logs, deps, leader, old_leader, old_monitor, old_cron, replacement
+
+
+@pytest.mark.parametrize("loop_name", ["watchdog", "cron", "election", "renewal"])
+@pytest.mark.parametrize("state", ["current", "stale"])
+@pytest.mark.parametrize("error_case", ["transient", "internal_client_error", "value", "runtime"])
+async def test_loop_exception_classification_matrix(
+    monkeypatch: pytest.MonkeyPatch,
+    loop_name: str,
+    state: str,
+    error_case: str,
+) -> None:
+    logs, deps, leader, old_leader, old_monitor, old_cron, replacement = await _run_matrix_scenario(
+        monkeypatch, loop_name=loop_name, state=state, error_case=error_case
+    )
+    expect_unexpected = error_case in {"value", "runtime"} or (
+        error_case == "internal_client_error" and state == "current"
+    )
+    unexpected_events = [e for e in logs if e.get("event") == "loop-unexpected-error"]
+    assert len(unexpected_events) == (1 if expect_unexpected else 0)
+    assert deps.is_leader.demotion_count == 1
+
+    if state == "current":
+        assert not deps.is_leader.is_set()
+        assert leader._leader_monitor_conn is None  # pyright: ignore[reportPrivateUsage]
+        assert leader._cron_conn is None  # pyright: ignore[reportPrivateUsage]
+        assert old_monitor.is_closed()
+        assert old_cron.is_closed()
+        if loop_name == "cron":
+            assert deps.leader_conn is old_leader
+            assert not old_leader.is_closed()
+            assert old_leader.close_calls == 0
+        else:
+            assert deps.leader_conn is None
+            assert old_leader.is_closed()
+    else:
+        assert replacement is not None
+        replacement_leader, replacement_monitor, replacement_cron = replacement
+        assert deps.is_leader.is_set()
+        assert deps.leader_conn is replacement_leader
+        assert leader._leader_monitor_conn is replacement_monitor  # pyright: ignore[reportPrivateUsage]
+        assert leader._cron_conn is replacement_cron  # pyright: ignore[reportPrivateUsage]
+        for conn in (replacement_leader, replacement_monitor, replacement_cron):
+            assert not conn.is_closed()
+            assert conn.close_calls == 0
+        for conn in (old_leader, old_monitor, old_cron):
+            assert not conn.is_closed()
+        if error_case in {"transient", "internal_client_error"}:
+            assert not any(e.get("event") in _MATRIX_RECOVERY_EVENTS for e in logs), logs
 
 
 async def test_captured_reload_hook_refuses_publication_after_teardown_clear(

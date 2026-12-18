@@ -4184,6 +4184,316 @@ async def test_cron_tick_in_flight_raced_by_step_down(
     assert not any(isinstance(exc, asyncpg.InternalClientError) for exc in cron.raised)
 
 
+async def test_watchdog_probe_on_blackholed_connection_is_bounded() -> None:
+    """A blackholed monitor socket without command_timeout still times out."""
+    leader, deps, _backend, _leader_conn, _pool, shutdown = await _make_leader()
+    deps.owns_leader_conn = True
+    deps.settings.dispatcher_command_timeout = 0.05
+
+    class _BlackholedMonitor(FakeConn):
+        def __init__(self) -> None:
+            super().__init__()
+            self.probe_started = asyncio.Event()
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if sql.strip().upper() == "SELECT 1":
+                self.probe_started.set()
+                await asyncio.Event().wait()
+            return await super().fetchval(sql, *args)
+
+    monitor = _BlackholedMonitor()
+    leader._leader_monitor_conn = monitor  # pyright: ignore[reportAttributeAccessIssue]
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() + 60.0,
+        )
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        watchdog_task = asyncio.create_task(leader._watchdog_loop(shutdown))
+        try:
+            await wait_for(monitor.probe_started, description="watchdog probe in flight")
+            await wait_for_condition(
+                lambda: "leader.watchdog" not in deps.liveness.ages(),
+                description="watchdog exited after bounded probe timeout",
+                timeout=2.0,
+            )
+            assert not deps.is_leader.is_set()
+            assert deps.is_leader.demotion_count == 1
+        finally:
+            shutdown.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(watchdog_task, timeout=5.0)
+
+    assert monitor.is_closed()
+    assert monitor.close_calls == 1
+    assert monitor.terminated is False
+    assert any(
+        e.get("event") == "leadership-lost" and e.get("reason") == "probe_failed" for e in logs
+    )
+    assert not any(e.get("event") == "loop-unexpected-error" for e in logs)
+
+
+async def test_watchdog_healthy_probe_after_demotion_exits_immediately() -> None:
+    """A healthy probe on a demoted generation must not sleep the cadence."""
+    leader, deps, _backend, _leader_conn, _pool, shutdown = await _make_leader()
+    deps.owns_leader_conn = True
+    monitor = _GatedWireConn(
+        gate_fetchval=lambda sql: sql.strip().upper() == "SELECT 1",
+    )
+    leader._leader_monitor_conn = monitor  # pyright: ignore[reportAttributeAccessIssue]
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() + 60.0,
+        )
+    )
+
+    watchdog_task = asyncio.create_task(leader._watchdog_loop(shutdown))
+    step_down_task: asyncio.Task[None] | None = None
+    try:
+        await wait_for(monitor.query_started, description="watchdog probe in flight")
+        step_down_task = asyncio.create_task(leader._step_down("probe_failed"))
+        await wait_for_condition(
+            lambda: (
+                deps.leader_conn is None
+                and leader._leader_monitor_conn is None
+                and not deps.is_leader.is_set()
+            ),
+            description="leadership and slots detached",
+        )
+        assert monitor.close_calls == 0
+        monitor.release_query.set()
+        await wait_for_condition(
+            lambda: "leader.watchdog" not in deps.liveness.ages(),
+            description="watchdog forgot its liveness registration immediately",
+            timeout=1.0,
+        )
+        await asyncio.wait_for(step_down_task, timeout=5.0)
+        shutdown.set()
+        await asyncio.wait_for(watchdog_task, timeout=5.0)
+    finally:
+        shutdown.set()
+        monitor.release_query.set()
+        if step_down_task is not None and not step_down_task.done():
+            step_down_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await step_down_task
+        if not watchdog_task.done():
+            watchdog_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watchdog_task
+
+    assert monitor.close_calls == 1
+    assert monitor.terminated is False
+    assert monitor.raised == []
+
+
+async def test_watchdog_successful_health_check_after_reelection_uses_new_generation_immediately(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A re-elected generation must not inherit the old health check's cadence sleep."""
+    import taskq.worker.leader as leader_mod
+
+    leader, deps, _backend, _leader_conn, _pool, shutdown = await _make_leader()
+    deps.owns_leader_conn = True
+    monitor = _GatedWireConn(
+        gate_fetchval=lambda sql: sql.strip().upper() == "SELECT 1",
+    )
+    events: list[str] = []
+    replacement = FakeConn(on_fetchval=lambda: events.append("replacement-health-check"))
+    leader._leader_monitor_conn = monitor  # pyright: ignore[reportAttributeAccessIssue]
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() + 60.0,
+        )
+    )
+    cadence_sleep_entered = asyncio.Event()
+    release_cadence_sleep = asyncio.Event()
+
+    async def controlled_sleep(_shutdown: asyncio.Event, _seconds: float) -> None:
+        events.append("cadence-sleep")
+        cadence_sleep_entered.set()
+        await release_cadence_sleep.wait()
+
+    monkeypatch.setattr(leader_mod, "_sleep_interruptible", controlled_sleep)
+    watchdog_task = asyncio.create_task(leader._watchdog_loop(shutdown))
+    step_down_task: asyncio.Task[None] | None = None
+    try:
+        await wait_for(monitor.query_started, description="old-generation health check in flight")
+        step_down_task = asyncio.create_task(leader._step_down("probe_failed"))
+        await wait_for_condition(
+            lambda: (
+                deps.leader_conn is None
+                and leader._leader_monitor_conn is None
+                and not deps.is_leader.is_set()
+            ),
+            description="old leadership and slots detached",
+        )
+
+        deps.leader_conn = FakeConn(fetchval_result=True)  # type: ignore[assignment]
+        leader._leader_monitor_conn = replacement  # pyright: ignore[reportAttributeAccessIssue]
+        leader._cron_conn = FakeConn()  # pyright: ignore[reportAttributeAccessIssue]
+        deps.lead(
+            LeaderTerm(
+                elected_at=datetime.now(UTC),
+                trusted_until=asyncio.get_running_loop().time() + 60.0,
+            )
+        )
+        monitor.release_query.set()
+        await wait_for_condition(
+            lambda: (
+                any(sql.strip().upper() == "SELECT 1" for sql, _ in replacement.fetchval_calls)
+                or cadence_sleep_entered.is_set()
+            ),
+            description="watchdog either checks the replacement or starts the old cadence sleep",
+            timeout=1.0,
+        )
+
+        assert events
+        assert events[0] == "replacement-health-check"
+        await asyncio.wait_for(step_down_task, timeout=5.0)
+    finally:
+        shutdown.set()
+        monitor.release_query.set()
+        release_cadence_sleep.set()
+        if step_down_task is not None and not step_down_task.done():
+            step_down_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await step_down_task
+        if not watchdog_task.done():
+            watchdog_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await watchdog_task
+
+
+async def test_watchdog_health_check_keeps_cadence_during_in_place_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An in-place rotation keeps the normal interval before the next health check."""
+    import taskq.worker.leader as leader_mod
+
+    leader, deps, _backend, _leader_conn, _pool, shutdown = await _make_leader()
+    deps.owns_leader_conn = True
+    monitor = _GatedWireConn(
+        gate_fetchval=lambda sql: sql.strip().upper() == "SELECT 1",
+    )
+    replacement = FakeConn()
+    leader._leader_monitor_conn = monitor  # pyright: ignore[reportAttributeAccessIssue]
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() + 60.0,
+        )
+    )
+    cadence_sleep_entered = asyncio.Event()
+    release_cadence_sleep = asyncio.Event()
+    sleep_seconds: list[float] = []
+
+    async def controlled_sleep(_shutdown: asyncio.Event, seconds: float) -> None:
+        sleep_seconds.append(seconds)
+        cadence_sleep_entered.set()
+        await release_cadence_sleep.wait()
+        await asyncio.sleep(0)
+
+    monkeypatch.setattr(leader_mod, "_sleep_interruptible", controlled_sleep)
+    watchdog_task = asyncio.create_task(leader._watchdog_loop(shutdown))
+    try:
+        await wait_for(monitor.query_started, description="watchdog health check in flight")
+        leader._leader_monitor_conn = replacement  # pyright: ignore[reportAttributeAccessIssue]
+        monitor.release_query.set()
+        await wait_for(cadence_sleep_entered, description="normal watchdog cadence sleep")
+
+        assert sleep_seconds == [leader_mod._WATCHDOG_INTERVAL_SECS]  # pyright: ignore[reportPrivateUsage]
+        assert replacement.fetchval_calls == []
+
+        release_cadence_sleep.set()
+        await wait_for_condition(
+            lambda: any(sql.strip().upper() == "SELECT 1" for sql, _ in replacement.fetchval_calls),
+            description="watchdog checked the rotated monitor after the normal interval",
+        )
+        assert deps.is_leader.is_set()
+    finally:
+        shutdown.set()
+        monitor.release_query.set()
+        release_cadence_sleep.set()
+        await asyncio.wait_for(watchdog_task, timeout=5.0)
+
+
+async def test_cron_interface_error_closes_dedicated_conns_while_watchdog_probes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cron conn loss coordinates with an active watchdog probe through the gate."""
+    import taskq.worker.leader as leader_mod
+
+    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", 1.0)
+    leader, deps, _backend, old_leader, _pool, shutdown = await _make_leader()
+    deps.owns_leader_conn = True
+    monitor = _GatedWireConn(
+        gate_fetchval=lambda sql: sql.strip().upper() == "SELECT 1",
+    )
+    cron = FakeConn()
+    leader._leader_monitor_conn = monitor  # pyright: ignore[reportAttributeAccessIssue]
+    leader._cron_conn = cron  # pyright: ignore[reportAttributeAccessIssue]
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() + 60.0,
+        )
+    )
+
+    async def failing_tick(*_args: object, **_kwargs: object) -> int:
+        raise asyncpg.InterfaceError("live cron connection lost")
+
+    monkeypatch.setattr(leader_mod, "tick_cron", failing_tick)
+    with structlog.testing.capture_logs() as logs:
+        watchdog_task = asyncio.create_task(leader._watchdog_loop(shutdown))
+        cron_task: asyncio.Task[None] | None = None
+        try:
+            await wait_for(monitor.query_started, description="watchdog probe in flight")
+            cron_task = asyncio.create_task(leader._cron_loop(shutdown))
+            await wait_for_condition(
+                lambda: (
+                    leader._cron_conn is None
+                    and leader._leader_monitor_conn is None
+                    and not deps.is_leader.is_set()
+                ),
+                description="cron conn loss detached dedicated connections",
+            )
+            assert monitor.close_calls == 0
+            assert not monitor.is_closed()
+            assert deps.leader_conn is old_leader
+            assert not old_leader.is_closed()
+            monitor.release_query.set()
+            await wait_for(monitor.closed_event, description="monitor closed after probe returned")
+            await wait_for_condition(
+                lambda: any(e.get("event") == "cron-conn-lost" for e in logs),
+                description="cron conn loss reported",
+            )
+            shutdown.set()
+            await asyncio.wait_for(watchdog_task, timeout=5.0)
+            assert cron_task is not None
+            await asyncio.wait_for(cron_task, timeout=5.0)
+        finally:
+            shutdown.set()
+            monitor.release_query.set()
+            for task in (watchdog_task, cron_task):
+                if task is not None and not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+
+    assert cron.is_closed()
+    assert monitor.close_calls == 1
+    assert monitor.terminated is False
+    assert monitor.raised == []
+    assert deps.is_leader.demotion_count == 1
+    assert not any(e.get("event") == "loop-unexpected-error" for e in logs)
+    assert not any("InternalClientError" in str(e.get("error", "")) for e in logs)
+
+
 async def test_retirement_shares_one_close_budget_across_connections(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
