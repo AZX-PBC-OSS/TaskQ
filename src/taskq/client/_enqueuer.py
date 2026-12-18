@@ -538,7 +538,9 @@ class SubJobEnqueuer:
     write, because outside an actor body ``ctx.jobs`` does not exist.
     ``allow_autonomous=True`` opts into the autonomous arm without a
     pool, for backends that write without a driver (the in-memory test
-    twin). Nothing in production passes it.
+    twin). Nothing in production passes it. ``warn_on_autonomous_fallback``
+    controls only the recurring WARNING for autonomous writes; the count
+    and fail-closed autonomy checks are unaffected.
     """
 
     def __init__(
@@ -555,6 +557,7 @@ class SubJobEnqueuer:
         transaction_conn: ConnLike | None = None,
         idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
         allow_autonomous: bool = False,
+        warn_on_autonomous_fallback: bool = True,
     ) -> None:
         # An omitted mode inherits the injected cache's mode (or "literal"
         # when constructing it here). An explicit mode must agree with that
@@ -573,6 +576,7 @@ class SubJobEnqueuer:
             )
         self._loop_scope_resolved = loop_scope_resolved
         self._allow_autonomous = allow_autonomous or (worker_pool is not None)
+        self._warn_on_autonomous_fallback = warn_on_autonomous_fallback
         self._backend = backend
         self._clock = clock if clock is not None else SystemClock()
         self._capacity_cache = (
@@ -626,6 +630,15 @@ class SubJobEnqueuer:
         loop-level enqueuer's bound without re-reading settings.
         """
         return self._idempotency_max_bytes
+
+    @property
+    def warn_on_autonomous_fallback(self) -> bool:
+        """Whether autonomous writes emit the recurring fallback WARNING.
+
+        Exposed read-only so a derived per-job enqueuer inherits the
+        loop-level enqueuer's setting without re-reading settings.
+        """
+        return self._warn_on_autonomous_fallback
 
     async def backpressure(
         self,
@@ -856,7 +869,10 @@ class SubJobEnqueuer:
         """Account for autonomous writes and warn when a call crosses a 100-job boundary."""
         previous_count = self._autonomous_enqueue_count
         self._autonomous_enqueue_count += count
-        if self._autonomous_enqueue_count // 100 > previous_count // 100:
+        if (
+            self._warn_on_autonomous_fallback
+            and self._autonomous_enqueue_count // 100 > previous_count // 100
+        ):
             _log.warning(
                 "sub_enqueue_autonomous_fallback",
                 autonomous_enqueue_count=self._autonomous_enqueue_count,

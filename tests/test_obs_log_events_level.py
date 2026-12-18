@@ -637,6 +637,23 @@ def test_internals_suppressed_at_non_debug_levels(level: str) -> None:
 
 
 @pytest.mark.parametrize("level", ["info", "warning", "off", "debug"])
+def test_unclassified_boot_mode_info_event_passes_at_every_level(
+    level: str, events_level: object
+) -> None:
+    """The opt-in boot-mode confirmation is unclassified like its sibling
+    worker boot INFO events, so it survives at every verbosity level."""
+    obs_mod.set_events_level(level)
+    structlog.configure(
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+        log = obs_mod.get_logger("taskq.worker._bootstrap.startup")
+        log.info("sub_enqueue_autonomous_enabled", setting="TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES")
+    assert [entry.get("log_level") for entry in cap] == ["info"]
+
+
+@pytest.mark.parametrize("level", ["info", "warning", "off", "debug"])
 def test_unclassified_event_fails_open(level: str) -> None:
     """A future event not in the classification table passes at every
     method and at every level - a new event can never be silently

@@ -1635,7 +1635,10 @@ constructs one. For the actor-side view, see
     `TASKQ_MAX_CONCURRENCY=1` is the minimal budget. Without a LOOP-scope
     `Connection`, including when only a `Pool` is registered, `ctx.jobs` commits
     each child immediately through the worker pool and logs
-    `sub_enqueue_autonomous_fallback`.
+    `sub_enqueue_autonomous_fallback`. `TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES=true`
+    opts into that autonomous mode and suppresses both the startup and recurring
+    `sub_enqueue_autonomous_fallback` warnings; it does not affect a registered
+    LOOP-scope `Connection` or the `loop_scope_conn_dsn_mismatch` warning.
 
 ### `enqueue()`
 

@@ -175,6 +175,39 @@ def test_actor_defaults_blank_values_fall_back_to_literal() -> None:
     assert "TASKQ_ACTOR_DEFAULTS" in generate_env_example(WorkerSettings)
 
 
+def test_allow_autonomous_sub_enqueues_is_worker_only_and_defaults_false() -> None:
+    """The opt-in is a ``WorkerSettings`` knob only: clients never see it,
+    and its unset/blank value keeps the default ``False``."""
+    assert "allow_autonomous_sub_enqueues" not in TaskQSettings.get_fields()
+    assert (
+        _env_var(WorkerSettings, "allow_autonomous_sub_enqueues")
+        == "TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES"
+    )
+    assert _load({}).allow_autonomous_sub_enqueues is False
+    for blank in ("", "   ", "\t"):
+        assert (
+            _load({"TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES": blank}).allow_autonomous_sub_enqueues
+            is False
+        )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [("true", True), ("false", False), ("1", True), ("0", False)],
+    ids=["true", "false", "one", "zero"],
+)
+def test_allow_autonomous_sub_enqueues_env_coercion(raw: str, expected: bool) -> None:
+    loaded = _load({"TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES": raw})
+    assert loaded.allow_autonomous_sub_enqueues is expected
+
+
+def test_allow_autonomous_sub_enqueues_rejects_malformed_value_naming_field() -> None:
+    with pytest.raises(TypeCoercionError) as refusal:
+        _load({"TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES": "not-a-bool"})
+    assert refusal.value.field_name == "allow_autonomous_sub_enqueues"
+    assert refusal.value.env_var_name == "TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES"
+
+
 def test_defaults_load_with_every_non_optional_field_populated() -> None:
     """The default load leaves no non-Optional field None.
 

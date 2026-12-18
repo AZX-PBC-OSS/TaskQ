@@ -253,12 +253,14 @@ def _emit_sub_enqueue_startup_warnings(
     actor_registry: Mapping[str, ActorRef[Any, Any]],
     log: structlog.stdlib.BoundLogger,
 ) -> None:
-    """Emit startup warnings for sub-enqueue connection resolution.
+    """Emit startup signals for sub-enqueue connection resolution.
 
     Two checks:
 
     1. No LOOP-scope ``asyncpg.Connection`` provider registered → warn
-       that ``ctx.jobs.enqueue`` will use autonomous commit ().
+       that ``ctx.jobs.enqueue`` will use autonomous commit, unless
+       ``TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES`` opts into that mode, in
+       which case one INFO confirmation replaces the warning.
        Mutually exclusive with 2 (early return).
     2. LOOP-scope conn registered but DSNs differ → warn about the
        PgBouncer transaction-mode connection footgun. Can fire alongside the
@@ -268,9 +270,24 @@ def _emit_sub_enqueue_startup_warnings(
     has_loop_conn = resolved.get(asyncpg.Connection) is not None
 
     if not has_loop_conn:
+        actors = sorted(ref.name for ref in actor_registry.values())
+        if settings.allow_autonomous_sub_enqueues:
+            log.info(
+                "sub_enqueue_autonomous_enabled",
+                actors=actors,
+                setting="TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES",
+                note=(
+                    "no LOOP-scope asyncpg.Connection provider is "
+                    "registered; autonomous commit via worker_pool is "
+                    "explicitly enabled, so sub_enqueue_autonomous_fallback "
+                    "warnings are suppressed. Sub-job commits remain "
+                    "independent of the parent transaction."
+                ),
+            )
+            return
         log.warning(
             "sub_enqueue_autonomous_fallback",
-            actors=sorted(ref.name for ref in actor_registry.values()),
+            actors=actors,
             note=(
                 "no LOOP-scope asyncpg.Connection provider is "
                 "registered; ctx.jobs.enqueue will use autonomous "
@@ -280,7 +297,9 @@ def _emit_sub_enqueue_startup_warnings(
                 "it: the transactional path keys on a Connection, so a "
                 "Pool-only registration silently keeps this autonomous "
                 "fallback in force (transactional consume disabled "
-                "without a failure anywhere)."
+                "without a failure anywhere). Set "
+                "TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES=true when autonomous "
+                "sub-enqueues are intentional to suppress these warnings."
             ),
         )
         return
@@ -2898,6 +2917,10 @@ async def _main(
             # client fleet does.
             actor_defaults=settings.actor_defaults,
             idempotency_max_bytes=settings.idempotency_key_max_bytes,
+            # TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES: silences both the startup
+            # warning and the recurring per-100 warning; the per-job enqueuer
+            # inherits it from this loop-level instance.
+            warn_on_autonomous_fallback=not settings.allow_autonomous_sub_enqueues,
         )
 
         if actor_registry is not None:

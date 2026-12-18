@@ -1169,6 +1169,13 @@ TASKQ_PG_DSN_POOLED=postgresql://user:pass@pgbouncer:5432/mydb
 
 When neither is set, both fall back to `TASKQ_PG_DSN`.
 
+`TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES=true` silences only the autonomous sub-enqueue
+fallback warnings for a worker with no LOOP-scope `asyncpg.Connection`. It does not
+change commit atomicity, does not silence the `loop_scope_conn_dsn_mismatch` warning,
+and leaves per-slot transactional consume (the slot pool and
+`transactional_consume_per_slot`) unaffected when a LOOP-scope connection is
+registered.
+
 !!! note "The dispatcher pool carries `jit = off`; leave it there"
     Every dispatcher-role pool opens with `server_settings={"jit": "off"}`. The
     dispatch claim, the leader sweeps, and the admission lock acquires are short
@@ -1296,6 +1303,7 @@ inherited variables are marked with a dagger (†).
 | `TASKQ_WORKER_LABEL` | `str \| None` | `None` | Label stored in `workers.worker_label` |
 | `TASKQ_WORKGROUP_INSTANCE` | `str \| None` | `None` | UUIDv7 of the launching workgroup |
 | `TASKQ_DI_REGISTRY` | `str \| None` | `None` | `module:attr` application registry; `taskq.di:NO_DI_REGISTRY` opts out |
+| `TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES` | `bool` | `False` | Suppress autonomous sub-enqueue fallback warnings when no LOOP-scope `asyncpg.Connection` is registered; replaces the startup warning with one `sub_enqueue_autonomous_enabled` INFO event |
 | `TASKQ_OTEL_ENABLED` | `bool` | `True` | Enable OTel spans and metrics |
 | `TASKQ_WORKER_GROUP` | `str` | `default` | Consumer group name on consumer spans |
 | `TASKQ_LOG_FORMAT` | `str` | `json` | `json` or `console` |

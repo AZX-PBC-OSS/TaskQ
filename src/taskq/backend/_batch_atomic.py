@@ -12,7 +12,7 @@ the ordering rules cannot drift between the two production paths.
 Deliberately imports only the standard library, :mod:`taskq.backend._protocol`,
 and :mod:`taskq.constants`: importing ``taskq.backend._batch_sql`` here
 would pull in ``asyncpg`` and break the driver-free testing boundary
-(``tests/test_memory_jobs_fixture.py::test_testing_no_transitive_asyncpg``).
+(``tests/test_memory_jobs_fixture.py::test_testing_surface_imports_without_heavy_dependencies``).
 """
 
 from collections.abc import Awaitable, Callable, Iterable

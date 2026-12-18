@@ -740,6 +740,7 @@ async def dispatch_one_job(
                 # can never drift from the fleet's resolution.
                 actor_defaults=enqueuer.actor_defaults,
                 idempotency_max_bytes=enqueuer.idempotency_max_bytes,
+                warn_on_autonomous_fallback=enqueuer.warn_on_autonomous_fallback,
             )
         else:
             # Why registry-trust instead of isinstance: the loop-scope

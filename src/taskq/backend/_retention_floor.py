@@ -9,7 +9,7 @@ sweeps module as its parity seam.  The chain
 ``taskq.testing → backend/_sweeps → taskq.timescale → asyncpg`` would drag
 asyncpg into ``sys.modules`` on ``import taskq.testing``, breaking the
 no-transitive-heavy-deps contract
-(``tests/test_memory_jobs_fixture.py::test_testing_no_transitive_asyncpg``).
+(``tests/test_memory_jobs_fixture.py::test_testing_surface_imports_without_heavy_dependencies``).
 
 The probe needs none of the conversion machinery: it is one catalog
 query against a connection the CALLER owns and hands in, so it lives
@@ -28,7 +28,7 @@ from here while keeping dependencies strictly one-way
 (``taskq.timescale → taskq.backend._retention_floor``), so the chain
 ``taskq.testing → taskq.backend._sweeps → taskq.backend._retention_floor → taskq.backend._protocol``
 stays ``asyncpg``-free (the no-transitive-heavy-deps contract,
-``tests/test_memory_jobs_fixture.py::test_testing_no_transitive_asyncpg``).
+``tests/test_memory_jobs_fixture.py::test_testing_surface_imports_without_heavy_dependencies``).
 
 The floor itself: is *schema.table* a hypertable whose aged end is
 owned by a registered, SCHEDULED TimescaleDB retention policy, and where
