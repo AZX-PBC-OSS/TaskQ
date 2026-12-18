@@ -242,7 +242,9 @@ The disable path:
 
 1. Counts archived job attempts whose job has no row in any archive parent
    table, live or left behind by a crashed earlier run, and refuses before it
-   changes anything if it finds one (see below).
+   renames or swaps anything if it finds one (at most the recovery anchor's
+   forward-only sequence move, which touches no row, can precede the
+   refusal; see below).
 2. Removes every registered policy, idempotently and refusing to swap tables
    under a live policy.
 3. Copies rows into a restore table and verifies the count, exercising the read
@@ -253,35 +255,70 @@ The disable path:
    outbound foreign-key parents and the hypertable recursively (without
    `ONLY`), the instant rename of the hypertable to
    `{table}__hypertable_trash`, deterministic FK-first name cleanup, moving a
-   vanilla table built by the bundled migrations into the freed name, the
-   metadata-only post-move statements, and the `job_events` sequence anchor.
-   PostgreSQL deadlocks (`40P01`) on this swap are retried up to three attempts
-   with backoff, logging `timescale-ddl-deadlock-retry` at warning level;
-   non-deadlock errors propagate immediately.
-5. Restores the rows from the trash and verifies both copies before dropping
-   the trash.
+   vanilla table built by the bundled migrations into the freed name still
+   empty, the metadata-only post-move statements (the enum retype on the
+   empty moved-in `jobs_archive`), and the `job_events` sequence anchor past
+   the source and restore-heap maxima and the source sequence's last allocated
+   ID (including allocations whose rows were deleted before the copy). No row work of any
+   size runs under the swap's locks. PostgreSQL deadlocks (`40P01`) on this
+   swap are retried up to three attempts with backoff, logging
+   `timescale-ddl-deadlock-retry` at warning level; non-deadlock errors
+   propagate immediately.
+5. Restores the rows from the trash, then twin-verifies and absorbs both
+   copies. That final twin proof is the no-loss guarantee while the restored
+   table accepts writes; another unlocked count would go stale as soon as a
+   retention sweep deleted a just-returned row. An event row whose parent job
+   a committed cascade delete already took is that delete's artifact and is
+   dropped with the heap, while an archive row the expiry sweep took is
+   preserved from the heap instead. Inside a caller-owned transaction this
+   step is deferred to the re-run, as described below.
 6. Restores the `job_events -> jobs` and `job_attempts_archive -> jobs_archive`
-   foreign keys under parent-first `SHARE ROW EXCLUSIVE` locks, skipping a key
-   that is already validated without locking. For the archive key, a live-only
-   census runs once more inside the transaction that creates or validates it.
-   Both foreign-key restorations retry only PostgreSQL deadlocks (`40P01`) up
-   to three attempts with backoff.
+   foreign keys, skipping a key that is already validated without locking.
+   The event key returns in PostgreSQL's two steps: `ADD CONSTRAINT ... NOT
+   VALID` under the parent-first `SHARE ROW EXCLUSIVE` lock (metadata-only,
+   milliseconds, with every write from that instant on constrained so a
+   concurrent `DELETE FROM jobs` cascades again), then `VALIDATE CONSTRAINT`
+   in its own transaction, which checks the existing rows without excluding
+   event writers. Event rows a `DELETE FROM jobs` orphaned while no key could
+   cascade them (inside this disable's own swap and row-return window)
+   surface as a typed refusal carrying the one-statement cleanup instead of
+   a raw constraint violation; after the cleanup, the idempotent re-run
+   validates the key. For the archive key, a live-only census runs once more
+   inside the transaction that creates or validates it. Both foreign-key
+   restorations retry only PostgreSQL deadlocks (`40P01`) up to three
+   attempts with backoff.
 
-No copy is dropped while any of its rows lacks a live twin, so a crash leaves
-every row in a live table or a recoverable copy. Before rebuilding the staging
+No copy is dropped while any of its rescuable rows lacks a live twin (a
+`job_events` row whose parent job is permanently gone is a committed
+cascade's artifact, not a rescuable row), so a crash leaves every row in a
+live table or a recoverable copy. Before rebuilding the staging
 schema or starting a fresh swap, the next run finishes the crashed swap under
-the same count and twin verification. Crash convergence, orphan absorption
-(after severing any legacy outbound foreign keys first), and staging
-foreign-key drops use the same parent-first locking and bounded `40P01` retry
-primitives.
+the same count and twin verification, re-anchoring a plain event table over
+any surviving crash copies in one bounded, `ACCESS EXCLUSIVE` transaction
+covering the live table and the trash across the ceiling read and the
+setval. The ceiling is read from the trash's own retired id sequence's
+`last_value` (metadata, never a scan of the index-stripped trash), running
+before the archive census and the absorption, so no writer can
+allocate an id a copy still holds while recovery is in flight. Crash
+convergence, orphan absorption (after severing any legacy outbound foreign
+keys first), and staging foreign-key drops use the same parent-first locking
+and bounded `40P01` retry primitives.
 
-Inside a caller-owned transaction, the vanilla table is filled before the
-metadata swap takes its locks so the bulk copy does not run under
-savepoint-retained `ACCESS EXCLUSIVE` locks; rows committed during that copy
-are reconciled under the swap lock. That reconciliation requires a
-`READ COMMITTED` caller transaction: PostgreSQL cannot advance a stable
-snapshot under `REPEATABLE READ` or `SERIALIZABLE`, so `disable_hypertables`
-refuses those transactions before any write.
+Inside a caller-owned transaction the swap is the only thing that runs under
+its locks: the bulk row copies and the row return would otherwise hold every
+writer for a whole-relation pass until the caller commits. The disable
+therefore swaps the empty vanilla shapes in atomically, leaves the verified
+trash and restore copies in place carrying every row, and the idempotent
+re-run's crash convergence returns the rows outside every exclusive window,
+with the same drift semantics as the autocommit path, because the trash
+carries every row committed before the rename (a writer's insert rides it,
+an update beats the heap's stale twin) and a cascade delete's artifacts die
+with the heap guard. The empty live event table keeps the swap's sequence
+anchor while those copies wait, so an insert committed before the re-run
+cannot reuse their historical IDs. That contract still requires a `READ COMMITTED`
+caller transaction: the swap's `max(id)` capture must see rows committed
+while its lock was pending, so `disable_hypertables` refuses
+stable-snapshot transactions before any write.
 
 ### Parentless archive attempts
 
@@ -396,11 +433,13 @@ Two more details to know:
   migrators only. A row committed between the count check and the rename lands
   in the trash and comes back. The swap refuses loudly if a hypertable's
   widened uniqueness admits rows the vanilla primary key cannot hold.
-- **The event id sequence.** The restored sequence is anchored forward to the
-  greater of its own position and the restored maximum id. On an empty restored
-  table, the next event id can reuse one id the prune watermark already claims
-  gone. A caught-up `watch_reclaims` consumer will not see that one event; a
-  lagging consumer fails visibly. This is one id, once, at the boundary.
+- **The event id sequence.** The restored sequence is anchored forward past
+  the restored maximum and the source sequence's last allocated ID, so IDs
+  whose rows retention deleted before the copy cannot be reissued. The final
+  anchor's maximum read and its `setval` share one short `SHARE ROW
+  EXCLUSIVE` transaction on `job_events`, and an already-called sequence keeps
+  its called flag even when the restored table is empty. A writer committing
+  around that boundary cannot be handed another writer's ID.
 
 ## Related documentation
 

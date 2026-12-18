@@ -3078,6 +3078,154 @@ async def test_disable_preserves_a_parent_found_only_in_the_pre_rename_restore_c
         await conn.close()
 
 
+async def test_disable_preserves_archive_rows_expiring_during_row_return(
+    timescale_dsn: str,
+) -> None:
+    """An expiry delete after the trash insert must not fail the restore.
+
+    The restore heap deliberately preserves an archive parent the expiry
+    sweep deletes during the copy window. That same guarantee covers the
+    row-return statement: the twin-verified absorb must restore the parent
+    rather than letting a stale pre-absorb count refuse the disable.
+    """
+    schema = "tsreturnexpiry_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    hold = _HoldAfterRowReturnConn(disable_conn, schema=schema, table="jobs_archive")
+    disable_task: asyncio.Task[HypertableReport] | None = None
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        now = datetime.now(UTC)
+        expired = await _seed_archived_parent_with_attempt(
+            setup_conn,
+            schema,
+            finished_at=now,
+            expire_at=now - timedelta(hours=1),
+        )
+        disable_task = asyncio.create_task(
+            disable_hypertables(
+                hold,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        )
+        try:
+            await asyncio.wait_for(hold.reached.wait(), 60)
+            swept = await archive_expiry_sweep(setup_conn, schema=schema, batch_size=100)
+            assert swept.total_deleted == 1
+            hold.release.set()
+            await asyncio.wait_for(disable_task, 60)
+        finally:
+            hold.release.set()
+            if not disable_task.done():
+                disable_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await disable_task
+
+        assert (
+            await setup_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs_archive WHERE id = $1', expired
+            )
+            == 1
+        ), "the restore heap must preserve the expiry-swept parent"
+        assert (
+            await setup_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_attempts_archive WHERE job_id = $1',
+                expired,
+            )
+            == 1
+        )
+        assert await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive') == (
+            seeded["jobs_archive"] + 1
+        )
+        assert await setup_conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".job_attempts_archive'
+        ) == (seeded["job_attempts_archive"] + 1)
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        hold.release.set()
+        if disable_task is not None and not disable_task.done():
+            disable_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await disable_task
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+
+
+async def test_disable_converges_crash_debris_holding_cascade_deleted_events(
+    timescale_dsn: str,
+) -> None:
+    """The rerun after a crashed disable: the leftover restore heap still
+    holds event rows a committed cascade delete removed from the source.
+
+    A disable that died between its pre-lock heap copy and the row return
+    leaves exactly the debris crash convergence absorbs. The heap's
+    parentless event rows are that cascade's committed artifacts (the
+    restored ``job_events -> jobs`` foreign key could never hold them), so
+    the absorb must drop them instead of resurrecting them into a
+    foreign-key violation that wedges every later run.
+    """
+    schema = "tscascadedebris_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        await enable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+        seeded = await _seed_history(conn, schema, n_events=20, n_archive=5, n_attempts=5)
+        contender_job = new_uuid()
+        await _seed_parent_job(conn, schema, contender_job)
+        await conn.executemany(
+            f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+            "VALUES ($1, clock_timestamp(), 'state_change', '{}'::jsonb)",
+            [(contender_job,), (contender_job,)],
+        )
+        # The crashed run's restore heap: copied before the contender's
+        # cascade committed, so it still holds the two event rows.
+        await _crash_copy(conn, schema, source="job_events", copy="job_events__restore")
+        await conn.execute(f'DELETE FROM "{schema}".jobs WHERE id = $1', contender_job)
+        await conn.execute(
+            f'ALTER TABLE "{schema}".job_events RENAME TO "job_events__hypertable_trash"'
+        )
+
+        report = await disable_hypertables(
+            conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+        )
+
+        assert set(report.converted) == {"job_events", "jobs_archive", "job_attempts_archive"}
+        assert await _hypertable_names(conn, schema) == set()
+        assert await _archive_attempts_fk_validated(conn, schema)
+        event_fk_validated = await conn.fetchval(
+            """
+            SELECT c.convalidated
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE c.conname = 'job_events_job_id_fkey' AND c.contype = 'f'
+              AND n.nspname = $1 AND t.relname = 'job_events'
+            """,
+            schema,
+        )
+        assert event_fk_validated is True, (
+            "the event foreign key must restore and validate over the rows the cascade kept"
+        )
+        assert (
+            await conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events')
+            == seeded["job_events"]
+        ), "the cascade's two events must stay deleted while every seeded event survives"
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_events WHERE job_id = $1',
+                contender_job,
+            )
+            == 0
+        ), "the cascade-deleted events must not resurrect from the restore heap"
+        await _assert_no_disable_debris(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
 @pytest.mark.parametrize(
     "copies",
     [
@@ -4918,32 +5066,135 @@ class _HoldBeforeLockConn:
         return getattr(self._inner, name)
 
 
-class _HoldAfterRowCopyConn:
-    """Pause after copying the live source, before the caller-path swap lock."""
+class _BoundaryRaceConn:
+    """Park at one statement boundary and record the whole statement stream.
+
+    *hold_predicate* names the seam a race must land on: the first matching
+    statement signals ``reached`` and parks until ``release``, while every
+    forwarded statement lands in ``statements`` so a test can also assert
+    what the disable did and did not execute.
+    """
+
+    def __init__(
+        self,
+        inner: asyncpg.Connection,
+        *,
+        hold_predicate: Callable[[str], bool],
+    ) -> None:
+        self._inner = inner
+        self._hold_predicate = hold_predicate
+        self.reached = asyncio.Event()
+        self.release = asyncio.Event()
+        self.statements: list[str] = []
+        self._fired = False
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        statement = sql.strip()
+        self.statements.append(statement)
+        if not self._fired and self._hold_predicate(statement):
+            self._fired = True
+            self.reached.set()
+            await self.release.wait()
+        return await self._inner.execute(sql, *args)
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        statement = sql.strip()
+        self.statements.append(statement)
+        if not self._fired and self._hold_predicate(statement):
+            self._fired = True
+            self.reached.set()
+            await self.release.wait()
+        return await self._inner.fetchval(sql, *args)
+
+    async def fetch(self, sql: str, *args: Any) -> list[Any]:
+        statement = sql.strip()
+        self.statements.append(statement)
+        if not self._fired and self._hold_predicate(statement):
+            self._fired = True
+            self.reached.set()
+            await self.release.wait()
+        return await self._inner.fetch(sql, *args)
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        statement = sql.strip()
+        self.statements.append(statement)
+        if not self._fired and self._hold_predicate(statement):
+            self._fired = True
+            self.reached.set()
+            await self.release.wait()
+        return await self._inner.fetchrow(sql, *args)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _HoldBeforeRowReturnConn:
+    """Pause after the metadata swap commits, before rows return from trash."""
 
     def __init__(self, inner: asyncpg.Connection, *, schema: str, table: str) -> None:
         self._inner = inner
         self._schema = schema
-        self._staging = f"{schema}__vanilla"
         self._table = table
         self.reached = asyncio.Event()
         self.release = asyncio.Event()
 
+    def _is_row_return(self, statement: str) -> bool:
+        return (
+            statement.startswith(f'INSERT INTO "{self._schema}"."{self._table}"')
+            and f'FROM "{self._schema}"."{self._table}__hypertable_trash"' in statement
+        )
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        statement = sql.strip()
+        if self._is_row_return(statement):
+            self.reached.set()
+            await self.release.wait()
+        return await self._inner.execute(sql, *args)
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        return await self._inner.fetchval(sql, *args)
+
+    async def fetch(self, sql: str, *args: Any) -> list[Any]:
+        return await self._inner.fetch(sql, *args)
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        return await self._inner.fetchrow(sql, *args)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _HoldAfterRowReturnConn(_HoldBeforeRowReturnConn):
+    """Pause after the trash rows return, before twin-verified absorption."""
+
     async def execute(self, sql: str, *args: Any) -> str:
         result = await self._inner.execute(sql, *args)
-        statement = sql.strip()
-        if (
-            statement.startswith("INSERT INTO")
-            and "WHERE NOT EXISTS" in statement
-            and f'"{self._schema}"."{self._table}"' in statement
-            and f'"{self._staging}"."{self._table}"' in statement
-        ):
+        if self._is_row_return(sql.strip()):
             self.reached.set()
             await self.release.wait()
         return result
 
+
+class _HoldAfterRestoreMaxReadConn:
+    """Pause after the behavior restore's live ``max(id)`` read has executed
+    and before the sequence anchor's setval, the seam a writer must not be
+    able to commit through on an empty restored table."""
+
+    def __init__(self, inner: asyncpg.Connection, *, schema: str) -> None:
+        self._inner = inner
+        self._max_read = f'SELECT max(id) FROM "{schema}".job_events'
+        self.reached = asyncio.Event()
+        self.release = asyncio.Event()
+
     async def fetchval(self, sql: str, *args: Any) -> Any:
-        return await self._inner.fetchval(sql, *args)
+        result = await self._inner.fetchval(sql, *args)
+        if sql.strip() == self._max_read:
+            self.reached.set()
+            await self.release.wait()
+        return result
+
+    async def execute(self, sql: str, *args: Any) -> str:
+        return await self._inner.execute(sql, *args)
 
     async def fetch(self, sql: str, *args: Any) -> list[Any]:
         return await self._inner.fetch(sql, *args)
@@ -5053,9 +5304,10 @@ async def test_disable_lock_order_waits_on_parent_jobs_before_job_events(
     contender = await asyncpg.connect(timescale_dsn)
     try:
         seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
-        # The contender deletes a job with a live attempt row (a real cascade)
-        # but no event rows: a concurrent delete of event rows would race the
-        # pre-lock row copy by design.
+        # The contender deletes a job with a live attempt row and two event
+        # rows: both cascade over job_events while the disable's pre-lock row
+        # copy already holds them, the exact production race the swap's
+        # copy-window semantics must survive.
         contender_job = new_uuid()
         await _seed_parent_job(setup_conn, schema, contender_job)
         await setup_conn.execute(
@@ -5063,6 +5315,11 @@ async def test_disable_lock_order_waits_on_parent_jobs_before_job_events(
                 finished_at, outcome, metadata)
             VALUES ($1, 1, now(), now() + interval '1 minute', 'succeeded', '{{}}'::jsonb)""",
             contender_job,
+        )
+        await setup_conn.executemany(
+            f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+            "VALUES ($1, clock_timestamp(), 'state_change', '{}'::jsonb)",
+            [(contender_job,), (contender_job,)],
         )
         event_chunks = await _chunk_relations(setup_conn, schema, "job_events")
         assert event_chunks, "the fixture must have a real job_events chunk"
@@ -5147,7 +5404,17 @@ async def test_disable_lock_order_waits_on_parent_jobs_before_job_events(
             )
             == 0
         ), "the executed cascading delete must remove the contender's attempt row"
-        assert await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events') == 20
+        assert (
+            await setup_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_events WHERE job_id = $1',
+                contender_job,
+            )
+            == 0
+        ), "the committed cascade must remove the contender's event rows"
+        assert (
+            await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events')
+            == seeded["job_events"]
+        ), "the cascaded events must die with their job while every seeded event survives"
         assert (
             await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive')
             == seeded["jobs_archive"]
@@ -5456,6 +5723,1066 @@ async def test_disable_blocks_job_events_insert_until_anchored_swap_commits(
         await writer_conn.close()
 
 
+async def test_disable_sequence_anchor_covers_events_only_in_restore_heap(
+    timescale_dsn: str,
+) -> None:
+    """The swap sequence anchor must cover heap-only rows as well as trash.
+
+    The event TTL sweep can delete the newest source event after the restore
+    heap is copied. A concurrent insert between the swap commit and heap
+    absorption must not reuse that event's id: the twin guard keys on id, so
+    reuse would silently discard the historical heap row as the new row's
+    supposed twin.
+    """
+    schema = "tsheapanchor_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    copy_hold = _HoldBeforeLockConn(disable_conn, schema=schema, table="job_events")
+    return_hold = _HoldBeforeRowReturnConn(copy_hold, schema=schema, table="job_events")
+    disable_task: asyncio.Task[HypertableReport] | None = None
+    writer_task: asyncio.Task[Any] | None = None
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        heap_only_id = int(await setup_conn.fetchval(f'SELECT max(id) FROM "{schema}".job_events'))
+        await setup_conn.execute(
+            f'UPDATE "{schema}".job_events '
+            "SET detail = jsonb_build_object('origin', 'restore-heap') WHERE id = $1",
+            heap_only_id,
+        )
+        parent_id = await setup_conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
+        assert parent_id is not None
+        disable_task = asyncio.create_task(
+            disable_hypertables(
+                return_hold,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        )
+        try:
+            await asyncio.wait_for(copy_hold.reached.wait(), 60)
+            # The production event TTL sweep issues this same delete after the
+            # heap copy; the source's newest id now exists only in that heap.
+            await setup_conn.execute(
+                f'DELETE FROM "{schema}".job_events WHERE id = $1', heap_only_id
+            )
+            copy_hold.release.set()
+            await asyncio.wait_for(return_hold.reached.wait(), 60)
+            trash_max = int(
+                await setup_conn.fetchval(
+                    f'SELECT max(id) FROM "{schema}".job_events__hypertable_trash'
+                )
+            )
+            assert trash_max < heap_only_id
+            writer_task = asyncio.create_task(
+                writer_conn.fetchval(
+                    f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+                    "VALUES ($1, clock_timestamp(), 'state_change', "
+                    "jsonb_build_object('origin', 'concurrent-writer')) RETURNING id",
+                    parent_id,
+                )
+            )
+            writer_id = int(await asyncio.wait_for(writer_task, 30))
+            assert writer_id > trash_max
+            return_hold.release.set()
+            await asyncio.wait_for(disable_task, 60)
+        finally:
+            copy_hold.release.set()
+            return_hold.release.set()
+            if writer_task is not None and not writer_task.done():
+                writer_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await writer_task
+            if not disable_task.done():
+                disable_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await disable_task
+
+        assert writer_id != heap_only_id, (
+            "the concurrent insert must not reuse the heap-only historical event's id"
+        )
+        rows = await setup_conn.fetch(f'SELECT id, detail FROM "{schema}".job_events')
+        by_id = {int(row["id"]): row["detail"] for row in rows}
+        assert len(rows) == seeded["job_events"] + 1
+        assert json.loads(by_id[heap_only_id])["origin"] == "restore-heap"
+        assert json.loads(by_id[writer_id])["origin"] == "concurrent-writer"
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        copy_hold.release.set()
+        return_hold.release.set()
+        if disable_task is not None and not disable_task.done():
+            disable_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await disable_task
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await writer_conn.close()
+
+
+@pytest.mark.parametrize("remaining_events", [1, 0], ids=["rows-remain", "empty-after-retention"])
+async def test_disable_sequence_covers_ids_deleted_before_the_copy(
+    timescale_dsn: str, remaining_events: int
+) -> None:
+    """Retention before a disable must not let the restored sequence go backward.
+
+    The source sequence remembers allocations even after their rows are gone.
+    Anchoring only to the rows left in the two copies reissues those deleted IDs,
+    including IDs the event-prune watermark already reports as deleted.
+    """
+    schema = "tsallocatedanchor_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _enable_for_disable_test(conn, timescale_dsn, schema, n_events=5)
+        highest_allocated_id = int(
+            await conn.fetchval(f'SELECT max(id) FROM "{schema}".job_events')
+        )
+        await conn.execute(f'DELETE FROM "{schema}".job_events WHERE id > $1', remaining_events)
+        parent_id = await conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
+        assert parent_id is not None
+
+        await disable_hypertables(
+            conn,
+            schema=schema,
+            settings=_vanilla_settings(timescale_dsn, schema),
+        )
+        new_id = int(
+            await conn.fetchval(
+                f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind) '
+                "VALUES ($1, clock_timestamp(), 'state_change') RETURNING id",
+                parent_id,
+            )
+        )
+
+        assert new_id > highest_allocated_id, (
+            "the restored sequence must cover IDs allocated before retention deleted their rows"
+        )
+        assert await conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events') == (
+            remaining_events + 1
+        )
+        await _assert_no_disable_debris(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_disable_recovers_renamed_back_trash_with_freed_event_sequence(
+    timescale_dsn: str,
+) -> None:
+    """Legacy rename-back recovery must read the owned sequence after name freeing.
+
+    A crash after renaming ``job_events`` to its trash and freeing its vanilla
+    names leaves the hypertable's owned sequence renamed to
+    ``job_events_id_seq__hypertable_trash``. Renaming the table back does not
+    rename that sequence, so the subsequent swap must discover the owned
+    sequence from the catalogs, preserve its allocated ceiling across deleted
+    rows, and leave no trash table or sequence debris behind.
+    """
+    schema = "tsrenamebackseq_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _enable_for_disable_test(conn, timescale_dsn, schema, n_events=5)
+        highest_allocated_id = int(
+            await conn.fetchval(f'SELECT max(id) FROM "{schema}".job_events')
+        )
+        # Delete the newest row so max(id) sits strictly below the sequence's
+        # allocated ceiling, proving the renamed sequence itself is read.
+        await conn.execute(f'DELETE FROM "{schema}".job_events WHERE id = $1', highest_allocated_id)
+        expected_rows = [
+            (int(row["id"]), row["job_id"], row["kind"], row["detail"])
+            for row in await conn.fetch(
+                f'SELECT id, job_id, kind, detail FROM "{schema}".job_events ORDER BY id ASC'
+            )
+        ]
+        assert len(expected_rows) == 4
+        assert expected_rows[-1][0] < highest_allocated_id
+        parent_id = await conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
+        assert parent_id is not None
+
+        # Reproduce the legacy crash state after the trash rename and name
+        # freeing, before the staging table moves into place.
+        await conn.execute(
+            f'ALTER TABLE "{schema}".job_events RENAME TO job_events__hypertable_trash'
+        )
+        await timescale_mod._free_vanilla_names(  # pyright: ignore[reportPrivateUsage]  # Why: reproduces the exact legacy crash state after name freeing.
+            conn, schema, "job_events__hypertable_trash"
+        )
+        assert not await _relation_exists(conn, schema, "job_events_id_seq")
+        assert await _relation_exists(conn, schema, "job_events_id_seq__hypertable_trash")
+
+        report = await disable_hypertables(
+            conn,
+            schema=schema,
+            settings=_vanilla_settings(timescale_dsn, schema),
+        )
+        assert "job_events" in report.converted
+        assert not await timescale_mod._is_hypertable(  # pyright: ignore[reportPrivateUsage]  # Why: verifies the recovered table is plain vanilla.
+            conn, schema, "job_events"
+        )
+
+        restored_rows = [
+            (int(row["id"]), row["job_id"], row["kind"], row["detail"])
+            for row in await conn.fetch(
+                f'SELECT id, job_id, kind, detail FROM "{schema}".job_events ORDER BY id ASC'
+            )
+        ]
+        assert restored_rows == expected_rows
+
+        new_id = int(
+            await conn.fetchval(
+                f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind) '
+                "VALUES ($1, clock_timestamp(), 'state_change') RETURNING id",
+                parent_id,
+            )
+        )
+        assert new_id > highest_allocated_id, (
+            "post-disable inserts must continue past allocations recorded on the "
+            "freed trash sequence"
+        )
+
+        leftover_debris = await conn.fetch(
+            """
+            SELECT c.relname, c.relkind
+            FROM pg_class c
+            JOIN pg_namespace n ON n.oid = c.relnamespace
+            WHERE n.nspname = $1
+              AND (c.relname LIKE '%__hypertable_trash%' OR c.relname LIKE '%__restore%')
+            """,
+            schema,
+        )
+        assert leftover_debris == []
+        assert await _relation_exists(conn, schema, "job_events_id_seq")
+        await _assert_no_disable_debris(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_crash_convergence_anchors_sequence_before_absorbing_heap(
+    timescale_dsn: str,
+) -> None:
+    """Legacy crash debris must not publish a heap-only id during recovery.
+
+    A crashed earlier disable can leave the plain live table, trash, and a
+    restore heap whose newest id the old swap never included in its anchor.
+    Convergence must raise that anchor before absorbing the heap, or a
+    concurrent writer reuses the id and the twin guard drops the old event.
+    """
+    schema = "tscrashedanchor_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    first_task: asyncio.Task[HypertableReport] | None = None
+    second_task: asyncio.Task[HypertableReport] | None = None
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        heap_only_id = int(await setup_conn.fetchval(f'SELECT max(id) FROM "{schema}".job_events'))
+        await setup_conn.execute(
+            f'UPDATE "{schema}".job_events '
+            "SET detail = jsonb_build_object('origin', 'restore-heap') WHERE id = $1",
+            heap_only_id,
+        )
+        parent_id = await setup_conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
+        assert parent_id is not None
+        copy_hold = _HoldBeforeLockConn(disable_conn, schema=schema, table="job_events")
+        crash = _CrashAtSwapStageConn(copy_hold, stage="after-insert", victim_table="job_events")
+        first_task = asyncio.create_task(
+            disable_hypertables(
+                crash,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        )
+        try:
+            await asyncio.wait_for(copy_hold.reached.wait(), 60)
+            await setup_conn.execute(
+                f'DELETE FROM "{schema}".job_events WHERE id = $1', heap_only_id
+            )
+            copy_hold.release.set()
+            with pytest.raises(RuntimeError, match="injected crash"):
+                await asyncio.wait_for(first_task, 60)
+        finally:
+            copy_hold.release.set()
+            if not first_task.done():
+                first_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await first_task
+
+        trash_max = int(
+            await setup_conn.fetchval(
+                f'SELECT max(id) FROM "{schema}".job_events__hypertable_trash'
+            )
+        )
+        assert trash_max < heap_only_id
+        # The old swap anchored only to the trash. Reproduce that legacy
+        # sequence state exactly; the live plain table and both copies remain.
+        await setup_conn.execute(
+            "SELECT setval($1::regclass, $2, true)",
+            f'"{schema}".job_events_id_seq',
+            trash_max,
+        )
+        absorb_hold = _HoldBeforeLockConn(disable_conn, schema=schema, table="job_events__restore")
+        second_task = asyncio.create_task(
+            disable_hypertables(
+                absorb_hold,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        )
+        try:
+            await asyncio.wait_for(absorb_hold.reached.wait(), 60)
+            writer_id = int(
+                await writer_conn.fetchval(
+                    f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+                    "VALUES ($1, clock_timestamp(), 'state_change', "
+                    "jsonb_build_object('origin', 'concurrent-writer')) RETURNING id",
+                    parent_id,
+                )
+            )
+            absorb_hold.release.set()
+            await asyncio.wait_for(second_task, 60)
+        finally:
+            absorb_hold.release.set()
+            if not second_task.done():
+                second_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await second_task
+
+        assert writer_id != heap_only_id, (
+            "recovery must anchor past the heap before a writer can reuse its historical id"
+        )
+        rows = await setup_conn.fetch(f'SELECT id, detail FROM "{schema}".job_events')
+        by_id = {int(row["id"]): row["detail"] for row in rows}
+        assert len(rows) == seeded["job_events"] + 1
+        assert json.loads(by_id[heap_only_id])["origin"] == "restore-heap"
+        assert json.loads(by_id[writer_id])["origin"] == "concurrent-writer"
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        for task in (first_task, second_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await writer_conn.close()
+
+
+async def _event_lock_held_by_another_session(conn: asyncpg.Connection, schema: str) -> bool:
+    """Whether another session holds a granted ACCESS EXCLUSIVE lock on the
+    schema's plain ``job_events`` (the recovery anchor's lock, held across
+    its ceiling read and setval)."""
+    return bool(
+        await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_locks
+                JOIN pg_class c ON c.oid = pg_locks.relation
+                JOIN pg_namespace n ON n.oid = c.relnamespace
+                WHERE pg_locks.granted
+                  AND pg_locks.mode = 'AccessExclusiveLock'
+                  AND pg_locks.pid <> pg_backend_pid()
+                  AND n.nspname = $1
+                  AND c.relname = 'job_events'
+            )
+            """,
+            schema,
+        )
+    )
+
+
+async def _event_writer_waiting_on_lock(conn: asyncpg.Connection, schema: str) -> bool:
+    """Whether another session's insert into the schema's ``job_events`` is
+    blocked on a lock (the behavior restore's anchor holding the table
+    against writers across its read and setval)."""
+    return bool(
+        await conn.fetchval(
+            """
+            SELECT EXISTS (
+                SELECT 1
+                FROM pg_stat_activity
+                WHERE datname = current_database()
+                  AND pid <> pg_backend_pid()
+                  AND wait_event_type = 'Lock'
+                  AND state = 'active'
+                  AND query LIKE '%INSERT INTO%'
+                  AND query LIKE $1
+            )
+            """,
+            f'%"{schema}"."job_events"%',
+        )
+    )
+
+
+async def _insert_event_once_visible(conn: asyncpg.Connection, schema: str, parent_id: Any) -> int:
+    """Insert one event as soon as the live table is public, retrying the
+    undefined-table error an uncommitted (still-private) move raises (a
+    bounded condition wait, never a blind sleep)."""
+    insert_sql = (
+        f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+        "VALUES ($1, clock_timestamp(), 'state_change', "
+        "jsonb_build_object('origin', 'concurrent-writer')) RETURNING id"
+    )
+    deadline = asyncio.get_running_loop().time() + 60
+    while True:
+        try:
+            return int(await conn.fetchval(insert_sql, parent_id))
+        except asyncpg.UndefinedTableError:
+            if asyncio.get_running_loop().time() >= deadline:
+                raise
+            await asyncio.sleep(0.01)
+
+
+async def test_recovery_anchor_is_atomic_across_scan_and_setval(
+    timescale_dsn: str,
+) -> None:
+    """A writer landing exactly between the recovery anchor's ceiling read
+    and its setval must not be handed an id a crash copy still holds.
+
+    An anchor that reads the copies and sets the sequence as two separate
+    unlocked statements after the archive census lets a concurrent
+    insert allocate the heap-only id inside that gap, and the id-only twin
+    guard then trades the historical row for the unrelated new one: silent
+    data loss. The anchored recovery is one bounded transaction holding
+    ACCESS EXCLUSIVE on the live event table (and the trash, which a
+    pre-rename writer transaction can still commit into) across the
+    ceiling read and the setval, and it runs before the archive census, so
+    the census window is covered too. The ceiling itself is the trash's
+    retired id sequence's metadata, never a scan of the stripped,
+    index-free trash under that lock.
+    """
+    schema = "tsanchoratomic_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    first_task: asyncio.Task[HypertableReport] | None = None
+    second_task: asyncio.Task[HypertableReport] | None = None
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        heap_only_id = int(await setup_conn.fetchval(f'SELECT max(id) FROM "{schema}".job_events'))
+        await setup_conn.execute(
+            f'UPDATE "{schema}".job_events '
+            "SET detail = jsonb_build_object('origin', 'restore-heap') WHERE id = $1",
+            heap_only_id,
+        )
+        parent_id = await setup_conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
+        assert parent_id is not None
+        copy_hold = _HoldBeforeLockConn(disable_conn, schema=schema, table="job_events")
+        crash = _CrashAtSwapStageConn(copy_hold, stage="after-insert", victim_table="job_events")
+        first_task = asyncio.create_task(
+            disable_hypertables(
+                crash,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        )
+        try:
+            await asyncio.wait_for(copy_hold.reached.wait(), 60)
+            await setup_conn.execute(
+                f'DELETE FROM "{schema}".job_events WHERE id = $1', heap_only_id
+            )
+            copy_hold.release.set()
+            with pytest.raises(RuntimeError, match="injected crash"):
+                await asyncio.wait_for(first_task, 60)
+        finally:
+            copy_hold.release.set()
+            if not first_task.done():
+                first_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await first_task
+
+        trash_max = int(
+            await setup_conn.fetchval(
+                f'SELECT max(id) FROM "{schema}".job_events__hypertable_trash'
+            )
+        )
+        assert trash_max < heap_only_id
+        # The old swap anchored only to the trash. Reproduce that legacy
+        # sequence state exactly; the live plain table and both copies remain.
+        await setup_conn.execute(
+            "SELECT setval($1::regclass, $2, true)",
+            f'"{schema}".job_events_id_seq',
+            trash_max,
+        )
+
+        retired_sequence = f'"{schema}"."job_events_id_seq__hypertable_trash"'
+        race = _BoundaryRaceConn(
+            disable_conn,
+            # Park at the anchor's ceiling read wherever the code takes it:
+            # the retired sequence's metadata (the locked section's only
+            # read over the copies), or an anchor that instead scans the
+            # stripped trash, a statement the assertions below refuse.
+            hold_predicate=lambda sql: (
+                retired_sequence in sql
+                or ("max(id)" in sql and f'"{schema}"."job_events__hypertable_trash"' in sql)
+            ),
+        )
+        second_task = asyncio.create_task(
+            disable_hypertables(
+                race,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        )
+        writer_task: asyncio.Task[int] | None = None
+        try:
+            await asyncio.wait_for(race.reached.wait(), 60)
+            writer_task = asyncio.create_task(
+                writer_conn.fetchval(
+                    f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+                    "VALUES ($1, clock_timestamp(), 'state_change', "
+                    "jsonb_build_object('origin', 'concurrent-writer')) RETURNING id",
+                    parent_id,
+                )
+            )
+            # The anchored recovery holds ACCESS EXCLUSIVE on the live
+            # event table across the parked ceiling read, so the writer
+            # parks on that lock; an unlocked anchor lets the writer commit
+            # straight into the gap. Drive off whichever state is live (a
+            # bounded either/or wait, never a blind sleep).
+            deadline = asyncio.get_running_loop().time() + 30
+            while not writer_task.done():
+                if await _event_lock_held_by_another_session(setup_conn, schema):
+                    break
+                assert asyncio.get_running_loop().time() < deadline, (
+                    "neither the writer's commit nor the anchor's lock appeared"
+                )
+                await asyncio.sleep(0.01)
+            race.release.set()
+            await asyncio.wait_for(second_task, 60)
+            assert writer_task is not None
+            writer_id = int(await asyncio.wait_for(writer_task, 60))
+        finally:
+            race.release.set()
+            if writer_task is not None and not writer_task.done():
+                writer_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await writer_task
+            if not second_task.done():
+                second_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await second_task
+
+        assert writer_id != heap_only_id, (
+            "the anchored sequence must hand the writer a fresh id, not the heap-only one"
+        )
+        rows = await setup_conn.fetch(f'SELECT id, detail FROM "{schema}".job_events')
+        by_id = {int(row["id"]): row["detail"] for row in rows}
+        assert len(rows) == seeded["job_events"] + 1
+        assert json.loads(by_id[heap_only_id])["origin"] == "restore-heap", (
+            "the heap's historical row must survive instead of being twin-dropped "
+            "for the writer's unrelated row"
+        )
+        assert json.loads(by_id[writer_id])["origin"] == "concurrent-writer"
+        # The anchor ran before the archive census: the census window is closed.
+        setval_at = next(i for i, s in enumerate(race.statements) if "SELECT setval(" in s)
+        census_at = next(i for i, s in enumerate(race.statements) if "logical_orphans" in s)
+        assert setval_at < census_at, "the recovery anchor must precede the archive census"
+        # The trash's ceiling came from its retired sequence's metadata: the
+        # anchor never scans the stripped, index-free trash under the
+        # recovery lock (a whole-relation pass that would hold every event
+        # writer for the scan's duration).
+        assert any(retired_sequence in s for s in race.statements), (
+            "the recovery anchor must read the trash's retired sequence metadata"
+        )
+        assert not any(
+            "max(id)" in s and f'"{schema}"."job_events__hypertable_trash"' in s
+            for s in race.statements
+        ), "the recovery anchor must never scan the trash under its lock"
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        for task in (first_task, second_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await writer_conn.close()
+
+
+async def test_caller_transaction_recovery_anchor_covers_concurrent_insert(
+    timescale_dsn: str,
+) -> None:
+    """Caller-owned recovery must not reopen the read-to-setval ID race."""
+    schema = "tscallanchor_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    disable_task: asyncio.Task[None] | None = None
+    writer_task: asyncio.Task[int] | None = None
+    race: _BoundaryRaceConn | None = None
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        await disable_hypertables(
+            setup_conn,
+            schema=schema,
+            settings=_vanilla_settings(timescale_dsn, schema),
+        )
+        heap_only_id = int(await setup_conn.fetchval(f'SELECT max(id) FROM "{schema}".job_events'))
+        await setup_conn.execute(
+            f'UPDATE "{schema}".job_events '
+            "SET detail = jsonb_build_object('origin', 'restore-heap') WHERE id = $1",
+            heap_only_id,
+        )
+        await setup_conn.execute(
+            f'CREATE TABLE "{schema}".job_events__restore AS SELECT * FROM "{schema}".job_events'
+        )
+        await setup_conn.execute(
+            f'CREATE TABLE "{schema}".job_events__hypertable_trash '
+            f'AS SELECT * FROM "{schema}".job_events WHERE id <> $1',
+            heap_only_id,
+        )
+        await setup_conn.execute(f'DELETE FROM "{schema}".job_events WHERE id = $1', heap_only_id)
+        trash_max = int(
+            await setup_conn.fetchval(
+                f'SELECT max(id) FROM "{schema}".job_events__hypertable_trash'
+            )
+        )
+        assert trash_max < heap_only_id
+        # A committed swap retires the trash's id sequence under its own
+        # suffixed name, owned by the trash's id column exactly as the
+        # hypertable's own sequence was; the fixture models that retired
+        # sequence at the ceiling the trash's rows reached.
+        await setup_conn.execute(f'CREATE SEQUENCE "{schema}".job_events_id_seq__hypertable_trash')
+        await setup_conn.execute(
+            f'ALTER SEQUENCE "{schema}".job_events_id_seq__hypertable_trash '
+            f'OWNED BY "{schema}".job_events__hypertable_trash.id'
+        )
+        await setup_conn.execute(
+            "SELECT setval($1::regclass, $2, true)",
+            f'"{schema}".job_events_id_seq__hypertable_trash',
+            trash_max,
+        )
+        await setup_conn.execute(
+            "SELECT setval($1::regclass, $2, true)",
+            f'"{schema}".job_events_id_seq',
+            trash_max,
+        )
+        parent_id = await setup_conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
+        assert parent_id is not None
+
+        race = _BoundaryRaceConn(
+            disable_conn,
+            hold_predicate=lambda sql: "SELECT setval(" in sql,
+        )
+
+        async def _disable_in_caller_transaction() -> None:
+            async with disable_conn.transaction(isolation="read_committed"):
+                await disable_hypertables(
+                    race,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                    schema=schema,
+                    settings=_vanilla_settings(timescale_dsn, schema),
+                )
+
+        disable_task = asyncio.create_task(_disable_in_caller_transaction())
+        try:
+            await asyncio.wait_for(race.reached.wait(), 60)
+            writer_task = asyncio.create_task(
+                writer_conn.fetchval(
+                    f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+                    "VALUES ($1, clock_timestamp(), 'state_change', "
+                    "jsonb_build_object('origin', 'concurrent-writer')) RETURNING id",
+                    parent_id,
+                )
+            )
+            deadline = asyncio.get_running_loop().time() + 30
+            while not writer_task.done():
+                if await _event_lock_held_by_another_session(setup_conn, schema):
+                    break
+                assert asyncio.get_running_loop().time() < deadline, (
+                    "neither the writer's commit nor the anchor's lock appeared"
+                )
+                await asyncio.sleep(0.01)
+            race.release.set()
+            await asyncio.wait_for(disable_task, 60)
+            writer_id = int(await asyncio.wait_for(writer_task, 60))
+        finally:
+            race.release.set()
+            if writer_task is not None and not writer_task.done():
+                writer_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await writer_task
+            if not disable_task.done():
+                disable_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await disable_task
+
+        assert writer_id != heap_only_id, (
+            "caller-owned recovery must not hand the writer a heap-only historical id"
+        )
+        rows = await setup_conn.fetch(f'SELECT id, detail FROM "{schema}".job_events')
+        by_id = {int(row["id"]): row["detail"] for row in rows}
+        assert len(rows) == seeded["job_events"] + 1
+        assert json.loads(by_id[heap_only_id])["origin"] == "restore-heap"
+        assert json.loads(by_id[writer_id])["origin"] == "concurrent-writer"
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        if race is not None:
+            race.release.set()
+        for task in (disable_task, writer_task):
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await writer_conn.close()
+
+
+async def test_legacy_staging_move_anchors_before_the_table_becomes_public(
+    timescale_dsn: str,
+) -> None:
+    """A writer landing after the legacy recovery's staging move commits must
+    not draw an id from the moved-in table's fresh sequence before the
+    recovery anchor has covered the heap.
+
+    A convergence that commits the move, drops the travelled foreign keys,
+    and only then anchors lets a concurrent insert allocate id 1 from the
+    never-incremented staging sequence, and the id-only twin guard then
+    trades the heap's historical row 1 for the unrelated new row. The
+    move and the anchor must share ONE transaction, so the table only
+    becomes public with its sequence already covered.
+    """
+    schema = "tsanchorlegacy_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    disable_task: asyncio.Task[HypertableReport] | None = None
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        historical_id = int(await setup_conn.fetchval(f'SELECT min(id) FROM "{schema}".job_events'))
+        await setup_conn.execute(
+            f'UPDATE "{schema}".job_events '
+            "SET detail = jsonb_build_object('origin', 'restore-heap') WHERE id = $1",
+            historical_id,
+        )
+        # Hand-build the old ordering's debris for job_events: the heap copy
+        # exists, the hypertable is gone (the legacy drop ran before its set
+        # SCHEMA), and the staging schema still holds the fresh vanilla table.
+        await setup_conn.execute(
+            f'CREATE TABLE "{schema}".job_events__restore AS SELECT * FROM "{schema}".job_events'
+        )
+        await setup_conn.execute(f'DROP TABLE "{schema}".job_events')
+        await apply_pending(setup_conn, schema=f"{schema}__vanilla")
+        parent_id = await setup_conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
+        assert parent_id is not None
+        max_id_before = int(
+            await setup_conn.fetchval(f'SELECT max(id) FROM "{schema}".job_events__restore')
+        )
+        assert historical_id < max_id_before
+
+        race = _BoundaryRaceConn(
+            disable_conn,
+            hold_predicate=lambda sql: (
+                "max(id)" in sql and f'"{schema}"."job_events__restore"' in sql
+            ),
+        )
+        disable_task = asyncio.create_task(
+            disable_hypertables(
+                race,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        )
+        writer_task: asyncio.Task[int] | None = None
+        try:
+            await asyncio.wait_for(race.reached.wait(), 60)
+            writer_task = asyncio.create_task(
+                _insert_event_once_visible(writer_conn, schema, parent_id)
+            )
+            # The atomic move-and-anchor keeps the table private at the
+            # parked scan, so the insert retries until that transaction
+            # commits. A move committed on its own lets the insert land
+            # now, before the anchor runs and with the sequence fresh.
+            if not await setup_conn.fetchval(
+                "SELECT to_regclass($1) IS NULL", f'"{schema}".job_events'
+            ):
+                await asyncio.wait_for(writer_task, 30)
+            race.release.set()
+            await asyncio.wait_for(disable_task, 60)
+            assert writer_task is not None
+            writer_id = int(await asyncio.wait_for(writer_task, 60))
+        finally:
+            race.release.set()
+            if writer_task is not None and not writer_task.done():
+                writer_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await writer_task
+            if not disable_task.done():
+                disable_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await disable_task
+
+        assert writer_id > max_id_before, (
+            f"the published table's sequence must already cover the heap "
+            f"(writer drew {writer_id} against heap max {max_id_before})"
+        )
+        rows = await setup_conn.fetch(f'SELECT id, detail FROM "{schema}".job_events')
+        by_id = {int(row["id"]): row["detail"] for row in rows}
+        assert len(rows) == seeded["job_events"] + 1
+        assert json.loads(by_id[historical_id])["origin"] == "restore-heap", (
+            "the heap's historical row must survive instead of being twin-dropped "
+            "for the writer's unrelated row"
+        )
+        assert json.loads(by_id[writer_id])["origin"] == "concurrent-writer"
+        assert await _hypertable_names(setup_conn, schema) == set()
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        if disable_task is not None and not disable_task.done():
+            disable_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await disable_task
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await writer_conn.close()
+
+
+async def test_empty_crash_copy_does_not_reset_event_sequence(
+    timescale_dsn: str,
+) -> None:
+    """An empty restore heap contributes no ceiling and no empty-table flag."""
+    schema = "tsemptyanchor_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    hold = _HoldBeforeLockConn(disable_conn, schema=schema, table="job_events__restore")
+    disable_task: asyncio.Task[HypertableReport] | None = None
+    try:
+        await _migrate(setup_conn, schema)
+        seeded = await _seed_history(setup_conn, schema, n_events=5, n_archive=2, n_attempts=2)
+        await setup_conn.execute(
+            f'CREATE TABLE "{schema}".job_events__restore '
+            f'AS SELECT * FROM "{schema}".job_events WHERE false'
+        )
+        parent_id = await setup_conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
+        disable_task = asyncio.create_task(
+            disable_hypertables(
+                hold,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        )
+        try:
+            await asyncio.wait_for(hold.reached.wait(), 60)
+            new_id = int(
+                await writer_conn.fetchval(
+                    f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind) '
+                    "VALUES ($1, clock_timestamp(), 'state_change') RETURNING id",
+                    parent_id,
+                )
+            )
+            hold.release.set()
+            await asyncio.wait_for(disable_task, 60)
+        finally:
+            hold.release.set()
+            if not disable_task.done():
+                disable_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await disable_task
+
+        assert new_id > seeded["job_events"]
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        hold.release.set()
+        if disable_task is not None and not disable_task.done():
+            disable_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await disable_task
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await writer_conn.close()
+
+
+async def test_final_anchor_on_an_empty_restored_table_is_atomic_across_read_and_setval(
+    timescale_dsn: str,
+) -> None:
+    """Two writers around the behavior restore's empty-table anchor must
+    both land, on distinct ids.
+
+    An anchor that reads the restored maximum and later resets a used
+    sequence's ``is_called`` flag as two separate unlocked statements hands
+    the second writer the very id the first one committed between them:
+    ``GREATEST`` protects the numeric value, never the flag, so the next
+    ``nextval`` reissues it and the insert dies on the primary key. The
+    behavior restore wraps the read and the setval in one short ``SHARE
+    ROW EXCLUSIVE`` transaction on ``job_events`` (an indexed maximum
+    probe and one ``setval``, never the foreign-key validation that
+    follows), so a writer either commits before the read (and is seen by
+    it) or parks on the lock and draws a fresh id after it.
+    """
+    schema = "tsfinalanchor_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    disable_task: asyncio.Task[HypertableReport] | None = None
+    writer_task: asyncio.Task[int] | None = None
+    hold = _HoldAfterRestoreMaxReadConn(disable_conn, schema=schema)
+    try:
+        await _enable_for_disable_test(setup_conn, timescale_dsn, schema, n_events=0)
+        parent_id = await setup_conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
+        assert parent_id is not None
+        disable_task = asyncio.create_task(
+            disable_hypertables(
+                hold,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        )
+        try:
+            await asyncio.wait_for(hold.reached.wait(), 60)
+            writer_task = asyncio.create_task(
+                writer_conn.fetchval(
+                    f'INSERT INTO "{schema}"."job_events" (job_id, occurred_at, kind, detail) '
+                    "VALUES ($1, clock_timestamp(), 'state_change', "
+                    "jsonb_build_object('origin', 'first-writer')) RETURNING id",
+                    parent_id,
+                )
+            )
+            # The anchored restore holds SHARE ROW EXCLUSIVE on job_events
+            # across the parked read, so the writer parks on that lock; an
+            # unlocked anchor lets the writer commit straight into the gap.
+            # Drive off whichever state is live (a bounded either/or wait,
+            # never a blind sleep).
+            deadline = asyncio.get_running_loop().time() + 30
+            while not writer_task.done():
+                if await _event_writer_waiting_on_lock(setup_conn, schema):
+                    break
+                assert asyncio.get_running_loop().time() < deadline, (
+                    "neither the writer's commit nor the anchor's lock appeared"
+                )
+                await asyncio.sleep(0.01)
+            hold.release.set()
+            await asyncio.wait_for(disable_task, 60)
+            first_id = int(await asyncio.wait_for(writer_task, 60))
+        finally:
+            hold.release.set()
+            if writer_task is not None and not writer_task.done():
+                writer_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await writer_task
+            if not disable_task.done():
+                disable_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await disable_task
+
+        second_id = int(
+            await setup_conn.fetchval(
+                f'INSERT INTO "{schema}"."job_events" (job_id, occurred_at, kind, detail) '
+                "VALUES ($1, clock_timestamp(), 'state_change', "
+                "jsonb_build_object('origin', 'second-writer')) RETURNING id",
+                parent_id,
+            )
+        )
+        assert second_id != first_id, (
+            "the empty-table anchor must not reissue the id the first writer committed "
+            "between the read and the setval"
+        )
+        rows = await setup_conn.fetch(f'SELECT id, detail FROM "{schema}"."job_events"')
+        by_id = {int(row["id"]): row["detail"] for row in rows}
+        assert len(rows) == 2
+        assert json.loads(by_id[first_id])["origin"] == "first-writer"
+        assert json.loads(by_id[second_id])["origin"] == "second-writer"
+        validated = await setup_conn.fetchval(
+            """
+            SELECT c.convalidated
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE c.conname = 'job_events_job_id_fkey' AND c.contype = 'f'
+              AND n.nspname = $1 AND t.relname = 'job_events'
+            """,
+            schema,
+        )
+        assert validated is True, "the event foreign key must restore and validate"
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        hold.release.set()
+        if disable_task is not None and not disable_task.done():
+            disable_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await disable_task
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await writer_conn.close()
+
+
+async def test_recovery_refuses_a_trash_copy_without_its_id_sequence(
+    timescale_dsn: str,
+) -> None:
+    """A crash-copy trash that owns no id sequence is refused, never scanned.
+
+    Every swap this module commits renames the trash's id sequence aside
+    with it, so a trash without one was not left by a swap. Its ceiling
+    cannot be read without a whole-relation scan of the stripped, index-
+    free trash under the recovery lock (the exact pass the metadata read
+    exists to avoid), so the anchor refuses loudly and leaves every table,
+    row, and policy untouched for the operator to inspect.
+    """
+    schema = "tsnoseqtrash_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    disable_task: asyncio.Task[HypertableReport] | None = None
+    try:
+        await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        await disable_hypertables(
+            setup_conn,
+            schema=schema,
+            settings=_vanilla_settings(timescale_dsn, schema),
+        )
+        # A plain live event table plus a hand-built trash that owns no id
+        # sequence (the shape no committed swap can leave).
+        await setup_conn.execute(
+            f'CREATE TABLE "{schema}".job_events__hypertable_trash '
+            f'AS SELECT * FROM "{schema}".job_events WHERE false'
+        )
+        live_events = await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events')
+        assert live_events is not None
+
+        disable_task = asyncio.create_task(
+            disable_hypertables(
+                disable_conn,
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        )
+        with pytest.raises(TimescaleDBUnavailableError) as refusal:
+            await asyncio.wait_for(disable_task, 60)
+        disable_task = None
+
+        message = str(refusal.value)
+        assert "owns no id sequence to read its ceiling from" in message
+        assert f'"{schema}"."job_events__hypertable_trash"' in message
+        # The refusal is the disable's first act, so the schema is exactly
+        # as it was: same rows, the crafted trash untouched, no restore
+        # heap created, no archive copy touched, no staging schema built.
+        assert (
+            await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events') == live_events
+        )
+        assert await _relation_exists(setup_conn, schema, "job_events__hypertable_trash")
+        assert not await _relation_exists(setup_conn, schema, "job_events__restore")
+        assert not await _relation_exists(setup_conn, schema, "jobs_archive__hypertable_trash")
+        assert not await _relation_exists(
+            setup_conn, schema, "job_attempts_archive__hypertable_trash"
+        )
+        await _assert_no_staging_schema(setup_conn, schema)
+    finally:
+        if disable_task is not None and not disable_task.done():
+            disable_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await disable_task
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+
+
 async def test_disable_swap_rolls_back_partial_metadata_before_retry(
     timescale_dsn: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -5636,7 +6963,10 @@ async def test_disable_swap_deadlock_recovers_inside_caller_transaction(
                     settings=_vanilla_settings(timescale_dsn, schema),
                 )
                 await conn.execute(f'INSERT INTO "{schema}".txn_markers VALUES (2)')
-        assert proxy.matched == 3, "the swap anchor retries before the final behavior anchor"
+        assert proxy.matched == 2, (
+            "the failed swap anchor and its retry run inside savepoints; "
+            "the deferred copies make an empty-live-table re-anchor unnecessary"
+        )
         retries = [
             event for event in captured if event.get("event") == "timescale-ddl-deadlock-retry"
         ]
@@ -5649,7 +6979,27 @@ async def test_disable_swap_deadlock_recovers_inside_caller_transaction(
         ]
         assert markers == [1, 2]
         assert set(report.converted) == {"job_events", "jobs_archive", "job_attempts_archive"}
-        assert await _hypertable_names(conn, schema) == set()
+        # The caller path defers the row return: the verified trash and
+        # restore copies hold every row until the idempotent re-run's
+        # convergence absorbs them outside the caller's retained locks.
+        for table in ("jobs_archive", "job_attempts_archive", "job_events"):
+            assert await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"') == 0, (
+                f"{table}: the moved-in shape must arrive empty"
+            )
+            assert await _relation_exists(conn, schema, f"{table}__hypertable_trash"), (
+                f"{table}: the caller path must leave the verified trash for the re-run"
+            )
+            assert (
+                await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}__hypertable_trash"')
+                == seeded[table]
+            ), f"{table}: the trash must carry the rows"
+        second = await disable_hypertables(
+            conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+        )
+        assert set(second.converted) == {"job_events", "jobs_archive", "job_attempts_archive"}
+        assert await _hypertable_names(conn, schema) == set(), (
+            "the converging re-run must leave zero hypertables, trash included"
+        )
         for table, count in seeded.items():
             assert await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"') == count
         await _assert_matches_fresh_vanilla(conn, schema)
@@ -5693,12 +7043,71 @@ async def test_disable_rolls_back_with_caller_transaction(
         await conn.close()
 
 
-async def test_caller_transaction_reconciles_writes_during_row_copy(
+async def test_caller_transaction_sequence_covers_rows_waiting_for_rerun(
     timescale_dsn: str,
 ) -> None:
-    """A READ COMMITTED writer commits after the unlocked copy's snapshot
-    and before the caller-path swap lock; the locked reconciliation must
-    carry its row across without blocking the writer."""
+    """An empty deferred live table must not reopen its historical IDs."""
+    schema = "tsdeferredanchor_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(conn, timescale_dsn, schema)
+        historical_id = int(await conn.fetchval(f'SELECT max(id) FROM "{schema}".job_events'))
+        await conn.execute(
+            f'UPDATE "{schema}".job_events '
+            "SET detail = jsonb_build_object('origin', 'historical') WHERE id = $1",
+            historical_id,
+        )
+        parent_id = await conn.fetchval(f'SELECT id FROM "{schema}".jobs LIMIT 1')
+        assert parent_id is not None
+
+        async with conn.transaction(isolation="read_committed"):
+            await disable_hypertables(
+                conn,
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        assert await conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events') == 0
+
+        writer_id = int(
+            await conn.fetchval(
+                f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+                "VALUES ($1, clock_timestamp(), 'state_change', "
+                "jsonb_build_object('origin', 'concurrent-writer')) RETURNING id",
+                parent_id,
+            )
+        )
+        assert writer_id > historical_id, (
+            "the deferred rows' sequence anchor must survive the empty live-table behavior restore"
+        )
+
+        await disable_hypertables(
+            conn,
+            schema=schema,
+            settings=_vanilla_settings(timescale_dsn, schema),
+        )
+        rows = await conn.fetch(f'SELECT id, detail FROM "{schema}".job_events')
+        by_id = {int(row["id"]): row["detail"] for row in rows}
+        assert len(rows) == seeded["job_events"] + 1
+        assert json.loads(by_id[historical_id])["origin"] == "historical"
+        assert json.loads(by_id[writer_id])["origin"] == "concurrent-writer"
+        await _assert_no_disable_debris(conn, schema)
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_caller_transaction_swap_defers_the_row_return_to_a_convergent_rerun(
+    timescale_dsn: str,
+) -> None:
+    """The caller-transaction disable is row-silent under its locks.
+
+    The bulk row copies and the whole-relation reconciliation that used to
+    run inside the retained ACCESS EXCLUSIVE window are gone: the swap
+    moves the empty vanilla shapes in atomically, and the verified trash and
+    restore copies carry every row (including one committed by a writer
+    during the swap window) until the idempotent re-run's convergence
+    absorbs them outside every exclusive window.
+    """
     schema = "tsrowreturnlock_" + new_uuid().hex[:12]
     setup_conn = await asyncpg.connect(timescale_dsn)
     disable_conn = await asyncpg.connect(timescale_dsn)
@@ -5710,7 +7119,12 @@ async def test_caller_transaction_reconciles_writes_during_row_copy(
         assert max_before is not None and parent_id is not None
         # Bound the competing write so a retained swap lock fails the test instead of hanging it.
         await writer_conn.execute("SET lock_timeout = '5s'")
-        proxy = _HoldAfterRowCopyConn(disable_conn, schema=schema, table="job_events")
+        proxy = _BoundaryRaceConn(
+            disable_conn,
+            hold_predicate=lambda sql: (
+                sql.startswith("LOCK TABLE") and f'"{schema}"."job_events"' in sql
+            ),
+        )
 
         async def _disable_in_caller_transaction() -> None:
             async with disable_conn.transaction(isolation="read_committed"):
@@ -5721,9 +7135,12 @@ async def test_caller_transaction_reconciles_writes_during_row_copy(
                 )
 
         disable_task = asyncio.create_task(_disable_in_caller_transaction())
-        writer_task: asyncio.Task[Any] | None = None
+        writer_task: asyncio.Task[int] | None = None
         try:
             await asyncio.wait_for(proxy.reached.wait(), 60)
+            # The source hypertable is still unlocked at the parked swap lock:
+            # the writer commits into it, and the rename must carry its row
+            # into the trash for the re-run to absorb.
             writer_task = asyncio.create_task(
                 writer_conn.fetchval(
                     f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind) '
@@ -5740,11 +7157,72 @@ async def test_caller_transaction_reconciles_writes_during_row_copy(
                     await writer_task
             await asyncio.wait_for(disable_task, 60)
 
-        assert new_id > max_before
-        await _assert_no_disable_debris(setup_conn, schema)
-        assert await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events') == (
-            seeded["job_events"] + 1
+        # The caller-path disable must issue no row DML at all: the swap
+        # under the retained locks is metadata-only (renames, the retype,
+        # the sequence anchor), never a whole-relation pass over the
+        # backlog.
+        swapped_relation_names = tuple(
+            f'"{schema_name}"."{table}"'
+            for schema_name in (schema, f"{schema}__vanilla")
+            for table in ("job_events", "jobs_archive", "job_attempts_archive")
         )
+        row_dml = [
+            statement
+            for statement in proxy.statements
+            if statement.startswith(("INSERT INTO", "DELETE FROM", "UPDATE"))
+            and any(name in statement for name in swapped_relation_names)
+        ]
+        assert not row_dml, f"the caller-transaction swap must be row-silent, saw {row_dml[:3]}"
+
+        # The deferred contract: every shape swapped, every row waiting in
+        # the verified copies, nothing lost or half-returned.
+        for table in ("jobs_archive", "job_attempts_archive", "job_events"):
+            assert await _relation_exists(setup_conn, schema, f"{table}__hypertable_trash"), (
+                f"{table}: the caller path must leave the verified trash for the re-run"
+            )
+            assert await _relation_exists(setup_conn, schema, f"{table}__restore"), (
+                f"{table}: the caller path must leave the restore heap for the re-run"
+            )
+            live = await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"')
+            trash = await setup_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}"."{table}__hypertable_trash"'
+            )
+            heap = await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}__restore"')
+            expected = seeded[table] + (1 if table == "job_events" else 0)
+            assert live == 0, f"{table}: the moved-in shape must arrive empty"
+            assert trash == expected, f"{table}: the trash carries the rows ({trash} of {expected})"
+            assert heap == seeded[table], f"{table}: the heap keeps the verified copy"
+        assert (
+            await setup_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_events__hypertable_trash WHERE id = $1',
+                new_id,
+            )
+            == 1
+        ), "the swap-window writer's row must ride the trash"
+        assert (
+            await setup_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_events__restore WHERE id = $1',
+                new_id,
+            )
+            == 0
+        ), "the writer committed after the heap copy"
+
+        # The idempotent re-run converges outside every exclusive window.
+        second = await disable_hypertables(
+            disable_conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+        )
+        assert set(second.converted) == {
+            "job_events",
+            "jobs_archive",
+            "job_attempts_archive",
+        }, "the re-run's convergence must report every deferred table"
+        assert await _hypertable_names(setup_conn, schema) == set()
+        for table, count in seeded.items():
+            assert await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"') == (
+                count + (1 if table == "job_events" else 0)
+            )
+        await _assert_no_disable_debris(setup_conn, schema)
+        await _assert_matches_fresh_vanilla(setup_conn, schema)
     finally:
         await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await setup_conn.close()
@@ -5752,15 +7230,16 @@ async def test_caller_transaction_reconciles_writes_during_row_copy(
         await writer_conn.close()
 
 
-async def test_caller_transaction_reconciles_updates_during_row_copy(
+async def test_caller_transaction_rerun_keeps_an_update_committed_during_the_swap_window(
     timescale_dsn: str,
 ) -> None:
     """A committed event update must not lose to the older restore-heap row.
 
     Admin cancellation folds the operator principal into an existing event
-    after the cancel commits. If that update lands during the unlocked copy,
-    the locked reconciliation must carry the new detail rather than keeping
-    the restore heap's stale natural-key twin.
+    after the cancel commits. When that update lands during the caller-path
+    swap window it rides the trash (the source's own newer version), and
+    the re-run's trash-first absorption must carry the new detail rather
+    than keeping the restore heap's stale natural-key twin.
     """
     schema = "tsrowupdate_" + new_uuid().hex[:12]
     setup_conn = await asyncpg.connect(timescale_dsn)
@@ -5772,7 +7251,12 @@ async def test_caller_transaction_reconciles_updates_during_row_copy(
             f'SELECT id FROM "{schema}".job_events ORDER BY id LIMIT 1'
         )
         assert event_id is not None
-        proxy = _HoldAfterRowCopyConn(disable_conn, schema=schema, table="job_events")
+        proxy = _BoundaryRaceConn(
+            disable_conn,
+            hold_predicate=lambda sql: (
+                sql.startswith("LOCK TABLE") and f'"{schema}"."job_events"' in sql
+            ),
+        )
 
         async def _disable_in_caller_transaction() -> None:
             async with disable_conn.transaction(isolation="read_committed"):
@@ -5785,6 +7269,8 @@ async def test_caller_transaction_reconciles_updates_during_row_copy(
         disable_task = asyncio.create_task(_disable_in_caller_transaction())
         try:
             await asyncio.wait_for(proxy.reached.wait(), 60)
+            # The hypertable is still unlocked at the parked swap lock, so
+            # the update commits into the source and rides the trash.
             await writer_conn.execute(
                 f'UPDATE "{schema}".job_events '
                 "SET detail = jsonb_build_object('principal_subject', $2::text) "
@@ -5796,16 +7282,223 @@ async def test_caller_transaction_reconciles_updates_during_row_copy(
             proxy.release.set()
             await asyncio.wait_for(disable_task, 60)
 
+        # The trash carries the newer version; the heap the stale twin.
+        assert await _relation_exists(setup_conn, schema, "job_events__hypertable_trash"), (
+            "the caller path must leave the verified trash for the re-run"
+        )
+        assert await _relation_exists(setup_conn, schema, "job_events__restore"), (
+            "the caller path must leave the restore heap for the re-run"
+        )
+        assert (
+            await setup_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_events__hypertable_trash '
+                "WHERE id = $1 AND detail ? 'principal_subject'",
+                event_id,
+            )
+            == 1
+        ), "the swap-window update must ride the trash"
+        assert (
+            await setup_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_events__restore '
+                "WHERE id = $1 AND detail ? 'principal_subject'",
+                event_id,
+            )
+            == 0
+        ), "the heap must still hold the pre-update version"
+
+        # The idempotent re-run converges: trash-first absorption means the
+        # updated version lands and the heap's stale twin is dropped.
+        await disable_hypertables(
+            disable_conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+        )
         detail = await setup_conn.fetchval(
             f'SELECT detail FROM "{schema}".job_events WHERE id = $1', event_id
         )
-        assert json.loads(detail)["principal_subject"] == "ops-admin@example.com"
+        assert json.loads(detail)["principal_subject"] == "ops-admin@example.com", (
+            "the committed update must beat the restore heap's stale twin"
+        )
         await _assert_no_disable_debris(setup_conn, schema)
     finally:
         await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await setup_conn.close()
         await disable_conn.close()
         await writer_conn.close()
+
+
+async def test_caller_transaction_rerun_drops_events_a_cascade_deleted_during_the_swap_window(
+    timescale_dsn: str,
+) -> None:
+    """A cascade delete committed during the caller-path swap window leaves
+    its event rows behind in the restore heap (the crash-safety copy taken
+    before the delete).
+
+    The cascade commits the rows' deletion in the source itself (their
+    parent job is gone for good, and the restored foreign key could never
+    hold them), so the re-run's heap absorption must drop them with the
+    :func:`_event_row_parent_exists` guard and converge with the exact
+    surviving rows instead of failing the foreign-key restore.
+    """
+    schema = "tscascadecaller_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        contender_job = new_uuid()
+        await _seed_parent_job(setup_conn, schema, contender_job)
+        await setup_conn.executemany(
+            f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+            "VALUES ($1, clock_timestamp(), 'state_change', '{}'::jsonb)",
+            [(contender_job,), (contender_job,)],
+        )
+        # Bound the competing delete so a retained swap lock fails the test instead of hanging it.
+        await writer_conn.execute("SET lock_timeout = '5s'")
+        proxy = _BoundaryRaceConn(
+            disable_conn,
+            hold_predicate=lambda sql: (
+                sql.startswith("LOCK TABLE") and f'"{schema}"."job_events"' in sql
+            ),
+        )
+
+        async def _disable_in_caller_transaction() -> None:
+            async with disable_conn.transaction(isolation="read_committed"):
+                await disable_hypertables(
+                    proxy,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                    schema=schema,
+                    settings=_vanilla_settings(timescale_dsn, schema),
+                )
+
+        disable_task = asyncio.create_task(_disable_in_caller_transaction())
+        try:
+            await asyncio.wait_for(proxy.reached.wait(), 60)
+            # The hypertable still carries the events->jobs foreign key, so
+            # the delete cascades inside the source; only the heap (copied
+            # before the delete) still holds the two rows.
+            await writer_conn.execute(f'DELETE FROM "{schema}".jobs WHERE id = $1', contender_job)
+        finally:
+            proxy.release.set()
+            await asyncio.wait_for(disable_task, 60)
+
+        assert await _relation_exists(setup_conn, schema, "job_events__restore"), (
+            "the caller path must leave the restore heap for the re-run"
+        )
+        assert await _relation_exists(setup_conn, schema, "job_events__hypertable_trash"), (
+            "the caller path must leave the verified trash for the re-run"
+        )
+        assert (
+            await setup_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_events__restore WHERE job_id = $1',
+                contender_job,
+            )
+            == 2
+        ), "the heap must still hold the cascade's artifacts"
+        assert (
+            await setup_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_events__hypertable_trash WHERE job_id = $1',
+                contender_job,
+            )
+            == 0
+        ), "the source's own cascade must have removed them from the trash"
+
+        # The idempotent re-run converges: the guard drops the heap's
+        # cascade artifacts, every seeded event survives, the foreign key
+        # validates, and no debris remains.
+        await disable_hypertables(
+            disable_conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
+        )
+        assert (
+            await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events')
+            == seeded["job_events"]
+        ), "the cascade's two events must stay deleted while every seeded event survives"
+        assert (
+            await setup_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_events WHERE job_id = $1',
+                contender_job,
+            )
+            == 0
+        ), "the cascade-deleted events must not survive the heap absorption"
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await writer_conn.close()
+
+
+async def test_deferred_convergence_reports_a_parent_deleted_between_archive_tables(
+    timescale_dsn: str,
+) -> None:
+    """A late archive cascade must produce the typed cleanup refusal.
+
+    The deferred caller-transaction state already has a validated archive FK.
+    Deleting a parent after its table converges cascades the live attempts, but
+    cannot cascade the remaining restore copy. Absorbing that copy must not
+    surface a raw foreign-key violation or leave the operator without the
+    copy-aware cleanup.
+    """
+    schema = "tsdeferredcascade_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        async with disable_conn.transaction(isolation="read_committed"):
+            await disable_hypertables(
+                disable_conn,
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+        parent_id = await setup_conn.fetchval(
+            f'SELECT id FROM "{schema}".jobs_archive__hypertable_trash ORDER BY id LIMIT 1'
+        )
+        assert parent_id is not None
+        assert await _archive_attempts_fk_validated(setup_conn, schema)
+        proxy = _AwaitedArchiveWriteConn(
+            "during-convergence",
+            disable_conn,
+            setup_conn,
+            f'DELETE FROM "{schema}".jobs_archive WHERE id = $1',
+            (parent_id,),
+        )
+
+        with pytest.raises(TimescaleDBUnavailableError) as refusal:
+            await disable_hypertables(
+                proxy,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+
+        assert proxy._fired, "the parent delete must land between the archive tables' convergence"
+        message = str(refusal.value)
+        assert "job_attempts_archive__restore" in message
+        assert f'DELETE FROM "{schema}"."job_attempts_archive__restore"' in message
+        assert await _relation_exists(setup_conn, schema, "job_attempts_archive__restore")
+
+        await setup_conn.execute(
+            f'DELETE FROM "{schema}".job_attempts_archive__restore t '
+            f'WHERE NOT EXISTS (SELECT 1 FROM "{schema}".jobs_archive p WHERE p.id = t.job_id)'
+        )
+        await disable_hypertables(
+            disable_conn,
+            schema=schema,
+            settings=_vanilla_settings(timescale_dsn, schema),
+        )
+
+        assert await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive') == (
+            seeded["jobs_archive"] - 1
+        )
+        assert await setup_conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".job_attempts_archive'
+        ) == (seeded["job_attempts_archive"] - 1)
+        assert (
+            await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events')
+            == seeded["job_events"]
+        )
+        assert await _archive_attempts_fk_validated(setup_conn, schema)
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
 
 
 async def test_autocommit_disable_anchor_sees_writer_commit_under_stable_session(
@@ -6167,6 +7860,154 @@ async def test_restore_job_events_foreign_key_locks_parent_before_child(
         await setup_conn.close()
         await disable_conn.close()
         await contender.close()
+
+
+async def _assert_late_cascade_refuses_loudly_and_converges(
+    timescale_dsn: str,
+    *,
+    make_park: Callable[[asyncpg.Connection, str], Any],
+) -> None:
+    """Drive one full late-cascade lifecycle: a disable parked at a seam
+    after the plain tables hold the rows, a committed ``DELETE FROM jobs``
+    that no event foreign key can cascade (the plain live table arrived
+    without one and the swap stripped the trash's), the typed refusal
+    carrying the cleanup SQL with the constraint already in place ``NOT
+    VALID``, the operator's cleanup, and the idempotent re-run converging
+    to the validated vanilla keys."""
+    schema = "tslatecascade_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    disable_task: asyncio.Task[HypertableReport] | None = None
+    try:
+        seeded = await _enable_for_disable_test(setup_conn, timescale_dsn, schema)
+        contender_job = new_uuid()
+        await _seed_parent_job(setup_conn, schema, contender_job)
+        await setup_conn.executemany(
+            f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+            "VALUES ($1, clock_timestamp(), 'state_change', '{}'::jsonb)",
+            [(contender_job,), (contender_job,)],
+        )
+        park = make_park(disable_conn, schema)
+        try:
+            disable_task = asyncio.create_task(
+                disable_hypertables(
+                    park,  # pyright: ignore[reportArgumentType]  # Why: the proxy is the contract under test.
+                    schema=schema,
+                    settings=_vanilla_settings(timescale_dsn, schema),
+                )
+            )
+            await asyncio.wait_for(park.reached.wait(), 60)
+            await setup_conn.execute(f'DELETE FROM "{schema}".jobs WHERE id = $1', contender_job)
+            park.release.set()
+            with pytest.raises(TimescaleDBUnavailableError) as refusal:
+                await asyncio.wait_for(disable_task, 120)
+            disable_task = None
+        finally:
+            park.release.set()
+            if disable_task is not None and not disable_task.done():
+                disable_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await disable_task
+
+        message = str(refusal.value)
+        assert "job_events -> jobs foreign key" in message
+        assert f'DELETE FROM "{schema}"."job_events" e WHERE NOT EXISTS' in message, (
+            "the refusal must carry the operator's one-statement cleanup"
+        )
+        # The two-step left the constraint in place NOT VALID: every new
+        # write is already constrained while the orphans wait for cleanup.
+        constraint_state = await setup_conn.fetchval(
+            """
+            SELECT c.convalidated
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE c.conname = 'job_events_job_id_fkey' AND c.contype = 'f'
+              AND n.nspname = $1 AND t.relname = 'job_events'
+            """,
+            schema,
+        )
+        assert constraint_state is False, (
+            "the event foreign key must hold as NOT VALID while the orphaned rows wait"
+        )
+
+        # The operator's cleanup, then the idempotent re-run converges.
+        await setup_conn.execute(
+            f'DELETE FROM "{schema}"."job_events" e WHERE NOT EXISTS '
+            f'(SELECT 1 FROM "{schema}"."jobs" j WHERE j.id = e.job_id)'
+        )
+        report = await disable_hypertables(
+            setup_conn,
+            schema=schema,
+            settings=_vanilla_settings(timescale_dsn, schema),
+        )
+        assert report.converted == ()
+        validated = await setup_conn.fetchval(
+            """
+            SELECT c.convalidated
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE c.conname = 'job_events_job_id_fkey' AND c.contype = 'f'
+              AND n.nspname = $1 AND t.relname = 'job_events'
+            """,
+            schema,
+        )
+        assert validated is True, "the re-run must validate the event foreign key"
+        assert await _archive_attempts_fk_validated(setup_conn, schema)
+        assert (
+            await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}"."job_events"')
+            == seeded["job_events"]
+        ), "the cascade-intent events must be gone while every seeded event survives"
+        assert (
+            await setup_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}"."job_events" WHERE job_id = $1',
+                contender_job,
+            )
+            == 0
+        ), "no orphaned event may survive the cleanup"
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+
+
+async def test_disable_refuses_loudly_when_a_cascade_lands_after_the_row_return(
+    timescale_dsn: str,
+) -> None:
+    """A ``DELETE FROM jobs`` committing after the trash rows returned and
+    before the event key's lock orphans the returned events because the key was
+    deliberately absent, so nothing cascaded. The restore must refuse with
+    the typed cleanup refusal (the constraint already ``NOT VALID``, new
+    writes constrained) and the re-run must converge after the cleanup,
+    never wedge on a raw constraint violation."""
+    await _assert_late_cascade_refuses_loudly_and_converges(
+        timescale_dsn,
+        make_park=lambda conn, schema: _HoldAfterRowReturnConn(
+            conn, schema=schema, table="job_events"
+        ),
+    )
+
+
+async def test_disable_refuses_loudly_when_a_cascade_lands_after_absorption(
+    timescale_dsn: str,
+) -> None:
+    """The same cascade landing one window later (after the copies are
+    twin-verified away, at the behavior restore's first writer-excluding
+    lock on the event table) must surface the same typed refusal and
+    converge identically."""
+    await _assert_late_cascade_refuses_loudly_and_converges(
+        timescale_dsn,
+        make_park=lambda conn, schema: _BoundaryRaceConn(
+            conn,
+            hold_predicate=lambda sql: (
+                sql.startswith("LOCK TABLE")
+                and "SHARE ROW EXCLUSIVE MODE" in sql
+                and f'"{schema}"."job_events"' in sql
+            ),
+        ),
+    )
 
 
 async def _seed_orphan_job_events_with_foreign_key(

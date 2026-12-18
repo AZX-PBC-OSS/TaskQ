@@ -666,6 +666,14 @@ async def test_disable_hypertables_cli_under_parent_child_lock_contention(
             "VALUES ($1, 1, now(), now() + interval '1 minute', 'succeeded', '{}'::jsonb)",
             contender_job,
         )
+        # The contender's cascade must reach job_events too: two event rows
+        # die with the job while the CLI's pre-lock row copy already holds
+        # them, the production race the disable's copy window must survive.
+        await conn.executemany(
+            f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+            "VALUES ($1, clock_timestamp(), 'state_change', '{}'::jsonb)",
+            [(contender_job,), (contender_job,)],
+        )
 
         contender_tx = contender.transaction()
         await contender_tx.start()
@@ -707,6 +715,8 @@ async def test_disable_hypertables_cli_under_parent_child_lock_contention(
         expected_counts = {
             "jobs": 10,
             "job_attempts": 0,
+            # The contender's two events die with its cascade; the seeded
+            # twenty survive, so the surviving total equals the seed count.
             "job_events": seeded["job_events"],
             "jobs_archive": seeded["jobs_archive"],
             "job_attempts_archive": seeded["job_attempts_archive"],
@@ -723,6 +733,13 @@ async def test_disable_hypertables_cli_under_parent_child_lock_contention(
             )
             == 0
         ), "the committed cascading delete must remove the contender's attempt"
+        assert (
+            await conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".job_events WHERE job_id = $1',
+                contender_job,
+            )
+            == 0
+        ), "the committed cascade must remove the contender's event rows"
         for debris in (
             "jobs_archive__hypertable_trash",
             "jobs_archive__restore",
