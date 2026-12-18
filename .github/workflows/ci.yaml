@@ -536,6 +536,7 @@ jobs:
           # 5 when a module collects no tests and 1 when any test or module skips.
           modules=(
             tests/test_timescaledb_hypertables.py
+            tests/test_timescaledb_ddl_locking.py
             tests/test_timescale_retention_interplay.py
             tests/test_attack_rt_retention_integration.py
             tests/test_attempt_due_at.py

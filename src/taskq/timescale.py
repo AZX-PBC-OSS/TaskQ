@@ -1535,7 +1535,7 @@ async def _run_ddl_with_deadlock_retry[T](
     explicitly uses READ COMMITTED so its metadata reads (``max(id)``) see
     rows committed while the pre-lock waited, even when the session default
     isolation is stable-snapshot; a caller-owned transaction supplies its own
-    (already validated READ COMMITTED) isolation.
+    isolation (validated as READ COMMITTED by :func:`disable_hypertables`).
     """
     for attempt in range(1, _DDL_DEADLOCK_MAX_ATTEMPTS + 1):
         try:
@@ -1861,20 +1861,26 @@ def _live_archive_orphan_refusal(schema: str, orphan_count: int, note: str) -> s
     )
 
 
-def _event_orphan_refusal(schema: str) -> str:
+def _event_orphan_refusal(schema: str, *, in_transaction: bool = False) -> str:
     """The refusal for event rows orphaned while no event foreign key was in
-    place to cascade their parent's delete away: the constraint is already
-    in place ``NOT VALID`` (every new write is constrained), and the
-    operator's one statement removes the orphans so the re-run can
-    validate."""
+    place to cascade their parent's delete away."""
+    if in_transaction:
+        constraint_note = (
+            "The constraint was added as NOT VALID inside the caller's transaction; "
+            "rolling back that transaction rolls back the constraint as well, so new "
+            "writes remain unconstrained until you clean up the orphaned rows and re-run."
+        )
+    else:
+        constraint_note = (
+            "The constraint is already in place as NOT VALID, so every new write is constrained."
+        )
     return (
         "taskq migrate disable-hypertables cannot validate the vanilla "  # noqa: S608  # Why: schema is _IDENT_RE-validated; table names are module-owned constants.
         f'job_events -> jobs foreign key: "{schema}".job_events holds row(s) '
         f'whose job_id has no row in "{schema}".jobs. A DELETE FROM jobs '
         "committed while no event foreign key was in place to cascade it "
         "(inside this disable's own swap and row-return window, or after an "
-        "interrupted earlier run left the key off). The constraint is already "
-        "in place as NOT VALID, so every new write is constrained. Remove the "
+        f"interrupted earlier run left the key off). {constraint_note} Remove the "
         "parentless rows and re-run `taskq migrate disable-hypertables`:\n  "
         f'DELETE FROM "{schema}"."job_events" e WHERE NOT EXISTS '  # Why: the schema token is validated; table names are module-owned constants.
         f'(SELECT 1 FROM "{schema}"."jobs" j WHERE j.id = e.job_id);'
@@ -2080,15 +2086,15 @@ async def _restore_vanilla_behaviors(conn: asyncpg.Connection, schema: str) -> b
         event_id_ceiling = await conn.fetchval(
             f'SELECT max(id) FROM "{schema}".job_events'  # noqa: S608  # Why: schema is _IDENT_RE-validated; table name is module-owned.
         )
-        if event_id_ceiling is None and await conn.fetchval(
-            "SELECT to_regclass($1) IS NOT NULL", f'"{schema}".job_events_id_seq'
-        ):
-            sequence_state = await conn.fetchrow(
-                f'SELECT last_value, is_called FROM "{schema}".job_events_id_seq'  # noqa: S608  # Why: validated schema and module-owned sequence name.
-            )
-            assert sequence_state is not None
-            if not sequence_state["is_called"]:
-                event_id_ceiling = _sequence_forward_ceiling(sequence_state)
+        if event_id_ceiling is None:
+            sequence_name = await _owned_id_sequence_name(conn, schema, "job_events")
+            if sequence_name is not None:
+                sequence_state = await conn.fetchrow(
+                    f'SELECT last_value, is_called FROM "{schema}"."{sequence_name}"'  # noqa: S608  # Why: validated schema; sequence name comes from pg_catalog.
+                )
+                assert sequence_state is not None
+                if not sequence_state["is_called"]:
+                    event_id_ceiling = _sequence_forward_ceiling(sequence_state)
         if event_id_ceiling is not None:
             await _anchor_event_id_sequence(conn, schema, max_id=event_id_ceiling)
     else:
@@ -2106,20 +2112,7 @@ async def _restore_vanilla_behaviors(conn: asyncpg.Connection, schema: str) -> b
             event_max_id = await conn.fetchval(
                 f'SELECT max(id) FROM "{schema}".job_events'  # noqa: S608  # Why: schema is _IDENT_RE-validated; table name is module-owned.
             )
-            # A deferred swap leaves the live table empty until the re-run.
-            # Its swap anchor already covers both copies; do not replace it
-            # with an empty-table anchor derived only from the live rows.
-            unreturned_copies = (
-                await _extant_relations(
-                    conn,
-                    schema,
-                    (f"job_events{_TRASH_SUFFIX}", f"job_events{_RESTORE_SUFFIX}"),
-                )
-                if event_max_id is None
-                else ()
-            )
-            if event_max_id is not None or not unreturned_copies:
-                await _anchor_event_id_sequence(conn, schema, max_id=event_max_id)
+            await _anchor_event_id_sequence(conn, schema, max_id=event_max_id)
 
         await _run_ddl_with_deadlock_retry(
             conn,
@@ -2186,9 +2179,12 @@ async def _restore_vanilla_behaviors(conn: asyncpg.Connection, schema: str) -> b
                 ),
             )
         except asyncpg.ForeignKeyViolationError as exc:
-            # The NOT VALID add has committed, so new writes stay
-            # constrained; only the existing rows' validation refused.
-            raise TimescaleDBUnavailableError(_event_orphan_refusal(schema)) from exc
+            # In autocommit mode the NOT VALID add has committed, so new writes
+            # stay constrained; inside a caller transaction rolling back the
+            # outer transaction rolls back the NOT VALID add as well.
+            raise TimescaleDBUnavailableError(
+                _event_orphan_refusal(schema, in_transaction=conn.is_in_transaction())
+            ) from exc
     return await _restore_archive_attempts_foreign_key(conn, schema)
 
 
@@ -2278,31 +2274,30 @@ async def _anchor_event_id_sequence(
     *max_id* is the highest restored event id, or None when the restored
     table was empty. GREATEST of the sequence's own state and ``max_id``
     stays forward-only. On an empty table an already-called sequence stays
-    called and an uncalled legacy anchor becomes called, so the next insert
-    cannot reissue its last allocated ID; a genuinely fresh sequence still
-    hands out its first ID.
+    called and an uncalled legacy anchor above 1 becomes called, so the next
+    insert cannot reissue its last allocated ID; a genuinely fresh sequence
+    still hands out its first ID.
     """
-    if not await conn.fetchval(
-        "SELECT to_regclass($1) IS NOT NULL", f'"{schema}".job_events_id_seq'
-    ):
+    sequence_name = await _owned_id_sequence_name(conn, schema, "job_events")
+    if sequence_name is None:
         return
     sequence_state = await conn.fetchrow(
-        f'SELECT last_value, is_called FROM "{schema}".job_events_id_seq'  # noqa: S608  # Why: validated schema and module-owned sequence name.
+        f'SELECT last_value, is_called FROM "{schema}"."{sequence_name}"'  # noqa: S608  # Why: validated schema; sequence name comes from pg_catalog.
     )
-    # The catalog check above and this read name the same owned sequence.
+    # The catalog lookup above and this read name the same owned sequence.
     assert sequence_state is not None
     await conn.execute(
         f"""
         SELECT setval(
             $1::regclass,
             GREATEST(
-                (SELECT last_value FROM "{schema}"."job_events_id_seq"),
+                (SELECT last_value FROM "{schema}"."{sequence_name}"),
                 $2
             ),
             $3
         )
-        """,  # noqa: S608  # Why: validated schema and module-owned sequence name; pg_sequences hides an uncalled last_value.
-        f'"{schema}".job_events_id_seq',
+        """,  # noqa: S608  # Why: validated schema; sequence name comes from pg_catalog; pg_sequences hides an uncalled last_value.
+        f'"{schema}"."{sequence_name}"',
         max_id if max_id is not None else 1,
         max_id is not None or _sequence_forward_ceiling(sequence_state) is not None,
     )
@@ -2530,24 +2525,23 @@ async def _absorb_orphan_rows(
 ) -> None:
     """Move every rescuable *orphan*-table row (one the live
     ``{schema}.{table}`` is missing whose referential parent still exists)
-    into it, verify every rescuable orphan row then has a live twin (the
-    per-table natural key, :data:`_TWIN_MATCH`), and only then drop the
+    into it in one atomic twin-guarded insert, and only then drop the
     orphan. A ``job_events`` row whose parent job is gone is a committed
     cascade delete's artifact, not a rescuable row
     (:func:`_event_row_parent_exists`): it is dropped with the orphan
     instead of resurrected into a row the restored foreign key would
     reject.
 
-    The disable path's one drop rule: never destroy a table containing
-    rows whose live twin is missing. The insert is twin-guarded, so a
-    re-run converges instead of duplicating; the post-insert re-check is
-    the proof that turns the drop into a no-loss statement. The proof is
-    serialized: an ``ACCESS EXCLUSIVE MODE`` lock on the orphan is taken
-    before the final twin check, in the same bounded-retry transaction as
-    the check and the drop, so no writer commit can land on the orphan
-    between the count and the drop (renames do not rebind OIDs; see the
-    inline comment). Any legacy outbound FKs the orphan still carries are
-    severed first in their own short parent-first transaction.
+    Locking *orphan* ``ACCESS EXCLUSIVE MODE`` (without ``ONLY``) before
+    the twin-guarded ``INSERT`` and ``DROP TABLE`` in the same bounded-retry
+    transaction closes the drop window: no writer commit can land on the
+    orphan once the lock is held (renames do not rebind OIDs), and any
+    failure rolls the transaction/savepoint back before the drop executes.
+    Evaluating the anti-join once in the ``INSERT`` statement avoids both a
+    double scan of the index-stripped copy and false failures when an
+    authoritative live delete removes a row concurrently under READ
+    COMMITTED. Any legacy outbound FKs the orphan still carries are severed
+    first in their own short parent-first transaction.
     """
     # The live table may have moved in moments ago still typing jobs_archive's
     # status with the staging schema's enum; the orphan's rows carry this
@@ -2566,76 +2560,70 @@ async def _absorb_orphan_rows(
     rescue_guard = ""
     if table == "job_events":
         rescue_guard = f" AND {_event_row_parent_exists(schema, row_alias='o')}"
-    missing_sql = (
-        f'SELECT count(*) FROM "{schema}"."{orphan}" o '  # noqa: S608
-        f'WHERE NOT EXISTS (SELECT 1 FROM "{schema}"."{table}" l WHERE {twin})'
-        f"{rescue_guard}"
-    )
 
     async def absorb() -> None:
-        # The count-then-drop pair is a toctou window otherwise: a worker
-        # transaction that opened the orphan before the trash rename can
-        # COMMIT a row into it at any moment (renames do not rebind OIDs, so the
-        # in-flight writer's relation lock outlives the rename), and a commit
-        # landing between the final twin count and the drop destroys the row.
-        # ``ACCESS EXCLUSIVE`` without ``ONLY`` closes it: the writer's ROW
-        # EXCLUSIVE conflicts, any writer in flight is awaited, and the lock
-        # recurses into inheritance descendants. Lock, re-check, insert, and
-        # drop share one bounded-retry transaction (a savepoint inside a
-        # caller's open transaction, where the lock holds to the outer commit,
-        # strictly wider, never narrower).
+        # ``ACCESS EXCLUSIVE`` without ``ONLY`` awaits any in-flight writer
+        # that opened the orphan by OID before the trash rename and recurses
+        # into inheritance descendants. Lock, single atomic twin-guarded
+        # insert, and drop share one bounded-retry transaction (a savepoint
+        # inside a caller's open transaction).
         await _lock_relation_tree(conn, schema, orphan, mode="ACCESS EXCLUSIVE MODE")
-        if await conn.fetchval(missing_sql):
-            await conn.execute(
-                f'INSERT INTO "{schema}"."{table}" '  # noqa: S608
-                f'SELECT o.* FROM "{schema}"."{orphan}" o '
-                f'WHERE NOT EXISTS (SELECT 1 FROM "{schema}"."{table}" l WHERE {twin})'
-                f"{rescue_guard}"
-            )
-        still_missing = await conn.fetchval(missing_sql)
-        if still_missing:
-            raise RuntimeError(
-                f'crash recovery is short: {still_missing} row(s) of "{schema}"."{orphan}" '
-                f'have no twin in "{schema}"."{table}"; refusing to drop the orphan copy'
-            )
+        await conn.execute(
+            f'INSERT INTO "{schema}"."{table}" '  # noqa: S608
+            f'SELECT o.* FROM "{schema}"."{orphan}" o '
+            f'WHERE NOT EXISTS (SELECT 1 FROM "{schema}"."{table}" l WHERE {twin})'
+            f"{rescue_guard}"
+        )
         await conn.execute(f'DROP TABLE "{schema}"."{orphan}"')
 
-    try:
-        await _run_ddl_with_deadlock_retry(
-            conn,
-            operation="absorb_orphan_rows",
-            schema=schema,
-            table=table,
-            body=absorb,
-        )
-    except asyncpg.ForeignKeyViolationError as exc:
-        if table != "job_attempts_archive":
-            raise
-        # A validated live FK cascades a parent delete to the live attempts,
-        # but not to a crash copy absorbed afterward. Turn that late cascade
-        # into the same actionable refusal as the other archive censuses.
-        parents = await _extant_relations(conn, schema, _ARCHIVE_PARENT_RELATIONS)
-        attempts = await _extant_relations(conn, schema, _ARCHIVE_ATTEMPT_RELATIONS)
-        census = await _archive_orphan_census(
-            conn,
-            schema,
-            parents=parents,
-            attempts=attempts,
-            stage="absorption",
-        )
-        if not census.logical_orphans:
-            raise
-        relations = ", ".join(f'"{schema}".{name}' for name in census.relations)
-        raise TimescaleDBUnavailableError(
-            "taskq migrate disable-hypertables cannot finish absorbing archive "
-            f"crash copies: {census.logical_orphans} archived job attempt key(s) "
-            "have no row in any archive parent table. A parent delete committed "
-            "during convergence cascaded the validated live foreign key, but it "
-            f"could not cascade the surviving copy. The parentless keys are in "
-            f"{relations}. Export the rows you want to keep, then delete the rest "
-            "and re-run `taskq migrate disable-hypertables`:\n  "
-            + _archive_orphan_remediation_sql(schema, parents, census.relations)
-        ) from exc
+    for attempt in range(1, _DDL_DEADLOCK_MAX_ATTEMPTS + 1):
+        try:
+            await _run_ddl_with_deadlock_retry(
+                conn,
+                operation="absorb_orphan_rows",
+                schema=schema,
+                table=table,
+                body=absorb,
+            )
+            return
+        except asyncpg.ForeignKeyViolationError as exc:
+            # Under READ COMMITTED, EXISTS can observe a jobs row whose DELETE
+            # is still in flight; the INSERT's FK check then waits on that
+            # deleter and fails after it commits. Retry after rollback so the
+            # next snapshot skips the committed cascade artifact cleanly.
+            if (
+                table == "job_events"
+                and getattr(exc, "constraint_name", None) == _EVENT_JOB_FOREIGN_KEY
+                and attempt < _DDL_DEADLOCK_MAX_ATTEMPTS
+            ):
+                continue
+            if table != "job_attempts_archive":
+                raise
+            # A validated live FK cascades a parent delete to the live attempts,
+            # but not to a crash copy absorbed afterward. Turn that late cascade
+            # into the same actionable refusal as the other archive censuses.
+            parents = await _extant_relations(conn, schema, _ARCHIVE_PARENT_RELATIONS)
+            attempts = await _extant_relations(conn, schema, _ARCHIVE_ATTEMPT_RELATIONS)
+            census = await _archive_orphan_census(
+                conn,
+                schema,
+                parents=parents,
+                attempts=attempts,
+                stage="absorption",
+            )
+            if not census.logical_orphans:
+                raise
+            relations = ", ".join(f'"{schema}".{name}' for name in census.relations)
+            raise TimescaleDBUnavailableError(
+                "taskq migrate disable-hypertables cannot finish absorbing archive "
+                f"crash copies: {census.logical_orphans} archived job attempt key(s) "
+                "have no row in any archive parent table. A parent delete committed "
+                "during convergence cascaded the validated live foreign key, but it "
+                f"could not cascade the surviving copy. The parentless keys are in "
+                f"{relations}. Export the rows you want to keep, then delete the rest "
+                "and re-run `taskq migrate disable-hypertables`:\n  "
+                + _archive_orphan_remediation_sql(schema, parents, census.relations)
+            ) from exc
 
 
 async def _converge_crashed_swaps(
@@ -2917,20 +2905,15 @@ async def _restore_vanilla_table(
        disable's crash convergence (:func:`_converge_crashed_swaps`)
        finishes the move with the same guarantees.
 
-    Inside a caller-owned transaction, releasing a savepoint does not
-    release the metadata swap's ``ACCESS EXCLUSIVE`` locks: they last until
-    the caller commits, so no row work can follow the swap there (the row
-    return and the absorptions would hold every writer for a
-    whole-relation pass). That path therefore commits the empty vanilla
-    shapes atomically and leaves the verified trash and restore heap in
-    place for the idempotent re-run's crash convergence to absorb outside
-    every exclusive window, with exactly stage 3's drift semantics: the
-    trash carries every row committed before the rename (so an update
-    committed during the swap window beats the heap's stale twin), and the
-    heap's cascade artifacts die with the guard. The swap's ``max(id)``
-    capture reads with READ COMMITTED statement snapshots, so
-    :func:`disable_hypertables` refuses a stable-snapshot caller
-    transaction before any writes.
+    In autocommit mode, stage 2 commits its short ``ACCESS EXCLUSIVE``
+    metadata swap before stage 3 returns rows and absorbs the copies.
+    Inside a caller-owned transaction, stage 2 runs as a savepoint and
+    stage 3 runs inside the same caller transaction so committing leaves
+    every table plain, fully populated, and free of recovery debris (with
+    the transaction's locks held until the outer commit or rollback). The
+    swap's ``max(id)`` capture reads with READ COMMITTED statement
+    snapshots, so :func:`disable_hypertables` refuses a stable-snapshot
+    caller transaction before any writes.
     """
     if not await _is_hypertable(conn, schema, table):
         return False
@@ -3020,24 +3003,13 @@ async def _restore_vanilla_table(
         table=table,
         body=_swap_metadata,
     )
-    if conn.is_in_transaction():
-        # No row work can follow the swap inside a caller-owned
-        # transaction: its ACCESS EXCLUSIVE locks last until the caller
-        # commits, so the row return and the absorptions would hold every
-        # writer for a whole-relation pass over the backlog. The verified
-        # trash and restore heap stay in place; the idempotent re-run's
-        # crash convergence absorbs them outside every exclusive window
-        # with stage 3's drift semantics: the trash carries rows
-        # committed before the rename (an update beats the heap's stale
-        # twin), and the heap's cascade artifacts die with the guard.
-        return True
     await conn.execute(
         f'INSERT INTO "{schema}"."{table}" '  # noqa: S608  # Why: module-owned identifiers only.
         f'SELECT o.* FROM "{schema}"."{trash}" o '
         f'WHERE NOT EXISTS (SELECT 1 FROM "{schema}"."{table}" l WHERE {twin})'
     )
-    # The absorbs' final twin checks are the no-loss proof. A count before
-    # them would go stale when a retention sweep deletes a just-returned row.
+    # The absorbs' atomic twin-guarded inserts are the no-loss proof. A count
+    # before them would go stale when a retention sweep deletes a returned row.
     for orphan in (trash, restore_heap):
         await _absorb_orphan_rows(conn, schema, table, orphan)
     return True
@@ -3058,16 +3030,18 @@ async def disable_hypertables(
     :func:`enable_hypertables` (the ``taskq migrate up`` deploy step owns
     the migration advisory lock) and is idempotent: already-plain tables
     are skipped, already-absent policies remove as no-ops, and a second
-    full run converges to the same report. Inside a caller-owned
-    transaction the swap commits the empty vanilla shapes atomically and
-    defers the row return to that idempotent re-run's crash convergence,
-    because row work after the swap would run under locks the caller holds until
-    commit, blocking every writer for a whole-relation pass. A
-    caller-owned transaction must be READ COMMITTED: a stable-snapshot
-    transaction cannot see rows committed while the swap's lock was
-    pending (the ``max(id)`` capture) or during the copy window (the
-    convergence's absorption reads), so it is refused before any write
-    and leaves the schema untouched. The gate mirrors enable's
+    full run converges to the same report. In autocommit mode (used by the
+    CLI), each table's short metadata swap commits before its rows return
+    and its copies are absorbed. Inside a caller-owned transaction, the
+    swap, row return, absorption, and foreign-key restores all run inside
+    the caller's transaction (as savepoints) so committing leaves all
+    three tables plain, fully populated, and free of recovery debris (with
+    locks held until the outer commit or rollback). A caller-owned
+    transaction must be READ COMMITTED: a stable-snapshot transaction
+    cannot see rows committed while the swap's lock was pending (the
+    ``max(id)`` capture) or during the copy window (row return and orphan
+    absorption), so it is refused before any write and leaves the schema
+    untouched. The gate mirrors enable's
     zero-SQL contract inverted: with ``settings.timescaledb_hypertables``
     still true this returns immediately having issued ZERO statements —
     the operator flips the flag off first, then disables; a run against
@@ -3155,9 +3129,9 @@ async def disable_hypertables(
                 f"disable_hypertables requires a read committed caller "
                 f"transaction: the connection is in a {isolation} transaction. "
                 "The swap anchors the event id sequence with max(id) reads that "
-                "must see rows committed while its lock was pending, and the "
-                "re-run's convergence absorbs rows committed during the copy "
-                "window; a stable snapshot cannot see them. Commit or roll "
+                "must see rows committed while its lock was pending, and row "
+                "return and orphan absorption must see rows committed during the "
+                "copy window; a stable snapshot cannot see them. Commit or roll "
                 "back, then run disable_hypertables in autocommit or in a "
                 "read committed transaction (async with conn.transaction():)."
             )

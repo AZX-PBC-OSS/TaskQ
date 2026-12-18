@@ -3060,3 +3060,56 @@ def test_pydantic_and_dotenvmodel_validation_errors_both_strip_rejected_input() 
         TimeoutError("health capability probe timed out after 0.05s")
     )
     assert "0.05s" in timeout_out
+
+
+def test_structlog_processor_scrubs_detail_field_while_keeping_lock_diagnostics() -> None:
+    """The central structlog exception-field scrubber redacts credentials and
+    DETAIL row-value lines in string ``detail`` fields while preserving standard
+    PostgreSQL deadlock lock diagnostics and non-string ``detail`` values."""
+    from taskq.obs._structlog import (  # pyright: ignore[reportPrivateUsage]  # Why: testing the central structlog redaction processor seam directly.
+        _scrub_exception_fields,
+    )
+
+    secret_canary = "detail-secret-password-9911"
+    row_canary = "tenant-subject-canary-7733"
+    sensitive_event = _scrub_exception_fields(
+        None,
+        "warning",
+        {
+            "event": "timescale-ddl-deadlock-retry",
+            "operation": "swap_table_metadata",
+            "detail": (
+                f"postgresql://taskq:{secret_canary}@db.example.internal:5432/taskq\n"
+                f"DETAIL:  Key (identity_key)=({row_canary}) already exists."
+            ),
+        },
+    )
+    scrubbed_detail = str(sensitive_event["detail"])
+    assert secret_canary not in scrubbed_detail
+    assert row_canary not in scrubbed_detail
+    assert "postgresql://taskq:***@db.example.internal:5432/taskq" in scrubbed_detail
+
+    pg_lock_diagnostic = (
+        "Process 1234 waits for AccessExclusiveLock on relation 5678 of database 9012; "
+        "blocked by process 4321."
+    )
+    diagnostic_event = _scrub_exception_fields(
+        None,
+        "warning",
+        {
+            "event": "timescale-ddl-deadlock-retry",
+            "detail": pg_lock_diagnostic,
+        },
+    )
+    assert diagnostic_event["detail"] == pg_lock_diagnostic
+
+    structured_detail = {"step": "ok", "count": 2}
+    non_string_event = _scrub_exception_fields(
+        None,
+        "info",
+        {
+            "event": "structured-detail-passthrough",
+            "detail": structured_detail,
+        },
+    )
+    assert non_string_event["detail"] is structured_detail

@@ -1079,7 +1079,7 @@ def record_exception_safe(span: Span, exc: BaseException) -> None:
 #: ("deadline_exceeded") pass the scrubbers unchanged, so registering an
 #: exception-bearing field only modifies text that carries exception detail.
 EXCEPTION_MESSAGE_FIELDS = frozenset(
-    {"error", "error_message", "exc", "job_error_message", "infra_error_message"}
+    {"detail", "error", "error_message", "exc", "job_error_message", "infra_error_message"}
 )
 
 #: Event-dict field names that conventionally carry rendered traceback text,
