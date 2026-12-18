@@ -63,6 +63,8 @@ async def test_actors_client_list_delegates(monkeypatch: pytest.MonkeyPatch) -> 
             result_ttl=None,
             metadata={},
             updated_at="2026-01-01",
+            default_priority=0,
+            actor_tags=(),
         )
     ]
     import taskq.client._actors as actors_mod
@@ -117,6 +119,8 @@ async def test_actors_client_get_delegates(monkeypatch: pytest.MonkeyPatch) -> N
         result_ttl=None,
         metadata={},
         updated_at="2026-01-01",
+        default_priority=4,
+        actor_tags=("billing", "critical"),
     )
 
     import taskq.client._actors as actors_mod
@@ -143,6 +147,8 @@ async def test_actors_client_set_capacity_delegates(monkeypatch: pytest.MonkeyPa
         result_ttl=None,
         metadata={},
         updated_at="2026-01-01",
+        default_priority=-1,
+        actor_tags=("urgent",),
     )
 
     import taskq.client._actors as actors_mod

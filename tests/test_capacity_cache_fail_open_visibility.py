@@ -29,7 +29,9 @@ from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 import taskq.obs as obs_mod
 import taskq.obs._otel as otel_mod
+from taskq.backend._protocol import ActorSnapshot
 from taskq.client._capacity import ActorCapacityCache
+from taskq.settings import ActorDefaultsMode
 from taskq.testing.otel import attribute_str, counter_data_points
 
 _FAILURE_COUNTER = "taskq.backpressure.capacity_refresh_failures"
@@ -50,8 +52,30 @@ class _Backend:
         return dict(self.rows)
 
 
-def _cache(backend: Any, ttl: float = 5.0) -> ActorCapacityCache:
-    return ActorCapacityCache(backend, ttl=ttl)
+class _SnapshotBackend:
+    """Backend exposing the folded snapshot read for stored-mode failures."""
+
+    def __init__(self) -> None:
+        self.fail = False
+        self.calls = 0
+
+    async def get_actor_max_pending(self) -> dict[str, int | None]:
+        return {}
+
+    async def get_actor_snapshots(self) -> dict[str, ActorSnapshot]:
+        self.calls += 1
+        if self.fail:
+            raise ConnectionError("pg unreachable")
+        return {}
+
+
+def _cache(
+    backend: Any,
+    ttl: float = 5.0,
+    *,
+    actor_defaults: ActorDefaultsMode = "literal",
+) -> ActorCapacityCache:
+    return ActorCapacityCache(backend, ttl=ttl, actor_defaults=actor_defaults)
 
 
 async def test_first_refresh_failure_falls_back_to_the_literal() -> None:
@@ -75,6 +99,7 @@ async def test_first_refresh_failure_is_flagged_as_no_snapshot() -> None:
     entry = next(e for e in logs if e["event"] == "actor-capacity-cache-refresh-failed")
     assert entry["has_snapshot"] is False
     assert entry["degraded_to_literal"] is True
+    assert entry["actor_defaults"] == "literal"
     assert entry["log_level"] == "warning"
 
 
@@ -94,6 +119,44 @@ async def test_later_failure_keeps_serving_the_stored_cap() -> None:
     entry = next(e for e in logs if e["event"] == "actor-capacity-cache-refresh-failed")
     assert entry["has_snapshot"] is True
     assert entry["degraded_to_literal"] is False
+    assert entry["actor_defaults"] == "literal"
+
+
+async def test_stored_mode_refresh_failure_logs_actor_defaults_and_fails_open() -> None:
+    """The refresh-failure event names the configured mode, and a stored-mode
+    outage degrades to the declaration rather than failing the enqueue."""
+    backend = _SnapshotBackend()
+    backend.fail = True
+    cache = _cache(backend, actor_defaults="stored")
+
+    with structlog.testing.capture_logs() as logs:
+        assert await cache.effective_max_pending("a", literal=10) == 10
+
+    entry = next(e for e in logs if e["event"] == "actor-capacity-cache-refresh-failed")
+    assert entry["actor_defaults"] == "stored"
+    assert entry["has_snapshot"] is False
+    assert entry["degraded_to_literal"] is True
+    assert cache.peek_actor_defaults("a", literal_priority=7, literal_tags=("ref",)) == (
+        7,
+        ("ref",),
+    )
+
+
+async def test_stored_mode_malformed_snapshot_fails_open_with_mode_context() -> None:
+    class _MalformedBackend:
+        async def get_actor_max_pending(self) -> dict[str, int | None]:
+            return {}
+
+        async def get_actor_snapshots(self) -> object:
+            return {"a": "not a snapshot"}
+
+    cache = _cache(_MalformedBackend(), actor_defaults="stored")
+    with structlog.testing.capture_logs() as logs:
+        assert await cache.effective_max_pending("a", literal=10) == 10
+
+    entry = next(e for e in logs if e["event"] == "actor-capacity-cache-refresh-failed")
+    assert entry["actor_defaults"] == "stored"
+    assert entry["error_class"] == "TypeError"
 
 
 async def test_failure_bumps_the_counter_with_the_degradation_mode() -> None:

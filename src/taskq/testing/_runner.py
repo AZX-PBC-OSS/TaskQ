@@ -12,7 +12,7 @@ preserved without test-file changes.
 
 import asyncio
 import warnings
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
@@ -24,6 +24,7 @@ from pydantic import BaseModel
 
 from taskq._json import normalize_jsonb_value
 from taskq._reaper import reap_cancelled_child
+from taskq._tags import validate_and_dedup_tags
 from taskq.actor_config import UNSET, ActorConfig, Unset, actor_config_from_ref
 from taskq.backend._protocol import (
     DEFAULT_QUEUE_MODE,
@@ -615,6 +616,8 @@ def register_actor_config(
     max_pending: int | None = None,
     queue: str = "default",
     metadata: dict[str, object] | None = None,
+    default_priority: int | None = None,
+    actor_tags: Sequence[str] | None = None,
 ) -> None:
     """Register a single actor configuration for dispatch simulation.
 
@@ -626,7 +629,9 @@ def register_actor_config(
     actor's stored routing assignment: ``InMemoryBackend`` dispatch reads
     it to route re-pended (``assignment_routed``) rows, to damp their
     queue-cap headroom, and to project ``JobRow.claimed_routing_queue``
-    on claims. Only ``metadata`` is stored for future use.
+    on claims. ``default_priority`` and ``actor_tags`` are validated by
+    ``ActorConfig`` (priority domain, tag grammar, order-preserving dedup)
+    and returned by :meth:`InMemoryBackend.get_actor_snapshots`.
     """
     backend._actor_configs_meta[actor] = ActorConfig(  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
         actor=actor,
@@ -634,6 +639,12 @@ def register_actor_config(
         max_pending=max_pending,
         queue=queue,
         metadata=metadata if metadata is not None else {},
+        default_priority=default_priority,
+        actor_tags=(
+            validate_and_dedup_tags(actor_tags, what=f"actor {actor!r} actor_tags")
+            if actor_tags is not None
+            else None
+        ),
     )
 
 

@@ -65,7 +65,7 @@ from taskq.batch import MAX_BATCH_SIZE, BatchHandle, BatchSummary, EnqueueItem
 from taskq.batch_policy import BatchFailurePolicy
 from taskq.client._args import (
     UniqueForNoIdentityWarner,
-    apply_max_pending_overrides,
+    apply_actor_snapshot_overrides,
     build_batch_args,
     build_enqueue_args,
     build_extras_batch_row,
@@ -111,6 +111,7 @@ from taskq.exceptions import (
     PayloadValidationError,
     SchemaNotMigratedError,
 )
+from taskq.settings import validate_actor_defaults_mode
 from taskq.types import (
     BackpressureSnapshot,
     BulkCancelResult,
@@ -382,6 +383,13 @@ class JobsClient:
             # documented web-without-env corner).
             queues_strict=bool(getattr(settings, "queues_strict", False)),
             env_queues=getattr(settings, "queues", None),
+            # TASKQ_ACTOR_DEFAULTS, read off the settings object this
+            # client is handed (the convention every other
+            # client-behaviour knob follows), so env, ``settings={...}``,
+            # and a loaded TaskQSettings/WorkerSettings all reach it.
+            actor_defaults=validate_actor_defaults_mode(
+                getattr(settings, "actor_defaults", "literal")
+            ),
         )
         # Why resolved here: every enqueue path in this client validates
         # against one number, and a client built without settings still gets
@@ -567,7 +575,7 @@ class JobsClient:
         await self._exit_stack.aclose()
 
     def invalidate_actor_capacity_cache(self) -> None:
-        """Drop the cached ``actor_config.max_pending`` snapshot.
+        """Drop the cached ``actor_config`` snapshot, including actor defaults.
 
         The next enqueue refreshes from the backend instead of waiting
         out the TTL. Not needed in normal operation (staleness is
@@ -626,6 +634,18 @@ class JobsClient:
         library unconditionally writes ``metadata.singleton = True``,
         overriding any caller-supplied value. Callers MUST not set
         ``metadata.singleton`` manually.
+
+        **priority and tags:**
+
+        - An explicit ``priority=`` always wins, including ``0``. Otherwise
+          the actor's effective default applies: a non-NULL stored
+          ``actor_config.default_priority`` under
+          ``TASKQ_ACTOR_DEFAULTS=stored``, else the ``@actor(priority=...)``
+          declaration.
+        - The row's tags are the union of the actor's default tags (stored
+          ``actor_tags`` under ``stored``, else ``ref.tags``) and the
+          per-call ``tags``, first occurrence winning. ``tags=[]`` adds
+          nothing rather than suppressing the default.
 
         **max_pending:**
 
@@ -806,6 +826,14 @@ class JobsClient:
             effective_max_pending = await self._capacity_cache.effective_max_pending(
                 ref.name, ref.max_pending
             )
+            # The actor's effective priority and tag defaults from the same
+            # snapshot the cap resolution just warmed (zero extra I/O): the
+            # stored columns under TASKQ_ACTOR_DEFAULTS=stored, else the
+            # @actor declaration. The builder composes them with the per-call
+            # arguments by the shared precedence rule.
+            default_priority, default_tags = self._capacity_cache.peek_actor_defaults(
+                ref.name, literal_priority=ref.priority, literal_tags=ref.tags
+            )
             # Zero-I/O verdict from the snapshot the resolve just refreshed:
             # a queue no stored assignment routes to strands the row
             # silently (pending forever), the note is the enqueue-time
@@ -831,6 +859,7 @@ class JobsClient:
                 queue=queue,
                 scheduled_at=scheduled_at,
                 priority=priority,
+                default_priority=default_priority,
                 fairness_key=fairness_key,
                 metadata=metadata,
                 parent_id=current_parent_id(),
@@ -845,6 +874,7 @@ class JobsClient:
                 heartbeat_timeout=heartbeat_timeout,
                 max_pending=effective_max_pending,
                 tags=tags,
+                default_tags=default_tags,
                 idempotency_max_bytes=self._idempotency_max_bytes,
             )
             if span.is_recording():
@@ -1077,12 +1107,20 @@ class JobsClient:
             cap_refs.append(finalizer.actor_ref)
         effective_mp = await self._capacity_cache.resolve_batch_max_pending(cap_refs)
 
-        # Stamp the resolved caps onto the already-built args: build-before-
-        # resolve keeps invalid input from paying a backend read, and the one
-        # shared helper keeps the mapping rule in a single place.
-        args_list = apply_max_pending_overrides(args_list, effective_mp)
-        if finalizer_args is not None:
-            finalizer_args = apply_max_pending_overrides([finalizer_args], effective_mp)[0]
+        # Stamp the resolved snapshot onto the already-built args: building
+        # first keeps invalid input from paying a backend read, and one
+        # shared helper keeps the cap + stored actor-defaults rule in a
+        # single place.
+        args_list = apply_actor_snapshot_overrides(
+            args_list, items, capacity=self._capacity_cache, max_pending_by_actor=effective_mp
+        )
+        if finalizer_args is not None and finalizer is not None:
+            finalizer_args = apply_actor_snapshot_overrides(
+                [finalizer_args],
+                [finalizer],
+                capacity=self._capacity_cache,
+                max_pending_by_actor=effective_mp,
+            )[0]
 
         finalizer_row: JobRow | None = None
         if has_batch_extras:
@@ -1309,11 +1347,19 @@ class JobsClient:
                 )
                 for item in chunk_items:
                     ref = item.actor_ref
+                    # The same snapshot the cap resolution above read: the
+                    # effective priority and tag defaults (stored columns
+                    # under TASKQ_ACTOR_DEFAULTS=stored, else the @actor
+                    # declaration).
+                    default_priority, default_tags = self._capacity_cache.peek_actor_defaults(
+                        ref.name, literal_priority=ref.priority, literal_tags=ref.tags
+                    )
                     args = build_enqueue_args(
                         ref,
                         item.payload,
                         scheduled_at=item.scheduled_at,
                         priority=item.priority,
+                        default_priority=default_priority,
                         fairness_key=item.fairness_key,
                         identity_key=item.identity_key,
                         idempotency_key=item.idempotency_key,
@@ -1321,6 +1367,7 @@ class JobsClient:
                         metadata=dict(item.metadata),
                         start_to_close=item.start_to_close,
                         tags=item.tags,
+                        default_tags=default_tags,
                         idempotency_max_bytes=self._idempotency_max_bytes,
                         # The strip-then-stamp boundary runs inside
                         # build_enqueue_args: any batch_id on item.metadata
@@ -1384,14 +1431,19 @@ class JobsClient:
             # actor, whose result the generator also reuses, spends the same
             # single refresh-per-call budget enqueue_batch spends; every
             # actor the stream later introduces resolves from that snapshot
-            # via peek_max_pending. A failed refresh fails open to literals,
-            # exactly like every other arm.
+            # via the synchronous cap and actor-defaults peeks. A failed
+            # refresh fails open to literals, exactly like every other arm.
             pre_refs = [first_item.actor_ref]
             if finalizer is not None:
                 pre_refs.append(finalizer.actor_ref)
             await self._capacity_cache.resolve_batch_max_pending(pre_refs, effective=effective_mp)
             if finalizer is not None and finalizer_args is not None:
-                finalizer_args = apply_max_pending_overrides([finalizer_args], effective_mp)[0]
+                finalizer_args = apply_actor_snapshot_overrides(
+                    [finalizer_args],
+                    [finalizer],
+                    capacity=self._capacity_cache,
+                    max_pending_by_actor=effective_mp,
+                )[0]
             # The guard spans the whole atomic unit: its internal writes share
             # one connection and must not collide. With no connection the
             # guard is a no-op; with a caller's, the backend joins its
@@ -1445,14 +1497,6 @@ class JobsClient:
                     chunk_items = list(islice(stream, chunk_size))
                     if not chunk_items:
                         break
-                    # Resolve strictest effective caps for every actor in this
-                    # chunk (tightening effective_mp across chunks) before args
-                    # are built, so stored overrides and stricter same-name
-                    # variants govern the chunk regardless of item order.
-                    await self._capacity_cache.resolve_batch_max_pending(
-                        (ci.actor_ref for ci in chunk_items),
-                        effective=effective_mp,
-                    )
                     # The stream-global base for every per-item error this
                     # chunk can raise, captured before anything is built or
                     # inserted: total_count is exactly the committed prefix
@@ -1466,14 +1510,31 @@ class JobsClient:
                     # indices; anything else, driver errors, programming
                     # errors, crosses untouched.
                     try:
+                        # Validate this chunk before its resolution and write:
+                        # an invalid item fails before any backend I/O for the
+                        # chunk, preserving the committed-prefix contract.
                         chunk_args = build_batch_args(
                             chunk_items,
                             resolved_batch_id,
-                            max_pending_by_actor=effective_mp,
                             parent_id=ambient_parent_id,
                             stamp_root_job_id=ambient_root_job_id,
                             idempotency_max_bytes=self._idempotency_max_bytes,
                             item_index_base=chunk_offset,
+                        )
+                        # Refresh the snapshot if stale (even when every actor
+                        # is already memoized from an earlier chunk), tighten
+                        # effective_mp across chunks, and stamp stored actor
+                        # defaults so a slow stream never carries expired caps
+                        # or defaults forward.
+                        await self._capacity_cache.resolve_batch_max_pending(
+                            (ci.actor_ref for ci in chunk_items),
+                            effective=effective_mp,
+                        )
+                        chunk_args = apply_actor_snapshot_overrides(
+                            chunk_args,
+                            chunk_items,
+                            capacity=self._capacity_cache,
+                            max_pending_by_actor=effective_mp,
                         )
                         chunk_rows = await self._backend.enqueue_batch(
                             chunk_args, connection=connection
@@ -1667,7 +1728,9 @@ class JobsClient:
         effective_mp = await self._capacity_cache.resolve_batch_max_pending(
             item.actor_ref for item in items
         )
-        args_list = apply_max_pending_overrides(args_list, effective_mp)
+        args_list = apply_actor_snapshot_overrides(
+            args_list, items, capacity=self._capacity_cache, max_pending_by_actor=effective_mp
+        )
 
         # COPY FROM via backend
         async with _guard_caller_conn(connection, refuse=ConcurrentConnectionError):

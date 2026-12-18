@@ -87,6 +87,7 @@ from taskq.backend._protocol import (
     BACKEND_PROTOCOL_VERSION,
     EVENT_KIND_CANCEL_REQUEST,
     EVENT_KIND_STATE_CHANGE,
+    ActorSnapshot,
     AttemptOutcome,
     AttemptRow,
     BatchCounts,
@@ -200,6 +201,7 @@ from taskq.testing._reads import (
     _get,
     _get_actor_max_pending,
     _get_actor_queues,
+    _get_actor_snapshots,
     _get_attempts,
     _get_events,
     _has_active_descendants,
@@ -800,6 +802,8 @@ class InMemoryBackend:
         max_pending: int | None = None,
         queue: str = "default",
         metadata: dict[str, object] | None = None,
+        default_priority: int | None = None,
+        actor_tags: Sequence[str] | None = None,
     ) -> None:
         """Register one actor configuration row, the mirror of ``actor_config``.
 
@@ -807,8 +811,10 @@ class InMemoryBackend:
         re-pended (``assignment_routed``) rows through it, damps their
         queue-cap headroom against it, and projects it as
         ``JobRow.claimed_routing_queue`` on claims — the in-memory twin of
-        the PostgreSQL gate's ``actor_config.queue`` read. Only ``metadata``
-        is stored for future use.
+        the PostgreSQL gate's ``actor_config.queue`` read. ``default_priority``
+        and ``actor_tags`` feed ``get_actor_snapshots`` the way the persisted
+        columns feed the PostgreSQL folded read; both are validated and
+        normalized by :class:`~taskq.actor_config.ActorConfig`.
         """
         _register_actor_config(
             self,
@@ -817,6 +823,8 @@ class InMemoryBackend:
             max_pending=max_pending,
             queue=queue,
             metadata=metadata,
+            default_priority=default_priority,
+            actor_tags=actor_tags,
         )
 
     def register_actor_configs(self, configs: Iterable[ActorConfig]) -> None:
@@ -1518,6 +1526,9 @@ class InMemoryBackend:
 
     async def get_actor_queues(self) -> dict[str, str]:
         return await _get_actor_queues(self)
+
+    async def get_actor_snapshots(self) -> dict[str, ActorSnapshot]:
+        return await _get_actor_snapshots(self)
 
     async def has_active_descendants(
         self,

@@ -113,7 +113,8 @@ async def process_order(payload: OrderPayload) -> OrderResult: ...
 | `on_success_timeout` | `float` | `3.0` | Seconds allowed for `on_success`. |
 | `on_cancel` | `OnCancel \| None` | `None` | Callback run when a running job ends `cancelled`, called as `(job_row)`. See [Cancellation](cancellation.md). |
 | `on_cancel_timeout` | `float` | `3.0` | Seconds allowed for `on_cancel`. |
-| `priority` | `int` | `0` | Default dispatch priority for jobs enqueued without `priority=`. Must fit the `smallint` range. |
+| `priority` | `int` | `0` | Default dispatch priority for jobs enqueued without `priority=`. Must fit the `smallint` range. Under `TASKQ_ACTOR_DEFAULTS=stored` a non-NULL stored `default_priority` wins over this value. |
+| `tags` | `Sequence[str] \| None` | `None` | Default job tags for this actor, composed into every job it enqueues. See [Tags](#tags). |
 | `isolate` | `bool` | `False` | Run a sync actor in a child process pool instead of a thread. See [Process-isolated sync actors](#process-isolated-sync-actors). |
 
 !!! warning "`on_cancel` cannot fire for a job cancelled before it ran"
@@ -128,6 +129,29 @@ async def process_order(payload: OrderPayload) -> OrderResult: ...
     escalation had to interrupt it. A cancel that never started stamps
     `'CancelledBeforeStart'`, and an actor taken away after the grace period
     stamps `'CancelAbandoned'`.
+
+### Tags
+
+`@actor(tags=[...])` declares the actor's default job tags:
+
+```python no-exec - fragment, payload types are declared by the caller
+@actor(queue="reports", tags=["reports", "tenant:acme"])
+async def build_report(payload: ReportPayload) -> ReportResult: ...
+```
+
+Tags use the same grammar as per-call job tags: one non-empty string of word
+characters with interior hyphens and colons allowed (`tenant:acme`,
+`env:us-east:1`), at most 255 characters. A single string is refused rather
+than iterated into one-character tags. Declared tags are deduplicated keeping
+the first occurrence, and the validated result is stored as the immutable
+`ActorRef.tags` tuple that the enqueue paths read as the actor's default.
+
+`with_options(tags=...)` keeps the declaration on `KEEP`, clears it to `()` on
+`None`, `()`, or `[]`, and otherwise replaces it after the same validation.
+See [Jobs and Clients: Tags](jobs-clients.md#tags) for the per-call tag rules,
+and [Actor defaults](jobs-clients.md#actor-defaults-priority-and-tags) for the
+`TASKQ_ACTOR_DEFAULTS=literal|stored` rollout and how the declaration composes
+with stored `actor_tags`, inherited parent tags, and per-call tags.
 
 ### Who owns capacity
 
@@ -495,6 +519,7 @@ handler in process, which suits tests and simulators.
 | --- | --- | --- |
 | `name` | `str` | Actor name, from `name=` or `fn.__qualname__` |
 | `queue` | `str` | Default queue |
+| `tags` | `tuple[str, ...]` | Validated, deduplicated default job tags |
 | `payload_type` | `type[P]` | Payload model, used to validate raw payloads at dispatch |
 | `result_adapter` | `TypeAdapter[R]` | Serialises the result to JSONB and deserialises it in `wait()` and `poll_result()` |
 | `retry` | `RetryPolicy` | The retry policy |
@@ -559,10 +584,11 @@ Omitted options keep the parent's value. Passing `None` clears a nullable
 option: `retry` resets to a fresh `RetryPolicy()`, `name` re-derives
 `fn.__qualname__`, `metadata` becomes `{}`, `rate_limits` and `reservations`
 become `[]`, and the TTLs, hooks, `retry_classifier`, `unique_for`, and
-`start_to_close` are cleared. `max_concurrent` and `max_pending` are tri-state:
-omit to preserve the parent's declaration, pass `UNSET` (from
-`taskq.actor_config`) to declare it omitted, or pass `None` to record an
-explicit clear to SQL `NULL`.
+`start_to_close` are cleared. `tags` keeps the parent's declaration on `KEEP`,
+clears to `()` on `None`, `()`, or `[]`, and otherwise replaces it after
+validation. `max_concurrent` and `max_pending` are tri-state: omit to preserve
+the parent's declaration, pass `UNSET` (from `taskq.actor_config`) to declare it
+omitted, or pass `None` to record an explicit clear to SQL `NULL`.
 
 To change dispatch-side options such as `max_concurrent`, `rate_limits`,
 `reservations`, or lifecycle hooks, put the same-name clone in the worker's
@@ -1419,8 +1445,11 @@ On success, `deregister()` returns a `DeregisterResult`:
 | `queue_purged` | `bool` | Whether the queue row was deleted |
 
 The read methods on `tq.actors` (`get`, `list`) return `ActorConfigRow`:
-`actor`, `max_concurrent`, `max_pending`, `queue`, `result_ttl`, `metadata`, and
-`updated_at`. Both types live in `taskq.actor_config_ops`.
+`actor`, `max_concurrent`, `max_pending`, `queue`, `result_ttl`, `metadata`,
+`updated_at`, `default_priority`, and `actor_tags`. The two actor-default
+fields are `None` until a defaults-declaring worker boot syncs the row, which is
+a different state from an authoritative `0` priority or empty tag tuple. Both
+types live in `taskq.actor_config_ops`.
 
 ### Enqueue after deregistration
 

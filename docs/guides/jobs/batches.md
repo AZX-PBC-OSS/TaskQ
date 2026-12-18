@@ -119,13 +119,13 @@ EnqueueItem(
 | `actor_ref` | `ActorRef[Any, R]` | required | The actor to dispatch |
 | `payload` | `BaseModel` | required | Validated against `actor_ref.payload_type` before any INSERT |
 | `scheduled_at` | `datetime \| None` | `None` | Deferred execution time |
-| `priority` | `int \| None` | `None` | Dispatch priority inside the queue |
+| `priority` | `int \| None` | `None` | Dispatch priority inside the queue. An explicit value wins over the actor's effective default. See [Actor defaults](../jobs-clients.md#actor-defaults-priority-and-tags). |
 | `fairness_key` | `str \| None` | `None` | Fairness grouping key; only affects a `round_robin` queue |
 | `idempotency_key` | `IdempotencyKey \| str \| None` | `None` | Per-item idempotency token |
 | `idempotency_scope` | `str \| None` | `None` | Per-item scope; `None` or `""` is the global scope |
 | `identity_key` | `IdentityKey \| None` | `None` | Identity string, used by fairness scheduling. A bulk batch does not evaluate `unique_for` with it; a single scalar enqueue does. See [`unique_for` does not apply to bulk batch enqueue](#unique_for-does-not-apply-to-bulk-batch-enqueue). |
 | `metadata` | `dict[str, object]` | `{}` | Per-job metadata. Do not set `batch_id`; the library overwrites it. |
-| `tags` | `list[str] \| None` | `None` | Per-job tags. See [Tags](../jobs-clients.md#tags). |
+| `tags` | `list[str] \| None` | `None` | Per-job tags, unioned after the actor's default tags. See [Tags](../jobs-clients.md#tags). |
 | `start_to_close` | `timedelta \| None` | `None` | Per-item per-attempt timeout, with the same meaning as `enqueue()`'s |
 
 ### `unique_for` does not apply to bulk batch enqueue
@@ -168,6 +168,14 @@ jobs with deadlines, size `time_budget` from enqueue time.
 - More than 1,000 items raises `ValueError`.
 - Every item and finalizer payload is validated before any INSERT. One failure
   raises `PayloadValidationError` and leaves no rows inserted.
+- Every member and the finalizer carry their actor's effective priority and
+  tags: the stored `actor_config` defaults under `TASKQ_ACTOR_DEFAULTS=stored`,
+  else the `@actor` declaration. See
+  [Actor defaults](../jobs-clients.md#actor-defaults-priority-and-tags). A sized
+  batch resolves the snapshot only after validation, so an invalid item still
+  refuses before any backend read; a managed stream pre-warms the snapshot once
+  at entry and validates lazily, rolling back with nothing committed if a later
+  item is invalid.
 - `max_pending` admission is partitioned per actor. The backend counts existing
   `pending + scheduled` per actor in one aggregated query, admits every within-cap
   actor's items, and refuses an over-cap actor's items as a whole group rather

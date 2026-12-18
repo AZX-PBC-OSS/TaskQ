@@ -142,17 +142,24 @@ them from the defining module.
 `seed_actors(conn, schema, *, actors=...)` and `reset_schema(conn, schema, *,
 actors=...)` accept a sequence of actor names or `ActorRef`s. An `ActorRef`
 seeds every persisted column it declares: queue, `max_concurrent`,
-`max_pending`, `result_ttl`, `metadata`, and the retry policy (contract and
-curve). A worker booting with the default `capacity_owner="operator"` then
-matches the seeded row instead of reporting an operator override and metadata
-drift.
+`max_pending`, `result_ttl`, `metadata`, the retry policy (contract and
+curve), and the actor's declared defaults (`priority` as `default_priority`,
+`tags` as `actor_tags`). A worker booting with the default
+`capacity_owner="operator"` then matches the seeded row instead of reporting
+an operator override, metadata drift, or a defaults backfill. A declared
+empty tag list seeds `{}` and a declared `0` priority seeds `0`; only a plain
+name leaves both columns `NULL`.
 
 A plain name seeds the minimal default-queue row (`max_concurrent=NULL`, NULL
-retry curve). The same name declared with any differing persisted column in one
-call raises `ValueError` before any SQL runs. A bare `str` or `bytes`, a
+retry curve, NULL defaults). The same name declared with any differing persisted
+column in one call raises `ValueError` before any SQL runs. A bare `str` or `bytes`, a
 mapping, or any element that is neither `str` nor `ActorRef` raises `TypeError`
 at runtime, again before any SQL runs. `seed_actors` inserts with `ON CONFLICT
 (actor) DO NOTHING`, so it never overwrites rows a test seeded itself.
+
+The template database's fingerprint covers the same seeded rows, so changing
+a seeded actor's declared priority or tags derives a different template name
+and a stale template is never reused.
 
 `enqueue_and_dispatch_memory(backend, *, actor=..., queue=..., retry_kind=...)`
 and `enqueue_and_dispatch_pg(backend, worker_id=None, *, actor=..., queue=...,
@@ -364,7 +371,8 @@ migration phase (`pre` or `post`), chain onto an existing sealed template throug
 takes a `Sequence` of actor names or `ActorRef`s, such as a `list` or `tuple`,
 and seeds that exact set: each plain name with the minimal default-queue row,
 each `ActorRef` with every persisted column it declares (queue, capacity,
-`result_ttl`, metadata, and retry policy). Leaving `actors=None` without
+`result_ttl`, metadata, retry policy, `default_priority`, and `actor_tags`).
+Leaving `actors=None` without
 `seed_default_actors=True` leaves the template unseeded, unlike
 `reset_schema(actors=None)` and `seed_actors(actors=None)`, which seed
 `DEFAULT_ACTORS`.

@@ -37,6 +37,7 @@ import pytest
 import structlog
 
 from taskq._ids import new_job_id
+from taskq.backend._protocol import ActorSnapshot
 from taskq.client._enqueuer import (
     SubJobEnqueuer,
     _parent_job_id_var,
@@ -46,6 +47,7 @@ from taskq.client._enqueuer import (
 from taskq.client._jobs import JobsClient
 from taskq.testing import FakeClock, InMemoryBackend, make_enqueue_args
 from taskq.types import BackpressureSnapshot
+from tests._actor_defaults import stored_defaults_settings
 
 if TYPE_CHECKING:
     from taskq.backend._protocol import JobId
@@ -208,7 +210,7 @@ class _SickDepthBackend(InMemoryBackend):
 
 
 class _SickCapBackend(InMemoryBackend):
-    async def get_actor_max_pending(self) -> dict[str, int | None]:
+    async def get_actor_snapshots(self) -> dict[str, ActorSnapshot]:
         raise RuntimeError("sick database")
 
 
@@ -834,11 +836,11 @@ class _FailsAfterFirstBackend(InMemoryBackend):
         super().__init__(clock)
         self._failed_yet = False
 
-    async def get_actor_max_pending(self) -> dict[str, int | None]:
+    async def get_actor_snapshots(self) -> dict[str, ActorSnapshot]:
         if self._failed_yet:
             raise RuntimeError("sustained outage")
         self._failed_yet = True
-        return {"test_actor": 5}
+        return {"test_actor": ActorSnapshot(queue="default", max_pending=5)}
 
 
 async def test_cap_age_grows_through_sustained_failures() -> None:
@@ -956,3 +958,59 @@ async def test_sub_job_enqueuer_backpressure_translates_missing_schema() -> None
 
     with pytest.raises(SchemaNotMigratedError):
         await enqueuer.backpressure(["q"])
+
+
+# ── Advisory backpressure stays fail-open on partial custom backends ─────
+
+
+class _NoActorSnapshotsBackend(InMemoryBackend):
+    """A custom backend that lacks the folded ``get_actor_snapshots`` read."""
+
+    get_actor_snapshots = None  # type: ignore[assignment]
+
+
+class _MinimalNoCapacityBackend:
+    """A minimal custom backend lacking both ``get_actor_snapshots`` and ``get_actor_max_pending``."""
+
+
+async def test_backpressure_fails_open_without_get_actor_snapshots_under_stored_mode() -> None:
+    """Advisory backpressure reads must never raise ``TypeError`` under
+    ``actor_defaults="stored"`` when a custom backend lacks ``get_actor_snapshots``."""
+    backend = _NoActorSnapshotsBackend(FakeClock(_NOW))
+    client = JobsClient(backend, settings=stored_defaults_settings())
+    client_entry = (await client.backpressure(["q"])).queues["q"]
+    assert client_entry.state == "unknown"
+    assert client_entry.effective_max_pending is None
+
+    enqueuer = SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=object(),
+        backend=backend,
+        clock=FakeClock(_NOW),
+        actor_defaults="stored",
+    )
+    enqueuer_entry = (await enqueuer.backpressure(["q"])).queues["q"]
+    assert enqueuer_entry.state == "unknown"
+    assert enqueuer_entry.effective_max_pending is None
+
+
+async def test_backpressure_fails_open_without_get_actor_max_pending() -> None:
+    """Advisory backpressure reads must never raise ``TypeError`` when a custom
+    backend lacks ``get_actor_max_pending``; refresh degrades to ``unknown``."""
+    from taskq.backend._protocol import Backend
+
+    backend = cast("Backend", _MinimalNoCapacityBackend())
+    client = JobsClient(backend)
+    client_entry = (await client.backpressure(["q"])).queues["q"]
+    assert client_entry.state == "unknown"
+    assert client_entry.effective_max_pending is None
+
+    enqueuer = SubJobEnqueuer(
+        loop_scope_resolved=None,
+        worker_pool=object(),
+        backend=backend,
+        clock=FakeClock(_NOW),
+    )
+    enqueuer_entry = (await enqueuer.backpressure(["q"])).queues["q"]
+    assert enqueuer_entry.state == "unknown"
+    assert enqueuer_entry.effective_max_pending is None

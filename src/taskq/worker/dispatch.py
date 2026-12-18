@@ -734,6 +734,10 @@ async def dispatch_one_job(
                 backend=backend,
                 capacity_cache=enqueuer.capacity_cache,
                 transaction_conn=transaction_conn,
+                # The shared capacity cache owns the actor-defaults mode; the
+                # loop-level enqueuer's mode is restated so a per-slot enqueuer
+                # can never drift from the fleet's resolution.
+                actor_defaults=enqueuer.actor_defaults,
                 idempotency_max_bytes=enqueuer.idempotency_max_bytes,
             )
         else:

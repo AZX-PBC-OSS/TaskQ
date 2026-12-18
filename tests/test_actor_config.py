@@ -3,8 +3,10 @@
 from dataclasses import FrozenInstanceError
 
 import pytest
+from pydantic import BaseModel
 
-from taskq.actor_config import ActorConfig
+from taskq.actor import actor
+from taskq.actor_config import ActorConfig, actor_config_from_ref
 
 # ── Construction ───────────────────────────────────────────────────────────
 
@@ -122,3 +124,62 @@ def test_actor_config_max_concurrent_is_tri_state() -> None:
 
     cleared = ActorConfig(actor="a", max_concurrent=None, queue="q")
     assert cleared.max_concurrent is None
+
+
+# ── Declared enqueue defaults ──────────────────────────────────────────────
+
+
+class _Payload(BaseModel):
+    key: str = "value"
+
+
+@actor(name="tagged_actor", priority=3, tags=["beta", "alpha"])
+async def _tagged_actor(payload: _Payload) -> None:
+    del payload
+
+
+def test_actor_config_defaults_are_undeclared_unless_set() -> None:
+    """A synthetic carrier declares no defaults, the state the boot sync's
+    COALESCE treats as 'leave the stored value alone'."""
+    cfg = ActorConfig(actor="a", max_concurrent=None, queue="q")
+    assert cfg.default_priority is None
+    assert cfg.actor_tags is None
+
+
+def test_actor_config_keeps_authoritative_zero_priority_and_empty_tags() -> None:
+    """``0`` and ``()`` are declarations, not absences: both must survive onto
+    the carrier so a later boot converges them to the stored row."""
+    cfg = ActorConfig(actor="a", max_concurrent=None, queue="q", default_priority=0, actor_tags=())
+    assert cfg.default_priority == 0
+    assert cfg.actor_tags == ()
+
+
+def test_actor_config_rejects_priority_outside_the_smallint_domain() -> None:
+    with pytest.raises(ValueError, match=r"actor 'a' default_priority"):
+        ActorConfig(actor="a", max_concurrent=None, queue="q", default_priority=40_000)
+
+
+def test_actor_config_rejects_invalid_actor_tags() -> None:
+    with pytest.raises(ValueError, match=r"actor 'a' actor_tags"):
+        ActorConfig(actor="a", max_concurrent=None, queue="q", actor_tags=("not a tag",))
+
+
+def test_actor_config_normalizes_actor_tags_in_declaration_order() -> None:
+    """The carrier holds the validator's deduplicated, order-preserving tuple
+    so a stored row and a re-declared one compare equal."""
+    cfg = ActorConfig(actor="a", max_concurrent=None, queue="q", actor_tags=("b", "a", "b"))
+    assert cfg.actor_tags == ("b", "a")
+
+
+def test_actor_config_from_ref_carries_the_declared_defaults() -> None:
+    cfg = actor_config_from_ref(_tagged_actor)
+    assert cfg.default_priority == 3
+    assert cfg.actor_tags == ("beta", "alpha")
+
+
+def test_actor_config_from_ref_projects_explicit_zero_and_empty_tags() -> None:
+    """A ref always declares both defaults, so a code change to ``0`` or ``()``
+    overwrites the stored declaration instead of reading as 'undeclared'."""
+    cfg = actor_config_from_ref(_tagged_actor.with_options(priority=0, tags=None))
+    assert cfg.default_priority == 0
+    assert cfg.actor_tags == ()

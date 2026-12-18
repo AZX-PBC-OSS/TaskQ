@@ -1,8 +1,8 @@
 # Configuration Reference
 
 Every TaskQ setting is an environment variable with the `TASKQ_` prefix. This
-page lists all 194 of them: what each one changes, its default, and the bounds
-the loader enforces. Use it when you need a specific knob;
+page lists what each one changes, its default, and the bounds the loader
+enforces. Use it when you need a specific knob;
 [Configuration](../configuration.md) explains how the loader combines files,
 the process environment, and defaults.
 
@@ -30,7 +30,7 @@ conflicts at once.
 
 ## Client and worker scope
 
-Twenty-four settings make up the field allowlist of a `TaskQ(settings={...})`
+The following settings make up the field allowlist of a `TaskQ(settings={...})`
 mapping:
 
 - connection source: `pg_dsn`, `pg_dsn_direct`, `pg_dsn_pooled`, `schema_name`
@@ -43,7 +43,8 @@ mapping:
   `pool_max_inactive_lifetime`, `pool_max_queries`, `pg_connect_timeout`,
   `pool_min_size`, `pg_tcp_keepalive`
 - client behaviour: `idempotency_key_max_bytes`, `queues_strict`,
-  `schedule_drain_statement_timeout_ms`, `admin_worker_liveness_seconds`
+  `actor_defaults`, `schedule_drain_statement_timeout_ms`,
+  `admin_worker_liveness_seconds`
 
 A mapping that names anything else fails at construction, so a typo is caught
 before a connection opens. The same list bounds what an environment-only
@@ -58,13 +59,13 @@ client reads, but each client takes its configuration differently:
   `TASKQ_REDIS_URL` is read only when a `redis_provider` supplies the broker;
   pass `redis_url=` or `redis_client=` otherwise. A malformed unrelated
   variable such as `TASKQ_ADMIN_PORT` cannot fail this path.
-- **`TaskQ(settings={...})`** checks the mapping against the 24 names and
-  raises `ValueError` for an unsupported field.
+- **`TaskQ(settings={...})`** checks the mapping against the client field names
+  above and raises `ValueError` for an unsupported field.
 - **`JobsClient(backend, settings=...)`** takes a whole `TaskQSettings` and
   reads the client fields it needs from it, including
-  `idempotency_key_max_bytes`, `queues_strict`, `schema_name`, `redis_url`,
-  `redis_protocol`, and `admin_worker_liveness_seconds`. It applies no
-  24-field allowlist.
+  `idempotency_key_max_bytes`, `queues_strict`, `actor_defaults`, `schema_name`,
+  `redis_url`, `redis_protocol`, and `admin_worker_liveness_seconds`. It applies
+  no field allowlist.
 - **`ActorsClient(pool, schema="taskq")`** takes an already-open pool and a
   schema name. It accepts no settings object and reads no variable.
 
@@ -156,6 +157,16 @@ registered actors and stored configuration stops the boot.
 | `TASKQ_FORCE_UPDATE_ACTOR_CONFIG` | `force_update_actor_config` | bool | `false` | | Lets the startup sync overwrite a stored actor configuration row whose metadata differs from the registered value. |
 | `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY` | `actor_queue_coverage_policy` | enum | `warn` | `warn` or `error` | Verdict at boot when the worker consumes no queues, or when a registered actor routes to a queue outside `TASKQ_QUEUES`. |
 | `TASKQ_ACTOR_QUEUE_DRIFT_POLICY` | `actor_queue_drift_policy` | enum | `warn` | `warn` or `error` | Verdict at boot when a registered actor's declared queue disagrees with its stored actor configuration. |
+
+## Actor Defaults
+
+The rollout switch for actor-declared priority and tag defaults. The stored
+columns are nullable so a cleared or pre-`01.00.58` row stays distinguishable
+from an authoritative `0` priority or empty `()` tag list.
+
+| Environment Variable | Field | Type | Default | Bounds / Notes | Description |
+|---|---|---|---|---|---|
+| `TASKQ_ACTOR_DEFAULTS` | `actor_defaults` | enum | `literal` | `literal` or `stored` | Selects where producer enqueue paths read an actor's priority and tag defaults. `literal` (the default) applies the `@actor(priority=..., tags=...)` declaration and ignores stored `actor_config` defaults. `stored` prefers a non-NULL stored `default_priority` and `actor_tags` (including `0` and `()`), falling back to the declaration when the column is NULL, the actor has no row, or the capacity cache is cold. `stored` requires a backend that implements `get_actor_snapshots` and fails fast with `TypeError` on a custom backend that does not implement `get_actor_snapshots`; transient or malformed snapshot reads keep the last good snapshot, or fall back to the declaration when no snapshot has loaded, logging `actor-capacity-cache-refresh-failed` with the configured `actor_defaults` mode. Roll out by setting `stored` on producers after workers have synced stored rows. Server-side fires (cron, DST `allof` twins, and Admin run-now) ignore this switch: non-NULL stored values always win there, with NULL falling back to the declaration. |
 
 ## Dispatch and Scheduling
 
@@ -435,7 +446,7 @@ several at once; `MultipleValidationErrors` is also a `DotEnvModelError`.
 | `TASKQ_ISOLATE_POOL_SIZE` must not exceed `TASKQ_MAX_CONCURRENCY`. | The worker cannot run more isolated actors than its concurrency allows. |
 | Queue maps must name subscribed queues, use unique names, hold values of at least 1, and keep the reserved total within `TASKQ_MAX_CONCURRENCY`. | The capacity plan has to describe the queues the worker actually serves. |
 | `TASKQ_SCHEMA_NAME` must be a SQL identifier of 63 characters or fewer. | It reaches SQL as an identifier and forms the NOTIFY channel names. |
-| Format checks cover queue names, `TASKQ_SSO_BACKEND`, `TASKQ_LOG_FORMAT`, `TASKQ_LOG_LEVEL`, `TASKQ_LOG_EVENTS_LEVEL`, the `HH:MM` times, the cron expressions, `TASKQ_ADMIN_UI_FRAME_ANCESTORS`, `TASKQ_WORKER_LABEL`, `TASKQ_WORKGROUP_INSTANCE`, `TASKQ_REDIS_PROTOCOL`, and the three boot policies (`TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY`, `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY`, `TASKQ_ACTOR_QUEUE_DRIFT_POLICY`). | A typo fails loudly instead of falling back to a value you did not choose. |
+| Format checks cover queue names, `TASKQ_SSO_BACKEND`, `TASKQ_LOG_FORMAT`, `TASKQ_LOG_LEVEL`, `TASKQ_LOG_EVENTS_LEVEL`, the `HH:MM` times, the cron expressions, `TASKQ_ADMIN_UI_FRAME_ANCESTORS`, `TASKQ_WORKER_LABEL`, `TASKQ_WORKGROUP_INSTANCE`, `TASKQ_REDIS_PROTOCOL`, the three boot policies (`TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY`, `TASKQ_ACTOR_QUEUE_COVERAGE_POLICY`, `TASKQ_ACTOR_QUEUE_DRIFT_POLICY`), and `TASKQ_ACTOR_DEFAULTS`. | A typo fails loudly instead of falling back to a value you did not choose. |
 
 ## Related pages
 

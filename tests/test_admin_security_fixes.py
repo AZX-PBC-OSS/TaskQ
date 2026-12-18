@@ -209,6 +209,8 @@ def test_schedule_run_now_rejects_rapid_retrigger(
             "retry_jitter": None,
             "max_pending": None,
             "result_ttl": None,
+            "default_priority": None,
+            "actor_tags": None,
         },
     )
     pool = _StubPool(conn)

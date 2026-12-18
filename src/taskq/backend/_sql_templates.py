@@ -317,6 +317,7 @@ class SqlTemplates:
     has_active_descendants: str
     list_actor_max_pending: str
     list_actor_queues: str
+    list_actor_snapshots: str
     # The bounded live-queue operational read (Backend.queue_summary).
     # Two statements inside one REPEATABLE READ READ ONLY transaction: the
     # snapshot-start clock and due-age/expired-lease scalars first, followed by
@@ -2452,6 +2453,10 @@ SELECT pruned_through_id FROM "{s}".job_events_prune_state WHERE singleton = tru
             # whole table at most once per TTL window per process.
             list_actor_max_pending=f'SELECT actor, max_pending FROM "{s}".actor_config',
             list_actor_queues=f'SELECT actor, queue FROM "{s}".actor_config',
+            list_actor_snapshots=(
+                f"SELECT actor, queue, max_pending, default_priority, actor_tags "
+                f'FROM "{s}".actor_config'
+            ),
             # ── the queue-summary operational read ─────────────────────
             # Per-queue live depth, merged with every configured queue row
             # (a paused or capped queue with no backlog must still appear)

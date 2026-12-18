@@ -7,6 +7,48 @@ the recent additions.
 
 ## Unreleased
 
+### Actor priority and tag defaults are stored, and server-side fires carry them
+
+Silent for producer enqueues that keep the default
+`TASKQ_ACTOR_DEFAULTS=literal`; visible once a worker has synced the
+declaration, on every cron, DST twin, and Admin run-now fire, and for producers
+that opt into `stored`.
+
+Worker boot now writes each actor's declared `priority` and `tags` into the
+`actor_config` `default_priority` and `actor_tags` columns (migration
+`01.00.58`, nullable, `NULL` until a worker boots after the migration). The
+first boot over a `NULL` row is silent; a changed declaration that overwrites a
+non-NULL value is
+logged at WARNING as `actor-config-defaults-change`. Because both columns are
+code-owned, the next boot converges them, which is why `taskq actor-config diff`
+reports them as a non-blocking difference rather than gate-failing drift.
+
+Producer enqueue paths read the stored values only under
+`TASKQ_ACTOR_DEFAULTS=stored`; `literal` (the default) keeps applying the
+declaration, so an upgrade changes no producer behaviour on its own. Under
+`stored` a non-NULL stored value wins over the declaration (an authoritative
+`0` priority or `()` tag tuple is an answer, not an absence), and a stored
+`NULL` falls back to the declaration.
+
+Two server-side consequences are not gated on that switch:
+
+- **Cron fires, DST `allof` twins, and Admin run-now apply a non-NULL stored
+  value unconditionally**, falling back to the declaration (or `0` and `()`)
+  only on `NULL`. A standalone Admin UI host with no actor registry therefore
+  fires with the priority and tags its workers synced instead of the enqueue
+  defaults.
+- **Those fires now carry the actor's tags.** Cron and run-now jobs previously
+  had no tags, so tag-filtered consumers (`cancel_where`, job listing through
+  `JobFilter(tags=...)`, and the admin UI's tag filter) now include them. A
+  standalone Admin UI host with no registry also gains the synced priority on
+  its fires instead of `0`.
+
+To back out, set `TASKQ_ACTOR_DEFAULTS` back to `literal`. The switch has no
+effect on server-side fires, so for a durable backout also roll workers back to
+a release without the defaults sync and then clear the two columns out of band.
+Clearing them while workers on this release remain in service is only temporary:
+a later boot re-syncs them.
+
 ### Live `pg_pool` overrides on rate-limit release and `consume_one_job`
 
 Silent for standard workers and callers that omit `pg_pool` or pass `deps=None`;

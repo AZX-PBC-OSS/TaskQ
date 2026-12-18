@@ -256,6 +256,7 @@ the connection-lifecycle knobs. One listing, so a knob the client's own
 pool reads cannot be honoured by the worker and silently ignored here."""
 
 _CLIENT_BEHAVIOUR_FIELDS: Final[tuple[str, ...]] = (
+    "actor_defaults",
     "idempotency_key_max_bytes",
     "queues_strict",
     "schedule_drain_statement_timeout_ms",
@@ -265,9 +266,10 @@ _CLIENT_BEHAVIOUR_FIELDS: Final[tuple[str, ...]] = (
 
 ``JobsClient`` and ``PostgresBackend`` take these off the settings object they
 are handed, so a client built from ``TaskQ(...)`` honours only the values this
-overlay folds in: its key-length cap, the strict-queue gate, the foreground
-schedule bulk-drain statement timeout, and the default worker-liveness window
-are the same operator knobs the worker fleet and admin surfaces read."""
+overlay folds in: its actor-defaults mode (``TASKQ_ACTOR_DEFAULTS``), its
+key-length cap, the strict-queue gate, the foreground schedule bulk-drain
+statement timeout, and the default worker-liveness window are the same operator
+knobs the worker fleet and admin surfaces read."""
 
 _REDIS_SETTINGS_FIELDS: Final[tuple[str, ...]] = ("redis_url", "redis_protocol")
 """The ``TaskQSettings`` Redis client fields: the broker and its wire protocol."""

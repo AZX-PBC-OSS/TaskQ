@@ -79,6 +79,22 @@ log: structlog.stdlib.BoundLogger = get_logger(__name__)
 # importing the worker.
 
 
+# One row per distinct actor in the tick's batch: the stored fire contract plus
+# the queue-pause state the fire report needs (a primary-key join on the tiny
+# queues table, so the plan knows whether a fire lands on a paused queue
+# without a second round trip and without the tick's snapshot disagreeing with
+# itself).
+_ACTOR_CONFIG_SQL: Final = (
+    "SELECT ac.actor, ac.queue, ac.max_attempts, ac.retry_kind, ac.max_pending, "
+    "ac.retry_base, ac.retry_cap, ac.retry_backoff, ac.retry_jitter, ac.result_ttl, "
+    "ac.default_priority, ac.actor_tags, "
+    "(qs.paused_at IS NOT NULL) AS queue_paused "
+    'FROM "{schema}".actor_config ac '
+    'LEFT JOIN "{schema}".queues qs ON qs.name = ac.queue '
+    "WHERE ac.actor = ANY($1::text[])"
+)
+
+
 @dataclass(frozen=True, slots=True)
 class _ActorConfig(ActorFireConfig):
     """The stored ``actor_config`` values the tick reads for one actor, plus
@@ -1511,20 +1527,8 @@ async def tick_cron(
     # into a per-schedule failure with the same message the per-row lookup
     # raised before batching.
     actors: list[str] = sorted({str(row["actor"]) for row in rows})
-    # The actor's queue PAUSE state rides this same read (a primary-key join
-    # on the tiny queues table), so the plan knows whether a fire lands on a
-    # paused queue without a second round trip and without the tick's
-    # snapshot disagreeing with itself. Pause does not stop the fire: the
-    # schedule keeps advancing and its job is enqueued (a paused queue is a
-    # hold on claims, not on production), but the emission reports it.
     ac_rows: list[asyncpg.Record] = await conn.fetch(
-        f"SELECT ac.actor, ac.queue, ac.max_attempts, ac.retry_kind, ac.max_pending, "
-        f"ac.retry_base, ac.retry_cap, ac.retry_backoff, ac.retry_jitter, ac.result_ttl, "
-        f"(qs.paused_at IS NOT NULL) AS queue_paused "
-        f'FROM "{schema}".actor_config ac '
-        f'LEFT JOIN "{schema}".queues qs ON qs.name = ac.queue '
-        f"WHERE ac.actor = ANY($1::text[])",
-        actors,
+        _ACTOR_CONFIG_SQL.format(schema=schema), actors
     )
     actor_configs: dict[str, _ActorConfig] = {
         str(ac_row["actor"]): _ActorConfig(
@@ -1537,6 +1541,10 @@ async def tick_cron(
             retry_backoff=ac_row["retry_backoff"],
             retry_jitter=ac_row["retry_jitter"],
             result_ttl_seconds=ac_row["result_ttl"],
+            default_priority=ac_row["default_priority"],
+            # asyncpg hands a text[] back as a list; the fire contract carries
+            # an immutable tuple, and a NULL column stays NULL (unsynced).
+            actor_tags=(tuple(ac_row["actor_tags"]) if ac_row["actor_tags"] is not None else None),
             queue_paused=bool(ac_row["queue_paused"]),
         )
         for ac_row in ac_rows
@@ -2266,7 +2274,8 @@ async def _plan_fire(
     factory wait and plan regardless.
 
     *actor_policies* supplies the actor's declared fire defaults (singleton,
-    the ``max_pending`` literal, priority and the deadlines) that the shared
+    the ``max_pending`` literal, priority and tags while the stored columns
+    are NULL, and the deadlines) that the shared
     :func:`taskq._fire_policy.build_fire_enqueue_args` stamps onto the planned
     args exactly the way the client enqueue path stamps its own
     (``client/_args.py``); ``None`` stamps none of them.  The ``max_pending``
@@ -2436,7 +2445,7 @@ async def _plan_fire(
                 twin_interval += max(timedelta(0), next_fires[1] - server_now)
             enqueue_args.append(
                 # The twin inherits the primary's complete fire contract
-                # (retry curve, priority, timeouts, result TTL, singleton
+                # (retry curve, priority, tags, timeouts, result TTL, singleton
                 # flag) from one builder instead of a second hand-written
                 # constructor; only its identity, instant, metadata and
                 # deadline wait differ. The dict copy keeps the two rows'

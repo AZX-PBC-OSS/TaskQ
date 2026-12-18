@@ -45,6 +45,7 @@ from taskq.worker._isolate_child import (
     MAX_HEADER_FRAME_BYTES,
     MAX_INBOUND_FRAME_BYTES,
     _bound_error_frame,
+    actor_declaration_fingerprint,
     resolve_isolated_actor_ref,
 )
 from taskq.worker._result_encoding import encode_result
@@ -1616,6 +1617,27 @@ async def test_cancel_before_delivery_releases_healthy_slot_without_reap_task() 
         assert isinstance(res.typed_result, ComputeOutput)
         assert res.typed_result.result == 12
         assert res.typed_result.pid == healthy_pid
+
+
+def test_declaration_fingerprint_ignores_enqueue_time_metadata() -> None:
+    """A clone may vary ``priority`` and ``tags`` without tripping boot verification.
+
+    The child resolves the handler by module and qualname and compares the
+    declaration fingerprint; enqueue-time metadata is not part of the
+    declaration the child executes.
+    """
+    clone = compute_isolated.with_options(priority=9, tags=["alpha", "tenant:acme"])
+
+    assert clone.priority == 9
+    assert clone.tags == ("alpha", "tenant:acme")
+    assert actor_declaration_fingerprint(clone) == actor_declaration_fingerprint(compute_isolated)
+
+
+def test_declaration_fingerprint_distinguishes_declarations() -> None:
+    """The exclusion above is specific: different declarations still differ."""
+    assert actor_declaration_fingerprint(compute_isolated) != actor_declaration_fingerprint(
+        spin_gil_isolated
+    )
 
 
 async def test_declaration_fingerprint_mismatch_and_child_init_error_fail_closed() -> None:

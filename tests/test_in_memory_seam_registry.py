@@ -50,6 +50,7 @@ _START = datetime(2025, 1, 1, tzinfo=UTC)
 #: Return-annotation names that mean "hands out row objects". A method whose
 #: annotation names one of these can never sit in _NO_STORED_STATE_ESCAPES.
 _ROW_TYPE_NAMES = (
+    "ActorSnapshot",
     "JobRow",
     "AttemptRow",
     "EventBatch",
@@ -174,6 +175,10 @@ _PINNED_BY_TEST: dict[str, tuple[str, str]] = {
     "register_actors": (
         "tests.test_in_memory_read_isolation",
         "test_register_actors_nested_metadata_does_not_alias_storage",
+    ),
+    "get_actor_snapshots": (
+        "tests.test_in_memory_read_isolation",
+        "test_get_actor_snapshots_are_immutable_and_do_not_alias_storage",
     ),
     # Shared-mechanism pins: the method routes its caller-held dicts through
     # a helper the named test pins at a sibling consumer.

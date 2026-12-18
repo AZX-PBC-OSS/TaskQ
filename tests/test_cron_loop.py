@@ -283,15 +283,18 @@ def _make_actor_config_row(
     retry_backoff: str | None = None,
     retry_jitter: float | None = None,
     result_ttl: float | None = None,
+    default_priority: int | None = None,
+    actor_tags: list[str] | None = None,
     queue_paused: bool = False,
 ) -> _FakeCronRecord:
     """One row of the batched ``actor_config`` ``any($1)`` SELECT result.
 
-    The curve scalars default to NULL: a row predating migration
-    01.00.18, so the tick resolves them to the enqueue defaults.  A real
-    asyncpg Record carries every column the SELECT names, curve columns,
-    stored result TTL and the queue-pause join flag included, so the fake
-    must too even when it stores NULL/false."""
+    The curve scalars and the actor-declared defaults default to NULL: a row
+    predating migrations 01.00.18 and 01.00.58, so the tick resolves them to
+    the declaration's fire defaults.  A real asyncpg Record carries every
+    column the SELECT names, curve columns, stored result TTL, actor defaults
+    (a ``text[]`` arrives as a list) and the queue-pause join flag included, so
+    the fake must too even when it stores NULL/false."""
     return _FakeCronRecord(
         {
             "actor": actor,
@@ -304,6 +307,8 @@ def _make_actor_config_row(
             "retry_backoff": retry_backoff,
             "retry_jitter": retry_jitter,
             "result_ttl": result_ttl,
+            "default_priority": default_priority,
+            "actor_tags": actor_tags,
             "queue_paused": queue_paused,
         }
     )
@@ -661,6 +666,39 @@ async def test_cron_fire_preserves_actor_fire_defaults() -> None:
     assert job.result_expires_at == _NOW + timedelta(seconds=900), (
         "the stored result TTL must reach the row, not just the args"
     )
+
+
+async def test_cron_fire_prefers_stored_actor_defaults_over_the_declaration() -> None:
+    """A fire stamps the priority and tags the stored row holds -- a stored
+    ``0`` or ``()`` included -- over a conflicting declaration, and the tick
+    converts the ``text[]`` asyncpg hands back into the tuple the fire contract
+    carries. A leader with no policy to consult for the actor has only this row,
+    so dropping either field lands the job behind its peers and invisible to
+    tag-scoped consumers."""
+    row = _make_schedule_row(actor="stored_defaults_actor", next_fire_at=_NOW)
+    conn = _FakeCronConn(
+        schedule_rows=[row],
+        actor_config_rows=[
+            _make_actor_config_row(
+                actor="stored_defaults_actor",
+                default_priority=0,
+                actor_tags=["nightly", "billing"],
+            )
+        ],
+    )
+    backend = _CapturingEnqueueBackend(clock=FakeClock(_NOW))
+
+    fired = await _tick(
+        conn,
+        _cron_settings(),
+        backend,
+        actor_policies={"stored_defaults_actor": ActorFirePolicy(priority=7, tags=("declared",))},
+    )
+
+    assert fired == 1
+    args = backend.enqueued_args[0]
+    assert args.priority == 0, "a stored 0 is an answer, not an absence"
+    assert args.tags == ("nightly", "billing"), "the stored text[] reaches the args as a tuple"
 
 
 @pytest.mark.parametrize(

@@ -1033,6 +1033,48 @@ async def test_register_actors_nested_metadata_does_not_alias_storage() -> None:
     assert stored_two.metadata == {"nested": {"slot": 2}}
 
 
+async def test_get_actor_snapshots_are_immutable_and_do_not_alias_storage() -> None:
+    """``get_actor_snapshots`` hands out immutable snapshots with tuple tags,
+    fresh mappings, and no alias into the registered actor configuration."""
+    from taskq.backend._protocol import ActorSnapshot
+
+    backend = InMemoryBackend(clock=FakeClock(_START))
+    caller_tags = ["tenant:acme", "ci"]
+    backend.register_actor_config(
+        actor="snapshot_actor",
+        queue="priority",
+        max_pending=5,
+        default_priority=7,
+        actor_tags=caller_tags,
+    )
+
+    first = await backend.get_actor_snapshots()
+    snapshot = first["snapshot_actor"]
+    assert isinstance(snapshot, ActorSnapshot)
+    assert snapshot == ActorSnapshot(
+        queue="priority",
+        max_pending=5,
+        default_priority=7,
+        actor_tags=("tenant:acme", "ci"),
+    )
+    assert isinstance(snapshot.actor_tags, tuple)
+
+    caller_tags.append("mutated")
+    first.clear()
+
+    fresh = await backend.get_actor_snapshots()
+    assert fresh == {
+        "snapshot_actor": ActorSnapshot(
+            queue="priority",
+            max_pending=5,
+            default_priority=7,
+            actor_tags=("tenant:acme", "ci"),
+        )
+    }
+    with pytest.raises(FrozenInstanceError):
+        fresh["snapshot_actor"].queue = "changed"  # type: ignore[misc]  # Why: frozen dataclass writes must raise at runtime.
+
+
 async def test_register_stub_actor_ref_jsonb_materializes_nested_metadata() -> None:
     """Stub-only registration via an ``ActorRef`` seeds actor config through the
     same JSONB metadata materialization as ``register_actor``, preventing

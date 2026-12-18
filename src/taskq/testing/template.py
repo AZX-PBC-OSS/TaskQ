@@ -319,7 +319,8 @@ def migration_fingerprint(
     ``actors`` seeds that exact set instead of the default actor names, with
     each plain name seeding the minimal legacy row on ``"default"`` and each
     :class:`~taskq.actor.ActorRef` seeding every persisted column it declares
-    (queue, capacity, ``result_ttl``, metadata and retry policy). Order and
+    (queue, capacity, ``result_ttl``, metadata, retry policy, and the declared
+    priority/tag defaults). Order and
     duplicates do not matter, an empty collection seeds nothing (and derives
     the unseeded fingerprint), and ``actors`` cannot be combined with
     ``seed_default_actors=True``: pass ``actors=[*DEFAULT_ACTORS, ...]`` to seed
@@ -424,10 +425,16 @@ def _timedelta_microseconds(value: timedelta | None) -> int | None:
     return (value.days * 86_400 + value.seconds) * 1_000_000 + value.microseconds
 
 
+def _actor_tags_list(tags: tuple[str, ...] | None) -> list[str] | None:
+    """The tag column as the JSON array it persists, order included."""
+    return None if tags is None else list(tags)
+
+
 _FINGERPRINT_FIELD_ENCODERS: Final[dict[str, tuple[str, Callable[[Any], object]]]] = {
     "metadata": ("metadata", canonical_jsonb_numbers),
     "retry_base": ("retry_base_us", _timedelta_microseconds),
     "retry_cap": ("retry_cap_us", _timedelta_microseconds),
+    "actor_tags": ("actor_tags", _actor_tags_list),
 }
 
 

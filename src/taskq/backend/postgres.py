@@ -122,6 +122,7 @@ from taskq.backend._pg_capabilities import (
 from taskq.backend._protocol import (
     BACKEND_PROTOCOL_VERSION,
     OPERATOR_SNOOZE_REFUSAL_VALUES,
+    ActorSnapshot,
     AttemptRow,
     BackendDeps,
     BatchCounts,
@@ -164,6 +165,7 @@ from taskq.backend._reads import (
     _get,
     _get_actor_max_pending,
     _get_actor_queues,
+    _get_actor_snapshots,
     _get_attempts,
     _get_events,
     _has_active_descendants,
@@ -2321,6 +2323,9 @@ class PostgresBackend:
 
     async def get_actor_queues(self) -> dict[str, str]:
         return await _get_actor_queues(self._worker_pool, self._sql)
+
+    async def get_actor_snapshots(self) -> dict[str, ActorSnapshot]:
+        return await _get_actor_snapshots(self._worker_pool, self._sql)
 
     async def has_active_descendants(
         self,

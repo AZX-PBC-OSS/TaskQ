@@ -1,26 +1,34 @@
 """Tests for the `taskq actor-config` CLI surface.
 
-The asyncpg connection and the ops functions are monkeypatched at the
-``taskq.cli`` import boundary - these tests pin the CLI's argument
-parsing, validation, error messages, output shape, and exit-code
-contract, not Postgres behavior (covered by the integration tier in
-test_actor_config_ops.py).
+The unit tier monkeypatches the asyncpg connection and the ops functions at
+the ``taskq.cli`` import boundary - these tests pin the CLI's argument
+parsing, validation, error messages, output shape, and exit-code contract.
+The real-Postgres tier at the end drives the same commands against a schema
+whose rows a real worker boot synced and against a legacy row that predates
+the actor-default columns, so the rendering and exit-code contract is proven
+on the values operators actually read, not only on hand-built rows.
 """
 
+import asyncio
+import os
 from collections.abc import Mapping
 from dataclasses import replace
 from typing import Any, cast
 
+import asyncpg
 import pytest
 import typer.main
 from pydantic import BaseModel
 from typer.testing import CliRunner
 
 from taskq.actor import ActorRef, actor
+from taskq.actor_config import actor_config_from_ref
 from taskq.actor_config_ops import ActorConfigRow, ActorQueueMoveResult
 from taskq.cli import app
 from taskq.exceptions import ActorNotFoundError
 from taskq.testing.assertions import plain_cli_output
+from taskq.testing.fixtures import ModulePgSchema
+from taskq.worker.startup import sync_actor_config
 
 runner = CliRunner()
 
@@ -51,6 +59,22 @@ async def _omitted_cap_actor(payload: _DiffPayload) -> None: ...
 async def _cleared_cap_actor(payload: _DiffPayload) -> None: ...
 
 
+@actor(name="defaults_actor", priority=5, tags=["billing", "critical"])
+async def _defaults_actor(payload: _DiffPayload) -> None: ...
+
+
+@actor(name="lifecycle_synced", priority=3, tags=["billing", "critical"])
+async def _lifecycle_synced(payload: _DiffPayload) -> None: ...
+
+
+@actor(name="lifecycle_zero", priority=0, tags=[])
+async def _lifecycle_zero(payload: _DiffPayload) -> None: ...
+
+
+@actor(name="lifecycle_drifted", priority=3, tags=["billing"])
+async def _lifecycle_drifted(payload: _DiffPayload) -> None: ...
+
+
 _REGISTRY: Mapping[str, ActorRef[Any, Any]] = {"diff_actor": _diff_actor}
 _REGISTRY_PATH = "tests.test_cli_actor_config:_REGISTRY"
 
@@ -59,6 +83,16 @@ _UNDECLARED_CAP_REGISTRY: Mapping[str, ActorRef[Any, Any]] = {
     "cleared_cap_actor": _cleared_cap_actor,
 }
 _UNDECLARED_CAP_REGISTRY_PATH = "tests.test_cli_actor_config:_UNDECLARED_CAP_REGISTRY"
+
+_DEFAULTS_REGISTRY: Mapping[str, ActorRef[Any, Any]] = {"defaults_actor": _defaults_actor}
+_DEFAULTS_REGISTRY_PATH = "tests.test_cli_actor_config:_DEFAULTS_REGISTRY"
+
+_LIFECYCLE_REGISTRY: Mapping[str, ActorRef[Any, Any]] = {
+    "lifecycle_synced": _lifecycle_synced,
+    "lifecycle_zero": _lifecycle_zero,
+    "lifecycle_drifted": _lifecycle_drifted,
+}
+_LIFECYCLE_REGISTRY_PATH = "tests.test_cli_actor_config:_LIFECYCLE_REGISTRY"
 
 
 def _patch_db(
@@ -223,6 +257,41 @@ def test_list_prints_rows(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "max_pending=10" in plain_cli_output(result.output)
 
 
+@pytest.mark.parametrize(
+    ("default_priority", "actor_tags", "expected"),
+    [
+        (None, None, "default_priority=<unsynced> actor_tags=<unsynced>"),
+        (0, (), "default_priority=0 actor_tags=()"),
+        (3, ("billing", "critical"), "default_priority=3 actor_tags=('billing', 'critical')"),
+    ],
+    ids=["unsynced", "authoritative_zero_and_empty", "tagged"],
+)
+@pytest.mark.parametrize("verb", ["list", "get"])
+def test_read_verbs_render_stored_actor_defaults(
+    monkeypatch: pytest.MonkeyPatch,
+    verb: str,
+    default_priority: int | None,
+    actor_tags: tuple[str, ...] | None,
+    expected: str,
+) -> None:
+    """An unsynced SQL ``NULL`` must not render like an authoritative ``0`` or
+    ``()``: under ``TASKQ_ACTOR_DEFAULTS=stored`` the two states resolve to
+    different enqueue defaults, so an operator reading the row must be able to
+    tell which one the boot actually synced."""
+    row = replace(_ROW, default_priority=default_priority, actor_tags=actor_tags)
+    if verb == "list":
+        _patch_db(monkeypatch, list_result=[row])
+        argv = ["actor-config", "list"]
+    else:
+        _patch_db(monkeypatch, get_result=row)
+        argv = ["actor-config", "get", "diff_actor"]
+
+    result = runner.invoke(app, argv)
+
+    assert result.exit_code == 0, f"stderr: {result.stderr}"
+    assert expected in plain_cli_output(result.output)
+
+
 # ── diff ─────────────────────────────────────────────────────────────────
 
 # Same capacity values as _ROW but with queue/metadata matching the
@@ -237,6 +306,83 @@ _CAPACITY_DRIFT_ROW = ActorConfigRow(
     metadata={},
     updated_at="2026-01-01 00:00:00+00",
 )
+
+
+_DEFAULTS_ROW = ActorConfigRow(
+    actor="defaults_actor",
+    max_concurrent=None,
+    max_pending=None,
+    queue="default",
+    result_ttl=None,
+    metadata={},
+    updated_at="2026-01-01 00:00:00+00",
+    default_priority=0,
+    actor_tags=(),
+)
+
+
+def test_diff_reports_the_declaration_as_effective_under_literal_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Stored ``0`` / ``()`` against declared ``5`` / two tags: ``literal`` mode
+    (the default) applies the declaration for client enqueues while server-side
+    fires still prefer the non-NULL stored values."""
+    _patch_db(monkeypatch, list_result=[_DEFAULTS_ROW])
+
+    result = runner.invoke(app, ["actor-config", "diff", "--actors", _DEFAULTS_REGISTRY_PATH])
+
+    out = plain_cli_output(result.output)
+    assert result.exit_code == 0, f"stderr: {result.stderr}\n{out}"
+    assert (
+        "actor_defaults=literal (from TASKQ_ACTOR_DEFAULTS; client enqueues only; "
+        "server-side fires always prefer non-NULL stored)"
+    ) in out
+    assert "default_priority literal=5 stored=0 client=5 (literal) fire=0 (stored)" in out
+    assert (
+        "literal=('billing', 'critical') stored=() "
+        "client=('billing', 'critical') (literal) fire=() (stored)"
+    ) in out
+
+
+def test_diff_reports_the_stored_defaults_as_effective_under_stored_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``TASKQ_ACTOR_DEFAULTS=stored`` makes the stored ``0`` / ``()`` the
+    effective default for both client enqueues and server-side fires."""
+    monkeypatch.setenv("TASKQ_ACTOR_DEFAULTS", "stored")
+    _patch_db(monkeypatch, list_result=[_DEFAULTS_ROW])
+
+    result = runner.invoke(app, ["actor-config", "diff", "--actors", _DEFAULTS_REGISTRY_PATH])
+
+    out = plain_cli_output(result.output)
+    assert result.exit_code == 0, f"stderr: {result.stderr}\n{out}"
+    assert (
+        "actor_defaults=stored (from TASKQ_ACTOR_DEFAULTS; client enqueues only; "
+        "server-side fires always prefer non-NULL stored)"
+    ) in out
+    assert "default_priority literal=5 stored=0 client=0 (stored) fire=0 (stored)" in out
+    assert "literal=('billing', 'critical') stored=() client=() (stored) fire=() (stored)" in out
+
+
+def test_diff_falls_back_to_the_declaration_for_an_unsynced_row(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A row synced before the actor-default columns existed reads SQL ``NULL``:
+    under ``stored`` mode both client enqueues and server-side fires fall back
+    to the declaration."""
+    monkeypatch.setenv("TASKQ_ACTOR_DEFAULTS", "stored")
+    unsynced_row = replace(_DEFAULTS_ROW, default_priority=None, actor_tags=None)
+    _patch_db(monkeypatch, list_result=[unsynced_row])
+
+    result = runner.invoke(app, ["actor-config", "diff", "--actors", _DEFAULTS_REGISTRY_PATH])
+
+    out = plain_cli_output(result.output)
+    assert result.exit_code == 0, f"stderr: {result.stderr}\n{out}"
+    assert "stored=<unsynced> client=5 (literal) fire=5 (literal)" in out
+    assert (
+        "stored=<unsynced> client=('billing', 'critical') (literal) "
+        "fire=('billing', 'critical') (literal)"
+    ) in out
 
 
 def test_diff_shows_literal_stored_and_effective(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -325,7 +471,8 @@ def test_diff_remedy_preserves_the_selected_credential_provider(
     ) in plain_cli_output(result.output)
 
 
-def test_diff_marks_actor_without_stored_row(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("mode", ["literal", "stored"])
+def test_diff_marks_actor_without_stored_row(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
     """An actor the registry declares but no worker has synced yet.
 
     max_concurrent must not show the literal as effective: the dispatch
@@ -335,6 +482,7 @@ def test_diff_marks_actor_without_stored_row(monkeypatch: pytest.MonkeyPatch) ->
     back to it. Blocking dispatch blocks the run, so the exit is
     non-zero even though the next worker startup would seed the row.
     """
+    monkeypatch.setenv("TASKQ_ACTOR_DEFAULTS", mode)
     _patch_db(monkeypatch, list_result=[])
     result = runner.invoke(app, ["actor-config", "diff", "--actors", _REGISTRY_PATH])
     assert result.exit_code != 0
@@ -342,6 +490,13 @@ def test_diff_marks_actor_without_stored_row(monkeypatch: pytest.MonkeyPatch) ->
     assert "DOES NOT DISPATCH" in plain_cli_output(result.output)
     assert "max_concurrent literal=4 effective=0 (no stored row" in plain_cli_output(result.output)
     assert "max_pending literal=100 effective=100 (literal)" in plain_cli_output(result.output)
+    # No row is unsynced too: both columns resolve to the declaration for both
+    # client enqueues and server-side fires in either mode.
+    output = plain_cli_output(result.output)
+    assert (
+        "default_priority literal=0 stored=<unsynced> client=0 (literal) fire=0 (literal)" in output
+    )
+    assert "actor_tags literal=() stored=<unsynced> client=() (literal) fire=() (literal)" in output
 
 
 def test_diff_marks_leftover_row_not_in_registry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -605,3 +760,103 @@ def test_actor_config_verbs_dial_pooled_dsn_in_pooled_only_pod(
     assert calls[0]["dsn"] == pooled_dsn
     assert calls[0]["statement_cache_size"] == 0
     assert calls[0]["max_cached_statement_lifetime"] == 0
+
+
+# ── real PostgreSQL: the rows a worker boot synced ───────────────────────
+
+
+async def _run_cli_against_pg(
+    monkeypatch: pytest.MonkeyPatch,
+    pg_dsn: str,
+    schema: str,
+    argv: list[str],
+) -> tuple[int, str]:
+    """Run the real command against a real schema; return (exit code, output).
+
+    Every ``TASKQ_*`` variable is cleared first: the command loads settings
+    from the process environment, and the developer's ambient values must not
+    decide which database or mode the run reads. The command's own entry point
+    calls ``asyncio.run()``, so the invocation moves to a worker thread where
+    a private loop is legal.
+    """
+    for name in list(os.environ):
+        if name.startswith("TASKQ_"):
+            monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("TASKQ_PG_DSN", pg_dsn)
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", schema)
+    monkeypatch.setenv("TASKQ_ACTOR_DEFAULTS", "stored")
+    result = await asyncio.to_thread(runner.invoke, app, argv)
+    return result.exit_code, plain_cli_output(result.output) + plain_cli_output(result.stderr)
+
+
+@pytest.mark.integration
+async def test_actor_config_commands_read_the_worker_synced_rows_pg(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The assembled read path: ``sync_actor_config`` writes the declarations
+    into real rows, and ``list``/``get``/``diff`` render what operators see.
+
+    A legacy row (the fixture's seeded bare-name actors) keeps SQL ``NULL``,
+    which must read ``<unsynced>``; an authoritative zero priority and empty
+    tag array read ``0`` and ``()``. A stored value that a changed declaration
+    has not converged yet is defaults-only drift: ``diff`` names it and still
+    exits 0, because the next boot converges it.
+    """
+    schema = module_pg_schema.schema_name
+    await sync_actor_config(
+        clean_pg_conn,
+        [
+            actor_config_from_ref(_lifecycle_synced),
+            actor_config_from_ref(_lifecycle_zero),
+            replace(
+                actor_config_from_ref(_lifecycle_drifted),
+                default_priority=9,
+                actor_tags=("stale",),
+            ),
+        ],
+        schema=schema,
+    )
+
+    code, listed = await _run_cli_against_pg(
+        monkeypatch, module_pg_schema.pg_dsn, schema, ["actor-config", "list"]
+    )
+    assert code == 0, listed
+    assert "lifecycle_synced:" in listed
+    assert "default_priority=3 actor_tags=('billing', 'critical')" in listed
+    assert "default_priority=0 actor_tags=()" in listed
+    assert "default_priority=9 actor_tags=('stale',)" in listed
+
+    code, fetched = await _run_cli_against_pg(
+        monkeypatch, module_pg_schema.pg_dsn, schema, ["actor-config", "get", "lifecycle_synced"]
+    )
+    assert code == 0, fetched
+    assert "default_priority=3 actor_tags=('billing', 'critical')" in fetched
+
+    code, legacy = await _run_cli_against_pg(
+        monkeypatch, module_pg_schema.pg_dsn, schema, ["actor-config", "get", "actor_a"]
+    )
+    assert code == 0, legacy
+    assert "default_priority=<unsynced> actor_tags=<unsynced>" in legacy
+
+    code, diffed = await _run_cli_against_pg(
+        monkeypatch,
+        module_pg_schema.pg_dsn,
+        schema,
+        ["actor-config", "diff", "--actors", _LIFECYCLE_REGISTRY_PATH],
+    )
+    assert code == 0, diffed
+    assert (
+        "actor_defaults=stored (from TASKQ_ACTOR_DEFAULTS; client enqueues only; "
+        "server-side fires always prefer non-NULL stored)"
+    ) in diffed
+    assert "default_priority literal=3 stored=9 client=9 (stored) fire=9 (stored)" in diffed
+    assert (
+        "actor_tags literal=('billing',) stored=('stale',) "
+        "client=('stale',) (stored) fire=('stale',) (stored)"
+    ) in diffed
+    assert "default_priority literal=0 stored=0 client=0 (stored) fire=0 (stored)" in diffed, (
+        "an authoritative zero is the effective default under stored mode"
+    )
+    assert "actor_tags literal=() stored=() client=() (stored) fire=() (stored)" in diffed

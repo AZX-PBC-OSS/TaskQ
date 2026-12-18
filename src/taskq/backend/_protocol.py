@@ -88,6 +88,7 @@ __all__ = [
     "OPERATOR_SNOOZE_REFUSAL_VALUES",
     "QUEUE_MODES",
     "SNOOZE_OUTCOME_VALUES",
+    "ActorSnapshot",
     "AttemptOutcome",
     "AttemptRow",
     "Backend",
@@ -584,6 +585,21 @@ labelling a refusal with a value no caller handles.
 """
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class ActorSnapshot:
+    """One actor's folded ``actor_config`` row, read as a single snapshot.
+
+    ``None`` means the stored column is SQL ``NULL`` (unsynced, cleared, or a
+    legacy bare-name seed), distinct from authoritative ``max_pending = 0``,
+    ``default_priority = 0`` and ``actor_tags = ()``.
+    """
+
+    queue: str
+    max_pending: int | None = None
+    default_priority: int | None = None
+    actor_tags: tuple[str, ...] | None = None
+
+
 @dataclass(frozen=True, slots=True)
 class OperatorSnoozeResult:
     """Outcome of an operator snooze (``snooze_job`` / ``snooze_job_with_conn``).
@@ -791,7 +807,7 @@ _QUEUE_NAME_REST: Final = "[A-Za-z0-9_.-]"
 #: opaque ``ProgramLimitExceededError`` ("index row size ... exceeds btree
 #: version 4 maximum"), a storage-engine verdict surfaced to
 #: ``jobs.enqueue`` with no validation story. 255 characters (the tag
-#: bound's precedent, ``_MAX_TAG_LENGTH``) bounds the worst case at 4
+#: bound's precedent, ``MAX_TAG_LENGTH``) bounds the worst case at 4
 #: bytes/char to 1020 bytes, so even the composite index's (actor, queue,
 #: priority, scheduled_at, id) item fits the limit with room for the actor
 #: name's own bound (255) and the fixed-width tail columns.

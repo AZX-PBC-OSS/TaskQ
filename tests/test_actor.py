@@ -5,12 +5,14 @@ Actor decorator parameter validation and field propagation.
 
 import importlib
 import inspect
+from collections.abc import Sequence
 from datetime import timedelta
 
 import pytest
 import structlog.testing
 from pydantic import BaseModel
 
+from taskq._tags import merge_tags
 from taskq.actor import ActorRef, actor
 from taskq.actor_config import UNSET, Unset, actor_config_from_ref
 from taskq.backend import JobRow
@@ -519,6 +521,98 @@ def test_reservations_accepts_mixed_str_and_keyed_reservation_ref() -> None:
     assert isinstance(my_actor.reservations[1], KeyedReservationRef)
 
 
+# ── Tags ──────────────────────────────────────────────────────────────
+
+
+class TagPayload(BaseModel):
+    value: int = 0
+
+
+@actor(name="tagged_actor", tags=["alpha", "tenant:acme", "alpha", "env:us-east:1"])
+async def _tagged_actor(payload: TagPayload) -> None:
+    pass
+
+
+def test_actor_tags_validate_dedup_and_store_an_immutable_tuple() -> None:
+    assert _tagged_actor.tags == ("alpha", "tenant:acme", "env:us-east:1")
+    assert isinstance(_tagged_actor.tags, tuple)
+
+
+def test_actor_tags_default_to_empty_tuple() -> None:
+    @actor
+    async def untagged(payload: TagPayload) -> None:
+        pass
+
+    assert untagged.tags == ()
+
+
+@pytest.mark.parametrize("bare", ["ci", b"ci", bytearray(b"ci")], ids=["str", "bytes", "bytearray"])
+def test_actor_tags_refuse_a_bare_string_like_value(bare: object) -> None:
+    """A single string is refused, never iterated into one-character tags."""
+    with pytest.raises(TypeError, match="sequence of tag strings"):
+
+        @actor(name="bare_tag_value", tags=bare)  # type: ignore[arg-type]  # Why: deliberately passing a bare string-like value to test the runtime rejection.
+        async def bare_tag_value(payload: TagPayload) -> None:  # pyright: ignore[reportUnusedFunction]  # Why: only exists to test decoration-time validation; never called.
+            pass
+
+
+@pytest.mark.parametrize(
+    ("tags", "error", "match"),
+    [
+        ([""], ValueError, "tag must not be empty"),
+        (["-bad"], ValueError, "invalid tag"),
+        (["has space"], ValueError, "invalid tag"),
+        (["a" * 256], ValueError, "exceeds 255 characters"),
+        ([1], TypeError, "only strings"),
+        (["ok", None], TypeError, "only strings"),
+    ],
+    ids=["empty", "leading-hyphen", "space", "too-long", "int-element", "none-element"],
+)
+def test_actor_tags_refuse_invalid_entries_at_decoration(
+    tags: list[object], error: type[Exception], match: str
+) -> None:
+    with pytest.raises(error, match=match):
+
+        @actor(name="invalid_tag_entry", tags=tags)  # type: ignore[arg-type]  # Why: the parameter is a heterogeneous invalid-value table.
+        async def invalid_tag_entry(payload: TagPayload) -> None:  # pyright: ignore[reportUnusedFunction]  # Why: only exists to test decoration-time validation; never called.
+            pass
+
+
+def test_with_options_tags_keep_and_replace() -> None:
+    preserved = _tagged_actor.with_options(queue="other")
+    assert preserved.tags == _tagged_actor.tags
+
+    replaced = _tagged_actor.with_options(tags=["beta", "alpha", "beta"])
+    assert replaced.tags == ("beta", "alpha")
+    assert _tagged_actor.tags == ("alpha", "tenant:acme", "env:us-east:1")
+
+
+@pytest.mark.parametrize("cleared", [None, (), []], ids=["none", "empty-tuple", "empty-list"])
+def test_with_options_tags_clear_to_empty_tuple(cleared: Sequence[str] | None) -> None:
+    assert _tagged_actor.with_options(tags=cleared).tags == ()
+
+
+@pytest.mark.parametrize("bare", ["ci", b"ci", bytearray(b"ci")], ids=["str", "bytes", "bytearray"])
+def test_with_options_tags_refuse_a_bare_string_like_value(bare: object) -> None:
+    with pytest.raises(TypeError, match="sequence of tag strings"):
+        _tagged_actor.with_options(tags=bare)  # type: ignore[arg-type]  # Why: deliberately passing a bare string-like value to test the runtime rejection.
+
+
+def test_merge_tags_unions_actor_parent_and_call_tags_in_order() -> None:
+    """Cross-group duplicates keep the first occurrence across all three sources."""
+    merged = merge_tags(
+        ("alpha", "tenant:acme"),
+        ("tenant:acme", "parent-only"),
+        ("call-only", "alpha"),
+    )
+    assert merged == ("alpha", "tenant:acme", "parent-only", "call-only")
+
+
+def test_merge_tags_treats_none_and_empty_groups_as_identity() -> None:
+    assert merge_tags(None, (), ("alpha",), []) == ("alpha",)
+    assert merge_tags() == ()
+
+
 # ── ActorRef.with_options ────────────────────────────────────────────
 
 
@@ -580,6 +674,7 @@ def _clone_override_on_cancel(row: JobRow) -> None:
     on_success=_clone_on_success,
     on_cancel=_clone_on_cancel,
     priority=2,
+    tags=["alpha", "tenant:acme"],
 )
 async def _clone_source_actor(payload: ClonePayload) -> CloneResult:
     return CloneResult(doubled=payload.value * 2)
@@ -591,6 +686,7 @@ async def _clone_source_actor(payload: ClonePayload) -> CloneResult:
     isolate=True,
     non_retryable_exceptions=(KeyError,),
     retry_classifier=_clone_retry_classifier,
+    tags=["alpha"],
 )
 def _clone_isolated_actor(payload: ClonePayload) -> None:
     return None
@@ -628,6 +724,7 @@ def test_with_options_zero_args_returns_an_equal_clone() -> None:
         on_cancel=_clone_on_cancel,
         on_cancel_timeout=5.5,
         priority=2,
+        tags=["alpha", "tenant:acme"],
     )
     async def non_default_actor(payload: ClonePayload) -> CloneResult:
         return CloneResult(doubled=payload.value * 2)
@@ -753,6 +850,7 @@ def test_with_options_overrides_every_operational_option() -> None:
         on_cancel=_clone_override_on_cancel,
         on_cancel_timeout=3.5,
         priority=7,
+        tags=["gamma", "alpha", "gamma"],
     )
 
     assert clone.name == "clone-override"
@@ -779,11 +877,13 @@ def test_with_options_overrides_every_operational_option() -> None:
     assert clone.on_cancel is _clone_override_on_cancel
     assert clone.on_cancel_timeout == 3.5
     assert clone.priority == 7
+    assert clone.tags == ("gamma", "alpha")
 
     assert _clone_source_actor.name == "clone_source"
     assert _clone_source_actor.queue == "clone-source"
     assert _clone_source_actor.max_concurrent == 3
     assert _clone_source_actor.priority == 2
+    assert _clone_source_actor.tags == ("alpha", "tenant:acme")
     assert _clone_source_actor.retry_classifier is _clone_retry_classifier
     assert _clone_source_actor.on_retry_exhausted is _clone_on_retry_exhausted
     assert _clone_source_actor.on_success is _clone_on_success
@@ -1085,6 +1185,7 @@ def test_isolated_clone_propagates_isolate_and_overrides_parent_owned_options() 
         queue="other",
         retry=RetryPolicy(max_attempts=5),
         priority=1,
+        tags=["beta", "alpha"],
         max_concurrent=2,
         max_pending=4,
         metadata={"owner": "team-b"},
@@ -1095,6 +1196,7 @@ def test_isolated_clone_propagates_isolate_and_overrides_parent_owned_options() 
     assert clone.queue == "other"
     assert clone.retry.max_attempts == 5
     assert clone.priority == 1
+    assert clone.tags == ("beta", "alpha")
     assert clone.max_concurrent == 2
     assert clone.max_pending == 4
     assert clone.metadata == {"owner": "team-b"}

@@ -2507,12 +2507,12 @@ class TestStreamingPayloadValidation:
     the index-annotated PayloadValidationError and the documented
     error-sanitization contract."""
 
+    @pytest.mark.parametrize("managed", [False, True], ids=["plain-chunked", "managed-atomic"])
     async def test_streaming_validates_each_payload_exactly_once(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, managed: bool
     ) -> None:
-        """A 3-item streaming batch triggers exactly one model_validate call
-        per item - not one discarded pre-validation plus the serializer's
-        own validation."""
+        """Each streaming arm triggers exactly one model_validate call per
+        item, never a discarded pre-validation plus the serializer's pass."""
         calls: list[object] = []
         original = _StreamingValPayload.model_validate
 
@@ -2527,7 +2527,9 @@ class TestStreamingPayloadValidation:
             for i in range(3)
         ]
 
-        handle = await client.enqueue_batch_streaming(items)
+        handle = await client.enqueue_batch_streaming(
+            items, **({"failure_policy": AbortBatchAfter(3)} if managed else {})
+        )
 
         assert handle.size == 3
         assert len(calls) == 3, (

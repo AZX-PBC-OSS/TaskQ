@@ -43,6 +43,7 @@ import structlog
 from pydantic import BaseModel, TypeAdapter
 
 from taskq._ids import canonical_job_id, new_job_id
+from taskq._tags import merge_tags
 from taskq.backend._protocol import (
     Backend,
     BatchRow,
@@ -60,7 +61,7 @@ from taskq.batch import MAX_BATCH_SIZE, BatchHandle, EnqueueItem
 from taskq.batch_policy import BatchFailurePolicy
 from taskq.client._args import (
     UniqueForNoIdentityWarner,
-    apply_max_pending_overrides,
+    apply_actor_snapshot_overrides,
     build_batch_args,
     build_enqueue_args,
     build_extras_batch_row,
@@ -86,6 +87,7 @@ from taskq.exceptions import (
     SchemaNotMigratedError,
     SubEnqueueError,
 )
+from taskq.settings import ActorDefaultsMode, validate_actor_defaults_mode
 from taskq.types import BackpressureSnapshot
 
 if TYPE_CHECKING:
@@ -549,10 +551,26 @@ class SubJobEnqueuer:
         capacity_cache: ActorCapacityCache | None = None,
         queues_strict: bool = False,
         env_queues: Sequence[str] | None = None,
+        actor_defaults: ActorDefaultsMode | None = None,
         transaction_conn: ConnLike | None = None,
         idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
         allow_autonomous: bool = False,
     ) -> None:
+        # An omitted mode inherits the injected cache's mode (or "literal"
+        # when constructing it here). An explicit mode must agree with that
+        # cache rather than being silently ignored.
+        resolved_actor_defaults = (
+            capacity_cache.actor_defaults
+            if capacity_cache is not None and actor_defaults is None
+            else validate_actor_defaults_mode(
+                "literal" if actor_defaults is None else actor_defaults
+            )
+        )
+        if capacity_cache is not None and resolved_actor_defaults != capacity_cache.actor_defaults:
+            raise ValueError(
+                f"actor_defaults={resolved_actor_defaults!r} conflicts with "
+                f"capacity_cache.actor_defaults={capacity_cache.actor_defaults!r}"
+            )
         self._loop_scope_resolved = loop_scope_resolved
         self._allow_autonomous = allow_autonomous or (worker_pool is not None)
         self._backend = backend
@@ -560,7 +578,12 @@ class SubJobEnqueuer:
         self._capacity_cache = (
             capacity_cache
             if capacity_cache is not None
-            else ActorCapacityCache(backend, queues_strict=queues_strict, env_queues=env_queues)
+            else ActorCapacityCache(
+                backend,
+                queues_strict=queues_strict,
+                env_queues=env_queues,
+                actor_defaults=resolved_actor_defaults,
+            )
         )
         self._transaction_conn = transaction_conn
         self._idempotency_max_bytes = idempotency_max_bytes
@@ -584,6 +607,16 @@ class SubJobEnqueuer:
         of paying its own per-job snapshot refresh.
         """
         return self._capacity_cache
+
+    @property
+    def actor_defaults(self) -> ActorDefaultsMode:
+        """The actor-defaults source mode this enqueuer resolves against.
+
+        Read from the capacity cache, which owns the mode: a derived
+        per-job enqueuer built with the loop-level enqueuer's shared cache
+        inherits it rather than declaring a second copy.
+        """
+        return self._capacity_cache.actor_defaults
 
     @property
     def idempotency_max_bytes(self) -> int:
@@ -672,6 +705,13 @@ class SubJobEnqueuer:
         the flag skips that verdict for THIS call, for genuinely dynamic
         child queue names. The unserved-queue NOTE still fires on an
         escaped call. With strict off the flag changes nothing.
+
+        The child's priority and tags follow the shared rule: an explicit
+        ``priority`` wins, then a non-NULL stored ``default_priority`` under
+        ``TASKQ_ACTOR_DEFAULTS=stored``, then the declaration; the row's tags
+        are the union of the actor's default tags, the inherited parent tags
+        (``inherit_tags=False`` suppresses only those), and ``tags``, in
+        first-occurrence order.
         """
         resolved_queue = actor_ref.queue
         identity_key_str = str(identity_key) if identity_key is not None else ""
@@ -696,12 +736,21 @@ class SubJobEnqueuer:
             self._capacity_cache.maybe_warn_unserved_queue(
                 resolved_queue, actor=actor_ref.name, allow_unregistered=allow_unregistered
             )
-            resolved_tags = self._resolve_tags(tags, inherit_tags)
+            # The actor's effective priority and tag defaults from the same
+            # snapshot the cap resolution just warmed (zero extra I/O): the
+            # stored columns under TASKQ_ACTOR_DEFAULTS=stored, else the
+            # @actor declaration.
+            default_priority, actor_tags = self._capacity_cache.peek_actor_defaults(
+                actor_ref.name,
+                literal_priority=actor_ref.priority,
+                literal_tags=actor_ref.tags,
+            )
             args = build_enqueue_args(
                 actor_ref,
                 payload,
                 scheduled_at=scheduled_at,
                 priority=priority,
+                default_priority=default_priority,
                 fairness_key=fairness_key,
                 metadata=metadata,
                 identity_key=identity_key,
@@ -709,7 +758,8 @@ class SubJobEnqueuer:
                 idempotency_scope=idempotency_scope,
                 trace_id=extracted_trace_id,
                 span_id=extracted_span_id,
-                tags=resolved_tags,
+                tags=tags,
+                default_tags=self._default_tags(actor_tags, inherit_tags),
                 schedule_to_close=schedule_to_close,
                 start_to_close=start_to_close,
                 heartbeat_timeout=heartbeat_timeout,
@@ -741,37 +791,23 @@ class SubJobEnqueuer:
                 )
             return await self._do_enqueue(args, connection, result_adapter=actor_ref.result_adapter)
 
-    def _resolve_tags(
+    def _default_tags(
         self,
-        tags: list[str] | None,
+        actor_tags: tuple[str, ...],
         inherit_tags: bool,
-    ) -> list[str] | None:
-        """Resolve tags with parent inheritance.
+    ) -> tuple[str, ...]:
+        """The child's default tags: the actor's effective tags plus the
+        parent's inherited ones.
 
-        Caller tags are UNIONED with the parent's, so ``[]``, the
-        identity element, resolves to the parent's tags exactly as
-        ``None`` does. Why: every non-empty list unions, and making the
-        empty list mean "suppress" would put a discontinuity in the
-        middle of that, so a computed list that happens to come out
-        empty would silently drop the parent's tags. Suppression has its
-        own explicit control, ``inherit_tags=False``; there is one way
-        to do it, not two. Returns a list suitable for
-        build_enqueue_args, or None for empty. Deduplication is order-preserving (parent first); the
-        downstream ``_validate_and_dedup_tags`` in ``build_enqueue_args``
-        also deduplicates, but we do it here so the merge result is
-        clean.
+        ``build_enqueue_args`` unions these with the per-call ``tags``, so the
+        resulting job carries the actor tags, then the parent tags, then the
+        per-call tags, in first-occurrence order. ``inherit_tags=False``
+        suppresses the parent group only; the actor's own tags still apply, and
+        an empty per-call list stays the union identity element (``None`` and
+        ``[]`` both) — suppression has one spelling, ``inherit_tags=False``.
         """
-        parent_tags = _parent_tags_var.get() if inherit_tags else ()
-
-        if tags is None:
-            if parent_tags:
-                return list(parent_tags)
-            return None
-
-        if not inherit_tags or not parent_tags:
-            return tags
-
-        return list(dict.fromkeys((*parent_tags, *tags)))
+        parent = _parent_tags_var.get() if inherit_tags else ()
+        return merge_tags(actor_tags, parent)
 
     def _worker_transaction_conn(self) -> ConnLike | None:
         """Return the worker's own bound or LOOP-scope transaction connection, if any."""
@@ -1280,23 +1316,31 @@ class SubJobEnqueuer:
         finalizer: EnqueueItem[Any] | None = None,
         finalizer_args: EnqueueArgs | None = None,
     ) -> tuple[list[EnqueueArgs], EnqueueArgs | None]:
-        """Resolve the per-actor effective caps and judge the served queues.
+        """Resolve the actor-config snapshot for a batch and stamp it on the args.
 
-        Both batch arms build their args first (so payload failures refuse
+        Both batch arms build their args first (so invalid items refuse
         before any backend read) and call this next: one awaited resolution
         per actor warms the shared capacity snapshot, the unserved-queue
-        verdict runs per actor, and :func:`apply_max_pending_overrides`
-        stamps the resolved caps onto the already-built member and finalizer
-        args.
+        verdict runs per actor, and
+        :func:`~taskq.client._args.apply_actor_snapshot_overrides` stamps the
+        effective caps plus any stored actor defaults onto the already-built
+        member and finalizer args.
         """
         cap_refs = [item.actor_ref for item in items]
         if finalizer is not None:
             cap_refs.append(finalizer.actor_ref)
         effective_mp = await self._capacity_cache.resolve_batch_max_pending(cap_refs)
-        resolved_args = apply_max_pending_overrides(args_list, effective_mp)
+        resolved_args = apply_actor_snapshot_overrides(
+            args_list, items, capacity=self._capacity_cache, max_pending_by_actor=effective_mp
+        )
         resolved_finalizer = (
-            apply_max_pending_overrides([finalizer_args], effective_mp)[0]
-            if finalizer_args is not None
+            apply_actor_snapshot_overrides(
+                [finalizer_args],
+                [finalizer],
+                capacity=self._capacity_cache,
+                max_pending_by_actor=effective_mp,
+            )[0]
+            if finalizer_args is not None and finalizer is not None
             else None
         )
         return resolved_args, resolved_finalizer

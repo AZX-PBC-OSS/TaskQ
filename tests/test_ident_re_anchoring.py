@@ -17,7 +17,7 @@ should mean exactly what it appears to mean.
 
 The same trap existed in three sibling validators that copied the `^...$`
 style: `_QUEUE_NAME_RE` (queue names at the enqueue/actor chokepoints),
-`_TAG_RE` (job tags), and `_KEYED_KEY_RE` (keyed-ref name components - pinned
+`TAG_RE` (job tags), and `_KEYED_KEY_RE` (keyed-ref name components - pinned
 in tests/test_keyed_reservation_hardening.py, where its callers live). They are
 re-anchored identically; the sections below pin each.
 """
@@ -26,8 +26,8 @@ from __future__ import annotations
 
 import pytest
 
+from taskq._tags import TAG_RE, validate_and_dedup_tags
 from taskq.backend._protocol import _QUEUE_NAME_RE, _validate_queue_name
-from taskq.client._args import _TAG_RE, _validate_and_dedup_tags
 from taskq.constants import _IDENT_RE
 
 
@@ -135,7 +135,7 @@ def test_queue_name_caller_rejects_the_trailing_newline() -> None:
     assert _validate_queue_name("default") == "default"
 
 
-# ── _TAG_RE: the same trap for job tags ─────────────────────────────────
+# ── TAG_RE: the same trap for job tags ─────────────────────────────────
 
 
 @pytest.mark.parametrize(
@@ -143,7 +143,7 @@ def test_queue_name_caller_rejects_the_trailing_newline() -> None:
     ["tag1", "my-tag", "abc", "a_9-z", "Run-42", "ci", "a", "tenant:acme", "env:us-east:1"],
 )
 def test_valid_tags_still_accepted(value: str) -> None:
-    assert _TAG_RE.match(value)
+    assert TAG_RE.match(value)
 
 
 @pytest.mark.parametrize(
@@ -163,23 +163,23 @@ def test_valid_tags_still_accepted(value: str) -> None:
     ],
 )
 def test_invalid_tags_rejected(value: str) -> None:
-    assert not _TAG_RE.match(value)
+    assert not TAG_RE.match(value)
 
 
 def test_tag_trailing_newline_specifically() -> None:
     """Pinned on its own: this is the exact case `$` let through."""
-    assert not _TAG_RE.match("tag\n"), "`$` semantics are back; use \\Z"
+    assert not TAG_RE.match("tag\n"), "`$` semantics are back; use \\Z"
 
 
 def test_tag_pattern_uses_absolute_anchors() -> None:
-    assert _TAG_RE.pattern.startswith("\\A")
-    assert _TAG_RE.pattern.endswith("\\Z")
+    assert TAG_RE.pattern.startswith("\\A")
+    assert TAG_RE.pattern.endswith("\\Z")
 
 
 def test_tag_caller_rejects_the_trailing_newline() -> None:
-    """The regex is only useful via its callers: _validate_and_dedup_tags
+    """The regex is only useful via its callers: validate_and_dedup_tags
     is what build_enqueue_args runs."""
     with pytest.raises(ValueError, match="invalid tag"):
-        _validate_and_dedup_tags(["tag\n"])
+        validate_and_dedup_tags(["tag\n"])
 
-    assert _validate_and_dedup_tags(["tag1"]) == ("tag1",)
+    assert validate_and_dedup_tags(["tag1"]) == ("tag1",)

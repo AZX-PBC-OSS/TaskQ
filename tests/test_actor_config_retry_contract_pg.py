@@ -64,7 +64,7 @@ def _build_settings(pg_dsn: str, schema: str) -> WorkerSettings:
 
 
 def _build_actor_config() -> ActorConfig:
-    """Mirror _bootstrap.py's ActorConfig construction from the ActorRef literal."""
+    """A carrier declaring only the retry contract this suite exercises."""
     retry = RetryPolicy(kind=DECLARED_RETRY_KIND, max_attempts=DECLARED_MAX_ATTEMPTS)
     return ActorConfig(
         actor="contract_actor",

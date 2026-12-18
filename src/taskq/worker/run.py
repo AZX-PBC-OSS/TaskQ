@@ -88,7 +88,7 @@ from taskq.ratelimit.registry import (
     report_partition_denial,
 )
 from taskq.ratelimit.reservation import ConcurrencyReservation
-from taskq.settings import WorkerSettings
+from taskq.settings import WorkerSettings, validate_actor_defaults_mode
 from taskq.worker._bootstrap import run_worker_to_exit, worker_main, worker_main_async
 from taskq.worker._consumer import (
     _RATE_LIMIT_DEPENDENCY_EXCEPTIONS,
@@ -2569,6 +2569,13 @@ async def consumer_loop_stub(
                     loop_scope_resolved=None,
                     worker_pool=None,
                     backend=backend,
+                    actor_defaults=validate_actor_defaults_mode(
+                        getattr(
+                            getattr(deps, "settings", None),
+                            "actor_defaults",
+                            "literal",
+                        )
+                    ),
                     idempotency_max_bytes=int(
                         getattr(
                             getattr(deps, "settings", None),

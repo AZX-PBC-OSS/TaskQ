@@ -21,6 +21,7 @@ from taskq.actor_config import (
     ACTOR_CONFIG_INSERT_SELECT_SQL,
     Unset,
     actor_config_from_ref,
+    encode_actor_tags_json,
 )
 from taskq.backend._protocol import (
     _QUEUE_NAME_MAX_CHARS,  # pyright: ignore[reportPrivateUsage]  # Why: the queue name's btree bound governs the actor name's too (jobs.actor rides the same composite dispatch indexes); one constant, no drift.
@@ -356,12 +357,14 @@ async def truncate_schema(conn: _Conn, schema: str) -> None:
 class _ActorSeedRow:
     """One ``actor_config`` row exactly as a seed will persist it.
 
-    Carries the twelve declared persisted columns in statement/bind order
+    Carries the fourteen declared persisted columns in statement/bind order
     (omitting server-stamped ``updated_at``, dispatch-maintained
     ``last_claimed_at``, and the code-only ``capacity_owner`` policy).
     ``metadata`` is held in its JSON-normalized form (the shape a stored
     ``jsonb`` reads back as), so two rows that would persist the same
     document compare equal whatever key order they were declared in.
+    ``actor_tags`` is a tuple like the declaration's, so a stored list and a
+    requested tuple compare equal.
     """
 
     actor: str
@@ -376,6 +379,8 @@ class _ActorSeedRow:
     retry_jitter: float | None
     max_attempts: int
     retry_kind: str
+    default_priority: int | None
+    actor_tags: tuple[str, ...] | None
 
     @classmethod
     def from_record(cls, record: asyncpg.Record) -> _ActorSeedRow:
@@ -393,11 +398,15 @@ class _ActorSeedRow:
             retry_jitter=record["retry_jitter"],
             max_attempts=record["max_attempts"],
             retry_kind=str(record["retry_kind"]),
+            default_priority=record["default_priority"],
+            actor_tags=None
+            if record["actor_tags"] is None
+            else tuple(str(tag) for tag in record["actor_tags"]),
         )
 
 
 _ACTOR_SEED_COLUMNS: Final[tuple[str, ...]] = tuple(f.name for f in fields(_ActorSeedRow))
-"""The twelve declared persisted columns in statement/bind order."""
+"""The fourteen declared persisted columns in statement/bind order."""
 
 _ACTOR_SEED_COLUMN_LIST: Final[str] = ", ".join(_ACTOR_SEED_COLUMNS)
 
@@ -434,6 +443,8 @@ def _legacy_actor_seed_row(actor: str) -> _ActorSeedRow:
         retry_jitter=None,
         max_attempts=3,
         retry_kind="transient",
+        default_priority=None,
+        actor_tags=None,
     )
 
 
@@ -473,6 +484,8 @@ def _actor_seed_row_from_ref(ref: ActorRef[Any, Any]) -> _ActorSeedRow:
         retry_jitter=config.retry_jitter,
         max_attempts=config.max_attempts,
         retry_kind=config.retry_kind,
+        default_priority=config.default_priority,
+        actor_tags=config.actor_tags,
     )
 
 
@@ -566,9 +579,12 @@ def _resolve_actor_seed_rows(actors: object) -> tuple[_ActorSeedRow, ...]:
 
 def _actor_seed_bind_values(row: _ActorSeedRow) -> tuple[object, ...]:
     """The row's bind values in ``ACTOR_CONFIG_INSERT_SELECT_SQL``'s unnest order."""
+    encoded: dict[str, object] = {
+        "metadata": dumps_jsonb_str(row.metadata),
+        "actor_tags": encode_actor_tags_json(row.actor_tags),
+    }
     return tuple(
-        dumps_jsonb_str(row.metadata) if column == "metadata" else getattr(row, column)
-        for column in ACTOR_CONFIG_INSERT_COLUMNS
+        encoded.get(column, getattr(row, column)) for column in ACTOR_CONFIG_INSERT_COLUMNS
     )
 
 
@@ -614,12 +630,14 @@ async def seed_actors(
     """Insert actor_config rows for the given actors (or DEFAULT_ACTORS).
 
     An ``ActorRef`` seeds every persisted column it declares: queue,
-    ``max_concurrent``, ``max_pending``, ``result_ttl``, ``metadata`` and the
-    retry policy, so a real worker booting with the default
-    ``capacity_owner="operator"`` finds its own row instead of an operator
-    override and metadata drift. A plain name seeds the minimal legacy row on
-    ``"default"`` (no capacity, no metadata, NULL retry curve), which is what
-    an uncapped test actor needs. Bare strings/bytes, mappings,
+    ``max_concurrent``, ``max_pending``, ``result_ttl``, ``metadata``, the
+    retry policy, and the actor's declared defaults (``priority`` as
+    ``default_priority``, ``tags`` as ``actor_tags``), so a real worker
+    booting with the default ``capacity_owner="operator"`` finds its own row
+    instead of an operator override, metadata drift, or a silent defaults
+    backfill. A plain name seeds the minimal legacy row on
+    ``"default"`` (no capacity, no metadata, NULL retry curve and defaults),
+    which is what an uncapped test actor needs. Bare strings/bytes, mappings,
     non-``str``/non-``ActorRef`` entries, and conflicting persisted columns
     for one actor are rejected at runtime before any SQL runs.
 
@@ -675,8 +693,9 @@ async def reset_schema(
 
     Tests needing a custom actor set can pass ``actors=[...]`` of names or
     :class:`~taskq.actor.ActorRef` refs; a ref seeds every persisted column it
-    declares (queue, capacity, ``result_ttl``, metadata and retry policy), and
-    a plain name seeds the legacy default-queue row. Tests that need an empty
+    declares (queue, capacity, ``result_ttl``, metadata, retry policy, and the
+    declared priority/tag defaults), and a plain name seeds the legacy
+    default-queue row. Tests that need an empty
     actor_config can pass ``actors=[]``. Bare strings/bytes, mappings,
     non-``str``/non-``ActorRef`` entries, and conflicting persisted columns
     are rejected at runtime.

@@ -177,6 +177,17 @@ Behavior worth knowing at this layer:
 - **`list_cancel_candidates`** is the bounded review read beside `cancel_where`:
   the ids the write would act on, read from the same backend the write runs
   through, so a review-then-confirm flow binds the exact eligible set.
+- **`get_actor_snapshots` folds the actor-config reads into one round trip.**
+  It is deliberately not a `Backend` member, which is why
+  `BACKEND_PROTOCOL_VERSION` stays 3: the client capability-detects it and
+  falls back to `get_actor_max_pending` (plus `get_actor_queues` when the
+  backend has it) when it is absent. Each returned `ActorSnapshot` carries the
+  actor's `queue`, `max_pending`, `default_priority`, and `actor_tags`, so one
+  statement resolves everything an enqueue needs. A capability-less backend
+  keeps working under `TASKQ_ACTOR_DEFAULTS=literal` and fails fast with
+  `TypeError` under `stored`, where its absence would otherwise silently
+  ignore the stored defaults. See
+  [actor defaults](guides/jobs-clients.md#actor-defaults-priority-and-tags).
 - **`queue_summary`, `list_workers`, and `dead_letter_summary`** are the three
   bounded operational reads. See [operational
   reads](architecture/reliability-and-storage.md).
@@ -289,7 +300,7 @@ schema, and nothing is in `public`.
 | `jobs_archive`, `job_attempts_archive` | Terminal rows moved out of the hot tables by the daily prune sweep, then hard-deleted by archive expiry once `expire_at` passes. | Prune and archive-expiry sweeps |
 | `workers` | Worker liveness and membership: hostname, pid, queues, `worker_label`, `workgroup_instance`, `last_seen_at`. | Worker heartbeat, `cleanup_stale_workers` |
 | `maintenance_leader` | The leadership row lease: `worker_id`, `elected_at`, `last_seen_at`, and the holder-written `expires_at`. The row alone decides the election. | The leader connection's claim, renew, and resign |
-| `actor_config` | The per-actor config row: `max_concurrent`, `max_pending`, `queue`, retry defaults, `result_ttl`, structural metadata. Under `capacity_owner="operator"`, stored capacity values win over decorator literals. | `sync_actor_config`, `taskq actor-config` |
+| `actor_config` | The per-actor config row: `max_concurrent`, `max_pending`, `queue`, retry defaults, `result_ttl`, structural metadata, and the worker-synced `default_priority` / `actor_tags`. Under `capacity_owner="operator"`, stored capacity values win over decorator literals; the retry contract and the two enqueue defaults are code-owned and converge on every boot. | `sync_actor_config`, `taskq actor-config` |
 | `queues` | Registered queue names and their `mode` (`strict_fifo` or `round_robin`), `max_concurrent`, `max_concurrent_per_key`, and `paused_at`. | Dispatch registration, `taskq queues`, Admin UI |
 | `cron_schedules` | One row per `(actor, name)`: expression, timezone, DST strategy, `next_fire_at`, enable state, and failure strikes. | Worker registration and tick, client schedule CRUD, Admin UI |
 | `reservation_slots` | The physical concurrency slots, keyed `(bucket_name, slot_index)`, with the holder job id, worker id, lease, and the `keyed` and `draining` markers. This table is the cap's authority, never an in-process counter. | Slot sync, acquire and release, lease sweeps |

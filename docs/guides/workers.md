@@ -833,7 +833,7 @@ verdict: degraded means "up, but sweeps are unhealthy". See
 ## ActorConfig sync
 
 After `register_worker`, the worker calls `sync_actor_config` for every registered
-actor. The row's fields fall into three ownership families:
+actor. The row's fields fall into four ownership families:
 
 - **Capacity** (`max_concurrent`, `max_pending`, `result_ttl`) follows
   `capacity_owner`.
@@ -851,6 +851,20 @@ actor. The row's fields fall into three ownership families:
     declares nothing, so the stored cap survives every boot.
     `taskq actor-config diff` renders the first as `literal=<unset>` and the second
     as `literal=None`.
+- **The retry contract** (`max_attempts`, `retry_kind`) and **the actor's
+  declared defaults** (`default_priority`, `actor_tags`) are code-owned on
+  every boot, independently of `capacity_owner`. The UPSERT rewrites both from
+  the `@actor(...)` literal whenever it declares them — an explicit `0`
+  priority and an empty tag list are declarations, not omissions — while a
+  carrier that declares neither leaves the stored value alone. A changed
+  non-NULL default logs `actor-config-defaults-change` at WARNING naming the
+  field and both values; the first boot after an upgrade fills the pre-existing
+  `NULL` rows without a warning, because `NULL` there means "never synced",
+  not "declared empty". Producer enqueue paths read these stored values only under
+  `TASKQ_ACTOR_DEFAULTS=stored`; the default `literal` mode keeps applying the
+  declaration. Server-side fires (cron, DST `allof` twins, and Admin run-now) always
+  apply non-NULL stored values regardless of that mode, falling back to the declaration
+  on NULL ([Actor defaults](jobs-clients.md#actor-defaults-priority-and-tags)).
 - **The queue assignment** is operator-owned the same way, moved only by
   `taskq actor-config move-queue`. A literal that differs from the stored queue logs
   `actor-config-queue-override` at WARNING and boots; the UPSERT never writes the

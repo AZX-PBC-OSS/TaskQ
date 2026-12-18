@@ -755,6 +755,59 @@ async def test_the_idempotency_key_cap_setting_is_enforced_on_enqueue(
             await tq.enqueue(ref, _Payload(), idempotency_key="x" * 65)
 
 
+@_SETTINGS_FORMS
+async def test_the_actor_defaults_setting_reaches_the_jobs_client(
+    monkeypatch: pytest.MonkeyPatch, use_mapping: bool
+) -> None:
+    """``TASKQ_ACTOR_DEFAULTS`` crosses every non-environment settings form into
+    the client's capacity cache, which is where the enqueue paths read it."""
+    _record_create_pool(monkeypatch)
+    settings = (
+        _mapping(TASKQ_ACTOR_DEFAULTS="stored")
+        if use_mapping
+        else _loaded(TASKQ_ACTOR_DEFAULTS="stored")
+    )
+
+    async with TaskQ(settings=settings) as tq:
+        jobs_client = tq._client  # pyright: ignore[reportPrivateUsage]  # Why: the capacity cache's mode is what every enqueue path resolves against; this client is the consumer under test.
+        assert jobs_client is not None
+        assert jobs_client._capacity_cache.actor_defaults == "stored"  # pyright: ignore[reportPrivateUsage]  # Why: same.
+
+
+async def test_the_actor_defaults_environment_variable_reaches_the_jobs_client(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The ``settings=None`` path folds the documented env channel in, so an
+    operator setting only ``TASKQ_ACTOR_DEFAULTS`` gets stored defaults."""
+    _record_create_pool(monkeypatch)
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setenv("TASKQ_ACTOR_DEFAULTS", "stored")
+
+    async with TaskQ(dsn=_DSN) as tq:
+        jobs_client = tq._client  # pyright: ignore[reportPrivateUsage]  # Why: the capacity cache's mode is the wiring under test.
+        assert jobs_client is not None
+        assert jobs_client._capacity_cache.actor_defaults == "stored"  # pyright: ignore[reportPrivateUsage]  # Why: same.
+
+
+async def test_worker_settings_carry_the_actor_defaults_mode(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker deployment configures the fleet's clients and its own
+    sub-job fan-out from the same ``WorkerSettings`` value."""
+    _record_create_pool(monkeypatch)
+    worker_settings = WorkerSettings.load_from_dict(
+        {"TASKQ_PG_DSN": _DSN, "TASKQ_ACTOR_DEFAULTS": "stored"}
+    )
+
+    async with TaskQ(settings=worker_settings) as tq:
+        jobs_client = tq._client  # pyright: ignore[reportPrivateUsage]  # Why: the capacity cache's mode is the wiring under test.
+        assert jobs_client is not None
+        assert jobs_client._capacity_cache.actor_defaults == "stored"  # pyright: ignore[reportPrivateUsage]  # Why: same.
+
+    assert worker_settings.actor_defaults == "stored"
+
+
 # ── Redis configuration ───────────────────────────────────────────────
 
 

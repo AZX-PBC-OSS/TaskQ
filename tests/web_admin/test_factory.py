@@ -1152,9 +1152,10 @@ def test_create_router_warns_when_a_backend_enables_run_now_without_fire_policie
 ) -> None:
     """A backend-enabled router without actor fire policies is the one
     deployment where run-now is actually reachable yet its fires cannot see
-    the code-declared defaults: a structured startup warning names the gap
-    and the projection remedy once per router, never per request. Two
-    routers must not suppress each other's disclosure."""
+    the code declaration: a structured startup warning names the gap and the
+    projection remedy once per router, never per request, without claiming
+    the stored priority and tags are missing too. Two routers must not
+    suppress each other's disclosure."""
     first = create_router(stub_pool, backend=StubBackend())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
     second = create_router(stub_pool, backend=StubBackend())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
 
@@ -1164,6 +1165,10 @@ def test_create_router_warns_when_a_backend_enables_run_now_without_fire_policie
         f"got {len(warnings)} warnings ({[e.get('event') for e in structlog_capture]})"
     )
     assert all("project_actor_fire_policy" in str(e.get("remedy", "")) for e in warnings)
+    assert all(
+        "priority and tags still come from the stored row" in str(e.get("detail", ""))
+        for e in warnings
+    )
     assert first.actor_fire_policies is None
     assert second.actor_fire_policies is None
 

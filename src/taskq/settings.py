@@ -90,6 +90,20 @@ from taskq.queue_capacity import (
     parse_queue_int_mapping,
 )
 
+type ActorDefaultsMode = Literal["literal", "stored"]
+"""Whether producer enqueue paths read actor-declared defaults from code or storage.
+
+``"literal"`` (the default) applies ``@actor(priority=..., tags=...)`` and
+ignores stored ``actor_config.default_priority`` / ``actor_config.actor_tags``.
+``"stored"`` prefers non-NULL stored values (including ``0`` and ``()``) and
+falls back to the declaration when the column is NULL, the row is missing, or
+the capacity cache is cold.
+
+Server-side fires (cron, DST ``allof`` twins, and Admin run-now) do not consult
+this mode: non-NULL stored values always win there, with NULL falling back to
+the declaration the process projected.
+"""
+
 type WorkerBootPolicy = Literal["warn", "error"]
 """How an opt-in worker bootstrap guard reacts to the condition it checks.
 
@@ -104,12 +118,14 @@ dispatch.
 
 __all__ = [
     "SETTINGS_FIELDS_WITHOUT_QUEUE_CAPACITY_MAPS",
+    "ActorDefaultsMode",
     "LibpqPostgresDsn",
     "OIDCSettings",
     "SAMLSettings",
     "TaskQSettings",
     "WorkerBootPolicy",
     "WorkerSettings",
+    "validate_actor_defaults_mode",
 ]
 
 
@@ -237,6 +253,35 @@ def _sso_backend_validator(value: str, ctx: ValidatorContext) -> str:
             f"{ctx.field_name} must be one of {sorted(_VALID_SSO_BACKENDS)}, got {value!r}"
         )
     return normalized
+
+
+_VALID_ACTOR_DEFAULTS_MODES: Final = ("literal", "stored")
+
+
+def validate_actor_defaults_mode(
+    value: object, *, what: str = "actor_defaults"
+) -> ActorDefaultsMode:
+    """Validate an ``actor_defaults`` mode and narrow it to the Literal.
+
+    Shared by settings loading and the client capacity cache constructor so
+    both doors reject any value outside the closed ``literal``/``stored`` set.
+    """
+    if not isinstance(value, str) or value not in _VALID_ACTOR_DEFAULTS_MODES:
+        raise ValueError(
+            f"{what} must be one of {', '.join(_VALID_ACTOR_DEFAULTS_MODES)}, got {value!r}"
+        )
+    return "stored" if value == "stored" else "literal"
+
+
+def _actor_defaults_validator(value: str, ctx: ValidatorContext) -> ActorDefaultsMode:
+    """Refuse a ``TASKQ_ACTOR_DEFAULTS`` value outside ``literal``/``stored``.
+
+    A validator hook rather than the built-in ``regex=`` constraint, matching
+    the boot-policy pattern: hooks run on every load path including
+    ``load_from_dict(..., validate=False)``, so a typo cannot silently load a
+    permissive default.
+    """
+    return validate_actor_defaults_mode(value, what=ctx.field_name)
 
 
 _VALID_WORKER_BOOT_POLICIES: Final = ("warn", "error")
@@ -551,6 +596,24 @@ class TaskQSettings(DotEnvConfig):
         "Default False: the unserved-queue NOTE stays the only signal. "
         "Per-submit escape: allow_unregistered=True for genuinely dynamic "
         "queue names.",
+    )
+    actor_defaults: ActorDefaultsMode = Field(
+        default="literal",
+        validator=_actor_defaults_validator,
+        description="TASKQ_ACTOR_DEFAULTS. Selects where producer enqueue paths "
+        "read an actor's priority and tag defaults. 'literal' (the default) "
+        "applies the @actor(priority=..., tags=...) declaration and ignores "
+        "stored actor_config columns. 'stored' prefers non-NULL stored "
+        "default_priority and actor_tags (including 0 and ()) and falls back "
+        "to the declaration when the column is NULL, the row is missing, or "
+        "the capacity cache has no snapshot. 'stored' requires a backend "
+        "with get_actor_snapshots and fails fast with TypeError on a "
+        "custom backend that does not implement get_actor_snapshots; "
+        "transient or malformed snapshot "
+        "reads keep the last good snapshot, or fall back to the declaration "
+        "when no snapshot has loaded. Server-side fires (cron, DST "
+        "allof twins, and Admin run-now) ignore this switch: non-NULL stored "
+        "values always win there, with NULL falling back to the declaration.",
     )
     redis_url: RedisDsn | None = Field(
         default=None,

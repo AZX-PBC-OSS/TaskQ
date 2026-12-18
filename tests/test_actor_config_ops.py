@@ -23,25 +23,10 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 
 
 async def _ensure_schema(conn: asyncpg.Connection, schema: str) -> None:
+    from taskq.migrate import apply_pending
+
     await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-    await conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
-    await conn.execute(f"""
-        CREATE TABLE IF NOT EXISTS "{schema}".actor_config (
-            actor          text PRIMARY KEY,
-            max_concurrent int,
-            max_pending    int,
-            queue          text NOT NULL,
-            max_attempts   smallint NOT NULL DEFAULT 3,
-            retry_kind     text NOT NULL DEFAULT 'transient',
-            result_ttl     float,
-            metadata       jsonb NOT NULL DEFAULT '{{}}'::jsonb,
-            updated_at     timestamptz NOT NULL DEFAULT now(),
-            retry_base     interval,
-            retry_cap      interval,
-            retry_backoff  text,
-            retry_jitter   float8
-        )
-    """)
+    await apply_pending(conn, schema=schema)
 
 
 async def test_get_returns_none_for_unknown_actor(pg_conn: asyncpg.Connection) -> None:
@@ -196,3 +181,88 @@ async def test_get_reflects_a_prior_set(pg_conn: asyncpg.Connection) -> None:
     row = await get_actor_config(pg_conn, "a", schema=schema)
     assert row is not None
     assert row.max_concurrent == 42
+
+
+async def test_rows_expose_synced_actor_defaults(pg_conn: asyncpg.Connection) -> None:
+    """The three read paths project both actor-default columns as stored.
+
+    ``None`` is SQL ``NULL`` (no defaults-declaring boot synced the row), which
+    is a different state from an authoritative zero priority and empty tag
+    tuple: ``TASKQ_ACTOR_DEFAULTS=stored`` applies the latter and falls back to
+    the declaration on the former, so the row must not conflate them.
+    """
+    schema = f"taco_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+    await sync_actor_config(
+        pg_conn,
+        [
+            ActorConfig(
+                actor="tagged",
+                max_concurrent=1,
+                queue="default",
+                default_priority=0,
+                actor_tags=("billing", "critical"),
+            ),
+            ActorConfig(
+                actor="declared-empty",
+                max_concurrent=1,
+                queue="default",
+                default_priority=0,
+                actor_tags=(),
+            ),
+            ActorConfig(actor="unsynced", max_concurrent=1, queue="default"),
+        ],
+        schema=schema,
+    )
+
+    rows = {row.actor: row for row in await list_actor_configs(pg_conn, schema=schema)}
+    assert rows["tagged"].default_priority == 0
+    assert rows["tagged"].actor_tags == ("billing", "critical")
+    assert rows["declared-empty"].default_priority == 0
+    assert rows["declared-empty"].actor_tags == ()
+    assert rows["unsynced"].default_priority is None
+    assert rows["unsynced"].actor_tags is None
+
+    fetched = await get_actor_config(pg_conn, "tagged", schema=schema)
+    assert fetched is not None
+    assert (fetched.default_priority, fetched.actor_tags) == (0, ("billing", "critical"))
+
+
+@pytest.mark.parametrize(
+    ("default_priority", "actor_tags"),
+    [
+        (2, ("urgent",)),
+        (0, ()),
+        (None, None),
+    ],
+    ids=["tagged", "authoritative_zero_and_empty", "unsynced"],
+)
+async def test_set_returns_the_actor_defaults_it_does_not_write(
+    pg_conn: asyncpg.Connection,
+    default_priority: int | None,
+    actor_tags: tuple[str, ...] | None,
+) -> None:
+    """``set`` only tunes capacity, and its ``RETURNING`` row proves the
+    code-owned defaults are still the boot-synced ones."""
+    schema = f"taco_{new_base62()}".lower()
+    await _ensure_schema(pg_conn, schema)
+    await sync_actor_config(
+        pg_conn,
+        [
+            ActorConfig(
+                actor="a",
+                max_concurrent=5,
+                queue="default",
+                default_priority=default_priority,
+                actor_tags=actor_tags,
+            )
+        ],
+        schema=schema,
+    )
+
+    updated = await set_actor_config_capacity(pg_conn, "a", max_pending=7, schema=schema)
+
+    assert updated is not None
+    assert updated.max_pending == 7
+    assert updated.default_priority == default_priority
+    assert updated.actor_tags == actor_tags

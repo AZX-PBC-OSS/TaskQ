@@ -713,8 +713,8 @@ def test_parse_job_tags_length_cap_and_dedupes() -> None:
     many = [f"tag{i}" for i in range(64)]
     assert parse_job_tags(",".join(many)) == many
 
-    # The enqueue side never stores a tag longer than _MAX_TAG_LENGTH
-    # (client/_args.py), so a longer filter term can never match anything.
+    # The enqueue side never stores a tag longer than MAX_TAG_LENGTH
+    # (taskq._tags), so a longer filter term can never match anything.
     with pytest.raises(HTTPException) as exc_info:
         parse_job_tags("x" * 256)
     assert exc_info.value.status_code == 400

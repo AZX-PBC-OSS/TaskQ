@@ -616,7 +616,9 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
         # queues table) and 55_02 builds the partition-hold access path on
         # reservation_slots CONCURRENTLY; 56_01 builds the archive failure
         # history's (status, finished_at) access path CONCURRENTLY, and 57_01
-        # builds the completed-batch prune's partial index CONCURRENTLY.
+        # builds the completed-batch prune's partial index CONCURRENTLY, and
+        # 58_01 adds the actor-default columns and their tag-shape constraint
+        # (metadata-only ADD COLUMNs on the tiny actor_config table).
         assert [migration.key for migration in applied] == [
             "01.00.38_01:pre",
             "01.00.41_01:pre",
@@ -669,6 +671,7 @@ async def test_populated_old_schema_upgrades_without_touching_existing_rows(
             "01.00.55_03:pre",
             "01.00.56_01:pre",
             "01.00.57_01:pre",
+            "01.00.58_01:pre",
         ]
         row = await conn.fetchrow(
             f'SELECT payload, metadata, status, required_worker_schema, run_epoch FROM "{schema}".jobs WHERE id = $1',  # noqa: S608

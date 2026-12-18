@@ -128,8 +128,7 @@ async def test_jobs_client_cancel_translates_undefined_table_error() -> None:
 @pytest.mark.asyncio
 async def test_jobs_client_enqueue_translates_undefined_table_error() -> None:
     backend = AsyncMock()
-    backend.get_actor_max_pending.return_value = {}
-    backend.get_actor_queues.return_value = {}
+    backend.get_actor_snapshots.return_value = {}
     backend.enqueue.side_effect = _undefined_table_error()
     client = JobsClient(backend)
 
@@ -142,15 +141,16 @@ async def test_jobs_client_enqueue_translates_undefined_table_error() -> None:
 
 
 @pytest.mark.asyncio
-async def test_capacity_cache_rejects_non_dict_max_pending_without_poisoning_snapshot() -> None:
-    """A non-dict return from ``get_actor_max_pending`` fails open via the
-    refresh-failure path instead of poisoning ``_rows`` with a non-mapping."""
+async def test_capacity_cache_rejects_non_dict_snapshot_without_poisoning_snapshot() -> None:
+    """A non-dict return from ``get_actor_snapshots`` fails open via the
+    refresh-failure path instead of poisoning cached snapshot state."""
     import gc
     import warnings
 
     from taskq.client._capacity import ActorCapacityCache
 
-    backend = AsyncMock()  # auto-vivified get_actor_max_pending returns AsyncMock, not dict
+    backend = AsyncMock()
+    backend.get_actor_snapshots.return_value = "not a dict"
     cache = ActorCapacityCache(backend, ttl=5.0)
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", RuntimeWarning)

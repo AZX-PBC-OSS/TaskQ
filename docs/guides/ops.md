@@ -182,6 +182,17 @@ taskq actor-config set my_actor --max-concurrent 10
 at enqueue time. Under `capacity_owner="code"`, startup converges declared
 capacity on every boot and an omitted field leaves the stored value alone.
 
+The actor's enqueue defaults, `default_priority` and `actor_tags`, are
+code-owned under either owner. A stored value that differs from the declaration
+converges at the next worker startup and logs `actor-config-defaults-change` at
+WARNING, while a `NULL` column means no defaults-declaring boot has synced the
+row and backfills silently. `taskq actor-config diff` prints a header naming
+the active `TASKQ_ACTOR_DEFAULTS` mode and shows `literal`, `stored`, `client`,
+and `fire` for both columns, printing `<unsynced>` for `NULL` and `()` for an
+authoritative empty tag list: `client` follows `TASKQ_ACTOR_DEFAULTS` for
+producer enqueues, while `fire` always prefers a non-NULL stored value for
+server-side fires. Defaults-only drift never fails the diff's gate.
+
 Move an actor with `taskq actor-config move-queue ACTOR NEW_QUEUE`. The target
 inherits the old queue's mode, cap, and pause state, the backlog moves in
 bounded batches, and a final transaction flips the assignment. Re-running an

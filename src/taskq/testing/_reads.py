@@ -27,6 +27,7 @@ from taskq._ids import canonical_job_id
 from taskq.backend._cursor import ordering_for
 from taskq.backend._protocol import (
     EVENT_KIND_STATE_CHANGE,
+    ActorSnapshot,
     AttemptRow,
     BatchRow,
     EventBatch,
@@ -63,6 +64,7 @@ __all__ = [
     "_get",
     "_get_actor_max_pending",
     "_get_actor_queues",
+    "_get_actor_snapshots",
     "_get_attempts",
     "_get_events",
     "_has_active_descendants",
@@ -317,6 +319,24 @@ async def _get_actor_queues(self: "InMemoryBackend") -> dict[str, str]:
     queue assignment, so the in-memory enqueue path exercises the same
     unserved-queue note the PG path signals."""
     return {actor: cfg.queue for actor, cfg in self._actor_configs_meta.items()}
+
+
+async def _get_actor_snapshots(self: "InMemoryBackend") -> dict[str, ActorSnapshot]:
+    """Mirror of the PG whole-table folded snapshot: one immutable
+    ``ActorSnapshot`` per registered actor_config row, with SQL ``NULL``
+    represented as ``None`` and ``actor_tags`` materialised as a tuple so no
+    stored state is aliased."""
+    from taskq.actor_config import Unset
+
+    return {
+        actor: ActorSnapshot(
+            queue=cfg.queue,
+            max_pending=None if isinstance(cfg.max_pending, Unset) else cfg.max_pending,
+            default_priority=cfg.default_priority,
+            actor_tags=tuple(cfg.actor_tags) if cfg.actor_tags is not None else None,
+        )
+        for actor, cfg in self._actor_configs_meta.items()
+    }
 
 
 async def _queue_summary(

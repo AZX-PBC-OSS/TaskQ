@@ -53,6 +53,7 @@ import structlog
 from pydantic import BaseModel, TypeAdapter
 
 from taskq.actor import ActorRef
+from taskq.backend._protocol import ActorSnapshot
 from taskq.batch import EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
 from taskq.client import JobsClient, SubJobEnqueuer
@@ -204,7 +205,7 @@ async def test_strict_fails_open_on_snapshot_read_failure() -> None:
     backend = InMemoryBackend(clock=FakeClock(_NOW))
 
     class _Sick(InMemoryBackend):
-        async def get_actor_max_pending(self) -> dict[str, int | None]:
+        async def get_actor_snapshots(self) -> dict[str, ActorSnapshot]:
             raise RuntimeError("backend down")
 
     sick = _Sick.__new__(_Sick)
@@ -219,9 +220,9 @@ async def test_strict_fails_open_on_snapshot_read_failure() -> None:
 
 
 async def test_strict_fails_open_on_capability_less_backend() -> None:
-    """A backend without the optional ``get_actor_queues`` capability
-    carries no snapshot: strict stays off for it (the note's own staged
-    posture), the enqueue proceeds."""
+    """A capability-less v3 backend without ``get_actor_snapshots`` or
+    ``get_actor_queues`` carries no queue snapshot: strict stays off for it
+    (the note's own staged posture), the enqueue proceeds."""
     backend = InMemoryBackend(clock=FakeClock(_NOW))
 
     class _V3Only:
@@ -229,7 +230,7 @@ async def test_strict_fails_open_on_capability_less_backend() -> None:
             self._inner = inner
 
         def __getattr__(self, name: str) -> Any:
-            if name == "get_actor_queues":
+            if name in ("get_actor_queues", "get_actor_snapshots"):
                 raise AttributeError(name)
             return getattr(self._inner, name)
 
@@ -465,36 +466,26 @@ async def test_strict_check_costs_zero_store_reads_on_the_hot_path() -> None:
 
     await client.enqueue(ref, _Payload(), queue="email")  # cold: the one refresh
 
-    reads = {"max_pending": 0, "queues": 0}
-    inner_mp = backend.get_actor_max_pending
-    inner_q = backend.get_actor_queues
+    reads = {"snapshots": 0}
+    inner_snapshots = backend.get_actor_snapshots
 
-    async def counting_mp() -> dict[str, int | None]:
-        reads["max_pending"] += 1
-        return await inner_mp()
+    async def counting_snapshots() -> dict[str, ActorSnapshot]:
+        reads["snapshots"] += 1
+        return await inner_snapshots()
 
-    async def counting_q() -> dict[str, str]:
-        reads["queues"] += 1
-        return await inner_q()
-
-    backend.get_actor_max_pending = counting_mp  # type: ignore[method-assign]
-    backend.get_actor_queues = counting_q  # type: ignore[method-assign]
+    object.__setattr__(backend, "get_actor_snapshots", counting_snapshots)
 
     with pytest.raises(UnknownQueueError):
         await client.enqueue(ref, _Payload(), queue="emial")
-    assert reads == {"max_pending": 0, "queues": 0}, (
-        "a warm-cache strict REFUSAL must not touch the store"
-    )
+    assert reads == {"snapshots": 0}, "a warm-cache strict REFUSAL must not touch the store"
 
     handle = await client.enqueue(ref, _Payload(), queue="shard_9_dyn", allow_unregistered=True)
     assert handle.row.status == "pending"
-    assert reads == {"max_pending": 0, "queues": 0}, (
-        "the escape is a flag check, never a per-submit re-read"
-    )
+    assert reads == {"snapshots": 0}, "the escape is a flag check, never a per-submit re-read"
 
     served = await client.enqueue(ref, _Payload(), queue="email")
     assert served.row.status == "pending"
-    assert reads == {"max_pending": 0, "queues": 0}, (
+    assert reads == {"snapshots": 0}, (
         "a warm-cache SERVED call under strict must not touch the store"
     )
 
@@ -507,11 +498,11 @@ async def test_strict_fail_open_makes_no_retry_storm() -> None:
     failing-query storm on the hot path."""
     backend = InMemoryBackend(clock=FakeClock(_NOW))
 
-    attempts = {"mp": 0}
+    attempts = {"snapshots": 0}
 
     class _Sick(InMemoryBackend):
-        async def get_actor_max_pending(self) -> dict[str, int | None]:
-            attempts["mp"] += 1
+        async def get_actor_snapshots(self) -> dict[str, ActorSnapshot]:
+            attempts["snapshots"] += 1
             raise RuntimeError("backend down")
 
     sick = _Sick.__new__(_Sick)
@@ -522,7 +513,7 @@ async def test_strict_fail_open_makes_no_retry_storm() -> None:
     for _ in range(5):
         handle = await client.enqueue(ref, _Payload(), queue="ghost_queue")
         assert handle.row.status == "pending", "fail-open: every enqueue succeeds"
-    assert attempts["mp"] == 1, "one read attempt per TTL, not one per submit"
+    assert attempts["snapshots"] == 1, "one read attempt per TTL, not one per submit"
 
 
 async def test_batch_finalizer_refuses_unknown_queue_atomic() -> None:
@@ -848,10 +839,10 @@ async def test_partial_read_heals_via_the_next_refresh() -> None:
     sick = {"down": True}
 
     class _Flappy(InMemoryBackend):
-        async def get_actor_max_pending(self) -> dict[str, int | None]:
+        async def get_actor_snapshots(self) -> dict[str, ActorSnapshot]:
             if sick["down"]:
                 raise RuntimeError("migration in flight")
-            return await super().get_actor_max_pending()
+            return await super().get_actor_snapshots()
 
     flappy = _Flappy(clock=FakeClock(_NOW))
     ref = _make_ref()

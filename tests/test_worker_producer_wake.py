@@ -610,6 +610,58 @@ async def test_consumer_loop_stub_signals_slot_release_on_the_release_not_the_ta
     )
 
 
+async def test_consumer_loop_stub_carries_actor_defaults_into_the_job_context() -> None:
+    """The stub's production construction site gives ``ctx.jobs`` the
+    configured actor-defaults mode rather than silently using ``literal``."""
+    from taskq.worker.deps import WorkerDeps
+
+    deps = WorkerDeps(  # type: ignore[arg-type]  # Why: the stub path uses no pools, and its settings reads are limited to enqueue behaviour.
+        settings=SimpleNamespace(actor_defaults="stored"),
+        dispatcher_pool=object(),
+        heartbeat_pool=object(),
+        worker_pool=object(),
+        notify_conn=None,
+        leader_conn=None,
+    )
+    shutdown_event = asyncio.Event()
+    observed_actor_defaults: list[str] = []
+
+    class _StubBackend:
+        async def mark_succeeded(
+            self,
+            job_id: object,
+            worker_id: object,
+            result: object,
+            fallback_result_ttl: object = None,
+            *,
+            attempt: int | None = None,
+            claim_epoch: int | None = None,
+        ) -> bool:
+            entry = deps.active_jobs.get(cast(JobId, job_id))
+            assert entry is not None
+            observed_actor_defaults.append(entry.ctx.jobs.actor_defaults)
+            shutdown_event.set()
+            return True
+
+    job = make_job_row(status="pending")
+    local_queue: asyncio.Queue[JobRow] = asyncio.Queue(maxsize=1)
+    await local_queue.put(job)
+
+    await asyncio.wait_for(
+        consumer_loop_stub(
+            deps,
+            local_queue,
+            shutdown_event,
+            backend=cast(Backend, _StubBackend()),  # type: ignore[arg-type]  # Why: structural stand-in satisfying mark_succeeded.
+            worker_id=new_uuid(),
+            stub_work_timeout=0.01,
+        ),
+        timeout=2.0,
+    )
+
+    assert observed_actor_defaults == ["stored"]
+
+
 # ── Flow-path slot releases: every exit door signals the producer ──────
 
 

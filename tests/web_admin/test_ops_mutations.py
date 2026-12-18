@@ -395,6 +395,8 @@ def test_schedule_run_now_resolves_a_pre_migration_null_curve(
         retry_jitter=None,
         max_pending=None,
         result_ttl=None,
+        default_priority=None,
+        actor_tags=None,
     )
     conn = _ScriptedConnection(fetchrow_results=[schedule_row, actor_config_row])
     backend = StubBackend(job_row=_stub_job_row(new_uuid()))
@@ -513,6 +515,8 @@ def test_schedule_run_now_honors_configured_payload_factory_timeout(
             retry_jitter=None,
             max_pending=None,
             result_ttl=None,
+            default_priority=None,
+            actor_tags=None,
         )
         conn = _ScriptedConnection(fetchrow_results=[schedule_row, actor_config_row])
         backend = StubBackend(job_row=_stub_job_row(new_uuid()))
@@ -559,6 +563,8 @@ def test_schedule_run_now_honors_configured_payload_factory_timeout(
         retry_jitter=None,
         max_pending=None,
         result_ttl=None,
+        default_priority=None,
+        actor_tags=None,
     )
     roomy_backend = StubBackend(job_row=_stub_job_row(new_uuid()))
     roomy_client = _make_app(

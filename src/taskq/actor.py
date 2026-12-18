@@ -39,12 +39,16 @@ type parameter.
 Decoration-time validation is strict: the decorator validates annotations
 on payload, ctx, and DI parameters. Sync (``def``) and async (``async def``)
 handlers are both accepted.
+
+The decorator also accepts ``tags=[...]``: job tags validated with the same
+grammar as the enqueue path, deduplicated preserving first-occurrence order,
+and stored as an immutable :attr:`ActorRef.tags` tuple on the ref.
 """
 
 import asyncio
 import inspect
 import typing
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import timedelta
 from typing import (
     TYPE_CHECKING,
@@ -60,6 +64,7 @@ from typing import (
 import structlog
 from pydantic import BaseModel, TypeAdapter
 
+from taskq._tags import validate_and_dedup_tags
 from taskq.actor_config import (
     CAPACITY_OWNER_OPERATOR,
     UNSET,
@@ -214,6 +219,12 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
             999999999, and 0 archives terminal jobs on the next prune
             sweep.
 
+        tags: Validated, deduplicated, order-preserving job tags
+            declared for this actor, stored as an immutable tuple. Enqueue
+            paths use them as the actor's default tags, so producers do not
+            have to re-declare them on every enqueue. The grammar is shared
+            with job tags: word characters plus interior hyphens and colons.
+
     Both are stored as instance fields rather than class metadata so
     pyright can infer ``P`` and ``R`` from a constructor call without
     relying on phantom-type tricks.
@@ -259,6 +270,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         "retry_classifier",
         "singleton",
         "start_to_close",
+        "tags",
         "unique_for",
         "unique_states",
         "wants_ctx",
@@ -297,6 +309,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         on_cancel: OnCancel | None = None,
         on_cancel_timeout: float = 3.0,
         priority: int = 0,
+        tags: Sequence[str] | None = None,
     ) -> None:
         self.name = name
         # A malformed declared queue strands every job the actor ever
@@ -349,6 +362,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         self.on_cancel = on_cancel
         self.on_cancel_timeout = on_cancel_timeout
         self.priority = priority
+        self.tags: tuple[str, ...] = validate_and_dedup_tags(tags, what=f"actor {name!r} tags")
         # Single storage slot. Call shape varies by handler, the
         # dispatcher (or :meth:`__call__`) routes based on
         # :attr:`wants_ctx`, :attr:`dependencies`, and :attr:`is_sync`.
@@ -384,6 +398,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         on_cancel: OnCancel | KeepOption | None = KEEP,
         on_cancel_timeout: float | KeepOption = KEEP,
         priority: int | KeepOption = KEEP,
+        tags: Sequence[str] | KeepOption | None = KEEP,
     ) -> "ActorRef[P, R]":
         """Return a new :class:`ActorRef` with the given options overridden.
 
@@ -403,8 +418,10 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         :class:`RetryPolicy`, ``name`` re-derives ``fn.__qualname__``,
         ``metadata`` becomes ``{}``, ``rate_limits``/``reservations`` become
         ``[]``, and the TTLs, hooks, ``retry_classifier``, ``unique_for`` and
-        ``start_to_close`` clear. ``max_concurrent`` and ``max_pending`` are
-        tri-state: omitted (:data:`KEEP`) preserves
+        ``start_to_close`` clear. ``tags`` keeps the declaration on ``KEEP``,
+        clears to ``()`` on ``None``, ``()`` or ``[]``, and otherwise replaces
+        it after validating and deduplicating the sequence. ``max_concurrent``
+        and ``max_pending`` are tri-state: omitted (:data:`KEEP`) preserves
         :attr:`declared_max_concurrent` / :attr:`declared_max_pending`
         (including ``UNSET``), ``UNSET`` declares the option omitted, and
         ``None`` records an explicit clear (SQL ``NULL`` when the
@@ -479,6 +496,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
         effective_on_cancel = _keep_or(on_cancel, self.on_cancel)
         effective_on_cancel_timeout = _keep_or(on_cancel_timeout, self.on_cancel_timeout)
         effective_priority = _keep_or(priority, self.priority)
+        effective_tags: Sequence[str] | None = self.tags if isinstance(tags, KeepOption) else tags
 
         _validate_actor_options(
             what=f"ActorRef.with_options() on {self.name!r}",
@@ -552,6 +570,7 @@ class ActorRef[P: BaseModel, R: BaseModel | None]:
             on_cancel=effective_on_cancel,
             on_cancel_timeout=effective_on_cancel_timeout,
             priority=effective_priority,
+            tags=effective_tags,
         )
 
     @property
@@ -668,6 +687,7 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
     on_cancel: OnCancel | None = None,
     on_cancel_timeout: float = 3.0,
     priority: int = 0,
+    tags: Sequence[str] | None = None,
     isolate: bool = False,
 ) -> Callable[
     [Callable[Concatenate[P, ...], Awaitable[R]] | Callable[Concatenate[P, ...], R]],
@@ -700,6 +720,7 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
     on_cancel: OnCancel | None = None,
     on_cancel_timeout: float = 3.0,
     priority: int = 0,
+    tags: Sequence[str] | None = None,
     isolate: bool = False,
 ) -> ActorRef[P, R] | Callable[[ActorHandler[P, R]], ActorRef[P, R]]:
     """Register an async handler as a typed :class:`ActorRef`.
@@ -805,6 +826,13 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
             surprises at JSONB serialization time. Pass ``None`` to
             get an empty ``dict`` (the default).
 
+        tags: Job tags declared for this actor, validated with the job-tag
+            grammar and deduplicated preserving first-occurrence order, then
+            stored as an immutable tuple on :attr:`ActorRef.tags`. A bare
+            string is refused rather than iterated into single characters.
+            Enqueue paths use them as the actor's default tags, so producers
+            do not have to re-declare them on every enqueue.
+
         unique_states: The set of job statuses a ``unique_for`` window
             matches. Defaults to ``("pending", "scheduled", "running",
             "succeeded")``: the window means "at most one job for this
@@ -857,6 +885,7 @@ def actor[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInvalidTy
             on_cancel=on_cancel,
             on_cancel_timeout=on_cancel_timeout,
             priority=priority,
+            tags=tags,
             isolate=isolate,
         )
 
@@ -1028,6 +1057,7 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
     on_cancel: OnCancel | None = None,
     on_cancel_timeout: float = 3.0,
     priority: int = 0,
+    tags: Sequence[str] | None = None,
     isolate: bool = False,
 ) -> ActorRef[P, R]:  # pyright: ignore[reportInvalidTypeVarUse]  # Why: TypeVars P, R are intentional for variance-free generics; each appears once in the return type of _build_ref.
     """Introspect ``fn``'s annotations and construct an :class:`ActorRef`.
@@ -1230,4 +1260,5 @@ def _build_ref[P: BaseModel, R: BaseModel | None](  # pyright: ignore[reportInva
         on_cancel=on_cancel,
         on_cancel_timeout=on_cancel_timeout,
         priority=priority,
+        tags=tags,
     )

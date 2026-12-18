@@ -41,7 +41,10 @@ point where you can still fix it.
    read the new row layout unchanged, and new workers read the old rows
    unchanged. One exception: workflow executors must not overlap across the
    `ctx.substep` scope change. See [its cutover
-   rule](upgrading/breaking-changes.md).
+   rule](upgrading/breaking-changes.md). A booting worker also writes each
+   actor's declared `priority` and `tags` into `actor_config`; see [rolling out
+   stored actor defaults](#rolling-out-stored-actor-defaults) if producers will
+   read them.
 
 7. **Apply the `post` phase once, by hand, after the last worker is up:**
 
@@ -230,6 +233,46 @@ mechanisms handle it:
 [Deployment](deployment.md) shows how a readiness check treats
 sanctioned drift. The [migration notes](upgrading/migrations.md) list the
 per-version lock and rollout details.
+
+## Rolling out stored actor defaults
+
+Migration `01.00.58` adds two nullable `actor_config` columns,
+`default_priority` and `actor_tags`, so producers do not have to restate an
+actor's declared defaults. The `pre` phase adds both columns without a table
+rewrite (metadata-only on PostgreSQL 18) and validates one tags-array check;
+its lock profile is in the [migration notes](upgrading/migrations.md).
+
+On its own, the migration changes no enqueue behaviour. Both columns start
+`NULL`, and `NULL` means *unsynced*: client enqueues keep applying the
+`@actor(priority=..., tags=...)` declaration, which is also the default
+`TASKQ_ACTOR_DEFAULTS=literal` behaviour. To switch producers to the stored
+values:
+
+1. **Roll the workers first.** Each boot syncs the declarations into the rows.
+   The first boot over a `NULL` row is silent; a later code change that
+   rewrites a non-NULL value logs `actor-config-defaults-change` at WARNING.
+2. **Check the rows** with `taskq actor-config list` or `diff`. An unsynced
+   column renders `<unsynced>`, distinct from an authoritative `0` or `()`.
+3. **Set `TASKQ_ACTOR_DEFAULTS=stored` on producers**, one process at a time.
+   A stored `NULL` still falls back to the declaration, so a partially synced
+   table is safe while the fleet rolls. See [actor
+   defaults](jobs-clients.md#actor-defaults-priority-and-tags).
+
+Server-side fires do not consult that switch. The cron tick, its DST `allof`
+twins, and Admin run-now apply a non-NULL stored value unconditionally and fall
+back to the declaration when a column is `NULL` (or to `0` / `()` when the host
+has no declaration for the actor either). Once a worker has synced the row,
+those fires carry the stored priority and tags — including on a standalone Admin
+UI host that has no actor registry to project. This is why step 1 comes before
+any reliance on the new values.
+
+The two columns are code-owned: no CLI verb writes them, and a boot converges
+them from the declaration. To change a stored default, change the declaration
+and roll. To back out, set producers back to `literal`. Server-side fires ignore
+that switch, so for a durable backout also roll workers back to a release
+without the defaults sync and then clear the columns out of band. Clearing them
+while workers on this release remain in service is only temporary: a later boot
+re-syncs them.
 
 ## Detailed notes
 

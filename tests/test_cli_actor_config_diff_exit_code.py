@@ -125,6 +125,51 @@ def test_diff_exits_zero_when_stored_rows_match_code(monkeypatch: pytest.MonkeyP
     assert result.exit_code == 0
 
 
+@pytest.mark.parametrize("mode", ["literal", "stored"])
+def test_diff_exits_zero_on_actor_defaults_only_drift(
+    monkeypatch: pytest.MonkeyPatch, mode: str
+) -> None:
+    """A stored ``default_priority`` / ``actor_tags`` that differs from the
+    declaration is code-owned: worker startup converges both columns on every
+    boot (logging ``actor-config-defaults-change``), so it is reportable drift,
+    never gate-failing. A gate that fired on it would fail a rollout that
+    starts cleanly, and would keep failing until the next boot.
+    """
+    monkeypatch.setenv("TASKQ_ACTOR_DEFAULTS", mode)
+    defaults_drifted = ActorConfigRow(
+        actor="drift_actor",
+        max_concurrent=None,
+        max_pending=None,
+        queue="new_tier",
+        result_ttl=None,
+        metadata={},
+        updated_at="2026-01-01 00:00:00+00",
+        default_priority=3,
+        actor_tags=("billing",),
+    )
+    _patch_db(monkeypatch, [defaults_drifted])
+
+    result = runner.invoke(app, ["actor-config", "diff", "--actors", _REGISTRY_PATH])
+
+    out = plain_cli_output(result.output)
+    # The drift must be visibly reported with both client and fire effective
+    # scopes, and the mode header must match TASKQ_ACTOR_DEFAULTS.
+    assert (
+        f"actor_defaults={mode} (from TASKQ_ACTOR_DEFAULTS; client enqueues only; "
+        "server-side fires always prefer non-NULL stored)"
+    ) in out
+    assert "stored=3" in out
+    assert "stored=('billing',)" in out
+    expected_client = "client=3 (stored)" if mode == "stored" else "client=0 (literal)"
+    assert f"{expected_client} fire=3 (stored)" in out
+    expected_tags_client = (
+        "client=('billing',) (stored)" if mode == "stored" else "client=() (literal)"
+    )
+    assert f"{expected_tags_client} fire=('billing',) (stored)" in out
+    assert "MISMATCH" not in out
+    assert result.exit_code == 0
+
+
 def test_diff_exits_nonzero_when_registry_actor_has_no_stored_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

@@ -505,6 +505,15 @@ def test_backend_reexports_event_poll_validation_helpers() -> None:
         assert getattr(taskq.backend, name) is getattr(_protocol, name)
 
 
+def test_actor_snapshot_is_reexported_from_backend_protocol() -> None:
+    """Backend implementers and snapshot consumers share one carrier type."""
+    from taskq.backend import _protocol
+
+    assert "ActorSnapshot" in taskq.backend.__all__
+    assert taskq.backend.ActorSnapshot is _protocol.ActorSnapshot
+    assert dataclasses.is_dataclass(taskq.backend.ActorSnapshot)
+
+
 def test_operator_snooze_types_are_backend_exports_only() -> None:
     """The operator-snooze carriers are a BACKEND-implementer surface.
 
