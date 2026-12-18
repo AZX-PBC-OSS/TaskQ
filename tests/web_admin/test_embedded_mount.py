@@ -24,7 +24,7 @@ from __future__ import annotations
 import asyncio
 import re
 import time
-from collections.abc import AsyncGenerator, Sequence
+from collections.abc import AsyncGenerator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -40,13 +40,15 @@ pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
 
 import structlog.types
-from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
+from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from jinja2 import DictLoader, Environment
 from starlette.datastructures import State
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.routing import Host
 
 from taskq import TaskQ
 from taskq._fire_policy import ActorFirePolicy
@@ -58,6 +60,7 @@ from taskq.web._sse_limit import acquire_pool_listen_slot
 from taskq.web.admin import (
     AdminBundle,
     AdminPoolUnavailableError,
+    _auth_redirect,
     create_router,
     get_base_path,
     get_csrf_token,
@@ -2385,6 +2388,205 @@ def test_a_bundle_may_choose_its_workflow_surface_before_the_router_is_mounted()
     assert app.state.taskq_workflows_enabled is False
 
 
+@pytest.mark.parametrize("shape", ["nested-router", "mount", "host"])
+def test_a_mounted_router_is_found_through_nested_route_table_shapes(shape: str) -> None:
+    """The surface guard sees admin routers nested in routers, mounts, and hosts."""
+    pool = _StubPool()
+    original = create_router(pool, base_path="/admin", enable_workflows=True)
+    rebuilt = create_router(pool, base_path="/admin", enable_workflows=False)
+    app = FastAPI()
+    setup_admin_state(app, original)
+    if shape == "nested-router":
+        inner = APIRouter()
+        inner.include_router(original.router, prefix="/admin")
+        outer = APIRouter(prefix="/api")
+        outer.include_router(inner, prefix="/v1")
+        app.include_router(outer)
+    elif shape == "mount":
+        sub_app = FastAPI()
+        sub_app.include_router(original.router, prefix="/admin")
+        app.mount("/mounted", sub_app, name="mounted")
+    else:
+        host_app = FastAPI()
+        host_app.include_router(original.router, prefix="/admin")
+        app.router.routes.append(Host("example.org", app=host_app, name="tenant"))
+
+    with pytest.raises(ValueError, match=r"enable_workflows.*already-mounted router"):
+        setup_admin_state(app, rebuilt)
+
+
+def test_a_moved_base_path_under_a_nested_router_still_refuses_a_surface_change() -> None:
+    """A rebuilt bundle's new base path never names the router mounted elsewhere."""
+    pool = _StubPool()
+    original = create_router(pool, base_path="/admin", enable_workflows=True)
+    rebuilt = create_router(pool, base_path="/backoffice", enable_workflows=False)
+    app = FastAPI()
+    setup_admin_state(app, original)
+    inner = APIRouter()
+    inner.include_router(original.router, prefix="/admin")
+    outer = APIRouter(prefix="/api")
+    outer.include_router(inner, prefix="/v1")
+    app.include_router(outer)
+
+    with pytest.raises(ValueError, match=r"enable_workflows.*already-mounted router"):
+        setup_admin_state(app, rebuilt)
+
+
+def test_removing_the_included_admin_wrapper_allows_the_workflow_surface_to_flip() -> None:
+    """Only the live route table decides what is mounted, not earlier setup calls."""
+    pool = _StubPool()
+    app = FastAPI()
+    original = create_router(pool, base_path="/admin", enable_workflows=True)
+    setup_admin_state(app, original)
+    app.include_router(original.router, prefix="/admin")
+    app.routes.remove(app.routes[-1])
+
+    rebuilt = create_router(pool, base_path="/admin", enable_workflows=False)
+    setup_admin_state(app, rebuilt)
+
+    assert app.state.taskq_workflows_enabled is False
+
+
+def test_a_router_mounted_after_setup_is_seen_by_the_next_setup() -> None:
+    """The guard reads the live route table on every setup call."""
+    pool = _StubPool()
+    app = FastAPI()
+    original = create_router(pool, base_path="/admin", enable_workflows=True)
+    setup_admin_state(app, original)
+    app.include_router(original.router, prefix="/admin")
+    rebuilt = create_router(pool, base_path="/admin", enable_workflows=False)
+
+    with pytest.raises(ValueError, match=r"enable_workflows.*already-mounted router"):
+        setup_admin_state(app, rebuilt)
+
+
+def test_multiple_admin_routers_with_the_same_surface_are_accepted() -> None:
+    pool = _StubPool()
+    app = FastAPI()
+    for base_path in ("/admin", "/backoffice"):
+        bundle = create_router(pool, base_path=base_path, enable_workflows=True)
+        app.include_router(bundle.router, prefix=base_path)
+
+    rebuilt = create_router(pool, base_path="/admin", enable_workflows=True)
+    setup_admin_state(app, rebuilt)
+
+    assert app.state.taskq_workflows_enabled is True
+
+
+@pytest.mark.parametrize("rebuilt_enabled", [True, False])
+def test_multiple_admin_routers_reject_any_conflicting_surface(rebuilt_enabled: bool) -> None:
+    pool = _StubPool()
+    app = FastAPI()
+    enabled = create_router(pool, base_path="/admin", enable_workflows=True)
+    disabled = create_router(pool, base_path="/backoffice", enable_workflows=False)
+    app.include_router(enabled.router, prefix="/admin")
+    app.include_router(disabled.router, prefix="/backoffice")
+    rebuilt = create_router(pool, base_path="/admin", enable_workflows=rebuilt_enabled)
+
+    with pytest.raises(ValueError, match=r"enable_workflows.*already-mounted router"):
+        setup_admin_state(app, rebuilt)
+
+
+def test_the_workflow_surface_guard_is_scoped_to_each_app() -> None:
+    pool = _StubPool()
+    enabled_app = FastAPI()
+    disabled_app = FastAPI()
+    enabled_bundle = create_router(pool, base_path="/admin", enable_workflows=True)
+    disabled_bundle = create_router(pool, base_path="/admin", enable_workflows=False)
+    enabled_app.include_router(enabled_bundle.router, prefix="/admin")
+    disabled_app.include_router(disabled_bundle.router, prefix="/admin")
+
+    setup_admin_state(enabled_app, create_router(pool, base_path="/admin", enable_workflows=True))
+    setup_admin_state(disabled_app, create_router(pool, base_path="/admin", enable_workflows=False))
+
+    assert enabled_app.state.taskq_workflows_enabled is True
+    assert disabled_app.state.taskq_workflows_enabled is False
+
+
+def _compile_counting_router(compiled: list[str]) -> APIRouter:
+    """An included router whose APIRoute records every handler compilation."""
+
+    class _CountingRoute(APIRoute):
+        def get_route_handler(self) -> Callable[..., Any]:
+            compiled.append(self.name)
+            return super().get_route_handler()
+
+    async def sentinel_endpoint() -> dict[str, bool]:
+        return {"ok": True}
+
+    router = APIRouter(route_class=_CountingRoute)
+    router.add_api_route("/sentinel/ok", sentinel_endpoint, name="sentinel")
+    return router
+
+
+def test_setup_admin_state_does_not_compile_an_unrelated_included_host_router(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Admin setup reads route names without compiling included host routers;
+    a later sentinel request proves the compilation counter is not vacuous."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    compiled: list[str] = []
+
+    app = FastAPI()
+    app.include_router(_compile_counting_router(compiled))
+    baseline = len(compiled)
+
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/admin"
+    )
+    setup_admin_state(app, bundle)
+    assert len(compiled) == baseline, (
+        "setup_admin_state must not compile unrelated included host routers"
+    )
+
+    app.openapi()
+    response = TestClient(app).get("/sentinel/ok")
+    assert response.status_code == 200
+    assert len(compiled) > baseline, "the compilation counter must observe a real compilation"
+
+
+@pytest.mark.parametrize(
+    ("trigger_path", "expected_status"),
+    [("/host/missing", 404), ("/host/validate", 422)],
+    ids=["host-404", "host-422"],
+)
+def test_first_host_error_does_not_compile_an_unrelated_included_host_router(
+    trigger_path: str, expected_status: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Setup and the first host error classification never compile an
+    unrelated included host router mounted beside the admin."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    compiled: list[str] = []
+
+    sentinel_sub_app = FastAPI()
+    sentinel_sub_app.include_router(_compile_counting_router(compiled))
+    app = FastAPI()
+    app.mount("/unrelated", sentinel_sub_app)
+
+    @app.get("/host/validate", name="host_validate")
+    async def host_validate(required: int) -> dict[str, int]:
+        return {"required": required}
+
+    baseline = len(compiled)
+    bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        UnreachablePgPool(), base_path="/admin"
+    )
+    setup_admin_state(app, bundle)
+    assert len(compiled) == baseline, (
+        "setup_admin_state must not compile unrelated included host routers"
+    )
+
+    app.include_router(bundle.router, prefix="/admin")
+    assert len(compiled) == baseline
+
+    client = TestClient(app, raise_server_exceptions=False)
+    response = client.get(trigger_path, headers={"Accept": "text/html"})
+    assert response.status_code == expected_status
+    assert len(compiled) == baseline, (
+        "first host error classification must not compile unrelated host routers"
+    )
+
+
 class _RecordingMiddleware:
     """Pure ASGI middleware that records visited paths on the live instance."""
 
@@ -2588,32 +2790,42 @@ def test_mount_prefix_resolution_caches_lazily_and_invalidates_on_rebuild(
 ) -> None:
     """Mount prefix lookup resolves lazily after late ``include_router``,
     reuses the cached prefix across host and admin error classifications
-    without repeating ``app.url_path_for`` scans, and invalidates when a
-    rebuilt installation moves the mount."""
+    without repeating ``resolve_route_path`` scans, and invalidates when a
+    rebuilt installation moves the mount without compiling an unrelated
+    included host router."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    compiled: list[str] = []
+
+    sentinel_sub_app = FastAPI()
+    sentinel_sub_app.include_router(_compile_counting_router(compiled))
     app = FastAPI()
-    original_url_path_for = app.url_path_for
-    lookup_calls: list[str] = []
+    app.mount("/unrelated", sentinel_sub_app)
+    sentinel_baseline = len(compiled)
 
-    def counting_url_path_for(name: str, **path_params: Any) -> Any:
-        lookup_calls.append(name)
-        return original_url_path_for(name, **path_params)
+    resolve_calls: list[str] = []
+    original_resolve = _auth_redirect.resolve_route_path
 
-    monkeypatch.setattr(app, "url_path_for", counting_url_path_for)
+    def counting_resolve_route_path(app_arg: object, route_name: str) -> str | None:
+        resolve_calls.append(route_name)
+        return original_resolve(app_arg, route_name)
+
+    monkeypatch.setattr(_auth_redirect, "resolve_route_path", counting_resolve_route_path)
 
     first_bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
         UnreachablePgPool(), base_path="/admin"
     )
     setup_admin_state(app, first_bundle)
-    assert lookup_calls == [], (
+    assert resolve_calls == [], (
         "setup_admin_state must not scan routes eagerly before include_router"
     )
+    assert len(compiled) == sentinel_baseline
 
     client = TestClient(app, raise_server_exceptions=False)
     pre_include_miss = client.get("/host/before-include", headers={"Accept": "text/html"})
     assert pre_include_miss.status_code == 404
     assert "TaskQ Admin" not in pre_include_miss.text
-    assert len(lookup_calls) == 1
+    assert len(resolve_calls) == 1
+    assert len(compiled) == sentinel_baseline
 
     # Adding the router changes the route table, invalidating the cached miss.
     app.include_router(first_bundle.router, prefix="/admin")
@@ -2621,7 +2833,8 @@ def test_mount_prefix_resolution_caches_lazily_and_invalidates_on_rebuild(
     first_host_404 = client.get("/host/missing-1", headers={"Accept": "text/html"})
     assert first_host_404.status_code == 404
     assert "TaskQ Admin" not in first_host_404.text
-    assert len(lookup_calls) == 2
+    assert len(resolve_calls) == 2
+    assert len(compiled) == sentinel_baseline
 
     # Repeated host 404s and admin error renders reuse the cached prefix.
     for path in ("/host/missing-2", "/host/missing-3"):
@@ -2636,7 +2849,8 @@ def test_mount_prefix_resolution_caches_lazily_and_invalidates_on_rebuild(
     admin_machine = client.get("/admin/jobs/count")
     assert admin_machine.status_code == 503
     assert admin_machine.json() == {"detail": "postgres_unavailable"}
-    assert len(lookup_calls) == 2, "cached mount prefix must avoid repeated url_path_for scans"
+    assert len(resolve_calls) == 2, "cached mount prefix must avoid repeated route-table scans"
+    assert len(compiled) == sentinel_baseline
 
     # Rebuilding and moving the mount invalidates the cache on setup_admin_state.
     second_bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
@@ -2648,7 +2862,8 @@ def test_mount_prefix_resolution_caches_lazily_and_invalidates_on_rebuild(
     old_prefix_404 = client.get("/admin/no-such-page", headers={"Accept": "text/html"})
     assert old_prefix_404.status_code == 404
     assert "TaskQ Admin" not in old_prefix_404.text
-    assert len(lookup_calls) == 3
+    assert len(resolve_calls) == 3
+    assert len(compiled) == sentinel_baseline
 
     moved_page = client.get("/backoffice/queues", headers={"Accept": "text/html"})
     assert moved_page.status_code == 503
@@ -2657,7 +2872,8 @@ def test_mount_prefix_resolution_caches_lazily_and_invalidates_on_rebuild(
     moved_machine = client.get("/backoffice/jobs/count")
     assert moved_machine.status_code == 503
     assert moved_machine.json() == {"detail": "postgres_unavailable"}
-    assert len(lookup_calls) == 3, "moved mount prefix must be cached after first lookup"
+    assert len(resolve_calls) == 3, "moved mount prefix must be cached after first lookup"
+    assert len(compiled) == sentinel_baseline
 
 
 def test_a_new_bundle_moves_the_admin_mount_and_returns_the_old_prefix(
