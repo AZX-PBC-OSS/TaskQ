@@ -45,8 +45,8 @@ receipt = await ctx.record_decision(
 | `data` | Optional mapping or Pydantic model, JSON-encoded and redacted, capped at 8 KiB. An over-cap value carries the explicit `__truncated__` marker. |
 | `correlation_key` | Optional string, redacted and capped at 128 characters. Metadata only, not a deduplication key. |
 
-Invalid arguments raise `ValueError` or `TypeError` synchronously, before any
-write is attempted. The call returns a `DecisionReceipt`:
+Invalid arguments raise `ValueError` or `TypeError` when the call is awaited,
+before any write is attempted. The call returns a `DecisionReceipt`:
 
 | Field | Meaning |
 |---|---|
@@ -140,6 +140,10 @@ Methods:
 | `iter_step_inputs(run_id, target, *, batch_size=16)` | Async iterator of raw `ResolvedInput` values streamed in bounded batches. |
 | `list_decisions(run_id, *, target=None, cursor=None, limit=100)` | `DecisionPage` plus `decisions_possibly_pruned`. |
 | `cursor_for_run(summary)` | Opaque cursor anchored on one run summary. |
+
+Paged methods use forward-only live keyset pagination. A row committed behind
+an emitted cursor is outside that continuation and appears on a fresh traversal
+from `cursor=None`, not on a later page of the old traversal.
 
 `get_run` derives status and per-status step counts in PostgreSQL, so it does
 not stream the full node set into Python. Hold summaries and child flow links
@@ -351,8 +355,12 @@ When neither hook is configured, `auth_dependency` gates the collection.
 
 Related family links are also authorized with `authorize_run(..., "read")`.
 A denied parent or child flow link is withheld and `family_links_incomplete`
-is set to true. Run detail bounds child flow links and hold summaries at 100
-rows each in every authorization mode. Child flow truncation sets
+is set to true. Cache provenance receives the same treatment: the router
+checks `wf_cache_hit.run_id` and `cache.hit` decision data's `source_run_id`.
+A denied source id is withheld and `cache_provenance_incomplete` is set to
+true on the step or decision response, including `GET /jobs/{job_id}/decisions`.
+Run detail bounds child flow links and hold summaries at 100 rows each in
+every authorization mode. Child flow truncation sets
 `child_flow_ids_truncated` and `family_links_incomplete`; hold truncation sets
 `holds_truncated`. `derived_status` still reflects the complete node and hold
 facts.
@@ -401,14 +409,16 @@ without internal detail.
 
 ## Admin UI review surfaces
 
-The Admin UI is a thin presentation consumer over the same services:
+The Admin UI is a thin presentation consumer over the same services. In these
+paths, `{base_path}` is the router's configured mount prefix, which defaults to
+an empty string:
 
-- `GET /admin/workflows/{run_id}` renders the run graph, clickable node rows,
-  each node's link to its job page, a chronological step trace from
+- `GET {base_path}/workflows/{run_id}` renders the run graph, clickable node
+  rows, each node's link to its job page, a chronological step trace from
   `RunReviewer.get_trace`, routing/skip/exit metadata, and a node panel that
   loads resolved upstream parent inputs and recorded decisions from
   `RunReviewer.get_step_io_view` and `RunReviewer.list_decisions`.
-- `GET /admin/jobs/{job_id}` renders actor lineage (parent, root, direct
+- `GET {base_path}/jobs/{job_id}` renders actor lineage (parent, root, direct
   children, and truncation or incomplete indicators) from
   `JobInspector.get_job_tree` and `JobInspector.list_children`, plus recorded
   decisions from `JobInspector.list_decisions`.

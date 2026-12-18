@@ -21,7 +21,7 @@ from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.runs import create_router
 from tests._wf_fixtures import seed_flow
 from tests.web_runs._fixtures import asgi_client as _client
-from tests.web_runs._fixtures import seed_job
+from tests.web_runs._fixtures import seed_decision, seed_job
 
 pytestmark = [pytest.mark.fastapi, pytest.mark.integration]
 
@@ -168,6 +168,138 @@ async def test_denied_related_flow_id_does_not_leak_through_authorized_run_links
         item = next(entry for entry in items if entry["run_id"] == str(allowed))
         assert item["parent_flow_id"] is None
         assert item["family_links_incomplete"] is True
+
+
+@pytest.mark.integration
+async def test_denied_cache_source_run_id_does_not_leak_through_step_review(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    source_run, current_run, cached_node = (new_job_id() for _ in range(3))
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        source_run,
+        step_key="__flow__",
+        metadata={"flow_id": str(source_run), "workflow": "wf_cached"},
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        current_run,
+        step_key="__flow__",
+        metadata={"flow_id": str(current_run), "workflow": "wf_cached"},
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        cached_node,
+        step_key="cached",
+        metadata={
+            "flow_id": str(current_run),
+            "wf_cache_hit": {
+                "address": "cache-address",
+                "run_id": str(source_run),
+                "stored_at": "2026-01-01T00:00:00+00:00",
+            },
+        },
+    )
+    await seed_decision(
+        clean_pg_conn,
+        schema,
+        cached_node,
+        name="cache.hit",
+        outcome="hit",
+        origin="engine",
+        detail_extra={
+            "step_key": "cached",
+            "data": {
+                "step_key": "cached",
+                "address": "cache-address",
+                "source_run_id": str(source_run),
+                "stored_at": "2026-01-01T00:00:00+00:00",
+            },
+        },
+    )
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        return run_id != source_run
+
+    router = create_router(runs_pool, schema=schema, authorize_run=_authorize_run)
+    paths = (
+        f"/runs/{current_run}/steps",
+        f"/runs/{current_run}/steps/cached/io",
+        f"/runs/{current_run}/trace",
+        f"/runs/{current_run}/decisions",
+        f"/jobs/{cached_node}/decisions",
+    )
+    async with _client(router) as client:
+        responses = {path: await client.get(path) for path in paths}
+
+    for response in responses.values():
+        assert response.status_code == 200, response.text
+        assert response.headers["cache-control"] == "no-store"
+    leaks = [path for path, response in responses.items() if str(source_run) in response.text]
+    assert leaks == []
+    assert responses[paths[0]].json()["items"][0]["cache_provenance_incomplete"] is True
+    assert responses[paths[1]].json()["cache_provenance_incomplete"] is True
+    trace_decisions = [
+        item["decision"]
+        for item in responses[paths[2]].json()["items"]
+        if item["decision"] is not None
+    ]
+    assert [item["cache_provenance_incomplete"] for item in trace_decisions] == [True]
+    decision_items = responses[paths[3]].json()["items"]
+    assert [item["cache_provenance_incomplete"] for item in decision_items] == [True]
+    job_decision_items = responses[paths[4]].json()["items"]
+    assert [item["cache_provenance_incomplete"] for item in job_decision_items] == [True]
+
+    async def _allow_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, run_id, action)
+        return True
+
+    allowed_router = create_router(runs_pool, schema=schema, authorize_run=_allow_run)
+    async with _client(allowed_router) as client:
+        allowed_responses = {path: await client.get(path) for path in paths}
+    for response in allowed_responses.values():
+        assert response.status_code == 200, response.text
+        assert str(source_run) in response.text
+    assert allowed_responses[paths[0]].json()["items"][0]["cache_provenance_incomplete"] is False
+    assert allowed_responses[paths[1]].json()["cache_provenance_incomplete"] is False
+
+
+@pytest.mark.integration
+async def test_actor_decision_data_is_not_mistaken_for_cache_provenance(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    job_id, referenced_run = new_job_id(), new_job_id()
+    await seed_job(clean_pg_conn, schema, job_id)
+    await seed_decision(
+        clean_pg_conn,
+        schema,
+        job_id,
+        name="actor.link",
+        detail_extra={"data": {"source_run_id": str(referenced_run)}},
+    )
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        return run_id != referenced_run
+
+    router = create_router(runs_pool, schema=schema, authorize_run=_authorize_run)
+    async with _client(router) as client:
+        response = await client.get(f"/jobs/{job_id}/decisions")
+
+    assert response.status_code == 200, response.text
+    item = response.json()["items"][0]
+    assert item["data"] == {"source_run_id": str(referenced_run)}
+    assert item["cache_provenance_incomplete"] is False
 
 
 @pytest.mark.integration

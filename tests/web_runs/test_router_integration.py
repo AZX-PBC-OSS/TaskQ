@@ -29,6 +29,7 @@ from taskq.workflows import (
     StepContext,
     WorkflowApp,
     build,
+    cancel_workflow_run,
     map_source,
     route,
     sink,
@@ -168,6 +169,39 @@ def _assert_redacted_and_uncached(response: httpx.Response) -> None:
     assert response.headers["cache-control"] == "no-store"
     assert _CANARY_SECRET not in response.text
     assert _CUSTOM_TOKEN not in response.text
+
+
+@pytest.mark.integration
+async def test_run_detail_redacts_the_cancellation_reason(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    run_id = new_job_id()
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        run_id,
+        step_key="__flow__",
+        status="running",
+        metadata={"flow_id": str(run_id), "workflow": "wf_cancelled"},
+    )
+    await cancel_workflow_run(
+        runs_pool,
+        schema=schema,
+        flow_id=run_id,
+        reason=f"operator reason {_CANARY_SECRET}",
+    )
+    router = create_router(runs_pool, schema=schema)
+
+    async with _client(router) as client:
+        response = await client.get(f"/runs/{run_id}")
+
+    _assert_redacted_and_uncached(response)
+    error_message = response.json()["error_message"]
+    assert "operator reason" in error_message
+    assert "***" in error_message
 
 
 @pytest.mark.integration

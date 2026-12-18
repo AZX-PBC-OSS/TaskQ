@@ -39,6 +39,7 @@ from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from taskq._io_redact import redact_text
 from taskq._json_response import orjson_response_class
 from taskq._query import InvalidQueryError
 from taskq.backend._protocol import JobId, JobStatus
@@ -240,6 +241,7 @@ class StepSummaryResponse(_ResponseModel):
     wf_result_hash: dict[str, object] | None = None
     result_size_bytes: int | None = None
     has_result: bool = False
+    cache_provenance_incomplete: bool = False
 
 
 class UpstreamInputResponse(_ResponseModel):
@@ -285,6 +287,7 @@ class DecisionRecordResponse(_ResponseModel):
     attempt: int | None = None
     claim_epoch: int | None = None
     iteration: int | None = None
+    cache_provenance_incomplete: bool = False
 
 
 class DecisionPageResponse(_ResponseModel):
@@ -539,6 +542,24 @@ async def _authorized_flags(
             case _:
                 assert_never(outcome)
     return flags
+
+
+def _cache_source_run_id(value: object, field: str) -> UUID | None:
+    if not isinstance(value, Mapping):
+        return None
+    raw = cast("object", value.get(field))
+    if not isinstance(raw, str):
+        return None
+    try:
+        return UUID(raw)
+    except ValueError:
+        return None
+
+
+def _decision_cache_source_run_id(response: DecisionRecordResponse) -> UUID | None:
+    if response.origin != "engine" or response.name != "cache.hit":
+        return None
+    return _cache_source_run_id(response.data, "source_run_id")
 
 
 def _parse_target(step_key: str, map_index: int | None) -> StepTarget:
@@ -875,6 +896,55 @@ def create_router(
         flags = await _authorized_flags(checks, operation=operation)
         return dict(zip(unique_ids, flags, strict=True))
 
+    async def _cache_provenance_authorization(
+        request: Request, responses: Sequence[BaseModel]
+    ) -> dict[UUID, bool]:
+        source_ids: list[UUID] = []
+        for response in responses:
+            if isinstance(response, TraceEventResponse):
+                decision = response.decision
+                source_id = None if decision is None else _decision_cache_source_run_id(decision)
+            elif isinstance(response, StepSummaryResponse):
+                source_id = _cache_source_run_id(response.wf_cache_hit, "run_id")
+            elif isinstance(response, DecisionRecordResponse):
+                source_id = _decision_cache_source_run_id(response)
+            else:
+                source_id = None
+            if source_id is not None:
+                source_ids.append(source_id)
+        return await _related_run_authorization(request, source_ids, operation="cache_provenance")
+
+    def _withhold_denied_cache_provenance[T: BaseModel](
+        response: T, allowed: Mapping[UUID, bool]
+    ) -> T:
+        if isinstance(response, TraceEventResponse):
+            if response.decision is None:
+                return response
+            decision = _withhold_denied_cache_provenance(response.decision, allowed)
+            if decision is response.decision:
+                return response
+            return response.model_copy(update={"decision": decision})
+        if isinstance(response, StepSummaryResponse):
+            source_id = _cache_source_run_id(response.wf_cache_hit, "run_id")
+            if source_id is None or allowed.get(source_id, False):
+                return response
+            receipt = dict(response.wf_cache_hit or {})
+            receipt.pop("run_id", None)
+            return response.model_copy(
+                update={
+                    "wf_cache_hit": receipt,
+                    "cache_provenance_incomplete": True,
+                }
+            )
+        if isinstance(response, DecisionRecordResponse):
+            source_id = _decision_cache_source_run_id(response)
+            if source_id is None or allowed.get(source_id, False):
+                return response
+            data = dict(cast("Mapping[str, object]", response.data))
+            data.pop("source_run_id", None)
+            return response.model_copy(update={"data": data, "cache_provenance_incomplete": True})
+        return response
+
     async def _run_summary_responses(
         request: Request, items: Sequence[RunSummary]
     ) -> list[RunSummaryResponse]:
@@ -897,6 +967,10 @@ def create_router(
 
     async def _run_review_response(request: Request, run: RunReview) -> RunReviewResponse:
         response = RunReviewResponse.model_validate(run)
+        if response.error_message is not None:
+            response = response.model_copy(
+                update={"error_message": redact_text(response.error_message)}
+            )
         update: dict[str, Any] = {}
         if run.child_flow_ids_truncated:
             update["family_links_incomplete"] = True
@@ -1091,8 +1165,10 @@ def create_router(
             page = await reviews.list_steps(run_id, cursor=cursor, limit=limit)
         except InvalidQueryError as exc:
             raise _bad_request(exc) from exc
+        responses = [StepSummaryResponse.model_validate(item) for item in page.items]
+        allowed = await _cache_provenance_authorization(request, responses)
         return StepSummaryPageResponse(
-            items=[StepSummaryResponse.model_validate(item) for item in page.items],
+            items=[_withhold_denied_cache_provenance(item, allowed) for item in responses],
             next_cursor=page.next_cursor,
         )
 
@@ -1112,8 +1188,10 @@ def create_router(
             page = await reviews.get_trace(run_id, cursor=cursor, limit=limit)
         except InvalidQueryError as exc:
             raise _bad_request(exc) from exc
+        responses = [TraceEventResponse.model_validate(item) for item in page.items]
+        allowed = await _cache_provenance_authorization(request, responses)
         return TraceEventPageResponse(
-            items=[TraceEventResponse.model_validate(item) for item in page.items],
+            items=[_withhold_denied_cache_provenance(item, allowed) for item in responses],
             next_cursor=page.next_cursor,
         )
 
@@ -1135,7 +1213,9 @@ def create_router(
         view = await reviews.get_step_io_view(run_id, target)
         if view is None:
             raise HTTPException(status_code=404, detail="step not found")
-        return StepIOViewResponse.model_validate(view)
+        response = StepIOViewResponse.model_validate(view)
+        allowed = await _cache_provenance_authorization(request, [response])
+        return _withhold_denied_cache_provenance(response, allowed)
 
     @router.get("/runs/{run_id}/decisions", response_model=DecisionPageResponse)
     async def list_run_decisions(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
@@ -1156,8 +1236,10 @@ def create_router(
             page = await reviews.list_decisions(run_id, target=target, cursor=cursor, limit=limit)
         except InvalidQueryError as exc:
             raise _bad_request(exc) from exc
+        responses = [DecisionRecordResponse.model_validate(item) for item in page.items]
+        allowed = await _cache_provenance_authorization(request, responses)
         return DecisionPageResponse(
-            items=[DecisionRecordResponse.model_validate(item) for item in page.items],
+            items=[_withhold_denied_cache_provenance(item, allowed) for item in responses],
             next_cursor=page.next_cursor,
             decisions_possibly_pruned=page.decisions_possibly_pruned,
         )
@@ -1288,8 +1370,10 @@ def create_router(
             page = await inspector.list_decisions(job_id, cursor=cursor, limit=limit)
         except InvalidQueryError as exc:
             raise _bad_request(exc) from exc
+        responses = [DecisionRecordResponse.model_validate(item) for item in page.items]
+        allowed = await _cache_provenance_authorization(request, responses)
         return DecisionPageResponse(
-            items=[DecisionRecordResponse.model_validate(item) for item in page.items],
+            items=[_withhold_denied_cache_provenance(item, allowed) for item in responses],
             next_cursor=page.next_cursor,
             decisions_possibly_pruned=page.decisions_possibly_pruned,
         )
