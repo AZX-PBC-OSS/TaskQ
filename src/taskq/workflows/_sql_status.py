@@ -500,6 +500,10 @@ WORKFLOW_NODES_SQL = (
     """\
 SELECT j.id, j.step_key, j.map_index, j.status, j.deps_pending, j.parent_id,
        j.metadata->>'blocking_reason' AS blocking_reason,
+       j.metadata->'wf_route' AS wf_route,
+       j.metadata->'wf_skip' AS wf_skip,
+       j.metadata->'wf_exit' AS wf_exit,
+       j.metadata->'wf_loop_outcome' AS wf_loop_outcome,
        j.attempt, j.max_attempts,
        j.started_at,
        -- THE DEFERRAL FACES (the run page's "why is this step sitting

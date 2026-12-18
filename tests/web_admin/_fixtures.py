@@ -964,6 +964,7 @@ def _render_workflow_detail_html() -> str:
     nodes = [
         {
             "key": key,
+            "job_id": f"job-{key}",
             "status": "running",
             "hold": False,
             "join_wait": False,
@@ -1050,7 +1051,7 @@ def _render_workflow_detail_html() -> str:
 
 
 @cache
-def workflows_page_runtime_report() -> dict[str, Any]:
+def _workflows_page_runtime_report(*, disallow_codegen: bool) -> dict[str, Any]:
     """What ``workflows.js`` did against the rendered ``workflow_detail.html`` in jsdom.
 
     The harness runs the real static script against the real Jinja-rendered
@@ -1081,8 +1082,12 @@ def workflows_page_runtime_report() -> dict[str, Any]:
             "hostileKey": _WORKFLOWS_RUNTIME_HOSTILE_KEY,
         }
     )
+    command = [node]
+    if disallow_codegen:
+        command.append("--disallow-code-generation-from-strings")
+    command.append(str(_WORKFLOWS_PAGE_RUNTIME))
     result = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell; the harness path is this module's own constant.
-        [node, str(_WORKFLOWS_PAGE_RUNTIME)],
+        command,
         input=payload,
         capture_output=True,
         text=True,
@@ -1100,3 +1105,11 @@ def workflows_page_runtime_report() -> dict[str, Any]:
     # The JSON boundary narrows here; the facts dict is the harness's contract.
     assert isinstance(facts, dict), report
     return facts
+
+
+def workflows_page_runtime_report() -> dict[str, Any]:
+    return _workflows_page_runtime_report(disallow_codegen=False)
+
+
+def workflows_page_runtime_report_no_codegen() -> dict[str, Any]:
+    return _workflows_page_runtime_report(disallow_codegen=True)

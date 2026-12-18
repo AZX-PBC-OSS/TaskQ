@@ -6,6 +6,10 @@
 {% block title %}Job {{ job.id }} — TaskQ Admin{% endblock %}
 
 {% block content %}
+{% set lineage = lineage | default(none) %}
+{% set decisions = decisions | default([]) %}
+{% set decisions_possibly_pruned = decisions_possibly_pruned | default(false) %}
+{% set decisions_truncated = decisions_truncated | default(false) %}
 <div class="space-y-6">
     {# The disabled-actions banner: a deployment that cannot act must say
        so where the forms would have been, not silently render nothing.
@@ -178,6 +182,81 @@
             {% endif %}
         </dl>
     </div>
+
+    {# Actor lineage: parent, root, and direct children (JobInspector). #}
+    {% if lineage %}
+    <section data-job-lineage
+             data-job-lineage-complete="{{ 'true' if lineage.lineage_complete else 'false' }}"
+             data-job-lineage-truncated="{{ 'true' if lineage.truncated else 'false' }}"
+             {% if lineage.incomplete_reason %}data-job-lineage-incomplete="{{ lineage.incomplete_reason }}"{% endif %}>
+        <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-300 mb-3 uppercase tracking-wider">Lineage</h3>
+        <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4">
+            <dl class="grid grid-cols-1 sm:grid-cols-2 gap-x-4 gap-y-2 text-sm">
+                <div data-job-lineage-parent>
+                    <dt class="text-xs text-slate-500 dark:text-slate-400">Parent</dt>
+                    <dd>
+                        {% if lineage.parent %}
+                        <a href="{{ base_path }}/jobs/{{ lineage.parent.job_id }}" class="font-mono text-xs text-blue-600 dark:text-blue-400 hover:underline">{{ lineage.parent.job_id }}</a>
+                        <span class="text-xs text-slate-500 dark:text-slate-400">{{ lineage.parent.actor }} · {{ lineage.parent.status }}</span>
+                        {% elif lineage.parent_id and lineage.parent_is_workflow_connector %}
+                        <a href="{{ base_path }}/jobs/{{ lineage.parent_id }}" class="font-mono text-xs text-blue-600 dark:text-blue-400 hover:underline">{{ lineage.parent_id }}</a>
+                        <span class="text-xs text-slate-500 dark:text-slate-400">(workflow step)</span>
+                        {% elif lineage.parent_id %}
+                        <span class="font-mono text-xs">{{ lineage.parent_id }}</span>
+                        <span class="text-xs text-slate-500 dark:text-slate-400">(not in the live jobs table)</span>
+                        {% else %}-{% endif %}
+                    </dd>
+                </div>
+                <div data-job-lineage-root>
+                    <dt class="text-xs text-slate-500 dark:text-slate-400">Root</dt>
+                    <dd>
+                        <a href="{{ base_path }}/jobs/{{ lineage.root_job_id }}" class="font-mono text-xs text-blue-600 dark:text-blue-400 hover:underline">{{ lineage.root_job_id }}</a>
+                        {% if lineage.root %}
+                        <span class="text-xs text-slate-500 dark:text-slate-400">{{ lineage.root.actor }} · {{ lineage.root.status }}</span>
+                        {% endif %}
+                    </dd>
+                </div>
+                <div class="sm:col-span-2" data-job-lineage-children>
+                    <dt class="text-xs text-slate-500 dark:text-slate-400">Children</dt>
+                    <dd>
+                        {% if lineage.children %}
+                        <ul class="flex flex-wrap gap-2 mt-1">
+                            {% for child in lineage.children %}
+                            <li>
+                                <a href="{{ base_path }}/jobs/{{ child.job_id }}" class="font-mono text-xs text-blue-600 dark:text-blue-400 hover:underline">{{ child.job_id }}</a>
+                                <span class="text-xs text-slate-500 dark:text-slate-400">{{ child.actor }} · {{ child.status }}</span>
+                            </li>
+                            {% endfor %}
+                        </ul>
+                        {% if lineage.children_truncated %}
+                        <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">More child jobs exist; showing the first {{ lineage.children | length }}.</p>
+                        {% endif %}
+                        {% else %}
+                        <span class="text-xs text-slate-500 dark:text-slate-400">No child jobs.</span>
+                        {% endif %}
+                    </dd>
+                </div>
+            </dl>
+            {% if lineage.incomplete_reason_text %}
+            <div class="mt-3 rounded border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 p-2 text-xs text-amber-700 dark:text-amber-300" role="status" data-job-lineage-incomplete-message>{{ lineage.incomplete_reason_text }}</div>
+            {% endif %}
+        </div>
+    </section>
+    {% elif is_archived %}
+    <section data-job-lineage data-job-lineage-archived="true">
+        <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-300 mb-3 uppercase tracking-wider">Lineage</h3>
+        <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4 text-sm text-slate-500 dark:text-slate-400">
+            Lineage is not available for archived jobs; lineage reconstruction covers live jobs only.
+        </div>
+    </section>
+    {% elif workflow_cancel_required or workflow_retry_required %}
+    <section data-job-lineage>
+        <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-300 mb-3 uppercase tracking-wider">Lineage</h3>
+        <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg p-4 text-sm text-slate-500 dark:text-slate-400">
+            This job is an internal workflow step; actor lineage is tracked on the workflow run page.
+        </div>
+    </section>
+    {% endif %}
 
     {# Job State #}
     <section>
@@ -433,6 +512,63 @@
         </div>
         {% else %}
         <p class="text-sm text-slate-400">No attempts recorded.</p>
+        {% endif %}
+    </section>
+
+    {# Recorded Decisions (JobInspector.list_decisions) #}
+    <section data-job-decisions>
+        <h3 class="text-sm font-semibold text-slate-700 dark:text-slate-300 mb-3 uppercase tracking-wider">Decisions</h3>
+        {% if decisions_possibly_pruned %}
+        <div class="mb-2 rounded border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 p-2 text-xs text-amber-700 dark:text-amber-300" role="status">
+            Earlier decisions may have been pruned by event retention.
+        </div>
+        {% endif %}
+        {% if decisions %}
+        <div class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg overflow-hidden">
+            <div class="overflow-x-auto" role="region" aria-label="Recorded decisions" tabindex="0">
+                <table class="w-full text-sm">
+                    <thead>
+                        <tr class="bg-slate-50 dark:bg-slate-800 border-b border-slate-200 dark:border-slate-700">
+                            <th class="px-3 py-2 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase">When</th>
+                            <th class="px-3 py-2 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase">Origin</th>
+                            <th class="px-3 py-2 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase">Name</th>
+                            <th class="px-3 py-2 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase">Outcome</th>
+                            <th class="px-3 py-2 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase">Step</th>
+                            <th class="px-3 py-2 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase">Reason</th>
+                            <th class="px-3 py-2 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase">Alternatives</th>
+                            <th class="px-3 py-2 text-left text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase">Data</th>
+                        </tr>
+                    </thead>
+                    <tbody class="divide-y divide-slate-200 dark:divide-slate-800">
+                        {% for d in decisions %}
+                        <tr class="hover:bg-slate-50 dark:hover:bg-slate-800/50" data-job-decision="{{ d.name }}" data-job-decision-origin="{{ d.origin }}">
+                            <td class="px-3 py-2 text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap">{{ d.occurred_at }}</td>
+                            <td class="px-3 py-2 text-xs"><span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400 font-mono">{{ d.origin }}</span></td>
+                            <td class="px-3 py-2 text-xs font-mono">{{ d.name }}</td>
+                            <td class="px-3 py-2 text-xs">{{ d.outcome }}</td>
+                            <td class="px-3 py-2 text-xs font-mono">{% if d.step_key %}{{ d.step_key }}{% if d.map_index is not none %} #{{ d.map_index }}{% endif %}{% else %}-{% endif %}</td>
+                            <td class="px-3 py-2 text-xs">
+                                {{ d.reason or '-' }}
+                                {% if d.correlation_key %}<div class="text-slate-500 dark:text-slate-400">correlation: {{ d.correlation_key }}</div>{% endif %}
+                                {% if d.attempt is not none %}<div class="text-slate-500 dark:text-slate-400">attempt {{ d.attempt }}</div>{% endif %}
+                            </td>
+                            <td class="px-3 py-2 text-xs">{% if d.alternatives %}{{ d.alternatives | join(', ') }}{% else %}-{% endif %}</td>
+                            <td class="px-3 py-2 text-xs">{% if d.data_text %}<pre class="text-xs max-h-20 overflow-y-auto" tabindex="0">{{ d.data_text }}</pre>{% else %}-{% endif %}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% if decisions_truncated %}
+            <p class="px-3 py-2 text-xs text-slate-500 dark:text-slate-400">Showing the first {{ decisions | length }} decisions; more are recorded.</p>
+            {% endif %}
+        </div>
+        {% elif is_archived %}
+        <p class="text-sm text-slate-400">Decision history is not retained past archive: the archive move removes decision events with the job's event history.</p>
+        {% elif decisions_possibly_pruned %}
+        <p class="text-sm text-slate-400">No decisions remain in the retained event history.</p>
+        {% else %}
+        <p class="text-sm text-slate-400">No decisions recorded.</p>
         {% endif %}
     </section>
 

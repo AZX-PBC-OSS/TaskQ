@@ -79,6 +79,11 @@ function snapshotNode(key, status, errorClass) {
         map_children: 0,
         deferral_label: null,
         deadline_label: null,
+        blocking_reason: null,
+        wf_route: null,
+        wf_skip: null,
+        wf_exit: null,
+        wf_loop_outcome: null,
     };
 }
 
@@ -138,6 +143,7 @@ const PANEL_PAYLOADS = {
     },
     done: {
         key: "done",
+        job_id: "job-done",
         map_index: null,
         status: "succeeded",
         attempt: 1,
@@ -149,6 +155,75 @@ const PANEL_PAYLOADS = {
         error_message: null,
         parent: null,
         timeline: [],
+        wf_route: { chosen: [{ arm: "Ingest", target: "route.item:Ingest" }], skipped: [] },
+        wf_skip: null,
+        wf_exit: null,
+        blocking_reason: null,
+        upstream: [
+            {
+                parent_id: "p-1",
+                step_key: "src",
+                map_index: null,
+                status: "succeeded",
+                result_size_bytes: 12,
+                omitted_reason: null,
+                value: { note: "masked" },
+                truncated: false,
+                note: null,
+            },
+            {
+                parent_id: "p-2",
+                step_key: "failed-parent",
+                map_index: null,
+                status: "failed",
+                result_size_bytes: null,
+                omitted_reason: "not_succeeded",
+                value: null,
+                truncated: false,
+                note: null,
+            },
+            {
+                parent_id: "p-3",
+                step_key: "oversized-parent",
+                map_index: null,
+                status: "succeeded",
+                result_size_bytes: 900000,
+                omitted_reason: "budget_exceeded",
+                value: null,
+                truncated: false,
+                note: null,
+            },
+            {
+                parent_id: "p-4",
+                step_key: "later-parent",
+                map_index: null,
+                status: "succeeded",
+                result_size_bytes: 12,
+                omitted_reason: "parent_limit",
+                value: null,
+                truncated: false,
+                note: null,
+            },
+        ],
+        decisions: [
+            {
+                event_id: 1,
+                occurred_at: "2026-09-27T12:00:00Z",
+                origin: "actor",
+                name: "route.choice",
+                outcome: "approve",
+                reason: "the actor's reason",
+                alternatives: ["approve", "reject"],
+                correlation_key: null,
+                data: { note: "ok" },
+                step_key: "done",
+                map_index: null,
+                attempt: 1,
+                iteration: null,
+            },
+        ],
+        decisions_possibly_pruned: false,
+        decisions_truncated: true,
         io: io({
             result: { text: HOSTILE_SCRIPT, truncated: false, walk_note: WALK_NOTE },
         }),
@@ -222,6 +297,11 @@ function panelFacts(page) {
         hidden: page.panel.classList.contains("hidden"),
         errorHidden: page.panelError.classList.contains("hidden"),
         errorText: page.panelError.textContent,
+        scrollTabIndexes: Array.from(page.panelBody.querySelectorAll("pre")).map((pre) =>
+            pre.getAttribute("tabindex")
+        ),
+        jobHref: page.panelJobLink ? page.panelJobLink.getAttribute("href") : null,
+        jobHidden: page.panelJobLink ? page.panelJobLink.classList.contains("hidden") : null,
     };
 }
 
@@ -310,12 +390,15 @@ async function pageScenario() {
             panelBody: mustQuery(doc, '#wf-panel [data-panel="body"]'),
             panelError: mustQuery(doc, '#wf-panel [data-panel="error"]'),
             panelIo: mustQuery(doc, '#wf-panel [data-panel="io"]'),
+            panelJobLink: doc.querySelector('#wf-panel [data-panel="job-link"]'),
             rerunForm: mustQuery(doc, 'form[data-wf-form="rerun-run"]'),
             abandonForm: mustQuery(doc, 'form[data-wf-form="abandon"]'),
             resolveForm: mustQuery(doc, 'form[data-wf-form="resolve"]'),
             requests: [],
             confirms: [],
             eventSources: [],
+            deferredPanels: [],
+            deferPanels: false,
             confirmAnswer: true,
         };
 
@@ -362,7 +445,13 @@ async function pageScenario() {
             } else {
                 body = panelPayloadFor(request.url);
             }
-            return Promise.resolve({ ok: true, status: 200, json: () => Promise.resolve(body) });
+            const response = { ok: true, status: 200, json: () => Promise.resolve(body) };
+            if (page.deferPanels && request.url.includes("/nodes/")) {
+                return new Promise((resolve) => {
+                    page.deferredPanels.push({ url: request.url, resolve: () => resolve(response) });
+                });
+            }
+            return Promise.resolve(response);
         };
 
         domWindow.EventSource = EventSourceStub;
@@ -421,7 +510,10 @@ async function pageScenario() {
             map_done: 0,
             map_children: 0,
             nodes: [
-                snapshotNode("solo", "failed", "RuntimeError"),
+                Object.assign(snapshotNode("solo", "failed", "RuntimeError"), {
+                    blocking_reason: "join",
+                    wf_skip: { cause: "route" },
+                }),
                 snapshotNode(hostileKey, "failed", "KeyError"),
             ],
         });
@@ -440,6 +532,7 @@ async function pageScenario() {
             retryCsrf: fieldValue(liveForm, "csrf_token"),
             hostileErrorCell: mustQuery(hostileRow, "[data-wf-node-error]").textContent,
             hostileRetryAction: hostileForm.getAttribute("action"),
+            decisionCell: mustQuery(soloRow, "[data-wf-node-decisions]").textContent,
         };
         facts.liveFormConfirm = confirmGuard(page, liveForm);
 
@@ -483,6 +576,7 @@ async function pageScenario() {
             chipClass: mustQuery(soloRow, "[data-wf-node-chip]").className,
             chipText: mustQuery(soloRow, "[data-wf-node-chip]").textContent,
             graphClass: graphNodeFor("solo").getAttribute("class") || "",
+            decisionCellCleared: mustQuery(soloRow, "[data-wf-node-decisions]").textContent,
         };
         const soloActions = mustQuery(soloRow, "[data-wf-node-actions]");
         facts.frames.affordanceRemoved =
@@ -536,6 +630,92 @@ async function pageScenario() {
         await settleAll();
         facts.panel.clickUrls = requestsSince(page, before);
         facts.panel.pruned = panelFacts(page);
+
+        // ── the nodes table rows open the panel; interactive controls stay ──
+        before = page.requests.length;
+        mustQuery(soloRow, "td").dispatchEvent(
+            new domWindow.MouseEvent("click", { bubbles: true, cancelable: true })
+        );
+        await settleAll();
+        const rowClickUrls = requestsSince(page, before);
+
+        const doneRow = rowFor(doc, cssEscape, "done");
+        const doneOpen = mustQuery(doneRow, '[data-wf-node-open="done"]');
+        before = page.requests.length;
+        doneOpen.dispatchEvent(
+            new domWindow.MouseEvent("click", { bubbles: true, cancelable: true })
+        );
+        await settleAll();
+        const openerClickUrls = requestsSince(page, before);
+        before = page.requests.length;
+        doneOpen.dispatchEvent(
+            new domWindow.KeyboardEvent("keydown", {
+                key: "Enter",
+                bubbles: true,
+                cancelable: true,
+            })
+        );
+        await settleAll();
+        const openerKeyUrls = requestsSince(page, before);
+        before = page.requests.length;
+        doneOpen.dispatchEvent(
+            new domWindow.KeyboardEvent("keydown", {
+                key: " ",
+                bubbles: true,
+                cancelable: true,
+            })
+        );
+        await settleAll();
+        const openerSpaceUrls = requestsSince(page, before);
+
+        before = page.requests.length;
+        mustQuery(doneRow, "[data-wf-node-job-link]").dispatchEvent(
+            new domWindow.MouseEvent("click", { bubbles: true, cancelable: true })
+        );
+        await settleAll();
+        const jobLinkClickUrls = requestsSince(page, before);
+
+        before = page.requests.length;
+        const hostileRetryField = mustQuery(
+            hostileRow,
+            '[data-wf-form="rerun-node"] input[name="csrf_token"]'
+        );
+        hostileRetryField.dispatchEvent(
+            new domWindow.MouseEvent("click", { bubbles: true, cancelable: true })
+        );
+        await settleAll();
+        const interactiveClickUrls = requestsSince(page, before);
+        facts.nodesTable = {
+            rowClickUrls,
+            openerClickUrls,
+            openerKeyUrls,
+            openerSpaceUrls,
+            jobLinkClickUrls,
+            interactiveClickUrls,
+            donePanel: panelFacts(page),
+        };
+
+        // ── a slower earlier read must not replace the latest selection ──
+        page.deferPanels = true;
+        mustQuery(soloRow, "td").dispatchEvent(
+            new domWindow.MouseEvent("click", { bubbles: true, cancelable: true })
+        );
+        doneOpen.dispatchEvent(
+            new domWindow.MouseEvent("click", { bubbles: true, cancelable: true })
+        );
+        if (page.deferredPanels.length !== 2) {
+            throw new Error("expected two deferred panel reads");
+        }
+        page.deferredPanels[1].resolve();
+        await settleAll();
+        const latestPanelKey = page.panelKey.textContent;
+        page.deferredPanels[0].resolve();
+        await settleAll();
+        page.deferPanels = false;
+        facts.nodesTable.outOfOrderPanel = {
+            afterLatest: latestPanelKey,
+            afterStale: page.panelKey.textContent,
+        };
 
         // ── one confirm per rerun on the template's own rerun form ──────
         facts.pageFormConfirm = confirmGuard(page, page.rerunForm);

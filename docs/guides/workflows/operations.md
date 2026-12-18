@@ -283,9 +283,17 @@ What the page shows:
   module. A map collapses to one node with a `done/total` counter, so a
   10,000-item map still renders one node. Colors: green succeeded, blue
   running, red failed, amber held.
-- **The node panel.** Status, attempts, retry kind, trace id, the captured
-  error (display-capped, with the dropped count named), one upstream hop, and
-  the attempt ledger.
+- **The node panel.** Open it by clicking a node row or activating the
+  node key button. Status, attempts, retry kind, trace id, the captured error
+  (display-capped, with the dropped count named), one upstream hop, the
+  attempt ledger, routing/skip/exit metadata and blocking reason, resolved
+  upstream parent inputs keyed by parent step (with omitted reasons when a
+  parent did not succeed, expired, or exceeded the display budget), and the
+  node's recorded actor and engine decisions. Each node row also links to that
+  job's detail page.
+- **The step trace.** A chronological list of step lifecycle and decision
+  events from `RunReviewer.get_trace`, showing origin, outcome, reason, and
+  bounded decision data.
 - **The deferral line.** For a node sitting on a `Snooze` or `RetryAfter`: the
   signal, the next fire time, and the snooze count.
 - **A deferral badge in the runs list.** A run with a node sitting on a live

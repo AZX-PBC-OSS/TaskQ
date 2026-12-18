@@ -1,7 +1,7 @@
 """The admin surface's edges' pins — the hold surface's
 residues on the admin surface, each fixed and pinned:
 
-- the WALK BUDGET'S UNIT: ``_bounded_io_projection``'s size budget
+- the WALK BUDGET'S UNIT: the shared ``bounded_value_view`` size budget
   counts the SERVED size (keys + structure + values — the
   json-serialized length's honest proxy), not the string VALUES alone
   (a key-heavy doc's keys rode free: the served text ran ~46k for a
@@ -40,15 +40,15 @@ def test_the_walk_budget_counts_the_served_size_key_heavy_doc() -> None:
     bounds), under the panel's display cap (the truncation arm stays a
     backstop, not the first bound), and the note's number IS the
     accounting."""
-    from taskq.web.admin import _wf_actions
+    from taskq._io_redact import bounded_value_view
 
     doc = {f"key-{i:06d}": "v" for i in range(1_500)}
-    projected, note, stats = _wf_actions._bounded_io_projection(doc)
-    assert note is not None, "the key-heavy doc's trim is NAMED, never silent"
-    served = _json_dumps_str(_wf_actions._redact_io_doc(projected))
-    assert len(served) <= stats["chars"], (
+    view = bounded_value_view(doc)
+    assert view.note is not None, "the key-heavy doc's trim is NAMED, never silent"
+    served = _json_dumps_str(view.value)
+    assert len(served) <= view.chars_served, (
         f"THE UNIT LIE: the served text ran {len(served)} characters for a "
-        f"claimed {stats['chars']} — the budget must count the served size "
+        f"claimed {view.chars_served} — the budget must count the served size "
         "(keys, structure, and values), not the string values alone"
     )
     assert len(served) < 10_000, (
@@ -56,10 +56,10 @@ def test_the_walk_budget_counts_the_served_size_key_heavy_doc() -> None:
         f"({len(served)} served) — the budget no longer bounds the key-heavy "
         "shape first"
     )
-    assert str(stats["chars"]) in note, (
-        f"the note's number is the accounting's own: {note!r} vs {stats}"
+    assert str(view.chars_served) in view.note, (
+        f"the note's number is the accounting's own: {view.note!r} vs {view.chars_served}"
     )
-    assert "keys, structure" in note, f"the note states the served truth: {note!r}"
+    assert "keys, structure" in view.note, f"the note states the served truth: {view.note!r}"
 
 
 def test_the_prune_marker_never_overwrites_a_legit_entry() -> None:
@@ -69,25 +69,26 @@ def test_the_prune_marker_never_overwrites_a_legit_entry() -> None:
     collision law's own shape), never overwrites. Pre-fix red: the
     budget-out assignment replaced the legit entry with the marker's
     own text."""
-    from taskq.web.admin import _wf_actions
+    from taskq._io_redact import WALK_PRUNED_MARKER, bounded_value_view
 
     doc = {
-        _wf_actions._WALK_PRUNED_MARKER: "legit-entry",
+        WALK_PRUNED_MARKER: "legit-entry",
         **{f"k{i}": "x" for i in range(2_000)},
     }
-    projected, note, _stats = _wf_actions._bounded_io_projection(doc)
+    view = bounded_value_view(doc)
+    projected = view.value
     assert isinstance(projected, dict)
-    assert note is not None, "the 2,000-entry doc's trim is named"
+    assert view.note is not None, "the 2,000-entry doc's trim is named"
     values = list(projected.values())
     assert "legit-entry" in values, (
         f"THE OVERWRITE: the doc's own marker-keyed entry was replaced — "
-        f"{projected[_wf_actions._WALK_PRUNED_MARKER]!r}"
+        f"{projected[WALK_PRUNED_MARKER]!r}"
     )
-    assert projected[_wf_actions._WALK_PRUNED_MARKER] == "legit-entry"
+    assert projected[WALK_PRUNED_MARKER] == "legit-entry"
     # The walk's marker still rides, under its disambiguated key.
-    suffixed = [k for k in projected if str(k).startswith(_wf_actions._WALK_PRUNED_MARKER)]
+    suffixed = [k for k in projected if str(k).startswith(WALK_PRUNED_MARKER)]
     assert len(suffixed) == 2, suffixed
-    assert _wf_actions._WALK_PRUNED_MARKER + "[2]" in suffixed, suffixed
+    assert WALK_PRUNED_MARKER + "[2]" in suffixed, suffixed
 
 
 # ── the logout csrf's remedy (R3, the session door) ──────────────────────

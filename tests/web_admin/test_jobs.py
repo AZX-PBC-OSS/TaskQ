@@ -1464,12 +1464,25 @@ class _ArchivedJobConnection(StubConnection):
     assert the events table was actually read for the archived job."""
 
     def __init__(self, job_row: StubRecord, events: list[StubRecord]) -> None:
+        super().__init__(
+            scripts={
+                "set_config('statement_timeout'": "SELECT 1",
+                "set_config('plan_cache_mode'": "SELECT 1",
+            }
+        )
         self._job_row = job_row
         self._events = events
         self.fetched_queries: list[str] = []
 
     async def fetchrow(self, query: str, *args: object) -> StubRecord | None:
         self.fetched_queries.append(query)
+        if "AS pruned_through_id" in query:
+            return StubRecord(
+                pruned_through_id=0,
+                pruned_updated_at=None,
+                job_created_at=self._job_row["created_at"],
+                timescaledb_present=False,
+            )
         if "jobs_archive" in query:
             return self._job_row
         if ".jobs WHERE id = $1" in query:
@@ -1480,6 +1493,8 @@ class _ArchivedJobConnection(StubConnection):
         self.fetched_queries.append(query)
         if "job_attempts_archive" in query:
             return []
+        if "AND kind = $2" in query and len(args) > 1:
+            return [event for event in self._events if event.get("kind") == args[1]]
         if "job_events" in query:
             return self._events
         if "admin_audit" in query:
@@ -1632,6 +1647,45 @@ def test_archived_job_detail_renders_the_events_the_ledger_holds(
     )
 
 
+def test_job_detail_does_not_claim_pruned_decisions_never_existed(
+    monkeypatch: pytest.MonkeyPatch, stub_pool: _StubPool
+) -> None:
+    """An empty retained page does not prove that no decisions were recorded."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    bundle = create_router(stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    template = bundle.templates.get_template("job_detail.html")
+
+    html = template.render(
+        job=_detail_job_data(),
+        attempts=[],
+        events=[],
+        decisions=[],
+        decisions_possibly_pruned=True,
+    )
+    decisions = html.split("data-job-decisions", 1)[1].split("</section>", 1)[0]
+
+    assert "No decisions remain in the retained event history." in decisions
+    assert "No decisions recorded." not in decisions
+
+
+def test_archived_job_detail_names_the_removed_decision_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An empty archived decision log says archive removed it, not that none existed."""
+    conn = _ArchivedJobConnection(_archived_job_row(new_uuid()), [])
+    client = _archived_detail_client(monkeypatch, conn)
+
+    response = client.get(f"/jobs/{conn._job_row['id']}")  # pyright: ignore[reportAttributeAccessUsage]  # Why: test stub; the row was just assigned.
+
+    assert response.status_code == 200  # pyright: ignore[reportUnknownMemberType]
+    html = response.text  # pyright: ignore[reportUnknownAttributeType]
+    decisions = html.split("data-job-decisions", 1)[1].split("</section>", 1)[0]
+    assert "Decision history is not retained past archive" in decisions
+    assert "No decisions recorded." not in decisions
+    assert 'data-job-lineage-archived="true"' in html
+    assert "Lineage is not available for archived jobs" in html
+
+
 async def test_archived_job_detail_events_read_binds_the_path_job_id(
     clean_pg_conn: asyncpg.Connection,
     module_pg_pool: asyncpg.Pool,
@@ -1667,9 +1721,11 @@ async def test_archived_job_detail_events_read_binds_the_path_job_id(
     ) as client:
         resp = await client.get(f"/jobs/{jid}")
     assert resp.status_code == 200
-    events_queries = [q for q in recording.fetched_queries if "job_events" in q]
-    assert len(events_queries) == 1
-    assert "ORDER BY occurred_at" in events_queries[0]
+    event_log_queries = [
+        q for q in recording.fetched_queries if "SELECT * FROM" in q and "job_events" in q
+    ]
+    assert len(event_log_queries) == 1
+    assert "ORDER BY occurred_at" in event_log_queries[0]
 
 
 # ── error_class triage: exact filter, Error badge and count parity ───────
@@ -2895,3 +2951,185 @@ async def test_served_pages_link_each_worker_reference_to_the_worker_page(
     assert detail_html.count(worker_href) == 2, (
         "the job page must link the locking worker and the attempt's worker"
     )
+
+
+async def test_job_detail_renders_lineage_links_and_recorded_decisions(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The job detail page renders Parent / Root / Children lineage links
+    (JobInspector.get_job_tree + list_children), honors the mounted base_path,
+    and renders recorded decisions (JobInspector.list_decisions) escaped."""
+    schema = module_pg_schema.schema_name
+    prefix = "/taskq/admin"
+    root_id = new_uuid()
+    child_id = new_uuid()
+    grandchild_id = new_uuid()
+    sibling_id = new_uuid()
+    orphan_id = new_uuid()
+
+    async def insert_job(
+        job_id: uuid.UUID,
+        *,
+        parent_id: uuid.UUID | None = None,
+        metadata: dict[str, object] | None = None,
+    ) -> None:
+        await clean_pg_conn.execute(
+            f"""INSERT INTO "{schema}".jobs (
+                    id, actor, queue, payload, max_attempts, retry_kind, status,
+                    attempt, parent_id, metadata, created_at, finished_at)
+                VALUES ($1, 'sub_job', 'default', '{{}}'::jsonb, 3, 'transient',
+                    'succeeded', 1, $2, $3::jsonb, now() - interval '1 minute', now())""",
+            job_id,
+            parent_id,
+            json.dumps(metadata or {}),
+        )
+
+    await insert_job(root_id)
+    await insert_job(child_id, parent_id=root_id, metadata={"root_job_id": str(root_id)})
+    await insert_job(grandchild_id, parent_id=child_id, metadata={"root_job_id": str(root_id)})
+    await insert_job(sibling_id, parent_id=root_id, metadata={"root_job_id": str(root_id)})
+    missing_parent_id = new_uuid()
+    await insert_job(orphan_id, parent_id=missing_parent_id)
+
+    decision = {
+        "version": 1,
+        "origin": "actor",
+        "name": "route.choice",
+        "outcome": "approve",
+        "reason": '<script>alert("xss")</script> approve the child',
+        "alternatives": ["approve", "reject"],
+        "correlation_key": "corr-1",
+        "data": {"note": "<b>chosen</b>"},
+        "step_key": "child_step",
+        "map_index": None,
+        "attempt": 1,
+        "claim_epoch": 0,
+        "iteration": None,
+    }
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".job_events (job_id, kind, detail) '
+        "VALUES ($1, 'decision', $2::jsonb)",
+        child_id,
+        json.dumps(decision),
+    )
+
+    app = admin_app(module_pg_pool, schema, base_path=prefix)
+    child_html = await _get_page(app, f"{prefix}/jobs/{child_id}")
+    # Parent / Root / Children links honor the mounted base_path.
+    assert f'href="{prefix}/jobs/{root_id}"' in child_html
+    assert f'href="{prefix}/jobs/{grandchild_id}"' in child_html
+    assert 'data-job-lineage-complete="true"' in child_html
+    assert "data-job-lineage-parent" in child_html
+    assert "data-job-lineage-root" in child_html
+    assert "data-job-lineage-children" in child_html
+    # The recorded decision renders, with hostile markup escaped.
+    assert 'data-job-decision="route.choice"' in child_html
+    assert 'data-job-decision-origin="actor"' in child_html
+    decision_region = child_html.split('aria-label="Recorded decisions"', 1)[1].split(">", 1)[0]
+    assert 'tabindex="0"' in decision_region
+    assert "approve the child" in child_html
+    assert "&lt;script&gt;" in child_html
+    assert '<script>alert("xss")</script>' not in child_html
+    assert "&lt;b&gt;chosen" in child_html
+    assert "<b>chosen</b>" not in child_html
+
+    root_html = await _get_page(app, f"{prefix}/jobs/{root_id}")
+    assert f'href="{prefix}/jobs/{child_id}"' in root_html
+    assert f'href="{prefix}/jobs/{sibling_id}"' in root_html
+    assert "No decisions recorded." in root_html
+
+    orphan_html = await _get_page(app, f"{prefix}/jobs/{orphan_id}")
+    assert 'data-job-lineage-complete="false"' in orphan_html
+    assert 'data-job-lineage-incomplete="missing_parent"' in orphan_html
+    assert "Lineage incomplete" in orphan_html
+
+
+async def test_job_detail_links_a_live_workflow_parent_without_calling_it_missing(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """An actor below a workflow step keeps a truthful link to its live parent."""
+    schema = module_pg_schema.schema_name
+    prefix = "/taskq/admin"
+    root_id = new_uuid()
+    connector_id = new_uuid()
+    child_id = new_uuid()
+    flow_id = new_uuid()
+    await clean_pg_conn.execute(
+        f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, max_attempts, retry_kind, status,
+                attempt, parent_id, metadata, step_key, created_at, finished_at,
+                fairness_key)
+            VALUES
+                ($1, 'sub_job', 'default', '{{}}'::jsonb, 3, 'transient',
+                 'succeeded', 1, NULL, '{{}}'::jsonb, NULL, now(), now(), NULL),
+                ($2, 'wf', 'default', '{{}}'::jsonb, 3, 'transient',
+                 'succeeded', 1, $1, $4::jsonb, 'step_a', now(), now(), $6),
+                ($3, 'sub_job', 'default', '{{}}'::jsonb, 3, 'transient',
+                 'succeeded', 1, $2, $5::jsonb, NULL, now(), now(), NULL)""",
+        root_id,
+        connector_id,
+        child_id,
+        json.dumps({"flow_id": str(flow_id), "root_job_id": str(root_id)}),
+        json.dumps({"root_job_id": str(root_id)}),
+        str(flow_id),
+    )
+
+    app = admin_app(module_pg_pool, schema, base_path=prefix)
+    html = await _get_page(app, f"{prefix}/jobs/{child_id}")
+    parent = html.split("data-job-lineage-parent", 1)[1].split("</div>", 1)[0]
+
+    assert 'data-job-lineage-complete="true"' in html
+    assert f'href="{prefix}/jobs/{connector_id}"' in parent
+    assert "workflow step" in parent
+    assert "not in the live jobs table" not in parent
+
+
+async def test_job_detail_names_lineage_and_decision_page_truncation(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The page names tree, direct-child, and decision history bounds honestly."""
+    schema = module_pg_schema.schema_name
+    root_id = new_uuid()
+    await clean_pg_conn.execute(
+        f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, max_attempts, retry_kind, status,
+                attempt, created_at, finished_at)
+            VALUES ($1, 'sub_job', 'default', '{{}}'::jsonb, 3, 'transient',
+                'succeeded', 1, now(), now())""",
+        root_id,
+    )
+    await clean_pg_conn.execute(
+        f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, max_attempts, retry_kind, status,
+                attempt, parent_id, metadata, created_at, finished_at)
+            SELECT uuidv7(), 'sub_job', 'default', '{{}}'::jsonb, 3, 'transient',
+                'succeeded', 1, $1, jsonb_build_object('root_job_id', $2::text),
+                now(), now()
+            FROM generate_series(1, 201)""",
+        root_id,
+        str(root_id),
+    )
+    await clean_pg_conn.execute(
+        f"""INSERT INTO "{schema}".job_events (job_id, kind, detail)
+            SELECT $1, 'decision', jsonb_build_object(
+                'version', 1, 'origin', 'actor', 'name', 'route.choice',
+                'outcome', 'approve')
+            FROM generate_series(1, 101)""",
+        root_id,
+    )
+
+    app = admin_app(module_pg_pool, schema)
+    html = await _get_page(app, f"/jobs/{root_id}")
+
+    assert 'data-job-lineage-complete="false"' in html
+    assert 'data-job-lineage-truncated="true"' in html
+    assert 'data-job-lineage-incomplete="node_limit"' in html
+    assert "Lineage truncated at the node limit" in html
+    assert "More child jobs exist; showing the first 50." in html
+    assert "Showing the first 100 decisions; more are recorded." in html

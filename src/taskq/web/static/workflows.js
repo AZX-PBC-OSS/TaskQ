@@ -196,6 +196,18 @@
         errCell.classList.remove("text-red-600", "dark:text-red-400");
       }
     }
+    var decisionCell = row.querySelector('[data-wf-node-decisions]');
+    if (decisionCell) {
+      var decisionLines = [];
+      if (node.blocking_reason) decisionLines.push("blocking_reason: " + node.blocking_reason);
+      if (node.wf_route) decisionLines.push("wf_route: " + JSON.stringify(node.wf_route));
+      if (node.wf_skip) decisionLines.push("wf_skip: " + JSON.stringify(node.wf_skip));
+      if (node.wf_exit) decisionLines.push("wf_exit: " + JSON.stringify(node.wf_exit));
+      if (node.wf_loop_outcome) {
+        decisionLines.push("wf_loop_outcome: " + JSON.stringify(node.wf_loop_outcome));
+      }
+      decisionCell.textContent = decisionLines.length ? decisionLines.join(" ") : "-";
+    }
     // the node's chip cell (one query — the deferral line's and the deadline line's
     // shared anchor).
     var chipEl = row.querySelector('[data-wf-node-chip]');
@@ -312,13 +324,17 @@
   var panelLoading = panel ? panel.querySelector('[data-panel="loading"]') : null;
   var panelError = panel ? panel.querySelector('[data-panel="error"]') : null;
   var panelBody = panel ? panel.querySelector('[data-panel="body"]') : null;
+  var panelJobLink = panel ? panel.querySelector('[data-panel="job-link"]') : null;
+  var panelRequestSeq = 0;
 
   function openPanel(key, mapIndex) {
     if (!panel) return;
+    var requestSeq = ++panelRequestSeq;
     panel.classList.remove("hidden");
     panelLoading.classList.remove("hidden");
     panelError.classList.add("hidden");
     panelBody.classList.add("hidden");
+    if (panelJobLink) panelJobLink.classList.add("hidden");
     var ioHost = panel.querySelector('[data-panel="io"]');
     if (ioHost) ioHost.classList.add("hidden");
     var state = keyState(key);
@@ -341,10 +357,12 @@
         return r.json();
       })
       .then(function (data) {
+        if (requestSeq !== panelRequestSeq) return;
         window.__wfPanelLatencyMs = performance.now() - t0; // the latency band's probe
         renderPanel(data);
       })
       .catch(function (err) {
+        if (requestSeq !== panelRequestSeq) return;
         showPanelError("The panel's read failed: " + err.message + " — retry by clicking the node again.");
       });
   }
@@ -356,6 +374,11 @@
     // The key span lives in the panel's heading, outside panelBody.
     panel.querySelector('[data-panel="key"]').textContent =
       data.key + (data.map_index !== null && data.map_index !== undefined ? " #" + data.map_index : "");
+    if (panelJobLink && data.job_id) {
+      panelJobLink.href = BASE + "/jobs/" + encodeURIComponent(data.job_id);
+      panelJobLink.textContent = "job " + data.job_id.slice(0, 8);
+      panelJobLink.classList.remove("hidden");
+    }
     var lines = [
       "status: " + data.status,
       "attempt: " + data.attempt + "/" + data.max_attempts + (data.retry_kind ? " (" + data.retry_kind + ")" : ""),
@@ -363,6 +386,11 @@
       data.cache_hit ? "cache_hit: the body did NOT run — an earlier run's cached result was delivered (producing run " + (data.cache_hit.run_id || "?") + ")" : null,
       data.error_class ? "error: " + data.error_class + " — " + (data.error_message || "") : null,
       data.parent ? "upstream hop: " + data.parent.step_key + " (" + data.parent.status + ")" : null,
+      data.blocking_reason ? "blocking_reason: " + data.blocking_reason : null,
+      data.wf_route ? "wf_route: " + JSON.stringify(data.wf_route) : null,
+      data.wf_skip ? "wf_skip: " + JSON.stringify(data.wf_skip) : null,
+      data.wf_exit ? "wf_exit: " + JSON.stringify(data.wf_exit) : null,
+      data.wf_loop_outcome ? "wf_loop_outcome: " + JSON.stringify(data.wf_loop_outcome) : null,
       "created: " + (data.created_at || "—"),
       "started: " + (data.started_at || "—"),
       "finished: " + (data.finished_at || "—")
@@ -423,6 +451,89 @@
         div.textContent = line;
         panelBody.appendChild(div);
       });
+    }
+    renderUpstream(data.upstream);
+    renderDecisions(data.decisions, data.decisions_possibly_pruned, data.decisions_truncated);
+  }
+
+  function appendPanelBlock(title, bodyText) {
+    var heading = document.createElement("div");
+    heading.className = "font-semibold mt-2";
+    heading.textContent = title;
+    panelBody.appendChild(heading);
+    if (bodyText !== null && bodyText !== undefined) {
+      var pre = document.createElement("pre");
+      pre.className = "text-xs bg-slate-50 dark:bg-slate-800 p-2 rounded overflow-x-auto";
+      pre.tabIndex = 0;
+      pre.textContent = bodyText;
+      panelBody.appendChild(pre);
+    }
+  }
+
+  function omittedReasonText(reason, status) {
+    if (reason === "not_succeeded") return "parent status is " + (status || "unknown") + " (not succeeded)";
+    if (reason === "result_expired") return "the parent result is no longer stored (expired or pruned)";
+    if (reason === "budget_exceeded") return "the parent result exceeds the display budget";
+    if (reason === "parent_limit") return "beyond the parent display limit";
+    return String(reason || "omitted");
+  }
+
+  function renderUpstream(upstream) {
+    if (!upstream || !upstream.length) return;
+    appendPanelBlock("upstream parent inputs (" + upstream.length + ")", null);
+    upstream.forEach(function (parent) {
+      var label = "parent " + parent.step_key +
+        (parent.map_index !== null && parent.map_index !== undefined ? " #" + parent.map_index : "") +
+        " (" + parent.status + ")";
+      if (parent.omitted_reason) {
+        var omitted = document.createElement("div");
+        omitted.className = "text-xs text-amber-700 dark:text-amber-300";
+        omitted.setAttribute("data-wf-upstream-omitted", parent.omitted_reason);
+        omitted.textContent = label + " (omitted: " + omittedReasonText(parent.omitted_reason, parent.status) + ")";
+        panelBody.appendChild(omitted);
+        return;
+      }
+      var body = JSON.stringify(parent.value, null, 2);
+      if (parent.note) body += "\n" + parent.note;
+      appendPanelBlock(label, body);
+    });
+  }
+
+  function renderDecisions(decisions, possiblyPruned, truncated) {
+    if (possiblyPruned) {
+      var note = document.createElement("div");
+      note.className = "text-xs text-amber-700 dark:text-amber-300 mt-2";
+      note.setAttribute("data-panel-decisions-pruned", "1");
+      note.textContent = "Earlier decisions may have been pruned by event retention.";
+      panelBody.appendChild(note);
+    }
+    if (!decisions || !decisions.length) return;
+    appendPanelBlock("decisions (" + decisions.length + ")", null);
+    decisions.forEach(function (decision) {
+      var parts = [
+        (decision.occurred_at || "") + " " + (decision.origin || "") + " " +
+          decision.name + "=" + decision.outcome
+      ];
+      if (decision.reason) parts.push("reason: " + decision.reason);
+      if (decision.alternatives && decision.alternatives.length) {
+        parts.push("alternatives: " + decision.alternatives.join(", "));
+      }
+      if (decision.correlation_key) parts.push("correlation: " + decision.correlation_key);
+      if (decision.data !== null && decision.data !== undefined) {
+        parts.push("data: " + JSON.stringify(decision.data));
+      }
+      var row = document.createElement("div");
+      row.className = "font-mono text-xs whitespace-pre-wrap";
+      row.setAttribute("data-wf-decision", decision.name);
+      row.textContent = parts.join(" | ");
+      panelBody.appendChild(row);
+    });
+    if (truncated) {
+      var more = document.createElement("div");
+      more.className = "text-xs text-slate-500 dark:text-slate-400 mt-1";
+      more.setAttribute("data-panel-decisions-truncated", "1");
+      more.textContent = "More decisions are recorded; showing the first " + decisions.length + ".";
+      panelBody.appendChild(more);
     }
   }
 
@@ -509,6 +620,40 @@
     panel.querySelector('[data-panel="close"]').addEventListener("click", function () {
       panel.classList.add("hidden");
     });
+    // Nodes table rows open the same panel: the node key is a real button
+    // (semantic focus/activation), the row itself is a pointer convenience,
+    // and interactive controls inside the row keep their own behaviour.
+    var nodeTable = document.querySelector('[data-wf="node-table"]');
+    if (nodeTable) {
+      nodeTable.addEventListener("click", function (ev) {
+        var target = ev.target;
+        if (!target || !target.closest) return;
+        var opener = target.closest("[data-wf-node-open]");
+        if (opener) {
+          openPanel(opener.getAttribute("data-wf-node-open"));
+          return;
+        }
+        if (target.closest("a, button, input, select, textarea, label, form")) return;
+        var row = target.closest("[data-wf-node-row]");
+        if (row) openPanel(row.getAttribute("data-wf-node-row"));
+      });
+      nodeTable.addEventListener("keydown", function (ev) {
+        if (ev.key !== "Enter" && ev.key !== " ") return;
+        var target = ev.target;
+        if (!target || !target.closest) return;
+        var opener = target.closest("[data-wf-node-open]");
+        if (opener) {
+          ev.preventDefault();
+          openPanel(opener.getAttribute("data-wf-node-open"));
+          return;
+        }
+        var row = target.closest("[data-wf-node-row]");
+        if (row && target === row) {
+          ev.preventDefault();
+          openPanel(row.getAttribute("data-wf-node-row"));
+        }
+      });
+    }
   }
 
   // ── the Resolve form (the typed door's guarded POST: form-encoded —

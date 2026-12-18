@@ -211,10 +211,10 @@ def test_masked_key_collision_suffixes_stay_flat_when_an_ordinal_key_exists(
     """A literal ``***[2]`` key must not make the next collision compound its
     suffix: collision disambiguation always counts from the original masked
     key, preserving the documented ``***``, ``***[2]``, ``***[3]`` sequence."""
-    from taskq.web.admin._wf_actions import _redact_io_doc
+    from taskq._io_redact import redact_json_doc
     from taskq.workflows._capture import redact_hold_context
 
-    walk = redact_hold_context if surface == "hold" else _redact_io_doc
+    walk = redact_hold_context if surface == "hold" else redact_json_doc
     out = walk(
         {
             "sk-canary-one-123456": "first",
@@ -398,9 +398,9 @@ def test_hold_and_admin_io_compose_credentials_before_hold_tokens() -> None:
     import re
 
     import taskq.workflows._capture as capture
-    from taskq.web.admin._wf_actions import _redact_io_doc
+    from taskq._io_redact import redact_json_doc
 
-    for walk in (capture.redact_hold_context, _redact_io_doc):
+    for walk in (capture.redact_hold_context, redact_json_doc):
         for head in ("sk_live_", "pk_test_", "rk_live_"):
             raw = f"key={head}abcd1234abcd1234abcd1234 bare=rk.dot-canary-123456"
             out = walk({"value": raw})
@@ -422,7 +422,7 @@ def test_hold_and_admin_io_use_the_same_compiled_redactor_instance(
     identical rule would leave the Admin side untouched and fail this pin."""
     import taskq._io_redact as io_redact
     import taskq.workflows._capture as capture
-    from taskq.web.admin._wf_actions import _redact_io_doc
+    from taskq._io_redact import redact_json_doc
 
     class _SharedMarker:
         def scrub(self, text: str) -> str:
@@ -433,7 +433,7 @@ def test_hold_and_admin_io_use_the_same_compiled_redactor_instance(
     # Keys and values both: the hold-context walk and the Admin I/O walk are one
     # walker, so a replaced instance changes every string on both surfaces.
     assert capture.redact_hold_context({"value": "plain"}) == {"shared:value": "shared:plain"}
-    assert _redact_io_doc({"value": "plain"}) == {"shared:value": "shared:plain"}
+    assert redact_json_doc({"value": "plain"}) == {"shared:value": "shared:plain"}
 
 
 # ── engine.py: the NodeSpec guards ──────────────────────────────────────
