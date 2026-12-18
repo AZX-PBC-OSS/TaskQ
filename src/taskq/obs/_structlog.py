@@ -499,6 +499,12 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
 _ANOMALY_EVENTS: frozenset[str] = frozenset(
     {
         "job-failed",
+        # Decision-record persistence: a sink failure or the once-per-attempt
+        # 64-cap notice is an anomaly; a context with no sink wired says so once
+        # at debug so the no-op is discoverable.
+        "decision-persist-failed",
+        "decision-attempt-limit-exceeded",
+        "decision-dropped-no-sink",
         "heartbeat-tick-failure",
         "heartbeat-tick-unexpected-error",
         "heartbeat-post-tx-failure",

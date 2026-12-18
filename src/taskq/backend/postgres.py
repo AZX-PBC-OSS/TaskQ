@@ -121,6 +121,7 @@ from taskq.backend._pg_capabilities import (
 )
 from taskq.backend._protocol import (
     BACKEND_PROTOCOL_VERSION,
+    EVENT_KIND_DECISION,
     OPERATOR_SNOOZE_REFUSAL_VALUES,
     ActorSnapshot,
     AttemptRow,
@@ -176,7 +177,7 @@ from taskq.backend._reads import (
     _poll_reclaim_events,
     _queue_summary,
 )
-from taskq.backend._records import parse_rowcount
+from taskq.backend._records import jsonb_param, parse_rowcount
 from taskq.backend._schedules import (
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     ScheduleSql,
@@ -1719,6 +1720,32 @@ class PostgresBackend:
 
     async def get_events(self, job_id: JobId) -> list[EventRow]:
         return await _get_events(self._worker_pool, self._sql, job_id)
+
+    async def append_decision_event(self, job_id: JobId, envelope: dict[str, object]) -> int:
+        """Append one ``kind='decision'`` row to ``job_events``; return its id.
+
+        The internal :class:`taskq._decisions.DecisionSink` seam (deliberately
+        absent from the public ``Backend`` protocol): one short transaction on
+        the worker pool, with bounded checkout and a server-side statement
+        deadline so best-effort persistence cannot park the actor.
+        """
+        timeout_ms = int(self._deps.settings.event_writer_statement_timeout_ms)
+        async with _bounded_checkout(
+            self._worker_pool,
+            "append_decision_event",
+            acquire_timeout=self._deps.settings.dispatcher_command_timeout,
+        ) as conn:
+            async with conn.transaction():
+                await conn.execute(
+                    "SELECT set_config('statement_timeout', $1, true)", str(timeout_ms)
+                )
+                event_id = await conn.fetchval(
+                    self._sql.insert_event_returning_id,
+                    job_id,
+                    EVENT_KIND_DECISION,
+                    jsonb_param(envelope),
+                )
+        return int(event_id)
 
     async def poll_reclaim_events(
         self,

@@ -27,6 +27,7 @@ from opentelemetry import trace
 from opentelemetry.trace import SpanKind, StatusCode
 from pydantic import BaseModel
 
+from taskq._decisions import as_decision_sink
 from taskq._di.registry import ProviderRegistry
 from taskq._di.scope import Scope
 from taskq._di.scopes import (
@@ -826,6 +827,7 @@ async def dispatch_one_job(
                         span=consumer_span
                         if not isinstance(consumer_span, trace.NonRecordingSpan)
                         else None,
+                        _decision_sink=as_decision_sink(backend),
                     )
                     passthrough_kwargs: dict[str, object] = {
                         "payload": validated_payload,

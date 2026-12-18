@@ -123,6 +123,7 @@ __all__ = [
     "record_cron_skipped_slots",
     "record_dead_letter_classified",
     "record_deadline_exceeded_swept",
+    "record_decision_persist_failure",
     "record_dispatch_duration",
     "record_election_attempt",
     "record_error_reporter_failure",
@@ -5179,6 +5180,29 @@ _heartbeat_consecutive_failures_gauge = _module_observable_gauge(
     unit="1",
     callbacks=[_observe_heartbeat_consecutive_failures],
 )
+
+
+_decision_persist_failures = _module_counter(
+    "taskq.decision.persist_failures",
+    attr="_decision_persist_failures",
+    description=(
+        "Best-effort decision-record persistence failures, labeled by error_type "
+        "(exception class name). A failed decision write never fails the actor."
+    ),
+    unit="1",
+)
+
+
+def record_decision_persist_failure(error_type: str) -> None:
+    """Bump the decision.persist_failures counter.
+
+    Called when the decision sink raises while persisting a record. Bounded
+    cardinality: ``error_type`` is the exception class name, never the
+    exception message. Respects ``_otel_enabled``, no-op when False.
+    """
+    if not _otel_enabled:
+        return
+    _decision_persist_failures.add(1, {"error_type": error_type})
 
 
 _error_reporter_failures = _module_counter(

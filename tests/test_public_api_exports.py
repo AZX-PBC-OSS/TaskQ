@@ -13,6 +13,7 @@ import inspect
 import subprocess
 import sys
 import textwrap
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol, TypeVar, get_args, get_origin, get_overloads, get_type_hints
 from uuid import UUID
@@ -35,6 +36,7 @@ _NEW_EXPORTS = [
     "ActorQueueCoverageError",
     "ActorQueueResolutionUnavailableError",
     "Backend",
+    "BoundedValueView",
     "Clock",
     "CronDefinitionOwner",
     "CronScheduleOwner",
@@ -46,6 +48,8 @@ _NEW_EXPORTS = [
     "DeadLetterSourceStatus",
     "DeadLetterState",
     "DeadLetterSummary",
+    "DecisionRecord",
+    "DecisionReceipt",
     "DiscardBatchResult",
     "FakeClock",
     "JobPage",
@@ -53,6 +57,7 @@ _NEW_EXPORTS = [
     "JobStatus",
     "NotFinished",
     "OIDCSettings",
+    "Page",
     "PayloadFactoryCallable",
     "ProgressTreeTooLargeError",
     "QueueDepthSummary",
@@ -70,6 +75,7 @@ _NEW_EXPORTS = [
     "TERMINAL_STATUSES",
     "TaskQClient",
     "TaskQSettings",
+    "WalkBudget",
     "WorkerBootError",
     "WorkerBootPolicy",
     "WorkerFleetSummary",
@@ -460,6 +466,7 @@ _EVENTS_EXPORTS = [
     "DEFAULT_EVENT_POLL_LIMIT",
     "DEFAULT_EVENT_VISIBILITY_DELAY",
     "EVENT_KIND_CANCEL_REQUEST",
+    "EVENT_KIND_DECISION",
     "EVENT_KIND_HEARTBEAT_MISS",
     "EVENT_KIND_PROGRESS",
     "EVENT_KIND_STATE_CHANGE",
@@ -491,6 +498,60 @@ def test_events_reexports_the_packages_own_types() -> None:
     assert taskq.events.EventRow is taskq.EventRow
     assert taskq.events.EventRetentionGapError is taskq.EventRetentionGapError
     assert taskq.events.EventKind is taskq.backend.EventKind
+    assert taskq.events.EVENT_KIND_DECISION is taskq.backend.EVENT_KIND_DECISION
+
+
+def test_decision_and_redaction_carriers_resolve_to_their_defining_modules() -> None:
+    """The shared decision, pagination, and bounded-view carriers are one
+    object on the top-level package and in their defining neutral module, and
+    the value carriers are frozen slotted dataclasses."""
+    from taskq import _decisions, _io_redact
+
+    for name, defining in (
+        ("DecisionRecord", _decisions),
+        ("DecisionReceipt", _decisions),
+        ("Page", _decisions),
+        ("WalkBudget", _io_redact),
+        ("BoundedValueView", _io_redact),
+    ):
+        assert getattr(taskq, name) is getattr(defining, name), name
+        cls = getattr(taskq, name)
+        assert dataclasses.is_dataclass(cls), name
+        assert hasattr(cls, "__slots__"), name
+
+
+@pytest.mark.parametrize(
+    "instance",
+    [
+        pytest.param(
+            taskq.DecisionRecord(
+                job_id=UUID(int=0),
+                event_id=1,
+                occurred_at=datetime(2025, 1, 1, tzinfo=UTC),
+                origin="actor",
+                name="route",
+                outcome="primary",
+            ),
+            id="decision-record",
+        ),
+        pytest.param(taskq.DecisionReceipt(persisted=True), id="decision-receipt"),
+        pytest.param(taskq.Page[str](items=[]), id="page"),
+        pytest.param(taskq.WalkBudget(), id="walk-budget"),
+        pytest.param(taskq.BoundedValueView(value=None, truncated=False), id="bounded-view"),
+    ],
+)
+def test_decision_and_redaction_carriers_are_frozen(instance: object) -> None:
+    field = dataclasses.fields(instance)[0]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(instance, field.name, None)
+
+
+def test_page_generic_instantiates_with_items_and_cursor() -> None:
+    """``Page[T]`` carries a list of items plus an optional keyset cursor."""
+    page = taskq.Page[str](items=["a"], next_cursor="cursor-1")
+    assert page.items == ["a"]
+    assert page.next_cursor == "cursor-1"
+    assert taskq.Page[str](items=[]).next_cursor is None
 
 
 def test_backend_reexports_event_poll_validation_helpers() -> None:

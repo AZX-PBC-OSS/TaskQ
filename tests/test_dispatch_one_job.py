@@ -30,6 +30,7 @@ from opentelemetry import trace
 from pydantic import BaseModel, ConfigDict
 
 import taskq.obs as obs_mod
+from taskq import DecisionReceipt
 from taskq._di.registry import ProviderRegistry
 from taskq._di.scope import Scope
 from taskq._di.scopes import (
@@ -763,6 +764,72 @@ async def test_interim_ctx_not_actor_ctx() -> None:
         # actor's ctx log through the same bound logger, so a job's lines
         # carry one set of fields from one logger, bound once.
         assert actor_ctx.log is interim_ctx_ref.log
+
+
+async def test_interim_ctx_records_decisions_through_the_dispatch_backend() -> None:
+    """The interim context dispatch builds for actor-scope resolution carries
+    the backend's decision sink, with the claimed row's coordinates."""
+
+    class DecisionBackend(FakeBackend):
+        def __init__(self) -> None:
+            super().__init__()
+            self.decision_events: list[tuple[JobId, dict[str, object]]] = []
+
+        async def append_decision_event(self, job_id: JobId, envelope: dict[str, object]) -> int:
+            self.decision_events.append((job_id, envelope))
+            return len(self.decision_events)
+
+    interim_ctx_ref: JobContext[BaseModel] | None = None
+
+    async def my_actor(payload: _Payload, ctx: JobContext[_Payload]) -> dict[str, object]:
+        del ctx
+        return {"value": payload.value}
+
+    async with _ScopeStack() as scopes:
+        fake_backend = DecisionBackend()
+        fake_deps = _FakeWorkerDeps()
+        job = make_job_row(payload={"value": 42})
+        real_build_actor_scope = build_actor_scope
+
+        def capture_interim_ctx(**kwargs: Any) -> Any:
+            passthrough: dict[str, object] | None = kwargs.get("passthrough_kwargs")
+            if passthrough is not None and "ctx" in passthrough:
+                nonlocal interim_ctx_ref
+                interim_ctx_ref = passthrough["ctx"]  # type: ignore[assignment]  # Why: passthrough_kwargs is dict[str, object]; the value is a JobContext at runtime but pyright cannot narrow from object
+            return real_build_actor_scope(**kwargs)
+
+        with pytest.MonkeyPatch.context() as m:
+            m.setattr("taskq.worker.dispatch.build_actor_scope", capture_interim_ctx)
+            await dispatch_one_job(
+                backend=as_backend(fake_backend),
+                deps=_as_deps(fake_deps),
+                job=job,
+                worker_id=_WORKER_ID,
+                registry=scopes.registry,
+                process_scope=scopes.process_scope,
+                thread_scope=scopes.thread_scope,
+                loop_scope=scopes.loop_scope,
+                actor_ref=_make_actor_ref(my_actor),  # type: ignore[arg-type]  # Why: ActorRef[Any, Any] is not ActorRef[BaseModel, BaseModel | None]; pyright cannot widen the generic parameters, but the runtime contract is sound
+                actor_config=StubActorConfig(retry=RetryPolicy()),
+                clock=FakeClock(_NOW),
+                active_jobs=fake_deps.active_jobs,
+                enqueuer=SubJobEnqueuer(
+                    backend=as_backend(fake_backend), loop_scope_resolved=None, worker_pool=None
+                ),
+            )
+
+    assert interim_ctx_ref is not None
+    receipt: DecisionReceipt = await interim_ctx_ref.record_decision("di.setup", "resolved")
+    assert receipt.persisted is True
+    assert receipt.event_id == 1
+    assert len(fake_backend.decision_events) == 1
+    event_job_id, envelope = fake_backend.decision_events[0]
+    assert event_job_id == job.id
+    assert envelope["name"] == "di.setup"
+    assert envelope["outcome"] == "resolved"
+    assert envelope["origin"] == "actor"
+    assert envelope["attempt"] == job.attempt
+    assert envelope["claim_epoch"] == job.claim_epoch
 
 
 # ── Actor sees live ctx whose cancel_event can be signalled ────────────

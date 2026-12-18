@@ -25,6 +25,7 @@ from taskq.backend._pg_capabilities import (
 )
 from taskq.backend._sql import (
     CANCEL_ESCALATION_WAIT_SQL,
+    INSERT_EVENT_RETURNING_ID_SQL,
     INSERT_EVENT_SQL,
     POLL_CANCEL_FLAGS_SQL,
     WAKE_NOTIFY_SQL,
@@ -240,6 +241,7 @@ class SqlTemplates:
     # ── Shared INSERT templates ────────────────────────────────────
     insert_attempt_explicit: str
     insert_event: str
+    insert_event_returning_id: str
 
     # ── Owner check ────────────────────────────────────────────────
     select_owner: str
@@ -2048,6 +2050,7 @@ VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
 -- insert's comment).
 ON CONFLICT (job_id, attempt) DO NOTHING""",
             insert_event=INSERT_EVENT_SQL.format(schema=s),
+            insert_event_returning_id=INSERT_EVENT_RETURNING_ID_SQL.format(schema=s),
             # ── Owner check ────────────────────────────────────────────
             select_owner=f"""\
 SELECT locked_by_worker FROM "{s}".jobs WHERE id = $1""",

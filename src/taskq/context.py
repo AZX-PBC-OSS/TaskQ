@@ -12,7 +12,7 @@ import contextlib
 import inspect
 import math
 import threading
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from enum import IntEnum
 from typing import TYPE_CHECKING, Literal, cast
@@ -22,6 +22,13 @@ import structlog
 from opentelemetry.trace import Span
 from pydantic import BaseModel
 
+from taskq._decisions import (
+    DecisionAttemptState,
+    DecisionCoordinates,
+    DecisionReceipt,
+    DecisionSink,
+)
+from taskq._decisions import record_decision as _record_decision
 from taskq._json import (
     NUL_JSONB_ERROR,
     _encoded_has_nul,  # pyright: ignore[reportPrivateUsage]  # Why: the byte-level NUL scan runs on the bytes the size check already encoded - a second encode of the same dict to reach a public wrapper would pay the walk the embed exists to avoid.
@@ -333,11 +340,18 @@ class JobContext[P: BaseModel]:
     #: worker owns one (the credential reload swaps and closes
     #: ``WorkerDeps.redis_client`` while the body runs, so a client captured at
     #: dispatch time can be a closing one). ``None`` means the context has no
-    #: such owner: ``_redis_client`` is then the whole answer. Last field on
-    #: purpose: appending keeps every earlier field's positional slot.
+    #: such owner: ``_redis_client`` is then the whole answer. Later private
+    #: fields append after it, keeping every earlier field's positional slot.
     _redis_client_getter: Callable[[], redis_async.Redis | None] | None = field(
         default=None, repr=False, compare=False
     )
+    #: The durable decision sink wired by the worker (or in-memory backend);
+    #: ``None`` on an unwired test context, where valid decisions return a
+    #: ``DecisionReceipt(persisted=False, dropped_reason="no_sink")``.
+    _decision_sink: DecisionSink | None = None
+    #: Per-attempt actor decision counter and once-per-attempt notice latches.
+    #: Constructed per context (per attempt), never shared across worker slots.
+    _decision_state: DecisionAttemptState = field(default_factory=DecisionAttemptState)
 
     @property
     def cancellation_requested(self) -> bool:
@@ -540,6 +554,46 @@ class JobContext[P: BaseModel]:
         if was_open:
             object.__setattr__(self, "_tx_rollback_collision_window", False)
         return was_open
+
+    async def record_decision(
+        self,
+        name: str,
+        outcome: str,
+        *,
+        reason: str | None = None,
+        alternatives: Sequence[str] | None = None,
+        data: Mapping[str, object] | BaseModel | None = None,
+        correlation_key: str | None = None,
+    ) -> DecisionReceipt:
+        """Record one structured, redacted decision for this attempt.
+
+        Persists a version-1 envelope to ``job_events`` (``kind='decision'``)
+        when a decision sink is wired. Arguments are validated and bounded
+        before any persistence attempt, so malformed input raises
+        :class:`ValueError` / :class:`TypeError` immediately even on an
+        unwired context. At most 64 actor-emitted decisions are persisted per
+        attempt; later calls return
+        ``DecisionReceipt(persisted=False, dropped_reason="attempt_limit_exceeded")``.
+        Sink failures never fail the actor: they log a classified warning,
+        bump ``taskq.decision.persist_failures``, and return
+        ``DecisionReceipt(persisted=False, error_class=...)``.
+        """
+        return await _record_decision(
+            sink=self._decision_sink,
+            state=self._decision_state,
+            log=self.log,
+            coordinates=DecisionCoordinates(
+                job_id=JobId(self.job_id),
+                attempt=self.attempt,
+                claim_epoch=self.claim_epoch,
+            ),
+            name=name,
+            outcome=outcome,
+            reason=reason,
+            alternatives=alternatives,
+            data=data,
+            correlation_key=correlation_key,
+        )
 
     def check_cancelled(self) -> None:
         if self.cancel_event.is_set():

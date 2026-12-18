@@ -12,7 +12,7 @@ preserved without test-file changes.
 
 import asyncio
 import warnings
-from collections.abc import Awaitable, Callable, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Literal
@@ -22,6 +22,13 @@ import structlog
 from opentelemetry.trace import Span
 from pydantic import BaseModel
 
+from taskq._decisions import (
+    DecisionAttemptState,
+    DecisionCoordinates,
+    DecisionReceipt,
+    DecisionSink,
+)
+from taskq._decisions import record_decision as _record_decision
 from taskq._json import normalize_jsonb_value
 from taskq._reaper import reap_cancelled_child
 from taskq._tags import validate_and_dedup_tags
@@ -102,11 +109,13 @@ class _StubContext:
     uninstrumented, so actors reading ``ctx.span`` observe exactly what
     a production worker without a tracer hands them), and at the
     documented method surface: ``check_cancelled()``,
-    ``should_abort()``, ``await ctx.for_each(...)``, and
+    ``should_abort()``, ``await ctx.for_each(...)``,
     ``await ctx.progress(...)`` (recorded on
     ``progress_reports``, never published, the runner has no
-    Redis/Postgres wiring) behave as the production contract documents,
-    so actors using them are exercisable under the runner.
+    Redis/Postgres wiring), and ``await ctx.record_decision(...)``
+    (persisted through the runner backend's decision sink) behave as the
+    production contract documents, so actors using them are exercisable
+    under the runner.
 
     The sub-job and logging surfaces are wired for real, not stubbed:
     ``jobs`` is a production :class:`~taskq.client._enqueuer.SubJobEnqueuer`
@@ -119,8 +128,11 @@ class _StubContext:
     """
 
     __slots__ = (
+        "_decision_sink",
+        "_decision_state",
         "attempt",
         "cancel_event",
+        "claim_epoch",
         "job_id",
         "jobs",
         "log",
@@ -146,6 +158,8 @@ class _StubContext:
         root_job_id: JobId | None = None,
         jobs: "SubJobEnqueuer | None" = None,
         log: structlog.stdlib.BoundLogger | None = None,
+        claim_epoch: int = 0,
+        decision_sink: DecisionSink | None = None,
     ) -> None:
         self.job_id = job_id
         self.attempt = attempt
@@ -158,6 +172,9 @@ class _StubContext:
         self.span: Span | None = None
         self.jobs = jobs
         self.log = log
+        self.claim_epoch = claim_epoch
+        self._decision_sink = decision_sink
+        self._decision_state = DecisionAttemptState()
         # One record per progress() call, the harness half of the
         # documented progress contract: the report lands observably
         # (the stub or its test inspects this list), with `seq` strictly
@@ -227,6 +244,36 @@ class _StubContext:
                 "detail": detail,
                 "data": data,
             }
+        )
+
+    async def record_decision(
+        self,
+        name: str,
+        outcome: str,
+        *,
+        reason: str | None = None,
+        alternatives: Sequence[str] | None = None,
+        data: Mapping[str, object] | BaseModel | None = None,
+        correlation_key: str | None = None,
+    ) -> DecisionReceipt:
+        """Record one structured decision, delegating to the shared
+        production pipeline (:mod:`taskq._decisions`) against this runner's
+        backend sink."""
+        return await _record_decision(
+            sink=self._decision_sink,
+            state=self._decision_state,
+            log=self.log if self.log is not None else logger,
+            coordinates=DecisionCoordinates(
+                job_id=JobId(self.job_id),
+                attempt=self.attempt,
+                claim_epoch=self.claim_epoch,
+            ),
+            name=name,
+            outcome=outcome,
+            reason=reason,
+            alternatives=alternatives,
+            data=data,
+            correlation_key=correlation_key,
         )
 
 
@@ -372,6 +419,8 @@ def _build_run_actor(
             worker_id=ctx.worker_id,
             parent_id=job_row.parent_id,
             root_job_id=resolve_job_lineage(job_row).root_job_id,
+            claim_epoch=job_row.claim_epoch,
+            decision_sink=backend,
             jobs=sub_job_enqueuer,
             log=bind_job_context(
                 structlog.get_logger("taskq.testing.stub_context"),

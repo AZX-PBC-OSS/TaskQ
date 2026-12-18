@@ -39,6 +39,7 @@ import structlog
 from opentelemetry.trace import Span
 from pydantic import BaseModel
 
+from taskq._decisions import DecisionSink, as_decision_sink
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import JobId
 from taskq.client._enqueuer import JobLineage, SubJobEnqueuer, resolve_job_lineage
@@ -64,8 +65,8 @@ class JobContext[P: BaseModel](_ProductionJobContext[P]):
     Every actor-facing member of :class:`taskq.context.JobContext` is
     inherited unchanged (``cancellation_requested``, ``cancel_origin``,
     ``cancel_reason``, ``cancel_principal``, ``check_cancelled``,
-    ``should_abort``, ``for_each``, the cancel stamps); only
-    :meth:`progress` is overridden, to validate and record instead of
+    ``should_abort``, ``for_each``, ``record_decision``, the cancel stamps);
+    only :meth:`progress` is overridden, to validate and record instead of
     publish. ``deps`` and ``progress_reports`` are the two testing-only
     dataclass fields, while ``abort_requested`` and ``children_root_job_id``
     are harness-only convenience properties.
@@ -114,6 +115,7 @@ class JobContext[P: BaseModel](_ProductionJobContext[P]):
         cancel_origin: CancelOrigin = CancelOrigin.NONE,
         parent_id: JobId | None = None,
         root_job_id: JobId | None = None,
+        decision_sink: DecisionSink | None = None,
     ) -> None:
         _ProductionJobContext.__init__(
             self,
@@ -135,6 +137,7 @@ class JobContext[P: BaseModel](_ProductionJobContext[P]):
                 abort_requested if abort_requested is not None else threading.Event()
             ),
             _cancel_origin=cancel_origin,
+            _decision_sink=decision_sink,
         )
         object.__setattr__(self, "deps", deps)
         object.__setattr__(
@@ -339,4 +342,7 @@ def make_job_context[P: BaseModel](
         cancel_origin=cancel_origin,
         parent_id=resolved_parent_id,
         root_job_id=lineage.root_job_id,
+        decision_sink=(
+            as_decision_sink(resolved_backend) if resolved_backend is not None else None
+        ),
     )

@@ -22,6 +22,7 @@ __all__ = [
     "CANCEL_ESCALATION_WAIT_SQL",
     "CANCEL_RECORD_ALIASES",
     "CANCEL_RECORD_FIELDS",
+    "INSERT_EVENT_RETURNING_ID_SQL",
     "INSERT_EVENT_SQL",
     "POLL_CANCEL_FLAGS_SQL",
     "READ_CANCEL_RECORD_SQL",
@@ -71,6 +72,14 @@ INSERT_EVENT_SQL = """\
 INSERT INTO "{schema}".job_events
 (job_id, occurred_at, kind, detail)
 VALUES ($1, clock_timestamp(), $2, $3::jsonb)"""
+
+#: One appended event row returning the inserted id. Used by the decision sink
+#: so a persisted decision receipt can name its ledger row.
+INSERT_EVENT_RETURNING_ID_SQL = """\
+INSERT INTO "{schema}".job_events
+(job_id, occurred_at, kind, detail)
+VALUES ($1, clock_timestamp(), $2, $3::jsonb)
+RETURNING id"""
 
 # Batched event INSERT for writers whose rows carry DISTINCT per-row detail.
 #

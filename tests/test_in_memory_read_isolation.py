@@ -21,6 +21,7 @@ import pytest
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import (
+    EVENT_KIND_DECISION,
     BatchFilter,
     BatchRow,
     EnqueueArgs,
@@ -365,6 +366,39 @@ async def test_get_events_rows_do_not_alias_storage() -> None:
 
     reread = await backend.get_events(row.id)
     assert all("injected" not in e.detail for e in reread)
+
+
+async def test_append_decision_event_does_not_alias_storage() -> None:
+    """The decision write seam isolates in both directions: the caller's
+    envelope mapping is JSONB-materialized on write, and the event row read
+    back owns its detail tree."""
+    backend = _make_backend()
+    row = await backend.enqueue(_args())
+    inner: dict[str, object] = {"value": 1}
+    data: dict[str, object] = {"nested": inner}
+    envelope: dict[str, object] = {
+        "version": 1,
+        "origin": "actor",
+        "name": "choose_route",
+        "outcome": "primary",
+        "data": data,
+    }
+
+    event_id = await backend.append_decision_event(row.id, envelope)
+    assert isinstance(event_id, int)
+
+    envelope["name"] = "mutated"
+    inner["value"] = 999
+
+    events = await backend.get_events(row.id)
+    decision = next(e for e in events if e.kind == EVENT_KIND_DECISION)
+    assert decision.detail["name"] == "choose_route"
+    assert decision.detail["data"] == {"nested": {"value": 1}}
+
+    decision.detail["injected"] = True
+    reread = await backend.get_events(row.id)
+    decision_reread = next(e for e in reread if e.kind == EVENT_KIND_DECISION)
+    assert "injected" not in decision_reread.detail
 
 
 async def test_poll_reclaim_events_rows_do_not_alias_storage() -> None:

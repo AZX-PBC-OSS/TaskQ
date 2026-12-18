@@ -25,6 +25,7 @@ from taskq.backend._cursor import (
 from taskq.backend._protocol import (
     BACKEND_PROTOCOL_VERSION,
     EVENT_KIND_CANCEL_REQUEST,
+    EVENT_KIND_DECISION,
     EVENT_KIND_HEARTBEAT_MISS,
     EVENT_KIND_PROGRESS,
     EVENT_KIND_STATE_CHANGE,
@@ -97,6 +98,7 @@ __all__ = [  # pyright: ignore[reportUnsupportedDunderAll]  # Why: __getattr__ l
     "ACTIVE_STATUSES",
     "BACKEND_PROTOCOL_VERSION",
     "EVENT_KIND_CANCEL_REQUEST",
+    "EVENT_KIND_DECISION",
     "EVENT_KIND_HEARTBEAT_MISS",
     "EVENT_KIND_PROGRESS",
     "EVENT_KIND_STATE_CHANGE",

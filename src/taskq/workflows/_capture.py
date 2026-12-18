@@ -33,13 +33,14 @@ measured house shape).
 
 from __future__ import annotations
 
-import inspect
 from collections.abc import Callable
 from typing import Any, Final, cast
 
 import structlog
-from tors import CompiledRedactor, Rule, truncate_to_bytes, utf8_byte_len
+from tors import truncate_to_bytes, utf8_byte_len
 
+from taskq._io_redact import apply_redact_hook as _apply_redact_hook
+from taskq._io_redact import redact_json_doc
 from taskq.obs import get_logger
 
 # Why: private import -- ``mask_credentials`` (the vetted redact chain, tors
@@ -94,22 +95,6 @@ def _truncate_to_byte_cap(text: str, max_bytes: int) -> tuple[str, int | None]:
     if len(candidate) == len(text):
         return text, None
     return candidate, len(text) - len(candidate)
-
-
-def _apply_redact_hook(text: str, redact: Callable[[str], str]) -> str:
-    """Invoke *redact* and require a ``str`` return value.
-
-    A non-string return (``None``, an integer, or an unawaited coroutine) is
-    rejected with ``TypeError`` naming only the returned type, never the value.
-    Any unawaited coroutine is closed before raising so Python emits no
-    unawaited-coroutine warning.
-    """
-    result: object = cast("object", redact(text))
-    if not isinstance(result, str):
-        if inspect.iscoroutine(result):
-            result.close()
-        raise TypeError(f"redact hook must return str, got {type(result).__name__}")
-    return result
 
 
 def redact_capture(
@@ -235,107 +220,6 @@ def build_capture(
             if total <= max_bytes:
                 break
     return capture
-
-
-#: bearer/key-shaped VALUES the vetted chain's credential-family patterns
-#: deliberately do not model (the chain's own doctrine: broader name lists
-#: would redact non-credential parameters — but the hold context is the
-#: operator-facing surface where a canary key rode a field named ``account``).
-#: The pass keeps the same necessary-condition discipline: a bare token head
-#: (the nine ``sk``/``pk``/``rk`` ``-``/``_``/``.`` prefixes + the shape's
-#: length floor) is the anchor, left-bounded so alphanumeric-prefixed words
-#: (``desk-``, ``task_``, ``disk.``) cannot match, so ordinary context values
-#: (``approve``, ``d1``, ``100``) cannot match either. The chain's own
-#: ``sk_live_~<12-hex>`` correlation tokens survive: the ``~`` is outside
-#: ``token_dot``, so their tails never reach the length floor. Over-redaction
-#: is the safe failure for this surface: the body's step ledger replays the
-#: true args; the operator reads the masked one. One module-level
-#: ``CompiledRedactor`` (GIL-free Rust, zero-allocation identity return on
-#: clean text) shared with the Admin node-I/O display — a second instance
-#: could drift from the masks both surfaces are pinned to. No
-#: ``max_input_chars``: the callers already bound the document, and either
-#: overflow mode would break this path's contract (``"throw"`` raises inside a
-#: failure path, ``"redact"`` collapses a large legitimate capture to one
-#: mask).
-_HOLD_TOKEN_REDACTOR: Final[CompiledRedactor] = CompiledRedactor(
-    [
-        Rule.prefix(
-            "hold_token",
-            ("sk-", "sk_", "sk.", "pk-", "pk_", "pk.", "rk-", "rk_", "rk."),
-            min_tail=7,
-            tail_charset="token_dot",
-            left_boundary={"exclude": "alnum"},
-            replace="***",
-        )
-    ]
-)
-
-
-def _mask_hold_token(text: str) -> str:
-    """One string through the token-head pass (the chain's own mask
-    literal — ``***``). Clean text returns the identical object (the
-    compiled redactor's zero-allocation fast path)."""
-    return _HOLD_TOKEN_REDACTOR.scrub(text)
-
-
-def _mask_document_string(text: str) -> str:
-    """The document walk's one string mask: the chain, then the token-head
-    pass."""
-    return _mask_hold_token(mask_credentials(text))
-
-
-def redact_json_doc(
-    doc: object,
-    *,
-    redact: Callable[[str], str] | None = None,
-) -> object:
-    """Walk *doc*, masking every string value and string object key.
-
-    The ONE recursive walker for the redaction surfaces that read jsonb
-    documents: the hold row (:func:`redact_hold_context`, written by
-    ``register_hold`` and re-walked by ``HitlClient._context``) and the Admin
-    node-I/O panel. Two walkers is how their contracts drifted apart — the
-    hold write masked values only while the panel masked keys too — so both
-    delegate here. Dicts and list/tuple sequences recurse; tuples become the
-    lists their JSON encoding produces. Every other leaf (a scalar, a
-    non-string key) passes through unchanged.
-
-    The masked-key collision law: two keys that mask to the same ``***`` must
-    not overwrite each other (a dict keyed on the masked name keeps only the
-    last) — colliding masked keys are disambiguated ``***[2]``, ``***[3]``,
-    … until unique: every masked entry survives, no raw key byte rides, and
-    the ordinal keeps the count on the record. Non-string keys (not a JSON
-    object shape) are left as they are.
-
-    *redact* is the workflow author's hook and runs on string VALUES only,
-    after the built-in masks. Running it on keys would let a hook that formats
-    every string it sees rename the hold envelope's structural keys
-    (``reason``/``tool``/``args``) in persisted ``wf_signals.payload`` — the
-    document ``HitlClient._context`` reads ``payload.get("reason")`` from.
-    """
-
-    def _walk(value: object) -> object:
-        if isinstance(value, str):
-            masked = _mask_document_string(value)
-            return masked if redact is None else _apply_redact_hook(masked, redact)
-        if isinstance(value, dict):
-            # The cast is the jsonb boundary's declared contract (RFC 8259:
-            # the wire's object keys are strings) — the decode's shape.
-            walked: dict[object, object] = {}
-            for key, item in cast("dict[object, object]", value).items():
-                masked_key = _mask_document_string(key) if isinstance(key, str) else key
-                unique = masked_key
-                ordinal = 2
-                while unique in walked:
-                    unique = f"{masked_key}[{ordinal}]"
-                    ordinal += 1
-                walked[unique] = _walk(item)
-            return walked
-        if isinstance(value, list | tuple):
-            return [_walk(item) for item in cast("list[object] | tuple[object, ...]", value)]
-        return value
-
-    return _walk(doc)
 
 
 def redact_hold_context(

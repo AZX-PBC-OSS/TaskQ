@@ -81,6 +81,7 @@ __all__ = [
     "DEFAULT_UNIQUE_STATES",
     "DST_STRATEGIES",
     "EVENT_KIND_CANCEL_REQUEST",
+    "EVENT_KIND_DECISION",
     "EVENT_KIND_HEARTBEAT_MISS",
     "EVENT_KIND_PROGRESS",
     "EVENT_KIND_STATE_CHANGE",
@@ -1527,6 +1528,7 @@ current writer emits.
 # literal at its call site.
 EVENT_KIND_STATE_CHANGE: Final[EventKind] = "state_change"
 EVENT_KIND_CANCEL_REQUEST: Final[EventKind] = "cancel_request"
+EVENT_KIND_DECISION: Final[EventKind] = "decision"
 EVENT_KIND_HEARTBEAT_MISS: Final[EventKind] = "heartbeat_miss"
 EVENT_KIND_PROGRESS: Final[EventKind] = "progress"
 

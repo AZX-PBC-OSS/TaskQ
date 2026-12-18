@@ -40,6 +40,7 @@ import asyncpg
 import structlog
 from pydantic import BaseModel
 
+from taskq._decisions import as_decision_sink
 from taskq._di import ProviderRegistry
 from taskq._di.scopes import LoopScope, ProcessScope, ThreadScope
 from taskq._forkguard import take_parent_fork_event
@@ -2257,6 +2258,7 @@ async def _dispatch_flow_job(
         log=_consumer_log.bind(job_id=str(job.id), actor=job.actor, queue=job.queue),
         parent_id=job.parent_id,
         root_job_id=lineage.root_job_id,
+        _decision_sink=as_decision_sink(backend),
     )
 
     async def _run() -> "FlowExecution":
@@ -2565,6 +2567,7 @@ async def consumer_loop_stub(
                 payload=_StubPayload(),
                 parent_id=job.parent_id,
                 root_job_id=lineage.root_job_id,
+                _decision_sink=as_decision_sink(backend),
                 jobs=SubJobEnqueuer(
                     loop_scope_resolved=None,
                     worker_pool=None,
