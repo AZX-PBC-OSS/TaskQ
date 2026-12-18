@@ -475,12 +475,11 @@ async def test_demoted_leaders_lease_lapses_for_the_next_worker(
         await _await_election(leader_a)
         assert leader_a._deps.is_leader.is_set() is True  # pyright: ignore[reportPrivateUsage]  # Why: the deps the leader was constructed with.
 
-        # The demotion path: drop the leader conn (closing it releases the
-        # courtesy lock with the session), close the leader-owned dedicated
-        # conns. The row still names the demoted pod; with nothing renewing
-        # it, it lapses on its own expiry.
-        await leader_a._drop_leader_conn(reason="test_demote")  # pyright: ignore[reportPrivateUsage]  # Why: driving the demotion path directly is the point of the test.
-        await leader_a._close_leader_owned_conns()  # pyright: ignore[reportPrivateUsage]  # Why: see above.
+        # The demotion path: step down atomically (demoting and closing the
+        # leader conn and dedicated conns, releasing the courtesy lock with
+        # the session). The row still names the demoted pod; with nothing
+        # renewing it, it lapses on its own expiry.
+        await leader_a._step_down("test_demote")  # pyright: ignore[reportPrivateUsage]  # Why: driving the demotion path directly is the point of the test.
         assert leader_a._deps.is_leader.is_set() is False  # pyright: ignore[reportPrivateUsage]  # Why: see above.
 
         await _await_election(leader_b)

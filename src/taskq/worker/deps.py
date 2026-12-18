@@ -776,10 +776,12 @@ class WorkerDeps:
     """
     leader_reload_fn: LeaderReloadFn | None = None
     """In-place rotation hook the maintenance leader registers for its
-    factory-backed leader connections. ``None`` when no leader runtime is
-    running, so :func:`reload_credentials` keeps the standalone close-and-null
-    fallback. Last field on purpose: appending preserves every earlier
-    positional slot.
+    factory-backed leader connections. Registered for the leader runtime's
+    lifecycle (refusing rotation during teardown so a concurrent reload does
+    not fall back to closing ``leader_conn`` under resign) and ``None`` when
+    no leader runtime is active, so :func:`reload_credentials` keeps the
+    standalone close-and-null fallback. Last field on purpose: appending
+    preserves every earlier positional slot.
     """
 
     def lead(self, term: LeaderTerm) -> None:

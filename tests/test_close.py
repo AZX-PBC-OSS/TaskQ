@@ -235,6 +235,7 @@ async def test_close_conn_bounded_mid_run_timeout_logs_conn_close_family() -> No
     assert len(timeout_events) == 1, f"expected 1 mid-run timeout event, got {captured!r}"
     event = timeout_events[0]
     assert event.get("close_timeout") == 0.05
+    assert event.get("phase") == "close"
     assert event.get("label") == "x"
     teardown_events = [
         e for e in captured if str(e.get("event", "")).startswith("conn-teardown-close-")
@@ -264,6 +265,7 @@ async def test_close_conn_bounded_teardown_timeout_logs_teardown_family() -> Non
     assert len(timeout_events) == 1, f"expected 1 teardown timeout event, got {captured!r}"
     event = timeout_events[0]
     assert event.get("close_timeout") == 0.05
+    assert event.get("phase") == "close"
     assert event.get("label") == "x"
     mid_run_events = [e for e in captured if str(e.get("event", "")).startswith("conn-close-")]
     assert mid_run_events == [], f"mid-run family must not fire on teardown: {captured!r}"
@@ -462,6 +464,7 @@ async def test_close_conn_bounded_drain_family_logs_drain_events() -> None:
     assert len(timeout_events) == 1, f"expected 1 drain timeout event, got {captured!r}"
     event = timeout_events[0]
     assert event.get("drain_timeout") == 0.05
+    assert event.get("phase") == "close"
     assert event.get("label") == "x"
     other = [
         e

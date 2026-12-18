@@ -2699,12 +2699,6 @@ async def test_election_probe_unexpected_continues_not_falls_through(
         deps, new_uuid(), cast(Backend, SimpleNamespace()), clock=SystemClock()
     )
 
-    async def _noop(*a: object, **k: object) -> None:
-        pass
-
-    leader._close_leader_owned_conns = _noop  # type: ignore[assignment]
-    leader._drop_leader_conn = _noop  # type: ignore[assignment]
-
     shutdown = asyncio.Event()
     task = asyncio.create_task(leader._election_loop(shutdown))
     try:

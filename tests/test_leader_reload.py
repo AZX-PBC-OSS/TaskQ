@@ -444,7 +444,7 @@ async def test_restore_courtesy_lock_rechecks_state_after_waiting_for_io_lock() 
     assert current_leader.fetchval_calls == []
 
 
-async def test_drop_leader_conn_rejects_stale_expected_conn_under_lock(
+async def test_step_down_rejects_stale_expected_conn_under_lock(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     schedule = ReloadSchedule(cap_by_lease=True)
@@ -460,21 +460,24 @@ async def test_drop_leader_conn_rejects_stale_expected_conn_under_lock(
     deps.leader_conn_factory = factory
     deps.leader_conn = None
     await leader._open_leader_conn()  # pyright: ignore[reportPrivateUsage]
+    deps.lead(_matrix_term())
     assert deps.leader_conn is live_leader
     assert schedule.interval == 60.0
 
-    await leader._drop_leader_conn(  # pyright: ignore[reportPrivateUsage]
-        reason="stale_attempt",
+    await leader._step_down(  # pyright: ignore[reportPrivateUsage]
+        "stale_attempt",
         expected_conn=stale_leader,  # type: ignore[arg-type]  # Why: FakeConn stands in for asyncpg.Connection.
     )
+    assert deps.is_leader.is_set()
     assert deps.leader_conn is live_leader
     assert not live_leader.is_closed()
     assert schedule.interval == 60.0
 
-    await leader._drop_leader_conn(  # pyright: ignore[reportPrivateUsage]
-        reason="current_attempt",
+    await leader._step_down(  # pyright: ignore[reportPrivateUsage]
+        "current_attempt",
         expected_conn=live_leader,  # type: ignore[arg-type]
     )
+    assert not deps.is_leader.is_set()
     assert deps.leader_conn is None
     assert live_leader.is_closed()
     assert schedule.interval is None
@@ -1852,6 +1855,295 @@ async def test_loop_exception_classification_matrix(
             assert not conn.is_closed()
         if error_case in {"transient", "internal_client_error"}:
             assert not any(e.get("event") in _MATRIX_RECOVERY_EVENTS for e in logs), logs
+
+
+class _AssumeProbeErrorConn(FakeConn):
+    """Leader connection double that raises on the courtesy advisory-lock probe."""
+
+    def __init__(
+        self,
+        *,
+        error: BaseException,
+        on_probe: Callable[[], None] | None = None,
+    ) -> None:
+        super().__init__(fetchval_result=True)
+        self._error = error
+        self._on_probe = on_probe
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        if "pg_try_advisory_lock" in sql:
+            self.fetchval_calls.append((sql, args))
+            if self._on_probe is not None:
+                self._on_probe()
+            raise self._error
+        return await super().fetchval(sql, *args)
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "initial_probe_live",
+        "initial_probe_stale",
+        "replacement_probe_live",
+        "replacement_probe_stale",
+    ],
+)
+async def test_assume_internal_client_error_after_same_generation_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+    scenario: Literal[
+        "initial_probe_live",
+        "initial_probe_stale",
+        "replacement_probe_live",
+        "replacement_probe_stale",
+    ],
+) -> None:
+    """Assume-path classification and fencing use the connection that actually failed."""
+    old_leader = FakeConn(fetchval_result=True)
+    replacement_leader = FakeConn(fetchval_result=True)
+    opened_monitor = FakeConn()
+    opened_cron = FakeConn()
+    leader, deps, _backend, _live, _pool, shutdown = await _make_leader(
+        leader_conn=old_leader, monkeypatch=monkeypatch
+    )
+    deps.owns_leader_conn = True
+
+    def on_probe() -> None:
+        if scenario.endswith("_stale"):
+            deps.leader_conn = replacement_leader  # type: ignore[assignment]  # Why: FakeConn stands in for asyncpg.Connection.
+        shutdown.set()
+
+    failing_leader = _AssumeProbeErrorConn(
+        error=asyncpg.InternalClientError("got result for unknown protocol state 3"),
+        on_probe=on_probe,
+    )
+
+    if scenario.startswith("initial_probe"):
+        original_elect = leader._elect  # pyright: ignore[reportPrivateUsage]
+
+        async def elect_then_rotate(*args: Any, **kwargs: Any) -> Any:
+            election = await original_elect(*args, **kwargs)
+            deps.leader_conn = failing_leader  # type: ignore[assignment]  # Why: FakeConn stands in for asyncpg.Connection.
+            return election
+
+        monkeypatch.setattr(leader, "_elect", elect_then_rotate)
+    else:
+        dedicated_calls = 0
+
+        async def open_dedicated_then_rotate() -> asyncpg.Connection:
+            nonlocal dedicated_calls
+            dedicated_calls += 1
+            if dedicated_calls == 1:
+                return opened_monitor  # type: ignore[return-value]  # Why: FakeConn stands in for asyncpg.Connection.
+            # Same-generation rotation while dedicated opens run forces the
+            # replacement-probe path inside _assume_leadership.
+            deps.leader_conn = failing_leader  # type: ignore[assignment]  # Why: FakeConn stands in for asyncpg.Connection.
+            return opened_cron  # type: ignore[return-value]
+
+        deps.leader_conn_factory = open_dedicated_then_rotate
+
+    with structlog.testing.capture_logs() as logs:
+        await asyncio.wait_for(leader._election_loop(shutdown), timeout=5.0)  # pyright: ignore[reportPrivateUsage]
+
+    assert any("pg_try_advisory_lock" in sql for sql, _ in failing_leader.fetchval_calls)
+
+    if scenario.endswith("_live"):
+        assert any(e.get("event") == "loop-unexpected-error" for e in logs), logs
+        assert any(e.get("event") == "election-attempt-failed" for e in logs), logs
+        assert deps.leader_conn is None
+        assert failing_leader.is_closed()
+        assert leader._resign_fence is not None  # pyright: ignore[reportPrivateUsage]
+        assert leader._unassumable_anchor == leader._resign_fence  # pyright: ignore[reportPrivateUsage]
+        if scenario == "replacement_probe_live":
+            assert leader._leader_monitor_conn is None  # pyright: ignore[reportPrivateUsage]
+            assert leader._cron_conn is None  # pyright: ignore[reportPrivateUsage]
+            assert opened_monitor.is_closed()
+            assert opened_cron.is_closed()
+    else:
+        assert not any(e.get("event") in _MATRIX_RECOVERY_EVENTS for e in logs), logs
+        assert deps.leader_conn is replacement_leader
+        assert not replacement_leader.is_closed()
+        if scenario == "replacement_probe_stale":
+            assert leader._leader_monitor_conn is None  # pyright: ignore[reportPrivateUsage]
+            assert leader._cron_conn is None  # pyright: ignore[reportPrivateUsage]
+            assert opened_monitor.is_closed()
+            assert opened_cron.is_closed()
+
+
+async def test_assume_transient_error_after_same_generation_rotation_cleans_up_active_conn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Transient assume failures fence cleanup on the rotated-in connection, not pre-elect."""
+    old_leader = FakeConn(fetchval_result=True)
+    rotated_leader = FakeConn(fetchval_result=True)
+    leader, deps, _backend, _live, _pool, shutdown = await _make_leader(
+        leader_conn=old_leader, monkeypatch=monkeypatch
+    )
+    deps.owns_leader_conn = True
+
+    original_elect = leader._elect  # pyright: ignore[reportPrivateUsage]
+
+    async def elect_then_rotate(*args: Any, **kwargs: Any) -> Any:
+        election = await original_elect(*args, **kwargs)
+        deps.leader_conn = rotated_leader  # type: ignore[assignment]  # Why: FakeConn stands in for asyncpg.Connection.
+        return election
+
+    async def failing_probe(conn: asyncpg.Connection | None) -> bool:
+        assert conn is rotated_leader
+        shutdown.set()
+        raise asyncpg.InterfaceError("connection lost during probe")
+
+    monkeypatch.setattr(leader, "_elect", elect_then_rotate)
+    monkeypatch.setattr(leader, "_probe_election_lock", failing_probe)
+
+    with structlog.testing.capture_logs() as logs:
+        await asyncio.wait_for(leader._election_loop(shutdown), timeout=5.0)  # pyright: ignore[reportPrivateUsage]
+
+    assert any(e.get("event") == "election-attempt-failed" for e in logs), logs
+    assert not any(e.get("event") == "loop-unexpected-error" for e in logs), logs
+    assert deps.leader_conn is None
+    assert rotated_leader.is_closed()
+    assert not old_leader.is_closed()
+    assert leader._resign_fence is not None  # pyright: ignore[reportPrivateUsage]
+    assert leader._unassumable_anchor == leader._resign_fence  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_assume_internal_client_error_after_fk_retry_rotation_is_not_suppressed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """FK-retry fall-through classifies and fences assume failures on retry_conn."""
+    leader, deps, _backend, _live, _pool, shutdown = await _make_leader(monkeypatch=monkeypatch)
+    deps.owns_leader_conn = True
+
+    retry_conn = _AssumeProbeErrorConn(
+        error=asyncpg.InternalClientError("got result for unknown protocol state 3"),
+        on_probe=shutdown.set,
+    )
+
+    class _FkThenRotateConn(FakeConn):
+        def __init__(self) -> None:
+            super().__init__(fetchval_result=True)
+            self.restore_calls = 0
+
+        async def fetchrow(self, sql: str, *args: object) -> object | None:
+            if _is_elect_statement(sql):
+                raise asyncpg.ForeignKeyViolationError(
+                    "insert or update on table 'maintenance_leader' violates "
+                    "foreign key constraint 'maintenance_leader_worker_id_fkey'"
+                )
+            return await super().fetchrow(sql, *args)
+
+        async def execute(self, sql: str, *args: object) -> str:
+            normalized = " ".join(sql.split()).upper()
+            if ".WORKERS" in normalized and "ON CONFLICT (ID) DO NOTHING" in normalized:
+                self.restore_calls += 1
+                # Rotate leader_conn before the retry elect runs.
+                deps.leader_conn = retry_conn  # type: ignore[assignment]  # Why: FakeConn stands in for asyncpg.Connection.
+                return "INSERT 0 1"
+            return await super().execute(sql, *args)
+
+    initial_conn = _FkThenRotateConn()
+    deps.leader_conn = initial_conn  # type: ignore[assignment]  # Why: FakeConn stands in for asyncpg.Connection.
+
+    with structlog.testing.capture_logs() as logs:
+        await asyncio.wait_for(leader._election_loop(shutdown), timeout=5.0)  # pyright: ignore[reportPrivateUsage]
+
+    assert initial_conn.restore_calls == 1
+    assert any(e.get("event") == "worker-registration-restored" for e in logs), logs
+    assert any("pg_try_advisory_lock" in sql for sql, _ in retry_conn.fetchval_calls)
+    assert any(e.get("event") == "loop-unexpected-error" for e in logs), logs
+    assert any(e.get("event") == "election-attempt-failed" for e in logs), logs
+    assert deps.leader_conn is None
+    assert retry_conn.is_closed()
+    assert not initial_conn.is_closed()
+    assert leader._resign_fence is not None  # pyright: ignore[reportPrivateUsage]
+    assert leader._unassumable_anchor == leader._resign_fence  # pyright: ignore[reportPrivateUsage]
+
+
+@pytest.mark.parametrize(
+    "state",
+    ["current", "stale_rotation", "stale_generation"],
+)
+async def test_fk_retry_elect_internal_client_error_classification(
+    state: Literal["current", "stale_rotation", "stale_generation"],
+) -> None:
+    """FK-repair retry elect suppresses InternalClientError only when stale."""
+    leader, deps, _unused_leader, shutdown = await _prepare_matrix_leader()
+    old_monitor = FakeConn()
+    old_cron = FakeConn()
+    leader._leader_monitor_conn = old_monitor  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]  # Why: FakeConn stands in for asyncpg.Connection.
+    leader._cron_conn = old_cron  # pyright: ignore[reportPrivateUsage, reportAttributeAccessIssue]
+    replacement_leader = FakeConn(fetchval_result=True)
+    replacement: tuple[FakeConn, FakeConn, FakeConn] | None = None
+
+    class _FkThenRetryInternalErrorConn(FakeConn):
+        def __init__(self) -> None:
+            super().__init__(fetchval_result=True)
+            self.elect_calls = 0
+            self.restore_calls = 0
+
+        async def fetchrow(self, sql: str, *args: object) -> object | None:
+            nonlocal replacement
+            if _is_elect_statement(sql):
+                self.elect_calls += 1
+                if self.elect_calls == 1:
+                    raise asyncpg.ForeignKeyViolationError(
+                        "insert or update on table 'maintenance_leader' violates "
+                        "foreign key constraint 'maintenance_leader_worker_id_fkey'"
+                    )
+                if state == "stale_rotation":
+                    deps.leader_conn = replacement_leader  # type: ignore[assignment]  # Why: FakeConn stands in for asyncpg.Connection.
+                elif state == "stale_generation":
+                    replacement = _advance_matrix_generation(leader, deps)
+                shutdown.set()
+                raise asyncpg.InternalClientError("got result for unknown protocol state 3")
+            return await super().fetchrow(sql, *args)
+
+        async def execute(self, sql: str, *args: object) -> str:
+            normalized = " ".join(sql.split()).upper()
+            if ".WORKERS" in normalized and "ON CONFLICT (ID) DO NOTHING" in normalized:
+                self.restore_calls += 1
+                return "INSERT 0 1"
+            return await super().execute(sql, *args)
+
+    retry_conn = _FkThenRetryInternalErrorConn()
+    deps.leader_conn = retry_conn  # type: ignore[assignment]  # Why: FakeConn stands in for asyncpg.Connection.
+
+    with structlog.testing.capture_logs() as logs:
+        await asyncio.wait_for(leader._election_loop(shutdown), timeout=5.0)  # pyright: ignore[reportPrivateUsage]
+
+    assert retry_conn.restore_calls == 1
+    assert retry_conn.elect_calls == 2
+
+    if state == "current":
+        assert any(e.get("event") == "loop-unexpected-error" for e in logs), logs
+        assert any(e.get("event") == "election-attempt-failed" for e in logs), logs
+        assert deps.is_leader.demotion_count == 1
+        assert deps.leader_conn is None
+        assert leader._leader_monitor_conn is None  # pyright: ignore[reportPrivateUsage]
+        assert leader._cron_conn is None  # pyright: ignore[reportPrivateUsage]
+        assert retry_conn.is_closed()
+        assert old_monitor.is_closed()
+        assert old_cron.is_closed()
+    else:
+        assert not any(e.get("event") in _MATRIX_RECOVERY_EVENTS for e in logs), logs
+        assert not retry_conn.is_closed()
+        if state == "stale_rotation":
+            assert deps.is_leader.demotion_count == 0
+            assert deps.leader_conn is replacement_leader
+            assert not replacement_leader.is_closed()
+            assert not old_monitor.is_closed()
+            assert not old_cron.is_closed()
+        else:
+            assert replacement is not None
+            rep_leader, rep_monitor, rep_cron = replacement
+            assert deps.is_leader.is_set()
+            assert deps.is_leader.demotion_count == 1
+            assert deps.leader_conn is rep_leader
+            assert leader._leader_monitor_conn is rep_monitor  # pyright: ignore[reportPrivateUsage]
+            assert leader._cron_conn is rep_cron  # pyright: ignore[reportPrivateUsage]
+            for conn in (rep_leader, rep_monitor, rep_cron):
+                assert not conn.is_closed()
+                assert conn.close_calls == 0
 
 
 async def test_captured_reload_hook_refuses_publication_after_teardown_clear(

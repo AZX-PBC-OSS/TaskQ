@@ -2706,6 +2706,9 @@ async def test_watchdog_wedged_probe_raced_by_step_down_retires_and_reelects(
                     "only the wedged monitor connection must hit the drain grace and terminate "
                     f"exactly once, got {terminations!r}"
                 )
+                assert terminations[0].get("phase") == "drain"
+                assert "drain_timeout" in terminations[0]
+                assert "close_timeout" not in terminations[0]
                 assert len(harness.exceptions) == 1 and isinstance(
                     harness.exceptions[0], asyncpg.ConnectionDoesNotExistError
                 ), (
@@ -2765,6 +2768,9 @@ async def test_watchdog_short_probe_raced_by_step_down_drains_and_reelects(
                 baseline_sessions = await _session_count(deps)
                 old_pids = await _leader_pids(deps, leader)
                 await _wait_for_backend_active(deps, old_pids[1], "pg_sleep")
+                assert old_pids[1] not in harness.watchdog_probe_pids, (
+                    "watchdog probe already finished before step-down started"
+                )
 
                 await leader._step_down("probe_failed")  # pyright: ignore[reportPrivateUsage]
 
@@ -2854,6 +2860,9 @@ async def test_cron_tick_raced_by_step_down_retires_and_reelects(
                 baseline_sessions = await _session_count(deps)
                 old_pids = await _leader_pids(deps, leader)
                 await _wait_for_backend_active(deps, old_pids[2], "pg_sleep")
+                assert old_pids[2] not in harness.cron_lock_pids, (
+                    "cron tick already finished before step-down started"
+                )
 
                 await leader._step_down("cron_conn_lost")  # pyright: ignore[reportPrivateUsage]
 

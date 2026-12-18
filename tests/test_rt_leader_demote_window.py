@@ -121,8 +121,7 @@ async def test_dead_leader_demotes_within_heartbeat_plus_command_timeout(
                 with contextlib.suppress(asyncio.CancelledError):
                     await task
         if leader is not None:
-            await leader._close_leader_owned_conns(mid_run=False)  # pyright: ignore[reportPrivateUsage]  # Why: election-only startup skips run()'s teardown; this is its manual equivalent.
-            await leader._drop_leader_conn(reason="rt teardown")  # pyright: ignore[reportPrivateUsage]  # Why: same - release the session-scoped election lock for teardown.
+            await leader._step_down("teardown")  # pyright: ignore[reportPrivateUsage]  # Why: election-only startup skips run()'s teardown; step down retires all leader slots and releases the session-scoped election lock.
         await stack.aclose()
         cleanup = await asyncpg.connect(pg_dsn)
         try:
