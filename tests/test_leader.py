@@ -4396,7 +4396,7 @@ async def test_watchdog_health_check_keeps_cadence_during_in_place_rotation(
         sleep_seconds.append(seconds)
         cadence_sleep_entered.set()
         await release_cadence_sleep.wait()
-        await asyncio.sleep(0)
+        release_cadence_sleep.clear()
 
     monkeypatch.setattr(leader_mod, "_sleep_interruptible", controlled_sleep)
     watchdog_task = asyncio.create_task(leader._watchdog_loop(shutdown))

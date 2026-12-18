@@ -2018,36 +2018,41 @@ async def reload_credentials(
         # loop observes the missing conn, stands down, and reopens through
         # leader_conn_factory on its next tick.
         if deps.leader_conn_factory is not None and deps.owns_leader_conn:
-            if deps.leader_reload_fn is not None:
-                leader_reloaded, leader_failed = await deps.leader_reload_fn(
+            leader_reload = deps.leader_reload_fn
+            old_leader: asyncpg.Connection | None = None
+            if leader_reload is None:
+                async with deps.leader_conn_lock:
+                    # The first hook check can be stale after this lock wait:
+                    # a starting leader may have registered while we parked.
+                    # Select the fallback and detach atomically with this recheck.
+                    leader_reload = deps.leader_reload_fn
+                    if leader_reload is None and deps.leader_conn is not None:
+                        old_leader = deps.leader_conn
+                        deps.leader_conn = None
+                        release_active_lease(deps.leader_conn_factory, "leader")
+            if leader_reload is not None:
+                leader_reloaded, leader_failed = await leader_reload(
                     drain_timeout=drain_timeout,
                     factory_timeout=factory_timeout,
                 )
                 reloaded.extend(leader_reloaded)
                 failed.extend(leader_failed)
-            else:
-                old_leader: asyncpg.Connection | None = None
-                async with deps.leader_conn_lock:
-                    if deps.leader_conn is not None:
-                        old_leader = deps.leader_conn
-                        deps.leader_conn = None
-                        release_active_lease(deps.leader_conn_factory, "leader")
-                if old_leader is not None:
-                    try:
-                        await asyncio.wait_for(old_leader.close(), timeout=drain_timeout)
-                    except asyncio.CancelledError:
-                        with suppress(Exception):
-                            if not old_leader.is_closed():
-                                old_leader.terminate()
-                        raise
-                    except TimeoutError:
-                        logger.warning(
-                            "conn-drain-timeout", label="leader", drain_timeout=drain_timeout
-                        )
-                        _terminate_conn_background(old_leader)
-                    except Exception as exc:
-                        logger.warning("conn-drain-error", label="leader", error=repr(exc))
-                    reloaded.append("leader_conn")
+            elif old_leader is not None:
+                try:
+                    await asyncio.wait_for(old_leader.close(), timeout=drain_timeout)
+                except asyncio.CancelledError:
+                    with suppress(Exception):
+                        if not old_leader.is_closed():
+                            old_leader.terminate()
+                    raise
+                except TimeoutError:
+                    logger.warning(
+                        "conn-drain-timeout", label="leader", drain_timeout=drain_timeout
+                    )
+                    _terminate_conn_background(old_leader)
+                except Exception as exc:
+                    logger.warning("conn-drain-error", label="leader", error=repr(exc))
+                reloaded.append("leader_conn")
 
         # ── Redis ──────────────────────────────────────────────────
         if deps.redis_client_factory is not None:

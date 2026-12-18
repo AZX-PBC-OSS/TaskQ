@@ -2416,10 +2416,12 @@ class _LeaderConnectionHarness:
         *,
         watchdog_probe_sleep: float | None = None,
         cron_tick_sleep: float | None = None,
+        apply_command_timeout: bool = True,
     ) -> None:
         self._settings = settings
         self._watchdog_probe_sleep = watchdog_probe_sleep
         self._cron_tick_sleep = cron_tick_sleep
+        self._apply_command_timeout = apply_command_timeout
         self.exceptions: list[BaseException] = []
         self.watchdog_probe_pids: list[int] = []
         self.cron_lock_pids: list[int] = []
@@ -2430,7 +2432,9 @@ class _LeaderConnectionHarness:
             str(self._settings.pg_dsn_direct),
             label="leader",
             apply_keepalive=self._settings.pg_tcp_keepalive,
-            command_timeout=self._settings.dispatcher_command_timeout,
+            command_timeout=(
+                self._settings.dispatcher_command_timeout if self._apply_command_timeout else None
+            ),
             connect_timeout=self._settings.pg_connect_timeout,
             direct_tls=self._settings.pg_direct_tls,
         )
@@ -2584,6 +2588,68 @@ def _assert_clean_loop_observability(
     assert counter_value(unexpected_reader, "taskq.worker.loop_unexpected_errors_total") == 0, (
         "loop_unexpected_errors_total incremented during retirement"
     )
+
+
+@pytest.mark.asyncio
+async def test_watchdog_command_deadline_retires_monitor_without_protocol_errors(
+    pg_dsn: str,
+    caplog: pytest.LogCaptureFixture,
+    unexpected_error_reader: InMemoryMetricReader,
+) -> None:
+    """A monitor without a driver timeout still retires cleanly on the loop deadline."""
+    settings = _build_short_settings(pg_dsn, f"test_leader_{new_base62()}")
+    settings.dispatcher_command_timeout = 0.5
+    harness = _LeaderConnectionHarness(
+        settings,
+        watchdog_probe_sleep=2.0,
+        apply_command_timeout=False,
+    )
+    _schema, stack, deps, backend, worker_id = await _open_single(
+        pg_dsn,
+        settings.schema_name,
+        connections=WorkerConnections(leader_conn_factory=harness.open_connection),
+    )
+    try:
+        deps.settings.dispatcher_command_timeout = 0.5
+        leader = MaintenanceLeader(deps, worker_id, backend, clock=SystemClock())
+        shutdown = asyncio.Event()
+        _drain_stale_parent_fork_stamp()
+        _route_logs_to_stdlib()
+        with caplog.at_level(logging.DEBUG):
+            task = asyncio.create_task(leader.run(shutdown))
+            try:
+                await wait_for_condition(
+                    lambda: deps.is_leader.is_set() and deps.leader_conn is not None,
+                    description="leader elected on real connections",
+                    timeout=5 * _HEARTBEAT_INTERVAL + 3,
+                )
+                baseline_sessions = await _session_count(deps)
+                old_pids = await _leader_pids(deps, leader)
+                initial_demotions = deps.is_leader.demotion_count
+                await _wait_for_backend_active(deps, old_pids[1], "pg_sleep")
+
+                await wait_for_condition(
+                    lambda: deps.is_leader.demotion_count > initial_demotions,
+                    description="watchdog command deadline demoted the leader",
+                    timeout=3.0,
+                )
+
+                await wait_for_condition(
+                    lambda: any(
+                        "leadership-lost" in str(record.msg) and "probe_failed" in str(record.msg)
+                        for record in caplog.records
+                    ),
+                    description="watchdog reported its failed health check",
+                    timeout=2.0,
+                )
+                await _assert_reelected_and_sessions_restored(
+                    deps, leader, old_pids, baseline_sessions
+                )
+                _assert_clean_loop_observability(caplog, harness, unexpected_error_reader)
+            finally:
+                await _stop_leader_task(task, shutdown)
+    finally:
+        await stack.aclose()
 
 
 @pytest.mark.asyncio

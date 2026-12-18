@@ -608,15 +608,19 @@ class MaintenanceLeader:
         # (see ``wake_election``) - the shutdown-ordering contract in this
         # module's doc header.
         self._wake_event = asyncio.Event()
-        # The worker-wide shutdown event the loop exits on, bound for the
-        # lifetime of one ``_election_loop(shutdown)`` run (None before
-        # it binds). Read alongside ``deps.shutdown_start_event`` so a
+        # The worker-wide shutdown event the runtime exits on, bound for the
+        # lifetime of one ``run(shutdown)`` or direct ``_election_loop(shutdown)``
+        # call (None before either binds). Read alongside ``deps.shutdown_start_event`` so a
         # non-orchestrator ``shutdown.set()`` (an external set, a bare
         # cancel of ``_main``, a sibling crash, ``isolate_self``) also
         # moves this runtime into its stopping contract instead of
         # sleeping out a full tick - the shutdown-ordering contract in
         # this module's doc header.
         self._shutdown: asyncio.Event | None = None
+        # Set for run()'s final resign/retirement on every exit, including an
+        # exception with the shutdown event still unset. The reload hook stays
+        # registered to block the standalone fallback, but must not rotate.
+        self._tearing_down = False
 
     def _stop_events(self) -> tuple[asyncio.Event, ...]:
         """The distinct stop signals this runtime obeys, deduplicated.
@@ -642,7 +646,7 @@ class MaintenanceLeader:
         The stop signal is ``deps.shutdown_start_event`` - set by the
         shutdown orchestrator before its first phase touches a row, and
         by ``isolate_self`` on entry - OR the worker-wide ``shutdown``
-        event bound by the running election loop, which non-orchestrator
+        event bound by the running leader runtime, which non-orchestrator
         paths (an external ``shutdown_event.set()``, a bare cancel of
         ``_main``, a sibling crash, ``isolate_self``'s finally) fire
         without the orchestrator. Everything the
@@ -1550,7 +1554,7 @@ class MaintenanceLeader:
         factory_timeout: float,
     ) -> _SlotRotation | None:
         async with self._deps.leader_conn_lock:
-            if self._stopping():
+            if self._stopping() or self._tearing_down:
                 return None
             if not self._deps.owns_leader_conn:
                 return None
@@ -1579,6 +1583,7 @@ class MaintenanceLeader:
                 async with self._lock_for_publish(new_conn):
                     still_valid = (
                         not self._stopping()
+                        and not self._tearing_down
                         and self._deps.owns_leader_conn
                         and self._deps.leader_reload_fn is expected_hook
                         and current() is old_conn
@@ -1631,6 +1636,8 @@ class MaintenanceLeader:
         with _active_leaders_lock:
             _active_leaders.add(self)
         reload_fn: LeaderReloadFn | None = None
+        prior_shutdown = self._shutdown
+        self._shutdown = shutdown
         try:
             workflows_enabled = self._deps.settings.workflows_enabled
             if not self._deps.settings.leader_enabled:
@@ -1691,20 +1698,28 @@ class MaintenanceLeader:
                     )
                     await shutdown.wait()
         finally:
-            if reload_fn is not None and self._deps.leader_reload_fn is reload_fn:
-                self._deps.leader_reload_fn = None
-            # Hand the lease back before the conns go: a replacement pod then
-            # elects on its next cycle instead of waiting out the lease this
-            # one would otherwise leave behind. Best-effort, the lease lapses
-            # on its own, so a resign that cannot reach the database costs at
-            # most that wait.
-            await self.resign()
-            # Final teardown, not a mid-run demotion: close with the
-            # conn-teardown-close-* family so an ordinary shutdown never
-            # pages as an unexpected mid-run close timeout.
-            await self._close_leader_owned_conns(mid_run=False)
-            with _active_leaders_lock:
-                _active_leaders.discard(self)
+            self._tearing_down = True
+            try:
+                # Hand the lease back before the conns go: a replacement pod then
+                # elects on its next cycle instead of waiting out the lease this
+                # one would otherwise leave behind. Best-effort, the lease lapses
+                # on its own, so a resign that cannot reach the database costs at
+                # most that wait.
+                await self.resign()
+                # Final teardown, not a mid-run demotion: close with the
+                # conn-teardown-close-* family so an ordinary shutdown never
+                # pages as an unexpected mid-run close timeout.
+                await self._close_leader_owned_conns(mid_run=False)
+            finally:
+                # Keep the hook registered through the gated teardown wire work.
+                # Clearing it earlier lets an in-flight reload take the standalone
+                # fallback and close leader_conn under the resign above.
+                if reload_fn is not None and self._deps.leader_reload_fn is reload_fn:
+                    self._deps.leader_reload_fn = None
+                self._tearing_down = False
+                self._shutdown = prior_shutdown
+                with _active_leaders_lock:
+                    _active_leaders.discard(self)
 
     @contextlib.asynccontextmanager
     async def _leader_wake_subscription(self) -> AsyncGenerator[None, None]:
@@ -2189,13 +2204,11 @@ class MaintenanceLeader:
 
         The stop predicates (``_stopping``, ``_stop_events``, hence every
         cadence wait and stop-race guard) read ``self._shutdown``; the
-        binding lives exactly one loop run, saved and restored so a
-        later teardown or a fresh run never observes a stale exit event.
-        Bound here and not in ``run()`` because direct callers (the
-        tests drive ``_election_loop(shutdown)`` without ``run()``) get
-        the same stop-signal coverage, and ``run()``'s TaskGroup spawns
-        this loop as its very first task - a wake accepted before the
-        first step has no observable difference in loop outcome.
+        binding lives exactly one loop run, saved and restored so a fresh run
+        never observes a stale exit event. ``run()`` binds the event across the
+        full runtime, including teardown; binding here too gives direct callers
+        (the tests drive ``_election_loop(shutdown)`` without ``run()``) the
+        same stop-signal coverage.
         """
         prior_shutdown = self._shutdown
         self._shutdown = shutdown

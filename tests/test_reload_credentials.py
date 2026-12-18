@@ -10,9 +10,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-from collections.abc import Iterator
+from collections.abc import AsyncGenerator, Iterator
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import asyncpg
@@ -26,7 +26,7 @@ from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
-from taskq.worker.deps import WorkerDeps, open_worker_deps, reload_credentials
+from taskq.worker.deps import LeaderTerm, WorkerDeps, open_worker_deps, reload_credentials
 from taskq.worker.leader import MaintenanceLeader
 from tests._lease_provider import LeaseProvider
 from tests._pg_capability_stub import SUITE_PG_SERVER_VERSION_NUM, pg_capability_checkout
@@ -158,6 +158,31 @@ class _GatedCloseConn(_FakeConn):
     async def close(self) -> None:
         self.close_entered.set()
         await self.release_close.wait()
+        await super().close()
+
+
+class _GatedResignConn(_FakeConn):
+    """Connection whose resign can be raced by a close during teardown."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_calls = 0
+        self.resign_entered = asyncio.Event()
+        self.release_resign = asyncio.Event()
+
+    async def execute(self, sql: str, *args: object) -> str:
+        if sql.lstrip().upper().startswith("DELETE FROM") and "maintenance_leader" in sql:
+            self.resign_entered.set()
+            await self.release_resign.wait()
+            if self.closed:
+                raise asyncpg.InternalClientError("got result for unknown protocol state 3")
+            return "DELETE 1"
+        if "pg_notify" in sql:
+            return "SELECT 1"
+        return await super().execute(sql, *args)
+
+    async def close(self) -> None:
+        self.close_calls += 1
         await super().close()
 
 
@@ -719,6 +744,187 @@ async def test_cancelling_standalone_reload_close_terminates_detached_leader() -
         assert deps.leader_conn is None
         assert old_leader.terminated is True
         assert old_leader.closed is True
+
+
+async def test_reload_rechecks_leader_hook_after_waiting_for_connection_lock() -> None:
+    """A hook registered during the lock wait must win over the stale fallback."""
+
+    class _ContentionTrackingLock(asyncio.Lock):
+        def __init__(self) -> None:
+            super().__init__()
+            self.waiter_parked = asyncio.Event()
+
+        async def acquire(self) -> Literal[True]:
+            if self.locked():
+                self.waiter_parked.set()
+            return await super().acquire()
+
+    old_leader = _FakeConn()
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn=_FakeConn(),
+        leader_conn_factory=_make_conn_factory([old_leader, _FakeConn()]),
+    )
+
+    async with open_worker_deps(_make_settings(), connections=conns) as deps:
+        lock = _ContentionTrackingLock()
+        deps.leader_conn_lock = lock
+        hook_calls: list[tuple[float, float]] = []
+
+        async def hook(
+            *, drain_timeout: float, factory_timeout: float
+        ) -> tuple[list[str], list[str]]:
+            hook_calls.append((drain_timeout, factory_timeout))
+            return [], []
+
+        await lock.acquire()
+        reload_task = asyncio.create_task(
+            reload_credentials(deps, drain_timeout=0.5, factory_timeout=0.5)
+        )
+        try:
+            try:
+                await wait_for(
+                    lock.waiter_parked,
+                    description="standalone reload waiting for leader_conn_lock",
+                )
+                deps.leader_reload_fn = hook
+            finally:
+                lock.release()
+
+            reloaded, failed = await asyncio.wait_for(reload_task, timeout=2.0)
+
+            assert (reloaded, failed) == ([], [])
+            assert hook_calls == [(0.5, 0.5)]
+            assert deps.leader_conn is old_leader
+            assert not old_leader.is_closed()
+        finally:
+            if not reload_task.done():
+                reload_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reload_task
+
+
+@pytest.mark.parametrize(
+    ("exit_kind", "reload_phase"),
+    [
+        ("shutdown", "during_resign"),
+        ("startup_failure", "during_resign"),
+        ("startup_failure", "before_resign"),
+    ],
+)
+async def test_reload_during_leader_teardown_does_not_close_resigning_connection(
+    monkeypatch: pytest.MonkeyPatch,
+    exit_kind: str,
+    reload_phase: str,
+) -> None:
+    """A reload already in flight must not close a connection still resigning."""
+    settings = _make_settings()
+    old_leader = _GatedResignConn()
+    new_leader = _FakeConn()
+    reload_build_started = asyncio.Event()
+    release_reload_build = asyncio.Event()
+    factory_builds = 0
+
+    async def leader_factory() -> asyncpg.Connection:
+        nonlocal factory_builds
+        factory_builds += 1
+        if factory_builds == 2 and reload_phase == "before_resign":
+            reload_build_started.set()
+            await release_reload_build.wait()
+        return old_leader if factory_builds == 1 else new_leader  # type: ignore[return-value]
+
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn_factory=leader_factory,
+    )
+
+    async with open_worker_deps(settings, connections=conns) as deps:
+        clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+        leader = MaintenanceLeader(deps, new_uuid(), InMemoryBackend(clock=clock), clock=clock)
+        deps.lead(
+            LeaderTerm(
+                elected_at=datetime.now(UTC),
+                trusted_until=asyncio.get_running_loop().time() + 60.0,
+            )
+        )
+
+        shutdown = asyncio.Event()
+        subscription_entered = asyncio.Event()
+        release_subscription = asyncio.Event()
+        if exit_kind == "shutdown":
+
+            async def finish_election_immediately(_shutdown: asyncio.Event) -> None:
+                return None
+
+            monkeypatch.setattr(leader, "_election_loop", finish_election_immediately)
+            shutdown.set()
+        else:
+
+            @contextlib.asynccontextmanager
+            async def fail_wake_subscription() -> AsyncGenerator[None, None]:
+                subscription_entered.set()
+                await release_subscription.wait()
+                raise RuntimeError("wake subscription failed")
+                yield None
+
+            monkeypatch.setattr(leader, "_leader_wake_subscription", fail_wake_subscription)
+
+        reload_task: asyncio.Task[tuple[list[str], list[str]]] | None = None
+        if reload_phase == "before_resign":
+            run_task = asyncio.create_task(leader.run(shutdown))
+            await wait_for(
+                subscription_entered,
+                description="leader startup waiting before its failure",
+            )
+            reload_task = asyncio.create_task(
+                reload_credentials(deps, drain_timeout=0.5, factory_timeout=0.5)
+            )
+            await wait_for(
+                reload_build_started,
+                description="reload replacement build in flight",
+            )
+            release_subscription.set()
+        else:
+            release_subscription.set()
+            run_task = asyncio.create_task(leader.run(shutdown))
+
+        try:
+            await wait_for(
+                old_leader.resign_entered,
+                description="leader teardown resign in flight",
+            )
+            if reload_task is None:
+                reload_task = asyncio.create_task(
+                    reload_credentials(deps, drain_timeout=0.5, factory_timeout=0.5)
+                )
+            release_reload_build.set()
+            reloaded, failed = await asyncio.wait_for(reload_task, timeout=2.0)
+
+            assert (reloaded, failed) == ([], [])
+            assert deps.leader_conn is old_leader
+            assert old_leader.close_calls == 0
+            if reload_phase == "before_resign":
+                assert new_leader.terminated is True
+        finally:
+            release_subscription.set()
+            release_reload_build.set()
+            old_leader.release_resign.set()
+            if exit_kind == "startup_failure":
+                with pytest.raises(RuntimeError, match="wake subscription failed"):
+                    await asyncio.wait_for(run_task, timeout=2.0)
+            else:
+                await asyncio.wait_for(run_task, timeout=2.0)
+            if reload_task is not None and not reload_task.done():
+                reload_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reload_task
+
+        assert deps.leader_reload_fn is None
 
 
 async def test_leader_reconnect_replaces_the_bootstrap_connections_lease() -> None:
