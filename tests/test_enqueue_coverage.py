@@ -659,6 +659,34 @@ class _FakePoolSequence:
         self.releases.append((conn, timeout))
 
 
+class _TimeoutRecordingPoolSequence:
+    """Awaitable-acquire pool stand-in recording the checkout bound per attempt."""
+
+    def __init__(self, conns: list[_FakeEnqueueConn]) -> None:
+        self._conns = conns
+        self.acquire_count = 0
+        self.acquire_timeouts: list[float | None] = []
+        self.releases: list[tuple[_FakeEnqueueConn, float | None]] = []
+
+    async def acquire(
+        self,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: models asyncpg's Pool.acquire(timeout=...) signature: the guard's bounded checkout channel, not a cancel scope.
+    ) -> _FakeEnqueueConn:
+        self.acquire_timeouts.append(timeout)
+        conn = self._conns[self.acquire_count]
+        self.acquire_count += 1
+        return conn
+
+    async def release(
+        self,
+        conn: _FakeEnqueueConn,
+        *,
+        timeout: float | None = None,  # noqa: ASYNC109  # Why: models asyncpg's Pool.release(timeout=...) signature: the guard's bounded-release channel, not a cancel scope.
+    ) -> None:
+        self.releases.append((conn, timeout))
+
+
 def _legacy_violation() -> asyncpg.UniqueViolationError:
     exc = asyncpg.UniqueViolationError("duplicate key")
     exc.constraint_name = "jobs_idempotency_key_uniq"  # type: ignore[attr-defined]  # Why: asyncpg sets constraint_name at runtime; assigning for test setup.
@@ -855,6 +883,41 @@ async def test_enqueue_poisoned_before_the_insert_retries_and_succeeds() -> None
     assert first.insert_calls == 1 and second.insert_calls == 1
     # The retry's release went through the guard's bounded channel.
     assert all(timeout is not None for _conn, timeout in pool.releases)
+
+
+async def test_enqueue_preserves_acquire_timeout_across_the_retry() -> None:
+    """The caller's checkout bound reaches both the initial attempt and the
+    one dead-on-acquire retry."""
+    first = _ParkedBeforeInsertConn()
+    second = _CountingInsertConn(fetchrow_map={"INSERT": _Record(_full_record())})  # type: ignore[arg-type]
+    pool = _TimeoutRecordingPoolSequence([first, second])
+
+    row = await _enqueue(
+        pool,  # type: ignore[arg-type]  # Why: narrow awaitable-acquire pool stand-in exercises the retry guard's timeout channel.
+        _SQL,
+        _SCHEMA_LABEL,
+        FakeClock(_NOW),
+        _make_args(),
+        acquire_timeout=1.25,
+    )
+
+    assert isinstance(row, JobRow)
+    assert pool.acquire_timeouts == [1.25, 1.25]
+    assert pool.acquire_count == 2
+    assert all(timeout is not None for _conn, timeout in pool.releases)
+
+
+async def test_enqueue_rejects_invalid_acquire_timeout_before_pool_checkout() -> None:
+    """An invalid checkout bound refuses before the pool is touched."""
+    with pytest.raises(ValueError, match="acquire_timeout"):
+        await _enqueue(
+            _ForbiddenPool(),  # type: ignore[arg-type]  # Why: the pool must not be reached; its acquire raises AssertionError.
+            _SQL,
+            _SCHEMA_LABEL,
+            FakeClock(_NOW),
+            _make_args(),
+            acquire_timeout=0,
+        )
 
 
 async def test_enqueue_committed_insert_survives_a_failed_release() -> None:

@@ -114,6 +114,31 @@ class TestInMemoryEnqueueWithConn:
         assert isinstance(row, JobRow)
         assert row.id == args.id
 
+    async def test_enqueue_accepts_acquire_timeout_as_noop(self) -> None:
+        clock = FakeClock(_START)
+        backend = InMemoryBackend(clock=clock)
+        args = make_enqueue_args(scheduled_at=_START)
+
+        row = await backend.enqueue(args, acquire_timeout=1.5)
+
+        assert row.id == args.id
+
+    @pytest.mark.parametrize(
+        "acquire_timeout",
+        [0, -1.0, float("inf"), float("nan"), True, False],
+        ids=["zero", "negative", "inf", "nan", "true", "false"],
+    )
+    async def test_enqueue_rejects_invalid_acquire_timeout(self, acquire_timeout: object) -> None:
+        backend = InMemoryBackend(clock=FakeClock(_START))
+        args = make_enqueue_args(scheduled_at=_START)
+
+        with pytest.raises(ValueError, match="acquire_timeout"):
+            await backend.enqueue(
+                args,
+                acquire_timeout=acquire_timeout,  # type: ignore[arg-type]  # Why: invalid runtime inputs are the boundary contract under test.
+            )
+        assert await backend.get(args.id) is None
+
 
 # ── PG integration: enqueue_with_conn uses supplied conn ──────────────────
 

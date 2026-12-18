@@ -2667,6 +2667,7 @@ class TaskQ:
         metadata: dict[str, object] | None = None,
         tags: builtins.list[str] | None = None,
         connection: "ConnLike | None" = None,
+        acquire_timeout: float | None = None,
     ) -> JobHandle[R]:
         """Enqueue a job and return a typed handle.
 
@@ -2694,6 +2695,10 @@ class TaskQ:
         :meth:`JobsClient.enqueue` for advisory-lock, savepoint, and
         bare-connection details.
 
+        Pass ``acquire_timeout=`` to bound the backend pool checkouts for this
+        enqueue, including a cold or stale actor-config refresh (finite positive seconds).
+        It is mutually exclusive with ``connection=``.
+
         ``schedule_to_close`` (absolute datetime) is deprecated, it crosses
         clock domains (the app clock that produced it vs the database clock
         that evaluates it).  Declare ``retry.time_budget`` on the actor
@@ -2718,7 +2723,15 @@ class TaskQ:
             metadata=metadata,
             tags=tags,
             connection=connection,
+            acquire_timeout=acquire_timeout,
         )
+
+    async def resolve_actor_queue(self, ref: ActorRef[Any, Any]) -> str:
+        """Resolve *ref*'s stored queue strictly, failing closed when unavailable.
+
+        Delegates to :meth:`JobsClient.resolve_actor_queue`; see its contract.
+        """
+        return await self._require_open().resolve_actor_queue(ref)
 
     async def enqueue_batch[R: BaseModel | None](
         self,

@@ -31,7 +31,10 @@ Four behavioural contracts live here:
   first-occurrence order.
 """
 
+import asyncio
+import math
 import sys
+import time
 import warnings
 from datetime import UTC, datetime, timedelta
 
@@ -215,10 +218,17 @@ class _RecordingBackend(InMemoryBackend):
         super().__init__(clock)
         self.enqueue_calls: list[EnqueueArgs] = []
         self.enqueue_with_conn_calls: list[tuple[object, EnqueueArgs]] = []
+        self.acquire_timeouts: list[float | None] = []
+        self.snapshot_calls = 0
 
-    async def enqueue(self, args: EnqueueArgs) -> JobRow:
+    async def get_actor_snapshots(self) -> dict[str, ActorSnapshot]:
+        self.snapshot_calls += 1
+        return await super().get_actor_snapshots()
+
+    async def enqueue(self, args: EnqueueArgs, *, acquire_timeout: float | None = None) -> JobRow:
         self.enqueue_calls.append(args)
-        return await super().enqueue(args)
+        self.acquire_timeouts.append(acquire_timeout)
+        return await super().enqueue(args, acquire_timeout=acquire_timeout)
 
     async def enqueue_with_conn(self, conn: object, args: EnqueueArgs) -> JobRow:
         self.enqueue_with_conn_calls.append((conn, args))
@@ -266,6 +276,133 @@ async def test_jobs_client_enqueue_without_connection_routes_to_enqueue() -> Non
     assert len(backend.enqueue_calls) == 1
     assert backend.enqueue_with_conn_calls == []
     assert handle.was_existing is False
+
+
+@pytest.mark.parametrize(
+    "acquire_timeout",
+    [0, 0.0, -1.0, math.inf, -math.inf, math.nan, True, False],
+    ids=["zero-int", "zero-float", "negative", "inf", "neg-inf", "nan", "true", "false"],
+)
+async def test_invalid_acquire_timeout_rejected_before_any_backend_call(
+    acquire_timeout: object,
+) -> None:
+    """``TaskQ.enqueue`` and ``JobsClient.enqueue`` reject invalid checkout
+    bounds with ``ValueError`` before the capacity read or backend enqueue."""
+    from taskq.client._taskq import TaskQ
+
+    backend = _RecordingBackend(FakeClock(_START))
+    client = JobsClient(backend=backend, clock=SystemClock())
+    tq = TaskQ.__new__(TaskQ)  # Why: facade-only wiring; no pool is opened or used.
+    tq._client = client  # pyright: ignore[reportPrivateUsage]  # Why: inject the real JobsClient so the genuine facade path runs.
+
+    with pytest.raises(ValueError, match="acquire_timeout"):
+        await client.enqueue(
+            _typed_actor,
+            _Payload(),
+            acquire_timeout=acquire_timeout,  # type: ignore[arg-type]  # Why: invalid runtime inputs are the boundary contract under test.
+        )
+    with pytest.raises(ValueError, match="acquire_timeout"):
+        await tq.enqueue(
+            _typed_actor,
+            _Payload(),
+            acquire_timeout=acquire_timeout,  # type: ignore[arg-type]  # Why: invalid runtime inputs are the boundary contract under test.
+        )
+
+    assert backend.snapshot_calls == 0
+    assert backend.enqueue_calls == []
+    assert backend.enqueue_with_conn_calls == []
+
+
+async def test_connection_and_acquire_timeout_are_mutually_exclusive() -> None:
+    """Supplying both a caller-owned connection and a pool checkout bound is
+    refused before any backend work: the connection path has no pool acquire."""
+    backend = _RecordingBackend(FakeClock(_START))
+    client = JobsClient(backend=backend, clock=SystemClock())
+
+    with pytest.raises(ValueError, match="mutually exclusive"):
+        await client.enqueue(
+            _typed_actor,
+            _Payload(),
+            connection=object(),  # type: ignore[arg-type]  # Why: unit boundary sentinel; validation refuses before backend use.
+            acquire_timeout=1.0,
+        )
+
+    assert backend.snapshot_calls == 0
+    assert backend.enqueue_calls == []
+    assert backend.enqueue_with_conn_calls == []
+
+
+async def test_jobs_client_and_taskq_forward_acquire_timeout() -> None:
+    """A valid checkout bound reaches ``Backend.enqueue``; omitting it keeps
+    the call keyword-free so custom v3 backends without the parameter work."""
+    from taskq.client._taskq import TaskQ
+
+    backend = _RecordingBackend(FakeClock(_START))
+    client = JobsClient(backend=backend, clock=SystemClock())
+    tq = TaskQ.__new__(TaskQ)  # Why: facade-only wiring; no pool is opened or used.
+    tq._client = client  # pyright: ignore[reportPrivateUsage]  # Why: inject the real JobsClient so the genuine facade path runs.
+
+    await client.enqueue(_typed_actor, _Payload(), acquire_timeout=0.75)
+    await client.enqueue(_typed_actor, _Payload())
+    await tq.enqueue(_typed_actor, _Payload(), acquire_timeout=0.25)
+
+    assert backend.acquire_timeouts == [0.75, None, 0.25]
+    assert len(backend.enqueue_calls) == 3
+    assert backend.enqueue_with_conn_calls == []
+
+
+async def test_acquire_timeout_bounds_legacy_capacity_and_queue_refreshes() -> None:
+    """A caller-bound refresh stays bounded when a legacy backend needs both reads."""
+
+    class _SlowLegacyBackend(InMemoryBackend):
+        enqueue_calls = 0
+
+        async def get_actor_max_pending(self) -> dict[str, int | None]:
+            await asyncio.Event().wait()
+            return {}
+
+        async def get_actor_queues(self) -> dict[str, str]:
+            await asyncio.Event().wait()
+            return {}
+
+        async def enqueue(
+            self, args: EnqueueArgs, *, acquire_timeout: float | None = None
+        ) -> JobRow:
+            self.enqueue_calls += 1
+            return await super().enqueue(args, acquire_timeout=acquire_timeout)
+
+    backend = _SlowLegacyBackend(FakeClock(_START))
+    object.__setattr__(backend, "get_actor_snapshots", None)
+    client = JobsClient(backend=backend, clock=SystemClock())
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        await client.enqueue(_typed_actor, _Payload(), acquire_timeout=0.05)
+    elapsed = time.monotonic() - started
+
+    assert elapsed < 0.75
+    assert backend.enqueue_calls == 0
+
+
+class _LegacyV3EnqueueBackend(InMemoryBackend):
+    """A custom v3 double whose ``enqueue(self, args)`` has no timeout parameter."""
+
+    async def enqueue(  # pyright: ignore[reportIncompatibleMethodOverride]  # Why: deliberately models a custom v3 Backend double whose enqueue predates acquire_timeout.
+        self, args: EnqueueArgs
+    ) -> JobRow:
+        return await super().enqueue(args)
+
+
+async def test_custom_v3_backend_without_acquire_timeout_accepts_none() -> None:
+    """``acquire_timeout=None`` must not pass the keyword to ``Backend.enqueue``:
+    existing custom v3 doubles declare ``enqueue(self, args)`` only."""
+    backend = _LegacyV3EnqueueBackend(FakeClock(_START))
+    client = JobsClient(backend=backend, clock=SystemClock())
+
+    handle = await client.enqueue(_typed_actor, _Payload(value=4), acquire_timeout=None)
+
+    assert handle.was_existing is False
+    assert handle.row.actor == _typed_actor.name
 
 
 async def test_taskq_enqueue_forwards_connection_and_allow_unregistered() -> None:

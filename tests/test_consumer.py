@@ -64,7 +64,7 @@ class _FakeBackend(FakeBackend):
         super().__init__(**kwargs)  # pyright: ignore[reportArgumentType]  Why: FakeBackend.__init__ expects specific Literal-typed keyword args; **kwargs forwarded from test call sites that pass correct values.
         self.enqueue_calls: list[EnqueueArgs] = []
 
-    async def enqueue(self, args: EnqueueArgs) -> JobRow:
+    async def enqueue(self, args: EnqueueArgs, *, acquire_timeout: float | None = None) -> JobRow:
         self.enqueue_calls.append(args)
         return make_job_row()
 

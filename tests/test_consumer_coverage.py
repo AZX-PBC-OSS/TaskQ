@@ -85,7 +85,7 @@ class _TxBackend(FakeBackend):
         ] = []
         self._enqueue_exc = enqueue_exc
 
-    async def enqueue(self, args: EnqueueArgs) -> JobRow:
+    async def enqueue(self, args: EnqueueArgs, *, acquire_timeout: float | None = None) -> JobRow:
         self.enqueue_calls.append(args)
         if self._enqueue_exc is not None:
             raise self._enqueue_exc

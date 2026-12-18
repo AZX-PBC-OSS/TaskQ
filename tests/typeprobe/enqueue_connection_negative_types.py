@@ -57,6 +57,20 @@ async def jobs_client_enqueue_with_connection_preserves_handle_type(
     assert_type(with_none, JobHandle[ResultA])
 
 
+async def jobs_client_enqueue_accepts_acquire_timeout(
+    client: JobsClient,
+) -> None:
+    """A finite positive checkout bound preserves ``JobHandle[ResultA]``."""
+    with_timeout = await client.enqueue(produce_a, Payload(), acquire_timeout=1.5)
+    assert_type(with_timeout, JobHandle[ResultA])
+
+
+async def taskq_enqueue_accepts_acquire_timeout(client: TaskQ) -> None:
+    """``TaskQ.enqueue`` accepts ``acquire_timeout`` and preserves the handle type."""
+    with_timeout = await client.enqueue(produce_a, Payload(), acquire_timeout=1.5)
+    assert_type(with_timeout, JobHandle[ResultA])
+
+
 async def taskq_enqueue_with_connection_preserves_handle_type(
     client: TaskQ,
     conn: asyncpg.Connection,
@@ -159,6 +173,24 @@ async def jobs_client_enqueue_rejects_invalid_connection_arguments(
         Payload(),
         conn,
     )  # MUST_ERROR(reportCallIssue, too-many-positional-arguments): connection is keyword-only
+
+
+async def jobs_client_and_taskq_reject_invalid_acquire_timeout(
+    client: JobsClient,
+    taskq: TaskQ,
+) -> None:
+    """``acquire_timeout`` must be numeric at the typed boundary."""
+    await client.enqueue(
+        produce_a,
+        Payload(),
+        acquire_timeout="slow",
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): str is not float | None
+
+    await taskq.enqueue(
+        produce_a,
+        Payload(),
+        acquire_timeout="slow",
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): str is not float | None
 
 
 async def taskq_enqueue_rejects_invalid_connection_arguments(

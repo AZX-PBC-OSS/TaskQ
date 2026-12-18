@@ -92,7 +92,7 @@ class _FakeBackend(FakeBackend):
         self.enqueue_with_conn_calls: list[object] = []
         self.mark_succeeded_with_conn_calls: list[object] = []
 
-    async def enqueue(self, args: object) -> JobRow:
+    async def enqueue(self, args: object, *, acquire_timeout: float | None = None) -> JobRow:
         self.enqueue_calls.append(args)
         return make_job_row()
 

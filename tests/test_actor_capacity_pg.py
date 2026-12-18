@@ -20,16 +20,18 @@ The stored row carries two families this tier proves end to end:
 """
 
 import asyncio
+import time
 from dataclasses import replace
 from datetime import UTC, datetime
 
+import asyncpg
 import pytest
 from pydantic import BaseModel
 
 from taskq import TaskQ
 from taskq.actor import ActorRef, actor
 from taskq.actor_config import ActorConfig, actor_config_from_ref
-from taskq.actor_config_ops import set_actor_config_capacity
+from taskq.actor_config_ops import move_actor_queue, set_actor_config_capacity
 from taskq.backend._protocol import JobFilter, JobRow
 from taskq.batch import EnqueueItem
 from taskq.client import JobsClient
@@ -523,3 +525,125 @@ async def test_get_actor_snapshots_pg_matches_in_memory(
     assert pg_snapshots["snap_unsynced"].actor_tags is None
     assert pg_snapshots["snap_synced"].actor_tags == ("tenant:acme", "ci")
     assert pg_snapshots["snap_ordered"].actor_tags == ("zeta", "alpha")
+
+
+async def test_resolve_actor_queue_uses_stored_assignment_and_follows_move_queue(
+    jobs_app: JobsApp,
+) -> None:
+    """Real PostgreSQL: stored assignment wins, a move converges after the
+    snapshot refreshes, and an unregistered actor keeps its declared queue."""
+    await _sync(
+        jobs_app,
+        _configs(replace(actor_config_from_ref(_producer_defaults_actor), queue="queue_one")),
+    )
+    client = JobsClient(jobs_app.backend, capacity_cache_ttl=0.0)
+
+    assert await client.resolve_actor_queue(_producer_defaults_actor) == "queue_one"
+
+    async with jobs_app.deps.dispatcher_pool.acquire() as conn:
+        await move_actor_queue(
+            conn,  # type: ignore[arg-type] # Why: PoolConnectionProxy delegates to the real Connection; asyncpg accepts it interchangeably.
+            _producer_defaults_actor.name,
+            "queue_two",
+            schema=jobs_app.deps.settings.schema_name,
+        )
+    assert await client.resolve_actor_queue(_producer_defaults_actor) == "queue_two"
+    assert await client.resolve_actor_queue(_live_mp_uncapped) == _live_mp_uncapped.queue
+
+
+async def test_taskq_enqueue_with_acquire_timeout_succeeds_on_one_connection_pool(
+    jobs_app: JobsApp,
+) -> None:
+    """A one-connection pool with a stale capacity cache must not deadlock: the
+    cache refresh and the enqueue run sequentially through pool checkouts."""
+    settings = jobs_app.deps.settings
+    await _sync(
+        jobs_app,
+        _configs(ActorConfig(actor=_live_mp_uncapped.name, max_concurrent=None, queue="default")),
+    )
+    small_pool = await asyncpg.create_pool(str(settings.pg_dsn), min_size=1, max_size=1)
+    try:
+        async with TaskQ(
+            pool=small_pool, schema=settings.schema_name, enable_redis=False
+        ) as producer:
+            first = await producer.enqueue(
+                _live_mp_uncapped, _Payload(value=1), acquire_timeout=2.0
+            )
+            producer._require_open().invalidate_actor_capacity_cache()  # pyright: ignore[reportPrivateUsage]  # Why: forces the stale-cache refresh on the next enqueue to exercise the one-connection pool path.
+            second = await producer.enqueue(
+                _live_mp_uncapped, _Payload(value=2), acquire_timeout=2.0
+            )
+
+        assert second.job_id != first.job_id
+        rows = await _actor_jobs(jobs_app, _live_mp_uncapped)
+        assert len(rows) == 2
+    finally:
+        await small_pool.close()
+
+
+async def test_taskq_enqueue_times_out_before_sql_when_pool_is_saturated(
+    jobs_app: JobsApp,
+) -> None:
+    """A saturated pool times out at the caller's acquire_timeout before SQL
+    runs and writes no new jobs row."""
+    settings = jobs_app.deps.settings
+    await _sync(
+        jobs_app,
+        _configs(ActorConfig(actor=_live_mp_uncapped.name, max_concurrent=None, queue="default")),
+    )
+    small_pool = await asyncpg.create_pool(str(settings.pg_dsn), min_size=1, max_size=1)
+    try:
+        async with TaskQ(
+            pool=small_pool, schema=settings.schema_name, enable_redis=False
+        ) as producer:
+            await producer.enqueue(_live_mp_uncapped, _Payload(value=1), acquire_timeout=2.0)
+            before = len(await _actor_jobs(jobs_app, _live_mp_uncapped))
+
+            async with small_pool.acquire():
+                started = time.monotonic()
+                with pytest.raises(TimeoutError):
+                    await producer.enqueue(
+                        _live_mp_uncapped, _Payload(value=2), acquire_timeout=0.05
+                    )
+                elapsed = time.monotonic() - started
+
+            after = len(await _actor_jobs(jobs_app, _live_mp_uncapped))
+
+        assert elapsed < 1.0
+        assert before == 1
+        assert after == before
+    finally:
+        await small_pool.close()
+
+
+async def test_taskq_enqueue_timeout_bounds_cold_capacity_refresh_checkout(
+    jobs_app: JobsApp,
+) -> None:
+    """A cold client's first enqueue honors its checkout bound before any SQL
+    and writes nothing when the only pooled connection is already checked out."""
+    settings = jobs_app.deps.settings
+    await _sync(
+        jobs_app,
+        _configs(ActorConfig(actor=_live_mp_uncapped.name, max_concurrent=None, queue="default")),
+    )
+    small_pool = await asyncpg.create_pool(str(settings.pg_dsn), min_size=1, max_size=1)
+    try:
+        async with TaskQ(
+            pool=small_pool, schema=settings.schema_name, enable_redis=False
+        ) as producer:
+            before = len(await _actor_jobs(jobs_app, _live_mp_uncapped))
+
+            async with small_pool.acquire():
+                started = time.monotonic()
+                with pytest.raises(TimeoutError):
+                    await producer.enqueue(
+                        _live_mp_uncapped, _Payload(value=1), acquire_timeout=0.05
+                    )
+                elapsed = time.monotonic() - started
+
+            after = len(await _actor_jobs(jobs_app, _live_mp_uncapped))
+
+        assert elapsed < 1.0
+        assert after == before
+    finally:
+        await small_pool.close()

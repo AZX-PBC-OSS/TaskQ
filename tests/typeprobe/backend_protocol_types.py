@@ -16,6 +16,7 @@ them on both pinned checkers.
 from __future__ import annotations
 
 from taskq.backend import Backend
+from taskq.backend._protocol import EnqueueArgs, JobRow
 from taskq.backend.clock import Clock, SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.testing.clock import FakeClock
@@ -25,6 +26,11 @@ from taskq.testing.in_memory import InMemoryBackend
 def accepts_backend(backend: Backend) -> None:
     """A backend consumer's injection point: anything satisfying the protocol is accepted."""
     _ = backend
+
+
+async def enqueue_accepts_acquire_timeout(backend: Backend, args: EnqueueArgs) -> JobRow:
+    """The protocol's enqueue carries the optional keyword-only checkout bound."""
+    return await backend.enqueue(args, acquire_timeout=1.5)
 
 
 def reads_elapsed_time(clock: Clock) -> float:

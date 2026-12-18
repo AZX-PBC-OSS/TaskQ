@@ -43,6 +43,16 @@ items carry the actor's default tags plus their own `EnqueueItem.tags`.
 implementing `get_actor_snapshots`. See the [Clients guide's actor defaults
 section](../guides/jobs-clients.md#actor-defaults-priority-and-tags).
 
+**Acquire timeout and strict queue resolution.** `TaskQ.enqueue()` and
+`JobsClient.enqueue()` accept a keyword-only `acquire_timeout` (a finite
+positive number of seconds) that bounds backend pool checkouts, including a
+cold or stale actor-config refresh; it is mutually exclusive with `connection=`.
+`resolve_actor_queue(ref)` returns the
+actor's stored `actor_config.queue`, falls back to `ref.queue` only when the
+latest queue snapshot refresh succeeded and the actor has no stored row yet,
+and raises `ActorQueueResolutionUnavailableError` when the snapshot cannot be
+confirmed. See the [exceptions reference](exceptions.md).
+
 `worst_case_client_close_timeout` computes the modelled worst-case tail of
 `TaskQ.close()` before a client instance exists (`from taskq.client import
 worst_case_client_close_timeout`). See the [Clients guide's close-sizing

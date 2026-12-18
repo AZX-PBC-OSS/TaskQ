@@ -120,7 +120,7 @@ class _FakeBackend(FakeBackend):
         self.write_order: list[tuple[str, UUID]] = []
         self.fail_batch_writes = fail_batch_writes
 
-    async def enqueue(self, args: EnqueueArgs) -> JobRow:
+    async def enqueue(self, args: EnqueueArgs, *, acquire_timeout: float | None = None) -> JobRow:
         self.enqueue_calls.append(args)
         self.write_order.append(("job", args.id))
         return make_job_row()

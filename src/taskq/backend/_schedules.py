@@ -8,7 +8,6 @@ private SQL templates across module boundaries.
 """
 
 import asyncio
-import math
 import time
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -48,6 +47,7 @@ from taskq.constants import (
     DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
     validate_positive,
 )
+from taskq.constants import validate_acquire_timeout as _validate_acquire_timeout
 from taskq.cron import compute_next_fire_after
 from taskq.obs import ScheduleBulkDrainOperation, get_logger, record_schedule_bulk_drain_timeout
 
@@ -73,17 +73,6 @@ _ZERO_UUID: Final[UUID] = UUID(int=0)
 _SCHEDULE_DRAIN_DEADLOCK_ATTEMPTS: Final[int] = 3
 _SCHEDULE_DRAIN_LOG_SAMPLE_LIMIT: Final[int] = 5
 _INT4_MAX_MS: Final[int] = 2_147_483_647
-
-
-def _validate_acquire_timeout(acquire_timeout: float) -> None:
-    if (
-        isinstance(acquire_timeout, bool)
-        or not math.isfinite(acquire_timeout)
-        or acquire_timeout <= 0
-    ):
-        raise ValueError(
-            f"acquire_timeout must be a positive finite number, got {acquire_timeout!r}"
-        )
 
 
 def _update_timeout_bounds_ms(acquire_timeout: float) -> tuple[int, int]:
