@@ -41,6 +41,7 @@ Design notes
   actor_queue_unavailable``. An explicit ``queue`` bypasses the resolver.
 """
 
+import asyncio
 import hashlib
 import math
 from collections.abc import Callable, Mapping, Sequence
@@ -49,6 +50,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, cast, get_args
 from uuid import UUID
 
+from asyncpg.exceptions import UndefinedTableError
 from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from opentelemetry import context as otel_context
@@ -306,10 +308,10 @@ def _sanitized_validation_errors(
             message = "Value error"
         elif error_type == "assertion_error":
             message = "Assertion failed"
-        elif error_type not in _KNOWN_VALIDATION_ERROR_TYPES:
-            # PydanticCustomError messages are application-defined too. A
-            # repr/JSON-escaped interpolation cannot be removed reliably by
-            # string replacement, so custom messages never cross the boundary.
+        elif error_type not in _KNOWN_VALIDATION_ERROR_TYPES or "ctx" in error:
+            # Built-in messages with context can interpolate rejected values
+            # too (for example a discriminated-union tag). Custom messages and
+            # contextual built-ins never cross this trust boundary verbatim.
             message = "Invalid value"
         projected.append(
             {
@@ -356,12 +358,17 @@ def _http_exception_response(exc: StarletteHTTPException) -> Response:
 def _client_error_http(exc: Exception) -> HTTPException | None:
     """Translate a client/backend enqueue failure into the HTTP error matrix."""
     if isinstance(exc, ActorQueueResolutionUnavailableError):
-        return _http_error(
-            503,
-            "actor_queue_unavailable",
-            "actor queue could not be resolved",
-            headers={"Retry-After": _RETRY_AFTER_SECS},
-        )
+        cause = exc.__cause__
+        if isinstance(cause, TimeoutError | SchemaNotMigratedError | UndefinedTableError):
+            # Preserve the specific backend failure the cache wrapped.
+            exc = cause
+        else:
+            return _http_error(
+                503,
+                "actor_queue_unavailable",
+                "actor queue could not be resolved",
+                headers={"Retry-After": _RETRY_AFTER_SECS},
+            )
     if isinstance(exc, ClientNotOpenError):
         return _http_error(
             503,
@@ -369,7 +376,7 @@ def _client_error_http(exc: Exception) -> HTTPException | None:
             "TaskQ client is not open",
             headers={"Retry-After": _RETRY_AFTER_SECS},
         )
-    if isinstance(exc, SchemaNotMigratedError):
+    if isinstance(exc, SchemaNotMigratedError | UndefinedTableError):
         return _http_error(
             503,
             "schema_not_migrated",
@@ -745,7 +752,8 @@ def create_router(
 
         if body.queue is None:
             try:
-                queue = await client.resolve_actor_queue(actor_schema.ref)
+                async with asyncio.timeout(acquire_timeout):
+                    queue = await client.resolve_actor_queue(actor_schema.ref)
             except Exception as exc:
                 mapped = _client_error_http(exc)
                 if mapped is not None:

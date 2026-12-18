@@ -351,18 +351,23 @@ async def test_jobs_client_and_taskq_forward_acquire_timeout() -> None:
     assert backend.enqueue_with_conn_calls == []
 
 
-async def test_acquire_timeout_bounds_legacy_capacity_and_queue_refreshes() -> None:
-    """A caller-bound refresh stays bounded when a legacy backend needs both reads."""
+@pytest.mark.parametrize("slow_read", ["capacity", "queue"], ids=["capacity-read", "queue-read"])
+async def test_acquire_timeout_bounds_legacy_capacity_and_queue_refreshes(
+    slow_read: str,
+) -> None:
+    """A caller-bound refresh stays bounded when either legacy read blocks."""
 
     class _SlowLegacyBackend(InMemoryBackend):
         enqueue_calls = 0
 
         async def get_actor_max_pending(self) -> dict[str, int | None]:
-            await asyncio.Event().wait()
+            if slow_read == "capacity":
+                await asyncio.Event().wait()
             return {}
 
         async def get_actor_queues(self) -> dict[str, str]:
-            await asyncio.Event().wait()
+            if slow_read == "queue":
+                await asyncio.Event().wait()
             return {}
 
         async def enqueue(

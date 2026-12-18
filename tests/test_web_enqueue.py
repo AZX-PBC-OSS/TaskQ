@@ -1,23 +1,35 @@
 """Behavioural tests for the embeddable HTTP enqueue router.
 
-The router is driven through a real FastAPI application and
+The unit tier drives the router through a real FastAPI application and
 ``httpx.AsyncClient`` over ``ASGITransport`` against a real ``JobsClient`` and
 ``InMemoryBackend`` wherever the client contract can be exercised that way.
 Only the rare transport failures that a unit backend cannot naturally produce
 are injected through the public ``TaskQClient`` seam.
+
+The integration tier at the bottom drives the same router through a real
+``TaskQ`` and ``PostgresBackend`` on a migrated PostgreSQL schema, proving
+direct-vs-HTTP parity, pool checkout bounds, stored defaults convergence, and
+dispatch of both HTTP-enqueued and raw-SQL-enqueued jobs by a real worker.
 """
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import json
+import math
 import subprocess
 import sys
+import time
 import warnings
 from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from importlib.resources import files
+from typing import Any, Literal
+from uuid import UUID
 
+import asyncpg
 import httpx
 import pytest
 import structlog
@@ -29,24 +41,38 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_core import PydanticCustomError
 
 import taskq.obs._otel as otel_mod
+from taskq import TaskQ
 from taskq._ids import new_uuid
+from taskq._json import dumps_jsonb_str
+from taskq._reaper import reap_cancelled_child
 from taskq.actor import ActorRef, actor
-from taskq.backend._protocol import JobFilter
+from taskq.actor_config import actor_config_from_ref
+from taskq.actor_config_ops import move_actor_queue
+from taskq.backend._protocol import JobFilter, JobRow
 from taskq.client import JobsClient
+from taskq.constants import require_schema
 from taskq.exceptions import (
     ClientNotOpenError,
+    IdempotencyKeyActorMismatchError,
     IdempotencyKeyLockTimeoutError,
+    MaxPendingExceededError,
     MaxPendingLockTimeoutError,
     PayloadValidationError,
     SchemaNotMigratedError,
+    SingletonCollisionError,
     UniqueForLockTimeoutError,
     UnknownQueueError,
 )
 from taskq.retry import RetryPolicy
-from taskq.settings import TaskQSettings
+from taskq.settings import TaskQSettings, WorkerSettings
+from taskq.testing.assertions import wait_for_condition
 from taskq.testing.clock import FakeClock
+from taskq.testing.fixtures import ModulePgSchema
+from taskq.testing.health import unique_health_sock_path
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.otel import setup_tracer
+from taskq.testing.pg import seed_actors
+from taskq.testing.settings import make_integration_settings_dict
 from taskq.web._token_auth import token_auth as leaf_token_auth
 from taskq.web.enqueue import EnqueueRequest, EnqueueResponse, create_router
 
@@ -82,6 +108,18 @@ class _CustomErrorPayload(BaseModel):
         raise PydanticCustomError("payload_rejection", "rejected {value}", {"value": repr(value)})
 
 
+class _CardPayment(BaseModel):
+    kind: Literal["card"]
+
+
+class _BankPayment(BaseModel):
+    kind: Literal["bank"]
+
+
+class _PaymentPayload(BaseModel):
+    payment: _CardPayment | _BankPayment = Field(discriminator="kind")
+
+
 @actor(name="process_order")
 async def _process_order(payload: _OrderPayload) -> None:
     pass
@@ -99,6 +137,11 @@ async def _reject_secret_payload(payload: _SecretivePayload) -> None:
 
 @actor(name="reject_custom_error_payload")
 async def _reject_custom_error_payload(payload: _CustomErrorPayload) -> None:
+    pass
+
+
+@actor(name="validate_payment")
+async def _validate_payment(payload: _PaymentPayload) -> None:
     pass
 
 
@@ -142,6 +185,14 @@ def _make_singleton_actor(
 
 def _make_capped_actor(name: str, max_pending: int) -> ActorRef[_OrderPayload, None]:
     @actor(name=name, max_pending=max_pending)
+    async def _handler(payload: _OrderPayload) -> None:
+        pass
+
+    return _handler
+
+
+def _make_unique_actor(name: str, window: timedelta) -> ActorRef[_OrderPayload, None]:
+    @actor(name=name, unique_for=window)
     async def _handler(payload: _OrderPayload) -> None:
         pass
 
@@ -790,6 +841,24 @@ async def test_invalid_enqueue_option_does_not_echo_the_rejected_value() -> None
 
     assert response.status_code == 422
     assert response.json()["error"] == "validation_error"
+    assert secret not in response.text
+    assert await _job_count(backend) == 0
+
+
+async def test_discriminated_union_validation_does_not_echo_the_rejected_tag() -> None:
+    app, backend, _client = _make_jobs_app([_validate_payment])
+    secret = "DISCRIMINATOR-SECRET"
+    async with _asgi_client(app) as client:
+        response = await client.post(
+            "/v1/jobs",
+            json=_job_body(actor="validate_payment", payload={"payment": {"kind": secret}}),
+        )
+
+    assert response.status_code == 422
+    body = response.json()
+    assert body["error"] == "validation_error"
+    assert body["detail"][0]["type"] == "union_tag_invalid"
+    assert set(body["detail"][0]) == {"loc", "msg", "type"}
     assert secret not in response.text
     assert await _job_count(backend) == 0
 
@@ -1512,3 +1581,637 @@ def test_enqueue_request_and_response_models_expose_expected_contract() -> None:
         "deduplicated",
         "deduplicated_onto_terminal",
     }
+
+
+# ── Real-PostgreSQL integration tier ─────────────────────────────────────
+
+
+def _make_pg_app(
+    tq: TaskQ,
+    actors: Sequence[ActorRef[Any, Any]],
+    *,
+    settings: TaskQSettings | Mapping[str, str | None] | None = None,
+) -> FastAPI:
+    return _app_for_client(
+        tq, actors, settings=settings if settings is not None else _dev_settings()
+    )
+
+
+async def _pg_jobs_for(tq: TaskQ, actor_name: str) -> list[JobRow]:
+    page = await tq.list(JobFilter(actor=actor_name))
+    return page.jobs
+
+
+async def _sync_stored_defaults(
+    conn: asyncpg.Connection,
+    schema: str,
+    ref: ActorRef[Any, Any],
+    *,
+    stored_queue: str,
+    default_priority: int,
+    actor_tags: tuple[str, ...],
+) -> None:
+    from taskq.worker.startup import sync_actor_config
+
+    await sync_actor_config(
+        conn,
+        [
+            replace(
+                actor_config_from_ref(ref),
+                queue=stored_queue,
+                default_priority=default_priority,
+                actor_tags=actor_tags,
+            )
+        ],
+        schema=schema,
+    )
+
+
+class TestEnqueuePostgresIntegration:
+    """Real PostgreSQL, real TaskQ/PostgresBackend, and real worker dispatch."""
+
+    pytestmark = pytest.mark.integration
+
+    async def test_unique_for_parity_between_direct_and_http(
+        self,
+        module_pg_schema: ModulePgSchema,
+        clean_pg_conn: asyncpg.Connection,
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        direct_actor = _make_unique_actor("pg_unique_direct", timedelta(minutes=5))
+        http_actor = _make_unique_actor("pg_unique_http", timedelta(minutes=5))
+        await seed_actors(clean_pg_conn, schema, actors=[direct_actor, http_actor])
+
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema, enable_redis=False) as tq:
+            app = _make_pg_app(tq, [direct_actor, http_actor])
+            direct_first = await tq.enqueue(
+                direct_actor, _OrderPayload(value=1), identity_key="shared-entity"
+            )
+            direct_second = await tq.enqueue(
+                direct_actor, _OrderPayload(value=2), identity_key="shared-entity"
+            )
+            async with _asgi_client(app) as client:
+                http_first = await client.post(
+                    "/v1/jobs",
+                    json=_job_body(actor=http_actor.name, identity_key="shared-entity"),
+                )
+                http_second = await client.post(
+                    "/v1/jobs",
+                    json=_job_body(actor=http_actor.name, identity_key="shared-entity"),
+                )
+
+            assert direct_first.was_existing is False
+            assert direct_second.was_existing is True
+            assert direct_second.job_id == direct_first.job_id
+            assert http_first.status_code == 201
+            assert http_second.status_code == 200
+            assert http_second.json()["job_id"] == http_first.json()["job_id"]
+            assert http_second.json()["deduplicated"] is True
+            assert http_second.json()["deduplicated_onto_terminal"] is False
+            assert len(await _pg_jobs_for(tq, direct_actor.name)) == 1
+            assert len(await _pg_jobs_for(tq, http_actor.name)) == 1
+
+    @pytest.mark.parametrize(
+        ("time_budget", "expect_retry_after"),
+        [
+            pytest.param(timedelta(seconds=30), True, id="with-deadline"),
+            pytest.param(None, False, id="without-deadline"),
+        ],
+    )
+    async def test_singleton_collision_parity_between_direct_and_http(
+        self,
+        module_pg_schema: ModulePgSchema,
+        clean_pg_conn: asyncpg.Connection,
+        time_budget: timedelta | None,
+        expect_retry_after: bool,
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        direct_actor = _make_singleton_actor("pg_singleton_direct", time_budget=time_budget)
+        http_actor = _make_singleton_actor("pg_singleton_http", time_budget=time_budget)
+        await seed_actors(clean_pg_conn, schema, actors=[direct_actor, http_actor])
+
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema, enable_redis=False) as tq:
+            app = _make_pg_app(tq, [direct_actor, http_actor])
+            direct_first = await tq.enqueue(direct_actor, _OrderPayload(value=1))
+            with pytest.raises(SingletonCollisionError) as collision:
+                await tq.enqueue(direct_actor, _OrderPayload(value=2))
+            async with _asgi_client(app) as client:
+                http_first = await client.post("/v1/jobs", json=_job_body(actor=http_actor.name))
+                http_second = await client.post("/v1/jobs", json=_job_body(actor=http_actor.name))
+
+            assert direct_first.was_existing is False
+            retry_after = collision.value.retry_after
+            assert http_first.status_code == 201
+            assert http_second.status_code == 409
+            assert http_second.json()["error"] == "singleton_collision"
+            if expect_retry_after:
+                assert retry_after is not None
+                assert http_second.headers["retry-after"] == str(
+                    math.ceil(retry_after.total_seconds())
+                )
+            else:
+                assert retry_after is None
+                assert "retry-after" not in http_second.headers
+            assert len(await _pg_jobs_for(tq, direct_actor.name)) == 1
+            assert len(await _pg_jobs_for(tq, http_actor.name)) == 1
+
+    async def test_max_pending_parity_between_direct_and_http(
+        self,
+        module_pg_schema: ModulePgSchema,
+        clean_pg_conn: asyncpg.Connection,
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        direct_actor = _make_capped_actor("pg_capped_direct", 1)
+        http_actor = _make_capped_actor("pg_capped_http", 1)
+        await seed_actors(clean_pg_conn, schema, actors=[direct_actor, http_actor])
+
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema, enable_redis=False) as tq:
+            app = _make_pg_app(tq, [direct_actor, http_actor])
+            direct_first = await tq.enqueue(direct_actor, _OrderPayload(value=1))
+            with pytest.raises(MaxPendingExceededError) as capped:
+                await tq.enqueue(direct_actor, _OrderPayload(value=2))
+            async with _asgi_client(app) as client:
+                http_first = await client.post("/v1/jobs", json=_job_body(actor=http_actor.name))
+                http_second = await client.post("/v1/jobs", json=_job_body(actor=http_actor.name))
+
+            assert direct_first.was_existing is False
+            assert capped.value.current_count == 1
+            assert http_first.status_code == 201
+            assert http_second.status_code == 429
+            assert http_second.json()["error"] == "max_pending_exceeded"
+            assert http_second.headers["retry-after"] == "2"
+            assert len(await _pg_jobs_for(tq, direct_actor.name)) == 1
+            assert len(await _pg_jobs_for(tq, http_actor.name)) == 1
+
+    async def test_idempotency_dedup_and_terminal_flag_parity_between_direct_and_http(
+        self,
+        module_pg_schema: ModulePgSchema,
+        clean_pg_conn: asyncpg.Connection,
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        direct_actor = _make_queued_actor("pg_idem_direct", "pg_idem_direct_queue")
+        http_actor = _make_queued_actor("pg_idem_http", "pg_idem_http_queue")
+        await seed_actors(clean_pg_conn, schema, actors=[direct_actor, http_actor])
+
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema, enable_redis=False) as tq:
+            app = _make_pg_app(tq, [direct_actor, http_actor])
+            direct_first = await tq.enqueue(
+                direct_actor, _OrderPayload(value=1), idempotency_key="direct-key"
+            )
+            direct_live = await tq.enqueue(
+                direct_actor, _OrderPayload(value=2), idempotency_key="direct-key"
+            )
+            direct_cancel = await tq.cancel(direct_first.job_id)
+            direct_terminal = await tq.enqueue(
+                direct_actor, _OrderPayload(value=3), idempotency_key="direct-key"
+            )
+
+            async with _asgi_client(app) as client:
+                http_first = await client.post(
+                    "/v1/jobs",
+                    json=_job_body(actor=http_actor.name, idempotency_key="http-key"),
+                )
+                http_live = await client.post(
+                    "/v1/jobs",
+                    json=_job_body(actor=http_actor.name, idempotency_key="http-key"),
+                )
+                http_cancel = await tq.cancel(UUID(http_first.json()["job_id"]))
+                http_terminal = await client.post(
+                    "/v1/jobs",
+                    json=_job_body(actor=http_actor.name, idempotency_key="http-key"),
+                )
+
+            assert direct_first.was_existing is False
+            assert direct_live.was_existing is True
+            assert direct_live.deduplicated_onto_terminal is False
+            assert direct_cancel.new_status == "cancelled"
+            assert direct_terminal.was_existing is True
+            assert direct_terminal.job_id == direct_first.job_id
+            assert direct_terminal.deduplicated_onto_terminal is True
+
+            assert http_first.status_code == 201
+            assert http_first.json()["deduplicated"] is False
+            assert http_first.json()["deduplicated_onto_terminal"] is False
+            assert http_live.status_code == 200
+            assert http_live.json()["job_id"] == http_first.json()["job_id"]
+            assert http_live.json()["deduplicated"] is True
+            assert http_live.json()["deduplicated_onto_terminal"] is False
+            assert http_cancel.new_status == "cancelled"
+            assert http_terminal.status_code == 200
+            assert http_terminal.json()["job_id"] == http_first.json()["job_id"]
+            assert http_terminal.json()["deduplicated"] is True
+            assert http_terminal.json()["deduplicated_onto_terminal"] is True
+            assert len(await _pg_jobs_for(tq, direct_actor.name)) == 1
+            assert len(await _pg_jobs_for(tq, http_actor.name)) == 1
+
+    async def test_cross_actor_idempotency_mismatch_parity_between_direct_and_http(
+        self,
+        module_pg_schema: ModulePgSchema,
+        clean_pg_conn: asyncpg.Connection,
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        direct_owner = _make_queued_actor("pg_idem_direct_owner", "pg_idem_owner_queue")
+        direct_other = _make_queued_actor("pg_idem_direct_other", "pg_idem_owner_queue")
+        http_owner = _make_queued_actor("pg_idem_http_owner", "pg_idem_http_queue")
+        http_other = _make_queued_actor("pg_idem_http_other", "pg_idem_http_queue")
+        await seed_actors(
+            clean_pg_conn, schema, actors=[direct_owner, direct_other, http_owner, http_other]
+        )
+
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema, enable_redis=False) as tq:
+            app = _make_pg_app(tq, [http_owner, http_other])
+            owner = await tq.enqueue(
+                direct_owner, _OrderPayload(value=1), idempotency_key="direct-shared"
+            )
+            with pytest.raises(IdempotencyKeyActorMismatchError) as mismatch:
+                await tq.enqueue(
+                    direct_other, _OrderPayload(value=2), idempotency_key="direct-shared"
+                )
+            async with _asgi_client(app) as client:
+                http_owner_response = await client.post(
+                    "/v1/jobs",
+                    json=_job_body(actor=http_owner.name, idempotency_key="http-shared"),
+                )
+                http_collision = await client.post(
+                    "/v1/jobs",
+                    json=_job_body(actor=http_other.name, idempotency_key="http-shared"),
+                )
+
+            assert owner.was_existing is False
+            assert mismatch.value.actor == direct_other.name
+            assert mismatch.value.existing_actor == direct_owner.name
+            assert mismatch.value.existing_job_id == owner.job_id
+            assert http_owner_response.status_code == 201
+            assert http_collision.status_code == 409
+            assert http_collision.json()["error"] == "idempotency_key_actor_mismatch"
+            assert len(await _pg_jobs_for(tq, direct_owner.name)) == 1
+            assert len(await _pg_jobs_for(tq, direct_other.name)) == 0
+            assert len(await _pg_jobs_for(tq, http_owner.name)) == 1
+            assert len(await _pg_jobs_for(tq, http_other.name)) == 0
+
+    async def test_omitted_queue_converges_stored_defaults_and_move_queue(
+        self,
+        module_pg_schema: ModulePgSchema,
+        clean_pg_conn: asyncpg.Connection,
+    ) -> None:
+        schema = module_pg_schema.schema_name
+
+        @actor(name="pg_convergence_actor", queue="declared_queue", priority=1, tags=["declared"])
+        async def convergence_actor(payload: _OrderPayload) -> None:
+            pass
+
+        await seed_actors(clean_pg_conn, schema, actors=[convergence_actor])
+        await _sync_stored_defaults(
+            clean_pg_conn,
+            schema,
+            convergence_actor,
+            stored_queue=convergence_actor.queue,
+            default_priority=6,
+            actor_tags=("stored-a", "stored-b"),
+        )
+        await move_actor_queue(clean_pg_conn, convergence_actor.name, "first_queue", schema=schema)
+
+        async with TaskQ(
+            settings={
+                "pg_dsn": module_pg_schema.pg_dsn,
+                "schema_name": schema,
+                "actor_defaults": "stored",
+            },
+            enable_redis=False,
+        ) as tq:
+            app = _make_pg_app(tq, [convergence_actor])
+            async with _asgi_client(app) as client:
+                first = await client.post(
+                    "/v1/jobs",
+                    json=_job_body(actor=convergence_actor.name, tags=["call-one"]),
+                )
+                assert first.status_code == 201
+                assert first.json()["queue"] == "first_queue"
+                first_row = await tq.get_row(UUID(first.json()["job_id"]))
+                assert first_row is not None
+                assert first_row.queue == "first_queue"
+                assert first_row.priority == 6
+                assert first_row.tags == ("stored-a", "stored-b", "call-one")
+
+                await _sync_stored_defaults(
+                    clean_pg_conn,
+                    schema,
+                    convergence_actor,
+                    stored_queue="first_queue",
+                    default_priority=3,
+                    actor_tags=("converged",),
+                )
+                await move_actor_queue(
+                    clean_pg_conn, convergence_actor.name, "second_queue", schema=schema
+                )
+                tq._require_open().invalidate_actor_capacity_cache()  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ exposes no public invalidation; the test forces the post-move snapshot refresh.
+
+                second = await client.post(
+                    "/v1/jobs",
+                    json=_job_body(actor=convergence_actor.name, tags=["call-two"]),
+                )
+                assert second.status_code == 201
+                assert second.json()["queue"] == "second_queue"
+                second_row = await tq.get_row(UUID(second.json()["job_id"]))
+                assert second_row is not None
+                assert second_row.queue == "second_queue"
+                assert second_row.priority == 3
+                assert second_row.tags == ("converged", "call-two")
+
+    async def test_explicit_queue_overrides_stored_assignment_on_post_jobs(
+        self,
+        module_pg_schema: ModulePgSchema,
+        clean_pg_conn: asyncpg.Connection,
+    ) -> None:
+        schema = module_pg_schema.schema_name
+
+        @actor(
+            name="pg_override_actor", queue="declared_override_queue", priority=1, tags=["declared"]
+        )
+        async def override_actor(payload: _OrderPayload) -> None:
+            pass
+
+        await seed_actors(clean_pg_conn, schema, actors=[override_actor])
+        await _sync_stored_defaults(
+            clean_pg_conn,
+            schema,
+            override_actor,
+            stored_queue=override_actor.queue,
+            default_priority=5,
+            actor_tags=("stored",),
+        )
+        await move_actor_queue(clean_pg_conn, override_actor.name, "stored_queue", schema=schema)
+
+        async with TaskQ(
+            settings={
+                "pg_dsn": module_pg_schema.pg_dsn,
+                "schema_name": schema,
+                "actor_defaults": "stored",
+            },
+            enable_redis=False,
+        ) as tq:
+            app = _make_pg_app(tq, [override_actor])
+            async with _asgi_client(app) as client:
+                response = await client.post(
+                    "/v1/jobs",
+                    json=_job_body(
+                        actor=override_actor.name,
+                        queue="explicit_queue",
+                        tags=["explicit-call"],
+                    ),
+                )
+                assert response.status_code == 201
+                assert response.json()["queue"] == "explicit_queue"
+                row = await tq.get_row(UUID(response.json()["job_id"]))
+                assert row is not None
+                assert row.queue == "explicit_queue"
+                assert row.priority == 5
+                assert row.tags == ("stored", "explicit-call")
+                assert await tq.resolve_actor_queue(override_actor) == "stored_queue"
+
+    async def test_post_jobs_reports_an_unmigrated_schema_during_queue_resolution(
+        self,
+        module_pg_schema: ModulePgSchema,
+    ) -> None:
+        queued = _make_queued_actor("pg_unmigrated_actor", "unmigrated_queue")
+
+        async with TaskQ(
+            dsn=module_pg_schema.pg_dsn,
+            schema="missing_enqueue_schema",
+            enable_redis=False,
+        ) as tq:
+            app = _make_pg_app(tq, [queued])
+            async with _asgi_client(app) as client:
+                response = await client.post("/v1/jobs", json=_job_body(actor=queued.name))
+
+        assert response.status_code == 503
+        assert response.json() == {
+            "error": "schema_not_migrated",
+            "detail": "TaskQ schema is not migrated",
+        }
+        assert response.headers["retry-after"] == "2"
+
+    async def test_post_jobs_succeeds_on_one_connection_pool_with_stale_capacity_cache(
+        self,
+        module_pg_schema: ModulePgSchema,
+        clean_pg_conn: asyncpg.Connection,
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        queued = _make_queued_actor("pg_single_conn_actor", "single_conn_queue")
+        await seed_actors(clean_pg_conn, schema, actors=[queued])
+        pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
+        try:
+            async with TaskQ(pool=pool, schema=schema, enable_redis=False) as tq:
+                app = _make_pg_app(tq, [queued])
+                async with _asgi_client(app) as client:
+                    first = await client.post("/v1/jobs", json=_job_body(actor=queued.name))
+                    tq._require_open().invalidate_actor_capacity_cache()  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ exposes no public invalidation; the test forces the stale-cache refresh on a one-connection pool.
+                    async with asyncio.timeout(10.0):
+                        second = await client.post("/v1/jobs", json=_job_body(actor=queued.name))
+
+                assert first.status_code == 201
+                assert second.status_code == 201
+                jobs = await _pg_jobs_for(tq, queued.name)
+                assert {job.id for job in jobs} == {
+                    UUID(first.json()["job_id"]),
+                    UUID(second.json()["job_id"]),
+                }
+                assert {job.queue for job in jobs} == {"single_conn_queue"}
+        finally:
+            await pool.close()
+
+    @pytest.mark.parametrize(
+        ("acquire_timeout", "elapsed_limit"),
+        [
+            pytest.param(0.1, 1.0, id="outer-acquire-timeout"),
+            pytest.param(2.5, 3.0, id="cache-read-timeout"),
+        ],
+    )
+    async def test_post_jobs_returns_503_when_one_connection_pool_is_held_past_acquire_timeout(
+        self,
+        module_pg_schema: ModulePgSchema,
+        clean_pg_conn: asyncpg.Connection,
+        acquire_timeout: float,
+        elapsed_limit: float,
+    ) -> None:
+        schema = module_pg_schema.schema_name
+        queued = _make_queued_actor("pg_held_conn_actor", "held_conn_queue")
+        await seed_actors(clean_pg_conn, schema, actors=[queued])
+        pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
+        try:
+            async with TaskQ(pool=pool, schema=schema, enable_redis=False) as tq:
+                app = _make_pg_app(
+                    tq,
+                    [queued],
+                    settings=_dev_settings(TASKQ_ADMIN_ACQUIRE_TIMEOUT=str(acquire_timeout)),
+                )
+                async with _asgi_client(app) as client:
+                    warm = await client.post("/v1/jobs", json=_job_body(actor=queued.name))
+                    assert warm.status_code == 201
+                    tq._require_open().invalidate_actor_capacity_cache()  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ exposes no public invalidation; the held-pool request must also bound its stale queue refresh.
+                    async with pool.acquire():
+                        started = time.monotonic()
+                        response = await client.post("/v1/jobs", json=_job_body(actor=queued.name))
+                        elapsed = time.monotonic() - started
+
+                assert response.status_code == 503
+                assert response.json() == {
+                    "error": "postgres_unavailable",
+                    "detail": "postgres_unavailable",
+                }
+                assert response.headers["retry-after"] == "2"
+                assert elapsed < elapsed_limit
+                jobs = await _pg_jobs_for(tq, queued.name)
+                assert [str(job.id) for job in jobs] == [warm.json()["job_id"]]
+        finally:
+            await pool.close()
+
+    async def test_http_and_raw_sql_jobs_share_schema_and_complete_on_real_worker(
+        self,
+        module_pg_schema: ModulePgSchema,
+        clean_pg_conn: asyncpg.Connection,
+    ) -> None:
+        from taskq.worker.run import worker_main_async
+
+        schema = module_pg_schema.schema_name
+        executed: list[int] = []
+
+        @actor(
+            name="pg_worker_actor",
+            queue="pg_worker_queue",
+            priority=4,
+            tags=["actor-default"],
+        )
+        async def worker_actor(payload: _OrderPayload) -> None:
+            executed.append(payload.value)
+
+        await seed_actors(clean_pg_conn, schema, actors=[worker_actor])
+        raw_asset = (
+            files("taskq.contracts").joinpath("core_insert_v1.sql").read_bytes().decode("utf-8")
+        )
+        rendered_sql = raw_asset.replace('"{schema}"', f'"{require_schema(schema)}"')
+
+        async with TaskQ(dsn=module_pg_schema.pg_dsn, schema=schema, enable_redis=False) as tq:
+            app = _make_pg_app(tq, [worker_actor])
+            traceparent, trace_id, span_id = _valid_traceparent()
+            async with _asgi_client(app) as client:
+                http_response = await client.post(
+                    "/v1/jobs",
+                    json=_job_body(
+                        actor=worker_actor.name,
+                        payload={"value": 101},
+                        tags=["http-tag"],
+                        metadata={"channel": "http"},
+                    ),
+                    headers={"traceparent": traceparent},
+                )
+            assert http_response.status_code == 201
+            http_job_id = UUID(http_response.json()["job_id"])
+
+            raw_row = await clean_pg_conn.fetchrow(
+                rendered_sql,
+                worker_actor.name,
+                dumps_jsonb_str({"value": 202}),
+                None,  # priority: use the stored actor default
+                None,  # scheduled_at
+                None,  # identity_key
+                None,  # fairness_key
+                None,  # idempotency_key
+                None,  # idempotency_scope
+                None,  # start_to_close_seconds
+                None,  # heartbeat_timeout_seconds
+                None,  # schedule_to_close_seconds
+                ["sql-tag"],
+                dumps_jsonb_str({"channel": "sql"}),
+                None,  # trace_id
+                None,  # span_id
+            )
+            assert raw_row is not None
+            raw_job_id = raw_row["id"]
+            assert isinstance(raw_job_id, UUID)
+
+            http_row = await tq.get_row(http_job_id)
+            raw_persisted = await tq.get_row(raw_job_id)
+            assert http_row is not None
+            assert raw_persisted is not None
+            assert http_row.queue == "pg_worker_queue"
+            assert http_row.priority == 4
+            assert http_row.tags == ("actor-default", "http-tag")
+            assert http_row.metadata == {"channel": "http"}
+            assert http_row.trace_id == trace_id
+            assert http_row.span_id == span_id
+            assert raw_persisted.queue == "pg_worker_queue"
+            assert raw_persisted.priority == 4
+            assert raw_persisted.tags == ("actor-default", "sql-tag")
+            assert raw_persisted.metadata == {"channel": "sql"}
+            assert raw_persisted.trace_id is None
+            assert raw_persisted.span_id is None
+
+            worker_settings = WorkerSettings.load_from_dict(
+                make_integration_settings_dict(
+                    module_pg_schema.pg_dsn,
+                    schema_name=schema,
+                    queues="pg_worker_queue",
+                    notify_poll_interval="30.0",
+                    health_socket_path=unique_health_sock_path("web_enqueue"),
+                )
+            )
+            ready = asyncio.Event()
+            worker = asyncio.create_task(
+                worker_main_async(
+                    worker_settings,
+                    actor_registry={worker_actor.name: worker_actor},
+                    cron_registry=[],
+                    until_idle=True,
+                    idle_settle_window=0.5,
+                    idle_poll_interval=0.1,
+                    idle_max_runtime=60.0,
+                    configure_logging=False,
+                    ready_event=ready,
+                )
+            )
+            try:
+                await wait_for_condition(
+                    lambda: ready.is_set() or worker.done(),
+                    description="the real worker signalling readiness",
+                    timeout=120.0,
+                )
+                if worker.done():
+                    pytest.fail(f"the worker exited before readiness: {worker.result()!r}")
+
+                async def _both_succeeded() -> bool:
+                    rows = [
+                        await tq.get_row(http_job_id),
+                        await tq.get_row(raw_job_id),
+                    ]
+                    return all(row is not None and row.status == "succeeded" for row in rows)
+
+                await wait_for_condition(
+                    _both_succeeded,
+                    description="the HTTP and raw SQL jobs to succeed on a real worker",
+                    timeout=60.0,
+                    poll_interval=0.05,
+                )
+                await wait_for_condition(
+                    lambda: worker.done(),
+                    description="the drain-mode worker to exit after the queue emptied",
+                    timeout=60.0,
+                )
+                assert await worker == 0
+            finally:
+                if not worker.done():
+                    worker.cancel()
+                    await reap_cancelled_child(worker)
+                else:
+                    with contextlib.suppress(BaseException):
+                        await worker
+
+            finished_http = await tq.get_row(http_job_id)
+            finished_raw = await tq.get_row(raw_job_id)
+            assert finished_http is not None
+            assert finished_raw is not None
+            assert finished_http.status == "succeeded"
+            assert finished_raw.status == "succeeded"
+            assert finished_http.trace_id == trace_id
+            assert finished_http.span_id == span_id
+            assert sorted(executed) == [101, 202]
