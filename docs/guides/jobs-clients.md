@@ -640,6 +640,7 @@ async def enqueue(
     metadata: dict[str, object] | None = None,
     tags: list[str] | None = None,
     connection: "asyncpg.Connection | PoolConnectionProxy | None" = None,
+    acquire_timeout: float | None = None,
 ) -> JobHandle[R]: ...
 ```
 
@@ -666,6 +667,7 @@ typed `JobHandle[R]`.
 | `metadata` | `dict[str, object] \| None` | `{}` | Per-job metadata in the `jobs.metadata` JSONB column. The `singleton` key is merged in when applicable, and your dict is never mutated. The reserved keys `batch_id`, `cron_schedule_id`, and `root_job_id` are stripped rather than rejected, so a caller cannot self-assert batch membership, cron provenance, or fan-out ancestry. |
 | `tags` | `list[str] \| None` | `[]` | Per-job tags in `jobs.tags`. Must match `\A\w(?:[\w\-:]*\w)?\Z`, 1 to 255 characters, with interior colons allowed. Unioned with the actor's default tags; `None` and `[]` add nothing. See [Tags](#tags). |
 | `connection` | `asyncpg.Connection \| PoolConnectionProxy \| None` | `None` | Your own connection for the INSERT. See [Transactional enqueue](#transactional-enqueue-connection). |
+| `acquire_timeout` | `float \| None` | `None` | Maximum seconds to wait when checking out a pool connection before SQL hits the wire; raises `TimeoutError` on expiry. Must be a finite positive float (not `bool`), and is mutually exclusive with `connection=` (passing both raises `ValueError`). |
 
 ### Queue overrides: first placement only
 

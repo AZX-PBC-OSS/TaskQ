@@ -349,7 +349,7 @@ The admin UI has its own bind address, action switches, and safety gates.
 | `TASKQ_ADMIN_PORT` | `admin_port` | int | `8080` | `1` to `65535` | Bind port for `taskq ui serve`. |
 | `TASKQ_ADMIN_URL` | `admin_url` | str | `http://localhost:8080` | | Public base URL of the admin UI as a browser sees it. The example trigger app uses it to build redirect URLs. |
 | `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `admin_max_sse_connections` | int | `50` | `>= 1` | Concurrent SSE connections the admin UI will serve. |
-| `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `admin_acquire_timeout` | float | `5.0` | `> 0`, seconds | Bounds every wait an admin, progress, or SAML callback request makes for a pool connection or a Redis read before its own query runs, and the pool checkouts of `taskq flows cancel` and `taskq flows retry`. |
+| `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `admin_acquire_timeout` | float | `5.0` | `> 0`, seconds | Shared across mounted web routers: bounds every wait an admin, progress, HTTP enqueue, or SAML callback request makes for a pool connection, strict queue resolution, or a Redis read before its own query runs, plus the pool checkouts of `taskq flows cancel` and `taskq flows retry`. |
 | `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` | `admin_ui_polling_interval_seconds` | float | `2.0` | `>= 0.1`, seconds | How often polling admin pages refresh. Dead-letter pages do not poll. |
 | `TASKQ_ADMIN_WORKER_LIVENESS_SECONDS` | `admin_worker_liveness_seconds` | int | `30` | `>= 1`, seconds | How recent a worker's `last_seen_at` must be for the worker to count as alive. It drives the admin orphan banner, the live worker gauge, and the leader's watchdog verdict. |
 | `TASKQ_ADMIN_ACTIONS_ENABLED` | `admin_actions_enabled` | bool | `false` | | Allows state-changing actions in the admin UI: run a schedule now, enable, disable, or skip a schedule, retry a job, cancel a job, pause or resume a queue, and set a queue's `max_concurrent` cap. |
@@ -379,7 +379,10 @@ is refused rather than truncated.
 
 ## HTTP Enqueue
 
-Settings for `taskq.web.enqueue.create_router`.
+Settings for `taskq.web.enqueue.create_router`. Strict omitted-queue resolution
+and storage checkout timeouts on this router are bounded by the shared
+`TASKQ_ADMIN_ACQUIRE_TIMEOUT` setting (default `5.0` seconds), which also
+governs the admin UI, progress, and SAML callback routers in the same process.
 
 | Environment Variable | Field | Type | Default | Bounds / Notes | Description |
 |---|---|---|---|---|---|

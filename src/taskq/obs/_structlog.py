@@ -690,6 +690,8 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         # Admin bounded-read and Postgres timeout surfaces.
         "admin-postgres-timeout",
         "fleet-snapshot-abandoned-read-failed",
+        # HTTP enqueue router queue-resolution and storage checkout timeouts.
+        "enqueue-request-timeout",
     }
 )
 

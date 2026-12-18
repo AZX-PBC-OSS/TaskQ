@@ -18,12 +18,15 @@ guide](../guides/enqueue-contract.md) are the task-oriented walkthroughs.
         - EnqueueRequest
         - EnqueueResponse
         - EnqueueErrorResponse
+        - EnqueueValidationError
+        - ActorSchemaResponse
 
 The [language-neutral enqueue guide](../guides/enqueue-contract.md) is the
 producer-facing walkthrough: mounting conventions, bearer auth, the request
-and response fields, the complete status and error matrix, actor schema
-codegen, and the packaged raw SQL contract with its zero-row
-disambiguation algorithm.
+and response fields, the router status and error matrix (including `http_error`
+when a host `auth_dependency` raises a non-401 `HTTPException`), actor schema
+codegen, and the packaged raw SQL contract with its zero-row disambiguation
+algorithm.
 
 ## Progress SSE router
 

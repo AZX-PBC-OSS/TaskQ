@@ -37,7 +37,7 @@ import structlog
 pytest.importorskip("fastapi")
 
 from asyncpg.exceptions import UndefinedTableError
-from fastapi import FastAPI
+from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_core import PydanticCustomError
 
@@ -75,7 +75,13 @@ from taskq.testing.otel import setup_tracer
 from taskq.testing.pg import seed_actors
 from taskq.testing.settings import make_integration_settings_dict
 from taskq.web._token_auth import token_auth as leaf_token_auth
-from taskq.web.enqueue import EnqueueRequest, EnqueueResponse, create_router
+from taskq.web.enqueue import (
+    ActorSchemaResponse,
+    EnqueueRequest,
+    EnqueueResponse,
+    EnqueueValidationError,
+    create_router,
+)
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -600,6 +606,11 @@ async def test_host_openapi_schema_is_valid_and_contains_only_the_enqueue_surfac
     ]
     assert len(operation_ids) == len(set(operation_ids))
     job_post = schema["paths"]["/v1/jobs"]["post"]
+    post_params = job_post.get("parameters", [])
+    idem_params = [param for param in post_params if param.get("name") == "Idempotency-Key"]
+    assert len(idem_params) == 1
+    assert idem_params[0]["in"] == "header"
+    assert idem_params[0]["required"] is False
     assert job_post["requestBody"]["content"]["application/json"]["schema"]["$ref"].endswith(
         "/EnqueueRequest"
     )
@@ -611,10 +622,22 @@ async def test_host_openapi_schema_is_valid_and_contains_only_the_enqueue_surfac
         assert job_post["responses"][status]["content"]["application/json"]["schema"][
             "$ref"
         ].endswith("/EnqueueErrorResponse")
+
+    schema_get = schema["paths"]["/v1/actors/{actor}/schema"]["get"]
+    schema_200 = schema_get["responses"]["200"]["content"]["application/json"]["schema"]
+    assert schema_200["$ref"].endswith("/ActorSchemaResponse")
+    actor_schema_def = schema["components"]["schemas"]["ActorSchemaResponse"]
+    assert "$schema" in actor_schema_def["properties"]
+    assert "$schema" in actor_schema_def["required"]
+
     assert "HTTPValidationError" not in schema["components"]["schemas"]
-    assert {"EnqueueRequest", "EnqueueResponse", "EnqueueErrorResponse"} <= set(
-        schema["components"]["schemas"]
-    )
+    assert {
+        "ActorSchemaResponse",
+        "EnqueueRequest",
+        "EnqueueResponse",
+        "EnqueueErrorResponse",
+        "EnqueueValidationError",
+    } <= set(schema["components"]["schemas"])
 
 
 # ── Request models and status matrix ─────────────────────────────────────
@@ -1198,6 +1221,96 @@ async def test_client_errors_map_to_the_http_error_matrix(
     assert client.calls == 1
 
 
+@pytest.mark.parametrize(
+    "exception_factory",
+    [
+        pytest.param(
+            lambda: asyncpg.exceptions.ConnectionDoesNotExistError("connection is closed"),
+            id="connection-closed",
+        ),
+        pytest.param(
+            lambda: asyncpg.exceptions.CannotConnectNowError("database system is starting up"),
+            id="cannot-connect",
+        ),
+        pytest.param(
+            lambda: asyncpg.exceptions.TooManyConnectionsError("too many clients"),
+            id="too-many-connections",
+        ),
+        pytest.param(
+            lambda: asyncpg.exceptions.QueryCanceledError("canceling statement due to timeout"),
+            id="query-canceled",
+        ),
+        pytest.param(
+            lambda: asyncpg.exceptions.InterfaceError("connection is closed"),
+            id="interface-error",
+        ),
+        pytest.param(
+            lambda: OSError("connection refused"),
+            id="os-error",
+        ),
+    ],
+)
+async def test_postgres_outage_errors_map_to_503_postgres_unavailable(
+    exception_factory: Callable[[], Exception],
+) -> None:
+    client = _RaisingClient(exception_factory())
+    app = _app_for_client(client, [_process_order])
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
+        response = await http_client.post(
+            "/v1/jobs",
+            json=_job_body(queue="default"),
+        )
+
+    assert response.status_code == 503
+    assert response.json() == {"error": "postgres_unavailable", "detail": "postgres_unavailable"}
+    assert response.headers["retry-after"] == "2"
+    assert client.calls == 1
+
+
+async def test_sql_syntax_error_is_not_misclassified_as_postgres_unavailable() -> None:
+    client = _RaisingClient(asyncpg.exceptions.PostgresSyntaxError("syntax error"))
+    app = _app_for_client(client, [_process_order])
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http_client:
+        response = await http_client.post(
+            "/v1/jobs",
+            json=_job_body(queue="default"),
+        )
+
+    assert response.status_code == 500
+    assert client.calls == 1
+
+
+async def test_host_auth_dependency_non_401_http_exception_maps_to_http_error() -> None:
+    async def _require_tenant_role() -> None:
+        raise HTTPException(
+            status_code=403,
+            detail="tenant role required",
+            headers={"X-Auth-Reason": "missing-role"},
+        )
+
+    client = _RaisingClient(RuntimeError("must not be called when auth rejects"))
+    app = _app_for_client(client, [_process_order], auth_dependency=_require_tenant_role)
+    async with _asgi_client(app) as http_client:
+        post_response = await http_client.post("/v1/jobs", json=_job_body())
+        schema_response = await http_client.get("/v1/actors/process_order/schema")
+
+    assert post_response.status_code == 403
+    assert post_response.json() == {
+        "error": "http_error",
+        "detail": "tenant role required",
+    }
+    assert post_response.headers["x-auth-reason"] == "missing-role"
+    assert schema_response.status_code == 403
+    assert schema_response.json() == {
+        "error": "http_error",
+        "detail": "tenant role required",
+    }
+    assert schema_response.headers["x-auth-reason"] == "missing-role"
+    assert client.calls == 0
+
+
 async def test_payload_validation_error_from_client_is_sanitized() -> None:
     secret = "CLIENT-VALIDATION-SECRET"
     exception = PayloadValidationError(
@@ -1523,17 +1636,66 @@ async def test_acquire_timeout_is_passed_from_resolved_settings() -> None:
 
 
 async def test_acquire_timeout_expiry_maps_to_503_postgres_unavailable() -> None:
+    settings = _dev_settings(TASKQ_ADMIN_ACQUIRE_TIMEOUT="1.5")
     app, backend, _client = _make_jobs_app(
         [_process_order],
         backend_cls=_EnqueueTimeoutBackend,
+        settings=settings,
     )
     async with _asgi_client(app) as http_client:
-        response = await http_client.post("/v1/jobs", json=_job_body())
+        with structlog.testing.capture_logs() as logs:
+            response = await http_client.post("/v1/jobs", json=_job_body())
 
     assert response.status_code == 503
     assert response.json() == {"error": "postgres_unavailable", "detail": "postgres_unavailable"}
     assert response.headers["retry-after"] == "2"
     assert await _job_count(backend) == 0
+    timeout_logs = [log for log in logs if log.get("event") == "enqueue-request-timeout"]
+    assert timeout_logs == [
+        {
+            "event": "enqueue-request-timeout",
+            "log_level": "warning",
+            "operation": "enqueue",
+            "timeout_s": 1.5,
+            "actor": "process_order",
+        }
+    ]
+
+
+async def test_queue_resolution_timeout_maps_to_503_actor_queue_unavailable_and_logs() -> None:
+    class _SlowQueueResolverClient:
+        async def resolve_actor_queue(self, ref: ActorRef[Any, Any]) -> str:
+            await asyncio.sleep(5.0)
+            return ref.queue
+
+        async def enqueue(self, *args: Any, **kwargs: Any) -> Any:
+            raise AssertionError("enqueue must not be called when queue resolution times out")
+
+    settings = _dev_settings(TASKQ_ADMIN_ACQUIRE_TIMEOUT="0.05")
+    app = _app_for_client(_SlowQueueResolverClient(), [_process_order], settings=settings)
+    async with _asgi_client(app) as http_client:
+        with structlog.testing.capture_logs() as logs:
+            response = await http_client.post(
+                "/v1/jobs",
+                json=_job_body(payload={"value": 999}),
+            )
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": "actor_queue_unavailable",
+        "detail": "actor queue could not be resolved",
+    }
+    assert response.headers["retry-after"] == "2"
+    timeout_logs = [log for log in logs if log.get("event") == "enqueue-request-timeout"]
+    assert timeout_logs == [
+        {
+            "event": "enqueue-request-timeout",
+            "log_level": "warning",
+            "operation": "resolve_actor_queue",
+            "timeout_s": 0.05,
+            "actor": "process_order",
+        }
+    ]
 
 
 # ── W3C traceparent forwarding ───────────────────────────────────────────
@@ -1623,25 +1785,31 @@ async def test_expected_4xx_responses_emit_no_router_logs() -> None:
     backend.register_actor_config(actor="validate_invoice", queue="default")
     async with _asgi_client(app) as client:
         with structlog.testing.capture_logs() as logs:
-            await client.post("/v1/jobs", content=b"{}", headers={"content-type": "text/plain"})
-            await client.post(
+            r_media = await client.post(
+                "/v1/jobs", content=b"{}", headers={"content-type": "text/plain"}
+            )
+            r_json = await client.post(
                 "/v1/jobs",
                 content=b"{bad",
                 headers={"content-type": "application/json"},
             )
-            await client.post("/v1/jobs", json=_job_body(actor="missing_actor"))
-            await client.post(
+            r_unknown = await client.post("/v1/jobs", json=_job_body(actor="missing_actor"))
+            r_payload = await client.post(
                 "/v1/jobs", json=_job_body(actor="validate_invoice", payload={"value": 0})
             )
-            await client.post(
+            r_reserved = await client.post(
                 "/v1/jobs",
                 json=_job_body(actor="validate_invoice", metadata={"singleton": True}),
             )
 
-    router_logs = [
-        log for log in logs if str(log.get("logger", "")).startswith("taskq.web.enqueue")
-    ]
-    assert router_logs == []
+    assert [
+        r_media.status_code,
+        r_json.status_code,
+        r_unknown.status_code,
+        r_payload.status_code,
+        r_reserved.status_code,
+    ] == [415, 400, 404, 422, 422]
+    assert logs == []
 
 
 async def test_successful_enqueue_emits_one_job_enqueued_log_and_no_duplicate() -> None:
@@ -1654,7 +1822,7 @@ async def test_successful_enqueue_emits_one_job_enqueued_log_and_no_duplicate() 
     assert response.status_code == 201
     events = [log.get("event") for log in logs]
     assert events.count("job_enqueued") == 1
-    assert "enqueue-http-accepted" not in events
+    assert not any(str(event).startswith("enqueue-") for event in events)
 
 
 def test_enqueue_request_and_response_models_expose_expected_contract() -> None:
@@ -1673,6 +1841,10 @@ def test_enqueue_request_and_response_models_expose_expected_contract() -> None:
         "deduplicated",
         "deduplicated_onto_terminal",
     }
+    assert set(EnqueueValidationError.model_fields) == {"loc", "msg", "type"}
+    actor_schema = ActorSchemaResponse.model_json_schema()
+    assert "$schema" in actor_schema["properties"]
+    assert "$schema" in actor_schema["required"]
 
 
 # ── Real-PostgreSQL integration tier ─────────────────────────────────────
@@ -2118,8 +2290,8 @@ class TestEnqueuePostgresIntegration:
             pytest.param(
                 0.1,
                 1.0,
-                "postgres_unavailable",
-                "postgres_unavailable",
+                "actor_queue_unavailable",
+                "actor queue could not be resolved",
                 id="outer-acquire-timeout",
             ),
             pytest.param(

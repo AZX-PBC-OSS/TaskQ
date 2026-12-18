@@ -47,11 +47,11 @@ import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, Final, cast, get_args
+from typing import TYPE_CHECKING, Annotated, Any, Final, cast, get_args
 from uuid import UUID
 
 from asyncpg.exceptions import UndefinedTableError
-from fastapi import APIRouter, Depends, HTTPException, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 from fastapi.exceptions import RequestValidationError
 from opentelemetry import context as otel_context
 from opentelemetry import trace
@@ -82,6 +82,7 @@ from taskq.exceptions import (
 )
 from taskq.obs import get_logger
 from taskq.settings import TaskQSettings
+from taskq.web._pg_errors import PG_UNAVAILABLE_EXCEPTIONS
 from taskq.web._routing import HeadForGetRoute
 from taskq.web._settings import resolve_router_settings
 from taskq.web._token_auth import token_auth
@@ -92,7 +93,14 @@ if TYPE_CHECKING:
     # worker-facing imports) into a lightweight API process at import time.
     from taskq.client._protocol import TaskQClient
 
-__all__ = ["EnqueueErrorResponse", "EnqueueRequest", "EnqueueResponse", "create_router"]
+__all__ = [
+    "ActorSchemaResponse",
+    "EnqueueErrorResponse",
+    "EnqueueRequest",
+    "EnqueueResponse",
+    "EnqueueValidationError",
+    "create_router",
+]
 
 logger = get_logger("taskq.web.enqueue")
 
@@ -198,6 +206,25 @@ class EnqueueErrorResponse(BaseModel):
     error: str
     detail: str | list[EnqueueValidationError]
     max_body_bytes: int | None = None
+
+
+class ActorSchemaResponse(BaseModel):
+    """Draft 2020-12 JSON Schema document describing an actor's payload."""
+
+    model_config = ConfigDict(extra="allow", populate_by_name=True)
+
+    schema_dialect: str = Field(
+        alias="$schema",
+        description="JSON Schema dialect URI (Draft 2020-12).",
+    )
+    title: str | None = None
+    type: str | None = None
+    properties: dict[str, object] | None = None
+    required: list[str] | None = None
+    additional_properties: bool | dict[str, object] | None = Field(
+        default=None,
+        alias="additionalProperties",
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -470,7 +497,7 @@ def _client_error_http(exc: Exception) -> HTTPException | None:
             "validation_error",
             _sanitized_validation_errors(exc.errors(), prefix=("body", "payload")),
         )
-    if isinstance(exc, TimeoutError):
+    if isinstance(exc, PG_UNAVAILABLE_EXCEPTIONS):
         return _http_error(
             503,
             "postgres_unavailable",
@@ -489,7 +516,12 @@ def _client_error_http(exc: Exception) -> HTTPException | None:
     return None
 
 
-def _resolve_idempotency_key(request: Request, body_key: str | None) -> str | None:
+def _resolve_idempotency_key(
+    request: Request,
+    body_key: str | None,
+    *,
+    header_key: str | None = None,
+) -> str | None:
     header_values = request.headers.getlist("idempotency-key")
     if len(header_values) > 1:
         raise _http_error(
@@ -497,16 +529,16 @@ def _resolve_idempotency_key(request: Request, body_key: str | None) -> str | No
             "conflicting_idempotency_key",
             "multiple Idempotency-Key headers were supplied",
         )
-    if not header_values:
+    resolved_header = header_values[0] if header_values else header_key
+    if resolved_header is None:
         return body_key
-    header_key = header_values[0]
-    if body_key is not None and body_key != header_key:
+    if body_key is not None and body_key != resolved_header:
         raise _http_error(
             400,
             "conflicting_idempotency_key",
             "Idempotency-Key header conflicts with the body idempotency_key",
         )
-    return header_key
+    return resolved_header
 
 
 def _extract_trace_context(request: Request) -> _TraceContext | None:
@@ -600,6 +632,34 @@ def create_router(
     token equal to ``health_token`` warns
     ``enqueue-token-matches-health-token``; serving without auth always warns
     ``enqueue-router-no-auth``.
+
+    Parameters
+    ----------
+    client:
+        The :class:`~taskq.client.TaskQClient` used to resolve omitted queues
+        and enqueue jobs.
+    actors:
+        Non-empty sequence or name-keyed mapping of
+        :class:`~taskq.actor.ActorRef` instances allowed on this router.
+    auth_dependency:
+        Optional FastAPI dependency enforcing request authentication or
+        authorization. Takes precedence over ``settings.enqueue_token``.
+    settings:
+        Optional :class:`~taskq.settings.TaskQSettings` or mapping of
+        ``TASKQ_*`` environment variables; loads default settings when
+        omitted. ``admin_acquire_timeout`` bounds both strict queue resolution
+        and ``client.enqueue`` checkouts.
+    max_body_bytes:
+        Optional per-router request body byte limit overriding
+        ``settings.enqueue_max_body_bytes``. When provided, must be a positive
+        non-boolean integer (unlike the setting, no 64-byte minimum or 100 MiB
+        ceiling is imposed).
+    include_in_schema:
+        Whether the router's routes appear in the host application's OpenAPI
+        schema (default ``True``).
+    route_class:
+        Base :class:`~taskq.web._routing.HeadForGetRoute` subclass composed
+        under the router's body-limit and error-envelope route wrapper.
     """
     resolved_settings = resolve_router_settings(settings)
 
@@ -758,13 +818,24 @@ def create_router(
         request: Request,
         body: EnqueueRequest,
         response: Response,
+        idempotency_key_header: Annotated[
+            str | None,
+            Header(
+                alias="Idempotency-Key",
+                description="Optional header alias for the body idempotency_key.",
+            ),
+        ] = None,
     ) -> EnqueueResponse:
         """Enqueue one job; 201 for a new job, 200 for a deduplicated return."""
         actor_schema = schemas.get(body.actor)
         if actor_schema is None:
             raise _http_error(404, "unknown_actor", "unknown actor")
 
-        idempotency_key = _resolve_idempotency_key(request, body.idempotency_key)
+        idempotency_key = _resolve_idempotency_key(
+            request,
+            body.idempotency_key,
+            header_key=idempotency_key_header,
+        )
 
         if body.metadata is not None:
             reserved = sorted(key for key in _RESERVED_METADATA_KEYS if key in body.metadata)
@@ -788,6 +859,19 @@ def create_router(
             try:
                 async with asyncio.timeout(acquire_timeout):
                     queue = await client.resolve_actor_queue(actor_schema.ref)
+            except TimeoutError as exc:
+                logger.warning(
+                    "enqueue-request-timeout",
+                    operation="resolve_actor_queue",
+                    timeout_s=acquire_timeout,
+                    actor=actor_schema.ref.name,
+                )
+                raise _http_error(
+                    503,
+                    "actor_queue_unavailable",
+                    "actor queue could not be resolved",
+                    headers={"Retry-After": _RETRY_AFTER_SECS},
+                ) from exc
             except Exception as exc:
                 mapped = _client_error_http(exc)
                 if mapped is not None:
@@ -834,6 +918,19 @@ def create_router(
                 tags=body.tags,
                 acquire_timeout=acquire_timeout,
             )
+        except TimeoutError as exc:
+            logger.warning(
+                "enqueue-request-timeout",
+                operation="enqueue",
+                timeout_s=acquire_timeout,
+                actor=actor_schema.ref.name,
+            )
+            raise _http_error(
+                503,
+                "postgres_unavailable",
+                "postgres_unavailable",
+                headers={"Retry-After": _RETRY_AFTER_SECS},
+            ) from exc
         except Exception as exc:
             mapped = _client_error_http(exc)
             if mapped is not None:
@@ -858,6 +955,10 @@ def create_router(
     @router.get(
         _SCHEMA_PATH,
         responses={
+            200: {
+                "model": ActorSchemaResponse,
+                "description": "Draft 2020-12 JSON Schema for the actor payload",
+            },
             401: {"model": EnqueueErrorResponse},
             404: {"model": EnqueueErrorResponse},
             422: {"model": EnqueueErrorResponse},

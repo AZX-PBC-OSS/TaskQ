@@ -37,10 +37,15 @@ Consequences, all by design:
   runs under the single-flight lock, every other enqueue in the process
   behind it, indefinitely. A timeout becomes an ordinary refresh
   failure and takes the fail-open path below.
-* **Fail-open to the code literal.** A failed refresh logs a warning
-  and the resolver falls back to the last good snapshot (or the
-  ``@actor`` literal if none), retrying no sooner than ``ttl``, a sick
-  database never turns into a per-enqueue failing query storm.
+* **Fail-open to the code literal (capacity and defaults); fail-closed for
+  strict queue resolution.** A failed refresh logs a warning and capacity or
+  defaults lookups fall back to the last good snapshot (or the ``@actor``
+  literal if none), retrying no sooner than ``ttl`` so a sick database never
+  turns into a per-enqueue failing query storm. Strict omitted-queue resolution
+  (:meth:`~ActorCapacityCache.resolve_actor_queue`) deliberately fails closed
+  with :class:`~taskq.exceptions.ActorQueueResolutionUnavailableError` when the
+  latest queue snapshot refresh failed or is unavailable, rather than routing
+  onto a potentially retired declared queue.
 * **Explicit invalidation.** :meth:`invalidate` drops the snapshot so
   the next read refreshes immediately (tests, and operator tooling that
   knows it just changed the table). An epoch counter makes this safe

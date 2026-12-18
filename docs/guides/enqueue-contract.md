@@ -181,8 +181,16 @@ insert.
 
 ## Status and error matrix
 
-Every error body is the same envelope, `{"error": ..., "detail": ...}` with
-optional context fields, so clients dispatch on `error`, not on prose:
+Every error handled by the enqueue router uses the same envelope,
+`{"error": ..., "detail": ...}` with optional context fields, so clients
+dispatch on `error`, not on prose. Framework-level unmatched-path `404` and
+method-not-allowed `405` responses keep Starlette's standard `{"detail": ...}`
+shape.
+
+Strict omitted-queue resolution and storage checkout on `POST /jobs` are
+bounded by `TASKQ_ADMIN_ACQUIRE_TIMEOUT` (default `5.0` seconds). This setting
+is shared across the admin UI, progress, SAML callback, and HTTP enqueue
+routers in the same process, so changing it adjusts all of them together.
 
 | Status | `error` value | Meaning |
 |---|---|---|
@@ -190,6 +198,7 @@ optional context fields, so clients dispatch on `error`, not on prose:
 | 400 | `invalid_request` | Malformed or repeated `Content-Length`. |
 | 400 | `conflicting_idempotency_key` | Header and body keys disagree, or the header repeats. |
 | 401 | `unauthorized` | Missing or wrong bearer token. |
+| 4xx / 5xx (host-defined, non-401) | `http_error` | A host `auth_dependency` raised a non-401 `HTTPException` (for example `403` or `429`); status code, headers, and `detail` come from the host exception. |
 | 404 | `unknown_actor` | Actor is not in the router's registry. |
 | 409 | `singleton_collision` | A singleton job is already active (includes `Retry-After` when the server can estimate one). |
 | 409 | `idempotency_key_actor_mismatch` | The key belongs to another actor's job. |
@@ -200,8 +209,8 @@ optional context fields, so clients dispatch on `error`, not on prose:
 | 422 | `unknown_queue` | Under `TASKQ_QUEUES_STRICT=true`, validation positively confirms the explicit `queue` is absent from both fleet assignments and the process's declared queue set. |
 | 429 | `max_pending_exceeded` | The actor's queue-depth cap is reached; retry after `Retry-After` seconds. |
 | 429 | `max_pending_lock_timeout` | The capacity check timed out; safe to retry. |
-| 503 | `postgres_unavailable` | Storage checkout timed out; retry after `Retry-After` seconds. |
-| 503 | `actor_queue_unavailable` | The actor's queue could not be resolved; retry after `Retry-After` seconds. |
+| 503 | `postgres_unavailable` | Storage is unavailable or checkout timed out; retry after `Retry-After` seconds. |
+| 503 | `actor_queue_unavailable` | The actor's queue could not be resolved (or resolution timed out); retry after `Retry-After` seconds. |
 | 503 | `client_not_open` | The host client is not open; retry after `Retry-After` seconds. |
 | 503 | `schema_not_migrated` | The TaskQ schema is not migrated; retry after `Retry-After` seconds once migrations have run. |
 | 503 | `enqueue_lock_timeout` | A dedup lock timed out; retry after `Retry-After` seconds. |
@@ -258,8 +267,13 @@ as packaged.
 --8<-- "taskq/contracts/core_insert_v1.sql"
 ```
 
-Replace the literal `"{schema}"` token with your configured schema identifier,
-then execute the statement with the bind parameters in order:
+Replace the literal `"{schema}"` token with your double-quoted configured
+schema identifier (for example `"taskq"`, or `"MySchema"` to preserve case on a
+mixed-case schema identifier), then execute the statement with the bind
+parameters in order. `core_insert_v1` assumes the fully migrated
+scoped-idempotency schema where the composite `(idempotency_scope,
+idempotency_key)` unique index is active and the legacy single-column index has
+been dropped:
 
 | Bind | Type | Meaning |
 |---|---|---|
@@ -297,10 +311,12 @@ rows.
 
 ### Disambiguating a zero-row insert
 
-Under `READ COMMITTED` a zero-row result from `core_insert_v1` has three
-possible causes: an idempotency conflict, the same row removed again before
-you could look, or no actor. Work the steps in order and stop at the first
-match:
+A zero-row result from `core_insert_v1` has two causes: an idempotency conflict
+or no `actor_config` row. This disambiguation sequence requires `READ COMMITTED`
+so each statement observes a fresh snapshot (under `REPEATABLE READ` or
+`SERIALIZABLE`, a concurrent winner committed after the transaction began would
+stay invisible to the lookup and be misdiagnosed as a missing actor). Work the
+steps in order and stop at the first match:
 
 1. Run `lookup_idempotency_v1` with the same scope and key.
 2. It returns a row for **your** actor: idempotent match. The earlier insert
@@ -309,10 +325,10 @@ match:
    and surface an error (the HTTP surface reports the same condition as `409
    idempotency_key_actor_mismatch`); while that row exists, re-submitting with
    the same key cannot produce your job.
-4. It returns no row: under `READ COMMITTED` the conflicting row may have been
-   pruned or popped between the insert's conflict and your lookup. Re-run
-   `core_insert_v1` once. The retry either succeeds, matches an idempotent
-   winner, or lands on step 5.
+4. It returns no row: a zero-row lookup can happen under `READ COMMITTED` when
+   the conflicting row was pruned or popped between the insert's conflict and
+   your lookup. Re-run `core_insert_v1` once. The retry either succeeds,
+   matches an idempotent winner, or lands on step 5.
 5. The retry also returned zero rows and the lookup is still empty: the actor
    has no `actor_config` row. Seed the actor configuration before enqueueing;
    do not loop on the insert.
@@ -326,6 +342,7 @@ Python client and the HTTP surface and are **not** enforced by
 | Limitation | Consequence |
 |---|---|
 | No payload validation | The JSON you bind is stored as given; no schema, type, or shape check runs. |
+| No field-domain validation | Positive timeout bounds, idempotency-key length and character rules, tag grammar, and priority domain checks are not enforced; bound values are stored subject only to database column types and constraints. |
 | No `unique_for` | Identity-window dedup does not apply; the same `identity_key` inserts freely. |
 | No `max_pending` | Queue-depth caps are not consulted; a flood of inserts is admitted. |
 | No `singleton` | No active-singleton preflight; two inserts both land. |
