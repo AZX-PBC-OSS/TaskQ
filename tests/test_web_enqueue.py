@@ -36,6 +36,7 @@ import structlog
 
 pytest.importorskip("fastapi")
 
+from asyncpg.exceptions import UndefinedTableError
 from fastapi import FastAPI
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 from pydantic_core import PydanticCustomError
@@ -108,6 +109,15 @@ class _CustomErrorPayload(BaseModel):
         raise PydanticCustomError("payload_rejection", "rejected {value}", {"value": repr(value)})
 
 
+class _BuiltInCustomErrorPayload(BaseModel):
+    value: str
+
+    @field_validator("value")
+    @classmethod
+    def reject_value(cls, value: str) -> str:
+        raise PydanticCustomError("int_parsing", f"rejected payload value {value}")
+
+
 class _CardPayment(BaseModel):
     kind: Literal["card"]
 
@@ -137,6 +147,11 @@ async def _reject_secret_payload(payload: _SecretivePayload) -> None:
 
 @actor(name="reject_custom_error_payload")
 async def _reject_custom_error_payload(payload: _CustomErrorPayload) -> None:
+    pass
+
+
+@actor(name="reject_built_in_custom_error_payload")
+async def _reject_built_in_custom_error_payload(payload: _BuiltInCustomErrorPayload) -> None:
     pass
 
 
@@ -213,10 +228,11 @@ class _SnapshotFailingBackend(InMemoryBackend):
     def __init__(self, clock: FakeClock) -> None:
         super().__init__(clock)
         self.fail_snapshots = True
+        self.snapshot_error: Exception = RuntimeError("snapshot read failed")
 
     async def get_actor_snapshots(self) -> dict[str, Any]:
         if self.fail_snapshots:
-            raise RuntimeError("snapshot read failed")
+            raise self.snapshot_error
         return await super().get_actor_snapshots()
 
 
@@ -749,9 +765,42 @@ async def test_malformed_json_returns_400_invalid_json_without_echoing_input() -
     assert await _job_count(backend) == 0
 
 
+async def test_invalid_utf8_json_returns_400_invalid_json() -> None:
+    app, backend, _client = _make_jobs_app([_process_order])
+    body = b'{"actor":"process_order","payload":{"value":1},"metadata":{"text":"\xff"}}'
+    async with _asgi_client(app) as client:
+        response = await client.post(
+            "/v1/jobs",
+            content=body,
+            headers={"content-type": "application/json"},
+        )
+
+    assert response.status_code == 400
+    assert response.json() == {"error": "invalid_json", "detail": "request body is not valid JSON"}
+    assert await _job_count(backend) == 0
+
+
 async def test_oversized_json_integer_returns_400_invalid_json() -> None:
     app, backend, _client = _make_jobs_app([_process_order])
     body = b'{"actor":"process_order","payload":{"value":' + b"9" * 5000 + b"}}"
+    async with _asgi_client(app) as client:
+        response = await client.post(
+            "/v1/jobs",
+            content=body,
+            headers={"content-type": "application/json"},
+        )
+
+    assert response.status_code == 400
+    assert response.json() == {"error": "invalid_json", "detail": "request body is not valid JSON"}
+    assert await _job_count(backend) == 0
+
+
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+async def test_nonstandard_json_numeric_constants_return_400_invalid_json(
+    constant: str,
+) -> None:
+    app, backend, _client = _make_jobs_app([_process_order])
+    body = f'{{"actor":"process_order","payload":{{"value":1}},"metadata":{{"reading":{constant}}}}}'.encode()
     async with _asgi_client(app) as client:
         response = await client.post(
             "/v1/jobs",
@@ -897,6 +946,21 @@ async def test_custom_error_payload_validation_does_not_echo_the_rejected_value(
     assert response.json()["error"] == "validation_error"
     assert str(secret).split("\n", 1)[0] not in response.text
     assert repr(secret) not in response.json()["detail"][0]["msg"]
+    assert await _job_count(backend) == 0
+
+
+async def test_built_in_error_type_with_custom_message_does_not_echo_input() -> None:
+    app, backend, _client = _make_jobs_app([_reject_built_in_custom_error_payload])
+    secret = "BUILT-IN-CUSTOM-ERROR-SECRET"
+    async with _asgi_client(app) as client:
+        response = await client.post(
+            "/v1/jobs",
+            json=_job_body(actor="reject_built_in_custom_error_payload", payload={"value": secret}),
+        )
+
+    assert response.status_code == 422
+    assert response.json()["error"] == "validation_error"
+    assert secret not in response.text
     assert await _job_count(backend) == 0
 
 
@@ -1417,6 +1481,34 @@ async def test_actor_queue_unavailable_on_capability_less_backend() -> None:
     assert response.status_code == 503
     assert response.json()["error"] == "actor_queue_unavailable"
     assert response.headers["retry-after"] == "2"
+
+
+@pytest.mark.parametrize(
+    "snapshot_read_error",
+    [
+        pytest.param(TimeoutError("actor_config read timed out"), id="read-timeout"),
+        pytest.param(UndefinedTableError("actor_config does not exist"), id="undefined-table"),
+        pytest.param(SchemaNotMigratedError(schema="taskq"), id="schema-not-migrated"),
+    ],
+)
+async def test_actor_queue_unavailable_when_the_failed_refresh_wraps_a_backend_error(
+    snapshot_read_error: Exception,
+) -> None:
+    queued = _make_queued_actor("failing_read_order", "declared_queue")
+    backend = _SnapshotFailingBackend(FakeClock(_START))
+    backend.snapshot_error = snapshot_read_error
+    client = JobsClient(backend, clock=backend._clock)
+    app = _app_for_client(client, [queued])
+    async with _asgi_client(app) as http_client:
+        response = await http_client.post("/v1/jobs", json=_job_body(actor=queued.name))
+
+    assert response.status_code == 503
+    assert response.json() == {
+        "error": "actor_queue_unavailable",
+        "detail": "actor queue could not be resolved",
+    }
+    assert response.headers["retry-after"] == "2"
+    assert await _job_count(backend) == 0
 
 
 async def test_acquire_timeout_is_passed_from_resolved_settings() -> None:
@@ -1969,7 +2061,7 @@ class TestEnqueuePostgresIntegration:
                 assert row.tags == ("stored", "explicit-call")
                 assert await tq.resolve_actor_queue(override_actor) == "stored_queue"
 
-    async def test_post_jobs_reports_an_unmigrated_schema_during_queue_resolution(
+    async def test_unmigrated_schema_during_queue_resolution_answers_actor_queue_unavailable(
         self,
         module_pg_schema: ModulePgSchema,
     ) -> None:
@@ -1986,8 +2078,8 @@ class TestEnqueuePostgresIntegration:
 
         assert response.status_code == 503
         assert response.json() == {
-            "error": "schema_not_migrated",
-            "detail": "TaskQ schema is not migrated",
+            "error": "actor_queue_unavailable",
+            "detail": "actor queue could not be resolved",
         }
         assert response.headers["retry-after"] == "2"
 
@@ -2021,18 +2113,32 @@ class TestEnqueuePostgresIntegration:
             await pool.close()
 
     @pytest.mark.parametrize(
-        ("acquire_timeout", "elapsed_limit"),
+        ("acquire_timeout", "elapsed_limit", "expected_error", "expected_detail"),
         [
-            pytest.param(0.1, 1.0, id="outer-acquire-timeout"),
-            pytest.param(2.5, 3.0, id="cache-read-timeout"),
+            pytest.param(
+                0.1,
+                1.0,
+                "postgres_unavailable",
+                "postgres_unavailable",
+                id="outer-acquire-timeout",
+            ),
+            pytest.param(
+                2.5,
+                3.0,
+                "actor_queue_unavailable",
+                "actor queue could not be resolved",
+                id="cache-read-timeout",
+            ),
         ],
     )
-    async def test_post_jobs_returns_503_when_one_connection_pool_is_held_past_acquire_timeout(
+    async def test_post_jobs_returns_503_when_the_sole_connection_is_held_during_queue_resolution(
         self,
         module_pg_schema: ModulePgSchema,
         clean_pg_conn: asyncpg.Connection,
         acquire_timeout: float,
         elapsed_limit: float,
+        expected_error: str,
+        expected_detail: str,
     ) -> None:
         schema = module_pg_schema.schema_name
         queued = _make_queued_actor("pg_held_conn_actor", "held_conn_queue")
@@ -2056,8 +2162,8 @@ class TestEnqueuePostgresIntegration:
 
                 assert response.status_code == 503
                 assert response.json() == {
-                    "error": "postgres_unavailable",
-                    "detail": "postgres_unavailable",
+                    "error": expected_error,
+                    "detail": expected_detail,
                 }
                 assert response.headers["retry-after"] == "2"
                 assert elapsed < elapsed_limit

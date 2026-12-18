@@ -134,13 +134,16 @@ curl -X POST https://jobs.internal/v1/jobs \
 ```
 
 The semantics are get-or-create: uniqueness is `(idempotency_scope,
-idempotency_key)` across the whole schema. Re-submitting a key returns the
-existing job as a `200` response with `"deduplicated": true` even when the new
-payload differs; there is no payload fingerprint comparison. When the key
-already belongs to a different actor the request answers `409
-idempotency_key_actor_mismatch`: returning another actor's job would look
-exactly like a successful dedup while handing you a handle to someone else's
-result.
+idempotency_key)` across the whole schema. Singleton and `max_pending`
+preflights run before the idempotency lookup, so an active singleton answers
+`409 singleton_collision` and an actor at its `max_pending` cap answers `429
+max_pending_exceeded` rather than a deduplicated response. Once those preflights admit the request,
+re-submitting a key returns the existing job as a `200` response with
+`"deduplicated": true` even when the new payload differs; there is no payload
+fingerprint comparison. When the key already belongs to a different actor the
+request answers `409 idempotency_key_actor_mismatch`: returning another actor's
+job would look exactly like a successful dedup while handing you a handle to
+someone else's result.
 
 A deduplicated response can also carry `"deduplicated_onto_terminal": true`,
 meaning the matched job already reached a terminal state. The response is

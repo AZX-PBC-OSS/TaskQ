@@ -57,7 +57,8 @@ from opentelemetry import context as otel_context
 from opentelemetry import trace
 from opentelemetry.context import Context
 from opentelemetry.trace.propagation.tracecontext import TraceContextTextMapPropagator
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic_core import PydanticCustomError
 from pydantic_core.core_schema import ErrorType
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Message
@@ -110,6 +111,22 @@ _RESERVED_METADATA_KEYS: Final[tuple[str, ...]] = (
 )
 _MAX_TIMEOUT_SECONDS: Final[float] = 31_536_000.0
 _KNOWN_VALIDATION_ERROR_TYPES: Final[frozenset[str]] = frozenset(get_args(ErrorType))
+_SAFE_VALIDATION_MESSAGES: Final[frozenset[str]] = frozenset(
+    {
+        "Field required",
+        "Extra inputs are not permitted",
+        "Input should be None",
+        "Input should be a valid UUID",
+        "Input should be a valid boolean",
+        "Input should be a valid date",
+        "Input should be a valid datetime",
+        "Input should be a valid dictionary",
+        "Input should be a valid integer",
+        "Input should be a valid list",
+        "Input should be a valid number",
+        "Input should be a valid string",
+    }
+)
 _SCHEMA_PATH: Final[str] = "/actors/{actor}/schema"
 
 _PROPAGATOR = TraceContextTextMapPropagator()
@@ -119,6 +136,21 @@ class EnqueueRequest(BaseModel):
     """One job to enqueue through ``POST /jobs``."""
 
     model_config = ConfigDict(extra="forbid")
+
+    @model_validator(mode="before")
+    @classmethod
+    def reject_nonstandard_json_constants(cls, value: object) -> object:
+        """Refuse the non-JSON numeric constants Python's parser accepts."""
+        pending: list[object] = [value]
+        while pending:
+            current = pending.pop()
+            if isinstance(current, float) and not math.isfinite(current):
+                raise PydanticCustomError("json_invalid", "request body is not valid JSON")
+            if isinstance(current, dict):
+                pending.extend(cast("dict[object, object]", current).values())
+            elif isinstance(current, list):
+                pending.extend(cast("list[object]", current))
+        return value
 
     actor: str = Field(min_length=1)
     payload: dict[str, object]
@@ -308,10 +340,14 @@ def _sanitized_validation_errors(
             message = "Value error"
         elif error_type == "assertion_error":
             message = "Assertion failed"
-        elif error_type not in _KNOWN_VALIDATION_ERROR_TYPES or "ctx" in error:
-            # Built-in messages with context can interpolate rejected values
-            # too (for example a discriminated-union tag). Custom messages and
-            # contextual built-ins never cross this trust boundary verbatim.
+        elif (
+            error_type not in _KNOWN_VALIDATION_ERROR_TYPES
+            or "ctx" in error
+            or message not in _SAFE_VALIDATION_MESSAGES
+        ):
+            # Context can interpolate rejected values, and a custom validator
+            # can reuse a built-in error type with an arbitrary message. Only
+            # exact context-free built-in messages cross this boundary.
             message = "Invalid value"
         projected.append(
             {
@@ -358,17 +394,15 @@ def _http_exception_response(exc: StarletteHTTPException) -> Response:
 def _client_error_http(exc: Exception) -> HTTPException | None:
     """Translate a client/backend enqueue failure into the HTTP error matrix."""
     if isinstance(exc, ActorQueueResolutionUnavailableError):
-        cause = exc.__cause__
-        if isinstance(cause, TimeoutError | SchemaNotMigratedError | UndefinedTableError):
-            # Preserve the specific backend failure the cache wrapped.
-            exc = cause
-        else:
-            return _http_error(
-                503,
-                "actor_queue_unavailable",
-                "actor queue could not be resolved",
-                headers={"Retry-After": _RETRY_AFTER_SECS},
-            )
+        # One code for every queue-resolution failure: producers dispatch on
+        # error == "actor_queue_unavailable" without enumerating backend
+        # causes; the cache's refresh-failed warning names the underlying error.
+        return _http_error(
+            503,
+            "actor_queue_unavailable",
+            "actor queue could not be resolved",
+            headers={"Retry-After": _RETRY_AFTER_SECS},
+        )
     if isinstance(exc, ClientNotOpenError):
         return _http_error(
             503,

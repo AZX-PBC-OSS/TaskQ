@@ -780,6 +780,7 @@ async def test_retry_curve_edge_cases_satisfy_constraints(
     ("result_ttl", "has_expiry"),
     [
         pytest.param(None, False, id="no-result-ttl"),
+        pytest.param(0.0, True, id="zero-result-ttl"),
         pytest.param(30.0, True, id="thirty-second-result-ttl"),
     ],
 )

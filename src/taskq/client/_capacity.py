@@ -239,12 +239,13 @@ DEFAULT_CAPACITY_CACHE_TTL: float = 5.0
 """Seconds a snapshot is reused before the next read refreshes it."""
 
 DEFAULT_CAPACITY_READ_TIMEOUT: float = 2.0
-"""Seconds a single refresh read may take before it fails open.
+"""Seconds a single refresh read may take before its outcome is recorded.
 
 Aligned with the 2s ``command_timeout`` the worker uses for heartbeat
 writes (``taskq/worker/deps.py``): long enough for a healthy small
-whole-table read, short enough that an exhausted pool fails open before
-enqueue latency becomes an outage.
+whole-table read, short enough that an exhausted pool cannot hold the
+single-flight lock indefinitely. Capacity reads then fail open; strict
+queue resolution fails closed.
 """
 
 
@@ -434,17 +435,16 @@ class ActorCapacityCache:
             self._refreshed_at = time.monotonic()
 
     async def _refresh_queues(self, epoch: int) -> None:
-        """Refresh the served-queue snapshot for the legacy fallback path,
-        best-effort, fail-open.
+        """Refresh the legacy queue snapshot and record its latest outcome.
 
         ``get_actor_queues`` is an OPTIONAL backend capability: a backend
         built against an older protocol (or a test double) simply does not
         carry the method, and the unserved-queue note stays off for that
         backend (silent by design, the same staged-protocol shape
         ``get_actor_max_pending`` itself had before version 3 pinned it).
-        A backend that HAS the method but whose read fails degrades the
-        same way every other cache read does: keep serving, warn once per
-        TTL, never turn the enqueue path into a failing-query storm.
+        A backend that HAS the method but whose read fails keeps capacity
+        and advisory reads on their last good data and warns once per TTL.
+        Strict queue resolution instead refuses using the recorded failure.
         """
         reader = cast("_ActorQueueReader | None", getattr(self._backend, "get_actor_queues", None))
         if reader is None:
