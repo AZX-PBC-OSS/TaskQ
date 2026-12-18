@@ -1557,11 +1557,15 @@ async def test_empty_redis_state_cell_renders_an_em_dash(
 # ── the job-detail timestamps are humanized, absolute in title ──────────
 
 
-async def _seed_job_with_event_and_audit(conn: asyncpg.Connection, schema: str) -> Any:
+async def _seed_job_with_event_and_audit(
+    conn: asyncpg.Connection,
+    schema: str,
+) -> tuple[Any, datetime]:
     """One pending job with a real ledger event and a real audit row - the
     two timelines the detail page humanizes."""
     jid = await _seed_pending_job(conn, schema)
-    occurred = datetime(2026, 1, 1, tzinfo=UTC)
+    occurred = await conn.fetchval("SELECT date_trunc('second', now() - interval '90 days')")
+    assert isinstance(occurred, datetime)
     await conn.execute(
         f"""INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail)
             VALUES ($1, $2, 'state_change', '{{}}'::jsonb)""",
@@ -1577,7 +1581,7 @@ async def _seed_job_with_event_and_audit(conn: asyncpg.Connection, schema: str) 
         str(jid),
         occurred,
     )
-    return jid
+    return jid, occurred
 
 
 async def test_job_detail_humanizes_the_event_log_and_audit_trail(
@@ -1588,18 +1592,18 @@ async def test_job_detail_humanizes_the_event_log_and_audit_trail(
 ) -> None:
     """The event log and the audit trail render the humanized age
     (the same time_ago filter the lists use) with the absolute instant in
-    the title attribute - the two raw ISO columns read as noise where
-    every other page says '9 months ago'."""
+    the title attribute rather than raw ISO timestamps."""
     _actions_env(monkeypatch, None)
     schema = module_pg_schema.schema_name
-    jid = await _seed_job_with_event_and_audit(clean_pg_conn, schema)
+    jid, occurred = await _seed_job_with_event_and_audit(clean_pg_conn, schema)
     async with _client(module_pg_pool, schema) as c:
         resp = await c.get(f"/jobs/{jid}")
     assert resp.status_code == 200
     html = resp.text
-    assert html.count('title="2026-01-01T00:00:00') >= 2, (
+    expected_title = f'title="{occurred.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%S")}'
+    assert html.count(expected_title) >= 2, (
         "the absolute instant must ride the title attribute (the tooltip)"
     )
-    assert re.search(r">\d+ months? ago<", html), (
+    assert html.count(">3 months ago<") >= 2, (
         "the event log / audit trail cells must render the humanized age"
     )
