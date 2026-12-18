@@ -32,6 +32,7 @@ pytest.importorskip("jinja2")
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.testclient import TestClient
+from starlette.routing import NoMatchFound
 
 from taskq._ids import new_uuid
 from taskq.web.admin import create_router, setup_admin_state
@@ -1093,6 +1094,63 @@ def test_a_refused_mutation_falls_back_when_the_index_route_is_not_registered_th
 
     assert target is not None
     assert parse_qs(urlsplit(target).query) == {"next": ["/edge/admin/"]}
+
+
+class _DuckAppWithoutRoutes:
+    def __init__(self, paths: dict[str, str]) -> None:
+        self._paths = paths
+        self.asked: list[str] = []
+
+    def url_path_for(self, name: str, /, **path_params: object) -> str:
+        self.asked.append(name)
+        path = self._paths.get(name)
+        if path is None:
+            raise NoMatchFound(name, path_params)
+        return path
+
+
+def test_mount_prefix_resolution_falls_back_to_a_duck_app_url_path_for() -> None:
+    """An app exposing only ``url_path_for`` resolves the mount through it,
+    and a miss there uses the root-path stripping fallback."""
+    app = _DuckAppWithoutRoutes({"taskq_admin_index": "/mounted/"})
+    request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/queues",
+            "root_path": "",
+            "headers": [],
+            "query_string": b"",
+            "app": app,
+        }
+    )
+
+    assert (
+        resolve_app_mount_prefix(request, base_path="/admin", index_route_name="taskq_admin_index")
+        == "/mounted"
+    )
+    assert app.asked == ["taskq_admin_index"]
+
+    missing = _DuckAppWithoutRoutes({})
+    missing_request = Request(
+        {
+            "type": "http",
+            "method": "GET",
+            "path": "/admin/queues",
+            "root_path": "/edge",
+            "headers": [],
+            "query_string": b"",
+            "app": missing,
+        }
+    )
+
+    assert (
+        resolve_app_mount_prefix(
+            missing_request, base_path="/edge/admin", index_route_name="taskq_admin_index"
+        )
+        == "/admin"
+    )
+    assert missing.asked == ["taskq_admin_index"]
 
 
 def test_a_pre_auth_403_offers_the_host_home_page_and_never_the_login(

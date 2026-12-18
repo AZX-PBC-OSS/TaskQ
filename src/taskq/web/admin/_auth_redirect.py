@@ -22,7 +22,8 @@ from urllib.parse import parse_qsl, unquote, urlencode, urljoin, urlsplit, urlun
 
 from fastapi import Request
 from starlette.datastructures import URL
-from starlette.routing import NoMatchFound
+
+from taskq.web.admin._route_table import resolve_route_path
 
 #: A return-to value longer than this is dropped rather than echoed. A page URL
 #: is a request line, not a document: past this length it is far more likely to
@@ -82,13 +83,12 @@ def _validate_login_next_param(name: str) -> str:
 
 @dataclass(slots=True)
 class MountPrefixCache:
-    """Lazy per-installation cache for Starlette's ``url_path_for`` lookup.
+    """Lazy per-installation cache for the admin index route's mount path.
 
-    Starlette's ``Router.url_path_for`` scans ``app.routes`` linearly and
-    raises ``NoMatchFound`` for each non-matching route. Caching the resolved
-    prefix on the active installation keeps repeated error classifications
-    O(1), while resolving lazily lets hosts call ``setup_admin_state`` before
-    ``include_router``.
+    Resolving the route scans ``app.routes`` linearly in dispatch order.
+    Caching the resolved prefix on the active installation keeps repeated
+    error classifications O(1), while resolving lazily lets hosts call
+    ``setup_admin_state`` before ``include_router``.
 
     A miss (route not yet mounted) is cached only while the app's route count
     is unchanged so a later ``include_router`` invalidates the miss
@@ -112,7 +112,7 @@ class MountPrefixCache:
 
         ``(True, str)`` is a cached route-table prefix, ``(True, None)`` is a
         cached miss for an unchanged route table, and ``(False, None)`` means
-        the caller must query ``app.url_path_for``.
+        the caller must resolve the route path.
         """
         if (
             self._app_ref is None
@@ -337,7 +337,7 @@ def resolve_app_mount_prefix(
     source that already knows where the router sits - rather than by guessing
     from strings. ``index_route_name`` is that route's mount-stable name. When
     *cache* is supplied, the route-table lookup is cached lazily per
-    installation so repeated classifications avoid Starlette's linear route
+    installation so repeated classifications avoid repeating the linear route
     scan while still deferring resolution past ``setup_admin_state`` when
     ``include_router`` runs later. When the request carries no app to ask, or
     the route is not registered there (the router mounted some other way), the
@@ -358,12 +358,12 @@ def resolve_app_mount_prefix(
                 # and use the request-dependent root_path fallback below.
                 url_path_for = None
         if callable(url_path_for):
-            try:
-                resolved = str(url_path_for(index_route_name)).rstrip("/")
-            except NoMatchFound:
+            resolved_path = resolve_route_path(app, index_route_name)
+            if resolved_path is None:
                 if cache is not None:
                     cache.store_miss(app, index_route_name)
             else:
+                resolved = resolved_path.rstrip("/")
                 if cache is not None:
                     cache.store_hit(app, index_route_name, resolved)
                 return resolved

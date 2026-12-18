@@ -22,11 +22,11 @@ import asyncpg
 import structlog
 from fastapi import APIRouter, Depends, HTTPException, Request, params
 from fastapi.responses import RedirectResponse, Response
-from fastapi.routing import APIRoute, iter_route_contexts
+from fastapi.routing import APIRoute
 from jinja2 import Environment, PackageLoader
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware as _GZipMiddleware
-from starlette.routing import BaseRoute, Host, Mount
+from starlette.routing import BaseRoute
 from starlette.types import Receive, Scope, Send
 
 from taskq._fire_policy import ActorFirePolicyLike
@@ -66,6 +66,7 @@ from taskq.web.admin._pool_backend import (
     AdminReadBackend,
     read_backend_over_pool,
 )
+from taskq.web.admin._route_table import iter_route_names
 from taskq.web.admin._state import (
     _ADMIN_STATE_ATTRS,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical key inventory this module's setup/teardown pair writes and deletes.
     admin_pool_ready,
@@ -1441,25 +1442,20 @@ def _admin_index_route_name(base_path: str, workflows_enabled: bool) -> str:
 def _mounted_admin_workflow_surfaces(routes: Sequence[BaseRoute]) -> set[bool]:
     """The distinct workflow surfaces admin routers under *routes* registered.
 
-    Walks the public route table collecting every admin index route name, so
-    routers are found wherever they sit and whatever ``base_path`` they were
-    built for. ``iter_route_contexts`` (FastAPI's public route iterator) is
-    what reaches names through the opaque wrapper ``include_router`` leaves
-    in an app's route list, and a ``Mount``/``Host`` exposes its nested table
-    through the public ``routes`` property. The route table is the one source
-    that still describes the mounted routers after a lifespan teardown
-    deleted every ``taskq_*`` attribute; each index name's suffix carries the
-    surface its router fixed at construction.
+    Walks the route table collecting every admin index route name, so routers
+    are found wherever they sit and whatever ``base_path`` they were built
+    for. Names are read through ``iter_route_names``, which reaches through
+    the lazy wrappers ``include_router`` leaves in an app's route list and
+    through ``Mount``/``Host`` children without compiling unrelated routers.
+    The route table is the one source that still describes the mounted routers
+    after a lifespan teardown deleted every ``taskq_*`` attribute; each index
+    name's suffix carries the surface its router fixed at construction.
     """
-    surfaces: set[bool] = set()
-    for context in iter_route_contexts(routes):
-        name = context.name
-        if name is not None and name.startswith(_ADMIN_INDEX_ROUTE_NAME_PREFIX):
-            surfaces.add(not name.endswith(_ADMIN_INDEX_ROUTE_NAME_DISABLED_SUFFIX))
-        route = context.route
-        if isinstance(route, (Mount, Host)):
-            surfaces.update(_mounted_admin_workflow_surfaces(route.routes))
-    return surfaces
+    return {
+        not name.endswith(_ADMIN_INDEX_ROUTE_NAME_DISABLED_SUFFIX)
+        for name in iter_route_names(routes)
+        if name.startswith(_ADMIN_INDEX_ROUTE_NAME_PREFIX)
+    }
 
 
 def setup_admin_state(
