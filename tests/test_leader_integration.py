@@ -12,23 +12,25 @@ import asyncio
 import logging
 from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from uuid import UUID
 
 import asyncpg
 import pytest
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 from taskq._forkguard import take_parent_fork_event
 from taskq._ids import new_base62, new_uuid
 from taskq.backend._protocol import JobId
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
+from taskq.connections import WorkerConnections
 from taskq.constants import schema_lock_name, wake_channel
 from taskq.obs import setup_logging
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.pg import create_worker
-from taskq.worker.deps import WorkerDeps, open_worker_deps
+from taskq.worker.deps import WorkerDeps, open_dedicated_conn, open_worker_deps
 from taskq.worker.heartbeat import heartbeat_loop, isolate_self
 from taskq.worker.leader import MaintenanceLeader
 
@@ -62,7 +64,10 @@ def _build_short_settings(pg_dsn: str, schema: str) -> WorkerSettings:
 
 
 async def _open_single(
-    pg_dsn: str, schema: str
+    pg_dsn: str,
+    schema: str,
+    *,
+    connections: WorkerConnections | None = None,
 ) -> tuple[str, AsyncExitStack, WorkerDeps, PostgresBackend, UUID]:
     from taskq.migrate import apply_pending
 
@@ -78,7 +83,9 @@ async def _open_single(
     assert settings.pg_dsn_direct is not None
 
     stack = AsyncExitStack()
-    deps: WorkerDeps = await stack.enter_async_context(open_worker_deps(settings))
+    deps: WorkerDeps = await stack.enter_async_context(
+        open_worker_deps(settings, connections=connections)
+    )
     try:
         cancellation_grace = timedelta(seconds=deps.settings.cancellation_grace_period)
         cleanup_grace = timedelta(seconds=deps.settings.cleanup_grace_period)
@@ -2034,7 +2041,8 @@ async def _session_count(deps: WorkerDeps) -> int:
     async with deps.dispatcher_pool.acquire() as conn:
         return int(
             await conn.fetchval(
-                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND backend_type = 'client backend'"
             )
         )
 
@@ -2274,5 +2282,622 @@ async def test_leader_reload_partial_cron_failure_recovers_on_next_reload(
                 with suppress(BaseException):
                     await task
                 raise
+    finally:
+        await stack.aclose()
+
+
+# ── Real wire concurrent watchdog and cron demotion ───────────────────
+
+
+class _DelegatingTransaction:
+    """Transaction wrapper that records exceptions from the real transaction."""
+
+    def __init__(self, transaction: Any, harness: "_LeaderConnectionHarness") -> None:
+        self._transaction = transaction
+        self._harness = harness
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._transaction, name)
+
+    async def __aenter__(self) -> Any:
+        try:
+            return await self._transaction.__aenter__()
+        except BaseException as exc:
+            self._harness.record_exception(exc)
+            raise
+
+    async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+        try:
+            return await self._transaction.__aexit__(exc_type, exc, tb)
+        except BaseException as error:
+            self._harness.record_exception(error)
+            raise
+
+
+class _DelegatingLeaderConnection:
+    """Proxy over a real asyncpg connection that records wire-boundary failures.
+
+    Every operation delegates to the real connection, so protocol state and
+    server sessions stay real. The proxy records every exception raised by a
+    delegated operation and can replace the first watchdog probe or cron tick
+    read with a real ``SELECT pg_sleep(...)`` so the test can synchronize on
+    ``pg_stat_activity`` before stepping down.
+    """
+
+    def __init__(self, real: asyncpg.Connection, harness: "_LeaderConnectionHarness") -> None:
+        self._real = real
+        self._harness = harness
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._real, name)
+
+    async def _delegate(self, method: str, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await getattr(self._real, method)(*args, **kwargs)
+        except BaseException as exc:
+            # Why BaseException: cancellation at the wire boundary is also a
+            # delegated-operation failure this observer records before re-raising.
+            self._harness.record_exception(exc)
+            raise
+
+    def is_in_transaction(self) -> bool:
+        try:
+            return self._real.is_in_transaction()
+        except BaseException as exc:
+            self._harness.record_exception(exc)
+            raise
+
+    def terminate(self) -> None:
+        try:
+            self._real.terminate()
+        except BaseException as exc:
+            self._harness.record_exception(exc)
+            raise
+
+    async def close(self, *args: Any, **kwargs: Any) -> None:
+        await self._delegate("close", *args, **kwargs)
+
+    def transaction(self, *args: Any, **kwargs: Any) -> _DelegatingTransaction:
+        return _DelegatingTransaction(self._real.transaction(*args, **kwargs), self._harness)
+
+    async def fetchval(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        if query.strip().upper() == "SELECT 1":
+            probe_sleep = self._harness.take_watchdog_probe_sleep()
+            if probe_sleep is not None:
+                await self._delegate("fetchval", "SELECT pg_sleep($1)", probe_sleep)
+                self._harness.note_watchdog_probe(self._real.get_server_pid())
+                return 1
+            value = await self._delegate("fetchval", query, *args, **kwargs)
+            self._harness.note_watchdog_probe(self._real.get_server_pid())
+            return value
+        return await self._delegate("fetchval", query, *args, **kwargs)
+
+    async def fetchrow(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        return await self._delegate("fetchrow", query, *args, **kwargs)
+
+    async def fetch(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        if "pg_try_advisory_xact_lock" in query:
+            tick_sleep = self._harness.take_cron_tick_sleep()
+            if tick_sleep is not None:
+                await self._delegate("fetchval", "SELECT pg_sleep($1)", tick_sleep)
+            rows = await self._delegate("fetch", query, *args, **kwargs)
+            self._harness.note_cron_lock(self._real.get_server_pid())
+            return rows
+        return await self._delegate("fetch", query, *args, **kwargs)
+
+    async def execute(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        return await self._delegate("execute", query, *args, **kwargs)
+
+    async def executemany(self, query: str, *args: Any, **kwargs: Any) -> Any:
+        return await self._delegate("executemany", query, *args, **kwargs)
+
+    async def reset(self, *args: Any, **kwargs: Any) -> None:
+        await self._delegate("reset", *args, **kwargs)
+
+    async def add_listener(self, channel: str, callback: Any) -> None:
+        await self._delegate("add_listener", channel, callback)
+
+    async def remove_listener(self, channel: str, callback: Any) -> None:
+        await self._delegate("remove_listener", channel, callback)
+
+    def add_termination_listener(self, callback: Any) -> None:
+        try:
+            self._real.add_termination_listener(callback)
+        except BaseException as exc:
+            self._harness.record_exception(exc)
+            raise
+
+
+class _LeaderConnectionHarness:
+    """Factory and observer for delegating proxies over real leader connections."""
+
+    def __init__(
+        self,
+        settings: WorkerSettings,
+        *,
+        watchdog_probe_sleep: float | None = None,
+        cron_tick_sleep: float | None = None,
+        apply_command_timeout: bool = True,
+    ) -> None:
+        self._settings = settings
+        self._watchdog_probe_sleep = watchdog_probe_sleep
+        self._cron_tick_sleep = cron_tick_sleep
+        self._apply_command_timeout = apply_command_timeout
+        self.exceptions: list[BaseException] = []
+        self.watchdog_probe_pids: list[int] = []
+        self.cron_lock_pids: list[int] = []
+
+    async def open_connection(self) -> asyncpg.Connection:
+        assert self._settings.pg_dsn_direct is not None
+        real = await open_dedicated_conn(
+            str(self._settings.pg_dsn_direct),
+            label="leader",
+            apply_keepalive=self._settings.pg_tcp_keepalive,
+            command_timeout=(
+                self._settings.dispatcher_command_timeout if self._apply_command_timeout else None
+            ),
+            connect_timeout=self._settings.pg_connect_timeout,
+            direct_tls=self._settings.pg_direct_tls,
+        )
+        proxy = _DelegatingLeaderConnection(real, self)
+        # Why: the proxy delegates the full asyncpg.Connection surface to the
+        # real connection at the test boundary.
+        return cast(asyncpg.Connection, proxy)
+
+    def record_exception(self, exc: BaseException) -> None:
+        self.exceptions.append(exc)
+
+    def take_watchdog_probe_sleep(self) -> float | None:
+        sleep = self._watchdog_probe_sleep
+        self._watchdog_probe_sleep = None
+        return sleep
+
+    def take_cron_tick_sleep(self) -> float | None:
+        sleep = self._cron_tick_sleep
+        self._cron_tick_sleep = None
+        return sleep
+
+    def note_watchdog_probe(self, pid: int) -> None:
+        self.watchdog_probe_pids.append(pid)
+
+    def note_cron_lock(self, pid: int) -> None:
+        self.cron_lock_pids.append(pid)
+
+
+@pytest.fixture
+def unexpected_error_reader(monkeypatch: pytest.MonkeyPatch) -> InMemoryMetricReader:
+    """Fresh OTel counter wired into the loop unexpected-error backstop."""
+    from opentelemetry.sdk.metrics import MeterProvider
+
+    import taskq.worker._transient as transient_mod
+
+    reader = InMemoryMetricReader()
+    meter = MeterProvider(metric_readers=[reader]).get_meter("test_leader_integration")
+    counter = meter.create_counter("taskq.worker.loop_unexpected_errors_total", unit="1")
+    monkeypatch.setattr(transient_mod, "_unexpected_loop_errors", counter)
+    return reader
+
+
+async def _wait_for_backend_active(
+    deps: WorkerDeps,
+    pid: int,
+    query_marker: str,
+) -> None:
+    async def _is_active() -> bool:
+        async with deps.dispatcher_pool.acquire() as conn:
+            row = await conn.fetchrow(
+                "SELECT state, query FROM pg_stat_activity "
+                "WHERE pid = $1 AND datname = current_database() "
+                "AND backend_type = 'client backend'",
+                pid,
+            )
+        return row is not None and row["state"] == "active" and query_marker in str(row["query"])
+
+    await wait_for_condition(
+        _is_active,
+        description=f"backend {pid} running {query_marker} active in pg_stat_activity",
+        poll_interval=0.01,
+        timeout=5.0,
+    )
+
+
+async def _leader_reelected_on_fresh_connections(
+    deps: WorkerDeps,
+    leader: MaintenanceLeader,
+    old_pids: tuple[int, int, int],
+) -> bool:
+    if not deps.is_leader.is_set():
+        return False
+    if (
+        deps.leader_conn is None
+        or leader._leader_monitor_conn is None  # pyright: ignore[reportPrivateUsage]
+        or leader._cron_conn is None  # pyright: ignore[reportPrivateUsage]
+    ):
+        return False
+    current = await _leader_pids(deps, leader)
+    return all(before != after for before, after in zip(old_pids, current, strict=True))
+
+
+async def _session_count_is(deps: WorkerDeps, expected: int) -> bool:
+    return await _session_count(deps) == expected
+
+
+async def _assert_reelected_and_sessions_restored(
+    deps: WorkerDeps,
+    leader: MaintenanceLeader,
+    old_pids: tuple[int, int, int],
+    baseline_sessions: int,
+) -> None:
+    await wait_for_condition(
+        lambda: _leader_reelected_on_fresh_connections(deps, leader, old_pids),
+        description="leader re-elected on fresh connections",
+        timeout=5 * _HEARTBEAT_INTERVAL + 3,
+    )
+    await wait_for_condition(
+        lambda: _pids_absent(deps, old_pids),
+        description="old leader sessions absent from pg_stat_activity",
+        poll_interval=0.05,
+        timeout=8.0,
+    )
+    await wait_for_condition(
+        lambda: _session_count_is(deps, baseline_sessions),
+        description="session count restored to baseline",
+        poll_interval=0.05,
+        timeout=8.0,
+    )
+
+
+async def _stop_leader_task(task: asyncio.Task[None], shutdown: asyncio.Event) -> None:
+    shutdown.set()
+    try:
+        await asyncio.wait_for(task, timeout=5.0)
+    except asyncio.CancelledError:
+        pass
+    except BaseException:
+        task.cancel()
+        with suppress(BaseException):
+            await task
+        raise
+
+
+def _assert_clean_loop_observability(
+    caplog: pytest.LogCaptureFixture,
+    harness: _LeaderConnectionHarness,
+    unexpected_reader: InMemoryMetricReader,
+) -> None:
+    from taskq.testing.otel import counter_value
+
+    internal_exceptions = [
+        exc for exc in harness.exceptions if isinstance(exc, asyncpg.InternalClientError)
+    ]
+    assert internal_exceptions == [], (
+        "real asyncpg connection boundary raised InternalClientError during retirement: "
+        f"{internal_exceptions!r}"
+    )
+    internal_logs = [
+        record for record in caplog.records if "InternalClientError" in record.getMessage()
+    ]
+    assert internal_logs == [], (
+        "leader logs reported InternalClientError during retirement: "
+        f"{[record.getMessage() for record in internal_logs]!r}"
+    )
+    unexpected_events = _events(caplog, "loop-unexpected-error")
+    assert unexpected_events == [], (
+        "leader loops reported unexpected errors during retirement: "
+        f"{[record.getMessage() for record in unexpected_events]!r}"
+    )
+    assert counter_value(unexpected_reader, "taskq.worker.loop_unexpected_errors_total") == 0, (
+        "loop_unexpected_errors_total incremented during retirement"
+    )
+
+
+@pytest.mark.asyncio
+async def test_watchdog_command_deadline_retires_monitor_without_protocol_errors(
+    pg_dsn: str,
+    caplog: pytest.LogCaptureFixture,
+    unexpected_error_reader: InMemoryMetricReader,
+) -> None:
+    """A monitor without a driver timeout still retires cleanly on the loop deadline."""
+    settings = _build_short_settings(pg_dsn, f"test_leader_{new_base62()}")
+    settings.dispatcher_command_timeout = 0.5
+    harness = _LeaderConnectionHarness(
+        settings,
+        watchdog_probe_sleep=2.0,
+        apply_command_timeout=False,
+    )
+    _schema, stack, deps, backend, worker_id = await _open_single(
+        pg_dsn,
+        settings.schema_name,
+        connections=WorkerConnections(leader_conn_factory=harness.open_connection),
+    )
+    try:
+        deps.settings.dispatcher_command_timeout = 0.5
+        leader = MaintenanceLeader(deps, worker_id, backend, clock=SystemClock())
+        shutdown = asyncio.Event()
+        _drain_stale_parent_fork_stamp()
+        _route_logs_to_stdlib()
+        with caplog.at_level(logging.DEBUG):
+            task = asyncio.create_task(leader.run(shutdown))
+            try:
+                await wait_for_condition(
+                    lambda: deps.is_leader.is_set() and deps.leader_conn is not None,
+                    description="leader elected on real connections",
+                    timeout=5 * _HEARTBEAT_INTERVAL + 3,
+                )
+                baseline_sessions = await _session_count(deps)
+                old_pids = await _leader_pids(deps, leader)
+                initial_demotions = deps.is_leader.demotion_count
+                await _wait_for_backend_active(deps, old_pids[1], "pg_sleep")
+
+                await wait_for_condition(
+                    lambda: deps.is_leader.demotion_count > initial_demotions,
+                    description="watchdog command deadline demoted the leader",
+                    timeout=3.0,
+                )
+
+                await wait_for_condition(
+                    lambda: any(
+                        "leadership-lost" in str(record.msg) and "probe_failed" in str(record.msg)
+                        for record in caplog.records
+                    ),
+                    description="watchdog reported its failed health check",
+                    timeout=2.0,
+                )
+                await _assert_reelected_and_sessions_restored(
+                    deps, leader, old_pids, baseline_sessions
+                )
+                _assert_clean_loop_observability(caplog, harness, unexpected_error_reader)
+            finally:
+                await _stop_leader_task(task, shutdown)
+    finally:
+        await stack.aclose()
+
+
+@pytest.mark.asyncio
+async def test_watchdog_wedged_probe_raced_by_step_down_retires_and_reelects(
+    pg_dsn: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    unexpected_error_reader: InMemoryMetricReader,
+) -> None:
+    """A wedged real-PG watchdog probe is terminated on demotion and re-elects cleanly."""
+    import taskq.worker.leader as leader_mod
+
+    schema_name = f"test_leader_{new_base62()}"
+    harness = _LeaderConnectionHarness(
+        _build_short_settings(pg_dsn, schema_name),
+        # Longer than the drain grace so retirement terminates, short enough
+        # that the server backend finishes its sleep and exits after the
+        # client-side terminate.
+        watchdog_probe_sleep=2.0,
+    )
+    _schema, stack, deps, backend, worker_id = await _open_single(
+        pg_dsn,
+        schema_name,
+        connections=WorkerConnections(leader_conn_factory=harness.open_connection),
+    )
+    try:
+        monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", 2.0)
+        leader = MaintenanceLeader(deps, worker_id, backend, clock=SystemClock())
+        shutdown = asyncio.Event()
+        _drain_stale_parent_fork_stamp()
+        _route_logs_to_stdlib()
+        with caplog.at_level(logging.DEBUG):
+            task = asyncio.create_task(leader.run(shutdown))
+            try:
+                await wait_for_condition(
+                    lambda: deps.is_leader.is_set() and deps.leader_conn is not None,
+                    description="leader elected on real connections",
+                    timeout=5 * _HEARTBEAT_INTERVAL + 3,
+                )
+                baseline_sessions = await _session_count(deps)
+                old_pids = await _leader_pids(deps, leader)
+                await _wait_for_backend_active(deps, old_pids[1], "pg_sleep")
+
+                started = asyncio.get_running_loop().time()
+                await leader._step_down("probe_failed")  # pyright: ignore[reportPrivateUsage]
+                elapsed = asyncio.get_running_loop().time() - started
+
+                assert elapsed < leader_mod.CLOSE_TIMEOUT_SECS, (
+                    "wedged watchdog probe retirement exceeded the shared close-timeout "
+                    f"envelope: {elapsed:.3f}s"
+                )
+                terminations = _structured_events(caplog, "conn-close-timeout-terminating")
+                assert [event.get("label") for event in terminations] == ["leader_monitor_conn"], (
+                    "only the wedged monitor connection must hit the drain grace and terminate "
+                    f"exactly once, got {terminations!r}"
+                )
+                assert terminations[0].get("phase") == "drain"
+                assert "drain_timeout" in terminations[0]
+                assert "close_timeout" not in terminations[0]
+                assert len(harness.exceptions) == 1 and isinstance(
+                    harness.exceptions[0], asyncpg.ConnectionDoesNotExistError
+                ), (
+                    "the terminated monitor wire operation must be the only wire failure and "
+                    f"must raise ConnectionDoesNotExistError, got {harness.exceptions!r}"
+                )
+
+                await _assert_reelected_and_sessions_restored(
+                    deps, leader, old_pids, baseline_sessions
+                )
+                await wait_for_condition(
+                    lambda: any(pid not in old_pids for pid in harness.watchdog_probe_pids),
+                    description="fresh monitor connection answered a watchdog probe",
+                    timeout=5.0,
+                )
+                _assert_clean_loop_observability(caplog, harness, unexpected_error_reader)
+            finally:
+                await _stop_leader_task(task, shutdown)
+    finally:
+        await stack.aclose()
+
+
+@pytest.mark.asyncio
+async def test_watchdog_short_probe_raced_by_step_down_drains_and_reelects(
+    pg_dsn: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    unexpected_error_reader: InMemoryMetricReader,
+) -> None:
+    """A short real-PG watchdog probe raced by demotion closes gracefully and re-elects."""
+    import taskq.worker.leader as leader_mod
+
+    schema_name = f"test_leader_{new_base62()}"
+    harness = _LeaderConnectionHarness(
+        _build_short_settings(pg_dsn, schema_name),
+        watchdog_probe_sleep=1.0,
+    )
+    _schema, stack, deps, backend, worker_id = await _open_single(
+        pg_dsn,
+        schema_name,
+        connections=WorkerConnections(leader_conn_factory=harness.open_connection),
+    )
+    try:
+        monkeypatch.setattr(leader_mod, "_DEMOTION_DRAIN_GRACE_SECS", 2.0)
+        leader = MaintenanceLeader(deps, worker_id, backend, clock=SystemClock())
+        shutdown = asyncio.Event()
+        _drain_stale_parent_fork_stamp()
+        _route_logs_to_stdlib()
+        with caplog.at_level(logging.DEBUG):
+            task = asyncio.create_task(leader.run(shutdown))
+            try:
+                await wait_for_condition(
+                    lambda: deps.is_leader.is_set() and deps.leader_conn is not None,
+                    description="leader elected on real connections",
+                    timeout=5 * _HEARTBEAT_INTERVAL + 3,
+                )
+                baseline_sessions = await _session_count(deps)
+                old_pids = await _leader_pids(deps, leader)
+                await _wait_for_backend_active(deps, old_pids[1], "pg_sleep")
+                assert old_pids[1] not in harness.watchdog_probe_pids, (
+                    "watchdog probe already finished before step-down started"
+                )
+
+                await leader._step_down("probe_failed")  # pyright: ignore[reportPrivateUsage]
+
+                assert _structured_events(caplog, "conn-close-timeout-terminating") == [], (
+                    "a probe that finished inside the drain grace must close gracefully, "
+                    "not terminate"
+                )
+                assert old_pids[1] in harness.watchdog_probe_pids, (
+                    "the short watchdog probe must complete on the old monitor connection "
+                    "during the graceful drain"
+                )
+                assert harness.exceptions == [], (
+                    "a graceful drain must not raise at the delegated real connection "
+                    f"boundary, got {harness.exceptions!r}"
+                )
+                await _assert_reelected_and_sessions_restored(
+                    deps, leader, old_pids, baseline_sessions
+                )
+                await wait_for_condition(
+                    lambda: any(pid not in old_pids for pid in harness.watchdog_probe_pids),
+                    description="fresh monitor connection answered a watchdog probe",
+                    timeout=5.0,
+                )
+                _assert_clean_loop_observability(caplog, harness, unexpected_error_reader)
+            finally:
+                await _stop_leader_task(task, shutdown)
+    finally:
+        await stack.aclose()
+
+
+@pytest.mark.asyncio
+async def test_cron_tick_raced_by_step_down_retires_and_reelects(
+    pg_dsn: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+    unexpected_error_reader: InMemoryMetricReader,
+) -> None:
+    """An active real-PG cron tick raced by demotion commits cleanly and re-elects."""
+    import taskq.worker.leader as leader_mod
+
+    schema_name = f"test_leader_{new_base62()}"
+    harness = _LeaderConnectionHarness(
+        _build_short_settings(pg_dsn, schema_name),
+        cron_tick_sleep=1.0,
+    )
+    schema, stack, deps, backend, worker_id = await _open_single(
+        pg_dsn,
+        schema_name,
+        connections=WorkerConnections(leader_conn_factory=harness.open_connection),
+    )
+    try:
+        monkeypatch.setattr(leader_mod, "_DEMOTION_DRAIN_GRACE_SECS", 2.0)
+        actor_name = "cron_demotion_actor"
+        async with deps.dispatcher_pool.acquire() as conn:
+            await conn.execute(
+                f'INSERT INTO "{schema}".actor_config (actor, queue, max_attempts, retry_kind) '
+                "VALUES ($1, $2, $3, $4)",
+                actor_name,
+                "default",
+                3,
+                "transient",
+            )
+            await conn.execute(
+                f'INSERT INTO "{schema}".cron_schedules '
+                "(id, actor, cron_expr, timezone, dst_strategy, enabled, next_fire_at, metadata) "
+                "VALUES ($1, $2, $3, $4, $5, true, $6, '{}'::jsonb)",
+                new_uuid(),
+                actor_name,
+                "* * * * *",
+                "UTC",
+                "skip",
+                datetime.now(UTC) - timedelta(minutes=1),
+            )
+
+        leader = MaintenanceLeader(deps, worker_id, backend, clock=SystemClock())
+        shutdown = asyncio.Event()
+        _drain_stale_parent_fork_stamp()
+        _route_logs_to_stdlib()
+        with caplog.at_level(logging.DEBUG):
+            task = asyncio.create_task(leader.run(shutdown))
+            try:
+                await wait_for_condition(
+                    lambda: deps.is_leader.is_set() and deps.leader_conn is not None,
+                    description="leader elected on real connections",
+                    timeout=5 * _HEARTBEAT_INTERVAL + 3,
+                )
+                baseline_sessions = await _session_count(deps)
+                old_pids = await _leader_pids(deps, leader)
+                await _wait_for_backend_active(deps, old_pids[2], "pg_sleep")
+                assert old_pids[2] not in harness.cron_lock_pids, (
+                    "cron tick already finished before step-down started"
+                )
+
+                await leader._step_down("cron_conn_lost")  # pyright: ignore[reportPrivateUsage]
+
+                assert _structured_events(caplog, "conn-close-timeout-terminating") == [], (
+                    "an active cron tick that finished inside the drain grace must close "
+                    "gracefully, not terminate"
+                )
+                assert old_pids[2] in harness.cron_lock_pids, (
+                    "the active cron tick must complete on the old cron connection "
+                    "during the graceful drain"
+                )
+                assert harness.exceptions == [], (
+                    "a graceful cron drain must not raise at the delegated real connection "
+                    f"boundary, got {harness.exceptions!r}"
+                )
+                async with deps.dispatcher_pool.acquire() as conn:
+                    fired = await conn.fetchval(
+                        f'SELECT count(*) FROM "{schema}".jobs WHERE actor = $1',
+                        actor_name,
+                    )
+                assert int(fired) == 1, (
+                    "the active cron tick must commit its planned fire before retirement "
+                    f"completes, got {fired}"
+                )
+                await _assert_reelected_and_sessions_restored(
+                    deps, leader, old_pids, baseline_sessions
+                )
+                await wait_for_condition(
+                    lambda: any(pid not in old_pids for pid in harness.cron_lock_pids),
+                    description="fresh cron connection executed a real tick",
+                    timeout=5.0,
+                )
+                _assert_clean_loop_observability(caplog, harness, unexpected_error_reader)
+            finally:
+                await _stop_leader_task(task, shutdown)
     finally:
         await stack.aclose()

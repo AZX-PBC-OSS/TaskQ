@@ -14,7 +14,7 @@ import math
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import suppress
 from contextvars import ContextVar
-from typing import TYPE_CHECKING, Literal, Protocol
+from typing import TYPE_CHECKING, Final, Literal, Protocol
 
 from taskq.obs import get_logger
 
@@ -25,11 +25,15 @@ if TYPE_CHECKING:
 
 __all__ = [
     "CLOSE_TIMEOUT_SECS",
+    "CONN_CLOSE_TIMEOUT_TERMINATING_EVENT",
+    "CONN_DRAIN_TIMEOUT_TERMINATING_EVENT",
+    "CONN_TEARDOWN_CLOSE_TIMEOUT_TERMINATING_EVENT",
     "DEFAULT_ISOLATE_KILL_GRACE_SECS",
     "ISOLATE_CLOSE_HEADROOM_SECS",
     "PUBLISH_DRAIN_TIMEOUT_SECS",
     "RATE_LIMIT_CLEANUP_TIMEOUT_SECS",
     "CloseEventFamily",
+    "CloseTimeoutPhase",
     "call_sync_or_async",
     "close_conn_bounded",
     "close_pool_bounded",
@@ -37,6 +41,7 @@ __all__ = [
     "close_redis_bounded",
     "close_sync_or_async",
     "isolated_pool_close_timeout",
+    "log_conn_timeout_terminating",
     "registry_has_isolated_actors",
     "worst_case_client_close_timeout",
     "worst_case_teardown_tail",
@@ -50,6 +55,13 @@ logger = get_logger(__name__)
 # background-task wrappers in ``taskq.worker.deps``). Event names are kept as
 # literals in every branch so they remain grep-able by log alerts.
 type CloseEventFamily = Literal["teardown", "mid_run", "drain"]
+type CloseTimeoutPhase = Literal["drain", "close"]
+
+CONN_DRAIN_TIMEOUT_TERMINATING_EVENT: Final[str] = "conn-drain-timeout-terminating"
+CONN_CLOSE_TIMEOUT_TERMINATING_EVENT: Final[str] = "conn-close-timeout-terminating"
+CONN_TEARDOWN_CLOSE_TIMEOUT_TERMINATING_EVENT: Final[str] = (
+    "conn-teardown-close-timeout-terminating"
+)
 
 # Bounds every TaskQ-initiated graceful close (pools, dedicated conns,
 # redis) on teardown and mid-run error paths. The bound is per-resource and
@@ -324,6 +336,40 @@ async def close_pool_bounded(
             logger.warning("pool-teardown-close-error", pool=label, error=repr(exc))
 
 
+def log_conn_timeout_terminating(
+    label: str,
+    timeout: float,
+    *,
+    family: CloseEventFamily = "teardown",
+    phase: CloseTimeoutPhase = "close",
+) -> None:
+    """Emit the family-scoped timeout-termination warning with the expired bound.
+
+    ``phase="drain"`` records ``drain_timeout=timeout`` when an in-flight wire
+    operation did not go quiet before the drain grace expired (so ``close()``
+    was never attempted). ``phase="close"`` records ``close_timeout=timeout``
+    for ``mid_run`` and ``teardown`` families (and ``drain_timeout=timeout``
+    for ``family="drain"``).
+    """
+    if family == "drain":
+        logger.warning(
+            CONN_DRAIN_TIMEOUT_TERMINATING_EVENT,
+            label=label,
+            phase=phase,
+            drain_timeout=timeout,
+        )
+        return
+    event = (
+        CONN_CLOSE_TIMEOUT_TERMINATING_EVENT
+        if family == "mid_run"
+        else CONN_TEARDOWN_CLOSE_TIMEOUT_TERMINATING_EVENT
+    )
+    if phase == "drain":
+        logger.warning(event, label=label, phase="drain", drain_timeout=timeout)
+    else:
+        logger.warning(event, label=label, phase="close", close_timeout=timeout)
+
+
 async def close_conn_bounded(
     conn: "asyncpg.Connection",
     label: str,
@@ -345,26 +391,13 @@ async def close_conn_bounded(
     family so an unexpected mid-run close timeout , worker alive, conn so
     dead that even close() hung, stays distinguishable in log alerts;
     ``family="drain"`` emits the reload path's ``conn-drain-*`` family with
-    the ``drain_timeout=`` field. Event names are kept as literals in every
-    branch so they remain grep-able.
+    the ``drain_timeout=`` field. Event names are defined as constants in this
+    module so callers share one source of truth.
     """
     try:
         await asyncio.wait_for(conn.close(), timeout=close_timeout)
     except TimeoutError:
-        if family == "drain":
-            logger.warning(
-                "conn-drain-timeout-terminating", label=label, drain_timeout=close_timeout
-            )
-        elif family == "mid_run":
-            logger.warning(
-                "conn-close-timeout-terminating", label=label, close_timeout=close_timeout
-            )
-        else:
-            logger.warning(
-                "conn-teardown-close-timeout-terminating",
-                label=label,
-                close_timeout=close_timeout,
-            )
+        log_conn_timeout_terminating(label, close_timeout, family=family, phase="close")
         with suppress(Exception):
             conn.terminate()
     except Exception as exc:

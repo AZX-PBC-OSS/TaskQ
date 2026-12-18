@@ -728,13 +728,14 @@ class WorkerDeps:
     a reconnect; without mutual exclusion both build a new conn and the
     loser's LISTEN-registered conn leaks."""
     leader_conn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    """Serializes leader-owned connection state transitions, publication, drops and closes.
+    """Serializes leader-owned connection state transitions and publication.
 
-    Connection opens and rotations build and probe outside this lock (using a
-    staged lease slot) and hold it only for synchronous state inspection,
-    publication and lease promotion so a slow credential provider or probe
-    cannot stall emergency demotion or teardown. Emergency demotion and cron
-    cancellation also perform bounded connection closes under this lock.
+    The lock is never held across I/O. Connection opens and rotations build
+    and probe outside it (using a staged lease slot); retirement drains and
+    closes detached connections outside it. Every critical section performs
+    only synchronous state inspection, demotion or detachment, publication,
+    and lease updates so a slow credential provider, probe, or wedged close
+    cannot stall emergency demotion, teardown, or replacement publication.
     """
     drain_failures: int = 0
     """Count of jobs that reached a non-success terminal state during
@@ -775,10 +776,12 @@ class WorkerDeps:
     """
     leader_reload_fn: LeaderReloadFn | None = None
     """In-place rotation hook the maintenance leader registers for its
-    factory-backed leader connections. ``None`` when no leader runtime is
-    running, so :func:`reload_credentials` keeps the standalone close-and-null
-    fallback. Last field on purpose: appending preserves every earlier
-    positional slot.
+    factory-backed leader connections. Registered for the leader runtime's
+    lifecycle (refusing rotation during teardown so a concurrent reload does
+    not fall back to closing ``leader_conn`` under resign) and ``None`` when
+    no leader runtime is active, so :func:`reload_credentials` keeps the
+    standalone close-and-null fallback. Last field on purpose: appending
+    preserves every earlier positional slot.
     """
 
     def lead(self, term: LeaderTerm) -> None:
@@ -2017,28 +2020,40 @@ async def reload_credentials(
         # loop observes the missing conn, stands down, and reopens through
         # leader_conn_factory on its next tick.
         if deps.leader_conn_factory is not None and deps.owns_leader_conn:
-            if deps.leader_reload_fn is not None:
-                leader_reloaded, leader_failed = await deps.leader_reload_fn(
+            leader_reload = deps.leader_reload_fn
+            old_leader: asyncpg.Connection | None = None
+            if leader_reload is None:
+                async with deps.leader_conn_lock:
+                    # The first hook check can be stale after this lock wait:
+                    # a starting leader may have registered while we parked.
+                    # Select the fallback and detach atomically with this recheck.
+                    leader_reload = deps.leader_reload_fn
+                    if leader_reload is None and deps.leader_conn is not None:
+                        old_leader = deps.leader_conn
+                        deps.leader_conn = None
+                        release_active_lease(deps.leader_conn_factory, "leader")
+            if leader_reload is not None:
+                leader_reloaded, leader_failed = await leader_reload(
                     drain_timeout=drain_timeout,
                     factory_timeout=factory_timeout,
                 )
                 reloaded.extend(leader_reloaded)
                 failed.extend(leader_failed)
-            elif deps.leader_conn is not None:
-                async with deps.leader_conn_lock:
-                    old_leader = deps.leader_conn
-                    try:
-                        await asyncio.wait_for(old_leader.close(), timeout=drain_timeout)
-                    except TimeoutError:
-                        logger.warning(
-                            "conn-drain-timeout", label="leader", drain_timeout=drain_timeout
-                        )
-                        _terminate_conn_background(old_leader)
-                    except Exception as exc:
-                        logger.warning("conn-drain-error", label="leader", error=repr(exc))
-                    if deps.leader_conn is old_leader:
-                        deps.leader_conn = None
-                        release_active_lease(deps.leader_conn_factory, "leader")
+            elif old_leader is not None:
+                try:
+                    await asyncio.wait_for(old_leader.close(), timeout=drain_timeout)
+                except asyncio.CancelledError:
+                    with suppress(Exception):
+                        if not old_leader.is_closed():
+                            old_leader.terminate()
+                    raise
+                except TimeoutError:
+                    logger.warning(
+                        "conn-drain-timeout", label="leader", drain_timeout=drain_timeout
+                    )
+                    _terminate_conn_background(old_leader)
+                except Exception as exc:
+                    logger.warning("conn-drain-error", label="leader", error=repr(exc))
                 reloaded.append("leader_conn")
 
         # ── Redis ──────────────────────────────────────────────────

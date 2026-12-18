@@ -88,8 +88,7 @@ async def _stop_election_task(
 async def _release_leader_conns(leader: MaintenanceLeader) -> None:
     """Close the leader-owned conns (cron/monitor/leader) the election-only
     startup path leaves open - ``run()``'s finally normally does this."""
-    await leader._close_leader_owned_conns(mid_run=False)  # pyright: ignore[reportPrivateUsage]  # Why: election-only startup skips run()'s teardown; this is its manual equivalent.
-    await leader._drop_leader_conn(reason="rt teardown")  # pyright: ignore[reportPrivateUsage]  # Why: same - release the session's courtesy lock for teardown.
+    await leader._step_down("teardown")  # pyright: ignore[reportPrivateUsage]  # Why: election-only startup skips run()'s teardown; step down retires all leader slots and releases the session's courtesy lock.
 
 
 async def _open_pod(
