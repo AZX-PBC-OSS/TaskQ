@@ -1433,8 +1433,9 @@ class TaskQSettings(DotEnvConfig):
 
         The dev label is the single carve-out from the fail-closed auth
         gates (admin UI, health/metrics token, progress router, enqueue
-        router): ``TASKQ_ENVIRONMENT`` set to ``dev`` or ``development`` lets
-        those surfaces start without auth so local development needs no token
+        router, runs router): ``TASKQ_ENVIRONMENT`` set to ``dev`` or
+        ``development`` lets those surfaces start without auth so local
+        development needs no token
         machinery. Any other value - including unset - is not dev, so the
         gates fail closed.
         """

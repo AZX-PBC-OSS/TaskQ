@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import functools
+import re
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import datetime
 from typing import TYPE_CHECKING, Any, Final, Literal, assert_never, cast
@@ -110,6 +111,12 @@ _MAX_DECISIONS_LIMIT: Final[int] = 100
 _MAX_TREE_NODES: Final[int] = 200
 _PG_UNAVAILABLE_DETAIL: Final[str] = "postgres_unavailable"
 _RETRY_AFTER_HEADERS: Final[dict[str, str]] = {"Retry-After": "2"}
+_CHILD_JOIN_SIGNAL_PREFIX: Final[str] = "__child__:"
+_WITHHELD_CHILD_HOLD_SIGNAL: Final[str] = "__child__:[withheld]"
+_WITHHELD_CASCADE_CANCEL_MESSAGE: Final[str] = "cancelled by ancestor workflow"
+_CASCADE_CANCEL_ERROR_RE: Final[re.Pattern[str]] = re.compile(
+    r"^cascaded from ([0-9a-fA-F-]{36})(?::[\s\S]*)?$"
+)
 
 #: asyncpg connection failures, server-side statement timeouts, and socket
 #: errors are the same unavailable-database condition the sibling web
@@ -183,9 +190,10 @@ class HoldSummaryResponse(_ResponseModel):
 class RunReviewResponse(_ResponseModel):
     """One run's summary facts, derived status, bounded family links, and holds.
 
-    ``family_links_incomplete`` is true when a parent or child flow link (or
-    the parent node/step provenance tied to a denied parent flow) was withheld
-    because ``authorize_run`` denied the linked run, or when child flow links
+    ``family_links_incomplete`` is true when a parent or child flow link,
+    parent node/step provenance, a cascaded-cancel ancestor reference in
+    ``error_message``, or a child-join hold target was withheld because
+    ``authorize_run`` denied the linked run, or when child flow links
     exceeded their projection cap (in every authorization mode).
     ``child_flow_ids_truncated`` and ``holds_truncated`` name the capped
     projections directly. Derived status and counts always read the complete
@@ -326,14 +334,19 @@ class StepSummaryPageResponse(_ResponseModel):
 
 
 class TraceEventPageResponse(_ResponseModel):
-    """One page of chronological trace events."""
+    """One page of chronological trace events plus decision retention state."""
 
     items: list[TraceEventResponse] = Field(default_factory=list[TraceEventResponse])
     next_cursor: str | None = None
+    decisions_possibly_pruned: bool = False
 
 
 class LineageNodeResponse(_ResponseModel):
-    """One actor job row in a lineage tree or direct-children page."""
+    """One job row in a lineage tree or direct-children page.
+
+    ``is_workflow_node`` identifies internal workflow step rows returned by
+    direct-children reads; actor tree responses exclude internal workflow rows.
+    """
 
     job_id: UUID
     parent_id: UUID | None = None
@@ -347,6 +360,7 @@ class LineageNodeResponse(_ResponseModel):
     created_at: datetime | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    is_workflow_node: bool = False
 
 
 class JobTreeResponse(_ResponseModel):
@@ -560,6 +574,36 @@ def _decision_cache_source_run_id(response: DecisionRecordResponse) -> UUID | No
     if response.origin != "engine" or response.name != "cache.hit":
         return None
     return _cache_source_run_id(response.data, "source_run_id")
+
+
+def _cascade_cancel_source_run_id(error_message: str | None) -> UUID | None:
+    if not error_message:
+        return None
+    match = _CASCADE_CANCEL_ERROR_RE.match(error_message)
+    if match is None:
+        return None
+    try:
+        return UUID(match.group(1))
+    except ValueError:
+        return None
+
+
+def _child_hold_run_id(signal_name: str) -> UUID | None:
+    if not signal_name.startswith(_CHILD_JOIN_SIGNAL_PREFIX):
+        return None
+    try:
+        return UUID(signal_name.removeprefix(_CHILD_JOIN_SIGNAL_PREFIX))
+    except ValueError:
+        return None
+
+
+def _redact_step_error[T: StepSummaryResponse](response: T) -> T:
+    if response.error_message is None:
+        return response
+    redacted = redact_text(response.error_message)
+    if redacted == response.error_message:
+        return response
+    return response.model_copy(update={"error_message": redacted})
 
 
 def _parse_target(step_key: str, map_index: int | None) -> StepTarget:
@@ -967,20 +1011,28 @@ def create_router(
 
     async def _run_review_response(request: Request, run: RunReview) -> RunReviewResponse:
         response = RunReviewResponse.model_validate(run)
-        if response.error_message is not None:
-            response = response.model_copy(
-                update={"error_message": redact_text(response.error_message)}
-            )
         update: dict[str, Any] = {}
-        if run.child_flow_ids_truncated:
-            update["family_links_incomplete"] = True
+        if response.error_message is not None:
+            redacted_error = redact_text(response.error_message)
+            if redacted_error != response.error_message:
+                update["error_message"] = redacted_error
+        links_incomplete = run.child_flow_ids_truncated
         if authorize_run is None:
+            if links_incomplete:
+                update["family_links_incomplete"] = True
             return response.model_copy(update=update) if update else response
+        cascade_source_id = _cascade_cancel_source_run_id(run.error_message)
         related_ids: list[UUID] = []
         if run.parent_flow_id is not None:
             related_ids.append(cast("UUID", run.parent_flow_id))
         bounded_child_ids = run.child_flow_ids
         related_ids.extend(cast("UUID", child_id) for child_id in bounded_child_ids)
+        if cascade_source_id is not None:
+            related_ids.append(cascade_source_id)
+        for hold in response.holds:
+            hold_child_id = _child_hold_run_id(hold.signal_name)
+            if hold_child_id is not None:
+                related_ids.append(hold_child_id)
         allowed = await _related_run_authorization(request, related_ids, operation="run_links")
         parent_id = cast("UUID | None", run.parent_flow_id)
         if parent_id is not None and not allowed[parent_id]:
@@ -989,6 +1041,7 @@ def create_router(
                 parent_node_id=None,
                 parent_step_key=None,
             )
+            links_incomplete = True
         child_flow_ids = [
             cast("UUID", child_id)
             for child_id in bounded_child_ids
@@ -996,10 +1049,27 @@ def create_router(
         ]
         if len(child_flow_ids) != len(run.child_flow_ids):
             update["child_flow_ids"] = child_flow_ids
-        if update:
+            links_incomplete = True
+        if cascade_source_id is not None and not allowed[cascade_source_id]:
+            update["error_message"] = _WITHHELD_CASCADE_CANCEL_MESSAGE
+            links_incomplete = True
+        scrubbed_holds: list[HoldSummaryResponse] = []
+        holds_changed = False
+        for hold in response.holds:
+            hold_child_id = _child_hold_run_id(hold.signal_name)
+            if hold_child_id is not None and not allowed[hold_child_id]:
+                scrubbed_holds.append(
+                    hold.model_copy(update={"signal_name": _WITHHELD_CHILD_HOLD_SIGNAL})
+                )
+                holds_changed = True
+            else:
+                scrubbed_holds.append(hold)
+        if holds_changed:
+            update["holds"] = scrubbed_holds
+            links_incomplete = True
+        if links_incomplete:
             update["family_links_incomplete"] = True
-            return response.model_copy(update=update)
-        return response
+        return response.model_copy(update=update) if update else response
 
     async def _require_run_exists(reviews: RunReviewer, run_id: UUID) -> None:
         if not await reviews.run_exists(run_id):
@@ -1165,7 +1235,9 @@ def create_router(
             page = await reviews.list_steps(run_id, cursor=cursor, limit=limit)
         except InvalidQueryError as exc:
             raise _bad_request(exc) from exc
-        responses = [StepSummaryResponse.model_validate(item) for item in page.items]
+        responses = [
+            _redact_step_error(StepSummaryResponse.model_validate(item)) for item in page.items
+        ]
         allowed = await _cache_provenance_authorization(request, responses)
         return StepSummaryPageResponse(
             items=[_withhold_denied_cache_provenance(item, allowed) for item in responses],
@@ -1193,6 +1265,7 @@ def create_router(
         return TraceEventPageResponse(
             items=[_withhold_denied_cache_provenance(item, allowed) for item in responses],
             next_cursor=page.next_cursor,
+            decisions_possibly_pruned=page.decisions_possibly_pruned,
         )
 
     @router.get(
@@ -1213,7 +1286,7 @@ def create_router(
         view = await reviews.get_step_io_view(run_id, target)
         if view is None:
             raise HTTPException(status_code=404, detail="step not found")
-        response = StepIOViewResponse.model_validate(view)
+        response = _redact_step_error(StepIOViewResponse.model_validate(view))
         allowed = await _cache_provenance_authorization(request, [response])
         return _withhold_denied_cache_provenance(response, allowed)
 

@@ -13,12 +13,14 @@ pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
 import asyncpg
+import structlog.testing
 from fastapi import HTTPException, Request
 
 import taskq.web.runs as runs_mod
 from taskq._ids import new_job_id
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.runs import create_router
+from taskq.workflows import cancel_workflow_run
 from tests._wf_fixtures import seed_flow
 from tests.web_runs._fixtures import asgi_client as _client
 from tests.web_runs._fixtures import seed_decision, seed_job
@@ -272,10 +274,12 @@ async def test_denied_cache_source_run_id_does_not_leak_through_step_review(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize("decision_name", ["actor.link", "cache.hit"])
 async def test_actor_decision_data_is_not_mistaken_for_cache_provenance(
     clean_pg_conn: asyncpg.Connection,
     runs_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
+    decision_name: str,
 ) -> None:
     schema = module_pg_schema.schema_name
     job_id, referenced_run = new_job_id(), new_job_id()
@@ -284,12 +288,14 @@ async def test_actor_decision_data_is_not_mistaken_for_cache_provenance(
         clean_pg_conn,
         schema,
         job_id,
-        name="actor.link",
+        name=decision_name,
         detail_extra={"data": {"source_run_id": str(referenced_run)}},
     )
+    auth_calls: list[UUID] = []
 
     async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
         _ = (request, action)
+        auth_calls.append(run_id)
         return run_id != referenced_run
 
     router = create_router(runs_pool, schema=schema, authorize_run=_authorize_run)
@@ -297,7 +303,9 @@ async def test_actor_decision_data_is_not_mistaken_for_cache_provenance(
         response = await client.get(f"/jobs/{job_id}/decisions")
 
     assert response.status_code == 200, response.text
+    assert auth_calls == []
     item = response.json()["items"][0]
+    assert item["name"] == decision_name
     assert item["data"] == {"source_run_id": str(referenced_run)}
     assert item["cache_provenance_incomplete"] is False
 
@@ -480,8 +488,10 @@ async def test_run_review_bounds_holds_and_child_links_in_every_hook_mode(
     assert body["derived_status"] == "blocked"
     assert body["holds_truncated"] is True
     assert len(body["holds"]) == 100
-    assert {hold["status"] for hold in body["holds"]} == {"delivered"}
-    assert str(held_hold_id) not in response.text
+    assert body["holds"][0]["hold_id"] == str(held_hold_id)
+    assert body["holds"][0]["status"] == "held"
+    assert sum(1 for hold in body["holds"] if hold["status"] == "held") == 1
+    assert sum(1 for hold in body["holds"] if hold["status"] == "delivered") == 99
     assert body["child_flow_ids_truncated"] is True
     assert body["family_links_incomplete"] is True
     assert len(body["child_flow_ids"]) == 100
@@ -791,13 +801,18 @@ async def test_tree_related_node_authorization_timeout_is_503(
 
     monkeypatch.setattr(runs_mod, "_AUTHORIZATION_TIMEOUT_SECS", 0.02)
     router = create_router(runs_pool, schema=schema, authorize_job=_authorize_job)
-    async with _client(router) as client:
-        response = await client.get(f"/jobs/{root}/tree")
+    with structlog.testing.capture_logs() as logs:
+        async with _client(router) as client:
+            response = await client.get(f"/jobs/{root}/tree")
 
     assert response.status_code == 503
     assert response.headers["retry-after"] == "2"
     assert response.headers["cache-control"] == "no-store"
     assert response.json() == {"detail": "authorization unavailable"}
+    timeout_logs = [entry for entry in logs if entry.get("event") == "runs-authorization-timeout"]
+    assert timeout_logs, logs
+    assert timeout_logs[0]["log_level"] == "warning"
+    assert timeout_logs[0]["operation"] == "job_tree"
 
 
 @pytest.mark.integration
@@ -931,3 +946,226 @@ async def test_children_all_denied_window_returns_empty_truncated_no_cursor(
     assert response.json() == {"items": [], "next_cursor": None, "truncated": True}
     for denied_id in denied:
         assert str(denied_id) not in response.text
+
+
+@pytest.mark.integration
+async def test_cascaded_cancel_error_message_scrubs_denied_ancestor_and_preserves_allowed(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    grandparent, parent, child = new_job_id(), new_job_id(), new_job_id()
+    gp_node, parent_node = new_job_id(), new_job_id()
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        grandparent,
+        step_key="__flow__",
+        status="pending",
+        metadata={"flow_id": str(grandparent), "workflow": "wf_family"},
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        parent,
+        step_key="__flow__",
+        status="pending",
+        metadata={
+            "flow_id": str(parent),
+            "workflow": "wf_family",
+            "parent_flow_id": str(grandparent),
+            "parent_node_id": str(gp_node),
+            "parent_step_key": "spawn_parent",
+        },
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        child,
+        step_key="__flow__",
+        status="pending",
+        metadata={
+            "flow_id": str(child),
+            "workflow": "wf_family",
+            "parent_flow_id": str(parent),
+            "parent_node_id": str(parent_node),
+            "parent_step_key": "spawn_child",
+        },
+    )
+    await cancel_workflow_run(
+        runs_pool,
+        schema=schema,
+        flow_id=grandparent,
+        reason="sensitive operator note password=hunter2",
+    )
+
+    # PostgreSQL keeps the full cascade audit text intact for trusted readers.
+    persisted_child_error = await clean_pg_conn.fetchval(
+        f'SELECT error_message FROM "{schema}".jobs WHERE id = $1', child
+    )
+    assert isinstance(persisted_child_error, str)
+    assert str(grandparent) in persisted_child_error
+    assert "sensitive operator note" in persisted_child_error
+
+    # Direct denied parent: parent link and cascaded ancestor text are scrubbed.
+    async def _deny_grandparent_and_parent(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        return run_id not in {grandparent, parent}
+
+    router_both_denied = create_router(
+        runs_pool, schema=schema, authorize_run=_deny_grandparent_and_parent
+    )
+    async with _client(router_both_denied) as client:
+        denied_parent_resp = await client.get(f"/runs/{parent}")
+        denied_child_resp = await client.get(f"/runs/{child}")
+    assert denied_parent_resp.status_code == 403
+    assert denied_child_resp.status_code == 200, denied_child_resp.text
+    assert denied_child_resp.headers["cache-control"] == "no-store"
+    denied_child_body = denied_child_resp.json()
+    assert denied_child_body["parent_flow_id"] is None
+    assert denied_child_body["family_links_incomplete"] is True
+    assert denied_child_body["error_message"] == "cancelled by ancestor workflow"
+    assert str(grandparent) not in denied_child_resp.text
+    assert str(parent) not in denied_child_resp.text
+    assert "sensitive operator note" not in denied_child_resp.text
+
+    # Multi-level cascade: immediate parent is allowed, grandparent is denied.
+    async def _deny_grandparent_only(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        return run_id != grandparent
+
+    router_gp_denied = create_router(runs_pool, schema=schema, authorize_run=_deny_grandparent_only)
+    async with _client(router_gp_denied) as client:
+        gp_denied_resp = await client.get(f"/runs/{child}")
+    assert gp_denied_resp.status_code == 200, gp_denied_resp.text
+    gp_denied_body = gp_denied_resp.json()
+    assert gp_denied_body["parent_flow_id"] == str(parent)
+    assert gp_denied_body["family_links_incomplete"] is True
+    assert gp_denied_body["error_message"] == "cancelled by ancestor workflow"
+    assert str(grandparent) not in gp_denied_resp.text
+    assert "sensitive operator note" not in gp_denied_resp.text
+
+    # Allowed ancestor: cascade text is preserved with secrets redacted.
+    async def _allow_all(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, run_id, action)
+        return True
+
+    router_allowed = create_router(runs_pool, schema=schema, authorize_run=_allow_all)
+    async with _client(router_allowed) as client:
+        allowed_resp = await client.get(f"/runs/{child}")
+    assert allowed_resp.status_code == 200, allowed_resp.text
+    allowed_body = allowed_resp.json()
+    assert allowed_body["parent_flow_id"] == str(parent)
+    assert allowed_body["family_links_incomplete"] is False
+    assert str(grandparent) in allowed_body["error_message"]
+    assert "sensitive operator note" in allowed_body["error_message"]
+    assert "hunter2" not in allowed_resp.text
+    assert "***" in allowed_body["error_message"]
+
+
+@pytest.mark.integration
+async def test_denied_child_join_hold_signal_name_is_scrubbed(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    parent, denied_child, allowed_child = new_job_id(), new_job_id(), new_job_id()
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        parent,
+        step_key="__flow__",
+        status="running",
+        metadata={"flow_id": str(parent), "workflow": "wf_family"},
+    )
+    for child in (denied_child, allowed_child):
+        await seed_job(
+            clean_pg_conn,
+            schema,
+            child,
+            step_key="__flow__",
+            status="running",
+            metadata={
+                "flow_id": str(child),
+                "workflow": "wf_family",
+                "parent_flow_id": str(parent),
+            },
+        )
+    await clean_pg_conn.execute(
+        f"""INSERT INTO "{schema}".wf_signals
+                (id, workflow_id, node_key, signal_name, hold_epoch, map_index, call_id, status)
+            VALUES
+                (uuidv7(), $1, 'spawn_a', $2, 1, NULL, 'call-1', 'held'),
+                (uuidv7(), $1, 'spawn_b', $3, 1, NULL, 'call-2', 'held'),
+                (uuidv7(), $1, 'gate', 'Report', 1, NULL, 'call-3', 'held')""",
+        parent,
+        f"__child__:{denied_child}",
+        f"__child__:{allowed_child}",
+    )
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        return run_id != denied_child
+
+    router = create_router(runs_pool, schema=schema, authorize_run=_authorize_run)
+    async with _client(router) as client:
+        response = await client.get(f"/runs/{parent}")
+
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert str(denied_child) not in response.text
+    body = response.json()
+    assert body["child_flow_ids"] == [str(allowed_child)]
+    assert body["family_links_incomplete"] is True
+    by_node = {hold["node_key"]: hold["signal_name"] for hold in body["holds"]}
+    assert by_node == {
+        "spawn_a": "__child__:[withheld]",
+        "spawn_b": f"__child__:{allowed_child}",
+        "gate": "Report",
+    }
+
+
+@pytest.mark.integration
+async def test_step_error_messages_are_redacted_at_http_boundary(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    run_id, step_id = new_job_id(), new_job_id()
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        run_id,
+        step_key="__flow__",
+        status="failed",
+        metadata={"flow_id": str(run_id), "workflow": "wf_step_redact"},
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        step_id,
+        step_key="boom",
+        status="failed",
+        metadata={"flow_id": str(run_id)},
+    )
+    await clean_pg_conn.execute(
+        f'UPDATE "{schema}".jobs SET error_class = $1, error_message = $2 WHERE id = $3',
+        "RuntimeError",
+        "failed with password=hunter2 against postgresql://u:hunter2@db.internal/taskq",
+        step_id,
+    )
+
+    router = create_router(runs_pool, schema=schema)
+    async with _client(router) as client:
+        steps_resp = await client.get(f"/runs/{run_id}/steps")
+        io_resp = await client.get(f"/runs/{run_id}/steps/boom/io")
+
+    for resp in (steps_resp, io_resp):
+        assert resp.status_code == 200, resp.text
+        assert resp.headers["cache-control"] == "no-store"
+        assert "hunter2" not in resp.text
+    assert "***" in steps_resp.json()["items"][0]["error_message"]
+    assert "***" in io_resp.json()["error_message"]

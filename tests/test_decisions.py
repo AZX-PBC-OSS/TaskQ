@@ -511,14 +511,14 @@ async def test_scalar_fields_are_redacted_and_bounded_with_markers(
     actor_runner: ActorRunnerCallable,
     memory_jobs: InMemoryBackend,
 ) -> None:
-    """Reason and correlation_key are redacted, then truncated to their caps
-    with an explicit marker; alternatives are masked too."""
+    """Outcome, reason, correlation_key, and alternatives are redacted, then
+    bounded to their caps with an explicit marker when redaction inflates them."""
     job_id = new_job_id()
 
     async def handler(payload: object, ctx: JobContext[BaseModel]) -> dict[str, object]:
         receipt = await ctx.record_decision(
             "bounds.decision",
-            "ok",
+            "password=hunter2",
             reason="password=hunter2 " + "a" * 2_000,
             alternatives=["password=hunter2"],
             correlation_key="postgresql://u:hunter2@db.internal/taskq/" + "x" * 200,
@@ -531,6 +531,11 @@ async def test_scalar_fields_are_redacted_and_bounded_with_markers(
     assert result == {"ok": True}
 
     detail = (await memory_jobs.get_events(job_id))[0].detail
+    outcome = detail["outcome"]
+    assert isinstance(outcome, str)
+    assert outcome == "password=***"
+    assert len(outcome) <= 128
+
     reason = detail["reason"]
     assert isinstance(reason, str)
     assert len(reason) <= 1_024
@@ -550,6 +555,20 @@ async def test_scalar_fields_are_redacted_and_bounded_with_markers(
     assert isinstance(data, dict)
     assert "hunter2" not in dumps_str(data)
     assert dumps_str(detail).count("hunter2") == 0
+
+    from taskq._decisions import DecisionCoordinates, prepare_decision_envelope
+
+    hook_envelope = prepare_decision_envelope(
+        coordinates=DecisionCoordinates(job_id=job_id, origin="actor"),
+        name="bounds.hook",
+        outcome="tenant-token-secret",
+        redact=lambda text: text.replace("tenant-token-secret", "[redacted:" + "x" * 200 + "]"),
+    )
+    hook_outcome = hook_envelope["outcome"]
+    assert isinstance(hook_outcome, str)
+    assert "tenant-token-secret" not in hook_outcome
+    assert len(hook_outcome) <= 128
+    assert hook_outcome.endswith("… [truncated]")
 
 
 async def test_large_data_is_pre_trimmed_redacted_and_capped_with_marker(

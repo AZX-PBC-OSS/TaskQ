@@ -205,6 +205,7 @@ const PANEL_PAYLOADS = {
                 note: null,
             },
         ],
+        upstream_total: 104,
         decisions: [
             {
                 event_id: 1,
@@ -224,6 +225,7 @@ const PANEL_PAYLOADS = {
         ],
         decisions_possibly_pruned: false,
         decisions_truncated: true,
+        decisions_next_cursor: "2026-09-27T12:00:00+00:00|1",
         io: io({
             result: { text: HOSTILE_SCRIPT, truncated: false, walk_note: WALK_NOTE },
         }),
@@ -239,6 +241,29 @@ function panelPayloadFor(url) {
     const key = decodeURIComponent(url.split("/nodes/")[1].split("?")[0]);
     const payload = PANEL_PAYLOADS[key];
     if (!payload) throw new Error("the harness serves no panel payload for " + key);
+    if (url.includes("decisions_cursor=")) {
+        return Object.assign({}, payload, {
+            decisions: [
+                {
+                    event_id: 2,
+                    occurred_at: "2026-09-27T12:00:01Z",
+                    origin: "actor",
+                    name: "route.followup",
+                    outcome: "continue",
+                    reason: null,
+                    alternatives: [],
+                    correlation_key: null,
+                    data: null,
+                    step_key: key,
+                    map_index: null,
+                    attempt: 1,
+                    iteration: null,
+                },
+            ],
+            decisions_truncated: false,
+            decisions_next_cursor: null,
+        });
+    }
     return payload;
 }
 
@@ -685,6 +710,17 @@ async function pageScenario() {
         );
         await settleAll();
         const interactiveClickUrls = requestsSince(page, before);
+        const donePanelBeforeMore = panelFacts(page);
+        before = page.requests.length;
+        const loadMoreBtn = mustQuery(page.panelBody, '[data-panel-decisions-more="1"]');
+        loadMoreBtn.dispatchEvent(
+            new domWindow.MouseEvent("click", { bubbles: true, cancelable: true })
+        );
+        await settleAll();
+        const loadMoreUrls = requestsSince(page, before);
+        const donePanelAfterMore = panelFacts(page);
+        const panelLoading = mustQuery(doc, '#wf-panel [data-panel="loading"]');
+
         facts.nodesTable = {
             rowClickUrls,
             openerClickUrls,
@@ -692,7 +728,15 @@ async function pageScenario() {
             openerSpaceUrls,
             jobLinkClickUrls,
             interactiveClickUrls,
-            donePanel: panelFacts(page),
+            donePanel: donePanelBeforeMore,
+            loadMoreUrls,
+            donePanelAfterMore,
+            liveRegions: {
+                loadingRole: panelLoading.getAttribute("role"),
+                loadingAriaLive: panelLoading.getAttribute("aria-live"),
+                errorRole: page.panelError.getAttribute("role"),
+                errorAriaLive: page.panelError.getAttribute("aria-live"),
+            },
         };
 
         // ── a slower earlier read must not replace the latest selection ──

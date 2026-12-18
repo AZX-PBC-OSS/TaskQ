@@ -21,11 +21,12 @@ import pytest
 from pydantic import BaseModel
 from tors import content_hash
 
-from taskq import BoundedValueView, WalkBudget
+from taskq import BoundedValueView, Page, WalkBudget
 from taskq._ids import new_job_id
 from taskq._json import dumps_jsonb_str
 from taskq.backend._protocol import JobId
 from taskq.backend.postgres import PostgresBackend
+from taskq.testing.pg import RowVisitCounter, install_row_visit_counter
 from taskq.workflows import (
     ChildOk,
     Done,
@@ -39,6 +40,7 @@ from taskq.workflows import (
     StepContext,
     StepIOView,
     StepTarget,
+    TracePage,
     UpstreamInput,
     WorkflowApp,
     build,
@@ -50,6 +52,7 @@ from taskq.workflows import (
 )
 from taskq.workflows.api._graph import route_child_key
 from taskq.workflows.chain import type_tag
+from tests._dispatch_explain import plan_tree
 from tests._wf_fixtures import seed_flow
 
 _CANARY_SECRET = "sk-reviewcanary12345"
@@ -757,7 +760,10 @@ async def test_get_run_bounds_holds_and_child_links_without_losing_derived_statu
     assert run is not None
     assert run.holds_truncated is True
     assert len(run.holds) == 100
-    assert {hold.status for hold in run.holds} == {"delivered"}
+    assert run.holds[0].hold_id == held_hold_id
+    assert run.holds[0].status == "held"
+    assert sum(1 for hold in run.holds if hold.status == "held") == 1
+    assert sum(1 for hold in run.holds if hold.status == "delivered") == 99
     assert run.derived_status == "blocked"
     assert run.step_count == 1
     assert run.steps_by_status == {"pending": 1}
@@ -926,8 +932,53 @@ async def test_failed_iteration_preserves_payload_without_success_outcome_or_has
 
     refined = await reviewer.get_step_io(claim.flow_id, StepTarget("counter", iteration=0))
     assert refined is not None
+    assert refined.status == "succeeded"
+    assert refined.error_class is None
+    assert refined.error_message is None
+    assert refined.capture_suppressed is False
+    assert refined.started_at is not None
+    assert refined.finished_at is not None
     assert refined.result == {"done": False, "feedback": 1}
     assert refined.wf_loop_outcome == {"outcome": "refine", "iteration": 0}
+
+
+@pytest.mark.integration
+async def test_get_trace_reports_decisions_possibly_pruned(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app = WorkflowApp()
+
+    async def step_body(ctx: StepContext) -> Report:
+        await ctx.record_decision("trace.choice", "primary")
+        return Report(n=7)
+
+    @app.workflow("wf_trace_pruned")
+    def _flow() -> Promise[object]:
+        return build(step(step_body, key="work"))
+
+    runner = FlowRunner(app.get("wf_trace_pruned"), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+    assert await runner.drive(claim.flow_id) == "terminal"
+    reviewer = RunReviewer(wf_pool, wf_schema)
+
+    clean_trace = await reviewer.get_trace(claim.flow_id)
+    assert isinstance(clean_trace, TracePage)
+    assert isinstance(clean_trace, Page)
+    assert clean_trace.decisions_possibly_pruned is False
+    assert any(event.kind == "decision" for event in clean_trace.items)
+
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".job_events_prune_state '
+        "(singleton, pruned_through_id, updated_at) "
+        "VALUES (true, 1, now() + interval '1 minute') "
+        "ON CONFLICT (singleton) DO UPDATE "
+        "SET pruned_through_id = EXCLUDED.pruned_through_id, "
+        "    updated_at = EXCLUDED.updated_at"
+    )
+    pruned_trace = await reviewer.get_trace(claim.flow_id)
+    assert pruned_trace.decisions_possibly_pruned is True
 
 
 @pytest.mark.integration
@@ -949,25 +1000,14 @@ async def test_list_runs_pages_in_creation_order_and_anchors_on_returned_summary
     assert second.next_cursor is None
     assert [item.run_id for item in (*first.items, *second.items)] == list(reversed(seeded))
     assert (await reviewer.list_runs(workflow="wf_paged", status="failed")).items == []
-
-
-def _plan_nodes(plan: Any) -> list[dict[str, Any]]:
-    entry = plan[0] if isinstance(plan, list) else json.loads(plan)[0]
-    nodes: list[dict[str, Any]] = []
-
-    def walk(node: dict[str, Any]) -> None:
-        nodes.append(node)
-        for child in node.get("Plans", []) or []:
-            walk(child)
-
-    walk(entry["Plan"])
-    return nodes
+    assert (await reviewer.list_runs(workflow="wf_paged", status="nonexistent_status")).items == []
 
 
 @pytest.mark.integration
 async def test_run_listing_and_child_flow_queries_avoid_sequential_jobs_scans(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
+    wf_pool: asyncpg.Pool,
 ) -> None:
     run_id = await seed_flow(wf_conn, wf_schema, status="pending", workflow="wf_indexed")
     await wf_conn.execute(
@@ -983,14 +1023,20 @@ FROM generate_series(1, 3000)"""
     await wf_conn.execute(
         f"""\
 WITH ids AS (
-    SELECT uuidv7() AS id FROM generate_series(1, 100)
+    SELECT uuidv7() AS id, gs FROM generate_series(1, 30) AS gs
 )
 INSERT INTO "{wf_schema}".jobs (
     id, actor, queue, payload, max_attempts, retry_kind, status, step_key,
     metadata, idempotency_scope, idempotency_key
 )
-SELECT id, 'flow', 'default', '{{}}'::jsonb, 3, 'transient', 'pending', '__flow__',
-       jsonb_build_object('flow_id', id::text, 'workflow', 'wf_indexed'),
+SELECT id, 'flow', 'default', '{{}}'::jsonb, 3, 'transient',
+       CASE WHEN gs <= 5 THEN 'failed'::"{wf_schema}".job_status
+            ELSE 'pending'::"{wf_schema}".job_status END,
+       '__flow__',
+       jsonb_build_object(
+           'flow_id', id::text,
+           'workflow', CASE WHEN gs <= 10 THEN 'wf_target' ELSE 'wf_indexed' END
+       ),
        'workflow-run', 'flow:' || id::text
 FROM ids"""
     )
@@ -1000,19 +1046,26 @@ FROM ids"""
     )
 
     sql = review_sql(wf_schema)
+    target_wf_json = dumps_jsonb_str({"workflow": "wf_target"})
     checks = (
         ("runs_page", sql.runs_page, (None, None, 51)),
+        ("runs_page_workflow", sql.runs_page, (target_wf_json, None, 51)),
+        ("runs_page_status", sql.runs_page, (None, "failed", 51)),
         ("runs_page_after", sql.runs_page_after, (None, None, run_id, 51)),
         ("run_node_summary", sql.run_node_summary, (run_id,)),
         ("run_holds", sql.run_holds, (run_id, 101)),
         ("run_child_flows", sql.run_child_flows, (run_id, 101)),
     )
     for name, statement, args in checks:
-        record = await wf_conn.fetchrow(
-            f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {statement}", *args
-        )
+        async with wf_conn.transaction():
+            await wf_conn.execute("SET LOCAL plan_cache_mode = 'force_custom_plan'")
+            record = await wf_conn.fetchrow(
+                f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {statement}", *args
+            )
         assert record is not None, f"{name}: EXPLAIN returned no row"
-        nodes = _plan_nodes(record[0])
+        raw = record[0]
+        entry = raw[0] if isinstance(raw, list) else json.loads(raw)[0]
+        nodes = list(plan_tree(entry["Plan"]))
         sequential_scans = [
             node
             for node in nodes
@@ -1021,12 +1074,32 @@ FROM ids"""
         assert not sequential_scans, (
             f"{name} performed a sequential scan on jobs: {json.dumps(nodes, default=str)[:800]}"
         )
-        if name.startswith("runs_page"):
-            full_sorts = [node for node in nodes if node.get("Node Type") == "Sort"]
-            assert not full_sorts, (
-                f"{name} sorted the run collection instead of walking an ordered index: "
-                f"{json.dumps(full_sorts, default=str)[:800]}"
-            )
+
+    await install_row_visit_counter(wf_conn, wf_schema, table="jobs")
+    try:
+        counter = RowVisitCounter(wf_pool, wf_schema, method="fetch", force_read_write=True)
+        reviewer = RunReviewer(counter, wf_schema)
+
+        unfiltered = await reviewer.list_runs(limit=10)
+        assert len(unfiltered.items) == 10
+        assert counter.per_statement[-1] < 200, (
+            f"unfiltered list_runs visited {counter.per_statement[-1]} rows against 3000 vanilla jobs"
+        )
+
+        by_workflow = await reviewer.list_runs(workflow="wf_target", limit=20)
+        assert len(by_workflow.items) == 10
+        assert counter.per_statement[-1] < 100, (
+            f"workflow-filtered list_runs visited {counter.per_statement[-1]} rows"
+        )
+
+        by_status = await reviewer.list_runs(status="failed", limit=20)
+        assert len(by_status.items) == 5
+        assert counter.per_statement[-1] < 100, (
+            f"status-filtered list_runs visited {counter.per_statement[-1]} rows"
+        )
+    finally:
+        await wf_conn.execute(f'DROP POLICY IF EXISTS taskq_count_row_visits ON "{wf_schema}".jobs')
+        await wf_conn.execute(f'ALTER TABLE "{wf_schema}".jobs DISABLE ROW LEVEL SECURITY')
 
 
 # ── Large payload and large fan-in ──────────────────────────────────────
@@ -1092,7 +1165,7 @@ async def test_large_payload_fan_in_zero_toast_bounded_view_and_batched_stream(
     )
 
     captured = list(recording_pool.statements)
-    assert len(captured) == 2
+    assert len(captured) == 3
     large_plans: list[tuple[_Statement, int, str]] = []
     for statement in captured:
         blocks, plan_dump = await _explain_blocks(statement.sql, statement.args)

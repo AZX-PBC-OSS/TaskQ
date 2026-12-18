@@ -39,7 +39,7 @@ receipt = await ctx.record_decision(
 | Argument | Contract |
 |---|---|
 | `name` | Required. 1 to 128 characters matching `^[A-Za-z][A-Za-z0-9_.:-]{0,127}$`. |
-| `outcome` | Required. Non-empty string up to 128 characters with no NUL bytes. |
+| `outcome` | Required. Non-empty string up to 128 characters with no NUL bytes, redacted and bounded to 128 characters after redaction. |
 | `reason` | Optional string, redacted and truncated to 1,024 characters. |
 | `alternatives` | Optional sequence of up to 32 non-empty strings, each at most 128 characters. |
 | `data` | Optional mapping or Pydantic model, JSON-encoded and redacted, capped at 8 KiB. An over-cap value carries the explicit `__truncated__` marker. |
@@ -91,12 +91,15 @@ A `DecisionRecord` carries `job_id`, `event_id`, `occurred_at`, `origin`,
 `step_key`, `map_index`, `attempt`, `claim_epoch`, and `iteration`.
 
 The workflow engine also writes compact routing, skip, exit, loop, cache, and
-result-hash metadata on `jobs.metadata` so those facts survive event retention:
+result-hash metadata on `jobs.metadata` inside the transition's own transaction
+so those facts are atomic with the transition and survive event retention:
 `wf_route`, `wf_skip`, `wf_exit`, `wf_loop_outcome`, `wf_cache_hit`,
-`wf_collect_truncated`, and `wf_result_hash`. Engine decision events are emitted
-for structural transitions (`route.selected`, `route.rejected`,
-`exit.selected`, `step.skipped`, `loop.completed`, and `cache.hit`), not for
-per-item fan-out churn.
+`wf_collect_truncated`, and `wf_result_hash`. Engine decision events in
+`job_events` are emitted best-effort after commit for structural transitions
+(`route.selected`, `route.rejected`, `exit.selected`, `step.skipped`,
+`loop.completed`, and `cache.hit`), not for per-item fan-out churn; check
+`taskq.decision.persist_failures` for sink errors and use `jobs.metadata` as
+the authoritative record of committed transitions.
 
 ## Reviewing workflow runs with `RunReviewer`
 
@@ -128,11 +131,11 @@ Methods:
 
 | Method | Returns |
 |---|---|
-| `list_runs(*, workflow=None, status=None, cursor=None, limit=50)` | `Page[RunSummary]` in creation order, newest first. |
-| `get_run(run_id)` | `RunReview | None` with root and derived status, timestamps, bounded family links, step counts, and bounded hold summaries. |
+| `list_runs(*, workflow=None, status=None, cursor=None, limit=50)` | `Page[RunSummary]` in creation order, newest first (`status=` matches `root_status`). |
+| `get_run(run_id)` | `RunReview | None` with root and derived status, timestamps, bounded family links, step counts, and bounded hold summaries (active `held` rows precede historical holds). |
 | `run_exists(run_id)` | Whether the id names a workflow root. |
 | `list_steps(run_id, *, cursor=None, limit=200)` | `Page[StepSummary]` with status, timing, attempts, error class, blocking reason, routing/skip/exit/loop metadata, cache hit, result hash, and result size. |
-| `get_trace(run_id, *, cursor=None, limit=200)` | `Page[TraceEvent]` in chronological order, combining step lifecycle events and decisions. |
+| `get_trace(run_id, *, cursor=None, limit=200)` | `TracePage` (a `Page[TraceEvent]` subclass) in chronological order, combining step lifecycle events and decisions plus `decisions_possibly_pruned`. |
 | `get_run_input(run_id)` | Trusted raw Python input. |
 | `get_run_input_view(run_id, *, budget=WalkBudget())` | Redacted, walk-budgeted `BoundedValueView`. |
 | `get_step_io(run_id, target, *, include_upstream=True, max_parents=None, max_total_bytes=64 * 1024 * 1024)` | Trusted raw `ResolvedStepIO | None`. |
@@ -230,19 +233,23 @@ excluding internal workflow node rows. It returns a `JobTreeView` with:
 | `lineage_complete` | True only when a proven root was reached and no bound or cycle cut the walk. |
 | `truncated` | True when nodes were omitted by a bound or cycle. |
 | `incomplete_reason` | `missing_parent`, `archived_parent`, `depth_limit`, `node_limit`, or `cycle`, or `None` when complete. |
+| `connector_links` | Structural `(connector_job_id, parent_job_id)` edges for omitted internal workflow step rows linking returned nodes to included ancestors. |
 
 A node's `root_job_id` comes from the canonical `metadata["root_job_id"]`
 marker written at child enqueue. It is reported as `None` when the row carries
 no canonical marker, including legacy rows; it is not inferred from `parent_id`
 alone. The inspector returns `None` when the requested id is unknown, archived,
-or an internal workflow node. Cross-tier lineage for archived jobs is not
+or an internal workflow node (so `GET /jobs/{job_id}/tree` returns `404` for
+internal workflow rows). Cross-tier lineage for archived jobs is not
 reconstructed; use the live rows while the job is hot.
 
 `list_children(job_id, *, cursor=None, limit=50)` returns a forward-only keyset
-page of direct hot-table children. `list_decisions(job_id, *, cursor=None,
-limit=100)` returns a forward-only keyset page of the job's decisions in
-`(occurred_at, id)` order, with `decisions_possibly_pruned` when event retention
-may have removed earlier rows.
+page of direct hot-table children. Each `LineageNode` carries
+`is_workflow_node: bool` (`False` on actor trees and actor children, `True` for
+internal workflow step rows returned directly under a parent job).
+`list_decisions(job_id, *, cursor=None, limit=100)` returns a forward-only
+keyset page of the job's decisions in `(occurred_at, id)` order, with
+`decisions_possibly_pruned` when event retention may have removed earlier rows.
 
 `JobsClient` exposes the same reads over its backend:
 
@@ -351,11 +358,21 @@ shared deadline. Denied runs are omitted from the response and never appear in
 `next_cursor`; the cursor anchors strictly on the last authorized summary
 included in the page. If an entire bounded window is denied while more rows
 exist, the response has `items=[]`, `next_cursor=None`, and `truncated=true`.
+This bounded-window cutoff is an intentional non-oracle limit so a denied
+window never emits a cursor into another caller's rows or scans arbitrarily
+deep across a shared table. Multi-tenant deployments filtering a shared schema
+with `authorize_run` should scope collection queries with `?workflow=` or use
+per-tenant schemas.
 When neither hook is configured, `auth_dependency` gates the collection.
 
 Related family links are also authorized with `authorize_run(..., "read")`.
 A denied parent or child flow link is withheld and `family_links_incomplete`
-is set to true. Cache provenance receives the same treatment: the router
+is set to true. When a child run's cascaded-cancel `error_message` names a
+denied ancestor run, the router replaces it with
+`"cancelled by ancestor workflow"` (scrubbing both the ancestor UUID and the
+operator note) and sets `family_links_incomplete=true`; when a child-join hold
+targets a denied child run, its `signal_name` becomes `"__child__:[withheld]"`
+and `family_links_incomplete=true`. Cache provenance receives the same treatment: the router
 checks `wf_cache_hit.run_id` and `cache.hit` decision data's `source_run_id`.
 A denied source id is withheld and `cache_provenance_incomplete` is set to
 true on the step or decision response, including `GET /jobs/{job_id}/decisions`.
@@ -391,21 +408,21 @@ entire bounded window is denied while more rows exist, the response has
 | `GET /runs/{run_id}` | none | Run summary, derived status, timestamps, bounded family links, step counts, bounded holds with truncation markers |
 | `GET /runs/{run_id}/input` | none | `BoundedValueView` for the run input |
 | `GET /runs/{run_id}/steps` | `cursor`, `limit` (1 to 200, default 200) | `items`, `next_cursor` |
-| `GET /runs/{run_id}/trace` | `cursor`, `limit` (1 to 200, default 200) | `items`, `next_cursor` |
+| `GET /runs/{run_id}/trace` | `cursor`, `limit` (1 to 200, default 200) | `items`, `next_cursor`, `decisions_possibly_pruned` |
 | `GET /runs/{run_id}/steps/{step_key}/io` | optional `map_index` | `StepIOView` with redacted input, result, capture, and upstream stubs |
 | `GET /runs/{run_id}/decisions` | optional `step_key`, `map_index`, `cursor`, `limit` (1 to 100, default 100) | `items`, `next_cursor`, `decisions_possibly_pruned` |
 | `GET /jobs/{job_id}/tree` | `max_nodes` (1 to 200, default 200) | `requested_job_id`, `root_job_id`, `nodes`, `lineage_complete`, `truncated`, `incomplete_reason` |
-| `GET /jobs/{job_id}/children` | `cursor`, `limit` (1 to 100, default 50) | `items`, `next_cursor`, `truncated` |
+| `GET /jobs/{job_id}/children` | `cursor`, `limit` (1 to 100, default 50) | `items` (each carrying `is_workflow_node`), `next_cursor`, `truncated` |
 | `GET /jobs/{job_id}/decisions` | `cursor`, `limit` (1 to 100, default 100) | `items`, `next_cursor`, `decisions_possibly_pruned` |
 
 Error responses use a consistent `{"detail": ...}` envelope. Invalid cursors,
-filters, step targets, or `map_index` without `step_key` answer `400`. Invalid
-query parameter shapes and out-of-range limits answer `422`. Unknown runs and
-unknown, archived, or internal workflow jobs on the tree route answer `404`. A
-closed
-client, an unavailable pool, a database outage, or an authorization timeout
-answers `503` with `Retry-After: 2`. Unexpected server failures answer `500`
-without internal detail.
+NUL-bearing text filters, invalid step targets, or `map_index` without
+`step_key` answer `400`. Invalid query parameter shapes (including unknown
+`status` enum values) and out-of-range limits answer `422`. Unknown runs and
+unknown, archived, or internal workflow jobs on `/jobs/{job_id}/tree` answer
+`404`. A closed client, an unavailable pool, a database outage, or an
+authorization timeout answers `503` with `Retry-After: 2`. Unexpected server
+failures answer `500` without internal detail.
 
 ## Admin UI review surfaces
 
@@ -443,6 +460,12 @@ Both surfaces are described in
   have removed earlier decisions, the inspection APIs report
   `decisions_possibly_pruned=true`. Compact engine metadata on
   `jobs.metadata` survives event retention.
+- `RunReviewer.list_runs` requires zero schema migrations by leveraging the
+  existing `jobs_metadata_gin_idx` (`metadata @> '{"workflow": ...}'::jsonb`)
+  and `jobs_wf_root_retention_idx` (`WHERE step_key = '__flow__'`, keyed on
+  `status`) indexes, performing a bounded top-N sort by `id DESC` over matching
+  roots under the 5s `statement_timeout`. The `status=` filter matches
+  `root_status`.
 - `RunReviewer.list_steps` and `RunReviewer.get_trace` never select `payload` or
   `result`. Use `get_step_io_view` only for the step whose I/O you actually need.
 

@@ -11,7 +11,9 @@ import pytest
 pytest.importorskip("fastapi")
 pytest.importorskip("httpx")
 
+import asyncpg
 import httpx
+import structlog.testing
 from fastapi import FastAPI, HTTPException, Request
 
 import taskq.web.runs as runs_mod
@@ -328,13 +330,19 @@ async def test_authorize_run_timeout_is_503_with_retry_after(
 
     monkeypatch.setattr(runs_mod, "_AUTHORIZATION_TIMEOUT_SECS", 0.02)
     router = _router(authorize_run=_authorize_run)
-    async with _client(router) as client:
-        response = await client.get(f"/runs/{_RUN_ID}")
+    with structlog.testing.capture_logs() as logs:
+        async with _client(router) as client:
+            response = await client.get(f"/runs/{_RUN_ID}")
 
     assert response.status_code == 503
     assert response.headers["retry-after"] == "2"
     assert response.headers["cache-control"] == "no-store"
     assert response.json() == {"detail": "authorization unavailable"}
+    timeout_logs = [entry for entry in logs if entry.get("event") == "runs-authorization-timeout"]
+    assert timeout_logs, logs
+    assert timeout_logs[0]["log_level"] == "warning"
+    assert timeout_logs[0]["operation"] == "run"
+    assert timeout_logs[0]["resource_id"] == str(_RUN_ID)
 
 
 async def test_authorize_run_unexpected_error_is_generic_500() -> None:
@@ -343,13 +351,19 @@ async def test_authorize_run_unexpected_error_is_generic_500() -> None:
         raise RuntimeError("internal secret token")
 
     router = _router(authorize_run=_authorize_run)
-    async with _client(router) as client:
-        response = await client.get(f"/runs/{_RUN_ID}")
+    with structlog.testing.capture_logs() as logs:
+        async with _client(router) as client:
+            response = await client.get(f"/runs/{_RUN_ID}")
 
     assert response.status_code == 500
     assert response.json() == {"detail": "authorization failed"}
     assert "secret" not in response.text
     assert response.headers["cache-control"] == "no-store"
+    failed_logs = [entry for entry in logs if entry.get("event") == "runs-authorization-failed"]
+    assert failed_logs, logs
+    assert failed_logs[0]["log_level"] == "error"
+    assert failed_logs[0]["operation"] == "run"
+    assert failed_logs[0]["error_type"] == "RuntimeError"
 
 
 async def test_host_raised_timeout_error_is_500_not_our_503() -> None:
@@ -471,3 +485,51 @@ async def test_validation_error_preserves_fastapi_422_shape() -> None:
     assert isinstance(detail, list)
     assert detail[0]["loc"][-1] == "limit"
     assert response.headers["cache-control"] == "no-store"
+
+
+async def test_postgres_outage_returns_503_and_logs_classified_warning() -> None:
+    class _OutagePool:
+        def acquire(self, *args: object, **kwargs: object) -> Any:
+            _ = (args, kwargs)
+            raise asyncpg.exceptions.PostgresConnectionError("connection closed")
+
+    router = create_router(
+        _OutagePool(),  # type: ignore[arg-type]  # Why: outage stub raises before any query runs.
+        schema="taskq",
+    )
+    with structlog.testing.capture_logs() as logs:
+        async with _client(router) as client:
+            response = await client.get("/runs")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "postgres_unavailable"}
+    assert response.headers["retry-after"] == "2"
+    assert response.headers["cache-control"] == "no-store"
+    outage_logs = [entry for entry in logs if entry.get("event") == "runs-postgres-unavailable"]
+    assert outage_logs, logs
+    assert outage_logs[0]["log_level"] == "warning"
+    assert outage_logs[0]["error_type"] == "PostgresConnectionError"
+
+
+async def test_unexpected_handler_failure_returns_500_and_logs_classified_error() -> None:
+    class _BrokenPool:
+        def acquire(self, *args: object, **kwargs: object) -> Any:
+            _ = (args, kwargs)
+            raise RuntimeError("unexpected internal failure")
+
+    router = create_router(
+        _BrokenPool(),  # type: ignore[arg-type]  # Why: failure stub verifies boundary error logging.
+        schema="taskq",
+    )
+    with structlog.testing.capture_logs() as logs:
+        async with _client(router) as client:
+            response = await client.get("/runs")
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "internal server error"}
+    assert "unexpected" not in response.text
+    assert response.headers["cache-control"] == "no-store"
+    error_logs = [entry for entry in logs if entry.get("event") == "runs-request-failed"]
+    assert error_logs, logs
+    assert error_logs[0]["log_level"] == "error"
+    assert error_logs[0]["error_type"] == "RuntimeError"

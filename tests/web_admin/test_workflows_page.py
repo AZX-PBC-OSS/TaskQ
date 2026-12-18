@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import types
 import uuid
@@ -967,7 +968,8 @@ def test_the_run_page_script_opens_panels_from_node_rows_and_renders_review_deta
     assert table["interactiveClickUrls"] == [], table
     text = table["donePanel"]["text"]
     assert "wf_route: " in text, text
-    assert "upstream parent inputs (4)" in text, text
+    assert "upstream parent inputs (104)" in text, text
+    assert "100 additional upstream parent inputs omitted (total 104)." in text, text
     assert "parent src (succeeded)" in text, text
     assert "parent failed-parent (failed)" in text, text
     assert "omitted: parent status is failed (not succeeded)" in text, text
@@ -977,6 +979,19 @@ def test_the_run_page_script_opens_panels_from_node_rows_and_renders_review_deta
     assert "route.choice=approve" in text, text
     assert "the actor's reason" in text, text
     assert "More decisions are recorded; showing the first 1." in text, text
+    assert table["loadMoreUrls"] == [
+        f"{run_url}/nodes/done?decisions_cursor=2026-09-27T12%3A00%3A00%2B00%3A00%7C1"
+    ], table["loadMoreUrls"]
+    after_more_text = table["donePanelAfterMore"]["text"]
+    assert "decisions (2)" in after_more_text, after_more_text
+    assert "route.followup=continue" in after_more_text, after_more_text
+    assert "More decisions are recorded" not in after_more_text, after_more_text
+    assert table["liveRegions"] == {
+        "loadingRole": "status",
+        "loadingAriaLive": "polite",
+        "errorRole": "alert",
+        "errorAriaLive": "assertive",
+    }
     assert table["donePanel"]["scrollTabIndexes"] == ["0"], table
     assert table["donePanel"]["jobHref"] == "/mnt/app/jobs/job-done", table
     assert table["donePanel"]["jobHidden"] is False, table
@@ -1741,6 +1756,107 @@ async def test_node_panel_reports_honest_upstream_omission_reasons(
         truncated_body = truncated.json()
         assert len(truncated_body["decisions"]) == 100
         assert truncated_body["decisions_truncated"] is True
+        next_cursor = truncated_body["decisions_next_cursor"]
+        assert isinstance(next_cursor, str) and "|" in next_cursor
+
+        second_page = await client.get(
+            f"/api/runs/{flow_id}/nodes/child",
+            params={"decisions_cursor": next_cursor},
+        )
+        assert second_page.status_code == 200, second_page.text[:500]
+        second_body = second_page.json()
+        assert len(second_body["decisions"]) == 1
+        assert second_body["decisions_truncated"] is False
+        assert second_body["decisions_next_cursor"] is None
+
+        bad_cursor = await client.get(
+            f"/api/runs/{flow_id}/nodes/child",
+            params={"decisions_cursor": "not-a-cursor"},
+        )
+        assert bad_cursor.status_code == 400
+
+
+async def test_node_panel_caps_upstream_entries_and_workflow_trace_paginates(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+) -> None:
+    """Large fan-ins cap serialized panel upstream rows at 100 with the full
+    count, and workflow detail trace pagination walks forward cursors and
+    surfaces pruned decision history."""
+    schema = module_pg_schema.schema_name
+    flow_id = await seed_flow(clean_pg_conn, schema, status="succeeded")
+    sink_id = new_uuid()
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".jobs (id, actor, queue, payload, max_attempts, '
+        "retry_kind, status, step_key, deps_pending, map_index, metadata, fairness_key, result) "
+        "VALUES ($1, 'wf', 'default', '{}', 1, 'transient', 'succeeded', 'join', 0, NULL, "
+        "$2::jsonb, $3, '{\"value\": 1}'::jsonb)",
+        sink_id,
+        json.dumps({"flow_id": str(flow_id)}),
+        str(flow_id),
+    )
+    await clean_pg_conn.execute(
+        f"""WITH parents AS (
+                SELECT uuidv7() AS id, gs FROM generate_series(1, 105) AS gs
+            ),
+            ins_jobs AS (
+                INSERT INTO "{schema}".jobs (
+                    id, actor, queue, payload, max_attempts, retry_kind, status,
+                    step_key, deps_pending, map_index, metadata, fairness_key, result,
+                    started_at, finished_at
+                )
+                SELECT id, 'wf', 'default', '{{}}', 1, 'transient', 'succeeded',
+                       'p_' || gs::text, 0, NULL, $1::jsonb, $2,
+                       jsonb_build_object('value', gs), now(), now()
+                FROM parents
+                RETURNING id
+            )
+            INSERT INTO "{schema}".wf_edge (flow_id, parent_id, child_id)
+            SELECT $3::uuid, id, $4::uuid FROM ins_jobs""",
+        json.dumps({"flow_id": str(flow_id)}),
+        str(flow_id),
+        flow_id,
+        sink_id,
+    )
+    app = _make_admin_app(module_pg_pool, schema)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        panel_resp = await client.get(f"/api/runs/{flow_id}/nodes/join")
+        assert panel_resp.status_code == 200, panel_resp.text[:500]
+        panel_body = panel_resp.json()
+        assert panel_body["upstream_total"] == 105
+        assert len(panel_body["upstream"]) == 100
+
+        # 105 parents x 3 lifecycle timestamps > 200 trace page size.
+        first_trace = await client.get(f"/workflows/{flow_id}")
+        assert first_trace.status_code == 200, first_trace.text[:500]
+        assert 'data-wf="trace-next"' in first_trace.text
+        assert 'data-wf="trace-decisions-pruned"' not in first_trace.text
+        match = re.search(r'href="([^"]+\?trace_cursor=[^"]+)"', first_trace.text)
+        assert match is not None, first_trace.text
+        next_href = match.group(1)
+
+        second_trace = await client.get(next_href)
+        assert second_trace.status_code == 200, second_trace.text[:500]
+        assert 'data-wf="trace-first"' in second_trace.text
+        assert 'data-wf="trace-table"' in second_trace.text
+
+        bad_trace = await client.get(f"/workflows/{flow_id}", params={"trace_cursor": "bad"})
+        assert bad_trace.status_code == 400
+
+        await clean_pg_conn.execute(
+            f'INSERT INTO "{schema}".job_events_prune_state '
+            "(singleton, pruned_through_id, updated_at) "
+            "VALUES (true, 1, now() + interval '1 minute') "
+            "ON CONFLICT (singleton) DO UPDATE "
+            "SET pruned_through_id = EXCLUDED.pruned_through_id, "
+            "    updated_at = EXCLUDED.updated_at"
+        )
+        pruned_trace = await client.get(f"/workflows/{flow_id}")
+        assert pruned_trace.status_code == 200, pruned_trace.text[:500]
+        assert 'data-wf="trace-decisions-pruned"' in pruned_trace.text
 
 
 async def test_node_panel_does_not_disguise_a_redaction_failure_as_a_missing_node(

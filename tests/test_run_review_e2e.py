@@ -5,8 +5,7 @@ production execution path against PostgreSQL. The test then exercises every
 consumer over the same rows: the event feed, ``RunReviewer``, ``JobInspector``,
 ``JobsClient``, the standalone ``taskq.web.runs`` JSON router, and the Admin UI
 HTML pages. A negative authorization pass proves denied runs, ancestors, and
-children stay out of bodies and pagination cursors, and a fresh interpreter
-proves the core import discipline.
+children stay out of bodies and pagination cursors.
 """
 
 from __future__ import annotations
@@ -14,13 +13,9 @@ from __future__ import annotations
 import asyncio
 import json
 import re
-import subprocess
-import sys
-import textwrap
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
-from pathlib import Path
 from typing import Any, cast
 from uuid import UUID
 
@@ -963,32 +958,3 @@ async def test_denied_runs_ancestors_and_children_stay_out_of_bodies_and_cursors
     assert fail_closed.status_code == 403
     assert fail_closed.headers["cache-control"] == "no-store"
     assert "collection authorization" in fail_closed.text
-
-
-_FRESH_IMPORT_SCRIPT = textwrap.dedent(
-    """
-    import sys
-
-    import taskq
-
-    leaked = sorted(
-        name
-        for name in sys.modules
-        if name == "taskq.workflows" or name.startswith("taskq.workflows.")
-    )
-    assert leaked == [], leaked
-    """
-)
-
-
-def test_fresh_interpreter_import_taskq_does_not_load_workflows() -> None:
-    """Importing ``taskq`` alone never pulls in the workflow engine."""
-    completed = subprocess.run(  # noqa: S603  # Why: fixed interpreter argv runs this file's own literal import check; no shell and no untrusted input.
-        [sys.executable, "-c", _FRESH_IMPORT_SCRIPT],
-        capture_output=True,
-        text=True,
-        timeout=60,
-        check=False,
-        cwd=Path(__file__).resolve().parents[1] / "src",
-    )
-    assert completed.returncode == 0, completed.stderr

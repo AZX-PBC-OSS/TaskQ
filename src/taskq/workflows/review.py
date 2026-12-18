@@ -22,7 +22,6 @@ processing or cancellation never holds a transaction or a pooled connection.
 
 from __future__ import annotations
 
-import math
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
@@ -36,16 +35,28 @@ from taskq._io_redact import BoundedValueView, WalkBudget, bounded_value_view
 from taskq._json import dumps_jsonb_str
 from taskq._json import loads as _json_loads
 from taskq._query import InvalidQueryError
-from taskq.backend._protocol import EVENT_KIND_DECISION, EventRow, JobId, JobStatus
-from taskq.backend._records import jsonb_to_dict
-from taskq.backend._retention_floor import RetentionPolicyProbe, probe_decision_retention_state
-from taskq.backend.statemachine import TERMINAL_STATUSES
-from taskq.connections import (
-    CheckoutPool,
-    _bounded_checkout,  # pyright: ignore[reportPrivateUsage]  # Why: the one bounded checkout/release implementation; a local copy would drift from its release discipline.
+from taskq.backend._protocol import (
+    EVENT_KIND_DECISION,
+    JOB_STATUS_VALUES,
+    EventRow,
+    JobId,
+    JobStatus,
 )
+from taskq.backend._records import jsonb_to_dict
+from taskq.backend.statemachine import TERMINAL_STATUSES
+from taskq.connections import CheckoutPool
 from taskq.constants import BIGINT_MAX, require_schema
-from taskq.inspection import decisions_possibly_pruned
+from taskq.inspection import (
+    bounded_read_session,
+    coerce_job_id,
+    encode_decision_cursor,
+    parse_decision_cursor,
+    parse_job_cursor,
+    probe_decisions_possibly_pruned,
+    statement_timeout_ms,
+    validate_limit,
+    validate_timeout,
+)
 from taskq.workflows._cache import result_hash_metadata
 from taskq.workflows._sql_review import ReviewSql, review_sql
 from taskq.workflows._status import (
@@ -75,6 +86,7 @@ __all__ = [
     "StepSummary",
     "TraceEvent",
     "TraceKind",
+    "TracePage",
     "UpstreamInput",
 ]
 
@@ -281,6 +293,19 @@ class TraceEvent:
 
 
 @dataclass(frozen=True, slots=True)
+class TracePage(Page[TraceEvent]):
+    """One chronological page of execution trace events plus retention state.
+
+    ``decisions_possibly_pruned`` mirrors :class:`~taskq.DecisionPage`: it is
+    true when event retention may have removed earlier decision events for
+    this run, so a trace without decisions is not mistaken for a run that
+    never recorded any.
+    """
+
+    decisions_possibly_pruned: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class _ParentManifestRow:
     parent_id: JobId
     step_key: str
@@ -304,42 +329,10 @@ class _RawStepIO:
     upstream: tuple[ResolvedInput, ...]
 
 
-def _validate_timeout(timeout: object, *, what: str) -> float:
-    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
-        raise TypeError(f"{what} must be a positive finite number, got {type(timeout).__name__}")
-    value = float(timeout)
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{what} must be a positive finite number, got {timeout!r}")
-    return value
-
-
-def _statement_timeout_ms(timeout: float) -> int:
-    return min(max(1, int(timeout * 1000)), 2_147_483_647)
-
-
-def _coerce_job_id(value: object, *, what: str = "job_id") -> JobId:
-    if isinstance(value, UUID):
-        return JobId(value)
-    if isinstance(value, str):
-        canonical = canonical_job_id(value)
-        if canonical is None:
-            raise ValueError(f"{what} must be a canonical UUID string, got {value!r}")
-        return canonical
-    raise TypeError(f"{what} must be a UUID or canonical UUID string, got {type(value).__name__}")
-
-
 def _row_job_id(value: object) -> JobId:
     if isinstance(value, UUID):
         return JobId(value)
     return JobId(UUID(str(value)))
-
-
-def _validate_limit(limit: object, *, what: str = "limit") -> int:
-    if isinstance(limit, bool) or not isinstance(limit, int):
-        raise TypeError(f"{what} must be an int, got {type(limit).__name__}")
-    if limit <= 0:
-        raise ValueError(f"{what} must be positive, got {limit}")
-    return limit
 
 
 def _validate_batch_size(batch_size: object) -> int:
@@ -424,46 +417,6 @@ def _decode_result_value(raw: object, *, node_id: JobId, step_key: str) -> objec
 
 def _fetch_limit(limit: int) -> int:
     return min(limit + 1, _INT64_MAX)
-
-
-def _parse_job_cursor(cursor: object) -> JobId | None:
-    if cursor is None:
-        return None
-    if isinstance(cursor, UUID):
-        return JobId(cursor)
-    if isinstance(cursor, str):
-        parsed = canonical_job_id(cursor)
-        if parsed is None:
-            raise InvalidQueryError(f"cursor must be a canonical job id string, got {cursor!r}")
-        return parsed
-    raise TypeError(f"cursor must be a UUID, str, or None, got {type(cursor).__name__}")
-
-
-def _parse_decision_cursor(cursor: object) -> tuple[datetime, int] | None:
-    if cursor is None:
-        return None
-    if not isinstance(cursor, str):
-        raise TypeError(f"cursor must be a str or None, got {type(cursor).__name__}")
-    occurred_text, separator, event_text = cursor.rpartition("|")
-    if not separator or not event_text.isascii() or not event_text.isdigit():
-        raise InvalidQueryError(f"cursor must be a canonical decision cursor, got {cursor!r}")
-    try:
-        event_id = int(event_text)
-    except ValueError as exc:
-        raise InvalidQueryError(
-            f"cursor event id must fit in a PostgreSQL bigint, got {cursor!r}"
-        ) from exc
-    if event_id > _INT64_MAX:
-        raise InvalidQueryError(f"cursor event id must fit in a PostgreSQL bigint, got {cursor!r}")
-    try:
-        occurred_at = datetime.fromisoformat(occurred_text)
-    except ValueError as exc:
-        raise InvalidQueryError(
-            f"cursor must be a canonical decision cursor, got {cursor!r}"
-        ) from exc
-    if occurred_at.tzinfo is None or occurred_at.utcoffset() is None:
-        raise InvalidQueryError(f"cursor timestamp must be timezone-aware, got {cursor!r}")
-    return occurred_at, event_id
 
 
 def _parse_trace_cursor(cursor: object) -> tuple[datetime, str] | None:
@@ -654,29 +607,21 @@ class RunReviewer:
         self._schema = schema
         self._sql: ReviewSql = review_sql(schema)
         self._workflow_app = workflow_app
-        self._acquire_timeout = _validate_timeout(
+        self._acquire_timeout = validate_timeout(
             _DEFAULT_ACQUIRE_TIMEOUT_S if acquire_timeout is None else acquire_timeout,
             what="acquire_timeout",
         )
-        self._statement_timeout_ms = _statement_timeout_ms(DEFAULT_STATEMENT_TIMEOUT_S)
+        self._statement_timeout_ms = statement_timeout_ms(DEFAULT_STATEMENT_TIMEOUT_S)
         self._redact_hooks: dict[str, Callable[[str], str]] = {}
 
     @asynccontextmanager
     async def _read_session(self) -> AsyncGenerator[asyncpg.pool.PoolConnectionProxy]:
-        checkout = _bounded_checkout(
-            cast("asyncpg.Pool", self._pool),
+        async with bounded_read_session(
+            self._pool,
             "run_reviewer",
             acquire_timeout=self._acquire_timeout,
-        )
-        async with (
-            checkout as conn,
-            conn.transaction(isolation="repeatable_read", readonly=True),
-        ):
-            await conn.execute(
-                "SELECT set_config('statement_timeout', $1, true), "
-                "set_config('plan_cache_mode', 'force_custom_plan', true)",
-                f"{self._statement_timeout_ms}ms",
-            )
+            statement_timeout_ms=self._statement_timeout_ms,
+        ) as conn:
             yield conn
 
     def _hook_for(self, workflow_name: str | None) -> Callable[[str], str] | None:
@@ -712,18 +657,23 @@ class RunReviewer:
         """Return one creation-order keyset page of workflow runs (zero TOAST reads)."""
         workflow_filter = _validate_filter_text(workflow, what="workflow")
         status_filter = _validate_filter_text(status, what="status")
-        after = _parse_job_cursor(cursor)
-        page_limit = _validate_limit(limit)
+        after = parse_job_cursor(cursor)
+        page_limit = validate_limit(limit)
+        if status_filter is not None and status_filter not in JOB_STATUS_VALUES:
+            return Page(items=[], next_cursor=None)
+        workflow_json = (
+            None if workflow_filter is None else dumps_jsonb_str({"workflow": workflow_filter})
+        )
         fetch_limit = _fetch_limit(page_limit)
         async with self._read_session() as conn:
             if after is None:
                 rows = await conn.fetch(
-                    self._sql.runs_page, workflow_filter, status_filter, fetch_limit
+                    self._sql.runs_page, workflow_json, status_filter, fetch_limit
                 )
             else:
                 rows = await conn.fetch(
                     self._sql.runs_page_after,
-                    workflow_filter,
+                    workflow_json,
                     status_filter,
                     after,
                     fetch_limit,
@@ -736,7 +686,7 @@ class RunReviewer:
 
     async def run_exists(self, run_id: JobId | UUID | str) -> bool:
         """Return whether *run_id* names a workflow root without loading its node rollup."""
-        run = _coerce_job_id(run_id, what="run_id")
+        run = coerce_job_id(run_id, what="run_id")
         async with self._read_session() as conn:
             root = await conn.fetchrow(self._sql.run_root, run)
         return root is not None
@@ -749,7 +699,7 @@ class RunReviewer:
         links are each bounded at 100 rows and carry explicit truncation
         flags; the derived status still reads every node and held signal.
         """
-        run = _coerce_job_id(run_id, what="run_id")
+        run = coerce_job_id(run_id, what="run_id")
         async with self._read_session() as conn:
             root = await conn.fetchrow(self._sql.run_root, run)
             if root is None:
@@ -817,9 +767,9 @@ class RunReviewer:
         limit: int = 200,
     ) -> Page[StepSummary]:
         """Return one creation-order keyset page of step summaries (zero TOAST reads)."""
-        run = _coerce_job_id(run_id, what="run_id")
-        after = _parse_job_cursor(cursor)
-        page_limit = _validate_limit(limit)
+        run = coerce_job_id(run_id, what="run_id")
+        after = parse_job_cursor(cursor)
+        page_limit = validate_limit(limit)
         fetch_limit = _fetch_limit(page_limit)
         async with self._read_session() as conn:
             if after is None:
@@ -838,11 +788,11 @@ class RunReviewer:
         *,
         cursor: str | None = None,
         limit: int = 200,
-    ) -> Page[TraceEvent]:
+    ) -> TracePage:
         """Return one chronological page of step lifecycle and decision events."""
-        run = _coerce_job_id(run_id, what="run_id")
+        run = coerce_job_id(run_id, what="run_id")
         after = _parse_trace_cursor(cursor)
-        page_limit = _validate_limit(limit)
+        page_limit = validate_limit(limit)
         fetch_limit = _fetch_limit(page_limit)
         async with self._read_session() as conn:
             rows = await conn.fetch(
@@ -852,6 +802,16 @@ class RunReviewer:
                 None if after is None else after[1],
                 fetch_limit,
             )
+            decision_times = tuple(
+                row["occurred_at"] for row in rows if str(row["kind"]) == "decision"
+            )
+            possibly_pruned = await probe_decisions_possibly_pruned(
+                conn,
+                schema=self._schema,
+                context_sql=self._sql.decisions_context,
+                target_id=run,
+                decision_times=decision_times,
+            )
         has_more = len(rows) > page_limit
         page_rows = rows[:page_limit]
         items = [_trace_event_from_record(row) for row in page_rows]
@@ -859,11 +819,15 @@ class RunReviewer:
         if has_more and page_rows:
             last = page_rows[-1]
             next_cursor = f"{last['occurred_at'].isoformat()}|{last['sort_key']}"
-        return Page(items=items, next_cursor=next_cursor)
+        return TracePage(
+            items=items,
+            next_cursor=next_cursor,
+            decisions_possibly_pruned=possibly_pruned,
+        )
 
     async def get_run_input(self, run_id: JobId | UUID | str) -> object:
         """Return the run's trusted raw Python input (``None`` when absent)."""
-        run = _coerce_job_id(run_id, what="run_id")
+        run = coerce_job_id(run_id, what="run_id")
         async with self._read_session() as conn:
             row = await conn.fetchrow(self._sql.root_payload, run)
         if row is None:
@@ -877,7 +841,7 @@ class RunReviewer:
         budget: WalkBudget = _DEFAULT_WALK_BUDGET,
     ) -> BoundedValueView:
         """Return the run input redacted and walk-budgeted for presentation."""
-        run = _coerce_job_id(run_id, what="run_id")
+        run = coerce_job_id(run_id, what="run_id")
         validated_budget = _validate_budget(budget)
         async with self._read_session() as conn:
             row = await conn.fetchrow(self._sql.root_payload, run)
@@ -899,10 +863,10 @@ class RunReviewer:
         limit: int = 100,
     ) -> DecisionPage:
         """Return one keyset page of durable decisions for a run, optionally step-scoped."""
-        run = _coerce_job_id(run_id, what="run_id")
+        run = coerce_job_id(run_id, what="run_id")
         parsed_target = None if target is None else StepTarget.parse(target)
-        after = _parse_decision_cursor(cursor)
-        page_limit = _validate_limit(limit)
+        after = parse_decision_cursor(cursor)
+        page_limit = validate_limit(limit)
         fetch_limit = _fetch_limit(page_limit)
         step_filter = None if parsed_target is None else parsed_target.step_key
         map_filter = (
@@ -934,46 +898,31 @@ class RunReviewer:
                     step_filter,
                     map_filter,
                     iteration_filter,
-                    after[0],
-                    after[1],
+                    after.occurred_at,
+                    after.event_id,
                     fetch_limit,
                 )
-            context = await conn.fetchrow(self._sql.decisions_context, run)
-            policy = RetentionPolicyProbe()
-            if context is not None and bool(context["timescaledb_present"]):
-                policy = await probe_decision_retention_state(
-                    conn, self._schema, "job_events", "occurred_at"
+            events = tuple(
+                EventRow(
+                    event_id=int(row["event_id"]),
+                    job_id=JobId(row["job_id"]),
+                    occurred_at=row["occurred_at"],
+                    kind=EVENT_KIND_DECISION,
+                    detail=jsonb_to_dict(row["detail"], column="job_events.detail") or {},
                 )
-        events = tuple(
-            EventRow(
-                event_id=int(row["event_id"]),
-                job_id=JobId(row["job_id"]),
-                occurred_at=row["occurred_at"],
-                kind=EVENT_KIND_DECISION,
-                detail=jsonb_to_dict(row["detail"], column="job_events.detail") or {},
+                for row in rows
             )
-            for row in rows
-        )
+            possibly_pruned = await probe_decisions_possibly_pruned(
+                conn,
+                schema=self._schema,
+                context_sql=self._sql.decisions_context,
+                target_id=run,
+                decision_times=tuple(event.occurred_at for event in events),
+            )
         has_more = len(events) > page_limit
         page_events = events[:page_limit]
         records = [DecisionRecord.from_event(event) for event in page_events]
-        next_cursor = (
-            f"{page_events[-1].occurred_at.isoformat()}|{page_events[-1].event_id}"
-            if has_more and page_events
-            else None
-        )
-        watermark = 0 if context is None else int(context["pruned_through_id"])
-        pruned_updated_at = None if context is None else context["pruned_updated_at"]
-        job_created_at = None if context is None else context["job_created_at"]
-        possibly_pruned = decisions_possibly_pruned(
-            watermark=watermark,
-            pruned_updated_at=pruned_updated_at,
-            job_created_at=job_created_at,
-            policy_horizon=policy.horizon,
-            policy_probe_ambiguous=policy.ambiguous,
-            earliest_retained_chunk_start=policy.earliest_chunk_start,
-            decision_times=tuple(event.occurred_at for event in events),
-        )
+        next_cursor = encode_decision_cursor(page_events[-1]) if has_more and page_events else None
         return DecisionPage(
             items=records,
             next_cursor=next_cursor,
@@ -1149,7 +1098,7 @@ class RunReviewer:
         that is released before any item is yielded, so caller validation or
         cancellation never holds a transaction or a connection.
         """
-        run = _coerce_job_id(run_id, what="run_id")
+        run = coerce_job_id(run_id, what="run_id")
         parsed_target = StepTarget.parse(target)
         size = _validate_batch_size(batch_size)
         job_id = await self._fetch_target_job_id(run, parsed_target)
@@ -1220,7 +1169,7 @@ class RunReviewer:
         max_parent_bytes: int | None,
         max_total_bytes: int | None,
     ) -> _RawStepIO | None:
-        run = _coerce_job_id(run_id, what="run_id")
+        run = coerce_job_id(run_id, what="run_id")
         async with self._read_session() as conn:
             if target.map_index is None:
                 rec = await conn.fetchrow(self._sql.step_target_static, run, target.step_key)
@@ -1247,10 +1196,12 @@ class RunReviewer:
                     return None
                 target_result = iteration_row["result"]
                 capture = _json_object(iteration_row["capture"])
+                iteration_status = cast("JobStatus", str(iteration_row["status"]))
                 if capture is not None:
                     capture_attempt = int(iteration_row["attempt"])
-                    capture_status = str(iteration_row["status"])
-                iteration_succeeded = str(iteration_row["status"]) == "succeeded"
+                    capture_status = iteration_status
+                iteration_succeeded = iteration_status == "succeeded"
+                iteration_terminal = iteration_status in TERMINAL_STATUSES
                 iteration_doc = _json_object(target_result)
                 iteration_result_json = (
                     None
@@ -1263,6 +1214,12 @@ class RunReviewer:
                 )
                 summary = replace(
                     summary,
+                    status=iteration_status,
+                    attempt=int(iteration_row["attempt"]),
+                    error_class=_optional_str(iteration_row["error_class"]),
+                    error_message=_optional_str(iteration_row["error_message"]),
+                    started_at=iteration_row["created_at"],
+                    finished_at=iteration_row["updated_at"] if iteration_terminal else None,
                     has_result=target_result is not None,
                     result_size_bytes=(
                         None

@@ -67,8 +67,15 @@ if you dedupe on `event_id`.
 
 ## What lands in the log
 
-`job_events` is written in the same transaction as the transition it records, so an event
-exists exactly when its transition committed. Today's writers append:
+Lifecycle rows (`state_change` and `cancel_request`) are written in the same
+transaction as the transition they record, so each event exists exactly when
+its transition committed. `decision` rows are written best-effort in an
+independent short transaction (or post-commit for workflow engine transitions),
+so a sink error never fails the actor or step; check `DecisionReceipt`, watch
+`taskq.decision.persist_failures`, and rely on the compact `jobs.metadata`
+fields (`wf_route`, `wf_skip`, `wf_exit`, `wf_loop_outcome`, `wf_cache_hit`,
+`wf_result_hash`) for durable workflow transition facts. Today's writers
+append:
 
 - `state_change`: a transition of record. That covers a job's terminal state
   (`succeeded`, `failed`, `cancelled`, `crashed`, `abandoned`), a retry or `Snooze`
@@ -83,11 +90,11 @@ exists exactly when its transition committed. Today's writers append:
   cancel of a running job writes this row alone (the cooperative `cancel_phase = 1`
   request); a cancel of a pending or scheduled job cancels it directly and writes the
   `state_change` plus this row.
-- `decision`: a structured, redacted decision recorded by an actor with
-  `JobContext.record_decision`, by a workflow step with
-  `StepContext.record_decision`, or by the workflow engine for structural
-  transitions. Decode it with `DecisionRecord.from_event(event)`. See
-  [Run review, decisions, and actor lineage](run-review-and-lineage.md).
+- `decision`: a best-effort structured, redacted decision recorded by an actor
+  with `JobContext.record_decision`, by a workflow step with
+  `StepContext.record_decision`, or post-commit by the workflow engine for
+  structural transitions. Decode it with `DecisionRecord.from_event(event)`.
+  See [Run review, decisions, and actor lineage](run-review-and-lineage.md).
 
 `job_events.kind` is unconstrained `text` and `EventKind` is `str`, not a closed union.
 The column's DDL also mentions `heartbeat_miss` and `progress`, and a future or

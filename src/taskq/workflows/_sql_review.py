@@ -163,8 +163,8 @@ def _render_review_sql(schema: str) -> ReviewSql:
     runs_where = (
         f'FROM "{schema}".jobs j\n'
         "WHERE j.step_key = '__flow__'\n"
-        "  AND ($1::text IS NULL OR j.metadata->>'workflow' = $1::text)\n"
-        "  AND ($2::text IS NULL OR j.status::text = $2::text)"
+        "  AND ($1::jsonb IS NULL OR j.metadata @> $1::jsonb)\n"
+        f'  AND ($2::"{schema}".job_status IS NULL OR j.status = $2::"{schema}".job_status)'
     )
     runs_select = (
         "SELECT j.id, j.actor, j.queue, j.status, j.created_at, j.started_at, "
@@ -381,11 +381,30 @@ WHERE j.id = $1::uuid AND j.step_key = '__flow__'
 """,
         run_node_summary=shared_render(_RUN_NODE_SUMMARY_SQL, schema),
         run_holds=f"""
-SELECT s.id, s.node_key, s.signal_name, s.hold_epoch, s.map_index, s.status,
-       s.created_at, s.expires_at, s.resolved_at
-FROM "{schema}".wf_signals s
-WHERE s.workflow_id = $1::uuid
-ORDER BY s.id ASC
+SELECT id, node_key, signal_name, hold_epoch, map_index, status,
+       created_at, expires_at, resolved_at
+FROM (
+    (
+        SELECT s.id, s.node_key, s.signal_name, s.hold_epoch, s.map_index, s.status,
+               s.created_at, s.expires_at, s.resolved_at
+        FROM "{schema}".wf_signals s
+        WHERE s.workflow_id = $1::uuid
+          AND s.status = 'held'
+        ORDER BY s.id ASC
+        LIMIT $2
+    )
+    UNION ALL
+    (
+        SELECT s.id, s.node_key, s.signal_name, s.hold_epoch, s.map_index, s.status,
+               s.created_at, s.expires_at, s.resolved_at
+        FROM "{schema}".wf_signals s
+        WHERE s.workflow_id = $1::uuid
+          AND s.status <> 'held'
+        ORDER BY s.id ASC
+        LIMIT $2
+    )
+) holds
+ORDER BY (status = 'held') DESC, id ASC
 LIMIT $2
 """,
         run_child_flows=shared_render(CHILD_FLOWS_OF_RUN_SQL_TEMPLATE, schema)

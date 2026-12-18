@@ -152,6 +152,7 @@ from taskq.workflows.review import (
     StepSummary,
     TraceEvent,
     TraceKind,
+    TracePage,
     UpstreamInput,
 )
 from taskq.workflows.targets import StepTarget
@@ -238,6 +239,7 @@ __all__ = [
     "TimerWake",
     "TraceEvent",
     "TraceKind",
+    "TracePage",
     "UpstreamInput",
     "WorkflowApp",
     "WorkflowBuildError",

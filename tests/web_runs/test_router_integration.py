@@ -435,6 +435,15 @@ async def test_job_lineage_and_decision_endpoints_paginate_over_real_postgres(
         parent_id=child,
         metadata={"root_job_id": str(root)},
     )
+    workflow_step_child = new_job_id()
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        workflow_step_child,
+        parent_id=root,
+        step_key="internal_step",
+        metadata={"flow_id": str(new_job_id()), "root_job_id": str(root)},
+    )
     await seed_decision(clean_pg_conn, schema, root, name="root.one")
     await seed_decision(clean_pg_conn, schema, root, name="root.two")
     await seed_decision(clean_pg_conn, schema, root, name="root.three")
@@ -453,8 +462,14 @@ async def test_job_lineage_and_decision_endpoints_paginate_over_real_postgres(
             str(sibling),
             str(grandchild),
         }
+        assert all(node["is_workflow_node"] is False for node in tree_body["nodes"])
+
+        wf_tree = await client.get(f"/jobs/{workflow_step_child}/tree")
+        assert wf_tree.status_code == 404
+        assert wf_tree.headers["cache-control"] == "no-store"
 
         children_seen: list[str] = []
+        children_by_id: dict[str, dict[str, Any]] = {}
         child_cursor: str | None = None
         while True:
             children_page = await client.get(
@@ -463,12 +478,17 @@ async def test_job_lineage_and_decision_endpoints_paginate_over_real_postgres(
             )
             _assert_redacted_and_uncached(children_page)
             children_body = children_page.json()
-            children_seen.extend(item["job_id"] for item in children_body["items"])
+            for item in children_body["items"]:
+                children_seen.append(item["job_id"])
+                children_by_id[item["job_id"]] = item
             child_cursor = children_body["next_cursor"]
             if child_cursor is None:
                 break
-        assert children_seen == sorted([str(child), str(sibling)])
+        assert children_seen == sorted([str(child), str(sibling), str(workflow_step_child)])
         assert len(children_seen) == len(set(children_seen))
+        assert children_by_id[str(workflow_step_child)]["is_workflow_node"] is True
+        assert children_by_id[str(child)]["is_workflow_node"] is False
+        assert children_by_id[str(sibling)]["is_workflow_node"] is False
 
         job_decisions: list[str] = []
         job_cursor: str | None = None
@@ -662,3 +682,47 @@ async def test_closed_taskq_client_degrades_to_503(
                 assert response.headers["cache-control"] == "no-store"
     finally:
         await client.close()
+
+
+@pytest.mark.integration
+async def test_resolve_pg_pool_serves_live_requests_with_no_store(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    _ = clean_pg_conn
+    schema = module_pg_schema.schema_name
+    router = create_router(resolve_pg_pool=lambda: runs_pool, schema=schema)
+    async with _client(router) as client:
+        response = await client.get("/runs")
+
+    assert response.status_code == 200, response.text
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"items": [], "next_cursor": None, "truncated": False}
+
+
+@pytest.mark.integration
+async def test_trace_route_exposes_decisions_possibly_pruned(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    workflow_app, run_id = await _run_review_workflow(runs_pool, schema)
+    router = create_router(runs_pool, schema=schema, workflow_app=workflow_app)
+    async with _client(router) as client:
+        before = await client.get(f"/runs/{run_id}/trace")
+        assert before.status_code == 200, before.text
+        assert before.json()["decisions_possibly_pruned"] is False
+
+        await clean_pg_conn.execute(
+            f'INSERT INTO "{schema}".job_events_prune_state '  # noqa: S608  # Why: schema is fixture-derived.
+            "(singleton, pruned_through_id, updated_at) "
+            "VALUES (true, 1, now() + interval '1 minute') "
+            "ON CONFLICT (singleton) DO UPDATE "
+            "SET pruned_through_id = EXCLUDED.pruned_through_id, "
+            "    updated_at = EXCLUDED.updated_at"
+        )
+        after = await client.get(f"/runs/{run_id}/trace")
+        assert after.status_code == 200, after.text
+        assert after.json()["decisions_possibly_pruned"] is True

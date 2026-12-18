@@ -70,6 +70,8 @@ class LineageNode:
     ``root_job_id`` is the canonical ``metadata['root_job_id']`` lineage fact
     written on spawn, or ``None`` when the row carries no canonical marker
     (legacy rows included). It is deliberately not inferred from ``parent_id``.
+    ``is_workflow_node`` is true when the row is an internal workflow step row
+    (returned by direct-children reads, excluded from actor trees).
     """
 
     job_id: JobId
@@ -84,6 +86,7 @@ class LineageNode:
     created_at: datetime | None = None
     started_at: datetime | None = None
     finished_at: datetime | None = None
+    is_workflow_node: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +103,7 @@ class JobTreeView:
     when the lineage is complete. ``connector_links`` carries structural
     ``(connector_job_id, parent_job_id)`` edges for internal workflow rows on
     paths from returned nodes to their included ancestors. Those rows stay out
-    of ``nodes`` and out of HTTP lineage responses; consumers that filter
+    of ``nodes`` and out of tree responses; consumers that filter
     ``nodes`` use the links to preserve physical connectivity across omitted
     connectors.
     """
@@ -438,19 +441,21 @@ def _inspection_sql(schema: str) -> _InspectionSql:
     return _render_inspection_sql(schema)
 
 
-def _statement_timeout_ms(timeout: float) -> int:
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError(f"statement_timeout must be a positive finite number, got {timeout!r}")
-    return min(max(1, int(timeout * 1000)), 2_147_483_647)
+def validate_timeout(timeout: object, *, what: str) -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)):
+        raise TypeError(f"{what} must be a positive finite number, got {type(timeout).__name__}")
+    value = float(timeout)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{what} must be a positive finite number, got {timeout!r}")
+    return value
 
 
-def _validate_acquire_timeout(timeout: float) -> float:
-    if not math.isfinite(timeout) or timeout <= 0:
-        raise ValueError(f"acquire_timeout must be a positive finite number, got {timeout!r}")
-    return timeout
+def statement_timeout_ms(timeout: float) -> int:
+    validated = validate_timeout(timeout, what="statement_timeout")
+    return min(max(1, int(validated * 1000)), 2_147_483_647)
 
 
-def _coerce_job_id(value: object, *, what: str = "job_id") -> JobId:
+def coerce_job_id(value: object, *, what: str = "job_id") -> JobId:
     if isinstance(value, UUID):
         return JobId(value)
     if isinstance(value, str):
@@ -461,7 +466,7 @@ def _coerce_job_id(value: object, *, what: str = "job_id") -> JobId:
     raise TypeError(f"{what} must be a UUID or canonical UUID string, got {type(value).__name__}")
 
 
-def _validate_limit(limit: object, *, what: str = "limit") -> int:
+def validate_limit(limit: object, *, what: str = "limit") -> int:
     if isinstance(limit, bool) or not isinstance(limit, int):
         raise TypeError(f"{what} must be an int, got {type(limit).__name__}")
     if limit <= 0:
@@ -486,18 +491,20 @@ def _validate_tree_bounds(
     return validated[0], validated[1], validated[2]
 
 
-def _parse_job_cursor(cursor: str | UUID | None) -> JobId | None:
+def parse_job_cursor(cursor: object) -> JobId | None:
     if cursor is None:
         return None
     if isinstance(cursor, UUID):
         return JobId(cursor)
-    parsed = canonical_job_id(cursor)
-    if parsed is None:
-        raise InvalidQueryError(f"cursor must be a canonical job id string, got {cursor!r}")
-    return parsed
+    if isinstance(cursor, str):
+        parsed = canonical_job_id(cursor)
+        if parsed is None:
+            raise InvalidQueryError(f"cursor must be a canonical job id string, got {cursor!r}")
+        return parsed
+    raise TypeError(f"cursor must be a UUID, str, or None, got {type(cursor).__name__}")
 
 
-def _parse_decision_cursor(cursor: object) -> DecisionCursor | None:
+def parse_decision_cursor(cursor: object) -> DecisionCursor | None:
     if cursor is None:
         return None
     if not isinstance(cursor, str):
@@ -524,8 +531,61 @@ def _parse_decision_cursor(cursor: object) -> DecisionCursor | None:
     return DecisionCursor(occurred_at=occurred_at, event_id=event_id)
 
 
-def _encode_decision_cursor(event: EventRow) -> str:
+def encode_decision_cursor(event: EventRow) -> str:
     return f"{event.occurred_at.isoformat()}|{event.event_id}"
+
+
+@asynccontextmanager
+async def bounded_read_session(
+    pool: CheckoutPool,
+    label: str,
+    *,
+    acquire_timeout: float,
+    statement_timeout_ms: int,
+) -> AsyncGenerator[asyncpg.pool.PoolConnectionProxy]:
+    """Open one bounded ``REPEATABLE READ READ ONLY`` inspection transaction."""
+    checkout = _bounded_checkout(
+        cast("asyncpg.Pool", pool),
+        label,
+        acquire_timeout=acquire_timeout,
+    )
+    async with (
+        checkout as conn,
+        conn.transaction(isolation="repeatable_read", readonly=True),
+    ):
+        await conn.execute(
+            "SELECT set_config('statement_timeout', $1, true), "
+            "set_config('plan_cache_mode', 'force_custom_plan', true)",
+            f"{statement_timeout_ms}ms",
+        )
+        yield conn
+
+
+async def probe_decisions_possibly_pruned(
+    conn: asyncpg.pool.PoolConnectionProxy,
+    *,
+    schema: str,
+    context_sql: str,
+    target_id: JobId,
+    decision_times: tuple[datetime, ...],
+) -> bool:
+    """Query retention context on *conn* and evaluate ``decisions_possibly_pruned``."""
+    context = await conn.fetchrow(context_sql, target_id)
+    watermark = int(context["pruned_through_id"]) if context is not None else 0
+    pruned_updated_at = None if context is None else context["pruned_updated_at"]
+    job_created_at = None if context is None else context["job_created_at"]
+    policy = RetentionPolicyProbe()
+    if context is not None and bool(context["timescaledb_present"]):
+        policy = await probe_decision_retention_state(conn, schema, "job_events", "occurred_at")
+    return decisions_possibly_pruned(
+        watermark=watermark,
+        pruned_updated_at=pruned_updated_at,
+        job_created_at=job_created_at,
+        policy_horizon=policy.horizon,
+        policy_probe_ambiguous=policy.ambiguous,
+        earliest_retained_chunk_start=policy.earliest_chunk_start,
+        decision_times=decision_times,
+    )
 
 
 def _descendant_scan_budget(*, max_depth: int, node_budget: int) -> int:
@@ -697,27 +757,17 @@ class _PostgresLineageSession:
                 EVENT_KIND_DECISION,
                 limit,
             )
-        context = await self._conn.fetchrow(self._sql.decisions_context, job_id)
-        watermark = int(context["pruned_through_id"]) if context is not None else 0
-        pruned_updated_at = None if context is None else context["pruned_updated_at"]
-        job_created_at = None if context is None else context["job_created_at"]
-        policy = RetentionPolicyProbe()
-        if context is not None and bool(context["timescaledb_present"]):
-            policy = await probe_decision_retention_state(
-                self._conn, self._schema, "job_events", "occurred_at"
-            )
         events = tuple(_event_row_from_record(rec) for rec in records)
+        possibly_pruned = await probe_decisions_possibly_pruned(
+            self._conn,
+            schema=self._schema,
+            context_sql=self._sql.decisions_context,
+            target_id=job_id,
+            decision_times=tuple(event.occurred_at for event in events),
+        )
         return JobDecisionRead(
             events=events,
-            decisions_possibly_pruned=decisions_possibly_pruned(
-                watermark=watermark,
-                pruned_updated_at=pruned_updated_at,
-                job_created_at=job_created_at,
-                policy_horizon=policy.horizon,
-                policy_probe_ambiguous=policy.ambiguous,
-                earliest_retained_chunk_start=policy.earliest_chunk_start,
-                decision_times=tuple(event.occurred_at for event in events),
-            ),
+            decisions_possibly_pruned=possibly_pruned,
         )
 
 
@@ -736,25 +786,17 @@ class _PostgresJobLineageSource:
         self._pool = pool
         self._schema = schema
         self._sql = _inspection_sql(schema)
-        self._acquire_timeout = _validate_acquire_timeout(acquire_timeout)
-        self._statement_timeout_ms = _statement_timeout_ms(statement_timeout)
+        self._acquire_timeout = validate_timeout(acquire_timeout, what="acquire_timeout")
+        self._statement_timeout_ms = statement_timeout_ms(statement_timeout)
 
     @asynccontextmanager
     async def read_session(self) -> AsyncGenerator[_LineageSession]:
-        checkout = _bounded_checkout(
-            cast("asyncpg.Pool", self._pool),
+        async with bounded_read_session(
+            self._pool,
             "job_inspector",
             acquire_timeout=self._acquire_timeout,
-        )
-        async with (
-            checkout as conn,
-            conn.transaction(isolation="repeatable_read", readonly=True),
-        ):
-            await conn.execute(
-                "SELECT set_config('statement_timeout', $1, true), "
-                "set_config('plan_cache_mode', 'force_custom_plan', true)",
-                f"{self._statement_timeout_ms}ms",
-            )
+            statement_timeout_ms=self._statement_timeout_ms,
+        ) as conn:
             yield _PostgresLineageSession(conn, self._schema, self._sql)
 
 
@@ -821,6 +863,7 @@ def _node_from_row(row: JobLineageRow) -> LineageNode:
         created_at=row.created_at,
         started_at=row.started_at,
         finished_at=row.finished_at,
+        is_workflow_node=row.is_workflow_node,
     )
 
 
@@ -942,7 +985,7 @@ class JobInspector:
         itself an internal workflow node; every partial lineage reports its
         exact boundary.
         """
-        requested_id = _coerce_job_id(job_id)
+        requested_id = coerce_job_id(job_id)
         ancestor_limit, depth_limit, node_limit = _validate_tree_bounds(
             max_ancestor_depth=max_ancestor_depth,
             max_depth=max_depth,
@@ -1063,9 +1106,9 @@ class JobInspector:
         is not revisited by that traversal; a fresh traversal starting at
         ``cursor=None`` observes it in order.
         """
-        parent_id = _coerce_job_id(job_id)
-        after = _parse_job_cursor(cursor)
-        page_limit = _validate_limit(limit)
+        parent_id = coerce_job_id(job_id)
+        after = parse_job_cursor(cursor)
+        page_limit = validate_limit(limit)
         fetch_limit = min(page_limit + 1, _INT64_MAX)
         async with self._source.read_session() as session:
             rows = await session.children_page(parent_id, after=after, limit=fetch_limit)
@@ -1088,16 +1131,16 @@ class JobInspector:
         committed behind the cursor is not revisited by this traversal; a
         fresh traversal starting at ``cursor=None`` observes it in order.
         """
-        target_id = _coerce_job_id(job_id)
-        after = _parse_decision_cursor(cursor)
-        page_limit = _validate_limit(limit)
+        target_id = coerce_job_id(job_id)
+        after = parse_decision_cursor(cursor)
+        page_limit = validate_limit(limit)
         fetch_limit = min(page_limit + 1, _INT64_MAX)
         async with self._source.read_session() as session:
             raw = await session.decisions_page(target_id, after=after, limit=fetch_limit)
         has_more = len(raw.events) > page_limit
         page_events = raw.events[:page_limit]
         records = [DecisionRecord.from_event(event) for event in page_events]
-        next_cursor = _encode_decision_cursor(page_events[-1]) if has_more and page_events else None
+        next_cursor = encode_decision_cursor(page_events[-1]) if has_more and page_events else None
         return DecisionPage(
             items=records,
             next_cursor=next_cursor,

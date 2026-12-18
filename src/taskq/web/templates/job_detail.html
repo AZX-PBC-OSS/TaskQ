@@ -559,8 +559,18 @@
                     </tbody>
                 </table>
             </div>
-            {% if decisions_truncated %}
-            <p class="px-3 py-2 text-xs text-slate-500 dark:text-slate-400">Showing the first {{ decisions | length }} decisions; more are recorded.</p>
+            {% if decisions_has_prev or decisions_next_cursor %}
+            <nav class="flex flex-wrap items-center gap-3 px-3 py-2 text-xs border-t border-slate-100 dark:border-slate-800" aria-label="Decisions pagination" data-job-decisions-pagination>
+                {% if decisions_has_prev %}
+                <a href="{{ base_path }}/jobs/{{ job.id }}" class="text-blue-600 dark:text-blue-400 hover:underline" data-job-decisions-first>First</a>
+                {% endif %}
+                {% if decisions_truncated %}
+                <span class="text-slate-500 dark:text-slate-400">{% if decisions_has_prev %}Showing {{ decisions | length }} decisions; more are recorded.{% else %}Showing the first {{ decisions | length }} decisions; more are recorded.{% endif %}</span>
+                {% endif %}
+                {% if decisions_next_cursor %}
+                <a href="{{ base_path }}/jobs/{{ job.id }}?decisions_cursor={{ decisions_next_cursor | urlencode }}" class="text-blue-600 dark:text-blue-400 hover:underline" data-job-decisions-next>Next</a>
+                {% endif %}
+            </nav>
             {% endif %}
         </div>
         {% elif is_archived %}
@@ -569,6 +579,11 @@
         <p class="text-sm text-slate-400">No decisions remain in the retained event history.</p>
         {% else %}
         <p class="text-sm text-slate-400">No decisions recorded.</p>
+        {% if decisions_has_prev %}
+        <nav class="flex items-center gap-3 mt-2 text-xs" aria-label="Decisions pagination" data-job-decisions-pagination>
+            <a href="{{ base_path }}/jobs/{{ job.id }}" class="text-blue-600 dark:text-blue-400 hover:underline" data-job-decisions-first>First</a>
+        </nav>
+        {% endif %}
         {% endif %}
     </section>
 

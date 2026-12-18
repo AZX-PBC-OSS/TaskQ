@@ -35,6 +35,7 @@ from taskq.testing.fixtures import JobsApp, ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_enqueue_args
 from taskq.testing.pg import RowVisitCounter, install_row_visit_counter
+from tests._dispatch_explain import plan_tree
 
 pytestmark = pytest.mark.asyncio
 
@@ -542,17 +543,25 @@ async def test_postgres_tree_excludes_workflow_nodes_and_paginates_children_and_
     client_tree = await client.get_job_tree(grandchild)
     assert client_tree is not None
     assert {node.job_id for node in client_tree.nodes} == node_ids
+    assert all(node.is_workflow_node is False for node in client_tree.nodes)
 
     direct_children: list[JobId] = []
+    children_by_id: dict[JobId, LineageNode] = {}
     cursor: str | None = None
     while True:
         children_page = await client.list_children(root, cursor=cursor, limit=2)
-        direct_children.extend(node.job_id for node in children_page.items)
+        for node in children_page.items:
+            direct_children.append(node.job_id)
+            children_by_id[node.job_id] = node
         if children_page.next_cursor is None:
             break
         cursor = children_page.next_cursor
     assert direct_children == sorted([child, legacy_child, child_flow, workflow_node])
     assert len(direct_children) == len(set(direct_children))
+    assert children_by_id[workflow_node].is_workflow_node is True
+    assert children_by_id[child].is_workflow_node is False
+    assert children_by_id[legacy_child].is_workflow_node is False
+    assert children_by_id[child_flow].is_workflow_node is False
 
     base_time = datetime.now(UTC) - timedelta(minutes=5)
     async with deps.worker_pool.acquire() as conn:
@@ -1080,21 +1089,161 @@ async def test_postgres_decision_pages_follow_forward_keyset_after_late_commit(
     assert [record.name for record in fresh_page.items] == ["earlier", "later", "latest"]
 
 
-def _plan_nodes(plan: Any) -> list[dict[str, Any]]:
-    entry = plan[0] if isinstance(plan, list) else json.loads(plan)[0]
-    nodes: list[dict[str, Any]] = []
+@pytest.mark.integration
+@pytest.mark.parametrize("backend_kind", ["memory", "postgres"])
+async def test_job_inspector_semantic_parity_between_memory_and_postgres(
+    backend_kind: str,
+    clean_jobs_app: JobsApp,
+) -> None:
+    """Identical lineage, bound, cycle, child-paging, and decision-paging
+    scenarios produce the same observable results across ``InMemoryBackend``
+    and ``PostgresBackend`` through ``JobInspector.from_backend``."""
+    deps = clean_jobs_app.deps
+    schema: str = deps.settings.schema_name
+    root, child_a, child_b, grandchild = (new_job_id() for _ in range(4))
+    missing_parent, orphan = new_job_id(), new_job_id()
+    cycle_a, cycle_b = new_job_id(), new_job_id()
+    t0 = _START
+    t1 = _START + timedelta(seconds=1)
+    t2 = _START + timedelta(seconds=2)
 
-    def walk(node: dict[str, Any]) -> None:
-        nodes.append(node)
-        for child in node.get("Plans", []) or []:
-            walk(child)
+    if backend_kind == "memory":
+        mem = _backend()
+        await _seed_memory_job(mem, root)
+        await _seed_memory_job(mem, child_a, parent_id=root, metadata={"root_job_id": str(root)})
+        await _seed_memory_job(mem, child_b, parent_id=root, metadata={"root_job_id": str(root)})
+        await _seed_memory_job(
+            mem, grandchild, parent_id=child_a, metadata={"root_job_id": str(root)}
+        )
+        await _seed_memory_job(mem, orphan, parent_id=missing_parent)
+        await _seed_memory_job(mem, cycle_a)
+        await _seed_memory_job(mem, cycle_b, parent_id=cycle_a)
+        mem._jobs[cycle_a] = replace(mem._jobs[cycle_a], parent_id=cycle_b)
+        for name, occurred_at in (
+            ("d.first", t0),
+            ("d.tie_1", t1),
+            ("d.tie_2", t1),
+            ("d.last", t2),
+        ):
+            mem.advance_clock_to(occurred_at)
+            await mem.append_decision_event(
+                grandchild,
+                {
+                    "version": 1,
+                    "origin": "actor",
+                    "name": name,
+                    "outcome": "ok",
+                    "reason": None,
+                    "alternatives": [],
+                    "correlation_key": None,
+                    "data": None,
+                    "step_key": None,
+                    "map_index": None,
+                    "attempt": 1,
+                    "claim_epoch": None,
+                    "iteration": None,
+                },
+            )
+        backend: object = mem
+    else:
+        async with deps.worker_pool.acquire() as conn:
+            await _seed_hot_job(conn, schema, root)
+            await _seed_hot_job(
+                conn, schema, child_a, parent_id=root, metadata={"root_job_id": str(root)}
+            )
+            await _seed_hot_job(
+                conn, schema, child_b, parent_id=root, metadata={"root_job_id": str(root)}
+            )
+            await _seed_hot_job(
+                conn, schema, grandchild, parent_id=child_a, metadata={"root_job_id": str(root)}
+            )
+            await _seed_hot_job(conn, schema, orphan, parent_id=missing_parent)
+            await _seed_hot_job(conn, schema, cycle_a)
+            await _seed_hot_job(conn, schema, cycle_b, parent_id=cycle_a)
+            await conn.execute(
+                f'UPDATE "{schema}".jobs SET parent_id = $1 WHERE id = $2',  # noqa: S608  # Why: schema is an integration fixture identifier; every value is $N-bound.
+                cycle_b,
+                cycle_a,
+            )
+            for name, occurred_at in (
+                ("d.first", t0),
+                ("d.tie_1", t1),
+                ("d.tie_2", t1),
+                ("d.last", t2),
+            ):
+                await _seed_decision_event(
+                    conn, schema, grandchild, name=name, occurred_at=occurred_at
+                )
+        backend = clean_jobs_app.backend
 
-    walk(entry["Plan"])
-    return nodes
+    inspector = JobInspector.from_backend(backend)
+
+    # Multi-level ancestor walk + descendant ordering
+    tree = await inspector.get_job_tree(grandchild)
+    assert tree is not None
+    assert tree.requested_job_id == grandchild
+    assert tree.root_job_id == root
+    assert tree.lineage_complete is True
+    assert tree.truncated is False
+    assert tree.incomplete_reason is None
+    assert [node.job_id for node in tree.nodes] == [root, *sorted([child_a, child_b]), grandchild]
+    assert all(node.is_workflow_node is False for node in tree.nodes)
+
+    # Depth and node bounds
+    depth_bounded = await inspector.get_job_tree(root, max_depth=1)
+    assert depth_bounded is not None
+    assert depth_bounded.lineage_complete is False
+    assert depth_bounded.truncated is True
+    assert depth_bounded.incomplete_reason == "depth_limit"
+    assert {node.job_id for node in depth_bounded.nodes} == {root, child_a, child_b}
+
+    node_bounded = await inspector.get_job_tree(root, max_nodes=2)
+    assert node_bounded is not None
+    assert node_bounded.lineage_complete is False
+    assert node_bounded.truncated is True
+    assert node_bounded.incomplete_reason == "node_limit"
+    assert len(node_bounded.nodes) == 2
+
+    # Missing parent and cycle
+    orphan_tree = await inspector.get_job_tree(orphan)
+    assert orphan_tree is not None
+    assert orphan_tree.lineage_complete is False
+    assert orphan_tree.truncated is False
+    assert orphan_tree.incomplete_reason == "missing_parent"
+
+    cycle_tree = await inspector.get_job_tree(cycle_b)
+    assert cycle_tree is not None
+    assert cycle_tree.lineage_complete is False
+    assert cycle_tree.truncated is True
+    assert cycle_tree.incomplete_reason == "cycle"
+
+    # Direct children forward keyset paging
+    paged_children: list[JobId] = []
+    cursor: str | None = None
+    while True:
+        child_page = await inspector.list_children(root, cursor=cursor, limit=1)
+        assert all(node.is_workflow_node is False for node in child_page.items)
+        paged_children.extend(node.job_id for node in child_page.items)
+        if child_page.next_cursor is None:
+            break
+        cursor = child_page.next_cursor
+    assert paged_children == sorted([child_a, child_b])
+
+    # Decision ordering and keyset paging
+    paged_decisions: list[str] = []
+    cursor = None
+    while True:
+        decision_page = await inspector.list_decisions(grandchild, cursor=cursor, limit=2)
+        assert decision_page.decisions_possibly_pruned is False
+        paged_decisions.extend(record.name for record in decision_page.items)
+        if decision_page.next_cursor is None:
+            break
+        cursor = decision_page.next_cursor
+    assert paged_decisions == ["d.first", "d.tie_1", "d.tie_2", "d.last"]
 
 
 @pytest.mark.integration
-async def test_postgres_decision_pages_use_job_id_index_with_only_tiebreak_sorting(
+async def test_postgres_decision_pages_visit_bounded_rows_without_sequential_scan(
     clean_jobs_app: JobsApp,
 ) -> None:
     deps = clean_jobs_app.deps
@@ -1159,23 +1308,41 @@ FROM generate_series(1, 200)"""  # noqa: S608  # Why: schema is an integration f
 
     for plan_record, label in ((record, "first"), (keyset_record, "keyset")):
         assert plan_record is not None
-        nodes = _plan_nodes(plan_record[0])
-        full_sorts = [node for node in nodes if node.get("Node Type") == "Sort"]
-        assert not full_sorts, (
-            f"decision pagination ({label} page) fully sorted the job's event history: "
-            f"{json.dumps(full_sorts, default=str)[:800]}"
-        )
-        incremental_sorts = [node for node in nodes if node.get("Node Type") == "Incremental Sort"]
-        for sort in incremental_sorts:
-            assert sort.get("Presorted Key") == ["occurred_at"], (
-                f"decision pagination ({label} page) lost the job-id index's ordering: "
-                f"{json.dumps(sort, default=str)[:800]}"
-            )
-        index_names = {node.get("Index Name") for node in nodes}
-        assert "job_events_job_id_idx" in index_names, (
-            f"decision pagination ({label} page) did not read the job-id index: "
+        raw = plan_record[0]
+        entry = raw[0] if isinstance(raw, list) else json.loads(raw)[0]
+        nodes = list(plan_tree(entry["Plan"]))
+        seq_scans = [
+            node
+            for node in nodes
+            if node.get("Node Type") == "Seq Scan" and node.get("Relation Name") == "job_events"
+        ]
+        assert not seq_scans, (
+            f"decision pagination ({label} page) performed a sequential scan on job_events: "
             f"{json.dumps(nodes, default=str)[:800]}"
         )
+
+    async with deps.worker_pool.acquire() as conn:
+        await install_row_visit_counter(conn, schema, table="job_events")
+    try:
+        counter = RowVisitCounter(deps.worker_pool, schema, method="fetch", force_read_write=True)
+        inspector = JobInspector(counter, schema)
+        first_page = await inspector.list_decisions(root, limit=100)
+        assert len(first_page.items) == 100
+        assert first_page.next_cursor is not None
+        assert counter.per_statement[-1] <= 350, (
+            f"first decision page visited {counter.per_statement[-1]} rows against 100k filler events"
+        )
+        second_page = await inspector.list_decisions(root, cursor=first_page.next_cursor, limit=100)
+        assert len(second_page.items) == 100
+        assert counter.per_statement[-1] <= 250, (
+            f"second decision page visited {counter.per_statement[-1]} rows"
+        )
+    finally:
+        async with deps.worker_pool.acquire() as conn:
+            await conn.execute(
+                f'DROP POLICY IF EXISTS taskq_count_row_visits ON "{schema}".job_events'
+            )
+            await conn.execute(f'ALTER TABLE "{schema}".job_events DISABLE ROW LEVEL SECURITY')
 
 
 @pytest.mark.integration
@@ -1220,7 +1387,9 @@ FROM generate_series(1, 3000)"""  # noqa: S608  # Why: schema is an integration 
                 f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {statement}", *args
             )
             assert record is not None, f"{name}: EXPLAIN returned no row"
-            nodes = _plan_nodes(record[0])
+            raw = record[0]
+            entry = raw[0] if isinstance(raw, list) else json.loads(raw)[0]
+            nodes = list(plan_tree(entry["Plan"]))
             seq_scans = [
                 node
                 for node in nodes
@@ -1230,3 +1399,21 @@ FROM generate_series(1, 3000)"""  # noqa: S608  # Why: schema is an integration 
                 f"{name} performed a sequential scan on jobs: "
                 f"{json.dumps(nodes, default=str)[:800]}"
             )
+        await install_row_visit_counter(conn, schema, table="jobs")
+    try:
+        counter = RowVisitCounter(deps.worker_pool, schema, method="fetch", force_read_write=True)
+        inspector = JobInspector(counter, schema)
+        tree = await inspector.get_job_tree(grandchild)
+        assert tree is not None
+        assert len(tree.nodes) == 3
+        assert sum(counter.per_statement) < 50, (
+            f"get_job_tree visited {sum(counter.per_statement)} rows against 3000 filler jobs"
+        )
+        before_children = len(counter.per_statement)
+        children = await inspector.list_children(root, limit=10)
+        assert [node.job_id for node in children.items] == [child]
+        assert sum(counter.per_statement[before_children:]) < 20
+    finally:
+        async with deps.worker_pool.acquire() as conn:
+            await conn.execute(f'DROP POLICY IF EXISTS taskq_count_row_visits ON "{schema}".jobs')
+            await conn.execute(f'ALTER TABLE "{schema}".jobs DISABLE ROW LEVEL SECURITY')

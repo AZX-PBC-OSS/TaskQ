@@ -489,6 +489,9 @@ def _encode_envelope(
     coordinates: DecisionCoordinates,
     redact: Callable[[str], str] | None,
 ) -> dict[str, object]:
+    redacted_outcome = _bound_redacted_text(
+        redact_text(validated.outcome, redact=redact), MAX_DECISION_OUTCOME_CHARS
+    )
     redacted_reason = (
         None
         if validated.reason is None
@@ -518,7 +521,7 @@ def _encode_envelope(
     return _build_envelope(
         coordinates=coordinates,
         name=validated.name,
-        outcome=validated.outcome,
+        outcome=redacted_outcome,
         reason=redacted_reason,
         alternatives=redacted_alternatives,
         correlation_key=redacted_correlation_key,

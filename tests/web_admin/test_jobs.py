@@ -3133,3 +3133,17 @@ async def test_job_detail_names_lineage_and_decision_page_truncation(
     assert "Lineage truncated at the node limit" in html
     assert "More child jobs exist; showing the first 50." in html
     assert "Showing the first 100 decisions; more are recorded." in html
+    assert "data-job-decisions-next" in html
+    match = re.search(r'href="([^"]+\?decisions_cursor=[^"]+)"', html)
+    assert match is not None, html
+
+    next_html = await _get_page(app, match.group(1))
+    assert "data-job-decisions-first" in next_html
+    assert "data-job-decisions-next" not in next_html
+    assert 'data-job-decision="route.choice"' in next_html
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        bad = await client.get(f"/jobs/{root_id}", params={"decisions_cursor": "not-a-cursor"})
+    assert bad.status_code == 400

@@ -246,6 +246,10 @@ preserved``,
 ``runs-postgres-``                                 timeouts/failures,
 ``unavailable``,                                   PostgreSQL outage, and
 ``runs-request-failed``                            unexpected request failure.
+``decision-persist-failed``,                       Best-effort decision
+``decision-attempt-limit-``                        persistence failures,
+``exceeded``,                                      per-attempt cap notices,
+``decision-dropped-no-sink``                       and unwired-sink notices.
 ``dev-worker-exit``,
 ``dev-import-failed``,
 ``*-handler-unavailable``,
@@ -506,8 +510,8 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
     {
         "job-failed",
         # Decision-record persistence: a sink failure or the once-per-attempt
-        # 64-cap notice is an anomaly; a context with no sink wired says so once
-        # at debug so the no-op is discoverable.
+        # 64-cap warning is an anomaly; an unwired context logs once at debug
+        # (suppressed when TASKQ_LOG_EVENTS_LEVEL=off).
         "decision-persist-failed",
         "decision-attempt-limit-exceeded",
         "decision-dropped-no-sink",

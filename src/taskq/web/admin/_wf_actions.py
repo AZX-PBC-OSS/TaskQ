@@ -60,6 +60,7 @@ from taskq._json import dumps as _json_dumps
 from taskq._json import dumps_jsonb_str as _dumps_jsonb_str
 from taskq._json import dumps_str as _json_dumps_str
 from taskq._json import loads as _json_loads
+from taskq._query import InvalidQueryError
 from taskq.backend._protocol import JobId
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.constants import BIGINT_MAX, SMALLINT_MAX
@@ -409,6 +410,7 @@ _NODE_LEDGER_SQL = (
 #: arm names the rest; the rows stay one indexed query away (the child
 #: read is (step, map_index)-addressable).
 _PANEL_CHILDREN_CAP: Final[int] = 200
+_PANEL_UPSTREAM_CAP: Final[int] = 100
 
 #: The children census read: the cap bounds the rows; ``count(*) over ()``
 #: carries the total in the same statement (one read, no second count).
@@ -496,7 +498,7 @@ def _panel_io_from_step_io(io: Any) -> dict[str, object]:
 def _panel_upstream(upstream: Any) -> list[dict[str, object]]:
     """Adapt the resolved upstream parent inputs (already redacted and bounded)."""
     items: list[dict[str, object]] = []
-    for parent in upstream:
+    for parent in upstream[:_PANEL_UPSTREAM_CAP]:
         parent_value = parent.value
         items.append(
             {
@@ -893,6 +895,7 @@ def register_actions(router: APIRouter) -> None:
         schema: str = Depends(get_schema),
         wf_app: Any = Depends(get_workflow_app),
         map_index: int | None = None,
+        decisions_cursor: str | None = None,
     ) -> dict[str, Any]:
         """The node detail panel's data (the click → panel surface).
 
@@ -995,7 +998,12 @@ def register_actions(router: APIRouter) -> None:
         io = await reviewer.get_step_io_view(run_id, parsed_target)
         if io is None:
             raise HTTPException(status_code=404, detail="Node not found")
-        decisions_page = await reviewer.list_decisions(run_id, target=parsed_target)
+        try:
+            decisions_page = await reviewer.list_decisions(
+                run_id, target=parsed_target, cursor=decisions_cursor or None
+            )
+        except InvalidQueryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         error_class = _bound_for_panel(io.error_class)
         error_message = _bound_for_panel(io.error_message)
         error_traceback = _bound_for_panel(node_meta["error_traceback"])
@@ -1051,11 +1059,14 @@ def register_actions(router: APIRouter) -> None:
             # count beyond the render cap — the JS names the rest.
             "children_total": children_total,
             # Resolved upstream parent inputs, already redacted and bounded by
-            # RunReviewer (honest omitted_reason stubs included).
+            # RunReviewer (honest omitted_reason stubs included) and capped for
+            # the panel payload alongside the full parent count.
             "upstream": _panel_upstream(io.upstream),
+            "upstream_total": len(io.upstream),
             "decisions": [_panel_decision(decision) for decision in decisions_page.items],
             "decisions_possibly_pruned": decisions_page.decisions_possibly_pruned,
             "decisions_truncated": decisions_page.next_cursor is not None,
+            "decisions_next_cursor": decisions_page.next_cursor,
             # The node I/O (the panel's input/output faces): the wired
             # args, the decoded result, the failure capture — each
             # through RunReviewer's display discipline (never a raw dump

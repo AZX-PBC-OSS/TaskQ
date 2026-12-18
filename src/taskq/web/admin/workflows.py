@@ -34,6 +34,7 @@ from jinja2 import Environment
 
 from taskq._json import dumps_str as _json_dumps_str
 from taskq._json import loads as _json_loads
+from taskq._query import InvalidQueryError
 from taskq._text import truncate_with_dropped_count
 from taskq.web._pool import BoundedPool
 from taskq.web.admin._constants import reject_unknown_query_params
@@ -199,6 +200,7 @@ REFUSAL_BANNERS: Final[dict[str, str]] = {
     ),
 }
 _REFUSAL_PARAM: Final[str] = "error"
+_TRACE_CURSOR_PARAM: Final[str] = "trace_cursor"
 
 #: ``rerun-partial:<rows>:<keys>:<total>`` — the half-rerun's counts ride the
 #: closed vocabulary's key.
@@ -326,10 +328,10 @@ def register(router: AdminRouter) -> None:
         base_path: str = Depends(get_base_path),
         wf_app: Any = Depends(get_workflow_app),
     ) -> HTMLResponse:
-        # The refusal banner's param is declared (the cancel route's 303
-        # carries it — the operator lands on the refused-op banner, the
-        # defined state, never the 400 wall the empty allowed-set built).
-        reject_unknown_query_params(request, (_REFUSAL_PARAM,))
+        # The refusal banner and trace pagination params are declared so
+        # unknown params still fail closed with 400.
+        reject_unknown_query_params(request, (_REFUSAL_PARAM, _TRACE_CURSOR_PARAM))
+        trace_cursor = request.query_params.get(_TRACE_CURSOR_PARAM) or None
         installed = True
         view: RunView | None = None
         events: list[asyncpg.Record] = []
@@ -354,6 +356,9 @@ def register(router: AdminRouter) -> None:
                     events=[],
                     trace_events=[],
                     trace_truncated=False,
+                    trace_next_cursor=None,
+                    trace_has_prev=False,
+                    trace_decisions_possibly_pruned=False,
                     boot=None,
                     csrf_token=csrf_token,
                     actions_enabled=False,
@@ -378,6 +383,9 @@ def register(router: AdminRouter) -> None:
                         events=[],
                         trace_events=[],
                         trace_truncated=False,
+                        trace_next_cursor=None,
+                        trace_has_prev=False,
+                        trace_decisions_possibly_pruned=False,
                         boot=None,
                         csrf_token=csrf_token,
                         actions_enabled=False,
@@ -395,7 +403,12 @@ def register(router: AdminRouter) -> None:
             workflow_app=wf_app,
             acquire_timeout=pool.acquire_timeout,
         )
-        trace_page = await reviewer.get_trace(run_id, limit=_TRACE_PAGE_SIZE)
+        try:
+            trace_page = await reviewer.get_trace(
+                run_id, cursor=trace_cursor, limit=_TRACE_PAGE_SIZE
+            )
+        except InvalidQueryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         trace_events = [
             {
                 "occurred_at": event.occurred_at.isoformat(),
@@ -515,6 +528,9 @@ def register(router: AdminRouter) -> None:
             ],
             trace_events=trace_events,
             trace_truncated=trace_page.next_cursor is not None,
+            trace_next_cursor=trace_page.next_cursor,
+            trace_has_prev=trace_cursor is not None,
+            trace_decisions_possibly_pruned=trace_page.decisions_possibly_pruned,
             boot=boot,
             csrf_token=csrf_token,
             actions_enabled=settings.admin_actions_enabled,

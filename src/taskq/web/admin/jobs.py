@@ -22,6 +22,7 @@ from jinja2 import Environment
 
 from taskq._close import CLOSE_TIMEOUT_SECS
 from taskq._json import dumps_str as _json_dumps_str
+from taskq._query import InvalidQueryError
 from taskq._shield import shield_with_retrieval
 from taskq._text import truncate_with_dropped_count
 from taskq.backend._cursor import CursorValue, JobOrdering, SortColumn
@@ -797,7 +798,7 @@ def _blob_display_text(value: Any) -> str | None:
 _LINEAGE_INCOMPLETE_MESSAGES: dict[str, str] = {
     "missing_parent": "Lineage incomplete: an ancestor job is missing from the live jobs table.",
     "archived_parent": "Lineage incomplete: an ancestor job has been archived.",
-    "depth_limit": "Lineage truncated at the depth limit; deeper jobs are not shown.",
+    "depth_limit": "Lineage truncated at the depth limit; more distant ancestors or descendants are not shown.",
     "node_limit": "Lineage truncated at the node limit; additional jobs are not shown.",
     "cycle": "Lineage truncated: a parent cycle was detected.",
 }
@@ -1578,6 +1579,7 @@ def register(router: AdminRouter) -> None:
         job_id: uuid.UUID,
         request: Request,
         error: str | None = None,
+        decisions_cursor: str | None = None,
         csrf_token: str = Depends(get_csrf_token),
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
@@ -1720,10 +1722,16 @@ def register(router: AdminRouter) -> None:
                         tree.incomplete_reason, tree.truncated
                     ),
                 }
-        decisions_page = await inspector.list_decisions(job_id)
+        active_decisions_cursor = decisions_cursor or None
+        try:
+            decisions_page = await inspector.list_decisions(job_id, cursor=active_decisions_cursor)
+        except InvalidQueryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         decisions_view = [_decision_view(decision) for decision in decisions_page.items]
         decisions_possibly_pruned = decisions_page.decisions_possibly_pruned
-        decisions_truncated = decisions_page.next_cursor is not None
+        decisions_next_cursor = decisions_page.next_cursor
+        decisions_truncated = decisions_next_cursor is not None
+        decisions_has_prev = active_decisions_cursor is not None
 
         realtime_mode, mode_label = realtime_ctx
 
@@ -1752,6 +1760,8 @@ def register(router: AdminRouter) -> None:
             decisions=decisions_view,
             decisions_possibly_pruned=decisions_possibly_pruned,
             decisions_truncated=decisions_truncated,
+            decisions_next_cursor=decisions_next_cursor,
+            decisions_has_prev=decisions_has_prev,
             workflow_cancel_required=workflow_node,
             workflow_retry_required=workflow_retry_required,
             workflow_run_id=workflow_run_id,

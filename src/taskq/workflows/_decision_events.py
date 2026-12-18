@@ -241,32 +241,57 @@ async def emit_route_decisions(
     """Emit ``route.selected`` (and ``route.rejected`` when arms were skipped)."""
     chosen = cast("list[object]", route.get("chosen") or [])
     skipped = cast("list[object]", route.get("skipped") or [])
-    await _record_engine_decision(
-        pool,
-        wsql,
-        job_id=job_id,
-        name=ROUTE_SELECTED_DECISION,
-        outcome="selected",
-        data={"source": step_key, "chosen": chosen, "skipped": skipped},
-        step_key=step_key,
-        map_index=map_index,
-        attempt=attempt,
-        claim_epoch=claim_epoch,
-        acquire_timeout=acquire_timeout,
-    )
-    if skipped:
+    if not skipped:
         await _record_engine_decision(
             pool,
             wsql,
             job_id=job_id,
-            name=ROUTE_REJECTED_DECISION,
-            outcome="rejected",
-            data={"source": step_key, "arms": skipped},
+            name=ROUTE_SELECTED_DECISION,
+            outcome="selected",
+            data={"source": step_key, "chosen": chosen, "skipped": skipped},
             step_key=step_key,
             map_index=map_index,
             attempt=attempt,
             claim_epoch=claim_epoch,
             acquire_timeout=acquire_timeout,
+        )
+        return
+    coordinates = DecisionCoordinates(
+        job_id=job_id,
+        origin="engine",
+        step_key=step_key,
+        map_index=map_index,
+        attempt=attempt,
+        claim_epoch=claim_epoch,
+    )
+    entries = [
+        (
+            job_id,
+            prepare_decision_envelope(
+                coordinates=coordinates,
+                name=ROUTE_SELECTED_DECISION,
+                outcome="selected",
+                data={"source": step_key, "chosen": chosen, "skipped": skipped},
+            ),
+        ),
+        (
+            job_id,
+            prepare_decision_envelope(
+                coordinates=coordinates,
+                name=ROUTE_REJECTED_DECISION,
+                outcome="rejected",
+                data={"source": step_key, "arms": skipped},
+            ),
+        ),
+    ]
+    sink = PoolDecisionSink(pool, wsql, acquire_timeout=acquire_timeout)
+    try:
+        await sink.append_decision_events(entries)
+    except Exception as exc:  # Why: decision persistence is best-effort post-commit and must never fail the step transition.
+        log_decision_persist_failure(
+            logger.bind(job_id=str(job_id), step_key=step_key, origin="engine"),
+            decision_name=ROUTE_SELECTED_DECISION,
+            exc=exc,
         )
 
 
@@ -339,8 +364,6 @@ async def emit_step_skipped_batch(
     skipped: Sequence[SkippedNode],
     cause: SkipCause,
     source: str,
-    attempt: int | None = None,
-    claim_epoch: int | None = None,
     acquire_timeout: float | None = None,
 ) -> None:
     """Emit one ``step.skipped`` record per skipped node in bounded batches.
@@ -363,8 +386,6 @@ async def emit_step_skipped_batch(
                         origin="engine",
                         step_key=node.step_key,
                         map_index=node.map_index,
-                        attempt=attempt,
-                        claim_epoch=claim_epoch,
                     ),
                     name=STEP_SKIPPED_DECISION,
                     outcome=cause,

@@ -1144,6 +1144,7 @@ def test_wf_review_surfaces_are_public_on_workflows_only() -> None:
         "StepSummary",
         "TraceEvent",
         "TraceKind",
+        "TracePage",
         "UpstreamInput",
     )
     for name in (*review_exports, "StepTarget"):
