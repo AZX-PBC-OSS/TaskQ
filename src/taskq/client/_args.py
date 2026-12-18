@@ -27,7 +27,7 @@ from opentelemetry.trace import Span, SpanKind, StatusCode
 from pydantic import BaseModel
 
 from taskq._ids import new_job_id
-from taskq._tags import TAG_RE, merge_tags, validate_and_dedup_tags
+from taskq._tags import merge_tags, validate_and_dedup_tags
 from taskq._validation import validate_actor_payload
 from taskq.actor import ActorRef
 from taskq.backend._protocol import (
@@ -113,15 +113,6 @@ class UniqueForNoIdentityWarner:
             reason="unique_for is set but identity_key was not provided at enqueue; "
             "unique_for is a no-op without an identity_key",
         )
-
-
-# Compatibility re-exports of the shared tag rules in :mod:`taskq._tags`:
-# existing internal callers and tests import these private names from the
-# client argument builder, while the grammar itself lives in one stdlib-only
-# leaf module so the actor declaration and admin package can import it without
-# pulling in the client.
-_TAG_RE = TAG_RE
-_validate_and_dedup_tags = validate_and_dedup_tags
 
 
 def validate_idempotency(
@@ -442,7 +433,7 @@ def build_enqueue_args[P: BaseModel, R: BaseModel | None](
             # ``what`` threads the batch item's coordinate into the refusal
             # the way the payload validator already does, so an invalid tag
             # names the item to fix instead of only the field.
-            _validate_and_dedup_tags(
+            validate_and_dedup_tags(
                 tags, what="tags" if item_index is None else f"item {item_index} tags"
             ),
         ),

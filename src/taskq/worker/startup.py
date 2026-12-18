@@ -28,7 +28,7 @@ logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
 _SELECT_ACTOR_CONFIG_SQL = """
 SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata,
-       max_attempts, retry_kind, default_priority, actor_tags
+       max_attempts, retry_kind
   FROM "{schema}".actor_config
  WHERE actor = ANY($1::text[])
 """.strip()

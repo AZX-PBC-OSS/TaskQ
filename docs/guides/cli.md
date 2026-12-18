@@ -272,13 +272,18 @@ taskq actor-config diff --actors myapp.actors:registry
 `list` shows every stored row. `get` shows one. `diff` compares stored rows
 with the code literals in a registry and reports the owner and each field.
 
-Both read verbs print the actor's synced enqueue defaults beside capacity, and
-`diff` reports `literal`, `stored`, and `effective` (with its source) for them.
-A row no defaults-declaring boot has synced yet carries SQL `NULL`, which prints
-as `<unsynced>`; an authoritative empty tag list prints `()` and a zero priority
+`list`, `get`, and `set` print the actor's synced enqueue defaults beside
+capacity. `diff` prints a header line stating the active `TASKQ_ACTOR_DEFAULTS`
+mode and reports `literal`, `stored`, `client`, and `fire` (each with its
+source) for `default_priority` and `actor_tags`. `client` reflects what
+producer enqueues apply under `TASKQ_ACTOR_DEFAULTS`, while `fire` reflects
+server-side fires (cron, DST `allof` twins, and Admin run-now), which always
+prefer a non-NULL stored value over the declaration. A row no
+defaults-declaring boot has synced yet carries SQL `NULL`, which prints as
+`<unsynced>`; an authoritative empty tag list prints `()` and a zero priority
 prints `0`. The three states are deliberately distinct: on client enqueue
-paths under `TASKQ_ACTOR_DEFAULTS=stored`, a stored `0` or `()` wins over the
-declaration, while `NULL` falls back to it.
+paths under `TASKQ_ACTOR_DEFAULTS=stored` and on server-side fires, a stored
+`0` or `()` wins over the declaration, while `NULL` falls back to it.
 
 `diff` exits `1` only on gate-failing drift: a registry actor with no stored
 row, a queue assignment mismatch, or a metadata mismatch. Capacity-only and

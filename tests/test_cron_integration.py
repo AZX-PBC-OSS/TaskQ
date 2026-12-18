@@ -1503,9 +1503,11 @@ async def test_cron_fire_stamps_stored_actor_defaults_without_a_declared_policy(
 ) -> None:
     """A fire whose actor has no in-process fire policy still carries the
     priority and tags workers synced into ``actor_config``: the stored row is
-    the one source a leader (or an upgraded fleet's older slice) can reach,
+    the one source an upgraded leader whose registry lacks the actor can reach,
     and a fire that dropped them would dispatch behind its peers and be
-    invisible to tag-scoped consumers."""
+    invisible to tag-scoped consumers. A pre-upgrade leader does not read these
+    columns and continues firing with its own declaration priority (or 0) and
+    no tags until leadership moves."""
     schema_name = f"test_cron_{new_base62()}"
     async with _open_cron_single(pg_dsn, schema_name) as (
         schema,
@@ -1549,9 +1551,10 @@ async def test_cron_fire_carries_the_worker_synced_defaults_without_a_policy(
     into ``actor_config``, and a leader tick with no in-process policy for the
     actor still fires with those stored defaults.
 
-    This is the leader an upgraded fleet runs before every worker has a
-    registry entry, and a fire that dropped the row's values would land
-    priority 0 with no tags.
+    This covers an upgraded leader whose registry lacks the actor; a
+    pre-upgrade leader continues firing with its own declaration priority (or
+    0) and no tags until leadership moves. Dropping the row's stored defaults
+    on an upgraded leader would land priority 0 with no tags.
     """
     from taskq.testing.actor import EmptyPayload
     from taskq.worker.startup import sync_actor_config

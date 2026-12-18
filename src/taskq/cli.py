@@ -1915,6 +1915,9 @@ def _print_actor_default_diff(
 ) -> None:
     """Print one actor's ``default_priority`` / ``actor_tags`` diff lines.
 
+    Reports both effective scopes explicitly: ``client`` follows
+    ``TASKQ_ACTOR_DEFAULTS`` while ``fire`` (cron, DST ``allof`` twins, and
+    Admin run-now) always prefers a non-NULL stored value over the literal.
     A differing non-NULL stored value is not gate-failing drift: startup
     converges both columns from the declaration on every boot, so the line
     just names the convergence and the event it logs.
@@ -1922,7 +1925,8 @@ def _print_actor_default_diff(
     for column, declared in _ACTOR_DEFAULT_FIELDS:
         literal = getattr(ref, declared)
         stored = None if row is None else getattr(row, column)
-        effective, source = _effective_actor_default(stored, literal, actor_defaults)
+        client_eff, client_src = _effective_actor_default(stored, literal, actor_defaults)
+        fire_eff, fire_src = (stored, "stored") if stored is not None else (literal, "literal")
         convergence = (
             "  drift, the next worker boot converges it (actor-config-defaults-change)"
             if stored is not None and stored != literal
@@ -1931,7 +1935,8 @@ def _print_actor_default_diff(
         typer.echo(
             f"  {column:<{_DIFF_LABEL_WIDTH}} literal={literal}  "
             f"stored={_format_actor_default(stored)}  "
-            f"effective={effective} ({source}){convergence}"
+            f"client={client_eff} ({client_src})  "
+            f"fire={fire_eff} ({fire_src}){convergence}"
         )
 
 
@@ -2064,11 +2069,13 @@ def actor_config_diff(
     actor-config move-queue`. A metadata mismatch still refuses the next
     worker startup with ActorConfigDriftList.
 
-    `default_priority` and `actor_tags` are reported the same way, with a
-    stored SQL NULL rendered `<unsynced>` and an empty tag tuple `()`; the
-    effective value for client enqueue paths follows `TASKQ_ACTOR_DEFAULTS`,
-    and a stored row that differs from the literal converges on the next
-    worker boot.
+    `default_priority` and `actor_tags` are reported alongside capacity, with
+    a stored SQL NULL rendered `<unsynced>` and an empty tag tuple `()`. A
+    header line states the assumed `TASKQ_ACTOR_DEFAULTS` mode, and each
+    field prints both `client` (resolved under `TASKQ_ACTOR_DEFAULTS` for
+    client enqueues) and `fire` (resolved for server-side fires, which always
+    prefer a non-NULL stored value over the literal). A stored row that
+    differs from the literal converges on the next worker boot.
 
     Exit codes: 0 no gate-failing drift; 1 at least one actor fails the
     gate, a registry actor with no stored row (it does not dispatch until
@@ -2104,6 +2111,11 @@ async def _actor_config_diff(
         typer.echo("no actors in the registry and no stored actor_config rows")
         return
     effective_provider_ref = resolve_provider_ref(pg_provider_ref, settings.pg_credential_provider)
+    typer.echo(
+        f"actor_defaults={settings.actor_defaults} "
+        "(from TASKQ_ACTOR_DEFAULTS; client enqueues only; "
+        "server-side fires always prefer non-NULL stored)"
+    )
     blocking = False
     for name in names:
         if _print_actor_diff(

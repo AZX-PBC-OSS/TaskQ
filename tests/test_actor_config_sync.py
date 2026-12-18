@@ -174,27 +174,10 @@ async def _declared_actor(payload: _Payload) -> None:
 
 
 async def _ensure_schema(conn: asyncpg.Connection, schema: str) -> None:
+    from taskq.migrate import apply_pending
+
     await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-    await conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
-    await conn.execute(f"""
-        CREATE TABLE IF NOT EXISTS "{schema}".actor_config (
-            actor          text PRIMARY KEY,
-            max_concurrent int,
-            max_pending    int,
-            queue          text NOT NULL,
-            max_attempts   smallint NOT NULL DEFAULT 3,
-            retry_kind     text NOT NULL DEFAULT 'transient',
-            result_ttl     float,
-            metadata       jsonb NOT NULL DEFAULT '{{}}'::jsonb,
-            updated_at     timestamptz NOT NULL DEFAULT now(),
-            retry_base     interval,
-            retry_cap      interval,
-            retry_backoff  text,
-            retry_jitter   float8,
-            default_priority smallint,
-            actor_tags     text[]
-        )
-    """)
+    await apply_pending(conn, schema=schema)
 
 
 async def _select_configs(conn: asyncpg.Connection, schema: str) -> list[dict[str, object]]:
@@ -1442,8 +1425,17 @@ async def test_integration_changed_defaults_converge_and_warn_once_per_field(
     changes = [
         event for event in structlog_capture if event["event"] == "actor-config-defaults-change"
     ]
-    assert {event["field"] for event in changes} == {"default_priority", "actor_tags"}
     assert len(changes) == 2, f"one warning per changed field per boot; got {changes!r}"
+    by_field = {event["field"]: event for event in changes}
+    assert set(by_field) == {"default_priority", "actor_tags"}
+    assert by_field["default_priority"]["actor"] == "X"
+    assert by_field["default_priority"]["stored"] == 1
+    assert by_field["default_priority"]["registered"] == 0
+    assert by_field["default_priority"]["log_level"] == "warning"
+    assert by_field["actor_tags"]["actor"] == "X"
+    assert by_field["actor_tags"]["stored"] == ("old",)
+    assert by_field["actor_tags"]["registered"] == ()
+    assert by_field["actor_tags"]["log_level"] == "warning"
 
 
 @pytest.mark.asyncio
@@ -1483,12 +1475,20 @@ async def test_integration_each_default_converges_and_warns_independently(
     changes = [
         event for event in structlog_capture if event["event"] == "actor-config-defaults-change"
     ]
-    assert {(event["actor"], event["field"]) for event in changes} == {
+    assert len(changes) == 2
+    by_key = {(event["actor"], event["field"]): event for event in changes}
+    assert set(by_key) == {
         ("priority", "default_priority"),
         ("tags", "actor_tags"),
     }
-    assert len(changes) == 2
-    assert all(event["log_level"] == "warning" for event in changes)
+    priority_event = by_key[("priority", "default_priority")]
+    assert priority_event["stored"] == 1
+    assert priority_event["registered"] == 0
+    assert priority_event["log_level"] == "warning"
+    tags_event = by_key[("tags", "actor_tags")]
+    assert tags_event["stored"] == ("old",)
+    assert tags_event["registered"] == ()
+    assert tags_event["log_level"] == "warning"
 
 
 @pytest.mark.asyncio
@@ -1584,8 +1584,28 @@ async def test_integration_concurrent_backfill_warns_for_the_later_non_null_chan
         await peer.close()
         await locker.close()
 
+    row = (await _select_configs(pg_conn, schema))[0]
+    winning_priority = row["default_priority"]
+    assert winning_priority in (2, 3)
+    if winning_priority == 3:
+        expected_stored_priority, expected_registered_priority = 2, 3
+        expected_stored_tags, expected_registered_tags = ("first",), ("second",)
+    else:
+        expected_stored_priority, expected_registered_priority = 3, 2
+        expected_stored_tags, expected_registered_tags = ("second",), ("first",)
+    assert row["actor_tags"] == list(expected_registered_tags)
+
     changes = [
         event for event in structlog_capture if event["event"] == "actor-config-defaults-change"
     ]
-    assert {event["field"] for event in changes} == {"default_priority", "actor_tags"}
     assert len(changes) == 2
+    by_field = {event["field"]: event for event in changes}
+    assert set(by_field) == {"default_priority", "actor_tags"}
+    assert by_field["default_priority"]["actor"] == "X"
+    assert by_field["default_priority"]["stored"] == expected_stored_priority
+    assert by_field["default_priority"]["registered"] == expected_registered_priority
+    assert by_field["default_priority"]["log_level"] == "warning"
+    assert by_field["actor_tags"]["actor"] == "X"
+    assert by_field["actor_tags"]["stored"] == expected_stored_tags
+    assert by_field["actor_tags"]["registered"] == expected_registered_tags
+    assert by_field["actor_tags"]["log_level"] == "warning"

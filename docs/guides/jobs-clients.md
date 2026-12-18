@@ -1953,8 +1953,8 @@ defaults to `literal`, so nothing changes until you opt in:
 
 | Mode | Priority | Tags |
 | --- | --- | --- |
-| `literal` (default) | per-call `priority`, else the declaration's | actor default tags, then inherited parent tags for a sub-job, then per-call tags |
-| `stored` | per-call `priority`, else a non-NULL stored `default_priority`, else the declaration's | a non-NULL stored `actor_tags` (else the declaration's), then inherited parent tags, then per-call tags |
+| `literal` (default) | per-call `priority`, else the declaration's | actor default tags, then inherited parent tags (single `SubJobEnqueuer.enqueue()` only), then per-call tags |
+| `stored` | per-call `priority`, else a non-NULL stored `default_priority`, else the declaration's | a non-NULL stored `actor_tags` (else the declaration's), then inherited parent tags (single `SubJobEnqueuer.enqueue()` only), then per-call tags |
 
 For priority, an explicit per-call value always wins, including `0`. Under
 `stored`, a non-NULL stored value comes next, then the declaration; under
@@ -1963,11 +1963,14 @@ For priority, an explicit per-call value always wins, including `0`. Under
 authoritative `0` or `()` is distinct from `NULL` and does win under `stored`.
 
 Within one producer enqueue, tag groups are unioned rather than replaced by
-later groups. The selected actor default group leads, then a sub-job's
-inherited parent tags, then the per-call tags, with each tag keeping its first
-occurrence. `None` and `[]` are the union's identity element, so an empty list
-adds nothing and never strips another group; `inherit_tags=False` is the way to
-suppress the parent group.
+later groups. The selected actor default group leads, then inherited parent
+tags on single `SubJobEnqueuer.enqueue()` calls, then the per-call tags, with
+each tag keeping its first occurrence. `SubJobEnqueuer.enqueue_batch()` does
+not inherit parent tags; batch items carry only the selected actor default
+tags plus their own `EnqueueItem.tags`. `None` and `[]` are the union's
+identity element, so an empty list adds nothing and never strips another group;
+`inherit_tags=False` is the way to suppress the parent group on
+`SubJobEnqueuer.enqueue()`.
 
 The rule covers every submit surface: `enqueue()`, `enqueue_batch()` (members
 and the finalizer), `enqueue_batch_streaming()` (both the plain chunked arm and

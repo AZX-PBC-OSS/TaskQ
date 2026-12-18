@@ -23,27 +23,10 @@ pytestmark = [pytest.mark.asyncio, pytest.mark.integration]
 
 
 async def _ensure_schema(conn: asyncpg.Connection, schema: str) -> None:
+    from taskq.migrate import apply_pending
+
     await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
-    await conn.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
-    await conn.execute(f"""
-        CREATE TABLE IF NOT EXISTS "{schema}".actor_config (
-            actor          text PRIMARY KEY,
-            max_concurrent int,
-            max_pending    int,
-            queue          text NOT NULL,
-            max_attempts   smallint NOT NULL DEFAULT 3,
-            retry_kind     text NOT NULL DEFAULT 'transient',
-            result_ttl     float,
-            metadata       jsonb NOT NULL DEFAULT '{{}}'::jsonb,
-            updated_at     timestamptz NOT NULL DEFAULT now(),
-            retry_base     interval,
-            retry_cap      interval,
-            retry_backoff  text,
-            retry_jitter   float8,
-            default_priority smallint,
-            actor_tags     text[]
-        )
-    """)
+    await apply_pending(conn, schema=schema)
 
 
 async def test_get_returns_none_for_unknown_actor(pg_conn: asyncpg.Connection) -> None:

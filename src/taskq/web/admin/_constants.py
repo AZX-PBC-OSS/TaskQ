@@ -6,11 +6,9 @@ from datetime import datetime, timedelta
 from fastapi import HTTPException, Request
 
 from taskq._json import check_no_nul_str
+from taskq._tags import MAX_TAG_LENGTH
 from taskq._timestamps import parse_iso_utc
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
-from taskq.constants import (
-    _MAX_TAG_LENGTH,  # pyright: ignore[reportPrivateUsage]  # Why: reusing the enqueue-side tag length contract rather than redefining a drifting copy of it.
-)
 from taskq.insights import INSIGHTS_WINDOWS
 
 # The status closed sets are the state machine's own (statemachine.py is
@@ -197,7 +195,7 @@ def parse_job_tags(raw: str | None) -> list[str] | None:
 
     Returns ``None`` when *raw* is empty/absent (no filter). Items are
     stripped and deduplicated (first-occurrence order) and each item is
-    capped at the enqueue-side ``_MAX_TAG_LENGTH``, the stored tags can
+    capped at the enqueue-side ``MAX_TAG_LENGTH``, the stored tags can
     never exceed it, so a longer filter term can never match anything.
     There is deliberately no cap on the item *count*: the parse is O(n)
     over a query string the URL length already bounds and the ``text[]``
@@ -210,10 +208,10 @@ def parse_job_tags(raw: str | None) -> list[str] | None:
         return None
     items = [t.strip() for t in raw.split(",") if t.strip()]
     for t in items:
-        if len(t) > _MAX_TAG_LENGTH:
+        if len(t) > MAX_TAG_LENGTH:
             raise HTTPException(
                 status_code=400,
-                detail=f"tag filter exceeds {_MAX_TAG_LENGTH} characters: {t[:64]!r}…",
+                detail=f"tag filter exceeds {MAX_TAG_LENGTH} characters: {t[:64]!r}…",
             )
         try:
             check_no_nul_str(t, what="tag filter item")

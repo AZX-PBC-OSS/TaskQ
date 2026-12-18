@@ -15,11 +15,12 @@ import pytest
 from pydantic import BaseModel
 
 from taskq import actor
+from taskq._tags import TAG_RE, validate_and_dedup_tags
 from taskq.backend._protocol import (
     JobFilter,
 )
 from taskq.batch import EnqueueItem
-from taskq.client._args import _TAG_RE, _validate_and_dedup_tags, build_enqueue_args
+from taskq.client._args import build_enqueue_args
 from taskq.client._jobs import JobsClient
 from taskq.testing.clock import FakeClock
 from taskq.testing.in_memory import InMemoryBackend
@@ -78,7 +79,7 @@ class TestTagValidation:
             "env:us-east:1",
         ]
         for tag in valid_tags:
-            assert _TAG_RE.match(tag), f"tag {tag!r} should be valid"
+            assert TAG_RE.match(tag), f"tag {tag!r} should be valid"
 
     def test_invalid_tags_fail_regex(self) -> None:
         """Invalid tags are rejected by the regex."""
@@ -100,28 +101,28 @@ class TestTagValidation:
             ":",
         ]
         for tag in invalid_tags:
-            assert not _TAG_RE.match(tag), f"tag {tag!r} should be invalid"
+            assert not TAG_RE.match(tag), f"tag {tag!r} should be invalid"
 
     def test_tag_at_max_length_is_accepted(self) -> None:
         """The 255-character bound is inclusive."""
         tag = "a" * 255
-        assert _validate_and_dedup_tags([tag]) == (tag,)
+        assert validate_and_dedup_tags([tag]) == (tag,)
 
     def test_tag_exceeds_max_length_raises(self) -> None:
         """Tags over 255 chars raise ValueError."""
         long_tag = "a" * 256
         with pytest.raises(ValueError, match="exceeds 255 characters"):
-            _validate_and_dedup_tags([long_tag])
+            validate_and_dedup_tags([long_tag])
 
     def test_empty_tag_raises(self) -> None:
         """Empty string tags raise ValueError."""
         with pytest.raises(ValueError, match="tag must not be empty"):
-            _validate_and_dedup_tags([""])
+            validate_and_dedup_tags([""])
 
     def test_invalid_tag_raises(self) -> None:
         """Tags failing regex raise ValueError."""
         with pytest.raises(ValueError, match="invalid tag"):
-            _validate_and_dedup_tags(["-bad"])
+            validate_and_dedup_tags(["-bad"])
 
     def test_short_tags_are_valid(self) -> None:
         """One- and two-character tags round-trip unchanged.
@@ -129,29 +130,29 @@ class TestTagValidation:
         Two-character tags (``ci``, ``qa``, ``v1``) are among the most
         common tagging conventions and the column is an unbounded ``text[]``.
         """
-        assert _validate_and_dedup_tags(["ci", "qa", "v1", "a"]) == ("ci", "qa", "v1", "a")
+        assert validate_and_dedup_tags(["ci", "qa", "v1", "a"]) == ("ci", "qa", "v1", "a")
 
     def test_hyphen_only_tag_rejected(self) -> None:
         """A bare hyphen has no word character, so it is still rejected."""
         with pytest.raises(ValueError, match="invalid tag"):
-            _validate_and_dedup_tags(["-"])
+            validate_and_dedup_tags(["-"])
 
     def test_duplicate_tags_deduplicated(self) -> None:
         """Duplicate tags are silently deduplicated, preserving first-occurrence order."""
-        result = _validate_and_dedup_tags(["alpha", "beta", "alpha", "gamma", "beta"])
+        result = validate_and_dedup_tags(["alpha", "beta", "alpha", "gamma", "beta"])
         assert result == ("alpha", "beta", "gamma")
 
     def test_none_returns_empty_tuple(self) -> None:
         """None input returns empty tuple."""
-        assert _validate_and_dedup_tags(None) == ()
+        assert validate_and_dedup_tags(None) == ()
 
     def test_empty_list_returns_empty_tuple(self) -> None:
         """Empty list returns empty tuple."""
-        assert _validate_and_dedup_tags([]) == ()
+        assert validate_and_dedup_tags([]) == ()
 
     def test_tag_starts_with_underscore_valid(self) -> None:
         """Tags starting with underscore are valid (underscore IS a word char)."""
-        result = _validate_and_dedup_tags(["_internal"])
+        result = validate_and_dedup_tags(["_internal"])
         assert result == ("_internal",)
 
     @pytest.mark.parametrize(
@@ -161,11 +162,11 @@ class TestTagValidation:
     def test_colon_edge_cases_rejected(self, tag: str) -> None:
         """Colons are interior-only: a tag may not begin or end with one."""
         with pytest.raises(ValueError, match="invalid tag"):
-            _validate_and_dedup_tags([tag])
+            validate_and_dedup_tags([tag])
 
     def test_interior_colon_tags_round_trip(self) -> None:
         """Namespaced tags with interior colons validate and dedup unchanged."""
-        result = _validate_and_dedup_tags(["tenant:acme", "run:nightly", "env:us-east:1"])
+        result = validate_and_dedup_tags(["tenant:acme", "run:nightly", "env:us-east:1"])
         assert result == ("tenant:acme", "run:nightly", "env:us-east:1")
 
 

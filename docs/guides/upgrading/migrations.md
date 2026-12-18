@@ -1325,10 +1325,11 @@ application's concern and is deliberately not duplicated in SQL. A malformed
 array is refused by the database rather than surfacing later in application code
 as a nested list or a null element.
 
-Rolling deploy: apply `pre` before rolling. The previous release never names
-either column, and both are nullable, so its writes land as `NULL` exactly like a
-pre-migration row and a mixed fleet keeps working. The release that ships this
-file reads and writes both columns.
+Rolling deploy: apply `pre` before rolling. The previous release omits both
+columns from its `INSERT` and `ON CONFLICT DO UPDATE` statements: newly
+inserted rows land as `NULL` (unsynced) like pre-migration rows, while updates
+preserve existing values already written by upgraded workers, so a mixed fleet
+keeps working. The release that ships this file reads and writes both columns.
 
 Verify the columns:
 

@@ -152,13 +152,20 @@ def test_diff_exits_zero_on_actor_defaults_only_drift(
     result = runner.invoke(app, ["actor-config", "diff", "--actors", _REGISTRY_PATH])
 
     out = plain_cli_output(result.output)
-    # The drift must be visibly reported, and the effective value must follow
-    # the configured mode - exit 0 is only meaningful if the command really
-    # compared the row under the mode production enqueues with.
+    # The drift must be visibly reported with both client and fire effective
+    # scopes, and the mode header must match TASKQ_ACTOR_DEFAULTS.
+    assert (
+        f"actor_defaults={mode} (from TASKQ_ACTOR_DEFAULTS; client enqueues only; "
+        "server-side fires always prefer non-NULL stored)"
+    ) in out
     assert "stored=3" in out
     assert "stored=('billing',)" in out
-    expected_effective = "effective=3 (stored)" if mode == "stored" else "effective=0 (literal)"
-    assert expected_effective in out
+    expected_client = "client=3 (stored)" if mode == "stored" else "client=0 (literal)"
+    assert f"{expected_client} fire=3 (stored)" in out
+    expected_tags_client = (
+        "client=('billing',) (stored)" if mode == "stored" else "client=() (literal)"
+    )
+    assert f"{expected_tags_client} fire=('billing',) (stored)" in out
     assert "MISMATCH" not in out
     assert result.exit_code == 0
 

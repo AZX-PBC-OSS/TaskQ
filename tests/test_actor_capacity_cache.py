@@ -266,6 +266,26 @@ async def test_stored_mode_fails_fast_on_backend_without_get_actor_snapshots() -
     with pytest.raises(TypeError, match="get_actor_snapshots"):
         peek_cache.peek_actor_defaults("any_actor", literal_priority=0, literal_tags=())
 
+    batch_calls = 0
+
+    class _CountingLegacyBackend:
+        async def get_actor_max_pending(self) -> dict[str, int | None]:
+            nonlocal batch_calls
+            batch_calls += 1
+            return {}
+
+    class _Spec:
+        name = "any_actor"
+        queue = "default"
+        max_pending: int | None = None
+
+    batch_cache = ActorCapacityCache(
+        cast("Backend", _CountingLegacyBackend()), actor_defaults="stored"
+    )
+    with pytest.raises(TypeError, match="get_actor_snapshots"):
+        await batch_cache.resolve_batch_max_pending([_Spec()], effective={"any_actor": 5})
+    assert batch_calls == 0
+
 
 async def test_literal_mode_falls_back_to_legacy_v3_reads() -> None:
     """A capability-less v3 double under literal mode keeps working through
@@ -1063,6 +1083,29 @@ async def test_malformed_snapshot_fields_fail_open_without_caching(
     assert cache.peek_actor_defaults(
         "malformed_actor", literal_priority=11, literal_tags=("literal",)
     ) == (11, ("literal",))
+
+
+async def test_validated_actor_snapshots_caches_deduplicated_tags() -> None:
+    """When a custom backend returns duplicate tags in ``ActorSnapshot.actor_tags``,
+    the cache stores the deduplicated tuple in first-occurrence order."""
+    backend = _make_backend()
+
+    async def duplicate_tags() -> dict[str, ActorSnapshot]:
+        return {
+            "dup_actor": ActorSnapshot(
+                queue="default",
+                default_priority=3,
+                actor_tags=("billing", "urgent", "billing", "eu", "urgent"),
+            )
+        }
+
+    object.__setattr__(backend, "get_actor_snapshots", duplicate_tags)
+    cache = ActorCapacityCache(backend, actor_defaults="stored")
+
+    await cache.effective_max_pending("dup_actor", None)
+    assert cache.peek_actor_defaults(
+        "dup_actor", literal_priority=0, literal_tags=("literal",)
+    ) == (3, ("billing", "urgent", "eu"))
 
 
 async def test_cancelling_refresh_propagates_and_leaves_no_snapshot() -> None:

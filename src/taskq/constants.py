@@ -12,8 +12,6 @@ from datetime import timedelta
 from typing import Final
 from uuid import UUID
 
-from taskq._tags import MAX_TAG_LENGTH
-
 __all__ = [
     "ADMIN_SNOOZE_MAX_SECONDS",
     "BIGINT_MAX",
@@ -1100,14 +1098,6 @@ def check_max_attempts_domain(value: int, *, what: str = "max_attempts") -> None
             f"defensive headroom (<= {MAX_ENQUEUABLE_MAX_ATTEMPTS}), got {value}"
         )
 
-
-_MAX_TAG_LENGTH: Final[int] = MAX_TAG_LENGTH
-"""Longest tag accepted at the enqueue boundary, in characters.
-
-Re-exported from :mod:`taskq._tags` under the historical private name because
-the admin package's tag filter reads the same bound from here without
-importing the client module (and the worker it builds).
-"""
 
 BTREE_MAX_ITEM_BYTES: Final[int] = 2704
 """Postgres btree v4 maximum index-entry size, in bytes.

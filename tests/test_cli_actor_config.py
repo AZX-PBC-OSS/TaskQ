@@ -325,24 +325,30 @@ def test_diff_reports_the_declaration_as_effective_under_literal_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Stored ``0`` / ``()`` against declared ``5`` / two tags: ``literal`` mode
-    (the default) applies the declaration, so the stored values are reported
-    as drift from the row but not as the enforced default."""
+    (the default) applies the declaration for client enqueues while server-side
+    fires still prefer the non-NULL stored values."""
     _patch_db(monkeypatch, list_result=[_DEFAULTS_ROW])
 
     result = runner.invoke(app, ["actor-config", "diff", "--actors", _DEFAULTS_REGISTRY_PATH])
 
     out = plain_cli_output(result.output)
     assert result.exit_code == 0, f"stderr: {result.stderr}\n{out}"
-    assert "default_priority literal=5 stored=0 effective=5 (literal)" in out
-    assert "literal=('billing', 'critical') stored=() effective=('billing', 'critical')" in out
+    assert (
+        "actor_defaults=literal (from TASKQ_ACTOR_DEFAULTS; client enqueues only; "
+        "server-side fires always prefer non-NULL stored)"
+    ) in out
+    assert "default_priority literal=5 stored=0 client=5 (literal) fire=0 (stored)" in out
+    assert (
+        "literal=('billing', 'critical') stored=() "
+        "client=('billing', 'critical') (literal) fire=() (stored)"
+    ) in out
 
 
 def test_diff_reports_the_stored_defaults_as_effective_under_stored_mode(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """``TASKQ_ACTOR_DEFAULTS=stored`` makes the stored ``0`` / ``()`` the
-    enforced default, so the diff must say so: an operator debugging a priority
-    or tag that took effect needs the source, not just the literal."""
+    effective default for both client enqueues and server-side fires."""
     monkeypatch.setenv("TASKQ_ACTOR_DEFAULTS", "stored")
     _patch_db(monkeypatch, list_result=[_DEFAULTS_ROW])
 
@@ -350,15 +356,20 @@ def test_diff_reports_the_stored_defaults_as_effective_under_stored_mode(
 
     out = plain_cli_output(result.output)
     assert result.exit_code == 0, f"stderr: {result.stderr}\n{out}"
-    assert "default_priority literal=5 stored=0 effective=0 (stored)" in out
-    assert "literal=('billing', 'critical') stored=() effective=() (stored)" in out
+    assert (
+        "actor_defaults=stored (from TASKQ_ACTOR_DEFAULTS; client enqueues only; "
+        "server-side fires always prefer non-NULL stored)"
+    ) in out
+    assert "default_priority literal=5 stored=0 client=0 (stored) fire=0 (stored)" in out
+    assert "literal=('billing', 'critical') stored=() client=() (stored) fire=() (stored)" in out
 
 
 def test_diff_falls_back_to_the_declaration_for_an_unsynced_row(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A row synced before the actor-default columns existed reads SQL ``NULL``:
-    under ``stored`` mode enqueue paths still apply the declaration."""
+    under ``stored`` mode both client enqueues and server-side fires fall back
+    to the declaration."""
     monkeypatch.setenv("TASKQ_ACTOR_DEFAULTS", "stored")
     unsynced_row = replace(_DEFAULTS_ROW, default_priority=None, actor_tags=None)
     _patch_db(monkeypatch, list_result=[unsynced_row])
@@ -367,8 +378,11 @@ def test_diff_falls_back_to_the_declaration_for_an_unsynced_row(
 
     out = plain_cli_output(result.output)
     assert result.exit_code == 0, f"stderr: {result.stderr}\n{out}"
-    assert "stored=<unsynced> effective=5 (literal)" in out
-    assert "stored=<unsynced> effective=('billing', 'critical') (literal)" in out
+    assert "stored=<unsynced> client=5 (literal) fire=5 (literal)" in out
+    assert (
+        "stored=<unsynced> client=('billing', 'critical') (literal) "
+        "fire=('billing', 'critical') (literal)"
+    ) in out
 
 
 def test_diff_shows_literal_stored_and_effective(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -476,11 +490,13 @@ def test_diff_marks_actor_without_stored_row(monkeypatch: pytest.MonkeyPatch, mo
     assert "DOES NOT DISPATCH" in plain_cli_output(result.output)
     assert "max_concurrent literal=4 effective=0 (no stored row" in plain_cli_output(result.output)
     assert "max_pending literal=100 effective=100 (literal)" in plain_cli_output(result.output)
-    # No row is unsynced too: both columns resolve to the declaration in
-    # either mode, and the report still carries all three values.
+    # No row is unsynced too: both columns resolve to the declaration for both
+    # client enqueues and server-side fires in either mode.
     output = plain_cli_output(result.output)
-    assert "default_priority literal=0 stored=<unsynced> effective=0 (literal)" in output
-    assert "actor_tags literal=() stored=<unsynced> effective=() (literal)" in output
+    assert (
+        "default_priority literal=0 stored=<unsynced> client=0 (literal) fire=0 (literal)" in output
+    )
+    assert "actor_tags literal=() stored=<unsynced> client=() (literal) fire=() (literal)" in output
 
 
 def test_diff_marks_leftover_row_not_in_registry(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -831,11 +847,16 @@ async def test_actor_config_commands_read_the_worker_synced_rows_pg(
         ["actor-config", "diff", "--actors", _LIFECYCLE_REGISTRY_PATH],
     )
     assert code == 0, diffed
-    assert "default_priority literal=3 stored=9 effective=9 (stored)" in diffed
     assert (
-        "actor_tags literal=('billing',) stored=('stale',) effective=('stale',) (stored)" in diffed
-    )
-    assert "default_priority literal=0 stored=0 effective=0 (stored)" in diffed, (
+        "actor_defaults=stored (from TASKQ_ACTOR_DEFAULTS; client enqueues only; "
+        "server-side fires always prefer non-NULL stored)"
+    ) in diffed
+    assert "default_priority literal=3 stored=9 client=9 (stored) fire=9 (stored)" in diffed
+    assert (
+        "actor_tags literal=('billing',) stored=('stale',) "
+        "client=('stale',) (stored) fire=('stale',) (stored)"
+    ) in diffed
+    assert "default_priority literal=0 stored=0 client=0 (stored) fire=0 (stored)" in diffed, (
         "an authoritative zero is the effective default under stored mode"
     )
-    assert "actor_tags literal=() stored=() effective=() (stored)" in diffed
+    assert "actor_tags literal=() stored=() client=() (stored) fire=() (stored)" in diffed

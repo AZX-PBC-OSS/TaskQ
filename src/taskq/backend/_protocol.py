@@ -807,7 +807,7 @@ _QUEUE_NAME_REST: Final = "[A-Za-z0-9_.-]"
 #: opaque ``ProgramLimitExceededError`` ("index row size ... exceeds btree
 #: version 4 maximum"), a storage-engine verdict surfaced to
 #: ``jobs.enqueue`` with no validation story. 255 characters (the tag
-#: bound's precedent, ``_MAX_TAG_LENGTH``) bounds the worst case at 4
+#: bound's precedent, ``MAX_TAG_LENGTH``) bounds the worst case at 4
 #: bytes/char to 1020 bytes, so even the composite index's (actor, queue,
 #: priority, scheduled_at, id) item fits the limit with room for the actor
 #: name's own bound (255) and the fixed-width tail columns.

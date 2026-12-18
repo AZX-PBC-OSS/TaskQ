@@ -15,10 +15,11 @@ already costs one query when a limit is in play).
 whole-table read (``SELECT actor, queue, max_pending, default_priority,
 actor_tags FROM actor_config``, one row per actor) is cached in-process and
 reused for up to ``ttl`` seconds when the backend implements
-``get_actor_snapshots``. A capability-less protocol v3 double falls back to
-``get_actor_max_pending`` plus the optional ``get_actor_queues`` under
-``actor_defaults="literal"``; under ``actor_defaults="stored"`` it fails fast
-with ``TypeError`` at first use because stored actor defaults cannot be read.
+``get_actor_snapshots``. A custom backend that does not implement
+``get_actor_snapshots`` falls back to ``get_actor_max_pending`` plus the
+optional ``get_actor_queues`` under ``actor_defaults="literal"``; under
+``actor_defaults="stored"`` enqueue paths fail fast with ``TypeError`` at
+first use because stored actor defaults cannot be read.
 Consequences, all by design:
 
 * **Bounded staleness.** An operator change via
@@ -83,6 +84,7 @@ import asyncio
 import math
 import time
 from collections.abc import Coroutine, Iterable, Sequence
+from dataclasses import replace
 from typing import Any, Protocol, cast
 
 import structlog
@@ -224,9 +226,11 @@ def _validated_actor_snapshots(value: object) -> dict[str, ActorSnapshot]:
                 default_priority, what=f"get_actor_snapshots default_priority for {actor!r}"
             )
         if actor_tags is not None:
-            validate_and_dedup_tags(
+            normalized_tags = validate_and_dedup_tags(
                 actor_tags, what=f"get_actor_snapshots actor_tags for {actor!r}"
             )
+            if normalized_tags != actor_tags:
+                snapshot = replace(snapshot, actor_tags=normalized_tags)
         snapshots[actor] = snapshot
     return snapshots
 
@@ -327,7 +331,6 @@ class ActorCapacityCache:
         return self._refreshed_at is None or (time.monotonic() - self._refreshed_at) >= self._ttl
 
     async def _refresh(self) -> None:
-        self._ensure_backend_checked()
         if not self._stale():
             return
         async with self._lock:
@@ -569,18 +572,18 @@ class ActorCapacityCache:
         )
 
     async def refresh(self) -> None:
-        """Refresh the snapshot if stale; backend read failures fail open.
+        """Refresh the snapshot if stale; never raises.
 
         The read-side entry point (the backpressure read warms the
         snapshot through this before peeking): the same single-flight,
-        TTL-bounded, fail-open refresh every enqueue pays — at most one
-        small whole-table read per ``ttl`` per process, a failed or
-        timed-out read keeps the last good snapshot (or none) and logs
-        its warning at the 1/ttl rate. The queue-assignment snapshot rides
-        the folded read, or the optional legacy ``get_actor_queues`` read on
-        a capability-less v3 double. Contract drift (a missing required
-        backend method) still raises :class:`TypeError` from the first-use
-        capability check.
+        TTL-bounded, fail-open refresh every enqueue pays. At most one
+        small whole-table read runs per ``ttl`` per process; a failed,
+        timed-out, or unsupported read keeps the last good snapshot (or
+        none) and logs its warning at the 1/ttl rate so advisory
+        backpressure checks never raise on missing backend methods. The
+        queue-assignment snapshot rides the folded read, or the optional
+        legacy ``get_actor_queues`` read when ``get_actor_snapshots`` is
+        absent.
         """
         await self._refresh()
 
@@ -726,19 +729,9 @@ class ActorCapacityCache:
         over every declared literal because :meth:`_resolve` returns the stored
         value regardless of the ref's literal.
         """
-        resolved = effective if effective is not None else {}
-        warned_pairs: set[tuple[str, str]] = set()
-        for ref in refs:
-            if ref.name not in resolved:
-                resolved[ref.name] = await self.effective_max_pending(ref.name, ref.max_pending)
-            else:
-                candidate = self.peek_max_pending(ref.name, ref.max_pending)
-                resolved[ref.name] = tighten_max_pending(resolved[ref.name], candidate)
-            pair = (ref.name, ref.queue)
-            if pair not in warned_pairs:
-                warned_pairs.add(pair)
-                self.maybe_warn_unserved_queue(ref.queue, actor=ref.name)
-        return resolved
+        self._ensure_backend_checked()
+        await self._refresh()
+        return self.resolve_batch_max_pending_sync(refs, effective=effective)
 
     def resolve_batch_max_pending_sync(
         self,
@@ -751,6 +744,7 @@ class ActorCapacityCache:
         Used by the atomic streaming generator, which runs mid-transaction
         after the caller has already warmed the snapshot.
         """
+        self._ensure_backend_checked()
         resolved = effective if effective is not None else {}
         warned_pairs: set[tuple[str, str]] = set()
         for ref in refs:

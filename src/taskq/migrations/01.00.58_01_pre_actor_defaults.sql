@@ -38,9 +38,10 @@
 -- constraint already exists (a schema whose DDL landed without a ledger row).
 --
 -- ROLLING DEPLOY: pre-phase is safe for both code generations. The previous
--- release never names either column, and both are nullable, so its writes land
--- as NULL (unsynced) exactly like a pre-migration row; the new code requires the
--- columns, which is why they ship before the code rollout.
+-- release's INSERT omits both columns so newly inserted rows land as NULL
+-- (unsynced) like pre-migration rows, and its ON CONFLICT DO UPDATE omits both
+-- columns so existing values written by upgraded workers are preserved. The new
+-- code requires the columns, which is why they ship before the code rollout.
 --
 -- Revert DDL:
 --   ALTER TABLE "{schema}".actor_config
