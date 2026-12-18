@@ -644,6 +644,9 @@ ignore = [
 # $N parameter binding. SIM117: the nested acquire/transaction shape is
 # the same idiomatic tick pattern as test_cron_integration.py.
 "tests/test_actor_config_retry_contract_pg.py" = ["S608", "SIM117"]
+# Same rationale - schema name comes from the module_pg_schema fixture;
+# all user-supplied values use $N parameter binding.
+"tests/test_enqueue_sql_contract.py" = ["S608"]
 # Same rationale — schema name validated against _IDENT_RE; all
 # user-supplied values use $N parameter binding.
 "tests/test_web_admin_integration.py" = ["S608"]
