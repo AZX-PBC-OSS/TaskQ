@@ -242,12 +242,15 @@ For AWS IAM RDS with 15-minute tokens, rotate every 12 minutes:
 TASKQ_RELOAD_INTERVAL=720 taskq worker --actors myapp.actors:registry
 ```
 
-Caller-owned resources passed as `pool=`, `redis_client=`, or `notify_conn=`
-are never swapped. Only factory-backed resources rotate.
+Caller-owned resources passed as `pool=`, `redis_client=`, `notify_conn=`, or
+`leader_conn=` are never swapped. Only factory-backed resources rotate.
 
-`leader_conn` rotates indirectly: closing it triggers the leader watchdog's
-reopen and re-acquire path, which also rebuilds the leader's monitor and cron
-connections within one heartbeat tick.
+A running leader rotates `leader_conn` together with its dedicated monitor and
+cron connections in place on fresh credentials. Leadership is the fenced
+`maintenance_leader` lease row, so the rotation keeps the role, its lease and
+its leader-sampled metrics intact instead of forcing a demotion and re-election;
+the retired connections drain after their in-flight statements finish, and the
+courtesy advisory lock moves to the replacement `leader_conn`.
 
 Programmatic reload:
 

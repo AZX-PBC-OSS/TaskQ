@@ -10,6 +10,7 @@ intervals (10.0 s) would make each test wait ~12 s.
 
 import asyncio
 import logging
+from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any
@@ -2004,3 +2005,280 @@ async def test_won_but_unassumable_leader_hands_the_lease_to_a_peer(
     finally:
         await stack_b.aclose()
         await stack_a.aclose()
+
+
+# ── In-place leader connection rotation on credential reload ────────────
+
+
+async def _leader_pids(deps: WorkerDeps, leader: MaintenanceLeader) -> tuple[int, int, int]:
+    assert deps.leader_conn is not None
+    assert leader._leader_monitor_conn is not None  # pyright: ignore[reportPrivateUsage]
+    assert leader._cron_conn is not None  # pyright: ignore[reportPrivateUsage]
+    # Reading the driver-cached PID does not issue a query on these single-user
+    # connections, whose loops may have a statement in flight at any instant.
+    return (
+        deps.leader_conn.get_server_pid(),
+        leader._leader_monitor_conn.get_server_pid(),  # pyright: ignore[reportPrivateUsage]
+        leader._cron_conn.get_server_pid(),  # pyright: ignore[reportPrivateUsage]
+    )
+
+
+async def _wait_for_async(
+    condition: Callable[[], Awaitable[bool]],
+    *,
+    description: str,
+    timeout: float = 8.0,  # noqa: ASYNC109  # Why: a per-call poll bound mirrors taskq.testing.assertions.wait_for_condition.
+) -> None:
+    deadline = asyncio.get_running_loop().time() + timeout
+    while not await condition():
+        if asyncio.get_running_loop().time() >= deadline:
+            pytest.fail(f"timed out waiting for {description}")
+        await asyncio.sleep(0.05)
+
+
+async def _pids_absent(deps: WorkerDeps, pids: tuple[int, ...]) -> bool:
+    async with deps.dispatcher_pool.acquire() as conn:
+        count = await conn.fetchval(
+            "SELECT count(*) FROM pg_stat_activity WHERE pid = ANY($1::int[])", list(pids)
+        )
+    return int(count) == 0
+
+
+async def _session_count(deps: WorkerDeps) -> int:
+    async with deps.dispatcher_pool.acquire() as conn:
+        return int(
+            await conn.fetchval(
+                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+            )
+        )
+
+
+async def _metric_values(reader: object, name: str) -> list[float]:
+    from opentelemetry.sdk.metrics.export import NumberDataPoint
+
+    from taskq.testing.otel import collect_metrics
+
+    for metric in collect_metrics(reader):  # type: ignore[arg-type]  # Why: InMemoryMetricReader from setup_meter is the object passed in.
+        if metric.name == name:
+            return [
+                float(point.value)
+                for point in metric.data.data_points
+                if isinstance(point, NumberDataPoint)
+            ]
+    return []
+
+
+@pytest.mark.asyncio
+async def test_leader_reload_rotates_all_leader_connections_in_place(
+    pg_dsn: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import taskq.obs as obs_mod
+    import taskq.worker.leader as leader_mod
+    from taskq.testing.otel import setup_meter
+    from taskq.worker.deps import reload_credentials
+
+    schema, stack, deps, backend, worker_id = await _open_single(
+        pg_dsn, f"test_leader_reload_{new_base62()}"
+    )
+    try:
+        monkeypatch.setattr(leader_mod, "_WATCHDOG_INTERVAL_SECS", 0.1)
+        cron_succeeded = asyncio.Event()
+        real_record = leader_mod.record_sweep_success
+
+        def _record(loop_name: str) -> None:
+            real_record(loop_name)
+            if loop_name == "cron":
+                cron_succeeded.set()
+
+        monkeypatch.setattr(leader_mod, "record_sweep_success", _record)
+        reader = setup_meter(
+            monkeypatch,
+            extra_instruments=(
+                "taskq.queue.depth",
+                "taskq.maintenance_leader.lease_expires_in_seconds",
+            ),
+        )
+        obs_mod.update_queue_depth_cache({"default": 5})
+        leader = MaintenanceLeader(deps, worker_id, backend, clock=SystemClock())
+        shutdown = asyncio.Event()
+        task = asyncio.create_task(leader.run(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: deps.is_leader.is_set() and deps.leader_conn is not None,
+                description="leader elected",
+                timeout=5 * _HEARTBEAT_INTERVAL + 3,
+            )
+            assert deps.leader_term is not None
+            elected = deps.leader_term.elected_at
+            demotion_count = deps.is_leader.demotion_count
+            baseline_sessions = await _session_count(deps)
+
+            async def _sessions_at_baseline() -> bool:
+                return await _session_count(deps) == baseline_sessions
+
+            _drain_stale_parent_fork_stamp()
+            _route_logs_to_stdlib()
+            with caplog.at_level(logging.DEBUG):
+                for _rotation in range(2):
+                    previous = await _leader_pids(deps, leader)
+                    reloaded, failed = await reload_credentials(deps, drain_timeout=2.0)
+                    assert failed == []
+                    assert {"leader_conn", "leader_monitor_conn", "cron_conn"} <= set(reloaded)
+                    current = await _leader_pids(deps, leader)
+                    assert all(
+                        before != after for before, after in zip(previous, current, strict=True)
+                    )
+                    assert deps.is_leader.is_set()
+                    assert deps.is_leader.demotion_count == demotion_count
+                    assert deps.leader_term is not None
+                    assert deps.leader_term.elected_at == elected
+                    await _wait_for_async(
+                        lambda previous=previous: _pids_absent(deps, previous),
+                        description="old leader sessions closed",
+                    )
+                    await _wait_for_async(
+                        _sessions_at_baseline,
+                        description="session count returns to baseline",
+                    )
+                    probe = await asyncpg.connect(pg_dsn)
+                    try:
+                        lock_name = schema_lock_name("maintenance_leader", schema)
+                        assert (
+                            await probe.fetchval(
+                                "SELECT pg_try_advisory_lock(hashtextextended($1, 0))", lock_name
+                            )
+                            is False
+                        )
+                    finally:
+                        await probe.close()
+                    cron_succeeded.clear()
+                    await wait_for_condition(
+                        lambda: cron_succeeded.is_set(),
+                        description="cron tick succeeded after rotation",
+                        timeout=3.0,
+                    )
+                    assert deps.leader_term is not None
+                    trusted_before = deps.leader_term.trusted_until
+                    await wait_for_condition(
+                        lambda trusted_before=trusted_before: (
+                            deps.leader_term is not None
+                            and deps.leader_term.trusted_until > trusted_before
+                        ),
+                        description="leader renewed on the rotated connection",
+                        timeout=2.0,
+                    )
+                assert await _metric_values(reader, "taskq.queue.depth") == [5.0]
+                assert _events(caplog, "leader-conn-died") == []
+                assert _events(caplog, "leadership-lost") == []
+                assert _events(caplog, "cron-conn-lost") == []
+                assert _events(caplog, "leader-lease-renew-failed") == []
+        finally:
+            shutdown.set()
+            try:
+                await asyncio.wait_for(task, timeout=5.0)
+            except asyncio.CancelledError:
+                pass
+            except BaseException:
+                task.cancel()
+                with suppress(BaseException):
+                    await task
+                raise
+    finally:
+        obs_mod.update_queue_depth_cache({})
+        await stack.aclose()
+
+
+@pytest.mark.asyncio
+async def test_leader_reload_partial_cron_failure_recovers_on_next_reload(
+    pg_dsn: str,
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import taskq.worker.leader as leader_mod
+    from taskq.worker.deps import reload_credentials
+
+    _schema, stack, deps, backend, worker_id = await _open_single(
+        pg_dsn, f"test_leader_reload_partial_{new_base62()}"
+    )
+    try:
+        monkeypatch.setattr(leader_mod, "_WATCHDOG_INTERVAL_SECS", 0.1)
+        leader = MaintenanceLeader(deps, worker_id, backend, clock=SystemClock())
+        shutdown = asyncio.Event()
+        task = asyncio.create_task(leader.run(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: deps.is_leader.is_set() and deps.leader_conn is not None,
+                description="leader elected",
+                timeout=5 * _HEARTBEAT_INTERVAL + 3,
+            )
+            assert deps.leader_term is not None
+            elected = deps.leader_term.elected_at
+            demotion_count = deps.is_leader.demotion_count
+            old_pids = await _leader_pids(deps, leader)
+            old_cron_conn = leader._cron_conn  # pyright: ignore[reportPrivateUsage]
+            real_factory = deps.leader_conn_factory
+            assert real_factory is not None
+            calls = 0
+
+            async def flaky_factory() -> asyncpg.Connection:
+                nonlocal calls
+                calls += 1
+                if calls == 3:
+                    raise RuntimeError("cron credential unavailable")
+                return await real_factory()
+
+            deps.leader_conn_factory = flaky_factory
+            _drain_stale_parent_fork_stamp()
+            _route_logs_to_stdlib()
+            with caplog.at_level(logging.DEBUG):
+                reloaded, failed = await reload_credentials(deps, drain_timeout=2.0)
+                assert "cron_conn" in failed
+                assert {"leader_conn", "leader_monitor_conn"} <= set(reloaded)
+                assert deps.is_leader.is_set()
+                assert deps.is_leader.demotion_count == demotion_count
+                assert deps.leader_term is not None and deps.leader_term.elected_at == elected
+                assert leader._cron_conn is old_cron_conn  # pyright: ignore[reportPrivateUsage]
+                assert not old_cron_conn.is_closed()  # type: ignore[union-attr]  # Why: the unchanged real cron conn is an asyncpg.Connection.
+                partial_pids = await _leader_pids(deps, leader)
+                assert partial_pids[0] != old_pids[0]
+                assert partial_pids[1] != old_pids[1]
+                assert partial_pids[2] == old_pids[2]
+                await _wait_for_async(
+                    lambda: _pids_absent(deps, (old_pids[0], old_pids[1])),
+                    description="rotated leader sessions closed",
+                )
+                assert await _pids_absent(deps, (old_pids[2],)) is False
+                failures = _structured_events(caplog, "credential-reload-resource-failed")
+                assert any(e.get("resource") == "cron_conn" for e in failures)
+
+                reloaded_again, failed_again = await reload_credentials(deps, drain_timeout=2.0)
+                assert failed_again == []
+                assert {"leader_conn", "leader_monitor_conn", "cron_conn"} <= set(reloaded_again)
+                recovered_pids = await _leader_pids(deps, leader)
+                assert recovered_pids[2] != old_pids[2]
+                assert deps.is_leader.is_set()
+                assert deps.is_leader.demotion_count == demotion_count
+                assert deps.leader_term is not None and deps.leader_term.elected_at == elected
+                await _wait_for_async(
+                    lambda: _pids_absent(deps, old_pids),
+                    description="old leader sessions closed after recovery",
+                )
+                assert _events(caplog, "leader-conn-died") == []
+                assert _events(caplog, "leadership-lost") == []
+                assert _events(caplog, "cron-conn-lost") == []
+                assert _events(caplog, "leader-lease-renew-failed") == []
+        finally:
+            shutdown.set()
+            try:
+                await asyncio.wait_for(task, timeout=5.0)
+            except asyncio.CancelledError:
+                pass
+            except BaseException:
+                task.cancel()
+                with suppress(BaseException):
+                    await task
+                raise
+    finally:
+        await stack.aclose()

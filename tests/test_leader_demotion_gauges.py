@@ -1161,3 +1161,121 @@ async def test_partition_sampler_multi_batch_final_checkout_demotion_fence(
     )
     actual = [[point.value for point in _points(reader, name)] for name in names]
     assert actual == expected_values
+
+
+class _RotationConn:
+    def __init__(self, *, lock_result: bool = True) -> None:
+        self.lock_result = lock_result
+        self.closed = False
+        self.terminated = False
+        self.closed_event = asyncio.Event()
+        self.fetchval_calls: list[tuple[str, tuple[object, ...]]] = []
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        self.fetchval_calls.append((sql, args))
+        if "pg_try_advisory_lock" in sql:
+            return self.lock_result
+        return 1
+
+    def get_server_version(self) -> object:
+        import asyncpg
+
+        return asyncpg.types.ServerVersion(18, 0, 6, "final", 0)
+
+    async def close(self) -> None:
+        self.closed = True
+        self.closed_event.set()
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self.closed = True
+        self.closed_event.set()
+
+    def is_closed(self) -> bool:
+        return self.closed
+
+
+async def test_in_place_reload_preserves_leader_sampled_gauges_and_leadership(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Rotating the leader connections must not demote or clear leader gauges."""
+    reader = _isolated_leader_gauges(monkeypatch)
+    obs_mod.update_queue_depth_cache({"default": 7})
+    obs_mod.update_queue_live_workers_cache({"default": 2})
+    obs_mod.update_queue_utilization_cache({"default": 3.5})
+    obs_mod.update_queue_paused_cache({"default": 1})
+    obs_mod.update_queue_paused_age_cache({"default": 45.0})
+    obs_mod.update_reservation_slots_cache({"bucket_a": 3})
+    obs_mod.update_dead_letter_cache(4, 90.0)
+    obs_mod.record_leader_lease_expires_in_seconds("w1", 30.0)
+    obs_mod.update_disabled_schedules_count(3)
+    obs_mod.update_wf_progress_cache({("demo_wf", "blocked"): 1})
+
+    old_leader = _RotationConn()
+    old_monitor = _RotationConn()
+    old_cron = _RotationConn()
+    replacements = [_RotationConn(), _RotationConn(), _RotationConn()]
+    index = 0
+
+    async def factory() -> object:
+        nonlocal index
+        conn = replacements[index]
+        index += 1
+        return conn
+
+    is_leader = LeaderFlag()
+    is_leader.set()
+    leader = _leader_with_factory(is_leader, old_leader, factory)
+    leader._leader_monitor_conn = old_monitor  # type: ignore[assignment]  # Why: test double for the leader-owned monitor connection.
+    leader._cron_conn = old_cron  # type: ignore[assignment]  # Why: test double for the leader-owned cron connection.
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    leader._deps.leader_reload_fn = hook  # pyright: ignore[reportPrivateUsage]
+
+    reloaded, failed = await hook(drain_timeout=0.5, factory_timeout=0.5)
+
+    assert reloaded == ["leader_conn", "leader_monitor_conn", "cron_conn"]
+    assert failed == []
+    assert is_leader.is_set()
+    assert is_leader.demotion_count == 0
+    assert leader._deps.leader_conn is replacements[0]  # pyright: ignore[reportPrivateUsage]
+    assert [p.value for p in _points(reader, "taskq.queue.depth")] == [7]
+    assert [p.value for p in _points(reader, "taskq.queue.live_workers")] == [2]
+    assert [p.value for p in _points(reader, "taskq.queue.utilization")] == [3.5]
+    assert [p.value for p in _points(reader, "taskq.queue.paused")] == [1]
+    assert [p.value for p in _points(reader, "taskq.queue.paused_age_seconds")] == [45.0]
+    assert [p.value for p in _points(reader, "taskq.reservation.slots_used")] == [3]
+    assert [p.value for p in _points(reader, "taskq.jobs.dead_letter_depth")] == [4]
+    assert [
+        p.value for p in _points(reader, "taskq.maintenance_leader.lease_expires_in_seconds")
+    ] == [30.0]
+    assert [p.value for p in _points(reader, "taskq.cron.disabled_schedules")] == [3]
+    assert [p.value for p in _points(reader, "taskq.wf_progress_nodes_total")] == [1]
+    await asyncio.gather(old_monitor.closed_event.wait(), old_cron.closed_event.wait())
+
+
+def _leader_with_factory(
+    is_leader: LeaderFlag,
+    old_leader: _RotationConn,
+    factory: object,
+) -> MaintenanceLeader:
+    deps = stub_deps(
+        SimpleNamespace(
+            liveness=LoopLiveness(),
+            is_leader=is_leader,
+            leader_conn=old_leader,
+            owns_leader_conn=True,
+            leader_conn_factory=factory,
+            settings=SimpleNamespace(
+                schema_name="taskq",
+                dispatcher_command_timeout=2.5,
+                reload_factory_timeout=0.5,
+                pg_tcp_keepalive=False,
+                pg_connect_timeout=1.0,
+                pg_is_pooled=False,
+                pg_dsn_direct=None,
+            ),
+        ),
+    )
+    return MaintenanceLeader(
+        deps, new_uuid(), cast(Backend, SimpleNamespace()), clock=SystemClock()
+    )

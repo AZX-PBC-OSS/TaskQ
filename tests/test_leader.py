@@ -4711,7 +4711,7 @@ async def test_escaped_assume_failure_also_hands_the_won_lease_back(
 
     monkeypatch.setattr(leader_mod, "open_dedicated_conn", fake_open)
 
-    async def _probe_conn_dying_mid_courtesy_lock() -> bool:
+    async def _probe_conn_dying_mid_courtesy_lock(*, conn: object = None) -> bool:
         raise asyncpg.PostgresConnectionError("courtesy-lock probe conn died")
 
     monkeypatch.setattr(  # pyright: ignore[reportAttributeAccessIssue]  # Why: instance-attribute seam; the double stands in for the courtesy probe the election loop calls after a won elect.
@@ -7805,3 +7805,1328 @@ async def test_capacity_drain_loop_cancellation_reaps_waiters_and_subscription(
     assert all(created.done() for created in recordings), (
         "cancellation left a capacity-loop waiter pending"
     )
+
+
+# ── In-place leader connection rotation on credential reload ────────────
+
+
+def _sequence_conn_factory(conns: list[FakeConn], builds: list[str] | None = None) -> Any:
+    index = 0
+
+    async def factory() -> asyncpg.Connection:
+        nonlocal index
+        if index >= len(conns):
+            raise AssertionError("unexpected extra leader connection build")
+        conn = conns[index]
+        index += 1
+        if builds is not None:
+            builds.append(f"build-{index}")
+        return conn  # type: ignore[return-value]  # Why: FakeConn is the asyncpg.Connection stand-in used throughout this module.
+
+    return factory
+
+
+async def _make_reloadable_leader(
+    *,
+    leading: bool = True,
+    owns_leader_conn: bool = True,
+    factory: Any = None,
+) -> tuple[MaintenanceLeader, WorkerDeps, FakeConn, FakeConn, FakeConn, LeaderTerm]:
+    old_leader = FakeConn(fetchval_result=True)
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(leader_conn=old_leader)
+    old_monitor = FakeConn()
+    old_cron = FakeConn()
+    leader._leader_monitor_conn = old_monitor  # pyright: ignore[reportAttributeAccessIssue]  # Why: FakeConn is the asyncpg.Connection stand-in used throughout this module.
+    leader._cron_conn = old_cron  # pyright: ignore[reportAttributeAccessIssue]
+    deps.owns_leader_conn = owns_leader_conn
+    if factory is not None:
+        deps.leader_conn_factory = factory
+    term = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 60.0,
+    )
+    if leading:
+        deps.lead(term)
+    return leader, deps, old_leader, old_monitor, old_cron, term
+
+
+async def test_in_place_reload_rotates_active_leader_connections() -> None:
+    new_leader = FakeConn(fetchval_result=True)
+    new_monitor = FakeConn()
+    new_cron = FakeConn()
+    factory = _sequence_conn_factory([new_leader, new_monitor, new_cron])
+    leader, deps, old_leader, old_monitor, old_cron, term = await _make_reloadable_leader(
+        factory=factory
+    )
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]  # Why: the registration closure is the production hook under test.
+    deps.leader_reload_fn = hook
+
+    with structlog.testing.capture_logs() as logs:
+        reloaded, failed = await hook(drain_timeout=0.5, factory_timeout=0.5)
+
+    assert reloaded == ["leader_conn", "leader_monitor_conn", "cron_conn"]
+    assert failed == []
+    assert deps.leader_conn is new_leader
+    assert leader._leader_monitor_conn is new_monitor  # pyright: ignore[reportPrivateUsage]
+    assert leader._cron_conn is new_cron  # pyright: ignore[reportPrivateUsage]
+    assert deps.is_leader.is_set()
+    assert deps.leader_term is not None and deps.leader_term.elected_at == term.elected_at
+    assert old_leader.is_closed()
+    await wait_for(old_monitor.closed_event, description="old monitor conn drained")
+    await wait_for(old_cron.closed_event, description="old cron conn drained")
+    assert any("pg_try_advisory_lock" in sql for sql, _ in new_leader.fetchval_calls)
+    false_alarms = [
+        event
+        for event in logs
+        if event.get("event")
+        in {
+            "leader-conn-died",
+            "leadership-lost",
+            "cron-conn-lost",
+            "leader-lease-renew-failed",
+            "credential-reload-resource-failed",
+        }
+    ]
+    assert false_alarms == []
+
+
+async def test_in_place_reload_records_fresh_leases_for_every_leader_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
+    deps.owns_leader_conn = True
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    deps.leader_conn_factory = make_dedicated_conn_factory(
+        "postgresql://u:p@h:5432/db", provider, reload_schedule=schedule
+    )
+    monkeypatch.setattr(
+        asyncpg, "connect", AsyncMock(side_effect=lambda **_: FakeConn(fetchval_result=True))
+    )
+    deps.leader_conn = None
+    deps.leader_conn = await leader._open_leader_conn()  # pyright: ignore[reportPrivateUsage]
+    leader._leader_monitor_conn = await leader._open_dedicated_conn("leader_monitor_conn")  # pyright: ignore[reportPrivateUsage]
+    leader._cron_conn = await leader._open_dedicated_conn("cron_conn")  # pyright: ignore[reportPrivateUsage]
+    old_leader = deps.leader_conn
+    old_monitor = leader._leader_monitor_conn
+    old_cron = leader._cron_conn
+    assert schedule.interval == 60.0
+
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() + 60.0,
+        )
+    )
+    provider.lease_duration = 7200
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+
+    reloaded, failed = await hook(drain_timeout=0.5, factory_timeout=0.5)
+
+    assert reloaded == ["leader_conn", "leader_monitor_conn", "cron_conn"]
+    assert failed == []
+    assert schedule.interval == 3600.0
+    assert schedule.lease_duration == 7200
+    assert deps.leader_conn is not old_leader
+    assert leader._leader_monitor_conn is not old_monitor  # pyright: ignore[reportPrivateUsage]
+    assert leader._cron_conn is not old_cron  # pyright: ignore[reportPrivateUsage]
+
+
+async def test_in_place_reload_on_follower_rotates_only_leader_conn() -> None:
+    new_leader = FakeConn(fetchval_result=True)
+    factory = _sequence_conn_factory([new_leader])
+    leader, deps, old_leader, old_monitor, old_cron, _term = await _make_reloadable_leader(
+        leading=False, factory=factory
+    )
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+
+    reloaded, failed = await hook(drain_timeout=0.5, factory_timeout=0.5)
+
+    assert reloaded == ["leader_conn"]
+    assert failed == []
+    assert deps.leader_conn is new_leader
+    assert leader._leader_monitor_conn is old_monitor  # pyright: ignore[reportPrivateUsage]
+    assert leader._cron_conn is old_cron  # pyright: ignore[reportPrivateUsage]
+    assert not old_monitor.is_closed() and not old_cron.is_closed()
+    assert not any("pg_try_advisory_lock" in sql for sql, _ in new_leader.fetchval_calls)
+    await wait_for(old_leader.closed_event, description="old leader conn drained")
+
+
+async def test_in_place_reload_skips_caller_owned_leader_conn() -> None:
+    builds: list[str] = []
+    factory = _sequence_conn_factory([], builds=builds)
+    leader, deps, old_leader, _old_monitor, _old_cron, _term = await _make_reloadable_leader(
+        owns_leader_conn=False, factory=factory
+    )
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+
+    reloaded, failed = await hook(drain_timeout=0.5, factory_timeout=0.5)
+
+    assert (reloaded, failed) == ([], [])
+    assert builds == []
+    assert deps.leader_conn is old_leader
+    assert not old_leader.is_closed()
+
+
+@pytest.mark.parametrize(
+    ("leader_enabled", "owns_leader_conn"),
+    [(False, True), (True, False)],
+    ids=["election-disabled", "caller-owned-connection"],
+)
+async def test_run_does_not_register_reload_hook_without_enabled_owned_leader(
+    leader_enabled: bool, owns_leader_conn: bool
+) -> None:
+    builds: list[str] = []
+    factory = _sequence_conn_factory([], builds=builds)
+    leader, deps, _old_leader, _old_monitor, _old_cron, _term = await _make_reloadable_leader(
+        leading=False, owns_leader_conn=owns_leader_conn, factory=factory
+    )
+    deps.settings.leader_enabled = leader_enabled
+    shutdown = asyncio.Event()
+    shutdown.set()
+
+    await leader.run(shutdown)
+
+    assert deps.leader_reload_fn is None
+    assert builds == []
+
+
+async def test_in_place_reload_partial_failure_preserves_live_slot_and_leadership() -> None:
+    new_leader = FakeConn(fetchval_result=True)
+    new_cron = FakeConn()
+    calls = 0
+
+    async def factory() -> asyncpg.Connection:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise RuntimeError("cron token denied")
+        return new_leader if calls == 1 else new_cron  # type: ignore[return-value]  # Why: FakeConn is the module's asyncpg.Connection stand-in.
+
+    leader, deps, old_leader, old_monitor, old_cron, term = await _make_reloadable_leader(
+        factory=factory
+    )
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+
+    with structlog.testing.capture_logs() as logs:
+        reloaded, failed = await hook(drain_timeout=0.5, factory_timeout=0.5)
+
+    assert reloaded == ["leader_conn", "cron_conn"]
+    assert failed == ["leader_monitor_conn"]
+    assert deps.leader_conn is new_leader
+    assert leader._leader_monitor_conn is old_monitor  # pyright: ignore[reportPrivateUsage]
+    assert leader._cron_conn is new_cron  # pyright: ignore[reportPrivateUsage]
+    assert not old_monitor.is_closed()
+    assert old_leader.is_closed()
+    await wait_for(old_cron.closed_event, description="old cron conn drained")
+    assert deps.is_leader.is_set()
+    assert deps.leader_term is not None and deps.leader_term.elected_at == term.elected_at
+    failures = [e for e in logs if e.get("event") == "credential-reload-resource-failed"]
+    assert len(failures) == 1
+    assert failures[0]["resource"] == "leader_monitor_conn"
+    assert "cron token denied" in str(failures[0]["error"])
+
+
+async def test_in_place_reload_factory_timeout_logs_provider_and_keeps_old_slot(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://u:p@h:5432/db", provider, reload_schedule=schedule
+    )
+    monkeypatch.setattr(
+        asyncpg, "connect", AsyncMock(side_effect=lambda **_: FakeConn(fetchval_result=True))
+    )
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
+    deps.owns_leader_conn = True
+    deps.leader_conn_factory = factory
+    old_leader = FakeConn(fetchval_result=True)
+    old_monitor = FakeConn()
+    old_cron = FakeConn()
+    deps.leader_conn = old_leader  # type: ignore[assignment]  # Why: FakeConn is the module's asyncpg.Connection stand-in.
+    leader._leader_monitor_conn = old_monitor  # pyright: ignore[reportAttributeAccessIssue]
+    leader._cron_conn = old_cron  # pyright: ignore[reportAttributeAccessIssue]
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() + 60.0,
+        )
+    )
+    never = asyncio.Event()
+    original_get = provider.get_pg_credential
+    credential_calls = 0
+
+    async def gated_get() -> PgCredential:
+        nonlocal credential_calls
+        credential_calls += 1
+        if credential_calls == 2:
+            await never.wait()
+        return await original_get()
+
+    provider.get_pg_credential = gated_get  # type: ignore[method-assign]  # Why: test-controlled provider seam; the timeout path must fire before credential two returns.
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+
+    with structlog.testing.capture_logs() as logs:
+        reloaded, failed = await hook(drain_timeout=0.5, factory_timeout=0.05)
+
+    assert reloaded == ["leader_conn", "cron_conn"]
+    assert failed == ["leader_monitor_conn"]
+    assert leader._leader_monitor_conn is old_monitor  # pyright: ignore[reportPrivateUsage]
+    assert not old_monitor.is_closed()
+    failures = [e for e in logs if e.get("event") == "credential-reload-resource-failed"]
+    assert len(failures) == 1
+    assert failures[0]["resource"] == "leader_monitor_conn"
+    assert failures[0]["timeout_s"] == 0.05
+    assert failures[0]["provider"] == "LeaseProvider"
+
+
+async def test_in_place_reload_courtesy_lock_miss_logs_without_demoting() -> None:
+    new_leader = FakeConn(fetchval_result=False)
+    new_monitor = FakeConn()
+    new_cron = FakeConn()
+    factory = _sequence_conn_factory([new_leader, new_monitor, new_cron])
+    leader, deps, _old_leader, _old_monitor, _old_cron, term = await _make_reloadable_leader(
+        factory=factory
+    )
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+
+    with structlog.testing.capture_logs() as logs:
+        reloaded, failed = await hook(drain_timeout=0.5, factory_timeout=0.5)
+
+    assert reloaded == ["leader_conn", "leader_monitor_conn", "cron_conn"]
+    assert failed == []
+    assert deps.is_leader.is_set()
+    assert deps.leader_term is not None and deps.leader_term.elected_at == term.elected_at
+    assert any(
+        e.get("event") == "leader-advisory-lock-unavailable" and e.get("log_level") == "info"
+        for e in logs
+    )
+    assert not any(e.get("event") == "leadership-lost" for e in logs)
+
+
+async def test_in_place_reload_courtesy_lock_timeout_does_not_fail_or_demote() -> None:
+    new_leader = FakeConn(fetchval_result=True)
+    new_monitor = FakeConn()
+    new_cron = FakeConn()
+    factory = _sequence_conn_factory([new_leader, new_monitor, new_cron])
+    leader, deps, _old_leader, _old_monitor, _old_cron, term = await _make_reloadable_leader(
+        factory=factory
+    )
+    deps.settings.dispatcher_command_timeout = 0.05
+    never = asyncio.Event()
+
+    async def hanging_fetchval(sql: str, *args: object) -> object:
+        if "pg_try_advisory_lock" in sql:
+            await never.wait()
+        return await FakeConn.fetchval(new_leader, sql, *args)
+
+    new_leader.fetchval = hanging_fetchval  # type: ignore[method-assign]  # Why: pin the courtesy probe's bounded wait on the replacement connection.
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+
+    with structlog.testing.capture_logs() as logs:
+        reloaded, failed = await hook(drain_timeout=0.5, factory_timeout=0.5)
+
+    assert reloaded == ["leader_conn", "leader_monitor_conn", "cron_conn"]
+    assert failed == []
+    assert deps.is_leader.is_set()
+    assert deps.leader_term is not None and deps.leader_term.elected_at == term.elected_at
+    assert any(e.get("event") == "leader-advisory-lock-unavailable" for e in logs)
+
+
+async def test_in_place_reload_does_not_block_emergency_demotion_on_old_cron_drain() -> None:
+    new_leader = FakeConn(fetchval_result=True)
+    new_monitor = FakeConn()
+    new_cron = FakeConn()
+    factory = _sequence_conn_factory([new_leader, new_monitor, new_cron])
+    leader, deps, _old_leader, _old_monitor, old_cron, _term = await _make_reloadable_leader(
+        factory=factory
+    )
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+
+    with leader._conn_gate.hold(old_cron):  # pyright: ignore[reportPrivateUsage]
+        reloaded, failed = await hook(drain_timeout=5.0, factory_timeout=0.5)
+        assert reloaded == ["leader_conn", "leader_monitor_conn", "cron_conn"]
+        assert failed == []
+        assert not old_cron.is_closed()
+        async with asyncio.timeout(0.5):
+            await leader._close_leader_owned_conns()  # pyright: ignore[reportPrivateUsage]
+        assert not deps.is_leader.is_set()
+        assert new_monitor.is_closed() and new_cron.is_closed()
+        assert not old_cron.is_closed()
+    await wait_for(old_cron.closed_event, description="old cron conn drained after gate release")
+
+
+async def test_in_place_reload_watchdog_timeout_on_retired_monitor_does_not_demote() -> None:
+    new_monitor = FakeConn()
+
+    class _GatedProbeConn(FakeConn):
+        def __init__(self) -> None:
+            super().__init__()
+            self.probe_entered = asyncio.Event()
+            self.release_probe = asyncio.Event()
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if sql.strip().upper() == "SELECT 1":
+                self.probe_entered.set()
+                await self.release_probe.wait()
+                raise asyncpg.InterfaceError("connection terminated")
+            return await super().fetchval(sql, *args)
+
+    gated_old_monitor = _GatedProbeConn()
+    old_leader = FakeConn(fetchval_result=True)
+    old_cron = FakeConn()
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(leader_conn=old_leader)
+    new_leader = FakeConn(fetchval_result=True)
+    new_cron = FakeConn()
+    factory = _sequence_conn_factory([new_leader, new_monitor, new_cron])
+    deps.owns_leader_conn = True
+    deps.leader_conn_factory = factory
+    leader._leader_monitor_conn = gated_old_monitor  # pyright: ignore[reportAttributeAccessIssue]
+    leader._cron_conn = old_cron  # pyright: ignore[reportAttributeAccessIssue]
+    term = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 60.0,
+    )
+    deps.lead(term)
+    shutdown = asyncio.Event()
+    watchdog_task = asyncio.create_task(leader._watchdog_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await gated_old_monitor.probe_entered.wait()
+        hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+        deps.leader_reload_fn = hook
+        with structlog.testing.capture_logs() as logs:
+            reloaded, failed = await hook(drain_timeout=0.05, factory_timeout=0.5)
+            assert reloaded == ["leader_conn", "leader_monitor_conn", "cron_conn"]
+            assert failed == []
+            await wait_for(gated_old_monitor.closed_event, description="old monitor terminated")
+            assert gated_old_monitor.terminated is True
+            gated_old_monitor.release_probe.set()
+            await wait_for_condition(
+                lambda: any(
+                    sql.strip().upper() == "SELECT 1" for sql, _ in new_monitor.fetchval_calls
+                ),
+                description="watchdog retried on the replacement monitor conn",
+            )
+            assert deps.is_leader.is_set()
+            assert deps.leader_term is not None and deps.leader_term.elected_at == term.elected_at
+            assert not new_monitor.is_closed()
+            assert not any(e.get("event") in {"leadership-lost", "cron-conn-lost"} for e in logs)
+    finally:
+        shutdown.set()
+        watchdog_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await watchdog_task
+
+
+async def test_watchdog_permanent_failure_on_rotated_monitor_stays_visible() -> None:
+    new_monitor = FakeConn()
+
+    class _FailingProbeConn(FakeConn):
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if sql.strip().upper() == "SELECT 1":
+                leader._leader_monitor_conn = new_monitor  # pyright: ignore[reportAttributeAccessIssue]
+                raise ValueError("unexpected probe failure")
+            return await super().fetchval(sql, *args)
+
+    leader, deps, _old_leader, _old_monitor, _old_cron, term = await _make_reloadable_leader()
+    leader._leader_monitor_conn = _FailingProbeConn()  # pyright: ignore[reportAttributeAccessIssue]
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as logs:
+        task = asyncio.create_task(leader._watchdog_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+        try:
+            await wait_for_condition(
+                lambda: any(
+                    sql.strip().upper() == "SELECT 1" for sql, _ in new_monitor.fetchval_calls
+                ),
+                description="watchdog recovered on the replacement monitor conn",
+            )
+        finally:
+            shutdown.set()
+            await task
+
+    assert deps.is_leader.is_set()
+    assert deps.leader_term is not None and deps.leader_term.elected_at == term.elected_at
+    assert not new_monitor.is_closed()
+    unexpected = [e for e in logs if e.get("event") == "loop-unexpected-error"]
+    assert len(unexpected) == 1
+    assert "unexpected probe failure" in str(unexpected[0]["error"])
+
+
+async def test_in_place_reload_cron_transaction_finishes_before_old_cron_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_tick(*_args: object, **_kwargs: object) -> int:
+        entered.set()
+        await release.wait()
+        return 0
+
+    monkeypatch.setattr(leader_mod, "tick_cron", fake_tick)
+    new_leader = FakeConn(fetchval_result=True)
+    new_monitor = FakeConn()
+    new_cron = FakeConn()
+    factory = _sequence_conn_factory([new_leader, new_monitor, new_cron])
+    leader, deps, _old_leader, _old_monitor, old_cron, _term = await _make_reloadable_leader(
+        factory=factory
+    )
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+    shutdown = asyncio.Event()
+    cron_task = asyncio.create_task(leader._cron_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await entered.wait()
+        with structlog.testing.capture_logs() as logs:
+            reloaded, failed = await hook(drain_timeout=0.5, factory_timeout=0.5)
+            assert reloaded == ["leader_conn", "leader_monitor_conn", "cron_conn"]
+            assert failed == []
+            assert not old_cron.is_closed(), (
+                "old cron closed while its in-flight transaction was still running"
+            )
+            release.set()
+            await wait_for(
+                old_cron.closed_event, description="old cron drained after tick finished"
+            )
+            assert not any(e.get("event") == "cron-conn-lost" for e in logs)
+    finally:
+        release.set()
+        shutdown.set()
+        cron_task.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await cron_task
+
+
+async def test_in_place_reload_waits_for_inflight_renewal_before_closing_old_leader() -> None:
+    renewal_entered = asyncio.Event()
+    release_renewal = asyncio.Event()
+
+    class _GatedRenewConn(FakeConn):
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if _is_lease_statement(sql) and sql.lstrip().upper().startswith("UPDATE"):
+                renewal_entered.set()
+                await release_renewal.wait()
+            return await super().fetchval(sql, *args)
+
+    new_leader = FakeConn(fetchval_result=True)
+    new_monitor = FakeConn()
+    new_cron = FakeConn()
+    factory = _sequence_conn_factory([new_leader, new_monitor, new_cron])
+    leader, deps, _unused, _old_monitor, _old_cron, term = await _make_reloadable_leader(
+        factory=factory
+    )
+    old_leader = _GatedRenewConn(fetchval_result=True)
+    deps.leader_conn = old_leader  # type: ignore[assignment]  # Why: FakeConn is the module's asyncpg.Connection stand-in.
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+    from taskq.worker._transient import UnexpectedLoopErrorGuard
+
+    _elect, renew_sql, _resign = build_leader_lease_sql(deps.settings.schema_name)
+    renewal_task = asyncio.create_task(
+        leader._renew_term(term, renew_sql, UnexpectedLoopErrorGuard("test"))  # pyright: ignore[reportPrivateUsage]
+    )
+    reload_task: asyncio.Task[tuple[list[str], list[str]]] | None = None
+    try:
+        await renewal_entered.wait()
+        reload_task = asyncio.create_task(hook(drain_timeout=0.5, factory_timeout=0.5))
+        await wait_for_condition(
+            lambda: deps.leader_conn is new_leader,  # pyright: ignore[reportUnnecessaryComparison]  # Why: the test replaces the typed connection with its stand-in at runtime.
+            description="replacement leader published during renewal",
+        )
+        assert not reload_task.done()
+        assert not old_leader.is_closed()
+
+        release_renewal.set()
+        assert await renewal_task is True
+        reloaded, failed = await reload_task
+    finally:
+        release_renewal.set()
+        for task in (renewal_task, reload_task):
+            if task is not None and not task.done():
+                task.cancel()
+            if task is not None:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+
+    assert reloaded == ["leader_conn", "leader_monitor_conn", "cron_conn"]
+    assert failed == []
+    assert old_leader.is_closed()
+    assert deps.is_leader.is_set()
+    assert deps.leader_term is not None and deps.leader_term.elected_at == term.elected_at
+
+
+class _SwapOnRenewConn(FakeConn):
+    def __init__(self, outcome: str) -> None:
+        super().__init__(fetchval_result=True)
+        self.outcome = outcome
+        self.on_renew: Callable[[], None] | None = None
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        if _is_lease_statement(sql) and not _is_server_clock_read(sql):
+            if self.on_renew is not None:
+                callback, self.on_renew = self.on_renew, None
+                callback()
+            if self.outcome == "none":
+                return None
+            if self.outcome == "transient":
+                raise asyncpg.InterfaceError("retired connection")
+            if self.outcome == "permanent":
+                raise ValueError("programming failure")
+        return await super().fetchval(sql, *args)
+
+
+async def test_successful_renewal_from_demoted_generation_does_not_restore_term() -> None:
+    renewal_entered = asyncio.Event()
+    release_renewal = asyncio.Event()
+
+    class _GatedRenewConn(FakeConn):
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if _is_lease_statement(sql) and sql.lstrip().upper().startswith("UPDATE"):
+                renewal_entered.set()
+                await release_renewal.wait()
+            return await super().fetchval(sql, *args)
+
+    old_conn = _GatedRenewConn(fetchval_result=True)
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(leader_conn=old_conn)
+    term = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 60.0,
+    )
+    deps.lead(term)
+    from taskq.worker._transient import UnexpectedLoopErrorGuard
+
+    _elect, renew_sql, _resign = build_leader_lease_sql(deps.settings.schema_name)
+    renewal_task = asyncio.create_task(
+        leader._renew_term(term, renew_sql, UnexpectedLoopErrorGuard("test"))  # pyright: ignore[reportPrivateUsage]
+    )
+    await renewal_entered.wait()
+    deps.stop_leading()
+    release_renewal.set()
+    try:
+        should_sleep = await renewal_task
+    finally:
+        release_renewal.set()
+        if not renewal_task.done():
+            renewal_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await renewal_task
+
+    assert should_sleep is False
+    assert not deps.is_leader.is_set()
+    assert deps.leader_term is None
+
+
+async def test_renew_transport_error_on_rotated_conn_neither_logs_nor_demotes() -> None:
+    old_conn = _SwapOnRenewConn("transient")
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(leader_conn=old_conn)
+    new_conn = FakeConn(fetchval_result=True)
+    old_conn.on_renew = lambda: setattr(deps, "leader_conn", new_conn)
+    term = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 60.0,
+    )
+    deps.lead(term)
+    from taskq.worker._transient import UnexpectedLoopErrorGuard
+
+    _elect, renew_sql, _resign = build_leader_lease_sql(deps.settings.schema_name)
+    with structlog.testing.capture_logs() as logs:
+        should_sleep = await leader._renew_term(  # pyright: ignore[reportPrivateUsage]
+            term, renew_sql, UnexpectedLoopErrorGuard("test")
+        )
+
+    assert should_sleep is False
+    assert deps.is_leader.is_set()
+    assert deps.leader_term is term
+    assert not any(e.get("event") in {"leader-lease-renew-failed", "leadership-lost"} for e in logs)
+
+
+async def test_renew_term_lost_after_conn_swap_still_demotes() -> None:
+    old_conn = _SwapOnRenewConn("none")
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(leader_conn=old_conn)
+    deps.owns_leader_conn = True
+    new_conn = FakeConn(fetchval_result=True)
+    old_conn.on_renew = lambda: setattr(deps, "leader_conn", new_conn)
+    term = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 60.0,
+    )
+    deps.lead(term)
+    from taskq.worker._transient import UnexpectedLoopErrorGuard
+
+    _elect, renew_sql, _resign = build_leader_lease_sql(deps.settings.schema_name)
+    with structlog.testing.capture_logs() as logs:
+        should_sleep = await leader._renew_term(  # pyright: ignore[reportPrivateUsage]
+            term, renew_sql, UnexpectedLoopErrorGuard("test")
+        )
+
+    assert should_sleep is False
+    assert not deps.is_leader.is_set()
+    assert any(e.get("event") == "leadership-lost" and e.get("reason") == "term_lost" for e in logs)
+
+
+async def test_renew_permanent_failure_is_not_suppressed_by_conn_rotation() -> None:
+    old_conn = _SwapOnRenewConn("permanent")
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(leader_conn=old_conn)
+    new_conn = FakeConn(fetchval_result=True)
+    old_conn.on_renew = lambda: setattr(deps, "leader_conn", new_conn)
+    term = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 60.0,
+    )
+    deps.lead(term)
+    from taskq.worker._transient import UnexpectedLoopErrorGuard
+
+    _elect, renew_sql, _resign = build_leader_lease_sql(deps.settings.schema_name)
+    with structlog.testing.capture_logs() as logs:
+        await leader._renew_term(  # pyright: ignore[reportPrivateUsage]
+            term, renew_sql, UnexpectedLoopErrorGuard("test")
+        )
+
+    assert any(e.get("event") == "leader-lease-renew-failed" for e in logs)
+
+
+async def test_stale_permanent_renewal_failure_does_not_demote_rearmed_role() -> None:
+    old_conn = FakeConn(fetchval_result=True)
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(leader_conn=old_conn)
+    original_term = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() - 1.0,
+    )
+    replacement_term = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 120.0,
+    )
+    deps.lead(original_term)
+    deps.stop_leading()
+    deps.lead(replacement_term)
+    from taskq.worker._transient import UnexpectedLoopErrorGuard
+
+    with structlog.testing.capture_logs() as logs:
+        should_sleep = await leader._renew_failed(  # pyright: ignore[reportPrivateUsage]
+            original_term,
+            ValueError("permanent renewal failure"),
+            guard=UnexpectedLoopErrorGuard("test"),
+            unexpected=True,
+            expected_conn=old_conn,
+            expected_demotion_count=0,
+        )
+
+    assert should_sleep is False
+    assert deps.is_leader.is_set()
+    assert deps.leader_term is replacement_term
+    assert any(e.get("event") == "leader-lease-renew-failed" for e in logs)
+    assert any(e.get("event") == "loop-unexpected-error" for e in logs)
+
+
+async def test_step_down_generation_and_connection_fences_reject_stale_errors() -> None:
+    leader, deps, old_leader, _old_monitor, _old_cron, term = await _make_reloadable_leader()
+    start_gen = deps.is_leader.demotion_count
+    deps.is_leader.clear()
+    deps.lead(term)
+    assert deps.is_leader.is_set()
+    assert deps.is_leader.demotion_count == start_gen + 1
+
+    await leader._step_down(  # pyright: ignore[reportPrivateUsage]
+        "renew_failed",
+        error="stale",
+        expected_conn=old_leader,
+        expected_demotion_count=start_gen,
+    )
+    assert deps.is_leader.is_set()
+    assert deps.leader_conn is old_leader
+    assert not old_leader.is_closed()
+
+    new_leader = FakeConn(fetchval_result=True)
+    deps.leader_conn = new_leader  # type: ignore[assignment]  # Why: simulate a concurrent replacement between the renewal start and its error handler.
+    await leader._step_down(  # pyright: ignore[reportPrivateUsage]
+        "probe_failed",
+        error="stale",
+        expected_conn=old_leader,
+        expected_demotion_count=deps.is_leader.demotion_count,
+    )
+    assert deps.is_leader.is_set()
+    assert not new_leader.is_closed()
+
+    await leader._step_down(  # pyright: ignore[reportPrivateUsage]
+        "probe_failed",
+        error="current",
+        expected_conn=new_leader,
+        expected_demotion_count=deps.is_leader.demotion_count,
+    )
+    assert not deps.is_leader.is_set()
+    assert new_leader.is_closed()
+
+
+async def test_captured_reload_hook_refuses_publication_after_teardown_clear(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    builds: list[str] = []
+    new_leader = FakeConn(fetchval_result=True)
+    factory = _sequence_conn_factory([new_leader], builds=builds)
+    leader, deps, old_leader, _old_monitor, _old_cron, _term = await _make_reloadable_leader(
+        leading=False, factory=factory
+    )
+    captured_hooks: list[Any] = []
+    original_make_hook = leader._make_reload_hook  # pyright: ignore[reportPrivateUsage]
+
+    def capture_hook() -> Any:
+        hook = original_make_hook()
+        captured_hooks.append(hook)
+        return hook
+
+    @asynccontextmanager
+    async def failing_subscription() -> AsyncGenerator[None, None]:
+        raise RuntimeError("wake subscription failed")
+        yield None
+
+    monkeypatch.setattr(leader, "_make_reload_hook", capture_hook)
+    monkeypatch.setattr(leader, "_leader_wake_subscription", failing_subscription)
+    shutdown = asyncio.Event()
+    with pytest.raises(RuntimeError, match="wake subscription failed"):
+        await leader.run(shutdown)
+
+    assert not shutdown.is_set()
+    assert deps.leader_reload_fn is None
+    assert len(captured_hooks) == 1
+    reloaded, failed = await captured_hooks[0](drain_timeout=0.5, factory_timeout=0.5)
+
+    assert (reloaded, failed) == ([], [])
+    assert builds == []
+    assert deps.leader_conn is old_leader
+    assert not old_leader.is_closed()
+    assert not new_leader.is_closed()
+
+
+@pytest.mark.parametrize("abort", ["demote", "shutdown"])
+async def test_in_place_reload_mid_build_abort_rolls_back_lease_and_discards_conn(
+    monkeypatch: pytest.MonkeyPatch, abort: str
+) -> None:
+    schedule = ReloadSchedule(cap_by_lease=True)
+    provider = LeaseProvider(lease_duration=120)
+    factory = make_dedicated_conn_factory(
+        "postgresql://u:p@h:5432/db", provider, reload_schedule=schedule
+    )
+    monkeypatch.setattr(
+        asyncpg, "connect", AsyncMock(side_effect=lambda **_: FakeConn(fetchval_result=True))
+    )
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
+    deps.owns_leader_conn = True
+    deps.leader_conn_factory = factory
+    deps.leader_conn = None
+    deps.leader_conn = await leader._open_leader_conn()  # pyright: ignore[reportPrivateUsage]
+    old_leader = deps.leader_conn
+    leader._leader_monitor_conn = await leader._open_dedicated_conn("leader_monitor_conn")  # pyright: ignore[reportPrivateUsage]
+    leader._cron_conn = await leader._open_dedicated_conn("cron_conn")  # pyright: ignore[reportPrivateUsage]
+    assert schedule.interval == 60.0
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() + 60.0,
+        )
+    )
+
+    built_conns: list[FakeConn] = []
+    real_probe = leader_mod.probe_pg_capabilities
+
+    async def recording_connect(**_kwargs: object) -> FakeConn:
+        conn = FakeConn(fetchval_result=True)
+        built_conns.append(conn)
+        return conn
+
+    monkeypatch.setattr(asyncpg, "connect", recording_connect)
+    probe_entered = asyncio.Event()
+    probe_release = asyncio.Event()
+    armed = True
+
+    async def gated_probe(conn: object, *, prefer_sql: bool = False) -> object:
+        if armed:
+            probe_entered.set()
+            await probe_release.wait()
+        return await real_probe(conn, prefer_sql=prefer_sql)  # type: ignore[arg-type]  # Why: forwarding the factory-built stand-in connection to the real probe body.
+
+    monkeypatch.setattr(leader_mod, "probe_pg_capabilities", gated_probe)
+    provider.lease_duration = 7200
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+    task = asyncio.create_task(hook(drain_timeout=0.5, factory_timeout=0.5))
+    try:
+        await probe_entered.wait()
+        if abort == "demote":
+            deps.stop_leading()
+        else:
+            deps.shutdown_start_event.set()
+        probe_release.set()
+        reloaded, failed = await task
+    finally:
+        armed = False
+        probe_release.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    assert (reloaded, failed) == ([], [])
+    assert deps.leader_conn is old_leader
+    assert old_leader.is_closed() is False
+    assert any(conn.terminated or conn.is_closed() for conn in built_conns)
+    assert schedule.interval == 60.0
+    assert schedule.lease_duration == 120
+
+
+async def test_in_place_reload_cancellation_during_old_leader_drain_terminates_old_conn() -> None:
+    new_leader = FakeConn(fetchval_result=True)
+    new_monitor = FakeConn()
+    new_cron = FakeConn()
+    factory = _sequence_conn_factory([new_leader, new_monitor, new_cron])
+    leader, deps, old_leader, _old_monitor, _old_cron, _term = await _make_reloadable_leader(
+        factory=factory
+    )
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+    gate_entered = asyncio.Event()
+    gate_release = asyncio.Event()
+
+    async def hold_old_leader() -> None:
+        with leader._conn_gate.hold(old_leader):  # pyright: ignore[reportPrivateUsage]
+            gate_entered.set()
+            await gate_release.wait()
+
+    holder = asyncio.create_task(hold_old_leader())
+    await gate_entered.wait()
+    task = asyncio.create_task(hook(drain_timeout=5.0, factory_timeout=0.5))
+    try:
+        await wait_for_condition(
+            lambda: deps.leader_conn is new_leader,  # pyright: ignore[reportUnnecessaryComparison]  # Why: FakeConn is the module's asyncpg.Connection stand-in.
+            description="leader slot published before its old conn drain",
+        )
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        gate_release.set()
+        await holder
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    assert old_leader.terminated is True
+    assert deps.leader_conn is new_leader
+    assert not new_leader.is_closed()
+
+
+async def test_cron_cancellation_does_not_close_a_replaced_conn() -> None:
+    class _BlockingTransaction:
+        def __init__(self) -> None:
+            self.entered = asyncio.Event()
+            self.never = asyncio.Event()
+
+        async def __aenter__(self) -> None:
+            self.entered.set()
+            await self.never.wait()
+
+        async def __aexit__(self, *_args: object) -> None:
+            return None
+
+    old_cron = FakeConn()
+    tx = _BlockingTransaction()
+    old_cron.transaction = lambda: tx  # type: ignore[method-assign]  # Why: hold the loop before tx_entered so the cancellation cleanup path runs.
+    leader, _deps, _old_leader, _old_monitor, _cfg, _term = await _make_reloadable_leader()
+    leader._cron_conn = old_cron  # pyright: ignore[reportAttributeAccessIssue]
+    new_cron = FakeConn()
+    shutdown = asyncio.Event()
+    task = asyncio.create_task(leader._cron_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+    try:
+        await tx.entered.wait()
+        leader._cron_conn = new_cron  # pyright: ignore[reportAttributeAccessIssue]
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        shutdown.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    assert not old_cron.is_closed()
+    assert leader._cron_conn is new_cron  # pyright: ignore[reportPrivateUsage]
+    assert not new_cron.is_closed()
+
+
+class _RotateOnInitialLockConn(FakeConn):
+    def __init__(self, on_rotate: Callable[[], None]) -> None:
+        super().__init__(fetchval_result=True)
+        self._on_rotate: Callable[[], None] | None = on_rotate
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        if "pg_try_advisory_lock" in sql and self._on_rotate is not None:
+            callback, self._on_rotate = self._on_rotate, None
+            callback()
+        return await super().fetchval(sql, *args)
+
+
+async def test_assume_leadership_retries_courtesy_lock_after_conn_rotation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    new_leader = FakeConn(fetchval_result=True)
+    # Reload can publish during the initial courtesy probe. Dedicated opens
+    # hold leader_conn_lock, so they cannot interleave with the leader swap.
+    old_leader = _RotateOnInitialLockConn(lambda: setattr(deps, "leader_conn", new_leader))
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(
+        leader_conn=old_leader, monkeypatch=None
+    )
+    opens = 0
+
+    async def fake_open(
+        dsn: str,
+        *,
+        label: str = "",
+        apply_keepalive: bool = True,
+        command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
+    ) -> FakeConn:
+        nonlocal opens
+        opens += 1
+        return FakeConn()
+
+    monkeypatch.setattr(leader_mod, "open_dedicated_conn", fake_open)
+    assumed = await leader._assume_leadership(  # pyright: ignore[reportPrivateUsage]
+        _won_election(), asyncio.get_running_loop().time()
+    )
+
+    assert assumed is True
+    assert deps.is_leader.is_set()
+    assert deps.leader_conn is new_leader
+    assert opens == 2
+    assert any("pg_try_advisory_lock" in sql for sql, _ in old_leader.fetchval_calls)
+    assert any("pg_try_advisory_lock" in sql for sql, _ in new_leader.fetchval_calls)
+
+
+async def test_assume_leadership_does_not_promote_when_stop_races_lock_handoff(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    lock_entered = asyncio.Event()
+    release_lock = asyncio.Event()
+
+    class _GatedLockConn(FakeConn):
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if "pg_try_advisory_lock" in sql:
+                lock_entered.set()
+                await release_lock.wait()
+            return await super().fetchval(sql, *args)
+
+    new_leader = _GatedLockConn(fetchval_result=True)
+    old_leader = _RotateOnInitialLockConn(lambda: setattr(deps, "leader_conn", new_leader))
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(
+        leader_conn=old_leader, monkeypatch=None
+    )
+
+    async def fake_open(
+        dsn: str,
+        *,
+        label: str = "",
+        apply_keepalive: bool = True,
+        command_timeout: float | None = None,
+        connect_timeout: float = 10.0,
+        direct_tls: bool = False,
+    ) -> FakeConn:
+        return FakeConn()
+
+    monkeypatch.setattr(leader_mod, "open_dedicated_conn", fake_open)
+    task = asyncio.create_task(
+        leader._assume_leadership(  # pyright: ignore[reportPrivateUsage]
+            _won_election(), asyncio.get_running_loop().time()
+        )
+    )
+    try:
+        await lock_entered.wait()
+        deps.shutdown_start_event.set()
+        release_lock.set()
+        assumed = await task
+    finally:
+        release_lock.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    assert assumed is False
+    assert not deps.is_leader.is_set()
+    assert deps.leader_term is None
+
+
+async def test_in_place_reload_waits_for_inflight_election_before_closing_old_leader() -> None:
+    election_entered = asyncio.Event()
+    release_election = asyncio.Event()
+
+    class _GatedElectConn(FakeConn):
+        async def fetchrow(self, sql: str, *args: object) -> object | None:
+            if _is_elect_statement(sql):
+                election_entered.set()
+                await release_election.wait()
+            return await super().fetchrow(sql, *args)
+
+    async def factory() -> asyncpg.Connection:
+        return FakeConn(fetchval_result=True)  # type: ignore[return-value]  # Why: FakeConn is the module's asyncpg.Connection stand-in.
+
+    leader, deps, _unused, _old_monitor, _old_cron, _term = await _make_reloadable_leader(
+        leading=False, factory=factory
+    )
+    old_leader = _GatedElectConn(fetchval_result=True)
+    deps.leader_conn = old_leader  # type: ignore[assignment]  # Why: FakeConn is the module's asyncpg.Connection stand-in.
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+    shutdown = asyncio.Event()
+    with structlog.testing.capture_logs() as logs:
+        election_task = asyncio.create_task(leader._election_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+        reload_task: asyncio.Task[tuple[list[str], list[str]]] | None = None
+        try:
+            await election_entered.wait()
+            reload_task = asyncio.create_task(hook(drain_timeout=0.5, factory_timeout=0.5))
+            await wait_for_condition(
+                lambda: deps.leader_conn is not old_leader,  # pyright: ignore[reportUnnecessaryComparison]  # Why: the test replaces the typed connection with its stand-in at runtime.
+                description="replacement leader published during election",
+            )
+            assert not reload_task.done()
+            assert not old_leader.is_closed()
+
+            release_election.set()
+            reloaded, failed = await reload_task
+            await wait_for_leader(deps)
+        finally:
+            release_election.set()
+            shutdown.set()
+            if reload_task is not None and not reload_task.done():
+                reload_task.cancel()
+            if reload_task is not None:
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reload_task
+            if not election_task.done():
+                election_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await election_task
+
+    assert "leader_conn" in reloaded
+    assert failed == []
+    assert old_leader.is_closed()
+    assert deps.is_leader.is_set()
+    assert not any(
+        e.get("event") in {"election-attempt-failed", "leader-conn-died", "leadership-lost"}
+        for e in logs
+    )
+
+
+class _SwapOnElectConn(FakeConn):
+    def __init__(self) -> None:
+        super().__init__()
+        self.on_elect: Callable[[], None] | None = None
+
+    async def fetchrow(self, sql: str, *args: object) -> object | None:
+        if _is_elect_statement(sql) and self.on_elect is not None:
+            callback, self.on_elect = self.on_elect, None
+            callback()
+            raise asyncpg.InterfaceError("retired election connection")
+        return await super().fetchrow(sql, *args)
+
+
+async def test_election_loop_ignores_transient_elect_error_on_rotated_conn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    old_leader = _SwapOnElectConn()
+    new_leader = FakeConn(fetchval_result=True)
+    leader, deps, _backend, _live, _pool, shutdown = await _make_leader(
+        leader_conn=old_leader, monkeypatch=monkeypatch
+    )
+    old_leader.on_elect = lambda: setattr(deps, "leader_conn", new_leader)
+
+    with structlog.testing.capture_logs() as logs:
+        task = asyncio.create_task(leader._election_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+        try:
+            await wait_for_leader(deps)
+            assert deps.leader_conn is new_leader
+            assert not new_leader.is_closed()
+            assert not any(e.get("kind") == "election_attempt_failed" for e in logs)
+        finally:
+            shutdown.set()
+            await task
+
+
+async def test_election_loop_ignores_transient_error_from_prior_leadership_generation() -> None:
+    renewal_started = asyncio.Event()
+
+    class _RearmOnElectConn(FakeConn):
+        async def fetchrow(self, sql: str, *args: object) -> object | None:
+            if _is_elect_statement(sql):
+                deps.is_leader.clear()
+                deps.lead(term)
+                raise asyncpg.InterfaceError("stale election connection")
+            return await super().fetchrow(sql, *args)
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if _is_lease_statement(sql) and sql.lstrip().upper().startswith("UPDATE"):
+                renewal_started.set()
+            return await super().fetchval(sql, *args)
+
+    old_leader = _RearmOnElectConn(fetchval_result=True)
+    leader, deps, _backend, _live, _pool, shutdown = await _make_leader(
+        leader_conn=old_leader, monkeypatch=None
+    )
+    term = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 60.0,
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        task = asyncio.create_task(leader._election_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+        try:
+            await wait_for_condition(
+                lambda: (
+                    renewal_started.is_set()
+                    or any(e.get("event") == "election-attempt-failed" for e in logs)
+                ),
+                description="stale election error handled",
+            )
+        finally:
+            shutdown.set()
+            await task
+
+    assert deps.is_leader.is_set()
+    assert deps.is_leader.demotion_count == 1
+    assert not old_leader.is_closed()
+    assert not any(e.get("event") == "election-attempt-failed" for e in logs)
+
+
+@pytest.mark.parametrize(
+    ("error", "race", "expected_demotions", "unexpected"),
+    [
+        (ValueError("permanent election failure"), "demotion", 1, True),
+        (asyncpg.InterfaceError("retired election connection"), "demotion", 1, False),
+        (asyncpg.InterfaceError("retired election connection"), "rotation", 0, False),
+    ],
+    ids=["permanent-demotion", "transient-demotion", "transient-rotation"],
+)
+async def test_election_error_cleanup_rechecks_attempt_state_after_leader_drop(
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    race: str,
+    expected_demotions: int,
+    unexpected: bool,
+) -> None:
+    class _FailElectConn(FakeConn):
+        async def fetchrow(self, sql: str, *args: object) -> object | None:
+            if _is_elect_statement(sql):
+                raise error
+            return await super().fetchrow(sql, *args)
+
+    old_leader = _FailElectConn(fetchval_result=True)
+    leader, deps, _backend, _live, _pool, shutdown = await _make_leader(
+        leader_conn=old_leader, monkeypatch=monkeypatch
+    )
+    replacement_term = LeaderTerm(
+        elected_at=datetime.now(UTC),
+        trusted_until=asyncio.get_running_loop().time() + 60.0,
+    )
+
+    async def drop_and_rearm(**_kwargs: object) -> None:
+        if race == "demotion":
+            deps.stop_leading()
+        else:
+            deps.leader_conn = FakeConn(fetchval_result=True)  # type: ignore[assignment]  # Why: simulate a reload publishing during the awaited drop.
+        deps.lead(replacement_term)
+
+    monkeypatch.setattr(leader, "_drop_leader_conn", drop_and_rearm)
+
+    with structlog.testing.capture_logs() as logs:
+        task = asyncio.create_task(leader._election_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
+        try:
+            await wait_for_condition(
+                lambda: any(e.get("event") == "election-attempt-failed" for e in logs),
+                description="election error cleanup completed",
+            )
+        finally:
+            shutdown.set()
+            await task
+
+    assert deps.is_leader.is_set()
+    assert deps.leader_term is replacement_term
+    assert deps.is_leader.demotion_count == expected_demotions
+    assert any(e.get("event") == "loop-unexpected-error" for e in logs) is unexpected
+
+
+async def test_in_place_reload_cancellation_during_factory_leaves_live_conn_untouched() -> None:
+    entered = asyncio.Event()
+    never = asyncio.Event()
+
+    async def hanging_factory() -> asyncpg.Connection:
+        entered.set()
+        await never.wait()
+        raise AssertionError("unreachable: the factory hang gate is never released")
+
+    leader, deps, old_leader, _old_monitor, _old_cron, _term = await _make_reloadable_leader(
+        factory=hanging_factory
+    )
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+    task = asyncio.create_task(hook(drain_timeout=0.5, factory_timeout=5.0))
+    try:
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    assert deps.leader_conn is old_leader
+    assert not old_leader.is_closed()
+
+
+async def test_in_place_reload_cancellation_during_probe_terminates_new_conn(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    new_leader = FakeConn(fetchval_result=True)
+    factory = _sequence_conn_factory([new_leader])
+    leader, deps, old_leader, _old_monitor, _old_cron, _term = await _make_reloadable_leader(
+        factory=factory
+    )
+    real_probe = leader_mod.probe_pg_capabilities
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_probe(conn: object, *, prefer_sql: bool = False) -> object:
+        entered.set()
+        await release.wait()
+        return await real_probe(conn, prefer_sql=prefer_sql)  # type: ignore[arg-type]  # Why: forwarding the factory-built stand-in connection to the real probe body.
+
+    monkeypatch.setattr(leader_mod, "probe_pg_capabilities", gated_probe)
+    hook = leader._make_reload_hook()  # pyright: ignore[reportPrivateUsage]
+    deps.leader_reload_fn = hook
+    task = asyncio.create_task(hook(drain_timeout=0.5, factory_timeout=0.5))
+    try:
+        await entered.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+    finally:
+        release.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    assert new_leader.terminated or new_leader.is_closed()
+    assert deps.leader_conn is old_leader
+    assert not old_leader.is_closed()

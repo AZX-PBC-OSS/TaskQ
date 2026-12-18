@@ -1488,3 +1488,182 @@ async def test_coordinator_warns_when_redis_client_not_cached_in_loop_scope() ->
     assert len(skipped) == 1
     assert skipped[0].get("log_level") == "warning"
     assert skipped[0].get("reason") == "not-cached"
+
+
+# ── reload_credentials: leader rotation hook and connection drains ──────
+
+
+async def test_reload_delegates_leader_connections_to_registered_hook() -> None:
+    import structlog.testing
+
+    settings = _make_settings()
+    old_leader = _FakeConn()
+    new_leader = _FakeConn()
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn_factory=_make_conn_factory([old_leader, new_leader]),
+    )
+    calls: list[tuple[float, float]] = []
+
+    async def hook(*, drain_timeout: float, factory_timeout: float) -> tuple[list[str], list[str]]:
+        calls.append((drain_timeout, factory_timeout))
+        return (["leader_conn", "cron_conn"], ["leader_monitor_conn"])
+
+    async with open_worker_deps(settings, connections=conns) as deps:
+        deps.leader_reload_fn = hook
+        with structlog.testing.capture_logs() as logs:
+            reloaded, failed = await reload_credentials(
+                deps, drain_timeout=0.4, factory_timeout=0.3
+            )
+
+        assert calls == [(0.4, 0.3)]
+        assert reloaded == ["leader_conn", "cron_conn"]
+        assert failed == ["leader_monitor_conn"]
+        assert deps.leader_conn is old_leader
+        assert not old_leader.closed
+
+    summary = [e for e in logs if e.get("event") == "credentials-reloaded"]
+    assert len(summary) == 1
+    assert summary[0]["resources"] == ["leader_conn", "cron_conn"]
+    assert summary[0]["failed"] == ["leader_monitor_conn"]
+
+
+async def test_reload_skips_leader_hook_for_caller_owned_leader_conn() -> None:
+    settings = _make_settings()
+    old_leader = _FakeConn()
+    new_leader = _FakeConn()
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn=old_leader,  # type: ignore[arg-type]
+    )
+    called = False
+
+    async def hook(*, drain_timeout: float, factory_timeout: float) -> tuple[list[str], list[str]]:
+        nonlocal called
+        called = True
+        return (["leader_conn"], [])
+
+    async with open_worker_deps(settings, connections=conns) as deps:
+        deps.leader_conn_factory = _make_conn_factory([new_leader])
+        deps.leader_reload_fn = hook
+        reloaded, failed = await reload_credentials(deps, drain_timeout=0.5)
+
+        assert (reloaded, failed) == ([], [])
+        assert not called
+        assert deps.leader_conn is old_leader
+        assert not old_leader.closed
+
+
+async def test_drain_old_conn_waits_for_gate_holder_before_closing() -> None:
+    from taskq.worker import deps as deps_mod
+
+    gate = deps_mod.ReloadGate()
+    conn = _FakeConn()
+    holder_entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def hold() -> None:
+        with gate.hold(conn):
+            holder_entered.set()
+            await release.wait()
+
+    holder = asyncio.create_task(hold())
+    try:
+        await holder_entered.wait()
+        deps_mod._drain_old_conn(conn, "leader", 0.5, gate=gate)  # pyright: ignore[reportPrivateUsage]
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not conn.closed
+        release.set()
+        await wait_for(conn.closed_event, timeout=5.0, description="old conn drain close")
+        assert conn.closed and not conn.terminated
+    finally:
+        release.set()
+        await holder
+
+
+async def test_drain_old_conn_timeout_terminates_without_a_second_close_wait() -> None:
+    import structlog.testing
+
+    from taskq.worker import deps as deps_mod
+
+    gate = deps_mod.ReloadGate()
+    conn = _FakeConn()
+    with gate.hold(conn), structlog.testing.capture_logs() as logs:
+        deps_mod._drain_old_conn(conn, "cron_conn", 0.05, gate=gate)  # pyright: ignore[reportPrivateUsage]
+        await _wait_until_closed(conn)
+
+    assert conn.terminated
+    timeouts = [e for e in logs if e.get("event") == "conn-drain-timeout"]
+    assert len(timeouts) == 1
+    assert timeouts[0]["kind"] == "conn_drain_timeout"
+    assert timeouts[0]["label"] == "cron_conn"
+    assert timeouts[0]["drain_timeout"] == 0.05
+    assert not any(e.get("event") == "conn-drain-timeout-terminating" for e in logs)
+
+
+async def test_drain_old_conn_cancellation_terminates_captured_connection() -> None:
+    from taskq.testing.assertions import wait_for_condition
+    from taskq.worker import deps as deps_mod
+
+    gate = deps_mod.ReloadGate()
+    conn = _FakeConn()
+    before = set(deps_mod._drain_tasks)  # pyright: ignore[reportPrivateUsage]  # Why: the background drain owns its task; capture it to exercise cancellation cleanup.
+    with gate.hold(conn):
+        deps_mod._drain_old_conn(conn, "leader_monitor_conn", 5.0, gate=gate)  # pyright: ignore[reportPrivateUsage]
+        await wait_for_condition(
+            lambda: len(deps_mod._drain_tasks - before) == 1,
+            description="background drain task registered",
+        )
+        drain_task = next(iter(deps_mod._drain_tasks - before))
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert not drain_task.done()
+        drain_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await drain_task
+
+    assert conn.terminated
+    assert conn.closed
+
+
+async def test_drain_old_conn_cancelled_before_start_terminates_connection() -> None:
+    from taskq.worker import deps as deps_mod
+
+    class _FailCloseConn(_FakeConn):
+        async def close(self) -> None:
+            raise AssertionError("the cancelled drain body must not start")
+
+    conn = _FailCloseConn()
+    before = set(deps_mod._drain_tasks)  # pyright: ignore[reportPrivateUsage]  # Why: cancel the registered task before the event loop can start it.
+    deps_mod._drain_old_conn(conn, "cron_conn", 5.0)  # pyright: ignore[reportPrivateUsage]
+    drain_task = next(iter(deps_mod._drain_tasks - before))
+
+    drain_task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await drain_task
+
+    await wait_for(conn.closed_event, timeout=5.0, description="cancelled drain termination")
+    assert conn.terminated
+
+
+async def test_reload_gate_hold_tracks_resource_identity_and_quiet() -> None:
+    from taskq.worker import deps as deps_mod
+
+    gate = deps_mod.ReloadGate()
+    conn = _FakeConn()
+    other = _FakeConn()
+    with gate.hold(conn):
+        waiter = asyncio.create_task(gate.await_quiet(conn, drain_timeout=1.0))
+        await asyncio.sleep(0)
+        assert not waiter.done()
+        assert await gate.await_quiet(other, drain_timeout=0.0) is True
+        assert await gate.await_quiet(conn, drain_timeout=0.0) is False
+    assert await waiter is True
+    assert await gate.await_quiet(conn, drain_timeout=0.0) is True
