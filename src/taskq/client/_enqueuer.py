@@ -87,7 +87,7 @@ from taskq.exceptions import (
     SchemaNotMigratedError,
     SubEnqueueError,
 )
-from taskq.settings import ActorDefaultsMode
+from taskq.settings import ActorDefaultsMode, validate_actor_defaults_mode
 from taskq.types import BackpressureSnapshot
 
 if TYPE_CHECKING:
@@ -551,11 +551,26 @@ class SubJobEnqueuer:
         capacity_cache: ActorCapacityCache | None = None,
         queues_strict: bool = False,
         env_queues: Sequence[str] | None = None,
-        actor_defaults: ActorDefaultsMode = "literal",
+        actor_defaults: ActorDefaultsMode | None = None,
         transaction_conn: ConnLike | None = None,
         idempotency_max_bytes: int = MAX_IDEMPOTENCY_KEY_BYTES,
         allow_autonomous: bool = False,
     ) -> None:
+        # An omitted mode inherits the injected cache's mode (or "literal"
+        # when constructing it here). An explicit mode must agree with that
+        # cache rather than being silently ignored.
+        resolved_actor_defaults = (
+            capacity_cache.actor_defaults
+            if capacity_cache is not None and actor_defaults is None
+            else validate_actor_defaults_mode(
+                "literal" if actor_defaults is None else actor_defaults
+            )
+        )
+        if capacity_cache is not None and resolved_actor_defaults != capacity_cache.actor_defaults:
+            raise ValueError(
+                f"actor_defaults={resolved_actor_defaults!r} conflicts with "
+                f"capacity_cache.actor_defaults={capacity_cache.actor_defaults!r}"
+            )
         self._loop_scope_resolved = loop_scope_resolved
         self._allow_autonomous = allow_autonomous or (worker_pool is not None)
         self._backend = backend
@@ -567,7 +582,7 @@ class SubJobEnqueuer:
                 backend,
                 queues_strict=queues_strict,
                 env_queues=env_queues,
-                actor_defaults=actor_defaults,
+                actor_defaults=resolved_actor_defaults,
             )
         )
         self._transaction_conn = transaction_conn

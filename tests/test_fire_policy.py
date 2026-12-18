@@ -179,6 +179,17 @@ def test_fire_defaults_prefer_stored_values_over_the_declaration(
     assert _fire(config, policy) == expected
 
 
+def test_fire_defaults_deduplicate_tags() -> None:
+    assert _fire(_stored_config(tags=("billing", "billing")), _DECLARED) == (7, ("billing",))
+
+
+def test_fire_defaults_reject_invalid_stored_or_declared_tags() -> None:
+    with pytest.raises(ValueError, match="fire tags"):
+        _fire(_stored_config(tags=("not a tag",)), _DECLARED)
+    with pytest.raises(ValueError, match="fire tags"):
+        _fire(_stored_config(), ActorFirePolicy(tags=("not a tag",)))
+
+
 class _LegacyPolicy:
     """The policy shape existing hosts supplied before the newer fields."""
 

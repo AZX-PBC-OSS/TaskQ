@@ -27,6 +27,7 @@ from datetime import datetime, timedelta
 from typing import Any, Final, Literal, Protocol
 
 from taskq._ids import new_job_id
+from taskq._tags import validate_and_dedup_tags
 from taskq.actor import ActorRef
 from taskq.backend._protocol import EnqueueArgs, IdentityKey, parse_retry_kind
 from taskq.retry import time_budget_as_interval
@@ -276,6 +277,7 @@ def build_fire_enqueue_args(
     if policy is not None and policy.singleton:
         stamped_metadata["singleton"] = True
     priority, tags, _ = _resolve_fire_defaults(config, policy)
+    tags = validate_and_dedup_tags(tags, what=f"actor {actor!r} fire tags")
     return EnqueueArgs(
         id=new_job_id(),
         actor=actor,

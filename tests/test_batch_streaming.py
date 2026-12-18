@@ -17,7 +17,11 @@ from taskq.exceptions import BatchMaxPendingExceededError
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.in_memory import InMemoryBackend
-from tests._actor_defaults import SnapshotCountingBackend, stored_defaults_client
+from tests._actor_defaults import (
+    SnapshotCountingBackend,
+    stored_defaults_client,
+    stored_defaults_settings,
+)
 
 _START = datetime(2025, 1, 1, tzinfo=UTC)
 
@@ -382,6 +386,39 @@ async def test_plain_stream_applies_stored_defaults_per_chunk() -> None:
     rows = list(backend._jobs.values())  # type: ignore[reportPrivateUsage]  # Why: the written rows are the observable output.
     assert [row.priority for row in rows] == [0, 0, 0]
     assert [row.tags for row in rows] == [("stored", "item")] * 3
+
+
+async def test_plain_stream_refreshes_expired_defaults_between_chunks() -> None:
+    """A slow stream must not carry an expired snapshot into later chunks.
+
+    The actor stays the same across chunks, so per-actor cap memoization cannot
+    be allowed to skip the cache's TTL check on the next chunk.
+    """
+    backend = SnapshotCountingBackend(FakeClock(start=_START))
+    backend.register_actor_config(
+        actor=_defaults_actor.name, default_priority=1, actor_tags=("first",)
+    )
+    client = JobsClient(
+        backend=backend,
+        clock=FakeClock(start=_START),
+        settings=stored_defaults_settings(),
+        capacity_cache_ttl=0,
+    )
+
+    def _stream() -> Iterable[EnqueueItem[None]]:
+        yield _defaults_item(0)
+        backend.register_actor_config(
+            actor=_defaults_actor.name, default_priority=2, actor_tags=("second",)
+        )
+        yield _defaults_item(1)
+
+    handle = await client.enqueue_batch_streaming(_stream(), chunk_size=1)
+
+    assert [(member.row.priority, member.row.tags) for member in handle.item_handles] == [
+        (1, ("first",)),
+        (2, ("second",)),
+    ]
+    assert backend.snapshot_reads == 2
 
 
 async def test_plain_stream_validates_a_chunk_before_resolving_it() -> None:

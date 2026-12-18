@@ -87,7 +87,14 @@ from typing import Any, Protocol, cast
 
 import structlog
 
-from taskq.backend._protocol import BACKEND_PROTOCOL_VERSION, ActorSnapshot, Backend
+from taskq._tags import validate_and_dedup_tags
+from taskq.backend._protocol import (
+    BACKEND_PROTOCOL_VERSION,
+    ActorSnapshot,
+    Backend,
+    _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: folded snapshots must satisfy the same queue contract as actor declarations and enqueue args.
+)
+from taskq.constants import check_priority_domain
 from taskq.exceptions import UnknownQueueError
 from taskq.obs import record_capacity_refresh_failure
 from taskq.settings import ActorDefaultsMode, validate_actor_defaults_mode
@@ -154,6 +161,8 @@ def _validated_actor_rows(value: object) -> dict[str, int | None]:
     for actor, cap in cast("dict[object, object]", value).items():
         if not isinstance(actor, str) or (cap is not None and type(cap) is not int):
             raise TypeError("get_actor_max_pending returned a malformed mapping entry")
+        if cap is not None and cap < 0:
+            raise ValueError(f"get_actor_max_pending returned negative max_pending for {actor!r}")
         rows[actor] = cap
     return rows
 
@@ -204,6 +213,20 @@ def _validated_actor_snapshots(value: object) -> dict[str, ActorSnapshot]:
             or any(type(tag) is not str for tag in cast("tuple[object, ...]", actor_tags))
         ):
             raise TypeError(f"get_actor_snapshots returned non-tuple actor_tags for {actor!r}")
+        # Type-correct but domain-invalid values are malformed too: caching
+        # them would make a later enqueue raise or bypass tag validation
+        # instead of taking this read's fail-open path.
+        _validate_queue_name(queue)
+        if max_pending is not None and max_pending < 0:
+            raise ValueError(f"get_actor_snapshots returned negative max_pending for {actor!r}")
+        if default_priority is not None:
+            check_priority_domain(
+                default_priority, what=f"get_actor_snapshots default_priority for {actor!r}"
+            )
+        if actor_tags is not None:
+            validate_and_dedup_tags(
+                actor_tags, what=f"get_actor_snapshots actor_tags for {actor!r}"
+            )
         snapshots[actor] = snapshot
     return snapshots
 
@@ -641,7 +664,8 @@ class ActorCapacityCache:
         literal_tags: tuple[str, ...],
     ) -> tuple[int, tuple[str, ...]]:
         """Resolve *actor_name*'s effective ``(priority, tags)`` from the
-        CURRENT snapshot — zero I/O, no refresh, no lock, never raises.
+        CURRENT snapshot — zero I/O, no refresh or lock. The first-use backend
+        capability check may raise ``TypeError``.
 
         Under ``actor_defaults="literal"`` this always returns the
         declaration's own values. Under ``"stored"`` a non-NULL stored
@@ -664,8 +688,9 @@ class ActorCapacityCache:
         return (priority, tags)
 
     def peek_max_pending(self, actor: str, literal: int | None) -> int | None:
-        """Resolve *actor*'s effective cap from the CURRENT snapshot ,
-        no refresh, no I/O, no lock, never raises.
+        """Resolve *actor*'s effective cap from the CURRENT snapshot — zero I/O,
+        no refresh or lock. The first-use backend capability check may raise
+        ``TypeError``.
 
         Why a sync variant: :meth:`JobsClient.enqueue_batch_streaming`'s
         atomic arm builds its ``EnqueueArgs`` inside a SYNC generator the

@@ -575,7 +575,7 @@ class JobsClient:
         await self._exit_stack.aclose()
 
     def invalidate_actor_capacity_cache(self) -> None:
-        """Drop the cached ``actor_config.max_pending`` snapshot.
+        """Drop the cached ``actor_config`` snapshot, including actor defaults.
 
         The next enqueue refreshes from the backend instead of waiting
         out the TTL. Not needed in normal operation (staleness is
@@ -1521,13 +1521,19 @@ class JobsClient:
                             idempotency_max_bytes=self._idempotency_max_bytes,
                             item_index_base=chunk_offset,
                         )
+                        # Check the snapshot's TTL even when every actor is
+                        # already memoized from an earlier chunk; a slow stream
+                        # must not carry expired caps or actor defaults forward.
+                        # Within the TTL this is a no-I/O check, and it stays
+                        # after validation so an invalid chunk pays no read.
+                        await self._capacity_cache.refresh()
                         # Then resolve the strictest effective caps for every
                         # actor in the chunk (tightening effective_mp across
                         # chunks) and stamp them with any stored actor
                         # defaults, so operator overrides and stricter
                         # same-name variants govern the chunk regardless of
                         # item order.
-                        await self._capacity_cache.resolve_batch_max_pending(
+                        self._capacity_cache.resolve_batch_max_pending_sync(
                             (ci.actor_ref for ci in chunk_items),
                             effective=effective_mp,
                         )

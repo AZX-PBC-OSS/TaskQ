@@ -57,7 +57,7 @@ def _make_actor_ref(
 def _make_enqueuer(
     backend: InMemoryBackend | None = None,
     *,
-    actor_defaults: ActorDefaultsMode = "literal",
+    actor_defaults: ActorDefaultsMode | None = None,
     capacity_cache: ActorCapacityCache | None = None,
 ) -> SubJobEnqueuer:
     if backend is None:

@@ -20,6 +20,7 @@ from taskq.actor import ActorRef, actor
 from taskq.backend._protocol import ActorSnapshot, BatchRow, EnqueueArgs, JobId, JobRow
 from taskq.batch import BatchHandle, EnqueueItem
 from taskq.batch_policy import AbortBatchAfter
+from taskq.client._capacity import ActorCapacityCache
 from taskq.client._enqueuer import (
     SubJobEnqueuer,
     _root_job_id_var,
@@ -87,6 +88,41 @@ def _make_actor_ref(
 def _make_backend() -> InMemoryBackend:
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
     return InMemoryBackend(clock=clock)
+
+
+def test_injected_cache_does_not_bypass_actor_defaults_validation() -> None:
+    backend = _make_backend()
+    shared_cache = _make_enqueuer(backend=backend).capacity_cache
+
+    with pytest.raises(ValueError, match="actor_defaults"):
+        SubJobEnqueuer(
+            loop_scope_resolved=None,
+            worker_pool=_SENTINEL_POOL,  # type: ignore[arg-type]  # Why: no pool is used before constructor validation refuses.
+            backend=backend,
+            capacity_cache=shared_cache,
+            actor_defaults=cast("Any", "bogus"),
+        )
+
+
+@pytest.mark.parametrize(
+    ("cache_mode", "requested_mode"),
+    [("literal", "stored"), ("stored", "literal")],
+    ids=["stored-request-ignored", "literal-request-ignored"],
+)
+def test_injected_cache_rejects_actor_defaults_mismatch(
+    cache_mode: Literal["literal", "stored"], requested_mode: Literal["literal", "stored"]
+) -> None:
+    backend = _make_backend()
+    shared_cache = ActorCapacityCache(backend, actor_defaults=cache_mode)
+
+    with pytest.raises(ValueError, match=r"actor_defaults.*capacity_cache"):
+        SubJobEnqueuer(
+            loop_scope_resolved=None,
+            worker_pool=_SENTINEL_POOL,  # type: ignore[arg-type]  # Why: no pool is used before constructor validation refuses.
+            backend=backend,
+            capacity_cache=shared_cache,
+            actor_defaults=requested_mode,
+        )
 
 
 def _make_enqueuer(

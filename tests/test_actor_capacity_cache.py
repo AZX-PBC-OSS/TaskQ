@@ -304,8 +304,8 @@ async def test_literal_mode_falls_back_to_legacy_v3_reads() -> None:
 
 @pytest.mark.parametrize(
     "payload",
-    [["not", "a", "dict"], {"legacy_actor": "2"}, {1: 2}],
-    ids=["not-a-dict", "non-int-cap", "non-string-actor"],
+    [["not", "a", "dict"], {"legacy_actor": "2"}, {"legacy_actor": -1}, {1: 2}],
+    ids=["not-a-dict", "non-int-cap", "negative-cap", "non-string-actor"],
 )
 async def test_literal_mode_malformed_legacy_rows_fail_open(payload: object) -> None:
     """The v3 fallback validates its payload before caching it, just as the
@@ -1028,8 +1028,22 @@ async def test_malformed_snapshot_response_fails_open_without_poisoning_state() 
         ActorSnapshot(queue="default", default_priority=cast("Any", "4")),
         ActorSnapshot(queue="default", actor_tags=cast("Any", ["stored"])),
         ActorSnapshot(queue="default", actor_tags=cast("Any", ("stored", 7))),
+        ActorSnapshot(queue="not a queue"),
+        ActorSnapshot(queue="default", max_pending=-1),
+        ActorSnapshot(queue="default", default_priority=40_000),
+        ActorSnapshot(queue="default", actor_tags=("not a tag",)),
     ],
-    ids=["queue", "max-pending", "default-priority", "tag-container", "tag-element"],
+    ids=[
+        "queue",
+        "max-pending",
+        "default-priority",
+        "tag-container",
+        "tag-element",
+        "queue-domain",
+        "negative-max-pending",
+        "priority-domain",
+        "tag-grammar",
+    ],
 )
 async def test_malformed_snapshot_fields_fail_open_without_caching(
     snapshot: ActorSnapshot,
