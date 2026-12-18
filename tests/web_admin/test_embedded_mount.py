@@ -46,9 +46,10 @@ from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
 from jinja2 import DictLoader, Environment
-from starlette.datastructures import State
+from starlette.datastructures import State, URLPath
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.routing import Host
+from starlette.routing import BaseRoute, Host, Match, NoMatchFound
+from starlette.types import Scope
 
 from taskq import TaskQ
 from taskq._fire_policy import ActorFirePolicy
@@ -60,7 +61,6 @@ from taskq.web._sse_limit import acquire_pool_listen_slot
 from taskq.web.admin import (
     AdminBundle,
     AdminPoolUnavailableError,
-    _auth_redirect,
     create_router,
     get_base_path,
     get_csrf_token,
@@ -2586,6 +2586,74 @@ def test_first_host_error_does_not_compile_an_unrelated_included_host_router(
         "first host error classification must not compile unrelated host routers"
     )
 
+    sentinel_response = client.get("/unrelated/sentinel/ok")
+    assert sentinel_response.status_code == 200
+    assert len(compiled) > baseline, "the compilation counter must observe a real compilation"
+
+
+def _wrap_route_compilation_counter(
+    route: APIRoute,
+    compiled: list[str],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = route.get_route_handler
+    route_name = route.name
+
+    def counting_get_route_handler() -> Callable[..., Any]:
+        compiled.append(route_name)
+        return original()
+
+    monkeypatch.setattr(route, "get_route_handler", counting_get_route_handler)
+
+
+@pytest.mark.parametrize(
+    ("trigger_path", "expected_status"),
+    [("/host/not-found", 404), ("/host/validate", 422)],
+    ids=["host-404", "host-422"],
+)
+def test_first_host_error_does_not_compile_included_admin_bundle_routes(
+    trigger_path: str,
+    expected_status: int,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """First host error classification resolves the included admin index route
+    without compiling the admin bundle's own routes."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    pool = _StubPool()
+    bundle = create_router(pool, base_path="/admin")
+    compiled: list[str] = []
+    wrapped_count = 0
+    for route in bundle.router.routes:
+        if isinstance(route, APIRoute):
+            _wrap_route_compilation_counter(route, compiled, monkeypatch)
+            wrapped_count += 1
+    assert wrapped_count > 0
+
+    app = FastAPI()
+
+    @app.get("/host/not-found", name="host_not_found")
+    async def host_not_found() -> None:
+        raise HTTPException(status_code=404, detail="not found")
+
+    @app.get("/host/validate", name="host_validate")
+    async def host_validate(required: int) -> dict[str, int]:
+        return {"required": required}
+
+    setup_admin_state(app, bundle)
+    app.include_router(bundle.router, prefix="/admin")
+    baseline = len(compiled)
+
+    client = TestClient(app, raise_server_exceptions=False)
+    response = client.get(trigger_path, headers={"Accept": "text/html"})
+    assert response.status_code == expected_status
+    assert len(compiled) == baseline, (
+        "first host error classification must not compile the included admin bundle"
+    )
+
+    admin_response = client.get("/admin/queues")
+    assert admin_response.status_code == 200
+    assert len(compiled) > baseline, "the compilation counter must observe a real compilation"
+
 
 class _RecordingMiddleware:
     """Pure ASGI middleware that records visited paths on the live instance."""
@@ -2785,14 +2853,28 @@ def test_setup_reclaims_an_admin_exception_key_the_host_displaced_in_the_live_st
     assert host_side.text == "host-404"
 
 
+class _LookupCountingRoute(BaseRoute):
+    """Non-matching route that records route-table lookups via Starlette's API."""
+
+    def __init__(self) -> None:
+        self.lookups: list[str] = []
+
+    def matches(self, scope: Scope) -> tuple[Match, Scope]:
+        return Match.NONE, {}
+
+    def url_path_for(self, name: str, /, **path_params: Any) -> URLPath:
+        self.lookups.append(name)
+        raise NoMatchFound(name, path_params)
+
+
 def test_mount_prefix_resolution_caches_lazily_and_invalidates_on_rebuild(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Mount prefix lookup resolves lazily after late ``include_router``,
     reuses the cached prefix across host and admin error classifications
-    without repeating ``resolve_route_path`` scans, and invalidates when a
-    rebuilt installation moves the mount without compiling an unrelated
-    included host router."""
+    without repeating route-table scans, and invalidates when a rebuilt
+    installation moves the mount without compiling an unrelated included
+    host router."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     compiled: list[str] = []
 
@@ -2800,22 +2882,15 @@ def test_mount_prefix_resolution_caches_lazily_and_invalidates_on_rebuild(
     sentinel_sub_app.include_router(_compile_counting_router(compiled))
     app = FastAPI()
     app.mount("/unrelated", sentinel_sub_app)
+    lookup_counter = _LookupCountingRoute()
+    app.router.routes.insert(0, lookup_counter)
     sentinel_baseline = len(compiled)
-
-    resolve_calls: list[str] = []
-    original_resolve = _auth_redirect.resolve_route_path
-
-    def counting_resolve_route_path(app_arg: object, route_name: str) -> str | None:
-        resolve_calls.append(route_name)
-        return original_resolve(app_arg, route_name)
-
-    monkeypatch.setattr(_auth_redirect, "resolve_route_path", counting_resolve_route_path)
 
     first_bundle = create_router(  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
         UnreachablePgPool(), base_path="/admin"
     )
     setup_admin_state(app, first_bundle)
-    assert resolve_calls == [], (
+    assert lookup_counter.lookups == [], (
         "setup_admin_state must not scan routes eagerly before include_router"
     )
     assert len(compiled) == sentinel_baseline
@@ -2824,7 +2899,15 @@ def test_mount_prefix_resolution_caches_lazily_and_invalidates_on_rebuild(
     pre_include_miss = client.get("/host/before-include", headers={"Accept": "text/html"})
     assert pre_include_miss.status_code == 404
     assert "TaskQ Admin" not in pre_include_miss.text
-    assert len(resolve_calls) == 1
+    assert len(lookup_counter.lookups) == 1
+    assert len(compiled) == sentinel_baseline
+
+    second_pre_include_miss = client.get("/host/before-include-2", headers={"Accept": "text/html"})
+    assert second_pre_include_miss.status_code == 404
+    assert "TaskQ Admin" not in second_pre_include_miss.text
+    assert len(lookup_counter.lookups) == 1, (
+        "a cached miss must avoid rescanning while the route count is unchanged"
+    )
     assert len(compiled) == sentinel_baseline
 
     # Adding the router changes the route table, invalidating the cached miss.
@@ -2833,7 +2916,7 @@ def test_mount_prefix_resolution_caches_lazily_and_invalidates_on_rebuild(
     first_host_404 = client.get("/host/missing-1", headers={"Accept": "text/html"})
     assert first_host_404.status_code == 404
     assert "TaskQ Admin" not in first_host_404.text
-    assert len(resolve_calls) == 2
+    assert len(lookup_counter.lookups) == 2
     assert len(compiled) == sentinel_baseline
 
     # Repeated host 404s and admin error renders reuse the cached prefix.
@@ -2849,7 +2932,9 @@ def test_mount_prefix_resolution_caches_lazily_and_invalidates_on_rebuild(
     admin_machine = client.get("/admin/jobs/count")
     assert admin_machine.status_code == 503
     assert admin_machine.json() == {"detail": "postgres_unavailable"}
-    assert len(resolve_calls) == 2, "cached mount prefix must avoid repeated route-table scans"
+    assert len(lookup_counter.lookups) == 2, (
+        "cached mount prefix must avoid repeated route-table scans"
+    )
     assert len(compiled) == sentinel_baseline
 
     # Rebuilding and moving the mount invalidates the cache on setup_admin_state.
@@ -2862,7 +2947,7 @@ def test_mount_prefix_resolution_caches_lazily_and_invalidates_on_rebuild(
     old_prefix_404 = client.get("/admin/no-such-page", headers={"Accept": "text/html"})
     assert old_prefix_404.status_code == 404
     assert "TaskQ Admin" not in old_prefix_404.text
-    assert len(resolve_calls) == 3
+    assert len(lookup_counter.lookups) == 3
     assert len(compiled) == sentinel_baseline
 
     moved_page = client.get("/backoffice/queues", headers={"Accept": "text/html"})
@@ -2872,8 +2957,14 @@ def test_mount_prefix_resolution_caches_lazily_and_invalidates_on_rebuild(
     moved_machine = client.get("/backoffice/jobs/count")
     assert moved_machine.status_code == 503
     assert moved_machine.json() == {"detail": "postgres_unavailable"}
-    assert len(resolve_calls) == 3, "moved mount prefix must be cached after first lookup"
+    assert len(lookup_counter.lookups) == 3, "moved mount prefix must be cached after first lookup"
     assert len(compiled) == sentinel_baseline
+
+    sentinel_response = client.get("/unrelated/sentinel/ok")
+    assert sentinel_response.status_code == 200
+    assert len(compiled) > sentinel_baseline, (
+        "the compilation counter must observe a real compilation"
+    )
 
 
 def test_a_new_bundle_moves_the_admin_mount_and_returns_the_old_prefix(

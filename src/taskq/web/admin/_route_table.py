@@ -61,12 +61,13 @@ def _iter_route_names(routes: Sequence[BaseRoute], visiting: set[int]) -> Iterat
 
 
 def resolve_route_path(app: object, route_name: str) -> str | None:
-    """Resolve *route_name* to a path the way ``app.url_path_for`` would.
+    """Resolve *route_name* to a path with Starlette/FastAPI dispatch semantics.
 
-    Returns ``None`` instead of raising ``NoMatchFound``. A plain application
-    route table is walked in dispatch order without compiling its included
-    routers; a static built-in ``APIRoute`` needs no compilation at all. Any
-    shape that cannot be walked safely is delegated to the public
+    Returns ``None`` instead of raising ``NoMatchFound``. Walks ``app.routes``
+    in dispatch order (delegating directly to ``app.url_path_for`` when *app*
+    does not expose a ``Sequence`` ``routes`` attribute). Static ``APIRoute``
+    instances that inherit ``APIRoute.url_path_for`` unchanged resolve without
+    compiling included routers; any other shape is delegated to the public
     ``url_path_for`` of the outermost route that owns it.
     """
     routes: object = getattr(app, "routes", None)
@@ -145,7 +146,8 @@ def _resolve_route_path_in(
                     continue
                 path: object = getattr(route, "path", None)
                 if (
-                    type(route) is APIRoute
+                    isinstance(route, APIRoute)
+                    and type(route).url_path_for is APIRoute.url_path_for
                     and "url_path_for" not in route.__dict__
                     and isinstance(path, str)
                     and "{" not in path

@@ -160,6 +160,42 @@ def test_resolve_route_path_matches_host_nested_inside_an_included_router() -> N
     _assert_parity(app, "h", None)
 
 
+def test_resolve_route_path_matches_nested_named_mounts_and_hosts() -> None:
+    inner_mount = Mount(
+        "/inner",
+        routes=[Route("/leaf", _starlette_endpoint, name="leaf")],
+        name="inner",
+    )
+    outer_mount = Mount("/outer", routes=[inner_mount], name="outer")
+    host_app = FastAPI()
+    host_app.router.routes.append(
+        Mount(
+            "/sub",
+            routes=[Route("/leaf", _starlette_endpoint, name="leaf")],
+            name="sub",
+        )
+    )
+    app = FastAPI()
+    app.router.routes.append(outer_mount)
+    app.router.routes.append(Host("example.org", app=host_app, name="host"))
+
+    _assert_parity(app, "outer:inner:leaf", "/outer/inner/leaf")
+    _assert_parity(app, "inner:leaf", None)
+    _assert_parity(app, "host:sub:leaf", "/sub/leaf")
+    _assert_parity(app, "sub:leaf", None)
+
+
+def test_resolve_route_path_matches_a_named_mount_with_an_included_router() -> None:
+    sub_app = FastAPI()
+    sub_app.include_router(_router_with_route("/leaf", "included"), prefix="/v1")
+    app = FastAPI()
+    app.mount("/mounted", sub_app, name="mnt")
+
+    _assert_parity(app, "mnt:included", "/mounted/v1/leaf")
+    _assert_parity(app, "included", None)
+    _assert_parity(app, "mnt:missing", None)
+
+
 def test_resolve_route_path_matches_a_directly_registered_api_route() -> None:
     app = FastAPI()
     app.router.add_api_route("/flat", _api_endpoint, name="flat")
@@ -297,6 +333,10 @@ def test_iter_route_names_sees_later_route_table_additions() -> None:
     assert list(iter_route_names(app.routes[-1:])) == ["first", "second"]
 
 
+def test_iter_route_names_falls_back_for_an_opaque_route() -> None:
+    assert list(iter_route_names([_OpaqueRoute("opaque_leaf", "/opaque/")])) == ["opaque_leaf"]
+
+
 def test_resolve_route_path_does_not_compile_preceding_included_routers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -347,3 +387,27 @@ def test_resolve_route_path_skips_compilation_for_a_static_built_in_route_under_
     response = TestClient(app).get("/api/static")
     assert response.status_code == 200
     assert compiled == ["static"]
+
+
+def test_resolve_route_path_skips_compilation_for_an_api_route_subclass_inheriting_url_path_for() -> (
+    None
+):
+    compiled: list[str] = []
+
+    class _CountingApiRoute(APIRoute):
+        def get_route_handler(self) -> Callable[..., Any]:
+            compiled.append(self.name)
+            return super().get_route_handler()
+
+    router = APIRouter(route_class=_CountingApiRoute)
+    router.add_api_route("/static", _api_endpoint, name="subclass_static")
+    app = FastAPI()
+    app.include_router(router, prefix="/api")
+    baseline = len(compiled)
+
+    assert resolve_route_path(app, "subclass_static") == "/api/static"
+    assert len(compiled) == baseline
+    assert str(app.url_path_for("subclass_static")) == "/api/static"
+    response = TestClient(app).get("/api/static")
+    assert response.status_code == 200
+    assert len(compiled) > baseline
