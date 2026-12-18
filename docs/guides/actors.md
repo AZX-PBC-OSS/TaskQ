@@ -1125,7 +1125,8 @@ ones. See [Jobs and Clients: Tags](jobs-clients.md#tags).
 `ctx.jobs.enqueue()` and `ctx.jobs.enqueue_batch()` fall back to the worker pool
 and commit sub-jobs independently of the parent transaction, so sub-jobs persist
 even if the parent later raises. The worker logs `sub_enqueue_autonomous_fallback`
-once at startup and again on every 100th such sub-enqueue. Registering an
+once at startup and again whenever autonomous sub-enqueues cross a 100-job
+boundary. Registering an
 `asyncpg.Pool` at `Scope.LOOP` does not enable the transactional path; the path
 keys on `Connection`. Set `TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES=true` when
 autonomous sub-enqueues are intentional: the startup warning is replaced by one

@@ -866,7 +866,7 @@ class SubJobEnqueuer:
         return None, False
 
     def _record_autonomous_enqueues(self, count: int) -> None:
-        """Account for autonomous writes and warn when a call crosses a 100-job boundary."""
+        """Account for autonomous writes and warn on 100-job boundaries when enabled."""
         previous_count = self._autonomous_enqueue_count
         self._autonomous_enqueue_count += count
         if (
