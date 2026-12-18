@@ -15,6 +15,7 @@ pytest.importorskip("httpx")
 
 import asyncpg
 import httpx
+import structlog.testing
 from pydantic import BaseModel
 
 from taskq._ids import new_job_id
@@ -675,11 +676,19 @@ async def test_closed_taskq_client_degrades_to_503(
             assert first.status_code == 200
             await client.close()
             for path in ("/runs", f"/jobs/{new_job_id()}/tree"):
-                response = await http.get(path)
+                with structlog.testing.capture_logs() as logs:
+                    response = await http.get(path)
                 assert response.status_code == 503
                 assert response.json() == {"detail": "postgres_unavailable"}
                 assert response.headers["retry-after"] == "2"
                 assert response.headers["cache-control"] == "no-store"
+                outage_logs = [
+                    entry for entry in logs if entry.get("event") == "runs-postgres-unavailable"
+                ]
+                assert outage_logs, logs
+                assert outage_logs[0]["log_level"] == "warning"
+                assert outage_logs[0]["reason"] == "client_closed"
+                assert outage_logs[0]["error_type"] == "AdminPoolUnavailableError"
     finally:
         await client.close()
 
@@ -702,7 +711,7 @@ async def test_resolve_pg_pool_serves_live_requests_with_no_store(
 
 
 @pytest.mark.integration
-async def test_trace_route_exposes_decisions_possibly_pruned(
+async def test_trace_and_decision_routes_expose_decisions_possibly_pruned(
     clean_pg_conn: asyncpg.Connection,
     runs_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
@@ -711,9 +720,18 @@ async def test_trace_route_exposes_decisions_possibly_pruned(
     workflow_app, run_id = await _run_review_workflow(runs_pool, schema)
     router = create_router(runs_pool, schema=schema, workflow_app=workflow_app)
     async with _client(router) as client:
-        before = await client.get(f"/runs/{run_id}/trace")
-        assert before.status_code == 200, before.text
-        assert before.json()["decisions_possibly_pruned"] is False
+        steps_resp = await client.get(f"/runs/{run_id}/steps")
+        assert steps_resp.status_code == 200, steps_resp.text
+        node_job_id = steps_resp.json()["items"][0]["job_id"]
+
+        for path in (
+            f"/runs/{run_id}/trace",
+            f"/runs/{run_id}/decisions",
+            f"/jobs/{node_job_id}/decisions",
+        ):
+            before = await client.get(path)
+            assert before.status_code == 200, (path, before.text)
+            assert before.json()["decisions_possibly_pruned"] is False, path
 
         await clean_pg_conn.execute(
             f'INSERT INTO "{schema}".job_events_prune_state '  # noqa: S608  # Why: schema is fixture-derived.
@@ -723,6 +741,11 @@ async def test_trace_route_exposes_decisions_possibly_pruned(
             "SET pruned_through_id = EXCLUDED.pruned_through_id, "
             "    updated_at = EXCLUDED.updated_at"
         )
-        after = await client.get(f"/runs/{run_id}/trace")
-        assert after.status_code == 200, after.text
-        assert after.json()["decisions_possibly_pruned"] is True
+        for path in (
+            f"/runs/{run_id}/trace",
+            f"/runs/{run_id}/decisions",
+            f"/jobs/{node_job_id}/decisions",
+        ):
+            after = await client.get(path)
+            assert after.status_code == 200, (path, after.text)
+            assert after.json()["decisions_possibly_pruned"] is True, path

@@ -33,18 +33,13 @@ __all__ = ["ReviewSql", "review_sql"]
 _SQL_CACHE_SIZE: Final[int] = 32
 
 #: Aggregate one run's node derivation facts and per-status counts without
-#: streaming the node rows into Python. The held join reads every held signal
-#: for the run, so truncating the hold summary projection never changes the
-#: derived status.
+#: streaming the node rows into Python. Held detection uses the canonical
+#: in-row dispatch fence (``metadata ? 'hold'``), matching
+#: ``WORKFLOW_PROGRESS_SQL``, so truncating hold summaries or leaving a dead
+#: hold stamp never disagrees with dispatch.
 _RUN_NODE_SUMMARY_TEMPLATE: Final[str] = (
     """\
-WITH held AS (
-    SELECT DISTINCT s.node_key, s.map_index
-    FROM "{schema}".wf_signals s
-    WHERE s.workflow_id = $1::uuid
-      AND s.status = 'held'
-),
-grouped AS (
+WITH grouped AS (
     SELECT n.status,
            count(*)::bigint AS count,
            bool_or(n.status = 'running') AS has_running,
@@ -68,14 +63,11 @@ grouped AS (
         SELECT j.status::text AS status,
                j.deps_pending,
                j.metadata->>'blocking_reason' AS blocking_reason,
-               (h.node_key IS NOT NULL) AS held,
+               (j.metadata ? 'hold') AS held,
                """
     + absorbed_projection("j")
     + """ AS absorbed
         FROM "{schema}".jobs j
-        LEFT JOIN held h
-          ON h.node_key = j.step_key
-         AND h.map_index IS NOT DISTINCT FROM j.map_index
         WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
           AND j.metadata ? 'flow_id'
           AND j.step_key <> '__flow__'
@@ -114,6 +106,8 @@ class ReviewSql:
 
     runs_page: str
     runs_page_after: str
+    runs_page_workflow: str
+    runs_page_workflow_after: str
     run_root: str
     run_node_summary: str
     run_holds: str
@@ -122,8 +116,12 @@ class ReviewSql:
     steps_page: str
     steps_page_after: str
     step_target_static: str
+    step_target_map_by_key: str
+    step_target_map_by_ledger: str
     step_target_map: str
     step_target_id_static: str
+    step_target_id_map_by_key: str
+    step_target_id_map_by_ledger: str
     step_target_id_map: str
     iteration_ledger: str
     ledger_after_terminal_capture_failed: str
@@ -160,21 +158,63 @@ def _step_columns(*, include_payload_result: bool = False) -> str:
 def _render_review_sql(schema: str) -> ReviewSql:
     require_schema(schema)
 
-    runs_where = (
-        f'FROM "{schema}".jobs j\n'
-        "WHERE j.step_key = '__flow__'\n"
-        "  AND ($1::jsonb IS NULL OR j.metadata @> $1::jsonb)\n"
-        f'  AND ($2::"{schema}".job_status IS NULL OR j.status = $2::"{schema}".job_status)'
-    )
-    runs_select = (
-        "SELECT j.id, j.actor, j.queue, j.status, j.created_at, j.started_at, "
+    run_columns = (
+        "j.id, j.actor, j.queue, j.status, j.created_at, j.started_at, "
         "j.finished_at, j.cancel_requested_at, "
         "j.metadata->>'workflow' AS workflow, "
-        "j.metadata->>'parent_flow_id' AS parent_flow_id_text\n"
-        f"{runs_where}\n"
+        "j.metadata->>'parent_flow_id' AS parent_flow_id_text"
     )
-    runs_page = runs_select + "ORDER BY j.id DESC\nLIMIT $3"
-    runs_page_after = runs_select + "  AND j.id < $3::uuid\nORDER BY j.id DESC\nLIMIT $4"
+    # Materialize root ids through the root-only partial index
+    # (jobs_wf_root_retention_idx, INCLUDE (id)) so unfiltered and
+    # status-filtered listings never walk non-root jobs on jobs_pkey.
+    runs_page = (
+        "WITH root_ids AS MATERIALIZED (\n"
+        "    SELECT r.id\n"
+        f'    FROM "{schema}".jobs r\n'
+        "    WHERE r.step_key = '__flow__'\n"
+        f'      AND ($1::"{schema}".job_status IS NULL OR r.status = $1::"{schema}".job_status)\n'
+        "),\n"
+        "page_ids AS (\n"
+        "    SELECT id\n"
+        "    FROM root_ids\n"
+        "    ORDER BY id DESC\n"
+        "    LIMIT $2\n"
+        ")\n"
+        f"SELECT {run_columns}\n"
+        "FROM page_ids p\n"
+        f'JOIN "{schema}".jobs j ON j.id = p.id\n'
+        "ORDER BY j.id DESC"
+    )
+    runs_page_after = (
+        "WITH root_ids AS MATERIALIZED (\n"
+        "    SELECT r.id\n"
+        f'    FROM "{schema}".jobs r\n'
+        "    WHERE r.step_key = '__flow__'\n"
+        f'      AND ($1::"{schema}".job_status IS NULL OR r.status = $1::"{schema}".job_status)\n'
+        "      AND r.id < $2::uuid\n"
+        "),\n"
+        "page_ids AS (\n"
+        "    SELECT id\n"
+        "    FROM root_ids\n"
+        "    ORDER BY id DESC\n"
+        "    LIMIT $3\n"
+        ")\n"
+        f"SELECT {run_columns}\n"
+        "FROM page_ids p\n"
+        f'JOIN "{schema}".jobs j ON j.id = p.id\n'
+        "ORDER BY j.id DESC"
+    )
+    runs_workflow_select = (
+        f"SELECT {run_columns}\n"
+        f'FROM "{schema}".jobs j\n'
+        "WHERE j.step_key = '__flow__'\n"
+        "  AND j.metadata @> $1::jsonb\n"
+        f'  AND ($2::"{schema}".job_status IS NULL OR j.status = $2::"{schema}".job_status)\n'
+    )
+    runs_page_workflow = runs_workflow_select + "ORDER BY j.id DESC\nLIMIT $3"
+    runs_page_workflow_after = (
+        runs_workflow_select + "  AND j.id < $3::uuid\nORDER BY j.id DESC\nLIMIT $4"
+    )
 
     step_select = _step_columns()
     step_filter = (
@@ -216,6 +256,39 @@ def _render_review_sql(schema: str) -> ReviewSql:
     )
     step_target_static = f"SELECT {target_select}, {workflow_subquery}\n{step_target_static_from}"
     step_target_id_static = f"SELECT j.id\n{step_target_static_from}"
+    step_target_map_by_key_from = (
+        f'FROM "{schema}".jobs j\n'
+        "WHERE j.idempotency_scope = $4::text\n"
+        "  AND j.idempotency_key = ANY($5::text[])\n"
+        "  AND j.idempotency_key IS NOT NULL\n"
+        "  AND (j.metadata->>'flow_id')::uuid = $1::uuid\n"
+        f"{map_predicate}"
+        "  AND j.step_key = $2::text\n"
+        "  AND j.map_index = $3::bigint\n"
+        "ORDER BY j.id ASC\n"
+        "LIMIT 1"
+    )
+    step_target_map_by_key = (
+        f"SELECT {target_select}, {workflow_subquery}\n{step_target_map_by_key_from}"
+    )
+    step_target_id_map_by_key = f"SELECT j.id\n{step_target_map_by_key_from}"
+    step_target_map_by_ledger_from = (
+        f'FROM "{schema}".wf_step_ledger l\n'
+        f'JOIN "{schema}".jobs j ON j.id = l.job_id\n'
+        "WHERE l.flow_id = $1::uuid\n"
+        "  AND l.step_key = $2::text\n"
+        "  AND COALESCE(l.map_index, -1) = $3::bigint\n"
+        "  AND (j.metadata->>'flow_id')::uuid = $1::uuid\n"
+        f"{map_predicate}"
+        "  AND j.step_key = $2::text\n"
+        "  AND j.map_index = $3::bigint\n"
+        "ORDER BY l.attempt DESC, l.claim_epoch DESC\n"
+        "LIMIT 1"
+    )
+    step_target_map_by_ledger = (
+        f"SELECT {target_select}, {workflow_subquery}\n{step_target_map_by_ledger_from}"
+    )
+    step_target_id_map_by_ledger = f"SELECT j.id\n{step_target_map_by_ledger_from}"
     step_target_map_from = (
         f'FROM "{schema}".jobs j\n'
         "WHERE (j.metadata->>'flow_id')::uuid = $1::uuid\n"
@@ -369,6 +442,8 @@ LIMIT $4
     return ReviewSql(
         runs_page=runs_page,
         runs_page_after=runs_page_after,
+        runs_page_workflow=runs_page_workflow,
+        runs_page_workflow_after=runs_page_workflow_after,
         run_root=f"""
 SELECT j.id, j.actor, j.queue, j.status, j.created_at, j.started_at,
        j.finished_at, j.cancel_requested_at, j.error_class, j.error_message,
@@ -417,8 +492,12 @@ WHERE j.id = $1::uuid AND j.step_key = '__flow__'
         steps_page=steps_page,
         steps_page_after=steps_page_after,
         step_target_static=step_target_static,
+        step_target_map_by_key=step_target_map_by_key,
+        step_target_map_by_ledger=step_target_map_by_ledger,
         step_target_map=step_target_map,
         step_target_id_static=step_target_id_static,
+        step_target_id_map_by_key=step_target_id_map_by_key,
+        step_target_id_map_by_ledger=step_target_id_map_by_ledger,
         step_target_id_map=step_target_id_map,
         iteration_ledger=iteration_ledger,
         ledger_after_terminal_capture_failed=ledger_after_terminal_capture_failed,

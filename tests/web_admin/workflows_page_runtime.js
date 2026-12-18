@@ -137,6 +137,10 @@ const PANEL_PAYLOADS = {
         error_message: "the failure",
         parent: null,
         timeline: [],
+        decisions: [],
+        decisions_possibly_pruned: true,
+        decisions_truncated: false,
+        decisions_next_cursor: null,
         io: io({ capture_pruned: true }),
         children: [],
         children_total: 0,
@@ -220,7 +224,7 @@ const PANEL_PAYLOADS = {
                 step_key: "done",
                 map_index: null,
                 attempt: 1,
-                iteration: null,
+                iteration: 0,
             },
         ],
         decisions_possibly_pruned: false,
@@ -242,14 +246,39 @@ function panelPayloadFor(url) {
     const payload = PANEL_PAYLOADS[key];
     if (!payload) throw new Error("the harness serves no panel payload for " + key);
     if (url.includes("decisions_cursor=")) {
-        return Object.assign({}, payload, {
+        const isPageTwo = url.includes("%7C1");
+        if (isPageTwo) {
+            return {
+                decisions: [
+                    {
+                        event_id: 2,
+                        occurred_at: "2026-09-27T12:00:01Z",
+                        origin: "actor",
+                        name: "route.choice",
+                        outcome: "continue",
+                        reason: null,
+                        alternatives: [],
+                        correlation_key: null,
+                        data: null,
+                        step_key: key,
+                        map_index: null,
+                        attempt: 1,
+                        iteration: 1,
+                    },
+                ],
+                decisions_possibly_pruned: false,
+                decisions_truncated: true,
+                decisions_next_cursor: "2026-09-27T12:00:01+00:00|2",
+            };
+        }
+        return {
             decisions: [
                 {
-                    event_id: 2,
-                    occurred_at: "2026-09-27T12:00:01Z",
+                    event_id: 3,
+                    occurred_at: "2026-09-27T12:00:02Z",
                     origin: "actor",
                     name: "route.followup",
-                    outcome: "continue",
+                    outcome: "finish",
                     reason: null,
                     alternatives: [],
                     correlation_key: null,
@@ -257,12 +286,17 @@ function panelPayloadFor(url) {
                     step_key: key,
                     map_index: null,
                     attempt: 1,
-                    iteration: null,
+                    iteration: 2,
                 },
             ],
+            decisions_possibly_pruned: false,
             decisions_truncated: false,
             decisions_next_cursor: null,
-        });
+        };
+    }
+    const mapMatch = url.match(/[?&]map_index=(\d+)/);
+    if (mapMatch) {
+        return Object.assign({}, payload, { map_index: Number(mapMatch[1]) });
     }
     return payload;
 }
@@ -711,15 +745,51 @@ async function pageScenario() {
         await settleAll();
         const interactiveClickUrls = requestsSince(page, before);
         const donePanelBeforeMore = panelFacts(page);
-        before = page.requests.length;
+        const panelHeading = mustQuery(doc, '#wf-panel [data-panel="heading"]');
+        const panelStatus = mustQuery(doc, '#wf-panel [data-panel="status"]');
+        const openFocusOnHeading = doc.activeElement === panelHeading;
+        const openAnnouncement = panelStatus.textContent;
         const loadMoreBtn = mustQuery(page.panelBody, '[data-panel-decisions-more="1"]');
+        loadMoreBtn.focus();
+        before = page.requests.length;
         loadMoreBtn.dispatchEvent(
             new domWindow.MouseEvent("click", { bubbles: true, cancelable: true })
         );
         await settleAll();
-        const loadMoreUrls = requestsSince(page, before);
+        const loadMorePage2Urls = requestsSince(page, before);
+        const loadMoreSameButton =
+            page.panelBody.querySelector('[data-panel-decisions-more="1"]') === loadMoreBtn;
+        const loadMoreFocusKeptOnButton = doc.activeElement === loadMoreBtn;
+        const loadMorePage2Announcement = panelStatus.textContent;
+
+        before = page.requests.length;
+        loadMoreBtn.dispatchEvent(
+            new domWindow.MouseEvent("click", { bubbles: true, cancelable: true })
+        );
+        await settleAll();
+        const loadMorePage3Urls = requestsSince(page, before);
+        const loadMoreUrls = loadMorePage2Urls.concat(loadMorePage3Urls);
         const donePanelAfterMore = panelFacts(page);
-        const panelLoading = mustQuery(doc, '#wf-panel [data-panel="loading"]');
+        const lastPageFocusTag = doc.activeElement ? doc.activeElement.tagName : null;
+        const lastPageFocusDecision = doc.activeElement
+            ? doc.activeElement.getAttribute("data-wf-decision")
+            : null;
+        const loadMorePage3Announcement = panelStatus.textContent;
+
+        const mapChildBtn = mustQuery(page.panelBody, '[data-panel-map-child="1"]');
+        const mapChildControl = {
+            tagName: mapChildBtn.tagName,
+            type: mapChildBtn.getAttribute("type"),
+            className: mapChildBtn.className,
+        };
+        mapChildBtn.focus();
+        before = page.requests.length;
+        mapChildBtn.click();
+        await settleAll();
+        const mapChildUrls = requestsSince(page, before);
+        const mapChildKey = page.panelKey.textContent;
+
+        const statusRegionCount = page.panel.querySelectorAll('[role="status"]').length;
 
         facts.nodesTable = {
             rowClickUrls,
@@ -731,9 +801,25 @@ async function pageScenario() {
             donePanel: donePanelBeforeMore,
             loadMoreUrls,
             donePanelAfterMore,
+            focusAndAnnouncements: {
+                openFocusOnHeading,
+                openAnnouncement,
+                loadMoreSameButton,
+                loadMoreFocusKeptOnButton,
+                loadMorePage2Announcement,
+                lastPageFocusTag,
+                lastPageFocusDecision,
+                loadMorePage3Announcement,
+            },
+            mapChild: {
+                control: mapChildControl,
+                urls: mapChildUrls,
+                panelKey: mapChildKey,
+            },
             liveRegions: {
-                loadingRole: panelLoading.getAttribute("role"),
-                loadingAriaLive: panelLoading.getAttribute("aria-live"),
+                statusRegionCount,
+                statusRole: panelStatus.getAttribute("role"),
+                statusAriaLive: panelStatus.getAttribute("aria-live"),
                 errorRole: page.panelError.getAttribute("role"),
                 errorAriaLive: page.panelError.getAttribute("aria-live"),
             },

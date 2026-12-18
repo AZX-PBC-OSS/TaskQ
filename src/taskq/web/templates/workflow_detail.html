@@ -224,7 +224,7 @@
                 <tr class="border-t border-slate-100 dark:border-slate-800" data-wf-trace-kind="{{ e.kind }}" data-wf-trace-name="{{ e.name }}">
                     <td class="py-1.5 pr-4 text-xs whitespace-nowrap">{{ e.occurred_at }}</td>
                     <td class="py-1.5 pr-4 font-mono text-xs">{{ e.kind }}</td>
-                    <td class="py-1.5 pr-4 font-mono text-xs">{{ e.step_key or '-' }}{% if e.map_index is not none %} #{{ e.map_index }}{% endif %}</td>
+                    <td class="py-1.5 pr-4 font-mono text-xs">{{ e.step_key or '-' }}{% if e.map_index is not none %} #{{ e.map_index }}{% endif %}{% if e.iteration is not none %} iter {{ e.iteration }}{% endif %}</td>
                     <td class="py-1.5 pr-4 text-xs">{{ e.origin or '-' }}</td>
                     <td class="py-1.5 pr-4 text-xs">{{ e.name }}</td>
                     <td class="py-1.5 pr-4 text-xs">{{ e.outcome or e.status or '-' }}</td>
@@ -387,12 +387,13 @@
    loading/empty/error states are the JS contract). #}
 <div id="wf-panel" class="bg-white dark:bg-slate-900 shadow rounded-lg p-4 mb-6 hidden" role="region" aria-label="Node detail">
     <div class="flex items-center justify-between mb-2">
-        <h3 class="text-sm font-semibold">Node detail <span class="font-mono text-xs text-slate-500" data-panel="key"></span>
+        <h3 class="text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded" data-panel="heading" tabindex="-1">Node detail <span class="font-mono text-xs text-slate-500" data-panel="key"></span>
             <a data-panel="job-link" class="hidden font-mono text-xs text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"></a>
         </h3>
-        <button type="button" data-panel="close" class="text-xs text-slate-500 hover:text-slate-700" aria-label="Close panel">close</button>
+        <button type="button" data-panel="close" class="text-xs text-slate-500 hover:text-slate-700 rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500" aria-label="Close panel">close</button>
     </div>
-    <div data-panel="loading" class="text-sm text-slate-500 dark:text-slate-400" role="status" aria-live="polite">loading…</div>
+    <div data-panel="status" class="sr-only" role="status" aria-live="polite"></div>
+    <div data-panel="loading" class="text-sm text-slate-500 dark:text-slate-400">loading…</div>
     <div data-panel="error" class="hidden text-sm text-red-600 dark:text-red-400" role="alert" aria-live="assertive"></div>
     <div data-panel="body" class="hidden text-sm space-y-2"></div>
     {# the node I/O (the wired input + the decoded output/capture — the JS fills

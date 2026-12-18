@@ -321,13 +321,24 @@
 
   // ── the node panel (one delegated listener; loading/empty/error) ─────
   var panel = document.getElementById("wf-panel");
+  var panelHeading = panel ? panel.querySelector('[data-panel="heading"]') : null;
+  var panelStatus = panel ? panel.querySelector('[data-panel="status"]') : null;
   var panelLoading = panel ? panel.querySelector('[data-panel="loading"]') : null;
   var panelError = panel ? panel.querySelector('[data-panel="error"]') : null;
   var panelBody = panel ? panel.querySelector('[data-panel="body"]') : null;
   var panelJobLink = panel ? panel.querySelector('[data-panel="job-link"]') : null;
   var panelRequestSeq = 0;
+  var lastPanelTrigger = null;
 
-  function buildPanelUrl(key, mapIndex, decisionsCursor) {
+  function announcePanelStatus(text) {
+    if (panelStatus) panelStatus.textContent = text;
+  }
+
+  function formatNodeLabel(key, mapIndex) {
+    return key + (mapIndex !== null && mapIndex !== undefined ? " #" + mapIndex : "");
+  }
+
+  function buildPanelUrl(key, mapIndex, decisionsCursor, decisionsOnly) {
     var url = boot.streamUrl.replace(/stream$/, "") + "nodes/" + encodeURIComponent(key);
     var params = [];
     if (mapIndex !== undefined && mapIndex !== null) {
@@ -336,11 +347,17 @@
     if (decisionsCursor !== undefined && decisionsCursor !== null && decisionsCursor !== "") {
       params.push("decisions_cursor=" + encodeURIComponent(decisionsCursor));
     }
+    if (decisionsOnly) {
+      params.push("decisions_only=1");
+    }
     return params.length ? url + "?" + params.join("&") : url;
   }
 
   function openPanel(key, mapIndex) {
     if (!panel) return;
+    if (document.activeElement && !panel.contains(document.activeElement)) {
+      lastPanelTrigger = document.activeElement;
+    }
     var requestSeq = ++panelRequestSeq;
     panel.classList.remove("hidden");
     panelLoading.classList.remove("hidden");
@@ -356,7 +373,8 @@
       showPanelError("No row for node " + key + " — the run's node rows are the panel's source (source: jobs by metadata.flow_id).");
       return;
     }
-    var url = buildPanelUrl(key, mapIndex, null);
+    announcePanelStatus("Loading node " + formatNodeLabel(key, mapIndex) + "…");
+    var url = buildPanelUrl(key, mapIndex, null, false);
     var t0 = performance.now();
     fetch(url)
       .then(function (r) {
@@ -378,9 +396,9 @@
     panelLoading.classList.add("hidden");
     panelBody.classList.remove("hidden");
     renderIo(data.io);
+    var label = formatNodeLabel(data.key, data.map_index);
     // The key span lives in the panel's heading, outside panelBody.
-    panel.querySelector('[data-panel="key"]').textContent =
-      data.key + (data.map_index !== null && data.map_index !== undefined ? " #" + data.map_index : "");
+    panel.querySelector('[data-panel="key"]').textContent = label;
     if (panelJobLink && data.job_id) {
       panelJobLink.href = BASE + "/jobs/" + encodeURIComponent(data.job_id);
       panelJobLink.textContent = "job " + data.job_id.slice(0, 8);
@@ -410,22 +428,23 @@
     });
     var children = data.children || [];
     if (children.length) {
-      // one clickable row per child, in map order — the operator watches one child's
-      // story (its attempt ladder) by (step, map_index), never a
-      // step-key-arbitrary read. the bounded render: the server caps the
-      // rows and carries the total — the "N more" arm names the rest, never
-      // a 10k DOM.
+      // One keyboard-accessible button per child, in map order: the operator
+      // watches one child's story (its attempt ladder) by (step, map_index).
+      // The server caps the rows and carries the total; the overflow note
+      // names the rest.
       var h = document.createElement("div");
       h.className = "font-semibold mt-2";
       var total = typeof data.children_total === "number" ? data.children_total : children.length;
       h.textContent = "map children (" + total + ")";
       panelBody.appendChild(h);
       children.forEach(function (c) {
-        var div = document.createElement("div");
-        div.className = "font-mono text-xs cursor-pointer hover:underline text-blue-600 dark:text-blue-400";
-        div.textContent = "#" + c.map_index + "  " + c.status + "  attempt " + c.attempt + "/" + c.max_attempts + (c.error_class ? "  " + c.error_class : "");
-        div.addEventListener("click", function () { openPanel(data.key, c.map_index); });
-        panelBody.appendChild(div);
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "block text-left font-mono text-xs hover:underline text-blue-600 dark:text-blue-400 rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500";
+        btn.setAttribute("data-panel-map-child", String(c.map_index));
+        btn.textContent = "#" + c.map_index + "  " + c.status + "  attempt " + c.attempt + "/" + c.max_attempts + (c.error_class ? "  " + c.error_class : "");
+        btn.addEventListener("click", function () { openPanel(data.key, c.map_index); });
+        panelBody.appendChild(btn);
       });
       var more = total - children.length;
       if (more > 0) {
@@ -461,6 +480,8 @@
     }
     renderUpstream(data.upstream, data.upstream_total);
     renderDecisions(data, requestSeq);
+    announcePanelStatus("Loaded node " + label + " (" + data.status + ").");
+    if (panelHeading && panelHeading.focus) panelHeading.focus();
   }
 
   function appendPanelBlock(title, bodyText) {
@@ -519,9 +540,14 @@
   }
 
   function appendDecisionRows(container, decisions) {
+    var firstRow = null;
     decisions.forEach(function (decision) {
+      var iterPart =
+        decision.iteration !== null && decision.iteration !== undefined
+          ? " iter " + decision.iteration
+          : "";
       var parts = [
-        (decision.occurred_at || "") + " " + (decision.origin || "") + " " +
+        (decision.occurred_at || "") + " " + (decision.origin || "") + iterPart + " " +
           decision.name + "=" + decision.outcome
       ];
       if (decision.reason) parts.push("reason: " + decision.reason);
@@ -533,28 +559,37 @@
         parts.push("data: " + JSON.stringify(decision.data));
       }
       var row = document.createElement("div");
-      row.className = "font-mono text-xs whitespace-pre-wrap";
+      row.className = "font-mono text-xs whitespace-pre-wrap focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded";
+      row.tabIndex = -1;
       row.setAttribute("data-wf-decision", decision.name);
       row.textContent = parts.join(" | ");
       container.appendChild(row);
+      if (!firstRow) firstRow = row;
     });
+    return firstRow;
   }
 
   function renderDecisions(data, requestSeq) {
     var decisions = Array.isArray(data.decisions) ? data.decisions : [];
     var possiblyPruned = Boolean(data.decisions_possibly_pruned);
     var truncated = Boolean(data.decisions_truncated);
-    var nextCursor = data.decisions_next_cursor || null;
-    if (possiblyPruned) {
-      var note = document.createElement("div");
-      note.className = "text-xs text-amber-700 dark:text-amber-300 mt-2";
-      note.setAttribute("data-panel-decisions-pruned", "1");
-      note.textContent = "Earlier decisions may have been pruned by event retention.";
-      panelBody.appendChild(note);
+    var currentCursor = data.decisions_next_cursor || null;
+    var prunedNote = null;
+
+    function ensurePrunedNote() {
+      if (prunedNote) return;
+      prunedNote = document.createElement("div");
+      prunedNote.className = "text-xs text-amber-700 dark:text-amber-300 mt-2";
+      prunedNote.setAttribute("data-panel-decisions-pruned", "1");
+      prunedNote.textContent = "Earlier decisions may have been pruned by event retention.";
+      panelBody.appendChild(prunedNote);
     }
+
+    if (possiblyPruned) ensurePrunedNote();
     if (!decisions.length) return;
     var renderedCount = decisions.length;
     var heading = appendPanelBlock("decisions (" + renderedCount + ")", null);
+    heading.tabIndex = -1;
     var listHost = document.createElement("div");
     listHost.setAttribute("data-panel-decisions-list", "1");
     panelBody.appendChild(listHost);
@@ -565,61 +600,90 @@
     footer.setAttribute("data-panel-decisions-footer", "1");
     panelBody.appendChild(footer);
 
-    function renderFooter(isTruncated, cursor) {
-      while (footer.firstChild) {
-        footer.removeChild(footer.firstChild);
-      }
+    var summary = document.createElement("span");
+    summary.setAttribute("data-panel-decisions-truncated", "1");
+    footer.appendChild(summary);
+
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "text-xs text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500";
+    btn.setAttribute("data-panel-decisions-more", "1");
+    btn.textContent = "Load more decisions";
+    footer.appendChild(btn);
+
+    var errSpan = document.createElement("span");
+    errSpan.className = "hidden text-red-600 dark:text-red-400";
+    errSpan.setAttribute("role", "alert");
+    footer.appendChild(errSpan);
+
+    function syncFooter(isTruncated, cursor) {
+      currentCursor = cursor || null;
       if (!isTruncated) {
         footer.classList.add("hidden");
+        btn.classList.add("hidden");
+        summary.textContent = "";
         return;
       }
       footer.classList.remove("hidden");
-      var summary = document.createElement("span");
-      summary.setAttribute("data-panel-decisions-truncated", "1");
       summary.textContent = "More decisions are recorded; showing the first " + renderedCount + ".";
-      footer.appendChild(summary);
-      if (!cursor) return;
-      var btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "text-xs text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500";
-      btn.setAttribute("data-panel-decisions-more", "1");
-      btn.textContent = "Load more decisions";
-      btn.addEventListener("click", function () {
-        btn.disabled = true;
-        btn.textContent = "Loading…";
-        fetch(buildPanelUrl(data.key, data.map_index, cursor))
-          .then(function (r) {
-            if (!r.ok) throw new Error("HTTP " + r.status);
-            return r.json();
-          })
-          .then(function (nextData) {
-            if (requestSeq !== panelRequestSeq) return;
-            var moreDecisions = Array.isArray(nextData.decisions) ? nextData.decisions : [];
-            appendDecisionRows(listHost, moreDecisions);
-            renderedCount += moreDecisions.length;
-            heading.textContent = "decisions (" + renderedCount + ")";
-            renderFooter(Boolean(nextData.decisions_truncated), nextData.decisions_next_cursor || null);
-          })
-          .catch(function (err) {
-            if (requestSeq !== panelRequestSeq) return;
-            btn.disabled = false;
-            btn.textContent = "Load more decisions";
-            var errSpan = document.createElement("span");
-            errSpan.className = "text-red-600 dark:text-red-400";
-            errSpan.setAttribute("role", "alert");
-            errSpan.textContent = "Could not load more decisions: " + err.message;
-            footer.appendChild(errSpan);
-          });
-      });
-      footer.appendChild(btn);
+      if (currentCursor) {
+        btn.classList.remove("hidden");
+        btn.disabled = false;
+        btn.textContent = "Load more decisions";
+      } else {
+        btn.classList.add("hidden");
+      }
     }
 
-    renderFooter(truncated, nextCursor);
+    btn.addEventListener("click", function () {
+      if (!currentCursor) return;
+      btn.disabled = true;
+      btn.textContent = "Loading…";
+      errSpan.classList.add("hidden");
+      errSpan.textContent = "";
+      fetch(buildPanelUrl(data.key, data.map_index, currentCursor, true))
+        .then(function (r) {
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return r.json();
+        })
+        .then(function (nextData) {
+          if (requestSeq !== panelRequestSeq) return;
+          if (nextData.decisions_possibly_pruned) ensurePrunedNote();
+          var moreDecisions = Array.isArray(nextData.decisions) ? nextData.decisions : [];
+          var firstNewRow = appendDecisionRows(listHost, moreDecisions);
+          renderedCount += moreDecisions.length;
+          heading.textContent = "decisions (" + renderedCount + ")";
+          var hasMore = Boolean(nextData.decisions_truncated);
+          var nextCur = nextData.decisions_next_cursor || null;
+          syncFooter(hasMore, nextCur);
+          announcePanelStatus(
+            "Loaded " + moreDecisions.length + " more decisions; showing " + renderedCount + "."
+          );
+          if (hasMore && nextCur) {
+            if (btn.focus) btn.focus();
+          } else if (firstNewRow && firstNewRow.focus) {
+            firstNewRow.focus();
+          } else if (heading.focus) {
+            heading.focus();
+          }
+        })
+        .catch(function (err) {
+          if (requestSeq !== panelRequestSeq) return;
+          btn.disabled = false;
+          btn.textContent = "Load more decisions";
+          errSpan.textContent = "Could not load more decisions: " + err.message;
+          errSpan.classList.remove("hidden");
+          if (btn.focus) btn.focus();
+        });
+    });
+
+    syncFooter(truncated, currentCursor);
   }
 
   function showPanelError(text) {
     panelLoading.classList.add("hidden");
     panelBody.classList.add("hidden");
+    announcePanelStatus("");
     panelError.textContent = text;
     panelError.classList.remove("hidden");
   }
@@ -699,6 +763,10 @@
     });
     panel.querySelector('[data-panel="close"]').addEventListener("click", function () {
       panel.classList.add("hidden");
+      announcePanelStatus("");
+      if (lastPanelTrigger && document.contains(lastPanelTrigger) && lastPanelTrigger.focus) {
+        lastPanelTrigger.focus();
+      }
     });
     // Nodes table rows open the same panel: the node key is a real button
     // (semantic focus/activation), the row itself is a pointer convenience,

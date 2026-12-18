@@ -3147,3 +3147,41 @@ async def test_job_detail_names_lineage_and_decision_page_truncation(
     ) as client:
         bad = await client.get(f"/jobs/{root_id}", params={"decisions_cursor": "not-a-cursor"})
     assert bad.status_code == 400
+
+
+async def test_job_detail_handler_forwards_decisions_possibly_pruned(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The live job_detail route renders the retention warning when event
+    retention may have removed earlier decisions for the job."""
+    schema = module_pg_schema.schema_name
+    job_id = new_uuid()
+    await clean_pg_conn.execute(
+        f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, max_attempts, retry_kind, status,
+                attempt, created_at, finished_at)
+            VALUES ($1, 'pruned_job', 'default', '{{}}'::jsonb, 3, 'transient',
+                'succeeded', 1, now(), now())""",
+        job_id,
+    )
+    app = admin_app(module_pg_pool, schema)
+
+    before_html = await _get_page(app, f"/jobs/{job_id}")
+    assert "Earlier decisions may have been pruned by event retention." not in before_html
+    assert "No decisions recorded." in before_html
+    assert 'text-slate-600 dark:text-slate-400">No decisions recorded.' in before_html
+
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".job_events_prune_state '
+        "(singleton, pruned_through_id, updated_at) "
+        "VALUES (true, 1, now() + interval '1 minute') "
+        "ON CONFLICT (singleton) DO UPDATE "
+        "SET pruned_through_id = EXCLUDED.pruned_through_id, "
+        "    updated_at = EXCLUDED.updated_at"
+    )
+    after_html = await _get_page(app, f"/jobs/{job_id}")
+    assert "Earlier decisions may have been pruned by event retention." in after_html
+    assert "No decisions remain in the retained event history." in after_html
+    assert "No decisions recorded." not in after_html

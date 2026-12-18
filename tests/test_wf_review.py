@@ -292,6 +292,39 @@ async def test_get_run_derives_status_and_counts_for_every_job_status(
 
 
 @pytest.mark.integration
+async def test_get_run_derives_blocked_for_a_dead_hold_stamp(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    """A pending node carrying metadata.hold derives blocked even when its
+    signal row is already delivered, matching the dispatch fence."""
+    run_id = await seed_flow(wf_conn, wf_schema, status="running")
+    node_id = new_job_id()
+    hold_id = new_job_id()
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs (id, actor, queue, payload, max_attempts, '
+        "retry_kind, status, step_key, metadata, fairness_key) "
+        "VALUES ($1, 'wf', 'default', '{}'::jsonb, 3, 'transient', 'pending', "
+        "'waiting', $2::jsonb, $3)",
+        node_id,
+        dumps_jsonb_str({"flow_id": str(run_id), "hold": str(hold_id)}),
+        str(run_id),
+    )
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".wf_signals (id, workflow_id, node_key, signal_name, '
+        "hold_epoch, map_index, call_id, status, resolved_at) "
+        "VALUES ($1, $2, 'waiting', 'Report', 1, NULL, 'call-1', 'delivered', now())",
+        hold_id,
+        run_id,
+    )
+
+    run = await RunReviewer(wf_pool, wf_schema).get_run(run_id)
+    assert run is not None
+    assert run.derived_status == "blocked"
+
+
+@pytest.mark.integration
 async def test_get_run_derives_absorbed_failure_through_parent_outcome(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
@@ -929,6 +962,8 @@ async def test_failed_iteration_preserves_payload_without_success_outcome_or_has
     assert failed.result_size_bytes == len(dumps_jsonb_str(failed.result).encode())
     assert failed.wf_result_hash is None
     assert failed.wf_loop_outcome is None
+    assert failed.capture_suppressed is False
+    assert failed.capture_pruned is False
 
     refined = await reviewer.get_step_io(claim.flow_id, StepTarget("counter", iteration=0))
     assert refined is not None
@@ -1010,37 +1045,81 @@ async def test_run_listing_and_child_flow_queries_avoid_sequential_jobs_scans(
     wf_pool: asyncpg.Pool,
 ) -> None:
     run_id = await seed_flow(wf_conn, wf_schema, status="pending", workflow="wf_indexed")
+    # Interleave 3,000 vanilla jobs with 30 workflow roots (1 root per 100
+    # vanilla jobs) so a backward primary-key scan cannot win by luck.
     await wf_conn.execute(
         f"""\
+WITH seq AS (
+    SELECT gs, uuidv7() AS id FROM generate_series(1, 3030) AS gs
+)
 INSERT INTO "{wf_schema}".jobs (
     id, actor, queue, payload, max_attempts, retry_kind, status, priority,
-    scheduled_at, schedule_to_close, metadata
+    scheduled_at, schedule_to_close, step_key, metadata,
+    idempotency_scope, idempotency_key
 )
-SELECT uuidv7(), 'test_actor', 'default', '{{}}'::jsonb, 3, 'transient',
-       'pending', 0, now(), now() + interval '1 hour', '{{}}'::jsonb
-FROM generate_series(1, 3000)"""
+SELECT id,
+       CASE WHEN gs % 101 = 0 THEN 'flow' ELSE 'test_actor' END,
+       'default', '{{}}'::jsonb, 3, 'transient',
+       CASE WHEN gs % 101 = 0 AND (gs / 101) <= 5
+            THEN 'failed'::"{wf_schema}".job_status
+            ELSE 'pending'::"{wf_schema}".job_status END,
+       0, now(), now() + interval '1 hour',
+       CASE WHEN gs % 101 = 0 THEN '__flow__' ELSE NULL END,
+       CASE WHEN gs % 101 = 0 THEN
+           jsonb_build_object(
+               'flow_id', id::text,
+               'workflow', CASE WHEN (gs / 101) <= 10 THEN 'wf_target' ELSE 'wf_indexed' END
+           )
+       ELSE '{{}}'::jsonb END,
+       CASE WHEN gs % 101 = 0 THEN 'workflow-run' ELSE '' END,
+       CASE WHEN gs % 101 = 0 THEN 'flow:' || id::text ELSE NULL END
+FROM seq"""
+    )
+    # Seed a 2,000-child map on a dedicated run to verify map-target lookups
+    # stay O(1) through the existing idempotency and step-ledger unique indexes.
+    map_run_id = await seed_flow(wf_conn, wf_schema, status="running", workflow="wf_wide_map")
+    await wf_conn.execute(
+        f"""\
+WITH seq AS (
+    SELECT gs, uuidv7() AS id FROM generate_series(0, 1999) AS gs
+)
+INSERT INTO "{wf_schema}".jobs (
+    id, actor, queue, payload, max_attempts, retry_kind, status,
+    step_key, map_index, metadata, fairness_key, idempotency_scope, idempotency_key
+)
+SELECT id, 'wf', 'default', '{{}}'::jsonb, 3, 'transient', 'pending',
+       'fan.item', gs,
+       jsonb_build_object('flow_id', $1::text),
+       $1::text,
+       'workflow:' || $1::text,
+       'wf:' || $1::text || ':fan:fan.item:' || gs::text
+FROM seq""",
+        str(map_run_id),
+    )
+    ledger_child_id = new_job_id()
+    await wf_conn.execute(
+        f"""\
+INSERT INTO "{wf_schema}".jobs (
+    id, actor, queue, payload, max_attempts, retry_kind, status,
+    step_key, map_index, metadata, fairness_key
+)
+VALUES ($1, 'wf', 'default', '{{}}'::jsonb, 3, 'transient', 'succeeded',
+        'custom.child', 1234, jsonb_build_object('flow_id', $2::text), $2::text)""",
+        ledger_child_id,
+        str(map_run_id),
     )
     await wf_conn.execute(
         f"""\
-WITH ids AS (
-    SELECT uuidv7() AS id, gs FROM generate_series(1, 30) AS gs
+INSERT INTO "{wf_schema}".wf_step_ledger (
+    id, flow_id, job_id, step_key, map_index, attempt, claim_epoch, status
 )
-INSERT INTO "{wf_schema}".jobs (
-    id, actor, queue, payload, max_attempts, retry_kind, status, step_key,
-    metadata, idempotency_scope, idempotency_key
-)
-SELECT id, 'flow', 'default', '{{}}'::jsonb, 3, 'transient',
-       CASE WHEN gs <= 5 THEN 'failed'::"{wf_schema}".job_status
-            ELSE 'pending'::"{wf_schema}".job_status END,
-       '__flow__',
-       jsonb_build_object(
-           'flow_id', id::text,
-           'workflow', CASE WHEN gs <= 10 THEN 'wf_target' ELSE 'wf_indexed' END
-       ),
-       'workflow-run', 'flow:' || id::text
-FROM ids"""
+VALUES ($1, $2, $3, 'custom.child', 1234, 1, 1, 'succeeded')""",
+        new_job_id(),
+        map_run_id,
+        ledger_child_id,
     )
     await wf_conn.execute(f'ANALYZE "{wf_schema}".jobs')
+    await wf_conn.execute(f'ANALYZE "{wf_schema}".wf_step_ledger')
     from taskq.workflows._sql_review import (  # pyright: ignore[reportPrivateUsage]  # Why: EXPLAIN must audit the production statements.
         review_sql,
     )
@@ -1048,10 +1127,31 @@ FROM ids"""
     sql = review_sql(wf_schema)
     target_wf_json = dumps_jsonb_str({"workflow": "wf_target"})
     checks = (
-        ("runs_page", sql.runs_page, (None, None, 51)),
-        ("runs_page_workflow", sql.runs_page, (target_wf_json, None, 51)),
-        ("runs_page_status", sql.runs_page, (None, "failed", 51)),
-        ("runs_page_after", sql.runs_page_after, (None, None, run_id, 51)),
+        ("runs_page", sql.runs_page, (None, 51)),
+        ("runs_page_status", sql.runs_page, ("failed", 51)),
+        ("runs_page_after", sql.runs_page_after, (None, run_id, 51)),
+        ("runs_page_workflow", sql.runs_page_workflow, (target_wf_json, None, 51)),
+        (
+            "runs_page_workflow_after",
+            sql.runs_page_workflow_after,
+            (target_wf_json, None, run_id, 51),
+        ),
+        (
+            "step_target_map_by_key",
+            sql.step_target_map_by_key,
+            (
+                map_run_id,
+                "fan.item",
+                1234,
+                f"workflow:{map_run_id}",
+                [f"wf:{map_run_id}:fan:fan.item:1234"],
+            ),
+        ),
+        (
+            "step_target_map_by_ledger",
+            sql.step_target_map_by_ledger,
+            (map_run_id, "custom.child", 1234),
+        ),
         ("run_node_summary", sql.run_node_summary, (run_id,)),
         ("run_holds", sql.run_holds, (run_id, 101)),
         ("run_child_flows", sql.run_child_flows, (run_id, 101)),
@@ -1082,8 +1182,15 @@ FROM ids"""
 
         unfiltered = await reviewer.list_runs(limit=10)
         assert len(unfiltered.items) == 10
-        assert counter.per_statement[-1] < 200, (
-            f"unfiltered list_runs visited {counter.per_statement[-1]} rows against 3000 vanilla jobs"
+        assert counter.per_statement[-1] < 100, (
+            f"unfiltered list_runs visited {counter.per_statement[-1]} rows "
+            "against 3,000 interleaved vanilla jobs"
+        )
+
+        page_two = await reviewer.list_runs(cursor=unfiltered.next_cursor, limit=10)
+        assert len(page_two.items) == 10
+        assert counter.per_statement[-1] < 100, (
+            f"paged unfiltered list_runs visited {counter.per_statement[-1]} rows"
         )
 
         by_workflow = await reviewer.list_runs(workflow="wf_target", limit=20)
@@ -1096,6 +1203,28 @@ FROM ids"""
         assert len(by_status.items) == 5
         assert counter.per_statement[-1] < 100, (
             f"status-filtered list_runs visited {counter.per_statement[-1]} rows"
+        )
+
+        row_counter = RowVisitCounter(wf_pool, wf_schema, method="fetchrow", force_read_write=True)
+        row_reviewer = RunReviewer(row_counter, wf_schema)
+
+        map_io = await row_reviewer.get_step_io_view(
+            map_run_id, ("fan.item", 1234), include_upstream=False
+        )
+        assert map_io is not None
+        assert map_io.map_index == 1234
+        assert max(row_counter.per_statement) <= 5, (
+            f"wide-map key lookup visited {row_counter.per_statement} rows across 2,000 map children"
+        )
+
+        before_ledger = len(row_counter.per_statement)
+        ledger_io = await row_reviewer.get_step_io_view(
+            map_run_id, ("custom.child", 1234), include_upstream=False
+        )
+        assert ledger_io is not None
+        assert ledger_io.job_id == ledger_child_id
+        assert max(row_counter.per_statement[before_ledger:]) <= 5, (
+            f"wide-map ledger lookup visited {row_counter.per_statement[before_ledger:]} rows"
         )
     finally:
         await wf_conn.execute(f'DROP POLICY IF EXISTS taskq_count_row_visits ON "{wf_schema}".jobs')

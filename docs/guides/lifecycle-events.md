@@ -72,9 +72,12 @@ transaction as the transition they record, so each event exists exactly when
 its transition committed. `decision` rows are written best-effort in an
 independent short transaction (or post-commit for workflow engine transitions),
 so a sink error never fails the actor or step; check `DecisionReceipt`, watch
-`taskq.decision.persist_failures`, and rely on the compact `jobs.metadata`
-fields (`wf_route`, `wf_skip`, `wf_exit`, `wf_loop_outcome`, `wf_cache_hit`,
-`wf_result_hash`) for durable workflow transition facts. Today's writers
+`taskq.decision.persist_failures`, and rely on the transition-atomic
+`jobs.metadata` fields (`wf_route`, `wf_skip`, `wf_exit`, `wf_loop_outcome`,
+`wf_result_hash`) for authoritative workflow transition facts. Cache and
+collect-truncation metadata (`wf_cache_hit`, `wf_collect_truncated`) are
+best-effort post-commit receipts whose loss is logged via
+`step-cache-receipt-lost` and `collect-truncation-receipt-lost`. Today's writers
 append:
 
 - `state_change`: a transition of record. That covers a job's terminal state

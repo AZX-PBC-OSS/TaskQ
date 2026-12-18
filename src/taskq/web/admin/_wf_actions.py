@@ -411,6 +411,7 @@ _NODE_LEDGER_SQL = (
 #: read is (step, map_index)-addressable).
 _PANEL_CHILDREN_CAP: Final[int] = 200
 _PANEL_UPSTREAM_CAP: Final[int] = 100
+_PANEL_UPSTREAM_TOTAL_BYTES: Final[int] = 2 * 1024 * 1024
 
 #: The children census read: the cap bounds the rows; ``count(*) over ()``
 #: carries the total in the same statement (one read, no second count).
@@ -896,6 +897,7 @@ def register_actions(router: APIRouter) -> None:
         wf_app: Any = Depends(get_workflow_app),
         map_index: int | None = None,
         decisions_cursor: str | None = None,
+        decisions_only: bool = False,
     ) -> dict[str, Any]:
         """The node detail panel's data (the click → panel surface).
 
@@ -904,7 +906,12 @@ def register_actions(router: APIRouter) -> None:
         read lands on the first child in map order and carries the
         ``children`` census, so the operator can click through to the
         child whose story they are watching (the demo README's
-        observation: ``watch doc-doomed's attempt go 1 → 2``)."""
+        observation: ``watch doc-doomed's attempt go 1 → 2``).
+
+        When ``decisions_only`` is true, only the next keyset page of
+        decisions for the target is loaded, avoiding repeated metadata,
+        ledger, children, and parent I/O hydration reads.
+        """
         if map_index is not None and (map_index < 0 or map_index > BIGINT_MAX):
             # The identity is a non-negative bigint. A value outside that range
             # can never name a real map sibling — refuse before the driver's
@@ -936,6 +943,38 @@ def register_actions(router: APIRouter) -> None:
             # identifiers); the read binds it raw — refuse before the
             # bind, never a 500 from the encoding.
             raise HTTPException(status_code=404, detail="no such node")
+
+        # Lazy import: the admin package must not pull taskq.workflows in at
+        # module import time.
+        from taskq.workflows import RunReviewer, StepTarget
+
+        reviewer = RunReviewer(
+            pool,
+            schema,
+            workflow_app=wf_app,
+            acquire_timeout=pool.acquire_timeout,
+        )
+        if decisions_only:
+            narrow_target: str | tuple[str, int] = (
+                node_key if map_index is None else (node_key, map_index)
+            )
+            try:
+                parsed_narrow_target = StepTarget.parse(narrow_target)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=404, detail="Node not found") from None
+            try:
+                decisions_page = await reviewer.list_decisions(
+                    run_id, target=parsed_narrow_target, cursor=decisions_cursor or None
+                )
+            except InvalidQueryError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {
+                "decisions": [_panel_decision(decision) for decision in decisions_page.items],
+                "decisions_possibly_pruned": decisions_page.decisions_possibly_pruned,
+                "decisions_truncated": decisions_page.next_cursor is not None,
+                "decisions_next_cursor": decisions_page.next_cursor,
+            }
+
         async with pool.acquire() as conn:
             if map_index is None:
                 node_meta = await conn.fetchrow(
@@ -979,23 +1018,15 @@ def register_actions(router: APIRouter) -> None:
         target: str | tuple[str, int] = (
             node_key if resolved_map_index is None else (node_key, resolved_map_index)
         )
-        # Lazy import: the admin package must not pull taskq.workflows in at
-        # module import time.
-        from taskq.workflows import RunReviewer, StepTarget
-
-        reviewer = RunReviewer(
-            pool,
-            schema,
-            workflow_app=wf_app,
-            acquire_timeout=pool.acquire_timeout,
-        )
         try:
             parsed_target = StepTarget.parse(target)
         except (TypeError, ValueError):
             # The request target failed StepTarget validation (forbidden
             # characters or reserved marker), so no declared node can match.
             raise HTTPException(status_code=404, detail="Node not found") from None
-        io = await reviewer.get_step_io_view(run_id, parsed_target)
+        io = await reviewer.get_step_io_view(
+            run_id, parsed_target, max_total_bytes=_PANEL_UPSTREAM_TOTAL_BYTES
+        )
         if io is None:
             raise HTTPException(status_code=404, detail="Node not found")
         try:

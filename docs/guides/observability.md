@@ -371,7 +371,7 @@ Every line carries the job and worker context when it applies (`job_id`,
 | `runs-router-no-auth` | warning | `taskq.web.runs.create_router` was mounted without `auth_dependency` |
 | `runs-authorization-timeout` | warning | a runs-router authorization hook exceeded its 5s request deadline (answered 503) |
 | `runs-authorization-failed` | error | a runs-router authorization hook raised an unexpected exception (answered 500) |
-| `runs-postgres-unavailable` | warning | a runs-router read hit a PostgreSQL outage or statement timeout (answered 503) |
+| `runs-postgres-unavailable` | warning | a runs-router read hit a PostgreSQL outage, statement timeout, closed client, or unavailable pool (answered 503); carries `reason` (`database_outage`, `client_closed`, or `pool_unavailable`) |
 | `runs-request-failed` | error | a runs-router handler hit an unexpected exception (answered 500) |
 
 A failed `ErrorReporter` logs a warning and increments

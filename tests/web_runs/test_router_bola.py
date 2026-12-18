@@ -1169,3 +1169,107 @@ async def test_step_error_messages_are_redacted_at_http_boundary(
         assert "hunter2" not in resp.text
     assert "***" in steps_resp.json()["items"][0]["error_message"]
     assert "***" in io_resp.json()["error_message"]
+
+
+@pytest.mark.integration
+async def test_authorize_job_only_still_withholds_denied_cache_provenance(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    source_run, cached_node = new_job_id(), new_job_id()
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        source_run,
+        step_key="__flow__",
+        metadata={"flow_id": str(source_run), "workflow": "wf_cached"},
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        cached_node,
+        step_key="cached",
+        metadata={"flow_id": str(source_run)},
+    )
+    await seed_decision(
+        clean_pg_conn,
+        schema,
+        cached_node,
+        name="cache.hit",
+        outcome="hit",
+        origin="engine",
+        detail_extra={
+            "step_key": "cached",
+            "data": {
+                "step_key": "cached",
+                "address": "cache-address",
+                "source_run_id": str(source_run),
+                "stored_at": "2026-01-01T00:00:00+00:00",
+            },
+        },
+    )
+
+    async def _authorize_job(request: Request, job_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        return job_id != source_run
+
+    router = create_router(runs_pool, schema=schema, authorize_job=_authorize_job)
+    async with _client(router) as client:
+        response = await client.get(f"/jobs/{cached_node}/decisions")
+
+    assert response.status_code == 200, response.text
+    assert str(source_run) not in response.text
+    assert response.json()["items"][0]["cache_provenance_incomplete"] is True
+
+
+@pytest.mark.integration
+async def test_multi_phase_authorization_shares_one_request_deadline(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schema = module_pg_schema.schema_name
+    parent_run, child_run = new_job_id(), new_job_id()
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        parent_run,
+        step_key="__flow__",
+        metadata={"flow_id": str(parent_run), "workflow": "wf_deadline"},
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        child_run,
+        step_key="__flow__",
+        metadata={
+            "flow_id": str(child_run),
+            "workflow": "wf_deadline",
+            "parent_flow_id": str(parent_run),
+        },
+    )
+
+    monkeypatch.setattr(runs_mod, "_AUTHORIZATION_TIMEOUT_SECS", 0.08)
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, run_id, action)
+        # Each phase takes 60 ms: well within an 80 ms budget alone, but two
+        # sequential phases exceed one shared 80 ms request deadline.
+        await asyncio.sleep(0.06)
+        return True
+
+    router = create_router(runs_pool, schema=schema, authorize_run=_authorize_run)
+    with structlog.testing.capture_logs() as logs:
+        async with _client(router) as client:
+            response = await client.get(f"/runs/{child_run}")
+
+    assert response.status_code == 503, response.text
+    assert response.json() == {"detail": "authorization unavailable"}
+    assert response.headers["retry-after"] == "2"
+    assert response.headers["cache-control"] == "no-store"
+    timeout_logs = [entry for entry in logs if entry.get("event") == "runs-authorization-timeout"]
+    assert timeout_logs, logs
+    assert timeout_logs[0]["operation"] == "run_links"

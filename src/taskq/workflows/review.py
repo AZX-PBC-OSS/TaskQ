@@ -577,6 +577,19 @@ def _plan_parent_hydration(
     return plan, selected
 
 
+def _map_target_idempotency_keys(run_id: JobId, step_key: str, map_index: int) -> list[str]:
+    """Candidate idempotency keys written by engine map/emit/sweep paths."""
+    keys = [
+        f"wf:{run_id}:emit:{map_index}:{step_key}",
+        f"wf:{step_key}:{map_index}",
+    ]
+    if ".item" in step_key:
+        parent_step_key = step_key.split(".item", 1)[0]
+        if parent_step_key:
+            keys.insert(0, f"wf:{run_id}:{parent_step_key}:{step_key}:{map_index}")
+    return keys
+
+
 def _manifest_omission_reason(row: _ParentManifestRow) -> OmittedReason | None:
     if row.status != "succeeded":
         return "not_succeeded"
@@ -666,13 +679,20 @@ class RunReviewer:
         )
         fetch_limit = _fetch_limit(page_limit)
         async with self._read_session() as conn:
-            if after is None:
+            if workflow_json is None:
+                if after is None:
+                    rows = await conn.fetch(self._sql.runs_page, status_filter, fetch_limit)
+                else:
+                    rows = await conn.fetch(
+                        self._sql.runs_page_after, status_filter, after, fetch_limit
+                    )
+            elif after is None:
                 rows = await conn.fetch(
-                    self._sql.runs_page, workflow_json, status_filter, fetch_limit
+                    self._sql.runs_page_workflow, workflow_json, status_filter, fetch_limit
                 )
             else:
                 rows = await conn.fetch(
-                    self._sql.runs_page_after,
+                    self._sql.runs_page_workflow_after,
                     workflow_json,
                     status_filter,
                     after,
@@ -994,12 +1014,16 @@ class RunReviewer:
         include_upstream: bool = True,
         max_parents: int | None = 50,
         max_parent_bytes: int = 512 * 1024,
+        max_total_bytes: int | None = None,
         budget: WalkBudget = _DEFAULT_WALK_BUDGET,
     ) -> StepIOView | None:
         """Return the always-redacted, walk-budgeted presentation I/O for one step."""
         parsed_target = StepTarget.parse(target)
         validated_max_parents = _validate_non_negative_optional(max_parents, what="max_parents")
         validated_max_bytes = _validate_non_negative_int(max_parent_bytes, what="max_parent_bytes")
+        validated_max_total = _validate_non_negative_optional(
+            max_total_bytes, what="max_total_bytes"
+        )
         validated_budget = _validate_budget(budget)
         raw = await self._load_target_io(
             run_id,
@@ -1007,7 +1031,7 @@ class RunReviewer:
             include_upstream=include_upstream,
             max_parents=validated_max_parents,
             max_parent_bytes=validated_max_bytes,
-            max_total_bytes=None,
+            max_total_bytes=validated_max_total,
         )
         if raw is None:
             return None
@@ -1139,13 +1163,46 @@ class RunReviewer:
                     omitted_reason=omission,
                 )
 
+    async def _fetch_map_target_row(
+        self,
+        conn: asyncpg.pool.PoolConnectionProxy,
+        run: JobId,
+        step_key: str,
+        map_index: int,
+        *,
+        id_only: bool,
+    ) -> asyncpg.Record | None:
+        key_sql = (
+            self._sql.step_target_id_map_by_key if id_only else self._sql.step_target_map_by_key
+        )
+        rec = await conn.fetchrow(
+            key_sql,
+            run,
+            step_key,
+            map_index,
+            f"workflow:{run}",
+            _map_target_idempotency_keys(run, step_key, map_index),
+        )
+        if rec is not None:
+            return rec
+        ledger_sql = (
+            self._sql.step_target_id_map_by_ledger
+            if id_only
+            else self._sql.step_target_map_by_ledger
+        )
+        rec = await conn.fetchrow(ledger_sql, run, step_key, map_index)
+        if rec is not None:
+            return rec
+        fallback_sql = self._sql.step_target_id_map if id_only else self._sql.step_target_map
+        return await conn.fetchrow(fallback_sql, run, step_key, map_index)
+
     async def _fetch_target_job_id(self, run: JobId, target: StepTarget) -> JobId | None:
         async with self._read_session() as conn:
             if target.map_index is None:
                 rec = await conn.fetchrow(self._sql.step_target_id_static, run, target.step_key)
             else:
-                rec = await conn.fetchrow(
-                    self._sql.step_target_id_map, run, target.step_key, target.map_index
+                rec = await self._fetch_map_target_row(
+                    conn, run, target.step_key, target.map_index, id_only=True
                 )
         return None if rec is None else _row_job_id(rec["id"])
 
@@ -1174,8 +1231,8 @@ class RunReviewer:
             if target.map_index is None:
                 rec = await conn.fetchrow(self._sql.step_target_static, run, target.step_key)
             else:
-                rec = await conn.fetchrow(
-                    self._sql.step_target_map, run, target.step_key, target.map_index
+                rec = await self._fetch_map_target_row(
+                    conn, run, target.step_key, target.map_index, id_only=False
                 )
             if rec is None:
                 return None
@@ -1271,7 +1328,10 @@ class RunReviewer:
                         and root_status in TERMINAL_STATUSES
                     )
             capture_suppressed = (
-                summary.status == "failed" and capture is None and not capture_pruned
+                target.iteration is None
+                and summary.status == "failed"
+                and capture is None
+                and not capture_pruned
             )
             payload_doc = _json_object(rec["payload"])
             raw_input: object | None = None

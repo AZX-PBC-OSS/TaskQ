@@ -21,7 +21,7 @@ import structlog
 from pydantic import BaseModel
 from tors import truncate_to_bounds
 
-from taskq._io_redact import bounded_value_view, redact_text
+from taskq._io_redact import bounded_value_view, redact_json_doc, redact_text
 from taskq._json import (
     NUL_JSONB_ERROR,
     _encoded_has_nul,  # pyright: ignore[reportPrivateUsage]  # Why: the byte-level NUL scan runs on the bytes already encoded for the size check - a second encode of the same dict would pay the walk twice.
@@ -398,25 +398,35 @@ def _bounded_decision_data(
     raw_exceeds_cap: bool,
     redact: Callable[[str], str] | None,
 ) -> object:
-    """Redact *raw* through the bounded walk and enforce the 8 KiB cap.
+    """Redact *raw* and enforce the 8 KiB decision data cap.
 
-    The bounded pre-trim runs before redaction, so a multi-megabyte mapping
-    never pays an unbounded walk. Whenever the input exceeded the cap or the
-    walk cut, the stored value is an explicit ``{"__truncated__": true,
-    "preview": ...}`` envelope (plus the walk's census note when it cut) whose
-    own JSON encoding is measured to fit the cap.
+    Payloads within the 8 KiB raw cap are redacted directly without the
+    display walker's smaller 8,000-char pre-trim so structured data up to
+    ``MAX_DECISION_DATA_BYTES`` persists intact. Oversized mappings run
+    through the bounded pre-trim first so a multi-megabyte input never pays
+    an unbounded walk. Whenever the raw or redacted JSON exceeds
+    ``MAX_DECISION_DATA_BYTES``, the stored value is an explicit
+    ``{"__truncated__": true, "preview": ...}`` envelope whose own JSON
+    encoding fits the cap.
     """
-    view = bounded_value_view(raw, redact=redact)
-    redacted_encoded = dumps(view.value)
-    if raw_exceeds_cap or view.truncated or len(redacted_encoded) > MAX_DECISION_DATA_BYTES:
-        # Four bytes per character is the worst UTF-8 expansion: this prefix
-        # always yields at least MAX_DECISION_DATA_BYTES characters when the
-        # full text is longer, without decoding an unbounded inflated body.
+    if not raw_exceeds_cap:
+        redacted = redact_json_doc(raw, redact=redact)
+        redacted_encoded = dumps(redacted)
+        if len(redacted_encoded) <= MAX_DECISION_DATA_BYTES:
+            return redacted
         redacted_prefix = redacted_encoded[: MAX_DECISION_DATA_BYTES * 4].decode(
             "utf-8", errors="ignore"
         )
-        return _fit_truncated_data(redacted_prefix, note=view.note)
-    return view.value
+        return _fit_truncated_data(redacted_prefix, note=None)
+    view = bounded_value_view(raw, redact=redact)
+    redacted_encoded = dumps(view.value)
+    # Four bytes per character is the worst UTF-8 expansion: this prefix
+    # always yields at least MAX_DECISION_DATA_BYTES characters when the
+    # full text is longer, without decoding an unbounded inflated body.
+    redacted_prefix = redacted_encoded[: MAX_DECISION_DATA_BYTES * 4].decode(
+        "utf-8", errors="ignore"
+    )
+    return _fit_truncated_data(redacted_prefix, note=view.note)
 
 
 @dataclass(frozen=True, slots=True)

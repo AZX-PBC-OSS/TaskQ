@@ -508,7 +508,24 @@ async def test_postgres_outage_returns_503_and_logs_classified_warning() -> None
     outage_logs = [entry for entry in logs if entry.get("event") == "runs-postgres-unavailable"]
     assert outage_logs, logs
     assert outage_logs[0]["log_level"] == "warning"
+    assert outage_logs[0]["reason"] == "database_outage"
     assert outage_logs[0]["error_type"] == "PostgresConnectionError"
+
+
+async def test_missing_pool_returns_503_and_logs_classified_warning() -> None:
+    router = create_router(resolve_pg_pool=lambda: None, schema="taskq")
+    with structlog.testing.capture_logs() as logs:
+        async with _client(router) as client:
+            response = await client.get("/runs")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "postgres_unavailable"}
+    assert response.headers["retry-after"] == "2"
+    assert response.headers["cache-control"] == "no-store"
+    outage_logs = [entry for entry in logs if entry.get("event") == "runs-postgres-unavailable"]
+    assert outage_logs, logs
+    assert outage_logs[0]["log_level"] == "warning"
+    assert outage_logs[0]["reason"] == "pool_unavailable"
 
 
 async def test_unexpected_handler_failure_returns_500_and_logs_classified_error() -> None:

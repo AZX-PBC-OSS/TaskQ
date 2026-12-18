@@ -474,14 +474,28 @@ def _record_authorization_timeout(
     )
 
 
+def _request_auth_deadline() -> float:
+    """Return one monotonic request-scoped deadline for authorization hooks."""
+    return asyncio.get_running_loop().time() + _AUTHORIZATION_TIMEOUT_SECS
+
+
 async def _require_authorization(
     check: Callable[[], Awaitable[bool]],
     *,
     operation: str,
     resource_id: UUID | None,
+    deadline: float,
 ) -> None:
-    """Enforce a direct-resource authorization hook, failing closed."""
-    outcome = await evaluate_authorization(check, timeout_secs=_AUTHORIZATION_TIMEOUT_SECS)
+    """Enforce a direct-resource authorization hook under *deadline*, failing closed."""
+    remaining = deadline - asyncio.get_running_loop().time()
+    if remaining <= 0:
+        _record_authorization_timeout(operation, resource_id, _AUTHORIZATION_TIMEOUT_SECS)
+        raise HTTPException(
+            status_code=503,
+            detail="authorization unavailable",
+            headers=_RETRY_AFTER_HEADERS,
+        )
+    outcome = await evaluate_authorization(check, timeout_secs=remaining)
     match outcome:
         case AuthAllowed():
             return
@@ -507,18 +521,18 @@ async def _authorized_flags(
     checks: Sequence[tuple[UUID, Callable[[], Awaitable[bool]]]],
     *,
     operation: str,
+    deadline: float,
 ) -> list[bool]:
-    """Evaluate per-item authorization hooks under one bounded request deadline.
+    """Evaluate per-item authorization hooks under *deadline*.
 
-    Checks share a 5-second deadline and run at most eight at a time. A 403 or
-    404 ``HTTPException`` and any non-``True`` return mark that item denied;
-    a timeout aborts the whole request with 503, an unexpected failure with
-    500, and any other host ``HTTPException`` propagates unchanged.
+    Checks share the caller's request deadline and run at most eight at a time.
+    A 403 or 404 ``HTTPException`` and any non-``True`` return mark that item
+    denied; a timeout aborts the whole request with 503, an unexpected failure
+    with 500, and any other host ``HTTPException`` propagates unchanged.
     """
     if not checks:
         return []
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + _AUTHORIZATION_TIMEOUT_SECS
     semaphore = asyncio.Semaphore(_AUTHORIZATION_CONCURRENCY)
 
     async def _evaluate_one(check: Callable[[], Awaitable[bool]]) -> AuthOutcome:
@@ -810,7 +824,9 @@ def create_router(
         On ``GET /jobs/{job_id}/tree`` it also authorizes every other node in
         the returned tree and strips denied or disconnected nodes; on
         ``GET /jobs/{job_id}/children`` it filters the bounded child window
-        and recomputes denied root references to the authorized direct parent.
+        and recomputes denied root references to the authorized direct parent;
+        on ``GET /jobs/{job_id}/decisions`` it also authorizes ``cache.hit``
+        ``source_run_id`` references when *authorize_run* is not configured.
     resolve_pg_pool:
         Optional per-request live pool resolver, used instead of *pg_pool*.
     include_in_schema:
@@ -895,6 +911,7 @@ def create_router(
 
     def _get_pool(pool: asyncpg.Pool | None = Depends(_resolve_pool)) -> asyncpg.Pool:
         if pool is None:
+            logger.warning("runs-postgres-unavailable", reason="pool_unavailable")
             raise _postgres_unavailable()
         return pool
 
@@ -911,24 +928,28 @@ def create_router(
     def _build_inspector(pool: asyncpg.Pool) -> JobInspector:
         return JobInspector(pool, effective_schema, acquire_timeout=acquire_timeout)
 
-    async def _authorize_run_request(request: Request, run_id: UUID, action: RunAction) -> None:
+    async def _authorize_run_request(
+        request: Request, run_id: UUID, action: RunAction, *, deadline: float
+    ) -> None:
         if authorize_run is not None:
             await _require_authorization(
                 functools.partial(authorize_run, request, run_id, action),
                 operation="run",
                 resource_id=run_id,
+                deadline=deadline,
             )
 
-    async def _authorize_job_request(request: Request, job_id: UUID) -> None:
+    async def _authorize_job_request(request: Request, job_id: UUID, *, deadline: float) -> None:
         if authorize_job is not None:
             await _require_authorization(
                 functools.partial(authorize_job, request, job_id, "read"),
                 operation="job",
                 resource_id=job_id,
+                deadline=deadline,
             )
 
     async def _related_run_authorization(
-        request: Request, run_ids: Sequence[UUID], *, operation: str
+        request: Request, run_ids: Sequence[UUID], *, operation: str, deadline: float
     ) -> dict[UUID, bool]:
         unique_ids = list(dict.fromkeys(run_ids))
         if authorize_run is None or not unique_ids:
@@ -937,11 +958,15 @@ def create_router(
             (related_id, functools.partial(authorize_run, request, related_id, "read"))
             for related_id in unique_ids
         ]
-        flags = await _authorized_flags(checks, operation=operation)
+        flags = await _authorized_flags(checks, operation=operation, deadline=deadline)
         return dict(zip(unique_ids, flags, strict=True))
 
     async def _cache_provenance_authorization(
-        request: Request, responses: Sequence[BaseModel]
+        request: Request,
+        responses: Sequence[BaseModel],
+        *,
+        deadline: float,
+        fallback_to_job_authorizer: bool = False,
     ) -> dict[UUID, bool]:
         source_ids: list[UUID] = []
         for response in responses:
@@ -956,7 +981,19 @@ def create_router(
                 source_id = None
             if source_id is not None:
                 source_ids.append(source_id)
-        return await _related_run_authorization(request, source_ids, operation="cache_provenance")
+        if authorize_run is not None:
+            return await _related_run_authorization(
+                request, source_ids, operation="cache_provenance", deadline=deadline
+            )
+        unique_ids = list(dict.fromkeys(source_ids))
+        if not fallback_to_job_authorizer or authorize_job is None or not unique_ids:
+            return dict.fromkeys(unique_ids, True)
+        checks = [
+            (related_id, functools.partial(authorize_job, request, related_id, "read"))
+            for related_id in unique_ids
+        ]
+        flags = await _authorized_flags(checks, operation="cache_provenance", deadline=deadline)
+        return dict(zip(unique_ids, flags, strict=True))
 
     def _withhold_denied_cache_provenance[T: BaseModel](
         response: T, allowed: Mapping[UUID, bool]
@@ -990,7 +1027,7 @@ def create_router(
         return response
 
     async def _run_summary_responses(
-        request: Request, items: Sequence[RunSummary]
+        request: Request, items: Sequence[RunSummary], *, deadline: float
     ) -> list[RunSummaryResponse]:
         responses = [RunSummaryResponse.model_validate(item) for item in items]
         if authorize_run is None:
@@ -998,7 +1035,9 @@ def create_router(
         parent_ids = [
             cast("UUID", item.parent_flow_id) for item in items if item.parent_flow_id is not None
         ]
-        allowed = await _related_run_authorization(request, parent_ids, operation="run_list_links")
+        allowed = await _related_run_authorization(
+            request, parent_ids, operation="run_list_links", deadline=deadline
+        )
         filtered: list[RunSummaryResponse] = []
         for item, response in zip(items, responses, strict=True):
             parent_id = cast("UUID | None", item.parent_flow_id)
@@ -1009,7 +1048,9 @@ def create_router(
             filtered.append(response)
         return filtered
 
-    async def _run_review_response(request: Request, run: RunReview) -> RunReviewResponse:
+    async def _run_review_response(
+        request: Request, run: RunReview, *, deadline: float
+    ) -> RunReviewResponse:
         response = RunReviewResponse.model_validate(run)
         update: dict[str, Any] = {}
         if response.error_message is not None:
@@ -1033,7 +1074,9 @@ def create_router(
             hold_child_id = _child_hold_run_id(hold.signal_name)
             if hold_child_id is not None:
                 related_ids.append(hold_child_id)
-        allowed = await _related_run_authorization(request, related_ids, operation="run_links")
+        allowed = await _related_run_authorization(
+            request, related_ids, operation="run_links", deadline=deadline
+        )
         parent_id = cast("UUID | None", run.parent_flow_id)
         if parent_id is not None and not allowed[parent_id]:
             update.update(
@@ -1084,11 +1127,17 @@ def create_router(
             async def runs_route_handler(request: Request) -> Any:
                 try:
                     response = await original_handler(request)
-                except AdminPoolUnavailableError:
+                except AdminPoolUnavailableError as exc:
+                    logger.warning(
+                        "runs-postgres-unavailable",
+                        reason="client_closed",
+                        error_type=type(exc).__name__,
+                    )
                     return _error_response(503, _PG_UNAVAILABLE_DETAIL, _RETRY_AFTER_HEADERS)
                 except _POSTGRES_OUTAGE_EXCEPTIONS as exc:
                     logger.warning(
                         "runs-postgres-unavailable",
+                        reason="database_outage",
                         error_type=type(exc).__name__,
                         exc_info=exc,
                     )
@@ -1140,6 +1189,7 @@ def create_router(
         pool: asyncpg.Pool = Depends(_get_pool),
     ) -> RunPageResponse:
         """List workflow runs in creation order (newest first)."""
+        auth_deadline = _request_auth_deadline()
         if authorize_run is not None and authorize_list_runs is None:
             raise HTTPException(
                 status_code=403,
@@ -1150,6 +1200,7 @@ def create_router(
                 functools.partial(authorize_list_runs, request),
                 operation="run_list",
                 resource_id=None,
+                deadline=auth_deadline,
             )
         reviews = _build_reviewer(pool)
         if authorize_run is None:
@@ -1160,7 +1211,7 @@ def create_router(
             except InvalidQueryError as exc:
                 raise _bad_request(exc) from exc
             return RunPageResponse(
-                items=await _run_summary_responses(request, page.items),
+                items=await _run_summary_responses(request, page.items, deadline=auth_deadline),
                 next_cursor=page.next_cursor,
             )
         window_limit = _authorized_window_size(limit)
@@ -1178,7 +1229,7 @@ def create_router(
             )
             for item in window.items
         ]
-        allowed = await _authorized_flags(checks, operation="run_list")
+        allowed = await _authorized_flags(checks, operation="run_list", deadline=auth_deadline)
         included, needs_cursor, truncated = _select_authorized_page(
             window.items,
             allowed,
@@ -1187,7 +1238,7 @@ def create_router(
         )
         next_cursor = reviews.cursor_for_run(included[-1]) if needs_cursor and included else None
         return RunPageResponse(
-            items=await _run_summary_responses(request, included),
+            items=await _run_summary_responses(request, included, deadline=auth_deadline),
             next_cursor=next_cursor,
             truncated=truncated,
         )
@@ -1199,12 +1250,13 @@ def create_router(
         pool: asyncpg.Pool = Depends(_get_pool),
     ) -> RunReviewResponse:
         """Return one workflow run's summary, derived status, links, and holds."""
-        await _authorize_run_request(request, run_id, "read")
+        auth_deadline = _request_auth_deadline()
+        await _authorize_run_request(request, run_id, "read", deadline=auth_deadline)
         reviews = _build_reviewer(pool)
         run = await reviews.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail="run not found")
-        return await _run_review_response(request, run)
+        return await _run_review_response(request, run, deadline=auth_deadline)
 
     @router.get("/runs/{run_id}/input", response_model=BoundedValueResponse)
     async def get_run_input(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
@@ -1213,7 +1265,8 @@ def create_router(
         pool: asyncpg.Pool = Depends(_get_pool),
     ) -> BoundedValueResponse:
         """Return the run input redacted and walk-budgeted for display."""
-        await _authorize_run_request(request, run_id, "read_io")
+        auth_deadline = _request_auth_deadline()
+        await _authorize_run_request(request, run_id, "read_io", deadline=auth_deadline)
         reviews = _build_reviewer(pool)
         await _require_run_exists(reviews, run_id)
         view = await reviews.get_run_input_view(run_id)
@@ -1228,7 +1281,8 @@ def create_router(
         pool: asyncpg.Pool = Depends(_get_pool),
     ) -> StepSummaryPageResponse:
         """List a run's workflow step summaries without reading payload or result."""
-        await _authorize_run_request(request, run_id, "read")
+        auth_deadline = _request_auth_deadline()
+        await _authorize_run_request(request, run_id, "read", deadline=auth_deadline)
         reviews = _build_reviewer(pool)
         await _require_run_exists(reviews, run_id)
         try:
@@ -1238,7 +1292,7 @@ def create_router(
         responses = [
             _redact_step_error(StepSummaryResponse.model_validate(item)) for item in page.items
         ]
-        allowed = await _cache_provenance_authorization(request, responses)
+        allowed = await _cache_provenance_authorization(request, responses, deadline=auth_deadline)
         return StepSummaryPageResponse(
             items=[_withhold_denied_cache_provenance(item, allowed) for item in responses],
             next_cursor=page.next_cursor,
@@ -1253,7 +1307,8 @@ def create_router(
         pool: asyncpg.Pool = Depends(_get_pool),
     ) -> TraceEventPageResponse:
         """List a run's chronological step lifecycle and decision trace."""
-        await _authorize_run_request(request, run_id, "read")
+        auth_deadline = _request_auth_deadline()
+        await _authorize_run_request(request, run_id, "read", deadline=auth_deadline)
         reviews = _build_reviewer(pool)
         await _require_run_exists(reviews, run_id)
         try:
@@ -1261,7 +1316,7 @@ def create_router(
         except InvalidQueryError as exc:
             raise _bad_request(exc) from exc
         responses = [TraceEventResponse.model_validate(item) for item in page.items]
-        allowed = await _cache_provenance_authorization(request, responses)
+        allowed = await _cache_provenance_authorization(request, responses, deadline=auth_deadline)
         return TraceEventPageResponse(
             items=[_withhold_denied_cache_provenance(item, allowed) for item in responses],
             next_cursor=page.next_cursor,
@@ -1280,14 +1335,15 @@ def create_router(
         pool: asyncpg.Pool = Depends(_get_pool),
     ) -> StepIOViewResponse:
         """Return one step's redacted, walk-budgeted I/O and resolved upstream inputs."""
-        await _authorize_run_request(request, run_id, "read_io")
+        auth_deadline = _request_auth_deadline()
+        await _authorize_run_request(request, run_id, "read_io", deadline=auth_deadline)
         target = _parse_target(step_key, map_index)
         reviews = _build_reviewer(pool)
         view = await reviews.get_step_io_view(run_id, target)
         if view is None:
             raise HTTPException(status_code=404, detail="step not found")
         response = _redact_step_error(StepIOViewResponse.model_validate(view))
-        allowed = await _cache_provenance_authorization(request, [response])
+        allowed = await _cache_provenance_authorization(request, [response], deadline=auth_deadline)
         return _withhold_denied_cache_provenance(response, allowed)
 
     @router.get("/runs/{run_id}/decisions", response_model=DecisionPageResponse)
@@ -1301,7 +1357,8 @@ def create_router(
         pool: asyncpg.Pool = Depends(_get_pool),
     ) -> DecisionPageResponse:
         """List a run's durable decisions, optionally filtered to one step."""
-        await _authorize_run_request(request, run_id, "read")
+        auth_deadline = _request_auth_deadline()
+        await _authorize_run_request(request, run_id, "read", deadline=auth_deadline)
         target = _decision_target(step_key, map_index)
         reviews = _build_reviewer(pool)
         await _require_run_exists(reviews, run_id)
@@ -1310,7 +1367,7 @@ def create_router(
         except InvalidQueryError as exc:
             raise _bad_request(exc) from exc
         responses = [DecisionRecordResponse.model_validate(item) for item in page.items]
-        allowed = await _cache_provenance_authorization(request, responses)
+        allowed = await _cache_provenance_authorization(request, responses, deadline=auth_deadline)
         return DecisionPageResponse(
             items=[_withhold_denied_cache_provenance(item, allowed) for item in responses],
             next_cursor=page.next_cursor,
@@ -1329,7 +1386,8 @@ def create_router(
         pool: asyncpg.Pool = Depends(_get_pool),
     ) -> JobTreeResponse:
         """Return the actor lineage tree around one job."""
-        await _authorize_job_request(request, job_id)
+        auth_deadline = _request_auth_deadline()
+        await _authorize_job_request(request, job_id, deadline=auth_deadline)
         inspector = _build_inspector(pool)
         tree = await inspector.get_job_tree(job_id, max_nodes=max_nodes)
         if tree is None:
@@ -1351,7 +1409,9 @@ def create_router(
             )
             for related_id in related_ids
         ]
-        allowed_flags = await _authorized_flags(checks, operation="job_tree")
+        allowed_flags = await _authorized_flags(
+            checks, operation="job_tree", deadline=auth_deadline
+        )
         allowed_by_job_id: dict[UUID, bool] = {job_id: True}
         for (related_id, _), allowed in zip(checks, allowed_flags, strict=True):
             allowed_by_job_id[related_id] = allowed
@@ -1370,7 +1430,8 @@ def create_router(
         pool: asyncpg.Pool = Depends(_get_pool),
     ) -> LineageChildrenPageResponse:
         """List one page of a job's direct hot-table children."""
-        await _authorize_job_request(request, job_id)
+        auth_deadline = _request_auth_deadline()
+        await _authorize_job_request(request, job_id, deadline=auth_deadline)
         inspector = _build_inspector(pool)
         if authorize_job is None:
             try:
@@ -1393,7 +1454,7 @@ def create_router(
             )
             for child in window.items
         ]
-        allowed = await _authorized_flags(checks, operation="job_children")
+        allowed = await _authorized_flags(checks, operation="job_children", deadline=auth_deadline)
         included, needs_cursor, truncated = _select_authorized_page(
             window.items,
             allowed,
@@ -1413,7 +1474,9 @@ def create_router(
             (root_id, functools.partial(authorize_job, request, root_id, "read"))
             for root_id in root_ids
         ]
-        root_flags = await _authorized_flags(root_checks, operation="job_children_roots")
+        root_flags = await _authorized_flags(
+            root_checks, operation="job_children_roots", deadline=auth_deadline
+        )
         root_allowed = dict(zip(root_ids, root_flags, strict=True))
         filtered: list[LineageNodeResponse] = []
         for item, response in zip(included, responses, strict=True):
@@ -1437,14 +1500,17 @@ def create_router(
         pool: asyncpg.Pool = Depends(_get_pool),
     ) -> DecisionPageResponse:
         """List one page of a job's durable recorded decisions."""
-        await _authorize_job_request(request, job_id)
+        auth_deadline = _request_auth_deadline()
+        await _authorize_job_request(request, job_id, deadline=auth_deadline)
         inspector = _build_inspector(pool)
         try:
             page = await inspector.list_decisions(job_id, cursor=cursor, limit=limit)
         except InvalidQueryError as exc:
             raise _bad_request(exc) from exc
         responses = [DecisionRecordResponse.model_validate(item) for item in page.items]
-        allowed = await _cache_provenance_authorization(request, responses)
+        allowed = await _cache_provenance_authorization(
+            request, responses, deadline=auth_deadline, fallback_to_job_authorizer=True
+        )
         return DecisionPageResponse(
             items=[_withhold_denied_cache_provenance(item, allowed) for item in responses],
             next_cursor=page.next_cursor,

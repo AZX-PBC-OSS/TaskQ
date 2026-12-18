@@ -416,6 +416,7 @@ def register(router: AdminRouter) -> None:
                 "name": event.name,
                 "step_key": event.step_key,
                 "map_index": event.map_index,
+                "iteration": event.decision.iteration if event.decision is not None else None,
                 "status": event.status,
                 "origin": event.origin,
                 "outcome": event.outcome,

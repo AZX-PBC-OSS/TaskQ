@@ -90,16 +90,22 @@ A `DecisionRecord` carries `job_id`, `event_id`, `occurred_at`, `origin`,
 `name`, `outcome`, `reason`, `alternatives`, `correlation_key`, `data`,
 `step_key`, `map_index`, `attempt`, `claim_epoch`, and `iteration`.
 
-The workflow engine also writes compact routing, skip, exit, loop, cache, and
-result-hash metadata on `jobs.metadata` inside the transition's own transaction
-so those facts are atomic with the transition and survive event retention:
-`wf_route`, `wf_skip`, `wf_exit`, `wf_loop_outcome`, `wf_cache_hit`,
-`wf_collect_truncated`, and `wf_result_hash`. Engine decision events in
-`job_events` are emitted best-effort after commit for structural transitions
-(`route.selected`, `route.rejected`, `exit.selected`, `step.skipped`,
-`loop.completed`, and `cache.hit`), not for per-item fan-out churn; check
-`taskq.decision.persist_failures` for sink errors and use `jobs.metadata` as
-the authoritative record of committed transitions.
+The workflow engine records two durability classes of metadata on `jobs.metadata`
+that survive event retention:
+
+- **Transition-atomic metadata** written inside the transition's own transaction:
+  `wf_route`, `wf_skip`, `wf_exit`, `wf_loop_outcome`, and `wf_result_hash`.
+- **Best-effort post-commit receipts** written after finalize so a receipt write
+  failure never fails a committed step: `wf_cache_hit` (logs
+  `step-cache-receipt-lost` if lost) and `wf_collect_truncated` (logs
+  `collect-truncation-receipt-lost` if lost).
+
+Engine decision events in `job_events` are emitted best-effort after commit for
+structural transitions (`route.selected`, `route.rejected`, `exit.selected`,
+`step.skipped`, `loop.completed`, and `cache.hit`), not for per-item fan-out
+churn; check `taskq.decision.persist_failures` for sink errors and use the
+transition-atomic `jobs.metadata` fields as the authoritative record of
+committed transitions.
 
 ## Reviewing workflow runs with `RunReviewer`
 
@@ -139,7 +145,7 @@ Methods:
 | `get_run_input(run_id)` | Trusted raw Python input. |
 | `get_run_input_view(run_id, *, budget=WalkBudget())` | Redacted, walk-budgeted `BoundedValueView`. |
 | `get_step_io(run_id, target, *, include_upstream=True, max_parents=None, max_total_bytes=64 * 1024 * 1024)` | Trusted raw `ResolvedStepIO | None`. |
-| `get_step_io_view(run_id, target, *, include_upstream=True, max_parents=50, max_parent_bytes=512 * 1024, budget=WalkBudget())` | Always-redacted, walk-budgeted `StepIOView | None`. |
+| `get_step_io_view(run_id, target, *, include_upstream=True, max_parents=50, max_parent_bytes=512 * 1024, max_total_bytes=None, budget=WalkBudget())` | Always-redacted, walk-budgeted `StepIOView | None`. |
 | `iter_step_inputs(run_id, target, *, batch_size=16)` | Async iterator of raw `ResolvedInput` values streamed in bounded batches. |
 | `list_decisions(run_id, *, target=None, cursor=None, limit=100)` | `DecisionPage` plus `decisions_possibly_pruned`. |
 | `cursor_for_run(summary)` | Opaque cursor anchored on one run summary. |
@@ -152,8 +158,8 @@ from `cursor=None`, not on a later page of the old traversal.
 not stream the full node set into Python. Hold summaries and child flow links
 are each bounded at 100 rows. `RunReview.holds_truncated` and
 `RunReview.child_flow_ids_truncated` report when those projections were
-capped. The derived status still reads every node and held signal, so a
-truncated hold summary never changes the verdict.
+capped. The derived status reads the canonical in-row hold fence on every node
+(`metadata ? 'hold'`), so a truncated hold summary never changes the verdict.
 
 ### Choosing a step target
 
@@ -373,7 +379,9 @@ denied ancestor run, the router replaces it with
 operator note) and sets `family_links_incomplete=true`; when a child-join hold
 targets a denied child run, its `signal_name` becomes `"__child__:[withheld]"`
 and `family_links_incomplete=true`. Cache provenance receives the same treatment: the router
-checks `wf_cache_hit.run_id` and `cache.hit` decision data's `source_run_id`.
+checks `wf_cache_hit.run_id` and `cache.hit` decision data's `source_run_id`
+using `authorize_run`, falling back to `authorize_job` on
+`GET /jobs/{job_id}/decisions` when only `authorize_job` is configured.
 A denied source id is withheld and `cache_provenance_incomplete` is set to
 true on the step or decision response, including `GET /jobs/{job_id}/decisions`.
 Run detail bounds child flow links and hold summaries at 100 rows each in
@@ -460,12 +468,19 @@ Both surfaces are described in
   have removed earlier decisions, the inspection APIs report
   `decisions_possibly_pruned=true`. Compact engine metadata on
   `jobs.metadata` survives event retention.
-- `RunReviewer.list_runs` requires zero schema migrations by leveraging the
-  existing `jobs_metadata_gin_idx` (`metadata @> '{"workflow": ...}'::jsonb`)
-  and `jobs_wf_root_retention_idx` (`WHERE step_key = '__flow__'`, keyed on
-  `status`) indexes, performing a bounded top-N sort by `id DESC` over matching
-  roots under the 5s `statement_timeout`. The `status=` filter matches
+- `RunReviewer.list_runs` requires zero schema migrations. Unfiltered and
+  status-filtered listings materialize root ids through the root-only partial
+  index `jobs_wf_root_retention_idx` (`WHERE step_key = '__flow__'`, covering
+  `id`) so non-root jobs are never scanned, then top-N sort by `id DESC` and
+  fetch only the winning page rows by primary key under the 5s
+  `statement_timeout`. Workflow-filtered listings use `jobs_metadata_gin_idx`
+  (`metadata @> '{"workflow": ...}'::jsonb`). The `status=` filter matches
   `root_status`.
+- Map-target step I/O lookups resolve engine-created map, emit, and sweep
+  children in O(1) through the existing `jobs_idempotency_scope_key_uniq` and
+  `wf_step_ledger_claim_uniq` unique indexes, falling back to
+  `jobs_wf_flow_nodes_idx` (bounded by run width under the 5s
+  `statement_timeout`) only for non-standard or absent targets.
 - `RunReviewer.list_steps` and `RunReviewer.get_trace` never select `payload` or
   `result`. Use `get_step_io_view` only for the step whose I/O you actually need.
 

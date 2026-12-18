@@ -608,6 +608,52 @@ async def test_large_data_is_pre_trimmed_redacted_and_capped_with_marker(
     assert "A" * 200_000 not in serialized
 
 
+async def test_data_under_8_kib_persists_intact_while_over_8_kib_truncates(
+    actor_runner: ActorRunnerCallable,
+    memory_jobs: InMemoryBackend,
+) -> None:
+    """Structured data up to the 8 KiB cap persists intact without being cut
+    by the smaller display walk budget, while payloads over 8 KiB truncate
+    cleanly within 8 KiB."""
+    job_id = new_job_id()
+    under_cap = {"blob": "x" * 7900}
+    exact_cap = {"blob": "y" * (8 * 1024 - len(b'{"blob":""}'))}
+    over_cap = {"blob": "z" * (8 * 1024 - len(b'{"blob":""}') + 1)}
+    assert len(dumps(under_cap)) < 8 * 1024
+    assert len(dumps(exact_cap)) == 8 * 1024
+    assert len(dumps(over_cap)) == 8 * 1024 + 1
+
+    async def handler(payload: object, ctx: JobContext[BaseModel]) -> dict[str, object]:
+        assert (await ctx.record_decision("cap.under", "ok", data=under_cap)).persisted is True
+        assert (await ctx.record_decision("cap.exact", "ok", data=exact_cap)).persisted is True
+        assert (await ctx.record_decision("cap.over", "ok", data=over_cap)).persisted is True
+        return {"ok": True}
+
+    assert await actor_runner(handler, {}, backend=memory_jobs, job_id=job_id) == {"ok": True}
+    events = await memory_jobs.get_events(job_id)
+    by_name = {str(event.detail["name"]): event.detail["data"] for event in events}
+    assert by_name["cap.under"] == under_cap
+    assert by_name["cap.exact"] == exact_cap
+    over_stored = by_name["cap.over"]
+    assert isinstance(over_stored, dict)
+    assert over_stored["__truncated__"] is True
+    assert isinstance(over_stored["preview"], str)
+    assert len(dumps(over_stored)) <= 8 * 1024
+
+    from taskq._decisions import prepare_decision_envelope
+
+    inflated = prepare_decision_envelope(
+        coordinates=DecisionCoordinates(job_id=job_id, origin="actor"),
+        name="cap.inflated",
+        outcome="ok",
+        data={"token": "expand-me"},
+        redact=lambda text: text.replace("expand-me", "R" * 9_000),
+    )["data"]
+    assert isinstance(inflated, dict)
+    assert inflated["__truncated__"] is True
+    assert len(dumps(inflated)) <= 8 * 1024
+
+
 async def test_decision_data_accepts_a_pydantic_model_and_masks_secret_keys(
     actor_runner: ActorRunnerCallable,
     memory_jobs: InMemoryBackend,
