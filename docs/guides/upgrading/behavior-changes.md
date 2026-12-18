@@ -7,6 +7,41 @@ the recent additions.
 
 ## Unreleased
 
+### Credential reload rotates leader connections in place without demotion
+
+Silent for workloads that only monitor queue throughput and leadership
+continuity; observable for dashboards, log alerts, and session audits that
+expect a reload to demote the active leader.
+
+`reload_credentials` (triggered by `SIGHUP`, `TASKQ_RELOAD_INTERVAL`, or
+`deps.request_reload()`) previously closed and cleared `deps.leader_conn`,
+causing the maintenance leader to step down on its next election tick, clear
+leader-sampled OpenTelemetry gauges, and re-elect a new term. A running
+maintenance leader now registers a reload hook that rotates `leader_conn`,
+`leader_monitor_conn`, and `cron_conn` in place:
+
+- **Leadership and metrics stay intact:** `is_leader`, `leader_term.elected_at`,
+  and leader-sampled gauges (`taskq_queue_depth`, sweep health, and lease TTL)
+  are preserved across healthy rotations instead of dropping to absent during a
+  re-election cycle.
+- **Changed log signature and resource labels:** healthy reloads no longer emit
+  `WARNING leader-conn-died` or `WARNING leadership-lost` for the leader
+  connection. For active open slots on a leading worker, the
+  `INFO credentials-reloaded` summary includes `"leader_conn"`,
+  `"leader_monitor_conn"`, and `"cron_conn"` in `resources` (omitting slots
+  that are absent or skipped, and reporting per-slot failures individually in
+  `failed` while leaving the remaining connections and leadership active).
+- **Best-effort advisory-lock PID handoff:** after the retired `leader_conn`
+  drains and closes, the leader makes a bounded best-effort attempt to
+  reacquire the courtesy `pg_try_advisory_lock` on the replacement `leader_conn`
+  session without clearing `is_leader`. If the lock cannot be reacquired
+  immediately (for example, while the server is still tearing down a
+  drain-timed-out session), TaskQ logs `INFO leader-advisory-lock-unavailable`
+  and keeps leading on the lease row.
+
+Standalone callers that invoke `reload_credentials(deps)` without a running
+`MaintenanceLeader` keep the previous close-and-null fallback for `leader_conn`.
+
 ### Actor priority and tag defaults are stored, and server-side fires carry them
 
 Silent for producer enqueues that keep the default

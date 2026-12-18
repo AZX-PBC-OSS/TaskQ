@@ -154,6 +154,7 @@ __all__ = [
     "make_pg_pool_factory",
     "make_redis_client_factory",
     "override_reload_schedule",
+    "promote_lease_slot",
     "release_active_lease",
     "reload_schedule_of",
     "resolve_pg_credential_provider",
@@ -980,6 +981,16 @@ class ReloadSchedule:
         if self._active_leases.pop((source, slot), None) is not None:
             self._notify_change()
 
+    def _move_active_lease(self, *, source: object, from_slot: object, to_slot: object) -> None:
+        """Move a staged active-lease entry into its published resource slot."""
+        entry = self._active_leases.pop((source, from_slot), None)
+        if entry is None:
+            return
+        previous = self._active_leases.get((source, to_slot))
+        self._active_leases[(source, to_slot)] = entry
+        if previous != entry:
+            self._notify_change()
+
     @contextlib.contextmanager
     def on_change(self) -> Generator[asyncio.Event]:
         """An event that is set whenever this schedule's active leases change.
@@ -1242,6 +1253,28 @@ def release_active_lease(factory: object, slot: object = _UNSET_SLOT) -> None:
         getattr(factory, _RELOAD_SLOT_ATTR, _DEFAULT_SLOT) if slot is _UNSET_SLOT else slot
     )
     schedule.release(source=source, slot=resolved_slot)
+
+
+def promote_lease_slot(factory: object, target_slot: object) -> None:
+    """Move an active-lease entry recorded on *factory*'s slot to *target_slot*.
+
+    Used when a consumer builds a replacement connection under a temporary
+    staging slot outside a state lock so a concurrent close or sibling build
+    cannot collide with its lease entry, then promotes the staged entry into
+    the live resource's *target_slot* atomically on publication. No-op when
+    *factory* declares no schedule or source identity, or when no staged entry
+    was recorded.
+    """
+    schedule = reload_schedule_of(factory)
+    source = getattr(factory, _RELOAD_SOURCE_ATTR, None)
+    if schedule is None or source is None:
+        return
+    from_slot = getattr(factory, _RELOAD_SLOT_ATTR, _DEFAULT_SLOT)
+    if from_slot == target_slot:
+        return
+    schedule._move_active_lease(  # pyright: ignore[reportPrivateUsage]  # Why: this function is the single public promotion boundary for ReloadSchedule's active-lease map.
+        source=source, from_slot=from_slot, to_slot=target_slot
+    )
 
 
 @contextlib.contextmanager

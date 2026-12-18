@@ -10,12 +10,12 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncGenerator, Awaitable, Callable
-from contextlib import AsyncExitStack, asynccontextmanager, suppress
+from collections.abc import AsyncGenerator, Awaitable, Callable, Generator
+from contextlib import AsyncExitStack, asynccontextmanager, contextmanager, suppress
 from contextvars import ContextVar
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 from uuid import UUID
 
 import asyncpg
@@ -88,6 +88,7 @@ __all__ = [
     "POOL_INFRA_EXCEPTIONS",
     "JobDmlWindow",
     "LeaderFlag",
+    "LeaderReloadFn",
     "ReloadGate",
     "WorkerDeps",
     "_track_detached_body",
@@ -301,12 +302,28 @@ class ReloadGate:
     never counted.
 
     The read-and-hold in :meth:`claim` is one suspension-free step, so a claim
-    can never read a pool the reload has already swapped away.
+    can never read a pool the reload has already swapped away. :meth:`hold`
+    exposes the same synchronous refcount to callers that guard an individual
+    wire operation on a connection the reload rotates in place.
     """
 
     def __init__(self) -> None:
         self._held: dict[object, int] = {}
         self._quiet: dict[object, asyncio.Event] = {}
+
+    @contextmanager
+    def hold[T](self, resource: T) -> Generator[T]:
+        """Hold *resource* across one synchronous or awaited operation.
+
+        The increment happens on entry with no suspension point, so a caller
+        that reads the resource and immediately enters this context can never
+        be overtaken by the reload that swaps it away.
+        """
+        self._held[resource] = self._held.get(resource, 0) + 1
+        try:
+            yield resource
+        finally:
+            self._release(resource)
 
     @asynccontextmanager
     async def claim(self, pool: object) -> AsyncGenerator[object, None]:
@@ -320,13 +337,12 @@ class ReloadGate:
         pool has holders, and a waiter parked on it must keep waiting for THIS
         claim too (the release that empties the pool sets it).
         """
-        self._held[pool] = self._held.get(pool, 0) + 1
-        token = _ACTIVE_POOL_CLAIM.set((self, pool))
-        try:
-            yield pool
-        finally:
-            _ACTIVE_POOL_CLAIM.reset(token)
-            self._release(pool)
+        with self.hold(pool):
+            token = _ACTIVE_POOL_CLAIM.set((self, pool))
+            try:
+                yield pool
+            finally:
+                _ACTIVE_POOL_CLAIM.reset(token)
 
     def _release(self, pool: object) -> None:
         remaining = self._held.get(pool, 0) - 1
@@ -460,6 +476,18 @@ class LeaderFlag(asyncio.Event):
     def set(self) -> None:
         self.demoted.clear()
         super().set()
+
+
+class LeaderReloadFn(Protocol):
+    """In-place rotation hook registered by a running maintenance leader.
+
+    Returns ``(reloaded, failed)`` resource labels for the leader-owned
+    connections; the hook logs any per-slot failure itself.
+    """
+
+    def __call__(
+        self, *, drain_timeout: float, factory_timeout: float
+    ) -> Awaitable[tuple[list[str], list[str]]]: ...
 
 
 @dataclass
@@ -700,11 +728,13 @@ class WorkerDeps:
     a reconnect; without mutual exclusion both build a new conn and the
     loser's LISTEN-registered conn leaks."""
     leader_conn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    """Serializes leader-owned connection opens, probes, drops and closes.
+    """Serializes leader-owned connection state transitions, publication, drops and closes.
 
-    A close and a reopen must not interleave their active-lease record,
-    capability probe, rollback and publication: the entry has to describe the
-    connection that survives the lifecycle operation.
+    Connection opens and rotations build and probe outside this lock (using a
+    staged lease slot) and hold it only for synchronous state inspection,
+    publication and lease promotion so a slow credential provider or probe
+    cannot stall emergency demotion or teardown. Emergency demotion and cron
+    cancellation also perform bounded connection closes under this lock.
     """
     drain_failures: int = 0
     """Count of jobs that reached a non-success terminal state during
@@ -742,7 +772,13 @@ class WorkerDeps:
 
     Dispatch uses this ownership bit to rotate rate-limit admission after a
     direct reload, whose DI cache can still hold the retired worker client.
-    Last field on purpose: appending preserves every earlier positional slot.
+    """
+    leader_reload_fn: LeaderReloadFn | None = None
+    """In-place rotation hook the maintenance leader registers for its
+    factory-backed leader connections. ``None`` when no leader runtime is
+    running, so :func:`reload_credentials` keeps the standalone close-and-null
+    fallback. Last field on purpose: appending preserves every earlier
+    positional slot.
     """
 
     def lead(self, term: LeaderTerm) -> None:
@@ -1758,10 +1794,12 @@ async def reload_credentials(
 
     ``notify_conn`` is rebuilt through the listener's
     ``reconnect_notify_conn`` helper, which re-issues LISTEN and
-    re-registers callbacks. ``leader_conn`` is closed and nulled (not
-    swapped): the leader election loop observes the None, stands down,
-    and reopens through ``leader_conn_factory`` on its next tick,
-    re-electing on the lease row.
+    re-registers callbacks. A running maintenance leader registers
+    ``deps.leader_reload_fn`` and rotates ``leader_conn``, its monitor conn and
+    its cron conn in place on fresh credentials, keeping leadership. Without
+    that hook (standalone callers), ``leader_conn`` is closed and nulled so the
+    election loop observes the None, stands down, and reopens through
+    ``leader_conn_factory`` on its next tick.
 
     New pools are registered on ``deps._exit_stack`` (the ``AsyncExitStack``
     from ``open_worker_deps``) for LIFO teardown at shutdown. Old pools are
@@ -1972,44 +2010,36 @@ async def reload_credentials(
                 failed.append("notify_conn")
 
         # ── leader_conn ────────────────────────────────────────────
-        # The leader election loop detects a dead leader_conn, stands down,
-        # and reopens via _open_leader_conn (which uses
-        # deps.leader_conn_factory when set). We trigger that path by
-        # closing the current leader_conn, the loop reopens with a fresh
-        # credential and re-elects itself on the lease row (the recorded
-        # holder's arm admits its own row while that lease is live, so the
-        # reload costs a re-election, not a lease lapse). This is the same
-        # path as a PG connection drop, so it's well-tested.
-        #
-        # The old conn is closed inline (bounded) before nulling, a
-        # background close would leave the re-election racing the old
-        # session's teardown. On timeout the close moves to a background
-        # task that terminates the conn.
-        #
-        # This also rebuilds MaintenanceLeader's other dedicated connections
-        # (_leader_monitor_conn, _cron_conn) as a side effect: re-election
-        # (triggered by leader_conn becoming None while is_leader is still
-        # set) reopens both through the same leader_conn_factory before
-        # re-setting is_leader, see leader.py's _election_loop win branch.
-        # So a single SIGHUP rotates every leader-owned connection, not
-        # just leader_conn, even though this function never touches
-        # _leader_monitor_conn/_cron_conn directly.
-        if deps.leader_conn_factory is not None and deps.leader_conn is not None:
-            async with deps.leader_conn_lock:
-                old_leader = deps.leader_conn
-                try:
-                    await asyncio.wait_for(old_leader.close(), timeout=drain_timeout)
-                except TimeoutError:
-                    logger.warning(
-                        "conn-drain-timeout", label="leader", drain_timeout=drain_timeout
-                    )
-                    _terminate_conn_background(old_leader)
-                except Exception as exc:
-                    logger.warning("conn-drain-error", label="leader", error=repr(exc))
-                if deps.leader_conn is old_leader:
-                    deps.leader_conn = None
-                    release_active_lease(deps.leader_conn_factory, "leader")
-            reloaded.append("leader_conn")
+        # A running maintenance leader registers leader_reload_fn and rotates
+        # its three leader-owned connections in place, keeping its lease row,
+        # leadership flag and leader-sampled gauges intact. Standalone callers
+        # without that hook keep the bounded close-and-null path: the election
+        # loop observes the missing conn, stands down, and reopens through
+        # leader_conn_factory on its next tick.
+        if deps.leader_conn_factory is not None and deps.owns_leader_conn:
+            if deps.leader_reload_fn is not None:
+                leader_reloaded, leader_failed = await deps.leader_reload_fn(
+                    drain_timeout=drain_timeout,
+                    factory_timeout=factory_timeout,
+                )
+                reloaded.extend(leader_reloaded)
+                failed.extend(leader_failed)
+            elif deps.leader_conn is not None:
+                async with deps.leader_conn_lock:
+                    old_leader = deps.leader_conn
+                    try:
+                        await asyncio.wait_for(old_leader.close(), timeout=drain_timeout)
+                    except TimeoutError:
+                        logger.warning(
+                            "conn-drain-timeout", label="leader", drain_timeout=drain_timeout
+                        )
+                        _terminate_conn_background(old_leader)
+                    except Exception as exc:
+                        logger.warning("conn-drain-error", label="leader", error=repr(exc))
+                    if deps.leader_conn is old_leader:
+                        deps.leader_conn = None
+                        release_active_lease(deps.leader_conn_factory, "leader")
+                reloaded.append("leader_conn")
 
         # ── Redis ──────────────────────────────────────────────────
         if deps.redis_client_factory is not None:
@@ -2106,21 +2136,71 @@ def _drain_old_pool(
     _t.add_done_callback(_drain_tasks.discard)
 
 
-def _drain_old_conn(conn: asyncpg.Connection, label: str, drain_timeout: float) -> None:
+async def _close_drained_conn(
+    conn: asyncpg.Connection,
+    label: str,
+    drain_timeout: float,
+    *,
+    gate: ReloadGate | None = None,
+) -> None:
+    """Wait for *conn*'s in-flight wire operations, then close it bounded.
+
+    When *gate* is provided the wait is bounded by ``drain_timeout``; expiry
+    logs ``conn-drain-timeout`` and terminates immediately rather than paying a
+    second close wait inside :func:`taskq._close.close_conn_bounded`. A
+    cancellation during the wait or close terminates the captured connection
+    before propagating, so a cancelled drain cannot leak its socket.
+    """
+    try:
+        if gate is not None and not await gate.await_quiet(conn, drain_timeout=drain_timeout):
+            logger.warning(
+                "conn-drain-timeout",
+                kind="conn_drain_timeout",
+                label=label,
+                drain_timeout=drain_timeout,
+            )
+            with suppress(Exception):
+                if not conn.is_closed():
+                    conn.terminate()
+            return
+        await close_conn_bounded(conn, label, drain_timeout, family="drain")
+    except asyncio.CancelledError:
+        with suppress(Exception):
+            if not conn.is_closed():
+                conn.terminate()
+        raise
+
+
+def _drain_old_conn(
+    conn: asyncpg.Connection,
+    label: str,
+    drain_timeout: float,
+    *,
+    gate: ReloadGate | None = None,
+) -> None:
     """Close an old dedicated connection in the background; terminate on timeout.
 
-    Delegates to :func:`taskq._close.close_conn_bounded` with
-    ``family="drain"`` (the ``conn-drain-*`` event family), mirroring
+    Delegates to :func:`_close_drained_conn` / :func:`taskq._close.close_conn_bounded`
+    with ``family="drain"`` (the ``conn-drain-*`` event family), mirroring
     :func:`_drain_old_pool` and :func:`_drain_old_redis` - all three drains
     share one bounded-close implementation in ``taskq._close``.
     """
 
     async def _close() -> None:
-        await close_conn_bounded(conn, label, drain_timeout, family="drain")
+        await _close_drained_conn(conn, label, drain_timeout, gate=gate)
+
+    def _finish(task: asyncio.Task[None]) -> None:
+        _drain_tasks.discard(task)
+        if task.cancelled():
+            # A task cancelled before its first step never enters the drain
+            # body's own handler; terminate the captured connection here too.
+            with suppress(Exception):
+                if not conn.is_closed():
+                    conn.terminate()
 
     _t = asyncio.create_task(_close())
     _drain_tasks.add(_t)
-    _t.add_done_callback(_drain_tasks.discard)
+    _t.add_done_callback(_finish)
 
 
 def _terminate_conn_background(conn: asyncpg.Connection) -> None:

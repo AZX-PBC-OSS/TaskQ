@@ -555,16 +555,29 @@ async def test_flapping_renewal_demotes_but_never_yields_the_row_to_a_peer(
             original_step_down = leader._step_down
             original_renew = leader._renew_lease
 
-            async def _spy_step_down(reason: str, *, error: str | None = None) -> None:
+            async def _spy_step_down(
+                reason: str,
+                *,
+                error: str | None = None,
+                expected_conn: object = None,
+                expected_demotion_count: int | None = None,
+            ) -> None:
                 step_downs.append(reason)
-                await original_step_down(reason, error=error)
+                await original_step_down(
+                    reason,
+                    error=error,
+                    expected_conn=expected_conn,  # type: ignore[arg-type]
+                    expected_demotion_count=expected_demotion_count,
+                )
 
             flap_until = time.monotonic() + 2.5
 
-            async def _flappy_renew(term: LeaderTerm, renew_sql: str) -> LeaderTerm | None:
+            async def _flappy_renew(
+                conn: asyncpg.Connection, term: LeaderTerm, renew_sql: str
+            ) -> LeaderTerm | None:
                 if time.monotonic() < flap_until:
                     raise asyncpg.PostgresConnectionError("flap")
-                return await original_renew(term, renew_sql)
+                return await original_renew(conn, term, renew_sql)
 
             leader._step_down = _spy_step_down  # type: ignore[method-assign]
             leader._renew_lease = _flappy_renew  # type: ignore[method-assign]

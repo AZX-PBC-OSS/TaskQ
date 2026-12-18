@@ -100,7 +100,7 @@ import contextlib
 import random
 import threading
 import time
-from collections.abc import AsyncGenerator, Iterable, Mapping, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Final, Literal, cast
@@ -113,7 +113,13 @@ from opentelemetry.metrics import CallbackOptions, Observation
 from taskq._close import CLOSE_TIMEOUT_SECS, close_conn_bounded
 from taskq._json import dumps_str
 from taskq._reaper import reap_cancelled_child
-from taskq.auth import release_active_lease, rollback_unpublished_lease, with_lease_slot
+from taskq.auth import (
+    credential_provider_of,
+    promote_lease_slot,
+    release_active_lease,
+    rollback_unpublished_lease,
+    with_lease_slot,
+)
 from taskq.backend._pg_capabilities import probe_pg_capabilities, require_supported_pg
 from taskq.backend._protocol import Backend
 from taskq.backend._sql import WAKE_NOTIFY_SQL
@@ -192,8 +198,12 @@ from taskq.worker._transient import (
 )
 from taskq.worker.cron_loop import ActorFirePolicy, tick_cron
 from taskq.worker.deps import (
+    LeaderReloadFn,
     LeaderTerm,
+    ReloadGate,
     WorkerDeps,
+    _close_drained_conn,  # pyright: ignore[reportPrivateUsage]  # Why: the single gated drain shared with deps.reload_credentials so the inline and background leader drains cannot drift.
+    _drain_old_conn,  # pyright: ignore[reportPrivateUsage]  # Why: the background dedicated-connection drain that reload_credentials uses for notify_conn.
     apply_keepalive_to_conn,
     open_dedicated_conn,
 )
@@ -313,10 +323,11 @@ _CRON_REPAIR_GIVE_UP_AFTER: Final[int] = 2
 #: not a renewal, the renewal fence is narrower). While the row names this
 #: worker with a live lease no peer could legally have taken it, so the arm
 #: cannot put a second leader on the row; what it buys is a cheap route back
-#: for a holder that stepped down without its row lapsing, a credential
-#: reload that dropped leader_conn, a transient renewal failure that spent
-#: the trust window, which would otherwise pay a whole lease's lapse per
-#: occurrence.
+#: for a holder that stepped down without its row lapsing (for example after
+#: a dropped leader connection and reconnect, or a transient renewal failure
+#: that spent the trust window), which would otherwise pay a whole lease's
+#: lapse per occurrence. Scheduled and SIGHUP credential reloads on a running
+#: leader rotate connections in place without stepping down.
 _LEADER_ELECT_SQL_TEMPLATE: Final[str] = (
     'INSERT INTO "{schema}".maintenance_leader '
     "(singleton, worker_id, elected_at, last_seen_at, expires_at) "
@@ -456,6 +467,41 @@ _is_leader_gauge = _meter.create_observable_gauge(
 )
 
 
+def _terminate_unpublished_conn(conn: asyncpg.Connection) -> None:
+    """Best-effort synchronous close of a connection that was never published."""
+    with contextlib.suppress(Exception):
+        if not conn.is_closed():
+            conn.terminate()
+
+
+class _UnsetType:
+    """Sentinel distinguishing an omitted optional argument from ``None``."""
+
+
+_UNSET: Final = _UnsetType()
+
+
+class _FactoryCallTimeoutError(TimeoutError):
+    """The reload factory bound expired while building a leader connection."""
+
+
+class _DiscardUnpublishedError(Exception):
+    """Abort publication after a replacement was built without publishing it."""
+
+    def __init__(self, *, existing: asyncpg.Connection | None = None) -> None:
+        super().__init__()
+        self.existing = existing
+
+
+@dataclass(slots=True)
+class _SlotRotation:
+    """A published connection rotation and the generation it was published in."""
+
+    old_conn: asyncpg.Connection
+    new_conn: asyncpg.Connection
+    demotion_count: int
+
+
 class MaintenanceLeader:
     """Elected leader that runs watchdog, sweeps, cron, and prune loops."""
 
@@ -490,6 +536,14 @@ class MaintenanceLeader:
         # no takeover pass.
         self._cron_specs = list(cron_specs) if cron_specs else []
         self._wf_emit_drain_lock = asyncio.Lock()
+        # Tracks active wire operations on the leader-owned connections by
+        # connection identity so a reload drain waits for them (bounded)
+        # before closing a retired connection.
+        self._conn_gate = ReloadGate()
+        # Serializes individual wire calls on the current deps.leader_conn.
+        # Strict leaf: nothing holding it acquires leader_conn_lock or
+        # reload_lock, or awaits the connection gate.
+        self._leader_conn_io_lock = asyncio.Lock()
         self._sweep_ctx = SweepContext(
             deps=deps,
             backend=backend,
@@ -592,6 +646,33 @@ class MaintenanceLeader:
             return True
         shutdown = self._shutdown
         return shutdown is not None and shutdown.is_set()
+
+    @contextlib.asynccontextmanager
+    async def _use_leader_conn(
+        self, conn: asyncpg.Connection
+    ) -> AsyncGenerator[asyncpg.Connection, None]:
+        """Guard one wire operation on *conn* against a concurrent rotation.
+
+        The gate hold is entered synchronously before waiting for the IO lock
+        so a reload draining *conn* cannot close it while this caller is
+        queued behind another wire operation.
+        """
+        with self._conn_gate.hold(conn):
+            async with self._leader_conn_io_lock:
+                yield conn
+
+    def _demotion_count(self) -> int:
+        """The leadership generation; a plain-event deps stand-in has no ledger."""
+        return int(getattr(self._deps.is_leader, "demotion_count", 0))
+
+    def _conn_or_generation_changed(
+        self,
+        conn: asyncpg.Connection | None,
+        demotion_count: int | None,
+    ) -> bool:
+        if demotion_count is not None and self._demotion_count() != demotion_count:
+            return True
+        return conn is not None and self._deps.leader_conn is not conn
 
     def wake_election(self) -> None:
         """Request an immediate election attempt (the resign-broadcast seam).
@@ -894,7 +975,12 @@ class MaintenanceLeader:
         if factory is not None:
             release_active_lease(factory, slot)
 
-    async def _drop_leader_conn(self, *, reason: str) -> None:
+    async def _drop_leader_conn(
+        self,
+        *,
+        reason: str,
+        expected_conn: asyncpg.Connection | None = None,
+    ) -> None:
         """Null ``deps.leader_conn``, closing it only when TaskQ-owned.
 
         The ownership contract ("TaskQ never closes caller-owned
@@ -907,10 +993,16 @@ class MaintenanceLeader:
         Dropping it also releases the lease of the resource it served: the
         next open records a fresh one, and until then the schedule must not
         count a connection the worker no longer holds.
+
+        ``expected_conn`` fences a stale drop: when supplied, the drop is a
+        no-op if a concurrent rotation already published a different
+        replacement.
         """
         async with self._deps.leader_conn_lock:
             conn = self._deps.leader_conn
             if conn is None:
+                return
+            if expected_conn is not None and conn is not expected_conn:
                 return
             if self._deps.owns_leader_conn:
                 if not conn.is_closed():
@@ -929,98 +1021,176 @@ class MaintenanceLeader:
             self._deps.leader_conn = None
             self._release_conn_lease("leader")
 
-    async def _open_leader_conn(self) -> asyncpg.Connection:
-        """Open, validate and publish the leader advisory-lock connection.
+    async def _build_unpublished_conn(
+        self,
+        factory: Callable[[], Awaitable[asyncpg.Connection]] | None,
+        *,
+        label: str,
+        validate_postgres: bool,
+        factory_timeout: float | None = None,
+    ) -> asyncpg.Connection:
+        """Build and validate a leader-owned connection without publishing it.
 
-         Uses ``deps.leader_conn_factory`` when set (credential-provider-
-         backed deployments - AAD/AWS/Vault), so reconnection after a drop
-         re-fetches a fresh credential rather than falling back to a
-         stale/absent DSN. Falls back to ``open_dedicated_conn`` with the
-         DSN only when no factory is available.
-
-         The factory call is bounded by ``settings.reload_factory_timeout``
-        , the same bound the notify reconnect loop, the bootstrap opens,
-         and the reload path apply to every factory call. Unbounded, a hung
-         token endpoint parks the election loop past every staleness
-         budget and the in-worker watchdog force-exits the whole worker
-         instead of this loop's own retry/backoff handling it; the bound's
-         exhaustion IS the loop's ordinary factory-failure path (logged,
-         heartbeat-interval backoff, retry).
+        Callers run this outside ``leader_conn_lock`` inside
+        ``rollback_unpublished_lease`` on a staged slotted *factory*, then
+        acquire ``leader_conn_lock`` only for synchronous state recheck,
+        publication and lease promotion.
         """
-        await self._deps.leader_conn_lock.acquire()
-        try:
-            declared = self._deps.leader_conn_factory
-            # This open serves the election connection. The monitor and cron opens
-            # serve their own slots, so one factory accounts for all three live
-            # leases instead of only the one it built last.
-            factory = None if declared is None else with_lease_slot(declared, "leader")
-            # The lease the factory records counts from publication, not from the
-            # build: a connection this open refuses below the floor (or abandons to
-            # the timeout) must leave the live leader connection's lease in place.
-            with rollback_unpublished_lease(factory):
-                if factory is not None:
-                    conn: asyncpg.Connection | None = None
-                    try:
-                        async with asyncio.timeout(
-                            float(self._deps.settings.reload_factory_timeout)
-                        ):
-                            conn = await factory()
-                    except BaseException:
-                        if conn is not None:
-                            conn.terminate()
-                        raise
-                    assert conn is not None
-                    # Why: the factory path bypasses open_dedicated_conn, so the
-                    # worker's keepalive policy must be applied here - the factory
-                    # owns the credential, TaskQ owns the socket policy.
-                    if self._deps.settings.pg_tcp_keepalive:
-                        apply_keepalive_to_conn(conn, label="leader")
-                else:
-                    dsn = self._deps.settings.pg_dsn_direct
-                    if dsn is None:
-                        # Why: open_worker_deps validates this at startup, so None here
-                        # means deps were built by hand - fail fast instead of letting
-                        # asyncpg.connect(str(None)) dns-retry the host "None" forever.
-                        raise RuntimeError(
-                            "no leader_conn_factory and pg_dsn_direct is None - "
-                            "cannot rebuild leader connection"
-                        )
-                    conn = await open_dedicated_conn(
-                        str(dsn),
-                        label="leader",
-                        apply_keepalive=self._deps.settings.pg_tcp_keepalive,
-                        command_timeout=self._deps.settings.dispatcher_command_timeout,
-                        connect_timeout=self._deps.settings.pg_connect_timeout,
-                        direct_tls=self._deps.settings.pg_direct_tls,
+        if factory is not None:
+            conn: asyncpg.Connection | None = None
+            timeout = (
+                float(self._deps.settings.reload_factory_timeout)
+                if factory_timeout is None
+                else float(factory_timeout)
+            )
+            deadline = asyncio.timeout(timeout)
+            try:
+                async with deadline:
+                    conn = await factory()
+            except TimeoutError as exc:
+                if conn is not None:
+                    conn.terminate()
+                if deadline.expired():
+                    raise _FactoryCallTimeoutError(str(exc)) from exc
+                raise
+            except BaseException:
+                if conn is not None:
+                    conn.terminate()
+                raise
+            assert conn is not None
+            # Why: the factory path bypasses open_dedicated_conn, so the
+            # worker's keepalive policy must be applied here - the factory
+            # owns the credential, TaskQ owns the socket policy.
+            if self._deps.settings.pg_tcp_keepalive:
+                apply_keepalive_to_conn(conn, label=label)
+        else:
+            dsn = self._deps.settings.pg_dsn_direct
+            if dsn is None:
+                # Why: open_worker_deps validates this at startup, so None here
+                # means deps were built by hand - fail fast instead of letting
+                # asyncpg.connect(str(None)) dns-retry the host "None" forever.
+                if label == "leader":
+                    raise RuntimeError(
+                        "no leader_conn_factory and pg_dsn_direct is None - "
+                        "cannot rebuild leader connection"
                     )
-                try:
-                    async with asyncio.timeout(self._deps.settings.pg_connect_timeout):
-                        require_supported_pg(
-                            await probe_pg_capabilities(
-                                conn,
-                                prefer_sql=role_reaches_pooler(
-                                    self._deps.settings, direct_role=True
-                                ),
-                            ),
-                            context="during leader connection open",
-                        )
-                except asyncio.CancelledError:
-                    conn.terminate()
-                    raise
-                except BaseException:
-                    await close_conn_bounded(conn, "leader-rejected", CLOSE_TIMEOUT_SECS)
-                    raise
-                # Cancellation can be reported to the awaiter only after this
-                # coroutine returns. Honor a pending request before publication,
-                # while the rollback still owns the freshly recorded lease.
-                current = asyncio.current_task()
-                if current is not None and current.cancelling():
-                    conn.terminate()
-                    raise asyncio.CancelledError
-                self._deps.leader_conn = conn
-                return conn
+                raise RuntimeError(
+                    f"no leader_conn_factory and pg_dsn_direct is None - cannot rebuild {label}"
+                )
+            conn = await open_dedicated_conn(
+                str(dsn),
+                label=label,
+                apply_keepalive=self._deps.settings.pg_tcp_keepalive,
+                command_timeout=self._deps.settings.dispatcher_command_timeout,
+                connect_timeout=self._deps.settings.pg_connect_timeout,
+                direct_tls=self._deps.settings.pg_direct_tls,
+            )
+        if validate_postgres:
+            try:
+                async with asyncio.timeout(self._deps.settings.pg_connect_timeout):
+                    require_supported_pg(
+                        await probe_pg_capabilities(
+                            conn,
+                            prefer_sql=role_reaches_pooler(self._deps.settings, direct_role=True),
+                        ),
+                        context="during leader connection open",
+                    )
+            except asyncio.CancelledError:
+                conn.terminate()
+                raise
+            except BaseException:
+                await close_conn_bounded(conn, "leader-rejected", CLOSE_TIMEOUT_SECS)
+                raise
+        return conn
+
+    @contextlib.asynccontextmanager
+    async def _lock_for_publish(self, conn: asyncpg.Connection) -> AsyncGenerator[None, None]:
+        """Acquire ``leader_conn_lock`` for synchronous publication of *conn*.
+
+        Terminates *conn* and propagates ``CancelledError`` if the task is
+        cancelled while waiting for the lock or before publication so the
+        enclosing ``rollback_unpublished_lease`` always unwinds cleanly.
+        """
+        try:
+            await self._deps.leader_conn_lock.acquire()
+        except BaseException:
+            _terminate_unpublished_conn(conn)
+            raise
+        try:
+            current_task = asyncio.current_task()
+            if current_task is not None and current_task.cancelling():
+                _terminate_unpublished_conn(conn)
+                raise asyncio.CancelledError
+            yield
         finally:
             self._deps.leader_conn_lock.release()
+
+    def _get_dedicated_conn(self, label: str) -> asyncpg.Connection | None:
+        if label == "leader_monitor_conn":
+            return self._leader_monitor_conn
+        if label == "cron_conn":
+            return self._cron_conn
+        return None
+
+    def _set_dedicated_conn(self, label: str, conn: asyncpg.Connection) -> None:
+        if label == "leader_monitor_conn":
+            self._leader_monitor_conn = conn
+        elif label == "cron_conn":
+            self._cron_conn = conn
+
+    async def _open_leader_conn(
+        self,
+        *,
+        expected_prior: asyncpg.Connection | _UnsetType | None = _UNSET,
+    ) -> asyncpg.Connection:
+        """Open, validate and publish the leader advisory-lock connection.
+
+        Uses ``deps.leader_conn_factory`` when set (credential-provider-backed
+        deployments - AAD/AWS/Vault), so reconnection after a drop re-fetches a
+        fresh credential rather than falling back to a stale/absent DSN. Falls
+        back to ``open_dedicated_conn`` with the DSN only when no factory is
+        available.
+
+        The factory call and capability probe run outside ``leader_conn_lock``
+        under a staged lease slot so a slow token endpoint or database probe
+        cannot stall demotion or teardown. ``leader_conn_lock`` is held only
+        for synchronous state recheck, publication and lease promotion; if a
+        concurrent reload already published a live connection, the duplicate
+        build is terminated, its staged lease is rolled back, and the live
+        connection is returned.
+        """
+        async with self._deps.leader_conn_lock:
+            current = self._deps.leader_conn
+            if (
+                not isinstance(expected_prior, _UnsetType)
+                and current is not expected_prior
+                and current is not None
+                and not current.is_closed()
+            ):
+                return current
+            prior = current
+            declared = self._deps.leader_conn_factory
+        staging_slot = object()
+        factory = None if declared is None else with_lease_slot(declared, staging_slot)
+        try:
+            with rollback_unpublished_lease(factory):
+                conn = await self._build_unpublished_conn(
+                    factory,
+                    label="leader",
+                    validate_postgres=True,
+                )
+                async with self._lock_for_publish(conn):
+                    current = self._deps.leader_conn
+                    if current is not None and not current.is_closed() and current is not prior:
+                        _terminate_unpublished_conn(conn)
+                        raise _DiscardUnpublishedError(existing=current)
+                    self._deps.leader_conn = conn
+                    if factory is not None:
+                        promote_lease_slot(factory, "leader")
+                    return conn
+        except _DiscardUnpublishedError as discard:
+            assert discard.existing is not None
+            return discard.existing
 
     async def _open_dedicated_conn(self, label: str) -> asyncpg.Connection:
         """Open and publish a leader-owned dedicated connection (monitor / cron).
@@ -1029,66 +1199,297 @@ class MaintenanceLeader:
         source is used for all leader connections. Falls back to
         ``open_dedicated_conn`` with the DSN otherwise.
 
-        The factory call is bounded by ``settings.reload_factory_timeout``,
-        exactly as ``_open_leader_conn`` bounds it, the election loop's
-        callers already treat any factory failure (including this
-        TimeoutError) as retry-with-backoff, never a crash.
+        Builds outside ``leader_conn_lock`` on a staged lease slot and holds
+        the lock only for synchronous state recheck, publication and lease
+        promotion.
         """
-        await self._deps.leader_conn_lock.acquire()
-        try:
+        async with self._deps.leader_conn_lock:
+            prior = self._get_dedicated_conn(label)
             declared = self._deps.leader_conn_factory
-            # Each leader-owned connection gets its own active-lease slot, so the
-            # shared schedule follows the shortest lease among the three instead of
-            # whichever was opened last.
-            factory = None if declared is None else with_lease_slot(declared, label)
+        staging_slot = object()
+        factory = None if declared is None else with_lease_slot(declared, staging_slot)
+        try:
             with rollback_unpublished_lease(factory):
-                if factory is not None:
-                    conn: asyncpg.Connection | None = None
-                    try:
-                        async with asyncio.timeout(
-                            float(self._deps.settings.reload_factory_timeout)
-                        ):
-                            conn = await factory()
-                    except BaseException:
-                        if conn is not None:
-                            conn.terminate()
-                        raise
-                    assert conn is not None
-                    if self._deps.settings.pg_tcp_keepalive:
-                        apply_keepalive_to_conn(conn, label=label)
-                else:
-                    dsn = self._deps.settings.pg_dsn_direct
-                    if dsn is None:
-                        # Why: same fail-fast as _open_leader_conn - never connect to
-                        # the literal host "None".
-                        raise RuntimeError(
-                            f"no leader_conn_factory and pg_dsn_direct is None - cannot rebuild {label}"
-                        )
-                    conn = await open_dedicated_conn(
-                        str(dsn),
-                        label=label,
-                        apply_keepalive=self._deps.settings.pg_tcp_keepalive,
-                        command_timeout=self._deps.settings.dispatcher_command_timeout,
-                        connect_timeout=self._deps.settings.pg_connect_timeout,
-                        direct_tls=self._deps.settings.pg_direct_tls,
+                conn = await self._build_unpublished_conn(
+                    factory,
+                    label=label,
+                    validate_postgres=False,
+                )
+                async with self._lock_for_publish(conn):
+                    current = self._get_dedicated_conn(label)
+                    if current is not None and not current.is_closed() and current is not prior:
+                        _terminate_unpublished_conn(conn)
+                        raise _DiscardUnpublishedError(existing=current)
+                    self._set_dedicated_conn(label, conn)
+                    if factory is not None:
+                        promote_lease_slot(factory, label)
+                    return conn
+        except _DiscardUnpublishedError as discard:
+            assert discard.existing is not None
+            return discard.existing
+
+    def _make_reload_hook(self) -> LeaderReloadFn:
+        async def reload_connections(
+            *, drain_timeout: float, factory_timeout: float
+        ) -> tuple[list[str], list[str]]:
+            return await self._reload_connections(
+                expected_hook=reload_connections,
+                drain_timeout=drain_timeout,
+                factory_timeout=factory_timeout,
+            )
+
+        return reload_connections
+
+    async def _reload_connections(
+        self,
+        *,
+        expected_hook: LeaderReloadFn,
+        drain_timeout: float,
+        factory_timeout: float,
+    ) -> tuple[list[str], list[str]]:
+        """Rotate the leader-owned connections in place for a credential reload.
+
+        Each slot builds and probes outside ``leader_conn_lock``, acquires the
+        lock only to recheck state, publish the replacement and promote its
+        lease, then drains the retired connection outside the lock. A per-slot
+        failure leaves that slot's live connection and leadership untouched,
+        logs once, and lets the remaining slots rotate.
+        """
+        reloaded: list[str] = []
+        failed: list[str] = []
+
+        def get_leader() -> asyncpg.Connection | None:
+            return self._deps.leader_conn
+
+        def publish_leader(conn: asyncpg.Connection) -> None:
+            self._deps.leader_conn = conn
+
+        def get_monitor() -> asyncpg.Connection | None:
+            return self._leader_monitor_conn
+
+        def publish_monitor(conn: asyncpg.Connection) -> None:
+            self._leader_monitor_conn = conn
+
+        def get_cron() -> asyncpg.Connection | None:
+            return self._cron_conn
+
+        def publish_cron(conn: asyncpg.Connection) -> None:
+            self._cron_conn = conn
+
+        leader_rotation = await self._rotate_slot_and_record(
+            lease_slot="leader",
+            resource_label="leader_conn",
+            current=get_leader,
+            publish=publish_leader,
+            require_leading=False,
+            expected_hook=expected_hook,
+            factory_timeout=factory_timeout,
+            reloaded=reloaded,
+            failed=failed,
+        )
+        if leader_rotation is not None:
+            await _close_drained_conn(
+                leader_rotation.old_conn,
+                "leader",
+                drain_timeout,
+                gate=self._conn_gate,
+            )
+            await self._restore_courtesy_lock_after_rotation(
+                leader_rotation.new_conn, leader_rotation.demotion_count
+            )
+
+        monitor_rotation = await self._rotate_slot_and_record(
+            lease_slot="leader_monitor_conn",
+            resource_label="leader_monitor_conn",
+            current=get_monitor,
+            publish=publish_monitor,
+            require_leading=True,
+            expected_hook=expected_hook,
+            factory_timeout=factory_timeout,
+            reloaded=reloaded,
+            failed=failed,
+        )
+        if monitor_rotation is not None:
+            _drain_old_conn(
+                monitor_rotation.old_conn,
+                "leader_monitor_conn",
+                drain_timeout,
+                gate=self._conn_gate,
+            )
+
+        cron_rotation = await self._rotate_slot_and_record(
+            lease_slot="cron_conn",
+            resource_label="cron_conn",
+            current=get_cron,
+            publish=publish_cron,
+            require_leading=True,
+            expected_hook=expected_hook,
+            factory_timeout=factory_timeout,
+            reloaded=reloaded,
+            failed=failed,
+        )
+        if cron_rotation is not None:
+            _drain_old_conn(
+                cron_rotation.old_conn,
+                "cron_conn",
+                drain_timeout,
+                gate=self._conn_gate,
+            )
+
+        return reloaded, failed
+
+    async def _rotate_slot_and_record(
+        self,
+        *,
+        lease_slot: str,
+        resource_label: str,
+        current: Callable[[], asyncpg.Connection | None],
+        publish: Callable[[asyncpg.Connection], None],
+        require_leading: bool,
+        expected_hook: LeaderReloadFn,
+        factory_timeout: float,
+        reloaded: list[str],
+        failed: list[str],
+    ) -> _SlotRotation | None:
+        try:
+            rotation = await self._rotate_conn_slot(
+                lease_slot=lease_slot,
+                current=current,
+                publish=publish,
+                require_leading=require_leading,
+                expected_hook=expected_hook,
+                factory_timeout=factory_timeout,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            self._log_slot_reload_failure(resource_label, exc, factory_timeout)
+            failed.append(resource_label)
+            return None
+        if rotation is not None:
+            reloaded.append(resource_label)
+        return rotation
+
+    def _log_slot_reload_failure(
+        self,
+        resource_label: str,
+        exc: Exception,
+        factory_timeout: float,
+    ) -> None:
+        declared = self._deps.leader_conn_factory
+        provider = credential_provider_of(declared) if declared is not None else None
+        provider_name = type(provider).__name__ if provider is not None else None
+        if isinstance(exc, _FactoryCallTimeoutError):
+            source = f" ({provider_name})" if provider_name is not None else ""
+            log.warning(
+                "credential-reload-resource-failed",
+                kind="credential_reload_resource_failed",
+                resource=resource_label,
+                timeout_s=factory_timeout,
+                provider=provider_name,
+                error=(
+                    f"leader connection factory{source} did not return within {factory_timeout}s"
+                ),
+            )
+            return
+        log.warning(
+            "credential-reload-resource-failed",
+            kind="credential_reload_resource_failed",
+            resource=resource_label,
+            provider=provider_name,
+            error=repr(exc),
+        )
+
+    async def _rotate_conn_slot(
+        self,
+        *,
+        lease_slot: str,
+        current: Callable[[], asyncpg.Connection | None],
+        publish: Callable[[asyncpg.Connection], None],
+        require_leading: bool,
+        expected_hook: LeaderReloadFn,
+        factory_timeout: float,
+    ) -> _SlotRotation | None:
+        async with self._deps.leader_conn_lock:
+            if self._stopping():
+                return None
+            if not self._deps.owns_leader_conn:
+                return None
+            if self._deps.leader_reload_fn is not expected_hook:
+                return None
+            if require_leading and not self._deps.is_leader.is_set():
+                return None
+            old_conn = current()
+            if old_conn is None:
+                return None
+            declared_factory = self._deps.leader_conn_factory
+            if declared_factory is None:
+                return None
+            start_gen = self._demotion_count()
+        staging_slot = object()
+        factory = with_lease_slot(declared_factory, staging_slot)
+        try:
+            with rollback_unpublished_lease(factory):
+                new_conn = await self._build_unpublished_conn(
+                    factory,
+                    label=lease_slot,
+                    validate_postgres=lease_slot == "leader",
+                    factory_timeout=factory_timeout,
+                )
+                async with self._lock_for_publish(new_conn):
+                    still_valid = (
+                        not self._stopping()
+                        and self._deps.owns_leader_conn
+                        and self._deps.leader_reload_fn is expected_hook
+                        and current() is old_conn
+                        and self._demotion_count() == start_gen
+                        and (not require_leading or self._deps.is_leader.is_set())
                     )
-                # Same publication boundary as the election open: a pending
-                # cancellation must roll back rather than publish after return.
-                current = asyncio.current_task()
-                if current is not None and current.cancelling():
-                    conn.terminate()
-                    raise asyncio.CancelledError
-                if label == "leader_monitor_conn":
-                    self._leader_monitor_conn = conn
-                elif label == "cron_conn":
-                    self._cron_conn = conn
-                return conn
-        finally:
-            self._deps.leader_conn_lock.release()
+                    if not still_valid:
+                        _terminate_unpublished_conn(new_conn)
+                        raise _DiscardUnpublishedError
+                    publish(new_conn)
+                    promote_lease_slot(factory, lease_slot)
+                    return _SlotRotation(
+                        old_conn=old_conn,
+                        new_conn=new_conn,
+                        demotion_count=start_gen,
+                    )
+        except _DiscardUnpublishedError:
+            return None
+
+    def _still_leading_on(self, conn: asyncpg.Connection, demotion_count: int) -> bool:
+        return (
+            self._deps.is_leader.is_set()
+            and self._deps.leader_conn is conn
+            and self._demotion_count() == demotion_count
+            and not self._stopping()
+        )
+
+    async def _restore_courtesy_lock_after_rotation(
+        self, new_leader: asyncpg.Connection, demotion_count: int
+    ) -> None:
+        if not self._still_leading_on(new_leader, demotion_count):
+            return
+        try:
+            async with asyncio.timeout(self._deps.settings.dispatcher_command_timeout):
+                async with self._use_leader_conn(new_leader):
+                    if not self._still_leading_on(new_leader, demotion_count):
+                        return
+                    got = await self._try_election_lock(conn=new_leader)
+        except TimeoutError:
+            got = False
+        if not got:
+            log.info(
+                "leader-advisory-lock-unavailable",
+                kind="leader_advisory_lock_unavailable",
+                worker_id=str(self._worker_id),
+            )
 
     async def run(self, shutdown: asyncio.Event) -> None:
         with _active_leaders_lock:
             _active_leaders.add(self)
+        reload_fn: LeaderReloadFn | None = None
         try:
             workflows_enabled = self._deps.settings.workflows_enabled
             if not self._deps.settings.leader_enabled:
@@ -1111,6 +1512,9 @@ class MaintenanceLeader:
                         kind="workflows_disabled",
                         worker_id=str(self._worker_id),
                     )
+                if self._deps.owns_leader_conn and self._deps.leader_conn_factory is not None:
+                    reload_fn = self._make_reload_hook()
+                    self._deps.leader_reload_fn = reload_fn
                 async with self._leader_wake_subscription(), asyncio.TaskGroup() as tg:
                     tg.create_task(self._election_loop(shutdown), name="leader.election")
                     tg.create_task(self._watchdog_loop(shutdown), name="leader.watchdog")
@@ -1146,6 +1550,8 @@ class MaintenanceLeader:
                     )
                     await shutdown.wait()
         finally:
+            if reload_fn is not None and self._deps.leader_reload_fn is reload_fn:
+                self._deps.leader_reload_fn = None
             # Hand the lease back before the conns go: a replacement pod then
             # elects on its next cycle instead of waiting out the lease this
             # one would otherwise leave behind. Best-effort, the lease lapses
@@ -1199,7 +1605,14 @@ class MaintenanceLeader:
                 # post-run teardown resign must never wake a parked loop.
                 self._wake_event = asyncio.Event()
 
-    async def _try_election_lock(self) -> bool:
+    async def _probe_election_lock(self, conn: asyncpg.Connection | None) -> bool:
+        """Probe the courtesy lock on *conn* under the connection gate."""
+        if conn is None or conn.is_closed():
+            return False
+        async with self._use_leader_conn(conn):
+            return await self._try_election_lock(conn=conn)
+
+    async def _try_election_lock(self, *, conn: asyncpg.Connection | None = None) -> bool:
         """Try the schema's advisory lock as a courtesy; report whether held.
 
         The lease row is what confers the role; this lock is taken by the
@@ -1210,10 +1623,15 @@ class MaintenanceLeader:
         lock that outlives the row behind it (a candidate dead between the
         lock attempt and the election write, a departed leader's lingering
         session) must never gate the election the row decides.
+
+        *conn* defaults to ``deps.leader_conn`` for direct callers; callers
+        that already hold ``_use_leader_conn`` pass their held connection so
+        the strict leaf IO lock is not re-acquired.
         """
-        conn = self._deps.leader_conn
-        if conn is None or conn.is_closed():
+        target = self._deps.leader_conn if conn is None else conn
+        if target is None or target.is_closed():
             return False
+        conn = target
         lock_name = schema_lock_name("maintenance_leader", self._deps.settings.schema_name)
         try:
             got = await conn.fetchval(
@@ -1248,7 +1666,14 @@ class MaintenanceLeader:
         self._advisory_lock_refused = False
         return got is True
 
-    async def _step_down(self, reason: str, *, error: str | None = None) -> None:
+    async def _step_down(
+        self,
+        reason: str,
+        *,
+        error: str | None = None,
+        expected_conn: asyncpg.Connection | None = None,
+        expected_demotion_count: int | None = None,
+    ) -> None:
         """Give up leadership and stop acting on it, for *reason*.
 
         Demotion lands before either await: releasing the courtesy lock is
@@ -1260,14 +1685,26 @@ class MaintenanceLeader:
         succeed on a connection that may be exactly what failed, while a
         close is certain and bounded. The next cycle rebuilds the conn and
         re-enters the election as an ordinary candidate.
+
+        ``expected_conn`` / ``expected_demotion_count`` fence a stale error
+        report synchronously before :meth:`_demote`: when a concurrent reload
+        retired the failing connection or leadership already turned over, this
+        call is a no-op so the live connection and role stay untouched.
         """
+        if (
+            expected_demotion_count is not None
+            and self._demotion_count() != expected_demotion_count
+        ):
+            return
+        if expected_conn is not None and self._deps.leader_conn is not expected_conn:
+            return
         self._demote()
         # A leadership loss the connection caused keeps its own kind: an
         # operator triaging a failover needs to tell "this pod's link to PG
         # went away" from "a peer holds the row now", because only the first
         # is a network or pool fault to chase.
         died = _LEADER_CONN_DEATH_REASONS.get(reason)
-        await self._drop_leader_conn(reason=reason)
+        await self._drop_leader_conn(reason=reason, expected_conn=expected_conn)
         await self._close_leader_owned_conns()
         if died is not None:
             log.warning(
@@ -1284,15 +1721,16 @@ class MaintenanceLeader:
             reason=reason,
         )
 
-    async def _renew_lease(self, term: LeaderTerm, renew_sql: str) -> LeaderTerm | None:
-        """Renew *term*, returning the new term or ``None`` if it is gone.
+    async def _renew_lease(
+        self, conn: asyncpg.Connection, term: LeaderTerm, renew_sql: str
+    ) -> LeaderTerm | None:
+        """Renew *term* on *conn*, returning the new term or ``None`` if gone.
 
         Raises on a connection failure so the caller can decide whether the
         remaining trust allows another attempt; a returned ``None`` is the
         settled answer that some other pod now holds the row.
         """
-        conn = self._deps.leader_conn
-        if conn is None or conn.is_closed():
+        if conn.is_closed():
             raise ConnectionError("leader_conn is unavailable for lease renewal")
         attempt_started = asyncio.get_running_loop().time()
         # Never outlive the trust window: a renewal still in flight when this
@@ -1372,7 +1810,12 @@ class MaintenanceLeader:
         _elect, _renew, resign_sql = build_leader_lease_sql(self._deps.settings.schema_name)
         try:
             async with asyncio.timeout(CLOSE_TIMEOUT_SECS):
-                tag = await conn.execute(resign_sql, self._worker_id, term.elected_at)
+                if conn is self._deps.leader_conn:
+                    async with self._use_leader_conn(conn):
+                        tag = await conn.execute(resign_sql, self._worker_id, term.elected_at)
+                else:
+                    with self._conn_gate.hold(conn):
+                        tag = await conn.execute(resign_sql, self._worker_id, term.elected_at)
         except Exception as exc:
             log.warning(
                 "leader-resign-failed",
@@ -1444,11 +1887,20 @@ class MaintenanceLeader:
             }
         )
         try:
-            await conn.execute(
-                "SELECT pg_notify($1, $2)",
-                leader_wake_channel(self._deps.settings.schema_name),
-                payload,
-            )
+            if conn is self._deps.leader_conn:
+                async with self._use_leader_conn(conn):
+                    await conn.execute(
+                        "SELECT pg_notify($1, $2)",
+                        leader_wake_channel(self._deps.settings.schema_name),
+                        payload,
+                    )
+            else:
+                with self._conn_gate.hold(conn):
+                    await conn.execute(
+                        "SELECT pg_notify($1, $2)",
+                        leader_wake_channel(self._deps.settings.schema_name),
+                        payload,
+                    )
         except Exception as exc:
             # Best-effort by design: the wake is a hint, the tick is the
             # guarantee, and this must never fail the resign that already
@@ -1527,7 +1979,7 @@ class MaintenanceLeader:
 
         The budget is the episode's first won term's trust window, set
         in ``_unassumable_anchor``: one failed conn open is a blip, and
-        the own-row arm's cheap route back (a credential reload, a
+        the own-row arm's cheap route back (a transient connection drop, a
         momentary ``TooManyConnections``) must keep working: resigning
         on the first failure would hand the lease to a peer per blip and
         thrash leadership. Past the window this pod no longer trusts the
@@ -1646,9 +2098,10 @@ class MaintenanceLeader:
                 # The flag without a term is not a state this loop can renew
                 # from; stand down and re-enter as an ordinary candidate.
                 await self._step_down("term_missing")
-            if self._deps.leader_conn is None or self._deps.leader_conn.is_closed():
+            observed_conn = self._deps.leader_conn
+            if observed_conn is None or observed_conn.is_closed():
                 try:
-                    self._deps.leader_conn = await self._open_leader_conn()
+                    await self._open_leader_conn(expected_prior=observed_conn)
                 except Exception as exc:
                     # Why: ``except Exception`` is deliberate at this retry
                     # point - credential-provider factories raise
@@ -1659,7 +2112,9 @@ class MaintenanceLeader:
                     # boundary and must retry, not crash the worker
                     # TaskGroup. CancelledError is BaseException (3.8+), so
                     # shutdown still propagates.
-                    self._deps.leader_conn = None
+                    async with self._deps.leader_conn_lock:
+                        if self._deps.leader_conn is observed_conn:
+                            self._deps.leader_conn = None
                     log.warning(
                         "leader-conn-open-failed",
                         kind="leader_conn_open_failed",
@@ -1675,8 +2130,13 @@ class MaintenanceLeader:
             if self._stopping():
                 continue
             attempt_started = asyncio.get_running_loop().time()
+            attempt_gen = self._demotion_count()
+            active_conn = self._deps.leader_conn
+            if active_conn is None:
+                continue
             try:
-                election = await self._elect(self._deps.leader_conn, elect_sql, pre_lease_slack)
+                async with self._use_leader_conn(active_conn):
+                    election = await self._elect(active_conn, elect_sql, pre_lease_slack)
             except asyncpg.ForeignKeyViolationError as exc:
                 # The elect stamps this worker's id into
                 # maintenance_leader.worker_id, an FK to workers(id): the
@@ -1696,30 +2156,36 @@ class MaintenanceLeader:
                     # would be deleted by ``_bootstrap._main``'s ``finally``
                     # without ever backing a campaign.
                     continue
-                # Connection-ownership rule across awaits: reload_credentials
-                # can time out closing the old leader_conn, schedule its
-                # background termination, and null deps.leader_conn while an
-                # await here is in flight. Re-read the attribute into a local
-                # before EVERY await below; a None or closed conn is not a
-                # permanent fault - the loop top's open block rebuilds it
-                # (via leader_conn_factory, with rotated credentials) and
-                # retries there. The local is annotated back to the field's
-                # declared union: pyright narrows the attribute from the
-                # loop top's open block, but reload_credentials can null it
-                # at ANY await - the None check is real runtime state, not
-                # an unreachable comparison.
+                # Connection-ownership rule across awaits: another lifecycle
+                # step can drop or rotate deps.leader_conn while an await here
+                # is in flight. Re-read the attribute into a local before
+                # EVERY await below; a None or closed conn is not a permanent
+                # fault - the loop top's open block rebuilds it (via
+                # leader_conn_factory, with rotated credentials) and retries
+                # there. The local is annotated back to the field's declared
+                # union: pyright narrows the attribute from the loop top's
+                # open block, but the attribute can be nulled at ANY await -
+                # the None check is real runtime state, not an unreachable
+                # comparison.
                 conn: asyncpg.Connection | None = self._deps.leader_conn
-                if conn is None or conn.is_closed():  # pyright: ignore[reportUnnecessaryComparison]  # Why: pyright narrows the local from the loop top's open block, but reload_credentials nulls deps.leader_conn at ANY await - the None check is real runtime state the type model cannot see.
+                if conn is None or conn.is_closed():  # pyright: ignore[reportUnnecessaryComparison]  # Why: pyright narrows the local from the loop top's open block, but another lifecycle step can null deps.leader_conn at ANY await - the None check is real runtime state the type model cannot see.
                     continue
                 try:
-                    await reregister_worker(
-                        conn,
-                        self._worker_id,
-                        self._deps.settings,
-                        workflow_execution=self._deps.workflow_execution_capable,
-                    )
+                    async with self._use_leader_conn(conn):
+                        await reregister_worker(
+                            conn,
+                            self._worker_id,
+                            self._deps.settings,
+                            workflow_execution=self._deps.workflow_execution_capable,
+                        )
                 except TRANSIENT_PG_ERRORS as repair_exc:
-                    await self._election_attempt_failed(repair_exc)
+                    if self._conn_or_generation_changed(conn, attempt_gen):
+                        continue
+                    await self._election_attempt_failed(
+                        repair_exc,
+                        expected_conn=conn,
+                        expected_demotion_count=attempt_gen,
+                    )
                     await self._wait_next_tick(self._deps.settings.heartbeat_interval)
                     continue
                 except Exception as repair_exc:
@@ -1740,10 +2206,11 @@ class MaintenanceLeader:
                 if self._stopping():
                     continue
                 retry_conn: asyncpg.Connection | None = self._deps.leader_conn
-                if retry_conn is None or retry_conn.is_closed():  # pyright: ignore[reportUnnecessaryComparison]  # Why: same cross-coroutine nulling as above - the reload can land between the restore and this re-read.
+                if retry_conn is None or retry_conn.is_closed():  # pyright: ignore[reportUnnecessaryComparison]  # Why: same cross-coroutine nulling as above - a reload or drop can land between the restore and this re-read.
                     continue
                 try:
-                    election = await self._elect(retry_conn, elect_sql, pre_lease_slack)
+                    async with self._use_leader_conn(retry_conn):
+                        election = await self._elect(retry_conn, elect_sql, pre_lease_slack)
                 except asyncpg.ForeignKeyViolationError:
                     # The retry is the authoritative check, not the restore's
                     # tag: an INSERT 0 0 from ON CONFLICT only means the row
@@ -1759,14 +2226,22 @@ class MaintenanceLeader:
                     shutdown.set()
                     return
                 except TRANSIENT_PG_ERRORS as retry_exc:
-                    await self._election_attempt_failed(retry_exc)
+                    if self._conn_or_generation_changed(retry_conn, attempt_gen):
+                        continue
+                    await self._election_attempt_failed(
+                        retry_exc,
+                        expected_conn=retry_conn,
+                        expected_demotion_count=attempt_gen,
+                    )
                     await self._wait_next_tick(self._deps.settings.heartbeat_interval)
                     continue
                 except Exception as retry_exc:
                     # Backstop (see _transient.py): tolerated + logged a few
                     # times, then deliberately fatal; cleanup mirrors the
                     # transient path since conn state is unknown.
-                    await self._election_attempt_failed(retry_exc)
+                    await self._election_attempt_failed(
+                        retry_exc, expected_demotion_count=attempt_gen
+                    )
                     guard.unexpected(retry_exc)
                     await self._wait_next_tick(self._deps.settings.heartbeat_interval)
                     continue
@@ -1785,14 +2260,20 @@ class MaintenanceLeader:
                 # below: the same win/loss accounting, stop-race resign, and
                 # assume boundary the primary elect takes, never a bypass.
             except TRANSIENT_PG_ERRORS as exc:
-                await self._election_attempt_failed(exc)
+                if self._conn_or_generation_changed(active_conn, attempt_gen):
+                    continue
+                await self._election_attempt_failed(
+                    exc,
+                    expected_conn=active_conn,
+                    expected_demotion_count=attempt_gen,
+                )
                 await self._wait_next_tick(self._deps.settings.heartbeat_interval)
                 continue
             except Exception as exc:
                 # Backstop (see _transient.py): tolerated + logged a few
                 # times, then deliberately fatal; cleanup mirrors the
                 # transient path since conn state is unknown.
-                await self._election_attempt_failed(exc)
+                await self._election_attempt_failed(exc, expected_demotion_count=attempt_gen)
                 guard.unexpected(exc)
                 await self._wait_next_tick(self._deps.settings.heartbeat_interval)
                 continue
@@ -1861,7 +2342,14 @@ class MaintenanceLeader:
             # draining pod wakes nothing.
             await self._follower_park()
 
-    async def _election_attempt_failed(self, exc: BaseException, *, won_row: bool = False) -> None:
+    async def _election_attempt_failed(
+        self,
+        exc: BaseException,
+        *,
+        won_row: bool = False,
+        expected_conn: asyncpg.Connection | None = None,
+        expected_demotion_count: int | None = None,
+    ) -> None:
         """Shared cleanup for one failed election cycle.
 
         Applies to the election statement and the assume-leadership path
@@ -1876,11 +2364,30 @@ class MaintenanceLeader:
         :meth:`_assume_leadership`): those leave this pod's name on a row
         it may never manage to assume, so the trust-spent hand-back runs first,
         before the leader conn it rides is dropped.
+
+        ``expected_demotion_count`` fences only connection cleanup. Failure
+        accounting and logging still report a permanent error from an older
+        generation without letting its cleanup demote the replacement role.
         """
         if won_row:
             await self._hand_back_unassumable_lease(reason="assume_failed")
-        await self._drop_leader_conn(reason="election_attempt_failed")
-        await self._close_leader_owned_conns()
+
+        if not self._conn_or_generation_changed(expected_conn, expected_demotion_count):
+            await self._drop_leader_conn(
+                reason="election_attempt_failed", expected_conn=expected_conn
+            )
+        # Re-check after awaiting the drop: None is our own drop above, whereas
+        # a different non-None connection or a moved generation means a reload
+        # or takeover superseded this failed attempt.
+        current = self._deps.leader_conn
+        generation_ok = (
+            expected_demotion_count is None or self._demotion_count() == expected_demotion_count
+        )
+        replaced = (
+            expected_conn is not None and current is not None and current is not expected_conn
+        )
+        if generation_ok and not replaced:
+            await self._close_leader_owned_conns()
         record_election_attempt(str(self._worker_id), won=False)
         log.warning(
             "election-attempt-failed",
@@ -1913,10 +2420,11 @@ class MaintenanceLeader:
         holder: asyncpg.Record | None = None
         if conn is not None and not conn.is_closed():
             with contextlib.suppress(Exception):
-                holder = await conn.fetchrow(
-                    f'SELECT worker_id, elected_at FROM "{schema_name}".maintenance_leader '  # noqa: S608  # Why: schema_name validated against _IDENT_RE above; asyncpg cannot bind identifiers as parameters.
-                    "WHERE singleton = true"
-                )
+                async with self._use_leader_conn(conn):
+                    holder = await conn.fetchrow(
+                        f'SELECT worker_id, elected_at FROM "{schema_name}".maintenance_leader '  # noqa: S608  # Why: schema_name validated against _IDENT_RE above; asyncpg cannot bind identifiers as parameters.
+                        "WHERE singleton = true"
+                    )
         observed = None if holder is None else (holder["worker_id"], holder["elected_at"])
         if observed is None or observed != self._observed_holder:
             record_lock_contention(schema_lock_name("maintenance_leader", schema_name))
@@ -1978,7 +2486,8 @@ class MaintenanceLeader:
         # pod's leadership, the lease is the authority, but the miss must
         # be visible, because during a roll it is the difference between
         # "old pods are excluded" and "they are not".
-        if not await self._try_election_lock():
+        lock_conn = self._deps.leader_conn
+        if not await self._probe_election_lock(lock_conn):
             log.info(
                 "leader-advisory-lock-unavailable",
                 kind="leader_advisory_lock_unavailable",
@@ -1995,7 +2504,9 @@ class MaintenanceLeader:
             # must retry, not escape into the worker TaskGroup. CancelledError
             # (BaseException) is unaffected.
             await self._hand_back_unassumable_lease(reason="dedicated_conn_open_failed")
-            await self._drop_leader_conn(reason="dedicated_conn_open_failed")
+            await self._drop_leader_conn(
+                reason="dedicated_conn_open_failed", expected_conn=lock_conn
+            )
             await self._close_leader_owned_conns()
             log.warning(
                 "leader-dedicated-conn-failed",
@@ -2018,6 +2529,25 @@ class MaintenanceLeader:
             # stopping gate's ``_hand_over_at_stop`` retries - a
             # duplicate ``DELETE`` (``DELETE 0``, ``leader-resign-noop``)
             # every ``heartbeat_interval`` instead of the write-free park.
+            if await self.resign():
+                self._resign_fence = None
+            return False
+        current_lock_conn = self._deps.leader_conn
+        if current_lock_conn is not lock_conn:
+            try:
+                async with asyncio.timeout(self._deps.settings.dispatcher_command_timeout):
+                    got_lock = await self._probe_election_lock(current_lock_conn)
+            except TimeoutError:
+                got_lock = False
+            if not got_lock:
+                log.info(
+                    "leader-advisory-lock-unavailable",
+                    kind="leader_advisory_lock_unavailable",
+                    worker_id=str(self._worker_id),
+                )
+        # The replacement lock probe can span a stop signal too. Re-check
+        # before promotion so a stopping worker never takes the role.
+        if self._stopping():
             if await self.resign():
                 self._resign_fence = None
             return False
@@ -2087,25 +2617,47 @@ class MaintenanceLeader:
             # the trust window exists to prevent.
             await self._step_down("trust_expired")
             return False
+        gen = self._demotion_count()
         conn = self._deps.leader_conn
         if conn is None or conn.is_closed():
             # Nothing to renew on. Standing down now rather than waiting out
             # the trust window lets this cycle rebuild the conn and re-enter
             # the election, which is the fastest route back to leading.
-            await self._step_down("conn_lost")
+            await self._step_down("conn_lost", expected_demotion_count=gen)
             return False
         try:
-            renewed = await self._renew_lease(term, renew_sql)
+            async with self._use_leader_conn(conn):
+                renewed = await self._renew_lease(conn, term, renew_sql)
         except TRANSIENT_PG_ERRORS as exc:
-            return await self._renew_failed(term, exc, guard=guard, unexpected=False)
+            return await self._renew_failed(
+                term,
+                exc,
+                guard=guard,
+                unexpected=False,
+                expected_conn=conn,
+                expected_demotion_count=gen,
+            )
         except Exception as exc:
             # Backstop (see _transient.py): tolerated + logged a few times,
             # then deliberately fatal; the conn state is unknown either way.
-            return await self._renew_failed(term, exc, guard=guard, unexpected=True)
+            return await self._renew_failed(
+                term,
+                exc,
+                guard=guard,
+                unexpected=True,
+                expected_conn=conn,
+                expected_demotion_count=gen,
+            )
         if renewed is None:
             # The fence did not match or the server had already let the lease
-            # lapse: a successor holds the row.
-            await self._step_down("term_lost")
+            # lapse: a successor holds the row. Fence only on the demotion
+            # generation so a concurrent connection rotation can never mask a
+            # genuine term loss.
+            await self._step_down("term_lost", expected_demotion_count=gen)
+            return False
+        if self._demotion_count() != gen:
+            # A concurrent demotion cleared the term while this renewal was in
+            # flight. Its late success must not restore stale leadership state.
             return False
         self._deps.leader_term = renewed
         guard.ok()
@@ -2129,8 +2681,14 @@ class MaintenanceLeader:
         *,
         guard: UnexpectedLoopErrorGuard,
         unexpected: bool,
+        expected_conn: asyncpg.Connection | None = None,
+        expected_demotion_count: int | None = None,
     ) -> bool:
         """Back off inside the remaining trust, or stand down once it is spent."""
+        if not unexpected and self._conn_or_generation_changed(
+            expected_conn, expected_demotion_count
+        ):
+            return False
         log.warning(
             "leader-lease-renew-failed",
             kind="leader_lease_renew_failed",
@@ -2141,7 +2699,22 @@ class MaintenanceLeader:
             guard.unexpected(exc)
         remaining = term.trusted_until - asyncio.get_running_loop().time()
         if remaining <= 0:
-            await self._step_down("renew_failed", error=repr(exc))
+            if unexpected:
+                # Keep the permanent error visible above, but do not let its
+                # stale cleanup demote a newer leadership generation. A mere
+                # connection rotation in the same generation does not fence it.
+                await self._step_down(
+                    "renew_failed",
+                    error=repr(exc),
+                    expected_demotion_count=expected_demotion_count,
+                )
+            else:
+                await self._step_down(
+                    "renew_failed",
+                    error=repr(exc),
+                    expected_conn=expected_conn,
+                    expected_demotion_count=expected_demotion_count,
+                )
             return False
         # Retry sooner than the heartbeat cadence while trust remains: the
         # renewal is what keeps this pod leading, and the window to recover a
@@ -2165,16 +2738,25 @@ class MaintenanceLeader:
                 conn = self._leader_monitor_conn
                 if conn is None:
                     break
+                gen = self._demotion_count()
                 try:
-                    await conn.fetchval("SELECT 1")
+                    with self._conn_gate.hold(conn):
+                        await conn.fetchval("SELECT 1")
                     guard.ok()
                 except TRANSIENT_PG_ERRORS as exc:
-                    await self._step_down("probe_failed", error=repr(exc))
+                    if self._leader_monitor_conn is not conn or self._demotion_count() != gen:
+                        continue
+                    await self._step_down(
+                        "probe_failed", error=repr(exc), expected_demotion_count=gen
+                    )
                     break
                 except Exception as exc:
                     # Backstop (see _transient.py): tolerated + logged a few
-                    # times, then deliberately fatal; cleanup mirrors the
-                    # transient path since conn state is unknown.
+                    # times, then deliberately fatal. Rotation fences only the
+                    # cleanup; a permanent failure must still reach the guard.
+                    if self._leader_monitor_conn is not conn or self._demotion_count() != gen:
+                        guard.unexpected(exc)
+                        continue
                     await self._step_down("probe_failed", error=repr(exc))
                     guard.unexpected(exc)
                     break
@@ -2307,6 +2889,15 @@ class MaintenanceLeader:
             consecutive=consecutive,
         )
 
+    @contextlib.asynccontextmanager
+    async def _cron_tick_scope(
+        self, conn: asyncpg.Connection, iteration_end: float
+    ) -> AsyncGenerator[None, None]:
+        """Hold *conn*'s gate entry across one cron iteration's deadline scope."""
+        with self._conn_gate.hold(conn):
+            async with asyncio.timeout_at(iteration_end):
+                yield
+
     async def _cron_loop(self, shutdown: asyncio.Event) -> None:
         """Tick cron schedules every second when this worker is the leader.
 
@@ -2329,8 +2920,8 @@ class MaintenanceLeader:
         # FAILED top-level transaction object every later tick would nest
         # inside as a savepoint - nothing a tick writes could ever commit.
         # Keyed to the connection object, not a bare flag: the election loop
-        # can rebuild ``_cron_conn`` (a credential reload), and a flag would
-        # survive the rebuild and reset a fresh, clean conn - dropping its
+        # or a credential reload can replace ``_cron_conn``, and a flag would
+        # survive the replacement and reset a fresh, clean conn - dropping its
         # LISTEN and RESET ALL-ing session GUCs a ``leader_conn_factory``
         # setup hook may have set. The record dies with the conn it
         # describes.
@@ -2350,6 +2941,7 @@ class MaintenanceLeader:
             if conn is None:
                 await _sleep_interruptible(shutdown, 1.0)
                 continue
+            gen = self._demotion_count()
             if dirty_conn is not None and conn is not dirty_conn:
                 # A rebuilt conn is a different situation: the record and
                 # its count describe the old one.
@@ -2412,7 +3004,7 @@ class MaintenanceLeader:
                 # at the bottom of the iteration, so the stamp-to-stamp gap
                 # stays inside the timeout + period arithmetic the settings
                 # validator enforces at load time.
-                async with asyncio.timeout_at(iteration_end):
+                async with self._cron_tick_scope(conn, iteration_end):
                     if dirty_conn is not None:
                         # Deferred repair: the previous failure left this
                         # conn's transaction state unknown, so clear it
@@ -2622,14 +3214,17 @@ class MaintenanceLeader:
                     exc, (asyncpg.PostgresConnectionError, asyncpg.InterfaceError, OSError)
                 ):
                     # Conn-state family: the conn is dead or unusable. Drop
-                    # it and rebuild on a later tick.
-                    await self._close_leader_owned_conns()
-                    log.warning(
-                        "cron-conn-lost",
-                        kind="cron_conn_lost",
-                        worker_id=str(self._worker_id),
-                        error=repr(exc),
-                    )
+                    # it and rebuild on a later tick. A failure on a conn a
+                    # reload already retired must not demote or close the
+                    # replacement.
+                    if self._cron_conn is conn and self._demotion_count() == gen:
+                        await self._close_leader_owned_conns()
+                        log.warning(
+                            "cron-conn-lost",
+                            kind="cron_conn_lost",
+                            worker_id=str(self._worker_id),
+                            error=repr(exc),
+                        )
                 else:
                     # Other transient (deadlock, serialization, admin
                     # shutdown, cannot-connect-now, too-many-connections,
@@ -2655,8 +3250,11 @@ class MaintenanceLeader:
                 # loop's historical blanket catch), then deliberately fatal
                 # rather than retrying a real bug forever. Cleanup and log
                 # before guard.unexpected so the fatal iteration still drops
-                # the conn and the cron-specific log survives.
-                await self._close_leader_owned_conns()
+                # the conn and the cron-specific log survives. Only the
+                # close is fenced on the rotation generation - permanent
+                # failures are never suppressed because the conn rotated.
+                if self._cron_conn is conn and self._demotion_count() == gen:
+                    await self._close_leader_owned_conns()
                 log.warning(
                     "cron-tick-failed",
                     kind="cron_tick_unexpected",
@@ -2685,15 +3283,16 @@ class MaintenanceLeader:
                     # TaskGroup unwinds, so an ordinary shutdown must not
                     # page as a mid-run close.
                     async with self._deps.leader_conn_lock:
-                        await close_conn_bounded(
-                            conn, "cron_conn", CLOSE_TIMEOUT_SECS, family="teardown"
-                        )
-                        # Only null if the attribute still points at the conn we
-                        # closed - run()'s teardown then finds either a live conn
-                        # to close or nothing to do.
                         if self._cron_conn is conn:
-                            self._cron_conn = None
-                            self._release_conn_lease("cron_conn")
+                            await close_conn_bounded(
+                                conn, "cron_conn", CLOSE_TIMEOUT_SECS, family="teardown"
+                            )
+                            # Only null if the attribute still points at the conn we
+                            # closed - run()'s teardown then finds either a live conn
+                            # to close or nothing to do.
+                            if self._cron_conn is conn:
+                                self._cron_conn = None
+                                self._release_conn_lease("cron_conn")
                 raise
             finally:
                 # fired is bound only when tick_cron returned; a timed-out
