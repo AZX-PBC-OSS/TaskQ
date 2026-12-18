@@ -728,13 +728,14 @@ class WorkerDeps:
     a reconnect; without mutual exclusion both build a new conn and the
     loser's LISTEN-registered conn leaks."""
     leader_conn_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
-    """Serializes leader-owned connection state transitions, publication, drops and closes.
+    """Serializes leader-owned connection state transitions and publication.
 
-    Connection opens and rotations build and probe outside this lock (using a
-    staged lease slot) and hold it only for synchronous state inspection,
-    publication and lease promotion so a slow credential provider or probe
-    cannot stall emergency demotion or teardown. Emergency demotion and cron
-    cancellation also perform bounded connection closes under this lock.
+    The lock is never held across I/O. Connection opens and rotations build
+    and probe outside it (using a staged lease slot); retirement drains and
+    closes detached connections outside it. Every critical section performs
+    only synchronous state inspection, demotion or detachment, publication,
+    and lease updates so a slow credential provider, probe, or wedged close
+    cannot stall emergency demotion, teardown, or replacement publication.
     """
     drain_failures: int = 0
     """Count of jobs that reached a non-success terminal state during
@@ -2024,11 +2025,21 @@ async def reload_credentials(
                 )
                 reloaded.extend(leader_reloaded)
                 failed.extend(leader_failed)
-            elif deps.leader_conn is not None:
+            else:
+                old_leader: asyncpg.Connection | None = None
                 async with deps.leader_conn_lock:
-                    old_leader = deps.leader_conn
+                    if deps.leader_conn is not None:
+                        old_leader = deps.leader_conn
+                        deps.leader_conn = None
+                        release_active_lease(deps.leader_conn_factory, "leader")
+                if old_leader is not None:
                     try:
                         await asyncio.wait_for(old_leader.close(), timeout=drain_timeout)
+                    except asyncio.CancelledError:
+                        with suppress(Exception):
+                            if not old_leader.is_closed():
+                                old_leader.terminate()
+                        raise
                     except TimeoutError:
                         logger.warning(
                             "conn-drain-timeout", label="leader", drain_timeout=drain_timeout
@@ -2036,10 +2047,7 @@ async def reload_credentials(
                         _terminate_conn_background(old_leader)
                     except Exception as exc:
                         logger.warning("conn-drain-error", label="leader", error=repr(exc))
-                    if deps.leader_conn is old_leader:
-                        deps.leader_conn = None
-                        release_active_lease(deps.leader_conn_factory, "leader")
-                reloaded.append("leader_conn")
+                    reloaded.append("leader_conn")
 
         # ── Redis ──────────────────────────────────────────────────
         if deps.redis_client_factory is not None:

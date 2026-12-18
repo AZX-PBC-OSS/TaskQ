@@ -147,6 +147,20 @@ class _FakeConn:
         return self.closed
 
 
+class _GatedCloseConn(_FakeConn):
+    """Fake conn whose close() parks until released, to observe the lock window."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.close_entered = asyncio.Event()
+        self.release_close = asyncio.Event()
+
+    async def close(self) -> None:
+        self.close_entered.set()
+        await self.release_close.wait()
+        await super().close()
+
+
 def _make_pool_factory(fakes: list[_FakePool]) -> Any:
     """Build a factory that returns successive _FakePool instances."""
     idx = 0
@@ -618,6 +632,93 @@ async def test_reload_closes_leader_conn_for_watchdog_reopen() -> None:
 
     # Old leader conn was drained
     assert old_leader.closed
+
+
+async def test_standalone_reload_closes_leader_outside_lock_while_reopen_survives() -> None:
+    """The detached leader conn closes outside the lock; a reopen survives."""
+    settings = _make_settings()
+    old_leader = _GatedCloseConn()
+    new_leader = _FakeConn()
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn_factory=_make_conn_factory([old_leader, new_leader]),
+    )
+
+    async with open_worker_deps(settings, connections=conns) as deps:
+        assert deps.leader_conn is old_leader
+        reload_task = asyncio.create_task(reload_credentials(deps, drain_timeout=5.0))
+        try:
+            await wait_for(
+                old_leader.close_entered,
+                description="standalone leader close started",
+            )
+            assert deps.leader_conn is None
+            async with asyncio.timeout(0.5):
+                async with deps.leader_conn_lock:
+                    pass
+
+            clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+            leader = MaintenanceLeader(deps, new_uuid(), InMemoryBackend(clock=clock), clock=clock)
+            reopened = await asyncio.wait_for(
+                leader._open_leader_conn(),  # pyright: ignore[reportPrivateUsage]
+                timeout=2.0,
+            )
+            assert reopened is new_leader
+            assert deps.leader_conn is new_leader
+            assert not reload_task.done()
+
+            old_leader.release_close.set()
+            reloaded, failed = await asyncio.wait_for(reload_task, timeout=5.0)
+        finally:
+            old_leader.release_close.set()
+            if not reload_task.done():
+                reload_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reload_task
+
+        assert (reloaded, failed) == (["leader_conn"], [])
+        assert old_leader.closed is True
+        assert old_leader.terminated is False
+        assert deps.leader_conn is new_leader
+        assert not new_leader.closed
+
+
+async def test_cancelling_standalone_reload_close_terminates_detached_leader() -> None:
+    """Cancellation of the standalone close terminates the already-detached conn."""
+    settings = _make_settings()
+    old_leader = _GatedCloseConn()
+    conns = WorkerConnections(
+        dispatcher_pool=_FakePool("dp"),  # type: ignore[arg-type]
+        heartbeat_pool=_FakePool("hb"),  # type: ignore[arg-type]
+        worker_pool=_FakePool("wk"),  # type: ignore[arg-type]
+        notify_conn=_FakeConn(),  # type: ignore[arg-type]
+        leader_conn_factory=_make_conn_factory([old_leader, _FakeConn()]),
+    )
+
+    async with open_worker_deps(settings, connections=conns) as deps:
+        assert deps.leader_conn is old_leader
+        reload_task = asyncio.create_task(reload_credentials(deps, drain_timeout=5.0))
+        try:
+            await wait_for(
+                old_leader.close_entered,
+                description="standalone leader close started",
+            )
+            reload_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await reload_task
+        finally:
+            old_leader.release_close.set()
+            if not reload_task.done():
+                reload_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await reload_task
+
+        assert deps.leader_conn is None
+        assert old_leader.terminated is True
+        assert old_leader.closed is True
 
 
 async def test_leader_reconnect_replaces_the_bootstrap_connections_lease() -> None:

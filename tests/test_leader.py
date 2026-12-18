@@ -200,6 +200,8 @@ class FakeConn:
         self.close_wait = asyncio.Event()
         self.close_wait.set()  # close() completes instantly by default
         self.terminated = False
+        self.terminate_lock: asyncio.Lock | None = None
+        self.terminated_while_locked = False
         # Why an event alongside the flag: the flag is the assertion
         # surface; the event is the wait surface - the watchdog closes
         # leader-owned conns on its own task, and a test that needs
@@ -302,6 +304,8 @@ class FakeConn:
             self._on_close()
 
     def terminate(self) -> None:
+        if self.terminate_lock is not None and self.terminate_lock.locked():
+            self.terminated_while_locked = True
         self.terminated = True
         self._closed = True
         self.closed_event.set()
@@ -316,6 +320,80 @@ class FakeConn:
     def is_in_transaction(self) -> bool:
         """Model a caller-owned connection with an open transaction."""
         return True
+
+
+class _GatedWireConn(FakeConn):
+    """Protocol-faithful connection double with a gated in-flight query.
+
+    Models asyncpg's wire contract for leader retirement: a query parked on
+    ``release_query`` returns its result when the connection is still open,
+    raises ``InternalClientError`` when ``close()`` started during the query,
+    and raises ``ConnectionDoesNotExistError`` when ``terminate()`` aborts it.
+    """
+
+    def __init__(
+        self,
+        *,
+        gate_fetchval: Callable[[str], bool] | None = None,
+        gate_fetchrow: Callable[[str], bool] | None = None,
+        fetchval_result: object = None,
+    ) -> None:
+        super().__init__(fetchval_result=fetchval_result)
+        self._gate_fetchval = gate_fetchval
+        self._gate_fetchrow = gate_fetchrow
+        self.query_started = asyncio.Event()
+        self.release_query = asyncio.Event()
+        self.query_finished = asyncio.Event()
+        self._active = False
+        self._aborted: BaseException | None = None
+        self.raised: list[BaseException] = []
+
+    async def _wait_for_query_release(self) -> None:
+        self._active = True
+        self.query_started.set()
+        try:
+            await self.release_query.wait()
+        finally:
+            self._active = False
+            self.query_finished.set()
+        if self._aborted is not None:
+            self.raised.append(self._aborted)
+            raise self._aborted
+        if self._closed:
+            err = asyncpg.InternalClientError("got result for unknown protocol state 3")
+            self.raised.append(err)
+            raise err
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        if self._gate_fetchval is not None and self._gate_fetchval(sql):
+            await self._wait_for_query_release()
+        return await super().fetchval(sql, *args)
+
+    async def fetchrow(self, sql: str, *args: object) -> object | None:
+        if self._gate_fetchrow is not None and self._gate_fetchrow(sql):
+            await self._wait_for_query_release()
+        return await super().fetchrow(sql, *args)
+
+    async def close(self) -> None:
+        self.close_calls += 1
+        if self._active:
+            self._closed = True
+            self.closed_event.set()
+            return
+        await self.close_wait.wait()
+        self._closed = True
+        self.closed_event.set()
+        if self._on_close is not None:
+            self._on_close()
+
+    def terminate(self) -> None:
+        self.terminated = True
+        self._closed = True
+        self.closed_event.set()
+        self.close_wait.set()
+        if self._active:
+            self._aborted = asyncpg.ConnectionDoesNotExistError("connection terminated")
+            self.release_query.set()
 
 
 class FakePool:
@@ -3692,8 +3770,8 @@ class _CloseEntryConn(FakeConn):
     dead-PG close is in progress.
     """
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(self, *, fetchval_result: object = None) -> None:
+        super().__init__(fetchval_result=fetchval_result)
         self.close_entered = asyncio.Event()
 
     async def close(self) -> None:
@@ -3891,6 +3969,395 @@ async def test_drop_leader_conn_fast_close_not_terminated() -> None:
     assert deps.leader_conn is None
 
 
+async def test_drop_leader_conn_abandons_caller_owned_connection_without_close() -> None:
+    """Caller-owned leader_conn is detached and abandoned, never closed."""
+    caller_conn = FakeConn(fetchval_result=True)
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(leader_conn=caller_conn)
+    assert not deps.owns_leader_conn
+
+    with structlog.testing.capture_logs() as logs:
+        await leader._drop_leader_conn(reason="caller_owned_test")
+
+    assert deps.leader_conn is None
+    assert caller_conn.close_calls == 0
+    assert caller_conn.terminated is False
+    assert not caller_conn.is_closed()
+    abandoned = [e for e in logs if e.get("event") == "leader-conn-abandoned-caller-owned"]
+    assert len(abandoned) == 1
+    assert abandoned[0]["reason"] == "caller_owned_test"
+
+
+async def test_watchdog_probe_in_flight_drains_gracefully_on_step_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A demoted watchdog probe finishes inside the drain grace and closes."""
+    import taskq.worker.leader as leader_mod
+
+    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", 1.0)
+    leader, deps, _backend, old_leader, _pool, shutdown = await _make_leader()
+    deps.owns_leader_conn = True
+    monitor = _GatedWireConn(
+        gate_fetchval=lambda sql: sql.strip().upper() == "SELECT 1",
+    )
+    cron = FakeConn()
+    leader._leader_monitor_conn = monitor  # pyright: ignore[reportAttributeAccessIssue]  # Why: FakeConn is the stand-in for asyncpg.Connection in these unit tests.
+    leader._cron_conn = cron  # pyright: ignore[reportAttributeAccessIssue]
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() + 60.0,
+        )
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        watchdog_task = asyncio.create_task(leader._watchdog_loop(shutdown))
+        step_down_task: asyncio.Task[None] | None = None
+        try:
+            await wait_for(monitor.query_started, description="watchdog probe in flight")
+            step_down_task = asyncio.create_task(leader._step_down("probe_failed"))
+            await wait_for(old_leader.closed_event, description="leader conn closed")
+            await wait_for(cron.closed_event, description="cron conn closed")
+
+            assert deps.leader_conn is None
+            assert leader._leader_monitor_conn is None
+            assert leader._cron_conn is None
+            assert not deps.is_leader.is_set()
+            assert monitor.close_calls == 0
+            assert not monitor.is_closed()
+            assert not step_down_task.done()
+
+            monitor.release_query.set()
+            await asyncio.wait_for(step_down_task, timeout=5.0)
+            shutdown.set()
+            await asyncio.wait_for(watchdog_task, timeout=5.0)
+        finally:
+            shutdown.set()
+            monitor.release_query.set()
+            if step_down_task is not None and not step_down_task.done():
+                step_down_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await step_down_task
+            if not watchdog_task.done():
+                watchdog_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watchdog_task
+
+    assert monitor.close_calls == 1
+    assert monitor.is_closed()
+    assert monitor.terminated is False
+    assert cron.close_calls == 1
+    assert cron.terminated is False
+    assert old_leader.close_calls == 1
+    assert old_leader.terminated is False
+    assert monitor.raised == []
+    assert not any(e.get("event") == "loop-unexpected-error" for e in logs)
+    assert not any("InternalClientError" in str(e.get("error", "")) for e in logs)
+
+
+async def test_watchdog_probe_wedged_past_drain_grace_terminates_and_exits(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A probe still held past the drain grace is terminated, not closed."""
+    import taskq.worker.leader as leader_mod
+
+    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", 0.2)
+    monkeypatch.setattr(leader_mod, "_DEMOTION_DRAIN_GRACE_SECS", 0.02)
+    leader, deps, _backend, _old_leader, _pool, shutdown = await _make_leader()
+    deps.owns_leader_conn = True
+    monitor = _GatedWireConn(
+        gate_fetchval=lambda sql: sql.strip().upper() == "SELECT 1",
+    )
+    leader._leader_monitor_conn = monitor  # pyright: ignore[reportAttributeAccessIssue]
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() + 60.0,
+        )
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        watchdog_task = asyncio.create_task(leader._watchdog_loop(shutdown))
+        try:
+            await wait_for(monitor.query_started, description="watchdog probe in flight")
+            await asyncio.wait_for(leader._step_down("probe_failed"), timeout=2.0)
+            await wait_for_condition(
+                lambda: "leader.watchdog" not in deps.liveness.ages(),
+                description="watchdog exited its inner loop and forgot liveness",
+            )
+            shutdown.set()
+            await asyncio.wait_for(watchdog_task, timeout=5.0)
+        finally:
+            shutdown.set()
+            monitor.release_query.set()
+            if not watchdog_task.done():
+                watchdog_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await watchdog_task
+
+    assert monitor.terminated is True
+    assert monitor.close_calls == 0
+    assert monitor.is_closed()
+    assert monitor.raised and isinstance(monitor.raised[0], asyncpg.ConnectionDoesNotExistError)
+    assert deps.is_leader.demotion_count == 1
+    assert not deps.is_leader.is_set()
+    timeout_events = [e for e in logs if e.get("event") == "conn-close-timeout-terminating"]
+    assert len(timeout_events) == 1
+    assert timeout_events[0]["label"] == "leader_monitor_conn"
+    assert not any(e.get("event") == "loop-unexpected-error" for e in logs)
+    assert not any("InternalClientError" in str(e.get("error", "")) for e in logs)
+
+
+@pytest.mark.parametrize("graceful", [True, False], ids=["graceful-drain", "grace-timeout"])
+async def test_cron_tick_in_flight_raced_by_step_down(
+    monkeypatch: pytest.MonkeyPatch, graceful: bool
+) -> None:
+    """An active cron tick is retired through the gate, gracefully or by termination."""
+    import taskq.worker.leader as leader_mod
+
+    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", 1.0 if graceful else 0.2)
+    monkeypatch.setattr(leader_mod, "_DEMOTION_DRAIN_GRACE_SECS", 0.5 if graceful else 0.02)
+
+    async def fake_tick(conn: object, *_args: object, **_kwargs: object) -> int:
+        result = await conn.fetchval("SELECT 1")  # type: ignore[attr-defined]  # Why: the fake tick receives the test's connection double.
+        assert isinstance(result, int)
+        return result
+
+    monkeypatch.setattr(leader_mod, "tick_cron", fake_tick)
+    leader, deps, _backend, _leader_conn, _pool, shutdown = await _make_leader()
+    deps.owns_leader_conn = True
+    cron = _GatedWireConn(
+        gate_fetchval=lambda sql: sql.strip().upper() == "SELECT 1",
+    )
+    leader._cron_conn = cron  # pyright: ignore[reportAttributeAccessIssue]
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() + 60.0,
+        )
+    )
+
+    with structlog.testing.capture_logs() as logs:
+        cron_task = asyncio.create_task(leader._cron_loop(shutdown))
+        step_down_task: asyncio.Task[None] | None = None
+        try:
+            await wait_for(cron.query_started, description="cron tick in flight")
+            step_down_task = asyncio.create_task(leader._step_down("probe_failed"))
+            await wait_for_condition(
+                lambda: (
+                    deps.leader_conn is None
+                    and leader._cron_conn is None
+                    and not deps.is_leader.is_set()
+                ),
+                description="leadership and conn slots detached",
+            )
+            if graceful:
+                assert cron.close_calls == 0
+                assert not cron.is_closed()
+                cron.release_query.set()
+            await asyncio.wait_for(step_down_task, timeout=2.0)
+            assert not deps.is_leader.is_set()
+            shutdown.set()
+            await asyncio.wait_for(cron_task, timeout=5.0)
+        finally:
+            shutdown.set()
+            cron.release_query.set()
+            if step_down_task is not None and not step_down_task.done():
+                step_down_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await step_down_task
+            if not cron_task.done():
+                cron_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await cron_task
+
+    if graceful:
+        assert cron.terminated is False
+        assert cron.close_calls == 1
+        assert not any(e.get("event") == "conn-close-timeout-terminating" for e in logs)
+    else:
+        assert cron.terminated is True
+        assert cron.close_calls == 0
+        timeout_events = [e for e in logs if e.get("event") == "conn-close-timeout-terminating"]
+        assert len(timeout_events) == 1
+        assert timeout_events[0]["label"] == "cron_conn"
+    assert not any(e.get("event") == "loop-unexpected-error" for e in logs)
+    assert not any(isinstance(exc, asyncpg.InternalClientError) for exc in cron.raised)
+
+
+async def test_retirement_shares_one_close_budget_across_connections(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The first close can consume the episode budget shared by all three conns."""
+    import taskq.worker.leader as leader_mod
+
+    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", 0.25)
+    leader, deps, _backend, old_leader, _pool, _shutdown = await _make_leader()
+    deps.owns_leader_conn = True
+    cron = FakeConn()
+    monitor = FakeConn()
+    leader._cron_conn = cron  # pyright: ignore[reportAttributeAccessIssue]
+    leader._leader_monitor_conn = monitor  # pyright: ignore[reportAttributeAccessIssue]
+    conns = (old_leader, cron, monitor)
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() + 60.0,
+        )
+    )
+    now = 1000.0
+    close_calls: list[tuple[str, float]] = []
+
+    async def consume_close_budget(
+        conn: FakeConn,
+        label: str,
+        close_timeout: float,
+        *,
+        family: object,
+    ) -> None:
+        nonlocal now
+        close_calls.append((label, close_timeout))
+        now += close_timeout
+        conn.terminate()
+
+    monkeypatch.setattr(leader_mod, "close_conn_bounded", consume_close_budget)
+    with monkeypatch.context() as clock_patch:
+        clock_patch.setattr(asyncio.get_running_loop(), "time", lambda: now)
+        await leader._step_down("probe_failed")
+
+    assert close_calls == [("leader", 0.25)]
+    for conn in conns:
+        assert conn.terminated is True
+    assert deps.leader_conn is None
+    assert leader._cron_conn is None
+    assert leader._leader_monitor_conn is None
+
+
+@pytest.mark.parametrize("mid_run", [True, False], ids=["mid-run", "teardown"])
+async def test_drain_timeout_warning_matches_requested_alert_family(
+    monkeypatch: pytest.MonkeyPatch, mid_run: bool
+) -> None:
+    """Drain-grace expiry logs only the requested alert family, once."""
+    import taskq.worker.leader as leader_mod
+
+    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", 0.05)
+    monkeypatch.setattr(leader_mod, "_DEMOTION_DRAIN_GRACE_SECS", 0.01)
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader()
+    deps.is_leader.set()
+    cron = FakeConn()
+    leader._cron_conn = cron  # pyright: ignore[reportAttributeAccessIssue]
+
+    with leader._conn_gate.hold(cron), structlog.testing.capture_logs() as logs:
+        await leader._close_leader_owned_conns(mid_run=mid_run)
+
+    assert cron.terminated is True
+    assert cron.close_calls == 0
+    expected = (
+        "conn-close-timeout-terminating" if mid_run else "conn-teardown-close-timeout-terminating"
+    )
+    timeout_events = [e for e in logs if e.get("event") == expected]
+    assert len(timeout_events) == 1
+    assert timeout_events[0]["label"] == "cron_conn"
+    opposite = (
+        "conn-teardown-close-timeout-terminating" if mid_run else "conn-close-timeout-terminating"
+    )
+    assert not any(e.get("event") == opposite for e in logs)
+
+
+@pytest.mark.parametrize("phase", ["drain", "close"], ids=["during-drain", "during-close"])
+async def test_cancelling_retirement_terminates_every_detached_connection(
+    monkeypatch: pytest.MonkeyPatch, phase: str
+) -> None:
+    """Cancellation during drain or close terminates every detached conn."""
+    import taskq.worker.leader as leader_mod
+
+    monkeypatch.setattr(leader_mod, "CLOSE_TIMEOUT_SECS", 5.0)
+    old_leader = _CloseEntryConn(fetchval_result=True)
+    leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(leader_conn=old_leader)
+    deps.owns_leader_conn = True
+    cron = _CloseEntryConn()
+    monitor = _CloseEntryConn()
+    leader._cron_conn = cron  # pyright: ignore[reportAttributeAccessIssue]
+    leader._leader_monitor_conn = monitor  # pyright: ignore[reportAttributeAccessIssue]
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() + 60.0,
+        )
+    )
+    conns = (old_leader, cron, monitor)
+
+    if phase == "drain":
+        with contextlib.ExitStack() as holds:
+            for conn in conns:
+                holds.enter_context(leader._conn_gate.hold(conn))
+            task = asyncio.create_task(leader._step_down("probe_failed"))
+            try:
+                await wait_for_condition(
+                    lambda: (
+                        deps.leader_conn is None
+                        and leader._cron_conn is None
+                        and leader._leader_monitor_conn is None
+                    ),
+                    description="detached slots before cancellation",
+                )
+                assert not task.done()
+                task.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await task
+            finally:
+                if not task.done():
+                    task.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await task
+    else:
+        for conn in conns:
+            conn.close_wait.clear()
+        task = asyncio.create_task(leader._step_down("probe_failed"))
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*(conn.close_entered.wait() for conn in conns)),
+                timeout=5.0,
+            )
+            assert not task.done()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        finally:
+            for conn in conns:
+                conn.close_wait.set()
+
+    for conn in conns:
+        assert conn.terminated is True
+        assert conn.is_closed()
+    assert deps.leader_conn is None
+    assert leader._cron_conn is None
+    assert leader._leader_monitor_conn is None
+    assert not deps.is_leader.is_set()
+
+
+async def test_cancelling_retirement_before_child_tasks_step_terminates_all_connections() -> None:
+    """A gather cancelled before its child tasks step still terminates all."""
+    leader, _deps, _backend, _live, _pool, _shutdown = await _make_leader()
+    conns: list[tuple[Any, str]] = [
+        (FakeConn(), "leader"),
+        (FakeConn(), "cron_conn"),
+        (FakeConn(), "leader_monitor_conn"),
+    ]
+    task = asyncio.create_task(
+        leader._retire_detached_conns(  # pyright: ignore[reportPrivateUsage]  # Why: drive the retirement seam directly to cancel between gather creation and child-task start.
+            conns,  # type: ignore[arg-type]  # Why: FakeConn is the asyncpg.Connection stand-in used across this module.
+            mid_run=True,
+            close_timeout=5.0,
+        )
+    )
+    asyncio.get_running_loop().call_soon(task.cancel)
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    for conn, _label in conns:
+        assert conn.terminated is True
+        assert conn.close_calls == 0
+
+
 # ── Keepalive applied to factory-built leader connections ───────────────
 
 
@@ -4051,10 +4518,12 @@ async def test_an_aborted_leadership_assumption_releases_the_conns_it_closed(
 async def test_close_and_reopen_preserve_the_replacement_lease(
     monkeypatch: pytest.MonkeyPatch, slot: str
 ) -> None:
-    """A reopen waits for the old close, then records and publishes its lease.
+    """A reopen publishes a replacement while the old close is still parked.
 
-    Serializing the two operations lets the close release the old connection's
-    entry without erasing the replacement's fresh lease.
+    Detaching the slot and releasing its lease under ``leader_conn_lock``
+    before the close runs outside it leaves the lock free: the reopen completes
+    during the parked close, and the later close cannot erase the replacement's
+    fresh lease.
     """
     leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
     deps.owns_leader_conn = True
@@ -4080,18 +4549,18 @@ async def test_close_and_reopen_preserve_the_replacement_lease(
         else leader._close_leader_owned_conns()
     )
     await wait_for(stale.close_entered)
+    assert schedule.interval is None
 
     provider.lease_duration = 7200
     open_task = asyncio.create_task(
         leader._open_leader_conn() if slot == "leader" else leader._open_dedicated_conn(slot)
     )
     try:
-        # Let the reopen reach its driver boundary. It must wait for the old
-        # close rather than recording a lease that close can then release.
-        for _ in range(20):
-            await asyncio.sleep(0)
+        await asyncio.wait_for(open_task, timeout=5.0)
+        assert not close_task.done(), "reopen must not be blocked by the parked close"
+        assert schedule.interval == 3600.0
+        assert schedule.lease_duration == 7200
         stale.close_wait.set()
-        await open_task
         await close_task
     finally:
         stale.close_wait.set()
@@ -4132,6 +4601,7 @@ async def test_cancelling_an_open_rolls_back_its_unpublished_lease(
     deps.leader_conn_factory = factory
     stale = FakeConn()
     replacement = FakeConn()
+    replacement.terminate_lock = deps.leader_conn_lock
     monkeypatch.setattr(asyncpg, "connect", AsyncMock(side_effect=[stale, replacement]))
     stale_conn = await with_lease_slot(factory, slot)()
     if slot == "leader":
@@ -4152,6 +4622,7 @@ async def test_cancelling_an_open_rolls_back_its_unpublished_lease(
     else:
         assert leader._cron_conn is stale
     assert replacement.is_closed()
+    assert not replacement.terminated_while_locked
     assert not stale.is_closed()
     assert schedule.interval == 60.0
     assert schedule.lease_duration == 120
@@ -4211,13 +4682,15 @@ async def test_an_open_timeout_after_driver_success_closes_the_replacement(
     assert schedule.lease_duration == 120
 
 
-async def test_cancelling_a_leader_close_preserves_the_connection_and_its_lease(
+async def test_cancelling_a_leader_close_terminates_the_detached_connection_and_releases_its_lease(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancellation before the close completes leaves the old resource owned.
+    """Cancelling retirement terminates the detached conn and keeps it detached.
 
-    The connection can still be closed by teardown, so neither its reference nor
-    its active lease may be discarded with the interrupted attempt.
+    The slot and active lease are already released under ``leader_conn_lock``
+    before close I/O starts; cancelling the close must therefore terminate the
+    in-flight connection synchronously and leave the slot empty rather than
+    re-exposing a partially closed connection with an active lease.
     """
     leader, deps, _backend, _live, _pool, _shutdown = await _make_leader(monkeypatch=monkeypatch)
     deps.owns_leader_conn = True
@@ -4238,12 +4711,9 @@ async def test_cancelling_a_leader_close_preserves_the_connection_and_its_lease(
     with pytest.raises(asyncio.CancelledError):
         await close_task
 
-    assert deps.leader_conn is stale
-    assert schedule.interval == 60.0
-
-    stale.close_wait.set()
-    await leader._drop_leader_conn(reason="teardown")
     assert deps.leader_conn is None
+    assert stale.terminated is True
+    assert stale.is_closed()
     assert schedule.interval is None
 
 
@@ -5533,16 +6003,12 @@ async def test_watchdog_loop_forgets_tick_registration_on_demotion() -> None:
     )
 
 
-async def test_close_leader_owned_conns_identity_guard() -> None:
-    """_close_leader_owned_conns must only null the attribute if it still
-    points to the same connection object - not a fresh one created by the
-    election loop during the close suspension.
+async def test_close_leader_owned_conns_preserves_replacement_during_close() -> None:
+    """A replacement published during the old close must remain published.
 
-    Simulates the race directly: start the bounded close of the stale
-    conn, suspend it mid-``await`` (via ``close_wait``), assign a fresh
-    conn to the same attribute while suspended, then let the close
-    complete. The fresh conn must survive - the attribute must still
-    point at it, not be nulled out from under the election loop.
+    The old slot is detached before its close starts. Suspend that close,
+    assign a fresh conn to the same attribute, then let the close complete.
+    Retirement must not null or close the replacement.
     """
     leader, _deps, _backend, _leader_conn, _dp, _shutdown = await _make_leader()
 
@@ -5569,10 +6035,12 @@ async def test_close_leader_owned_conns_identity_guard() -> None:
     await close_task
 
     assert leader._cron_conn is not None, (
-        "identity guard regressed: fresh conn created during the close "
-        "suspension was nulled out, orphaning it and busy-spinning"
+        "fresh conn created during the close suspension was nulled out, "
+        "orphaning it and busy-spinning"
     )
     assert leader._cron_conn is fresh_conn
+    assert fresh_conn.close_calls == 0
+    assert not fresh_conn.is_closed()
 
 
 # ── Takeover recovery: the assume path re-runs the cron ownership pass ──

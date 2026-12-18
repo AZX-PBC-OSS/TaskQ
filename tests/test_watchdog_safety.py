@@ -2550,11 +2550,11 @@ async def test_cron_loop_treats_transient_error_as_retry_not_fatal(
 # ── Election probe: cleanup before guard.unexpected, and continue ──────────
 
 
-async def test_election_probe_cleanup_runs_before_guard_raises(
+async def test_election_unexpected_error_runs_cleanup_before_guard_raises(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """guard.unexpected must raise after cleanup so the fatal iteration still
-    drops the conn and clears is_leader."""
+    detaches and closes the conn it failed on."""
     from types import SimpleNamespace
     from typing import cast
 
@@ -2563,9 +2563,12 @@ async def test_election_probe_cleanup_runs_before_guard_raises(
     from taskq.backend.clock import SystemClock
     from taskq.worker.leader import MaintenanceLeader
 
-    monkeypatch.setattr("taskq.worker._transient.DEFAULT_MAX_CONSECUTIVE_UNEXPECTED", 3)
+    monkeypatch.setattr("taskq.worker._transient.DEFAULT_MAX_CONSECUTIVE_UNEXPECTED", 1)
 
     class _BadConn:
+        def __init__(self) -> None:
+            self._closed = False
+
         async def execute(self, *a: object, **k: object) -> str:
             raise ValueError("unexpected bug in probe")
 
@@ -2576,22 +2579,21 @@ async def test_election_probe_cleanup_runs_before_guard_raises(
             raise ValueError("unexpected bug")
 
         def is_closed(self) -> bool:
-            return False
+            return self._closed
 
         async def close(self) -> None:
-            pass
+            self._closed = True
 
         def terminate(self) -> None:
-            pass
+            self._closed = True
 
+    bad_conn = _BadConn()
     liveness = LoopLiveness()
-    is_leader = asyncio.Event()
-    is_leader.set()
     deps = stub_deps(
         SimpleNamespace(
             liveness=liveness,
-            is_leader=is_leader,
-            leader_conn=cast(asyncpg.Connection, _BadConn()),
+            is_leader=asyncio.Event(),
+            leader_conn=cast(asyncpg.Connection, bad_conn),
             owns_leader_conn=True,
             leader_conn_factory=None,
             settings=SimpleNamespace(
@@ -2608,25 +2610,14 @@ async def test_election_probe_cleanup_runs_before_guard_raises(
         deps, new_uuid(), cast(Backend, SimpleNamespace()), clock=SystemClock()
     )
 
-    cleanup_calls: list[str] = []
-
-    async def _tracking_drop(*a: object, **k: object) -> None:
-        cleanup_calls.append("drop")
-
-    async def _tracking_close(*a: object, **k: object) -> None:
-        cleanup_calls.append("close")
-
-    leader._drop_leader_conn = _tracking_drop  # type: ignore[assignment]
-    leader._close_leader_owned_conns = _tracking_close  # type: ignore[assignment]
-
     shutdown = asyncio.Event()
     task = asyncio.create_task(leader._election_loop(shutdown))
     try:
         with pytest.raises(ValueError, match="unexpected bug"):
             await asyncio.wait_for(task, timeout=10.0)
-        assert len(cleanup_calls) >= 2, (
-            f"cleanup must run before guard.unexpected raises: {cleanup_calls}"
-        )
+        assert bad_conn.is_closed(), "cleanup must run before guard.unexpected raises"
+        assert deps.leader_conn is None
+        assert not deps.is_leader.is_set()
     finally:
         shutdown.set()
         if not task.done():
