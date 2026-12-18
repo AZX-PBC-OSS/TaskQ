@@ -2041,7 +2041,8 @@ async def _session_count(deps: WorkerDeps) -> int:
     async with deps.dispatcher_pool.acquire() as conn:
         return int(
             await conn.fetchval(
-                "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database()"
+                "SELECT count(*) FROM pg_stat_activity "
+                "WHERE datname = current_database() AND backend_type = 'client backend'"
             )
         )
 

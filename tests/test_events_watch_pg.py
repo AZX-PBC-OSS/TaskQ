@@ -86,12 +86,16 @@ _Q_BETA = "watch_events_pg_q_beta"
 
 _CONNECTION_COUNT_SQL = """
 SELECT count(*) FROM pg_stat_activity
-WHERE datname = current_database() AND pid <> pg_backend_pid()
+WHERE datname = current_database()
+  AND backend_type = 'client backend'
+  AND pid <> pg_backend_pid()
 """
 
 _LISTEN_CONNECTION_COUNT_SQL = """
 SELECT count(*) FROM pg_stat_activity
-WHERE datname = current_database() AND pid <> pg_backend_pid()
+WHERE datname = current_database()
+  AND backend_type = 'client backend'
+  AND pid <> pg_backend_pid()
   AND query ~* '^\\s*LISTEN'
 """
 

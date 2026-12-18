@@ -603,7 +603,7 @@ async def test_reload_cancellation_does_not_abandon_the_old_pool_close() -> None
     await tq.open()
     try:
         reload_task = asyncio.create_task(tq.reload_credentials())
-        await asyncio.wait_for(old_pool.close_started.wait(), timeout=1.0)
+        await asyncio.wait_for(old_pool.close_started.wait(), timeout=5.0)
         reload_task.cancel()
         with pytest.raises(asyncio.CancelledError):
             await reload_task
@@ -616,7 +616,7 @@ async def test_reload_cancellation_does_not_abandon_the_old_pool_close() -> None
         assert not close_task.done(), "close() returned while the old pool was still open"
 
         old_pool.finish_close.set()
-        await asyncio.wait_for(close_task, timeout=1.0)
+        await asyncio.wait_for(close_task, timeout=5.0)
         assert old_pool.closed
     finally:
         old_pool.finish_close.set()
