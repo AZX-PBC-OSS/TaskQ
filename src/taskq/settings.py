@@ -21,6 +21,7 @@ from typing import ClassVar, Final, Literal, Self
 from uuid import UUID
 
 from dotenvmodel import (
+    ConstraintViolationError,
     DotEnvConfig,
     Field,
     ValidationError,
@@ -40,6 +41,7 @@ from taskq._close import (
 )
 from taskq._json import check_no_nul_str
 from taskq._redis_client import RedisProtocol, validate_redis_protocol
+from taskq._token_auth import validate_bearer_token_value
 from taskq.backend._protocol import (
     # Cycle-safe by import direction: nothing in _protocol's own chain
     # imports taskq.settings, and taskq/__init__ always finishes loading
@@ -282,6 +284,34 @@ def _actor_defaults_validator(value: str, ctx: ValidatorContext) -> ActorDefault
     permissive default.
     """
     return validate_actor_defaults_mode(value, what=ctx.field_name)
+
+
+def _enqueue_token_validator(value: SecretStr | None, ctx: ValidatorContext) -> SecretStr | None:
+    """Reject an enqueue bearer token that can never be presented over HTTP.
+
+    Same startup validation as the health token and the bearer dependencies, so
+    a trailing newline from a mounted secret file fails the settings load
+    instead of booting the enqueue router into permanent 401 answers. The
+    secret is never echoed in the error message.
+    """
+    if value is None:
+        return None
+    raw = value.get_secret_value()
+    try:
+        validate_bearer_token_value(raw, field_name=ctx.field_name)
+    except ValueError as exc:
+        # dotenvmodel masks sensitive-field validator failures by default; the
+        # shared helper's message names the rule and never echoes the token,
+        # so opt in to the curated diagnostic with the masked value.
+        raise ConstraintViolationError(
+            field_name=ctx.field_name,
+            value=None,
+            constraint="bearer_token",
+            error_msg=str(exc),
+            env_var_name=ctx.env_var_name,
+            safe_message=True,
+        ) from None
+    return value
 
 
 _VALID_WORKER_BOOT_POLICIES: Final = ("warn", "error")
@@ -664,6 +694,37 @@ class TaskQSettings(DotEnvConfig):
         "Set to False to suppress the error and allow unauthenticated "
         "per-job progress/state endpoints in non-dev (not recommended - only "
         "for deployments that authenticate at the ingress).",
+    )
+    enqueue_require_auth: bool = Field(
+        default=True,
+        description="TASKQ_ENQUEUE_REQUIRE_AUTH. When True (the default), "
+        "taskq.web.enqueue.create_router raises RuntimeError if neither "
+        "auth_dependency nor TASKQ_ENQUEUE_TOKEN is configured in a non-dev "
+        "environment, failing closed. Set to False to suppress the error and "
+        "serve the enqueue router without authentication in non-dev (not "
+        "recommended - only for deployments that authenticate at the ingress).",
+    )
+    enqueue_token: SecretStr | None = Field(
+        default=None,
+        validator=_enqueue_token_validator,
+        description="TASKQ_ENQUEUE_TOKEN. Bearer token for machine-to-machine "
+        "access to taskq.web.enqueue routes. Distinct from the admin UI and "
+        "health/metrics credentials. Must be a non-empty printable ASCII token "
+        "with no spaces, tabs, or ASCII control characters (0x00-0x1F, 0x7F), "
+        "so secrets with trailing newlines fail fast at settings load instead "
+        "of booting the router into permanent 401 responses. When "
+        "auth_dependency is also passed to create_router, the explicit "
+        "dependency wins and this token is ignored with a startup warning.",
+    )
+    enqueue_max_body_bytes: int = Field(
+        default=1_048_576,
+        ge=64,
+        le=104_857_600,
+        description="TASKQ_ENQUEUE_MAX_BODY_BYTES. Largest request body the "
+        "HTTP enqueue router accepts, in bytes (default 1 MiB, bounds 64 to "
+        "100 MiB). Declared Content-Length values above the bound are refused "
+        "before the body is read, and chunked or understated bodies are cut "
+        "off during the read.",
     )
     admin_host: str = Field(
         default="0.0.0.0",  # noqa: S104  # Why: default bind address for the admin UI server; production deployments override via TASKQ_ADMIN_HOST env var.
@@ -1359,9 +1420,9 @@ class TaskQSettings(DotEnvConfig):
         """Whether this process is labeled a development environment.
 
         The dev label is the single carve-out from the fail-closed auth
-        gates (admin UI, health/metrics token, progress router):
-        ``TASKQ_ENVIRONMENT`` set to ``dev`` or ``development`` lets those
-        surfaces start without auth so local development needs no token
+        gates (admin UI, health/metrics token, progress router, enqueue
+        router): ``TASKQ_ENVIRONMENT`` set to ``dev`` or ``development`` lets
+        those surfaces start without auth so local development needs no token
         machinery. Any other value - including unset - is not dev, so the
         gates fail closed.
         """

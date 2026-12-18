@@ -2424,6 +2424,81 @@ def test_worker_settings_repr_masks_health_token() -> None:
     assert "taskq:***@localhost:5432/taskq" in r
 
 
+def test_enqueue_settings_defaults_and_loaded_values() -> None:
+    """The enqueue router settings load with fail-closed defaults and mask the token."""
+    defaults = TaskQSettings.load_from_dict({})
+    assert defaults.enqueue_require_auth is True
+    assert defaults.enqueue_token is None
+    assert defaults.enqueue_max_body_bytes == 1_048_576
+
+    loaded = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_ENQUEUE_REQUIRE_AUTH": "false",
+            "TASKQ_ENQUEUE_TOKEN": "enqueue-token-DO-NOT-PRINT",
+            "TASKQ_ENQUEUE_MAX_BODY_BYTES": "64",
+        }
+    )
+    assert loaded.enqueue_require_auth is False
+    assert isinstance(loaded.enqueue_token, SecretStr)
+    assert loaded.enqueue_token.get_secret_value() == "enqueue-token-DO-NOT-PRINT"
+    assert loaded.enqueue_max_body_bytes == 64
+    rendered = repr(loaded)
+    assert "enqueue-token-DO-NOT-PRINT" not in rendered
+    assert "enqueue_token=SecretStr('**********')" in rendered
+
+
+def test_enqueue_token_empty_value_loads_as_unset() -> None:
+    """An empty TASKQ_ENQUEUE_TOKEN resolves as no configured token."""
+    assert TaskQSettings.load_from_dict({"TASKQ_ENQUEUE_TOKEN": ""}).enqueue_token is None
+
+
+@pytest.mark.parametrize("validate", [True, False], ids=["validate_true", "validate_false"])
+@pytest.mark.parametrize(
+    ("bad_token", "expected_reason"),
+    [
+        pytest.param("  ", "spaces or tabs", id="whitespace"),
+        pytest.param("secret token", "spaces or tabs", id="embedded-space"),
+        pytest.param("secret-token\n", "control", id="trailing-newline"),
+        pytest.param("secret-token\x7f", "control", id="del-char"),
+        pytest.param("pässwörd", "ASCII", id="non-ascii"),
+    ],
+)
+def test_enqueue_token_rejects_unpresentable_values_without_echo(
+    validate: bool,
+    bad_token: str,
+    expected_reason: str,
+) -> None:
+    """An enqueue token that cannot be presented as a Bearer credential fails fast."""
+    with pytest.raises(ConstraintViolationError) as exc_info:
+        TaskQSettings.load_from_dict({"TASKQ_ENQUEUE_TOKEN": bad_token}, validate=validate)
+    exc = exc_info.value
+    assert exc.field_name == "enqueue_token"
+    assert exc.env_var_name == "TASKQ_ENQUEUE_TOKEN"
+    assert expected_reason in exc.error_msg
+    assert bad_token not in str(exc)
+    assert "**********" in str(exc)
+
+
+@pytest.mark.parametrize(
+    ("raw_value", "accepted"),
+    [
+        pytest.param("63", False, id="below-min"),
+        pytest.param("64", True, id="min"),
+        pytest.param("104857600", True, id="max"),
+        pytest.param("104857601", False, id="above-max"),
+        pytest.param("not-a-number", False, id="not-a-number"),
+    ],
+)
+def test_enqueue_max_body_bytes_bounds(raw_value: str, accepted: bool) -> None:
+    """TASKQ_ENQUEUE_MAX_BODY_BYTES accepts only the documented 64..104857600 range."""
+    if accepted:
+        loaded = TaskQSettings.load_from_dict({"TASKQ_ENQUEUE_MAX_BODY_BYTES": raw_value})
+        assert loaded.enqueue_max_body_bytes == int(raw_value)
+    else:
+        with pytest.raises(DotEnvModelError):
+            TaskQSettings.load_from_dict({"TASKQ_ENQUEUE_MAX_BODY_BYTES": raw_value})
+
+
 def test_secret_str_fields_load_from_env_and_unwrap_explicitly() -> None:
     """The native mechanism round-trips the env: a raw env var loads as a
     SecretStr (masked in repr), and get_secret_value() is the only way out.
