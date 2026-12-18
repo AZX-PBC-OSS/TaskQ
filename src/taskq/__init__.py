@@ -12,7 +12,7 @@ Canonical imports:
 import importlib.metadata
 
 from taskq import events
-from taskq._decisions import DecisionReceipt, DecisionRecord, Page
+from taskq._decisions import DecisionPage, DecisionReceipt, DecisionRecord, Page
 from taskq._fire_policy import (
     ActorFirePolicy,
     ActorFirePolicyLike,
@@ -184,6 +184,7 @@ from taskq.exceptions import (
     WorkflowCancellationRequiredError,
     WorkflowRetryRequiredError,
 )
+from taskq.inspection import JobInspector, JobTreeView, LineageNode
 from taskq.obs import ErrorReporter, NullErrorReporter
 from taskq.progress import ProgressEvent
 from taskq.ratelimit import verify_reservation_slots
@@ -264,6 +265,7 @@ __all__ = [
     "DeadLetterSourceStatus",
     "DeadLetterState",
     "DeadLetterSummary",
+    "DecisionPage",
     "DecisionReceipt",
     "DecisionRecord",
     "DependencyCycle",
@@ -294,12 +296,15 @@ __all__ = [
     "JobFilter",
     "JobHandle",
     "JobId",
+    "JobInspector",
     "JobPage",
     "JobRetryState",
     "JobRow",
     "JobSortField",
     "JobStatus",
+    "JobTreeView",
     "JobsClient",
+    "LineageNode",
     "MaxActiveRunsExceededError",
     "MaxActiveRunsLockTimeoutError",
     "MaxPendingExceededError",

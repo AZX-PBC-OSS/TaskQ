@@ -152,6 +152,12 @@ from taskq.dlq import (
     RedriveBatchResult,
     RedriveOutcome,
 )
+from taskq.inspection import (
+    DecisionCursor,
+    JobDecisionRead,
+    JobLineageDescendants,
+    JobLineageRow,
+)
 from taskq.queue_capacity import (
     BudgetedDispatchState,
     QueueCapacityBudgets,
@@ -218,6 +224,10 @@ from taskq.testing._reads import (
     _poll_job_events,
     _poll_reclaim_events,
     _queue_summary,
+    _read_job_decisions,
+    _read_job_lineage_ancestors,
+    _read_job_lineage_children,
+    _read_job_lineage_descendants,
     _schedule_read_copy,
 )
 from taskq.testing._runner import (
@@ -431,6 +441,9 @@ class InMemoryBackend:
         # of the PG cascade) so _poll_reclaim_events' gap gate sees the
         # same signal both backends raise.
         self._events_pruned_through: int = 0
+        # The clock instant the prune that advanced the watermark committed;
+        # the decision-retention signal compares a job's creation against it.
+        self._events_pruned_through_at: datetime | None = None
         self._idempotency_index: dict[tuple[str, str], JobId] = {}
         self._event_seq: int = 0
         self._cancel_observed_at: dict[JobId, datetime] = {}
@@ -675,6 +688,41 @@ class InMemoryBackend:
         getattr-probe they apply to the PG backend.
         """
         return self._events_pruned_through
+
+    async def read_job_lineage_ancestors(
+        self, job_id: JobId, *, max_edges: int
+    ) -> tuple[JobLineageRow, ...]:
+        """Raw ancestor chain snapshot for :class:`~taskq.inspection.JobInspector`."""
+        return await _read_job_lineage_ancestors(self, job_id, max_edges=max_edges)
+
+    async def read_job_lineage_descendants(
+        self,
+        root_job_id: JobId,
+        *,
+        max_depth: int,
+        node_budget: int,
+        ancestor_job_ids: tuple[JobId, ...] = (),
+    ) -> JobLineageDescendants:
+        """Raw bounded descendant walk snapshot for ``JobInspector``."""
+        return await _read_job_lineage_descendants(
+            self,
+            root_job_id,
+            max_depth=max_depth,
+            node_budget=node_budget,
+            ancestor_job_ids=ancestor_job_ids,
+        )
+
+    async def read_job_lineage_children(
+        self, job_id: JobId, *, after: JobId | None, limit: int
+    ) -> tuple[JobLineageRow, ...]:
+        """Raw keyset-ordered direct-children snapshot for ``JobInspector``."""
+        return await _read_job_lineage_children(self, job_id, after=after, limit=limit)
+
+    async def read_job_decisions(
+        self, job_id: JobId, *, after: DecisionCursor | None, limit: int
+    ) -> JobDecisionRead:
+        """Raw decision-event page snapshot for ``JobInspector``."""
+        return await _read_job_decisions(self, job_id, after=after, limit=limit)
 
     def _append_attempt(
         self,

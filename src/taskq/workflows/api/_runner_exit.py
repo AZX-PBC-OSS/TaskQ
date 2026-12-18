@@ -33,6 +33,11 @@ from taskq.constants import (
     WF_CANCEL_REASON_KEY,
 )
 from taskq.obs import get_logger
+from taskq.workflows._decision_events import (
+    emit_exit_selected,
+    emit_step_skipped,
+    exit_metadata,
+)
 from taskq.workflows._sql import BLOCKING_REASON_CHAIN_BARRIER
 from taskq.workflows._sql_run_reservation import RELEASE_DEAD_RUN_SLOTS_FOR_FLOW_SQL
 from taskq.workflows._types import FinalizeResult, _jsonb
@@ -50,7 +55,7 @@ from taskq.workflows.api._sql_runner import (
 from taskq.workflows.engine import finalize_node, render_workflow_sql
 
 if TYPE_CHECKING:
-    from collections.abc import Sequence
+    from collections.abc import Callable, Sequence
 
     from taskq.connections import CheckoutPool
     from taskq.workflows._sql import WorkflowSql
@@ -75,6 +80,8 @@ class _ExitHost(Protocol):
     #: The runner's pool-checkout bound (its own settlement deadline).
     _acquire_timeout: float
 
+    def _redact_hook(self) -> Callable[[str], str] | None: ...
+
     async def _drain_created_intent(self, flow_id: JobId, intent_created: bool) -> None: ...
 
     async def _project_auto(
@@ -96,6 +103,7 @@ class ExitOps(_ExitHost):
         node: Any,
         exit_result: dict[str, object],
         *,
+        exit_tag: str,
         claim_epoch: int = 0,
         ledger_id: JobId | None = None,
         ledger_claimed_at: datetime | None = None,
@@ -118,6 +126,12 @@ class ExitOps(_ExitHost):
         # The exited node and this compiled closure commit together in tx1.
         # A cancelled or fenced exit's converted outcome writes no skips.
         descendants = tuple(sorted(self._descendants_of(step_key)))
+        exited_metadata = exit_metadata(
+            step_key,
+            exit_result.get("value"),
+            exit_tag,
+            redact=self._redact_hook(),
+        )
         exit_final = await finalize_node(
             self.pool,
             self.wsql,
@@ -129,6 +143,7 @@ class ExitOps(_ExitHost):
             claim_epoch=claim_epoch,
             outcome="succeeded",
             result=exit_result,
+            metadata={"wf_exit": exited_metadata},
             map_index=row["map_index"],
             ledger_id=ledger_id,
             ledger_claimed_at=ledger_claimed_at,
@@ -137,6 +152,32 @@ class ExitOps(_ExitHost):
             acquire_timeout=self._acquire_timeout,
         )
         await self._drain_created_intent(flow_id, exit_final.intent_created)
+        if exit_final.applied and exit_final.outcome == "succeeded":
+            # STRICTLY POST-COMMIT: the transition is durable and the events are
+            # best-effort (the shared record_decision swallow owns failures).
+            await emit_exit_selected(
+                self.pool,
+                self.wsql,
+                job_id=JobId(row["id"]),
+                step_key=step_key,
+                map_index=row["map_index"],
+                attempt=attempt,
+                claim_epoch=claim_epoch,
+                exit=exited_metadata,
+                skipped_keys=[node.step_key for node in exit_final.skipped],
+                acquire_timeout=self._acquire_timeout,
+            )
+            for skipped_node in exit_final.skipped:
+                await emit_step_skipped(
+                    self.pool,
+                    self.wsql,
+                    job_id=skipped_node.job_id,
+                    step_key=skipped_node.step_key,
+                    map_index=skipped_node.map_index,
+                    cause="exit",
+                    source=step_key,
+                    acquire_timeout=self._acquire_timeout,
+                )
         return exit_final
 
     def _descendants_of(self, node_key: str) -> set[str]:

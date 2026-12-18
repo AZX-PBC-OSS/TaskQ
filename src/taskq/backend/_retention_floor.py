@@ -43,6 +43,7 @@ from __future__ import annotations
 
 import logging
 import time
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import cast
 from weakref import WeakKeyDictionary, ref
@@ -132,9 +133,22 @@ def clear_timescaledb_availability_cache() -> None:
 # floor drawn on the wrong clock.  Every value is $-bound — nothing here
 # is interpolated.  On vanilla Postgres the views do not exist and the
 # statement raises UndefinedTable: caught below, the fail-open.
-_RETENTION_POLICY_FLOOR_PROBE_SQL = """\
+_RETENTION_PROBE_SELECT = """\
 SELECT MIN(((j.config)::text::jsonb ->> 'drop_after')::interval) AS drop_after,
-       MIN(statement_timestamp()) AS db_now
+       MIN(statement_timestamp()) AS db_now,
+       EXISTS (
+           SELECT 1
+           FROM timescaledb_information.hypertables h2
+           JOIN timescaledb_information.jobs j2
+             ON j2.hypertable_schema = h2.hypertable_schema
+            AND j2.hypertable_name = h2.hypertable_name
+           WHERE h2.hypertable_schema = $1
+             AND h2.hypertable_name = $2
+             AND j2.proc_name = 'policy_retention'
+             AND j2.scheduled
+       ) AS has_armed_policy"""
+
+_RETENTION_PROBE_FROM = """\
 FROM timescaledb_information.hypertables h
 JOIN timescaledb_information.jobs j
   ON j.hypertable_schema = h.hypertable_schema
@@ -159,7 +173,161 @@ WHERE h.hypertable_schema = $1
 -- nobody deleting them (the downgrade strand's compound, reachable on a
 -- healthy TSL server by pausing alone). A paused job reads as "no
 -- answer" - the caller's None, the sweep full-range - same polarity as
--- the no-job case."""
+-- the no-job case. The EXISTS flag lets a strict caller tell a clean
+-- "no scheduled policy" answer from an armed policy whose horizon could not
+-- be read (for example a partition column that does not match the caller's)."""
+
+_RETENTION_POLICY_FLOOR_PROBE_SQL = f"{_RETENTION_PROBE_SELECT}\n{_RETENTION_PROBE_FROM}"
+
+_DECISION_CHUNK_COVERAGE_SELECT = """,
+       EXISTS (
+           SELECT 1 FROM timescaledb_information.hypertables h3
+           WHERE h3.hypertable_schema = $1
+             AND h3.hypertable_name = $2
+       ) AS is_hypertable,
+       (
+           SELECT MIN(c.range_start)
+           FROM timescaledb_information.chunks c
+           WHERE c.hypertable_schema = $1
+             AND c.hypertable_name = $2
+             AND c.primary_dimension = $3
+       ) AS earliest_chunk_start"""
+
+# Retention-aware readers need one more historical fact than the sweep floor:
+# the start of the oldest chunk still present. A policy drop removes whole
+# chunks without advancing TaskQ's watermark, and a later widen/remove of the
+# policy erases the old horizon from the live catalog. Every dropped chunk
+# lies strictly before the oldest surviving chunk, so a job created before
+# ``earliest_chunk_start`` could have had decisions in a dropped chunk even
+# when its creation time is inside the widened horizon. ``is_hypertable``
+# keeps non-converted tables (extension installed, hypertable flag off) clean.
+_DECISION_RETENTION_PROBE_SQL = (
+    f"{_RETENTION_PROBE_SELECT}{_DECISION_CHUNK_COVERAGE_SELECT}\n{_RETENTION_PROBE_FROM}"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class RetentionPolicyProbe:
+    """The armed retention policy's horizon with probe ambiguity preserved.
+
+    ``horizon`` is ``now - drop_after`` from a registered, scheduled
+    ``policy_retention`` job, or ``None`` when no scheduled policy owns the
+    aged end. ``ambiguous`` is true when the probe could not establish a
+    trustworthy answer (catalog/parse failure, an armed policy whose
+    horizon could not be read on the caller's partition column, or a
+    hypertable with no surviving chunk coverage):
+    :func:`retention_policy_floor` fails open to ``None`` for sweeps, while
+    callers publishing a retention fact must treat ambiguity conservatively
+    instead of as a clean answer. ``earliest_chunk_start`` is populated only
+    by :func:`probe_decision_retention_state`; it is the start of the oldest
+    chunk still retained on the queried partition column, or ``None`` when
+    the table is not a hypertable, no chunk survives, or the base probe does
+    not ask for it.
+    """
+
+    horizon: datetime | None = None
+    ambiguous: bool = False
+    earliest_chunk_start: datetime | None = None
+
+
+async def _run_retention_probe(
+    conn: ConnLike,
+    sql: str,
+    schema: str,
+    table: str,
+    partition_col: str,
+    *,
+    now: datetime | None,
+    with_chunk_coverage: bool,
+) -> RetentionPolicyProbe:
+    try:
+        rows = await conn.fetch(sql, schema, table, partition_col)
+        if not rows:
+            return RetentionPolicyProbe(ambiguous=True)
+        row = rows[0]
+        drop_after: timedelta | None = row["drop_after"]
+        if drop_after is None:
+            if bool(row["has_armed_policy"]):
+                return RetentionPolicyProbe(ambiguous=True)
+            horizon = None
+        else:
+            floor_now: datetime = now if now is not None else row["db_now"]
+            horizon = floor_now - drop_after
+        earliest_chunk_start: datetime | None = None
+        ambiguous = False
+        if with_chunk_coverage and bool(row["is_hypertable"]):
+            earliest_chunk_start = row["earliest_chunk_start"]
+            if earliest_chunk_start is None:
+                ambiguous = True
+        return RetentionPolicyProbe(
+            horizon=horizon,
+            ambiguous=ambiguous,
+            earliest_chunk_start=earliest_chunk_start,
+        )
+    except Exception as exc:  # Why: ambiguity is returned to the caller, not raised; sweeps map it to full-range while retention-aware readers flag it conservatively.
+        event_name = (
+            "decision_retention_probe_failed"
+            if with_chunk_coverage
+            else "retention_policy_floor_probe_failed"
+        )
+        logger.debug(
+            "%s schema=%s table=%s error=%r",
+            event_name,
+            schema,
+            table,
+            exc,
+        )
+        return RetentionPolicyProbe(ambiguous=True)
+
+
+async def probe_retention_policy_horizon(
+    conn: ConnLike,
+    schema: str,
+    table: str,
+    partition_col: str,
+    now: datetime | None = None,
+) -> RetentionPolicyProbe:
+    """Probe one hypertable's armed retention policy, preserving ambiguity.
+
+    Assumes the caller established that the ``timescaledb`` extension is
+    present (the catalog views exist only then). Any probe or parse failure,
+    and an armed policy whose horizon cannot be read on *partition_col*,
+    returns ``ambiguous=True`` rather than a false clean answer.
+    """
+    return await _run_retention_probe(
+        conn,
+        _RETENTION_POLICY_FLOOR_PROBE_SQL,
+        schema,
+        table,
+        partition_col,
+        now=now,
+        with_chunk_coverage=False,
+    )
+
+
+async def probe_decision_retention_state(
+    conn: ConnLike,
+    schema: str,
+    table: str,
+    partition_col: str,
+    now: datetime | None = None,
+) -> RetentionPolicyProbe:
+    """Probe policy horizon plus oldest retained chunk for decision readers.
+
+    In addition to :func:`probe_retention_policy_horizon`'s policy facts, a
+    hypertable whose chunks survive yields the oldest surviving chunk's start;
+    a hypertable with no surviving chunk is ambiguous because earlier chunk
+    drops (under a since-widened or removed policy) cannot be ruled out.
+    """
+    return await _run_retention_probe(
+        conn,
+        _DECISION_RETENTION_PROBE_SQL,
+        schema,
+        table,
+        partition_col,
+        now=now,
+        with_chunk_coverage=True,
+    )
 
 
 async def retention_policy_floor(
@@ -298,25 +466,5 @@ async def retention_policy_floor(
     if not present:
         return None
 
-    # The row-parse lives inside the same fail-open try as the fetch:
-    # the fetch and the parse are one probe, and any probe failure —
-    # including the parse hitting a row shape it cannot read (no
-    # ``drop_after``/``db_now`` key) — must answer None, never raise a
-    # naked KeyError through the sweep.  The except below is the whole
-    # contract: probe/parse failure → debug log → None → the caller's
-    # sweep runs full-range, byte-identical to vanilla behavior.
-    try:
-        rows = await conn.fetch(_RETENTION_POLICY_FLOOR_PROBE_SQL, schema, table, partition_col)
-        if not rows or rows[0]["drop_after"] is None:
-            return None
-        drop_after: timedelta = rows[0]["drop_after"]
-        floor_now: datetime = now if now is not None else rows[0]["db_now"]
-        return floor_now - drop_after
-    except Exception as exc:  # Why: any probe or parse failure must fail open to None — no probe error may ever break a sweep (the absent-extension server is answered by the gate above; this except covers the residual shapes: the views' permission gaps, an extension removed under a long-lived connection, and a fetched row without the probe's own keys reading as "no answer", not a KeyError).
-        logger.debug(
-            "retention_policy_floor_probe_failed schema=%s table=%s error=%r",
-            schema,
-            table,
-            exc,
-        )
-        return None
+    probe = await probe_retention_policy_horizon(conn, schema, table, partition_col, now=now)
+    return probe.horizon

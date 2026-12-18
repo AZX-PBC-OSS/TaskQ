@@ -1020,9 +1020,16 @@ async def test_exit_skipped_branches_rearm_without_join_rederive_sweep(
     for key in ("c", "d") if shape == "transitive" else ("tail",):
         assert at_rest[key]["status"] == "succeeded", at_rest
         assert at_rest[key]["deps_pending"] == (1 if shape == "multi" else 0), at_rest
+        assert at_rest[key]["metadata"]["wf_skip"] == {"cause": "exit", "source": "b"}, at_rest
+        assert at_rest[key]["metadata"]["wf_result_hash"]["algorithm"] == (
+            "tors-content-hash-v1"
+        ), at_rest
 
     assert await runner.retry_node(flow_id, "doomed", principal="op-1", reason="resume") is True
     rearmed = await _rows()
+    for key in ("c", "d") if shape == "transitive" else ("tail",):
+        assert "wf_skip" not in rearmed[key]["metadata"], rearmed
+        assert "wf_result_hash" not in rearmed[key]["metadata"], rearmed
     if shape == "transitive":
         assert rearmed["c"]["status"] == "pending", rearmed
         assert rearmed["c"]["deps_pending"] == 0, rearmed
@@ -1182,7 +1189,9 @@ async def test_a_skip_that_cannot_be_written_rolls_the_exit_terminal_back(
         exit_skip=(
             "SELECT 1 / (pg_catalog.array_length($3::pg_catalog.text[], 1)"
             " - pg_catalog.array_length($3::pg_catalog.text[], 1)),"
-            " $1::pg_catalog.uuid, $2::pg_catalog.jsonb"
+            " $1::pg_catalog.uuid AS id, $2::pg_catalog.jsonb AS unused,"
+            " NULL::pg_catalog.text AS step_key, NULL::pg_catalog.int8 AS map_index,"
+            " $4::pg_catalog.jsonb"
         ),
     )
     flow_id = (await runner.create_flow()).flow_id

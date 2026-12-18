@@ -62,6 +62,7 @@ from typing import TYPE_CHECKING, Any, Final, cast
 from tors import content_hash
 
 from taskq._json import dumps_jsonb_str
+from taskq._json import loads as _json_loads
 from taskq.workflows._machinery import machinery_region
 from taskq.workflows.api._runner_codec import encode_data_arg
 
@@ -79,6 +80,7 @@ __all__ = [
     "cache_receipt_metadata",
     "lookup_step_cache",
     "merge_cache_receipt",
+    "result_hash_metadata",
     "store_step_cache",
 ]
 
@@ -96,6 +98,27 @@ STEP_CACHE_TTL_DEFAULT_S: Final[float] = 24 * 3600.0
 #: metadata carries the provenance (the address + the producing run's
 #: id + the store instant) — the hit is auditable from the row alone.
 RECEIPT_KEY: Final[str] = "wf_cache_hit"
+
+#: The algorithm tag a persisted result hash carries, so readers can reject a
+#: future hash family instead of comparing incomparable digests.
+RESULT_HASH_ALGORITHM: Final[str] = "tors-content-hash-v1"
+
+
+def result_hash_metadata(encoded_result: str) -> dict[str, object]:
+    """The canonical content-hash receipt for one persisted result envelope.
+
+    *encoded_result* is the row's already-encoded JSON text (``_jsonb``'s
+    ``dumps_jsonb_str`` product), so the hash covers exactly the persisted
+    envelope — body returns may carry enum/datetime leaves the jsonb encoder
+    normalizes, which ``content_hash`` itself refuses — and callers that
+    already encode for the bind pay no second serialization. The digest is the
+    same Rust-backed canonical JSON hash the step cache's address uses.
+    """
+    persisted: JSONValue = _json_loads(encoded_result)
+    return {
+        "algorithm": RESULT_HASH_ALGORITHM,
+        "value": content_hash(persisted),
+    }
 
 
 def cache_address(code_version: str, inputs: list[object]) -> str:

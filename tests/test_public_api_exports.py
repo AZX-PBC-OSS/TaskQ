@@ -48,13 +48,16 @@ _NEW_EXPORTS = [
     "DeadLetterSourceStatus",
     "DeadLetterState",
     "DeadLetterSummary",
+    "DecisionPage",
     "DecisionRecord",
     "DecisionReceipt",
     "DiscardBatchResult",
     "FakeClock",
+    "JobInspector",
     "JobPage",
     "JobRow",
     "JobStatus",
+    "JobTreeView",
     "NotFinished",
     "OIDCSettings",
     "Page",
@@ -73,6 +76,7 @@ _NEW_EXPORTS = [
     "ScheduleConvergenceResult",
     "SystemClock",
     "TERMINAL_STATUSES",
+    "LineageNode",
     "TaskQClient",
     "TaskQSettings",
     "WalkBudget",
@@ -505,12 +509,15 @@ def test_decision_and_redaction_carriers_resolve_to_their_defining_modules() -> 
     """The shared decision, pagination, and bounded-view carriers are one
     object on the top-level package and in their defining neutral module, and
     the value carriers are frozen slotted dataclasses."""
-    from taskq import _decisions, _io_redact
+    from taskq import _decisions, _io_redact, inspection
 
     for name, defining in (
+        ("DecisionPage", _decisions),
         ("DecisionRecord", _decisions),
         ("DecisionReceipt", _decisions),
         ("Page", _decisions),
+        ("JobTreeView", inspection),
+        ("LineageNode", inspection),
         ("WalkBudget", _io_redact),
         ("BoundedValueView", _io_redact),
     ):
@@ -535,6 +542,7 @@ def test_decision_and_redaction_carriers_resolve_to_their_defining_modules() -> 
             id="decision-record",
         ),
         pytest.param(taskq.DecisionReceipt(persisted=True), id="decision-receipt"),
+        pytest.param(taskq.DecisionPage(items=[]), id="decision-page"),
         pytest.param(taskq.Page[str](items=[]), id="page"),
         pytest.param(taskq.WalkBudget(), id="walk-budget"),
         pytest.param(taskq.BoundedValueView(value=None, truncated=False), id="bounded-view"),
@@ -544,6 +552,20 @@ def test_decision_and_redaction_carriers_are_frozen(instance: object) -> None:
     field = dataclasses.fields(instance)[0]
     with pytest.raises(dataclasses.FrozenInstanceError):
         setattr(instance, field.name, None)
+
+
+def test_inspector_and_lineage_view_models_are_public_neutral_core() -> None:
+    """``JobInspector`` and its frozen slotted view models resolve to
+    ``taskq.inspection``."""
+    import taskq.inspection
+
+    assert taskq.JobInspector is taskq.inspection.JobInspector
+    assert taskq.JobTreeView is taskq.inspection.JobTreeView
+    assert taskq.LineageNode is taskq.inspection.LineageNode
+    assert inspect.isclass(taskq.JobInspector)
+    for view in (taskq.JobTreeView, taskq.LineageNode):
+        assert dataclasses.is_dataclass(view)
+        assert hasattr(view, "__slots__")
 
 
 def test_page_generic_instantiates_with_items_and_cursor() -> None:

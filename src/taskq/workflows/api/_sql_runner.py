@@ -960,6 +960,9 @@ SET status = 'pending',
         - 'blocking_reason' - 'wf_deferral' - 'wf_emit_backpressure'
         - 'wf_not_draining'
         - 'cancel_phase' - 'peer_cancel'
+        -- The skip episode's result is cleared above: its metadata must not
+        -- outlive it (the row is pending work again, not a skipped result).
+        - 'wf_skip' - 'wf_result_hash'
     ) || CASE
             WHEN live.owed > 0 THEN jsonb_build_object(
                 'blocking_reason',

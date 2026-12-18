@@ -26,6 +26,7 @@ from uuid import UUID
 from taskq._ids import canonical_job_id
 from taskq.backend._cursor import ordering_for
 from taskq.backend._protocol import (
+    EVENT_KIND_DECISION,
     EVENT_KIND_STATE_CHANGE,
     ActorSnapshot,
     AttemptRow,
@@ -52,6 +53,14 @@ from taskq.constants import (
     QUEUE_CONCURRENCY_PREFIX,
     ROOT_JOB_ID_METADATA_KEY,
 )
+from taskq.inspection import (
+    DecisionCursor,
+    JobDecisionRead,
+    JobLineageDescendants,
+    JobLineageRow,
+    _descendant_scan_budget,  # pyright: ignore[reportPrivateUsage]  # Why: shared physical scan cap so Postgres and in-memory walks report the same truncation flag.
+    decisions_possibly_pruned,
+)
 
 if TYPE_CHECKING:
     from taskq.testing.in_memory import InMemoryBackend
@@ -75,6 +84,10 @@ __all__ = [
     "_post_sweep_result_view",
     "_queue_summary",
     "_read_copy",
+    "_read_job_decisions",
+    "_read_job_lineage_ancestors",
+    "_read_job_lineage_children",
+    "_read_job_lineage_descendants",
     "_schedule_read_copy",
 ]
 
@@ -524,6 +537,191 @@ async def _poll_job_events(
         events=tuple(_event_read_copy(event) for event in matched),
         next_cursor=window[-1].event_id if window else after_id,
         has_more=len(window) == limit,
+    )
+
+
+def _lineage_row_from_job_row(row: JobRow) -> JobLineageRow:
+    return JobLineageRow(
+        job_id=JobId(row.id),
+        parent_id=row.parent_id,
+        root_job_id=canonical_job_id(row.metadata.get(ROOT_JOB_ID_METADATA_KEY)),
+        actor=row.actor,
+        queue=row.queue,
+        status=row.status,
+        step_key=None,
+        attempt=row.attempt,
+        max_attempts=row.max_attempts,
+        created_at=row.created_at,
+        started_at=row.started_at,
+        finished_at=row.finished_at,
+        is_workflow_node=_is_internal_workflow_node(row),
+    )
+
+
+def _is_internal_workflow_node(row: JobRow) -> bool:
+    """The in-memory mirror of ``WORKFLOW_NODE_ROW_SQL``.
+
+    ``JobRow`` carries no ``step_key`` today, so an in-memory row can never
+    satisfy the workflow-node predicate; reading it defensively keeps the
+    predicate aligned if the row gains the field.
+    """
+    step_key = getattr(row, "step_key", None)
+    return "flow_id" in row.metadata and isinstance(step_key, str) and step_key != "__flow__"
+
+
+async def _read_job_lineage_ancestors(
+    self: "InMemoryBackend", job_id: JobId, *, max_edges: int
+) -> tuple[JobLineageRow, ...]:
+    current = self._jobs.get(job_id)
+    if current is None:
+        return ()
+    rows: list[JobLineageRow] = []
+    seen: set[JobId] = set()
+    depth = 0
+    while True:
+        rows.append(_lineage_row_from_job_row(current))
+        seen.add(JobId(current.id))
+        if current.parent_id is None or current.parent_id in seen or depth >= max_edges:
+            break
+        parent = self._jobs.get(current.parent_id)
+        if parent is None:
+            break
+        current = parent
+        depth += 1
+    return tuple(rows)
+
+
+async def _read_job_lineage_descendants(
+    self: "InMemoryBackend",
+    root_job_id: JobId,
+    *,
+    max_depth: int,
+    node_budget: int,
+    ancestor_job_ids: tuple[JobId, ...] = (),
+) -> JobLineageDescendants:
+    root = self._jobs.get(root_job_id)
+    if root is None:
+        return JobLineageDescendants(descendants=())
+    children_by_parent: dict[JobId, list[JobRow]] = {}
+    for row in self._jobs.values():
+        if row.parent_id is not None:
+            children_by_parent.setdefault(JobId(row.parent_id), []).append(row)
+    budget = max(node_budget, 0)
+    scan_budget = _descendant_scan_budget(max_depth=max_depth, node_budget=budget)
+    ancestor_ids = frozenset(ancestor_job_ids)
+    descendants: list[tuple[int, JobLineageRow]] = []
+    physical_rows: list[JobLineageRow] = []
+    current_level: list[tuple[JobRow, int, tuple[JobId, ...]]] = [(root, 0, (JobId(root.id),))]
+    depth_truncated = False
+    node_truncated = False
+    scan_truncated = False
+    cycle_detected = False
+    rows_scanned = 1
+    while current_level:
+        level_depth = current_level[0][1]
+        if level_depth >= max_depth:
+            for row, _, path in current_level:
+                for child in children_by_parent.get(JobId(row.id), ()):
+                    child_id = JobId(child.id)
+                    if child_id in path or child_id in ancestor_ids:
+                        continue
+                    depth_truncated = True
+                    break
+                if depth_truncated:
+                    break
+            break
+        next_pairs: list[tuple[JobId, JobId, JobRow, int, tuple[JobId, ...]]] = []
+        for row, _, path in current_level:
+            for child in children_by_parent.get(JobId(row.id), ()):
+                child_id = JobId(child.id)
+                if child_id in path:
+                    cycle_detected = True
+                    continue
+                next_pairs.append(
+                    (JobId(row.id), child_id, child, level_depth + 1, (*path, child_id))
+                )
+        next_pairs.sort(key=lambda item: (item[0], item[1]))
+        next_level: list[tuple[JobRow, int, tuple[JobId, ...]]] = []
+        for _, _, child, child_depth, path in next_pairs:
+            if rows_scanned >= scan_budget:
+                scan_truncated = True
+                break
+            rows_scanned += 1
+            physical_row = _lineage_row_from_job_row(child)
+            physical_rows.append(physical_row)
+            if not physical_row.is_workflow_node:
+                if len(descendants) >= budget:
+                    node_truncated = True
+                    break
+                descendants.append((child_depth, physical_row))
+            next_level.append((child, child_depth, path))
+        if node_truncated or scan_truncated:
+            break
+        current_level = next_level
+    path_length = len(ancestor_job_ids)
+    for position, ancestor_id in enumerate(ancestor_job_ids, start=1):
+        if path_length - position < max_depth:
+            continue
+        if any(
+            JobId(child.id) not in ancestor_ids for child in children_by_parent.get(ancestor_id, ())
+        ):
+            depth_truncated = True
+            break
+    descendants.sort(key=lambda item: (item[0], item[1].job_id))
+    return JobLineageDescendants(
+        descendants=tuple(row for _, row in descendants),
+        depth_truncated=depth_truncated,
+        node_truncated=node_truncated or scan_truncated,
+        cycle_detected=cycle_detected,
+        physical_rows=tuple(physical_rows),
+    )
+
+
+async def _read_job_lineage_children(
+    self: "InMemoryBackend", job_id: JobId, *, after: JobId | None, limit: int
+) -> tuple[JobLineageRow, ...]:
+    rows = [
+        row
+        for row in self._jobs.values()
+        if row.parent_id == job_id and (after is None or row.id > after)
+    ]
+    rows.sort(key=lambda row: JobId(row.id))
+    return tuple(_lineage_row_from_job_row(row) for row in rows[: max(limit, 0)])
+
+
+async def _read_job_decisions(
+    self: "InMemoryBackend", job_id: JobId, *, after: DecisionCursor | None, limit: int
+) -> JobDecisionRead:
+    matching = sorted(
+        (
+            event
+            for event in self._events
+            if event.job_id == job_id and event.kind == EVENT_KIND_DECISION
+        ),
+        key=lambda event: (event.occurred_at, event.event_id),
+    )
+    if after is not None:
+        position = (after.occurred_at, after.event_id)
+        matching = [event for event in matching if (event.occurred_at, event.event_id) > position]
+    events = [_event_read_copy(event) for event in matching[: max(limit, 0)]]
+    row = self._jobs.get(job_id)
+    if row is None:
+        archived = self._archive.get(job_id)
+        job_created_at = None if archived is None else archived.row.created_at
+    else:
+        job_created_at = row.created_at
+    watermark = self._events_pruned_through
+    return JobDecisionRead(
+        events=tuple(events),
+        decisions_possibly_pruned=decisions_possibly_pruned(
+            watermark=watermark,
+            pruned_updated_at=self._events_pruned_through_at,
+            job_created_at=job_created_at,
+            policy_horizon=None,
+            policy_probe_ambiguous=False,
+            earliest_retained_chunk_start=None,
+            decision_times=tuple(event.occurred_at for event in events),
+        ),
     )
 
 

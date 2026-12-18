@@ -28,6 +28,7 @@ import structlog
 from pydantic import BaseModel, TypeAdapter
 
 from taskq._close import CLOSE_TIMEOUT_SECS, close_redis_bounded
+from taskq._decisions import DecisionPage, Page
 from taskq._dsn import dsn_host
 from taskq._json import check_no_nul_str
 from taskq.actor import ActorRef
@@ -111,6 +112,16 @@ from taskq.exceptions import (
     EmptyFilterError,
     PayloadValidationError,
     SchemaNotMigratedError,
+)
+from taskq.inspection import (
+    DEFAULT_CHILD_LIMIT,
+    DEFAULT_DECISION_LIMIT,
+    DEFAULT_MAX_ANCESTOR_DEPTH,
+    DEFAULT_MAX_DEPTH,
+    DEFAULT_MAX_NODES,
+    JobInspector,
+    JobTreeView,
+    LineageNode,
 )
 from taskq.settings import validate_actor_defaults_mode
 from taskq.types import (
@@ -2030,6 +2041,49 @@ class JobsClient:
         if rows and len(fetched) >= probe.limit:
             next_cursor = encode_job_cursor(rows[-1], filter.order_by)
         return JobPage(jobs=rows, next_cursor=next_cursor)
+
+    async def get_job_tree(
+        self,
+        job_id: JobId | UUID | str,
+        *,
+        max_ancestor_depth: int = DEFAULT_MAX_ANCESTOR_DEPTH,
+        max_depth: int = DEFAULT_MAX_DEPTH,
+        max_nodes: int = DEFAULT_MAX_NODES,
+    ) -> JobTreeView | None:
+        """Delegate to :meth:`JobInspector.get_job_tree` over this client's backend."""
+        with self._translate_schema_errors():
+            return await JobInspector.from_backend(self._backend).get_job_tree(
+                job_id,
+                max_ancestor_depth=max_ancestor_depth,
+                max_depth=max_depth,
+                max_nodes=max_nodes,
+            )
+
+    async def list_children(
+        self,
+        job_id: JobId | UUID | str,
+        *,
+        cursor: str | UUID | None = None,
+        limit: int = DEFAULT_CHILD_LIMIT,
+    ) -> Page[LineageNode]:
+        """Delegate to :meth:`JobInspector.list_children` over this client's backend."""
+        with self._translate_schema_errors():
+            return await JobInspector.from_backend(self._backend).list_children(
+                job_id, cursor=cursor, limit=limit
+            )
+
+    async def list_decisions(
+        self,
+        job_id: JobId | UUID | str,
+        *,
+        cursor: str | None = None,
+        limit: int = DEFAULT_DECISION_LIMIT,
+    ) -> DecisionPage:
+        """Delegate to :meth:`JobInspector.list_decisions` over this client's backend."""
+        with self._translate_schema_errors():
+            return await JobInspector.from_backend(self._backend).list_decisions(
+                job_id, cursor=cursor, limit=limit
+            )
 
     # ── Cancel ─────────────────────────────────────────────────────────
 

@@ -218,6 +218,21 @@ class Page[T]:
     next_cursor: str | None = None
 
 
+@dataclass(frozen=True, slots=True)
+class DecisionPage(Page[DecisionRecord]):
+    """One keyset-paginated page of durable decision records.
+
+    ``decisions_possibly_pruned`` is true when event retention may have
+    deleted earlier decisions the job recorded: either a row-level prune
+    since the job was created, or the armed TimescaleDB chunk-drop policy's
+    horizon, or an ambiguous retention probe. It is conservative: false
+    proves no decision of this job was deleted by retention in the observed
+    prune and policy horizons.
+    """
+
+    decisions_possibly_pruned: bool = False
+
+
 @dataclass(slots=True)
 class DecisionAttemptState:
     """Per-attempt decision bookkeeping owned by one execution context.

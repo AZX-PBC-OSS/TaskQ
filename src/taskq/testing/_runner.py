@@ -931,8 +931,10 @@ def archive_terminal_jobs(
             (e.event_id for e in backend._events if e.job_id in archived_ids),
             default=0,
         )
-        if max_deleted_event_id > backend._events_pruned_through:  # pyright: ignore[reportPrivateUsage]
-            backend._events_pruned_through = max_deleted_event_id  # pyright: ignore[reportPrivateUsage]
+        if max_deleted_event_id > 0:
+            if max_deleted_event_id > backend._events_pruned_through:  # pyright: ignore[reportPrivateUsage]
+                backend._events_pruned_through = max_deleted_event_id  # pyright: ignore[reportPrivateUsage]
+            backend._events_pruned_through_at = now  # pyright: ignore[reportPrivateUsage]
         backend._events = [  # pyright: ignore[reportPrivateUsage]  # Why: test runner helper intentionally accesses private InMemoryBackend state; this module is co-located with the backend and owns this access pattern.
             e
             for e in backend._events

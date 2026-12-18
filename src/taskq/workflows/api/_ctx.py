@@ -17,16 +17,26 @@ context at the claim seam (``_runner``).
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, cast
 
 import asyncpg
+import structlog
+from pydantic import BaseModel
 
+from taskq._decisions import (
+    DecisionAttemptState,
+    DecisionCoordinates,
+    DecisionReceipt,
+)
+from taskq._decisions import record_decision as _record_decision
 from taskq._json import loads as _json_loads
 from taskq.backend._protocol import ConnLike, JobId
+from taskq.obs import get_logger
 from taskq.workflows._childflow import CtxSpawnOps
+from taskq.workflows._decision_events import PoolDecisionSink
 from taskq.workflows._machinery import machinery_region, machinery_statement
 from taskq.workflows._progress import ProgressEmitter, validate_emission
 from taskq.workflows._sql import WorkflowSql
@@ -48,6 +58,8 @@ from taskq.workflows.api._sql_runner import SOURCE_CURSOR_SQL_TEMPLATE, render_s
 from taskq.workflows.context import WorkflowSteps
 
 __all__ = ["StepContext", "build_step_context"]
+
+logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
 
 def build_step_context(
@@ -79,6 +91,7 @@ def build_step_context(
     cancel_state: CancelCarrier | None = None,
     lock_lease: timedelta | None = None,
     acquire_timeout: float | None = None,
+    decision_state: DecisionAttemptState | None = None,
 ) -> StepContext:
     """The one context construction (the claim seam's factory). Both the
     runner's step path and the loop driver's iteration path build through
@@ -147,6 +160,7 @@ def build_step_context(
         _claim_lease=lock_lease,
         _acquire_timeout=acquire_timeout,
         _cancel=cancel_state if cancel_state is not None else CancelState(),
+        _decision_state=(decision_state if decision_state is not None else DecisionAttemptState()),
     )
 
 
@@ -288,6 +302,60 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
     #: properties read THROUGH it, so mid-body transitions are observed
     #: without this frozen context being rebuilt.
     _cancel: CancelCarrier = field(default_factory=CancelState)
+    #: Per-attempt decision bookkeeping (the 64-per-attempt actor cap and its
+    #: once-per-attempt notices). Constructed with the context, never shared
+    #: across worker slots.
+    _decision_state: DecisionAttemptState = field(default_factory=DecisionAttemptState)
+
+    async def record_decision(
+        self,
+        name: str,
+        outcome: str,
+        *,
+        reason: str | None = None,
+        alternatives: Sequence[str] | None = None,
+        data: Mapping[str, object] | BaseModel | None = None,
+        correlation_key: str | None = None,
+    ) -> DecisionReceipt:
+        """Record one structured, redacted decision for this step execution.
+
+        The same validation, bounds, 64-per-attempt actor cap, and receipt
+        semantics as :meth:`taskq.context.JobContext.record_decision`, stamped
+        with this execution's workflow coordinates (``step_key``, ``map_index``,
+        ``attempt``, ``claim_epoch``, and ``iteration`` inside a loop body). The
+        workflow's declared ``redact=`` hook post-composes onto the built-in
+        redaction chain. Sink failures never fail the step: they log a
+        classified warning and return ``DecisionReceipt(persisted=False,
+        error_class=...)``.
+        """
+        return await _record_decision(
+            sink=PoolDecisionSink(self._pool, self._wsql, acquire_timeout=self._acquire_timeout),
+            state=self._decision_state,
+            log=logger.bind(
+                job_id=str(self.job_id),
+                step_key=self.node_key,
+                map_index=self._map_index,
+                attempt=self.attempt,
+                claim_epoch=self.claim_epoch,
+                iteration=self._loop_iteration,
+            ),
+            coordinates=DecisionCoordinates(
+                job_id=self.job_id,
+                origin="actor",
+                step_key=self.node_key,
+                map_index=self._map_index,
+                attempt=self.attempt,
+                claim_epoch=self.claim_epoch,
+                iteration=self._loop_iteration,
+            ),
+            redact=self._redact,
+            name=name,
+            outcome=outcome,
+            reason=reason,
+            alternatives=alternatives,
+            data=data,
+            correlation_key=correlation_key,
+        )
 
     def _set_actor_body_task(self, task: asyncio.Task[object]) -> None:
         """Record the deadline-enforced body task. Called by the

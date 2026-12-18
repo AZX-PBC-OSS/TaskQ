@@ -232,8 +232,10 @@ WITH upd AS (
         locked_by_worker = NULL,
         lock_expires_at = NULL,
         -- Terminal transition clears wf_emit_reservation so no reservation key
-        -- survives for re-arm; rows without one are unchanged.
-        metadata = metadata - 'wf_emit_reservation',
+        -- survives for re-arm; rows without one are unchanged. $11 merges the
+        -- transition's compact engine metadata (wf_route / wf_skip / wf_exit /
+        -- wf_loop_outcome / wf_result_hash) in the same write.
+        metadata = (metadata - 'wf_emit_reservation') || $11::jsonb,
         -- THE RESULT'S EXPIRY (the vanilla mark_succeeded's
         -- lateral equivalent): the SUCCEEDED terminal stamps
         -- result_expires_at from the ROW'S OWN COHORT's stored
@@ -458,8 +460,9 @@ UPDATE {schema}.jobs
 SET status = 'succeeded',
     result = $2::jsonb,
     finished_at = clock_timestamp(),
-    -- No held page-width reservation survives a terminal row for re-arm.
-    metadata = metadata - 'wf_emit_reservation',
+    -- No held page-width reservation survives a terminal row for re-arm; $4
+    -- merges the skip's compact metadata (wf_skip / wf_result_hash) here.
+    metadata = (metadata - 'wf_emit_reservation') || $4::jsonb,
     -- THE OWED COUNTER IS CLEARED WITH THE SKIP. A skipped row is terminal, so
     -- tx2's DECREMENT_SQL (which requires status = 'pending') can never reach
     -- it: leaving the counter alone leaves every exit-skipped row owing a
@@ -492,6 +495,15 @@ WHERE (metadata->>'flow_id')::uuid = $1
   AND metadata ? 'flow_id'
   AND status NOT IN ('succeeded','failed','cancelled','crashed','abandoned')
   AND step_key = ANY($3)
+RETURNING id, step_key, map_index
+"""
+
+#: One engine decision event row (``kind='decision'``) carrying the version-1
+#: envelope. $1 job id, $2 JSON envelope.
+DECISION_EVENT_INSERT_SQL = """\
+INSERT INTO {schema}.job_events (job_id, occurred_at, kind, detail)
+VALUES ($1, clock_timestamp(), 'decision', $2::jsonb)
+RETURNING id
 """
 
 

@@ -164,6 +164,11 @@ _NO_SEMANTIC_SURFACE: dict[str, str] = {
         "PostgreSQL operator/gauge read (taskq.worker.queue_ops, the leader "
         "sampler) that no backend seam exposes"
     ),
+    "append_decision_event": (
+        "keyed single event append named by job id; both backends persist the "
+        "same redacted envelope under a fresh monotonic event id with no "
+        "selection or ordering decision"
+    ),
     "event_prune_watermark": (
         "scalar watermark read: both backends return the int "
         "pruned-through id - in memory from ``_events_pruned_through`` "

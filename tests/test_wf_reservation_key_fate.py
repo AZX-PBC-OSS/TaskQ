@@ -93,6 +93,7 @@ async def test_reserved_row_terminalizes_through_each_family_exactly_once(
         job,
         1,
         1,
+        "{}",
     )
     live, reservations = await _observation(wf_conn, wf_sql, flow)
     assert (live, reservations) == (0, 0), "the terminal moved charge exactly once"
@@ -197,6 +198,7 @@ async def test_reserved_row_terminalizes_through_each_family_exactly_once(
         job4,
         9,  # a stale attempt — the fence refuses
         1,
+        "{}",
     )
     assert stale in ("UPDATE 0", "SELECT 0"), stale
     live_after, reservations_after = await _observation(wf_conn, wf_sql, flow4)
