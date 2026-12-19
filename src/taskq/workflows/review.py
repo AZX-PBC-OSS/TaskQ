@@ -59,6 +59,7 @@ from taskq.inspection import (
     validate_timeout,
 )
 from taskq.workflows._cache import result_hash_metadata
+from taskq.workflows._sql_diff import DiffSql, diff_sql
 from taskq.workflows._sql_fork import fork_sql
 from taskq.workflows._sql_review import ReviewSql, review_sql
 from taskq.workflows._status import (
@@ -69,6 +70,19 @@ from taskq.workflows._status import (
 from taskq.workflows.api._runner_codec import decode_flow_input, decode_result
 from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
 from taskq.workflows.api._sql_runner import INPUT_KEY, ITEM_KEY, WF_ARGS_KEY
+from taskq.workflows.diff import (
+    ClassifiedStep,
+    DiffRow,
+    ForkLink,
+    RunDiff,
+    StepDiff,
+    StepDiffOp,
+    StepDiffView,
+    build_step_diff_ops,
+    classify_step_pair,
+    parse_value_targets,
+    plan_value_comparisons,
+)
 from taskq.workflows.fork import (
     ForkRunResult,
     ForkSourceNotFoundError,
@@ -84,13 +98,18 @@ if TYPE_CHECKING:
     from taskq.workflows.api._app import WorkflowApp
 
 __all__ = [
+    "ForkLink",
     "HoldSummary",
     "OmittedReason",
     "ResolvedInput",
     "ResolvedStepIO",
+    "RunDiff",
     "RunReview",
     "RunReviewer",
     "RunSummary",
+    "StepDiff",
+    "StepDiffOp",
+    "StepDiffView",
     "StepIOView",
     "StepSummary",
     "TraceEvent",
@@ -132,6 +151,7 @@ class RunSummary:
     finished_at: datetime | None = None
     cancel_requested_at: datetime | None = None
     parent_flow_id: JobId | None = None
+    forked_from_run_id: JobId | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -174,6 +194,7 @@ class RunReview:
     holds: tuple[HoldSummary, ...]
     child_flow_ids_truncated: bool = False
     holds_truncated: bool = False
+    forked_from_run_id: JobId | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,6 +466,80 @@ def _parse_trace_cursor(cursor: object) -> tuple[datetime, str] | None:
     return occurred_at, sort_key
 
 
+def _parse_fork_cursor(cursor: object) -> tuple[datetime, JobId] | None:
+    if cursor is None:
+        return None
+    if not isinstance(cursor, str):
+        raise TypeError(f"cursor must be a str or None, got {type(cursor).__name__}")
+    created_text, separator, run_text = cursor.rpartition("|")
+    if not separator or not run_text:
+        raise InvalidQueryError(f"cursor must be a canonical fork cursor, got {cursor!r}")
+    run_id = canonical_job_id(run_text)
+    if run_id is None:
+        raise InvalidQueryError(f"cursor must be a canonical fork cursor, got {cursor!r}")
+    try:
+        created_at = datetime.fromisoformat(created_text)
+    except ValueError as exc:
+        raise InvalidQueryError(f"cursor must be a canonical fork cursor, got {cursor!r}") from exc
+    if created_at.tzinfo is None or created_at.utcoffset() is None:
+        raise InvalidQueryError(f"cursor timestamp must be timezone-aware, got {cursor!r}")
+    return created_at, run_id
+
+
+def _encode_fork_cursor(created_at: datetime, run_id: JobId) -> str:
+    return f"{created_at.isoformat()}|{run_id}"
+
+
+def _metadata_str_tuple(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list):
+        return ()
+    return tuple(item for item in cast("list[object]", value) if isinstance(item, str))
+
+
+def _fork_link_from_record(rec: asyncpg.Record, source_run: JobId) -> ForkLink:
+    fork_meta = _json_object(rec["wf_fork"]) or {}
+    forked_from = canonical_job_id(fork_meta.get("forked_from_run_id")) or source_run
+    reason_raw = fork_meta.get("reason")
+    return ForkLink(
+        run_id=JobId(rec["id"]),
+        forked_from_run_id=forked_from,
+        workflow=_optional_str(rec["workflow"]),
+        status=cast("JobStatus", str(rec["status"])),
+        created_at=rec["created_at"],
+        finished_at=rec["finished_at"],
+        overridden_steps=_metadata_str_tuple(fork_meta.get("overridden_steps")),
+        from_steps=_metadata_str_tuple(fork_meta.get("from_steps")),
+        input_replaced=fork_meta.get("input_replaced") is True,
+        reason=reason_raw if isinstance(reason_raw, str) else None,
+    )
+
+
+def _diff_row_from_record(
+    rec: asyncpg.Record,
+    *,
+    parents: frozenset[tuple[str, int | None]],
+) -> DiffRow:
+    return DiffRow(
+        job_id=JobId(rec["id"]),
+        step_key=str(rec["step_key"]),
+        map_index=_optional_int(rec["map_index"]),
+        status=cast("JobStatus", str(rec["status"])),
+        error_class=_optional_str(rec["error_class"]),
+        error_message=_optional_str(rec["error_message"]),
+        code_version=_optional_str(rec["code_version"]),
+        result_size_bytes=_optional_int(rec["result_size_bytes"]),
+        wf_result_hash=_json_object(rec["wf_result_hash"]),
+        wf_fork_seed=_json_object(rec["wf_fork_seed"]),
+        wf_route=_json_object(rec["wf_route"]),
+        wf_skip=_json_object(rec["wf_skip"]),
+        wf_exit=_json_object(rec["wf_exit"]),
+        wf_loop_outcome=_json_object(rec["wf_loop_outcome"]),
+        wf_collect_truncated=_json_object(rec["wf_collect_truncated"]),
+        blocking_reason=_optional_str(rec["blocking_reason"]),
+        parents=parents,
+    )
+
+
 def _run_summary_from_record(rec: asyncpg.Record) -> RunSummary:
     return RunSummary(
         run_id=JobId(rec["id"]),
@@ -457,6 +552,7 @@ def _run_summary_from_record(rec: asyncpg.Record) -> RunSummary:
         finished_at=rec["finished_at"],
         cancel_requested_at=rec["cancel_requested_at"],
         parent_flow_id=canonical_job_id(rec["parent_flow_id_text"]),
+        forked_from_run_id=canonical_job_id(rec["forked_from_run_id_text"]),
     )
 
 
@@ -628,6 +724,7 @@ class RunReviewer:
         self._pool = pool
         self._schema = schema
         self._sql: ReviewSql = review_sql(schema)
+        self._diff_sql: DiffSql = diff_sql(schema)
         self._workflow_app = workflow_app
         self._acquire_timeout = validate_timeout(
             _DEFAULT_ACQUIRE_TIMEOUT_S if acquire_timeout is None else acquire_timeout,
@@ -743,22 +840,35 @@ class RunReviewer:
         *,
         workflow: str | None = None,
         status: str | None = None,
+        forked_from_run_id: JobId | UUID | str | None = None,
         cursor: str | None = None,
         limit: int = 50,
     ) -> Page[RunSummary]:
-        """Return one creation-order keyset page of workflow runs (zero TOAST reads)."""
+        """Return one creation-order keyset page of workflow runs (zero TOAST reads).
+
+        ``workflow`` and ``forked_from_run_id`` combine as one metadata
+        containment filter served by ``jobs_metadata_gin_idx``.
+        """
         workflow_filter = _validate_filter_text(workflow, what="workflow")
         status_filter = _validate_filter_text(status, what="status")
+        fork_filter = (
+            None
+            if forked_from_run_id is None
+            else coerce_job_id(forked_from_run_id, what="forked_from_run_id")
+        )
         after = parse_job_cursor(cursor)
         page_limit = validate_limit(limit)
         if status_filter is not None and status_filter not in JOB_STATUS_VALUES:
             return Page(items=[], next_cursor=None)
-        workflow_json = (
-            None if workflow_filter is None else dumps_jsonb_str({"workflow": workflow_filter})
-        )
+        metadata_filter: dict[str, object] = {}
+        if workflow_filter is not None:
+            metadata_filter["workflow"] = workflow_filter
+        if fork_filter is not None:
+            metadata_filter["wf_fork"] = {"forked_from_run_id": str(fork_filter)}
+        metadata_json = None if not metadata_filter else dumps_jsonb_str(metadata_filter)
         fetch_limit = _fetch_limit(page_limit)
         async with self._read_session() as conn:
-            if workflow_json is None:
+            if metadata_json is None:
                 if after is None:
                     rows = await conn.fetch(self._sql.runs_page, status_filter, fetch_limit)
                 else:
@@ -767,12 +877,12 @@ class RunReviewer:
                     )
             elif after is None:
                 rows = await conn.fetch(
-                    self._sql.runs_page_workflow, workflow_json, status_filter, fetch_limit
+                    self._sql.runs_page_metadata, metadata_json, status_filter, fetch_limit
                 )
             else:
                 rows = await conn.fetch(
-                    self._sql.runs_page_workflow_after,
-                    workflow_json,
+                    self._sql.runs_page_metadata_after,
+                    metadata_json,
                     status_filter,
                     after,
                     fetch_limit,
@@ -782,6 +892,188 @@ class RunReviewer:
         items = [_run_summary_from_record(row) for row in page_rows]
         next_cursor = self.cursor_for_run(items[-1]) if has_more and items else None
         return Page(items=items, next_cursor=next_cursor)
+
+    async def list_forks(
+        self,
+        run_id: JobId | UUID | str,
+        *,
+        cursor: str | None = None,
+        limit: int = 50,
+    ) -> Page[ForkLink]:
+        """Return one ``(created_at, id)`` keyset page of child forks of *run_id*."""
+        run = coerce_job_id(run_id, what="run_id")
+        after = _parse_fork_cursor(cursor)
+        page_limit = validate_limit(limit)
+        fetch_limit = _fetch_limit(page_limit)
+        containment = dumps_jsonb_str({"wf_fork": {"forked_from_run_id": str(run)}})
+        async with self._read_session() as conn:
+            if after is None:
+                rows = await conn.fetch(self._diff_sql.forks_page, containment, fetch_limit)
+            else:
+                rows = await conn.fetch(
+                    self._diff_sql.forks_page_after,
+                    containment,
+                    after[0],
+                    after[1],
+                    fetch_limit,
+                )
+        has_more = len(rows) > page_limit
+        page_rows = rows[:page_limit]
+        items = [_fork_link_from_record(row, run) for row in page_rows]
+        next_cursor = (
+            _encode_fork_cursor(items[-1].created_at, items[-1].run_id)
+            if has_more and items
+            else None
+        )
+        return Page(items=items, next_cursor=next_cursor)
+
+    async def diff_runs(
+        self,
+        run_a: JobId | UUID | str,
+        run_b: JobId | UUID | str,
+        *,
+        value_targets: Collection[StepTargetLike] = (),
+        max_value_bytes: int = 8 * 1024 * 1024,
+    ) -> RunDiff:
+        """Compare two runs by metadata and result hashes without reading values.
+
+        When ``value_targets`` is supplied, legacy or hash-mismatched
+        ``"unknown"`` targets resolve through one batched in-PostgreSQL
+        ``a.result = b.result`` comparison bounded by ``max_value_bytes``;
+        result bytes never cross the wire.
+        """
+        run_a_id = coerce_job_id(run_a, what="run_a")
+        run_b_id = coerce_job_id(run_b, what="run_b")
+        targets = parse_value_targets(value_targets)
+        byte_cap = _validate_non_negative_int(max_value_bytes, what="max_value_bytes")
+
+        async with self._read_session() as conn:
+            step_rows = await conn.fetch(self._diff_sql.run_steps, [run_a_id, run_b_id])
+            edge_rows = await conn.fetch(self._diff_sql.run_edges, [run_a_id, run_b_id])
+
+            addresses: dict[JobId, tuple[str, int | None]] = {}
+            flows: list[tuple[JobId, asyncpg.Record]] = []
+            for rec in step_rows:
+                flow_id = JobId(rec["flow_id"])
+                addresses[JobId(rec["id"])] = (
+                    str(rec["step_key"]),
+                    _optional_int(rec["map_index"]),
+                )
+                flows.append((flow_id, rec))
+
+            parents_by_flow: dict[JobId, dict[JobId, set[tuple[str, int | None]]]] = {
+                run_a_id: {},
+                run_b_id: {},
+            }
+            for rec in edge_rows:
+                flow_id = JobId(rec["flow_id"])
+                by_child = parents_by_flow.get(flow_id)
+                if by_child is None:
+                    continue
+                child_id = JobId(rec["child_id"])
+                parent_id = JobId(rec["parent_id"])
+                by_child.setdefault(child_id, set()).add(
+                    addresses.get(parent_id, ("__flow__", None))
+                )
+
+            rows_by_run: dict[JobId, dict[tuple[str, int | None], DiffRow]] = {
+                run_a_id: {},
+                run_b_id: {},
+            }
+            for flow_id, rec in flows:
+                by_key = rows_by_run.get(flow_id)
+                if by_key is None:
+                    continue
+                job_id = JobId(rec["id"])
+                row = _diff_row_from_record(
+                    rec,
+                    parents=frozenset(parents_by_flow[flow_id].get(job_id, ())),
+                )
+                by_key[(row.step_key, row.map_index)] = row
+
+            rows_a = rows_by_run[run_a_id]
+            rows_b = rows_by_run[run_b_id]
+            keys = sorted(
+                rows_a.keys() | rows_b.keys(),
+                key=lambda key: (key[0], key[1] is not None, key[1] if key[1] is not None else 0),
+            )
+            classified: list[ClassifiedStep] = []
+            for key in keys:
+                left = rows_a.get(key)
+                right = rows_b.get(key)
+                structural, value = classify_step_pair(left, right)
+                classified.append((left, right, structural, value))
+
+            index_by_key = {key: index for index, key in enumerate(keys)}
+            updates, pending_compare = plan_value_comparisons(
+                targets,
+                index_by_key,
+                classified,
+                max_value_bytes=byte_cap,
+            )
+
+            if pending_compare:
+                comparison_rows = await conn.fetch(
+                    self._diff_sql.compare_results,
+                    [item[0] for item in pending_compare],
+                    [item[1] for item in pending_compare],
+                    [item[2] for item in pending_compare],
+                )
+                for rec in comparison_rows:
+                    index = int(rec["ord"])
+                    if not bool(rec["available"]):
+                        updates[index] = "unavailable"
+                    elif rec["equal"] is True:
+                        updates[index] = "equal"
+                    elif rec["equal"] is False:
+                        updates[index] = "different"
+                    else:
+                        updates[index] = "unavailable"
+
+        steps: list[StepDiff] = []
+        for index, key in enumerate(keys):
+            left, right, structural, value = classified[index]
+            steps.append(
+                StepDiff(
+                    step_key=key[0],
+                    map_index=key[1],
+                    structural_status=structural,
+                    value_status=updates.get(index, value),
+                    a_job_id=None if left is None else left.job_id,
+                    b_job_id=None if right is None else right.job_id,
+                    a_status=None if left is None else left.status,
+                    b_status=None if right is None else right.status,
+                )
+            )
+        return RunDiff(run_a=run_a_id, run_b=run_b_id, steps=tuple(steps))
+
+    async def diff_step(
+        self,
+        run_a: JobId | UUID | str,
+        run_b: JobId | UUID | str,
+        target: StepTargetLike,
+        *,
+        budget: WalkBudget = _DEFAULT_WALK_BUDGET,
+        max_diff_ops: int = 256,
+    ) -> StepDiffView:
+        """Diff one step's redacted, walk-budgeted presentation views."""
+        run_a_id = coerce_job_id(run_a, what="run_a")
+        run_b_id = coerce_job_id(run_b, what="run_b")
+        parsed_target = StepTarget.parse(target)
+        validated_budget = _validate_budget(budget)
+        validated_max_ops = _validate_non_negative_int(max_diff_ops, what="max_diff_ops")
+        left = await self.get_step_io_view(run_a_id, parsed_target, budget=validated_budget)
+        right = await self.get_step_io_view(run_b_id, parsed_target, budget=validated_budget)
+        ops, truncated = build_step_diff_ops(left, right, max_diff_ops=validated_max_ops)
+        return StepDiffView(
+            run_a=run_a_id,
+            run_b=run_b_id,
+            target=parsed_target,
+            a=left,
+            b=right,
+            ops=ops,
+            truncated=truncated,
+        )
 
     async def run_exists(self, run_id: JobId | UUID | str) -> bool:
         """Return whether *run_id* names a workflow root without loading its node rollup."""
@@ -850,6 +1142,7 @@ class RunReviewer:
             parent_flow_id=canonical_job_id(root["parent_flow_id_text"]),
             parent_node_id=canonical_job_id(root["parent_node_id_text"]),
             parent_step_key=_optional_str(root["parent_step_key"]),
+            forked_from_run_id=canonical_job_id(root["forked_from_run_id_text"]),
             child_flow_ids=child_flow_ids,
             step_count=int(node_summary["step_count"]),
             steps_by_status=steps_by_status,

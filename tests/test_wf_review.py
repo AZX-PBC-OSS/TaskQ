@@ -1130,10 +1130,10 @@ VALUES ($1, $2, $3, 'custom.child', 1234, 1, 1, 'succeeded')""",
         ("runs_page", sql.runs_page, (None, 51)),
         ("runs_page_status", sql.runs_page, ("failed", 51)),
         ("runs_page_after", sql.runs_page_after, (None, run_id, 51)),
-        ("runs_page_workflow", sql.runs_page_workflow, (target_wf_json, None, 51)),
+        ("runs_page_metadata", sql.runs_page_metadata, (target_wf_json, None, 51)),
         (
-            "runs_page_workflow_after",
-            sql.runs_page_workflow_after,
+            "runs_page_metadata_after",
+            sql.runs_page_metadata_after,
             (target_wf_json, None, run_id, 51),
         ),
         (

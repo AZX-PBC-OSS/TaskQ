@@ -865,15 +865,67 @@ top-level `taskq` package): `StepTargetLike`, `StepOverride`, `ForkRunResult`,
 and `ForkRequestConflictError`.
 
 Topology scope: static DAGs, `gather` joins, parallel static joins, `skip=`
-predicates, whole-node `loop` overrides, `Exit` recovery, and `input=`
-replacement are supported. Per-item `map_index`/`iteration` targets, derived
-`<source>.item`/`<source>.item:<tag>` keys, `map_source` and `route()` source
-overrides, direct `<source>.join` overrides, streaming `Chain`/`chain_source`/
-`chain_barrier` targets or closures and truncated copied `<source>.join`
+predicates, whole-node `loop` overrides, `map_source` and typed `route()`
+source overrides (including empty-list born-zero joins and arm-typed
+children), direct `<source>.join` overrides, `Exit` recovery, and `input=`
+replacement are supported. Route override elements are validated against the
+declared arms, and fan-in and map-index ceilings are checked before the write
+transaction. Overriding a fan-out source together with its own derived join is
+refused with `ForkOverrideValidationError`, as is a nested derived join whose
+live intermediate join is itself a fan-out source. Per-item
+`map_index`/`iteration` targets, derived `<source>.item`/`<source>.item:<tag>`
+keys, streaming `Chain`/`chain_source`/`chain_barrier` targets or closures,
+`<source>.join` targets in `from_steps`, and truncated copied `<source>.join`
 results fail closed with `UnsupportedForkTargetError`. A non-truncated copied
 map join supplies `read_map_aggregate` from its seeded full result when no
 item rows were materialized. Forking is best-effort replay and does not
 sandbox clocks, network calls, or external side effects.
+
+## Fork lineage and run diff (`list_forks`, `diff_runs`, `diff_step`)
+
+`RunReviewer` exposes fork lineage and run comparison without schema
+migrations. `RunSummary` and `RunReview` project
+`forked_from_run_id: JobId | None` from the root row's already-fetched
+`metadata.wf_fork`, and `list_runs(..., forked_from_run_id=...)` combines that
+filter with `workflow` as one metadata containment filter served by
+`jobs_metadata_gin_idx`.
+
+- `RunReviewer.list_forks(run_id, *, cursor=None, limit=50) -> Page[ForkLink]`
+  returns child forks ordered newest first with a `(created_at, id)` keyset
+  cursor. `ForkLink` carries `run_id`, `forked_from_run_id`, `workflow`,
+  `status`, `created_at`, `finished_at`, `overridden_steps`, `from_steps`,
+  `input_replaced`, and `reason`, with no payload or result reads.
+- `RunReviewer.diff_runs(run_a, run_b, *, value_targets=(),
+  max_value_bytes=8 * 1024 * 1024) -> RunDiff` compares two runs by metadata
+  without projecting `payload` or `result`. `RunDiff` carries `run_a`, `run_b`,
+  and `steps`; each `StepDiff` carries `step_key`, `map_index`, optional
+  `a_job_id`/`b_job_id` and `a_status`/`b_status`, plus a
+  `structural_status` (`"added"`, `"removed"`,
+  `"unchanged_seeded"`, `"overridden"`, `"status_changed"`, `"error_changed"`,
+  `"route_changed"`, `"code_changed"`, `"metadata_changed"`, or
+  `"unchanged"`) and a `value_status` (`"seeded_identical"`, `"equal"`,
+  `"different"`, `"unknown"`, `"unavailable"`, or `"too_large"`).
+  `value_status` uses `wf_result_hash` only when both rows carry the same
+  algorithm version. Direct or shared copied-value provenance can establish
+  `"seeded_identical"` even for a legacy source; other legacy pre-hash rows
+  remain `"unknown"`, and matching `result_size_bytes` alone never establishes
+  equality. Supplying up to 16 `value_targets` resolves `"unknown"` targets
+  through one batched in-PostgreSQL `a.result = b.result` comparison within
+  `max_value_bytes`; overflow targets report `"too_large"` and result bytes
+  never cross the wire.
+- `RunReviewer.diff_step(run_a, run_b, target, *, budget=WalkBudget(),
+  max_diff_ops=256) -> StepDiffView` loads both step views exclusively through
+  `get_step_io_view` (built-in redaction, the workflow's `redact=` hook, and
+  walk budgeting) and emits a deterministic list of `StepDiffOp` path
+  operations (`path`, `kind`, `a_value`, `b_value`) capped at `max_diff_ops`,
+  with `StepDiffView.truncated` set when more differences exist. The view
+  carries `run_a`, `run_b`, `target`, both redacted views `a` and `b`, `ops`,
+  and `truncated`.
+
+The public lineage and diff types exported from `taskq.workflows` (and never
+from the top-level `taskq` package) are `ForkLink`, `RunDiff`, `StepDiff`,
+`StepDiffOp`, `StepDiffOpKind`, `StepDiffView`, `StructuralStatus`, and
+`ValueStatus`.
 
 ## The runner (create, drive, result)
 
