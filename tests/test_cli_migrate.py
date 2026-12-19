@@ -1403,12 +1403,28 @@ async def test_timescale_disable_hypertables_uses_role_reaches_pooler_for_scratc
 
     seen_prefer_sql: list[bool] = []
 
+    class _ScratchTx:
+        async def __aenter__(self) -> object:
+            return self
+
+        async def __aexit__(self, *_exc: object) -> bool:
+            return False
+
     class _ScratchConn:
         def is_in_transaction(self) -> bool:
             return False
 
+        def transaction(self, **_kwargs: object) -> _ScratchTx:
+            return _ScratchTx()
+
         async def execute(self, _sql: str, *_args: object) -> str:
             return "OK"
+
+        async def fetch(self, _sql: str, *_args: object) -> list[object]:
+            return []
+
+        async def fetchval(self, _sql: str, *_args: object) -> object:
+            return None
 
     async def _fake_probe(_conn: object) -> TimescaleCapability:
         return TimescaleCapability(available=True, installed=True, preloaded=True, license="apache")

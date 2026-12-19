@@ -121,6 +121,7 @@ _ANOMALY_REPRESENTATIVES = (
     "progress-flush-tick-timeout",
     "migration-concurrent-index-failed",
     "migrate-status-invalid-index-check-failed",
+    "timescale-ddl-deadlock-retry",
     "isolate-pool-unavailable-release",
     "isolate-pool-unavailable-release-failed",
     "isolate-pool-unavailable-release-noop",
@@ -719,7 +720,37 @@ def test_classification_table_pins() -> None:
         "terminal-write-ack-check-failed",
     ):
         assert name in obs_structlog._ANOMALY_EVENTS
+    assert "timescale-ddl-deadlock-retry" in obs_structlog._ANOMALY_EVENTS
     assert set(_DEBUG_ONLY_REPRESENTATIVES) <= obs_structlog._DEBUG_ONLY_EVENTS
+
+
+def test_timescale_ddl_deadlock_retry_survives_every_events_level(
+    events_level: object,
+) -> None:
+    """The DDL retry warning is an anomaly that survives info, warning, off,
+    and debug, and remains classified rather than passing through fail-open."""
+    name = "timescale-ddl-deadlock-retry"
+    assert name in obs_structlog._ANOMALY_EVENTS
+    assert name not in obs_structlog._HAPPY_PATH_EVENTS
+
+    obs_mod.set_events_level("off")
+    structlog.configure(
+        logger_factory=structlog.stdlib.LoggerFactory(),
+        cache_logger_on_first_use=False,
+    )
+    log = obs_mod.get_logger("taskq.timescale")
+
+    with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+        log.info(name)
+    assert cap == [], "classification must not rely on the fail-open path at off"
+
+    for level in ("info", "warning", "off", "debug"):
+        obs_mod.set_events_level(level)
+        with structlog.testing.capture_logs(processors=[obs_mod.events_level_filter]) as cap:
+            log.warning(name, operation="swap_table_metadata", schema="taskq", table="job_events")
+        assert [entry["event"] for entry in cap] == [name], (
+            f"the production WARNING emission must survive events_level={level}"
+        )
 
 
 def test_workgroup_health_lifecycle_info_events_follow_events_level(

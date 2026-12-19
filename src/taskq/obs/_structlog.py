@@ -199,6 +199,9 @@ preserved``,
 ``cron-*-recovery-failed``,
 ``schedule-bulk-drain-aborted``,
 ``schedule-bulk-drain-deadlock-retry``,
+``timescale-ddl-deadlock-retry``,      ANOMALY     A hypertable DDL
+                                                   deadlock was absorbed
+                                                   by a bounded retry.
 ``sweep-*-failed``,                    ANOMALY     Sweep/infra failures.
 ``cleanup-stale-workers-failed``,
 ``stale-batches-sweep-failed``,
@@ -544,6 +547,7 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "cron-takeover-recovery-failed",
         "schedule-bulk-drain-aborted",
         "schedule-bulk-drain-deadlock-retry",
+        "timescale-ddl-deadlock-retry",
         "sweep-expired-locks-failed",
         "sweep-deadline-exceeded-failed",
         "sweep-leaked-slots-failed",

@@ -2171,17 +2171,24 @@ async def test_disable_restores_vanilla_behaviors(timescale_dsn: str) -> None:
 
 
 async def test_disable_hypertables_inside_a_caller_transaction(timescale_dsn: str) -> None:
-    """disable_hypertables succeeds when invoked inside a caller-owned transaction."""
+    """disable_hypertables succeeds atomically inside a caller-owned transaction,
+    leaving all three tables plain, fully populated, and free of debris on commit."""
     schema = "tsdistx_" + new_uuid().hex[:12]
     conn = await asyncpg.connect(timescale_dsn)
     try:
         await _migrate(conn, schema)
         await enable_hypertables(conn, schema=schema, settings=_ts_settings(timescale_dsn, schema))
+        await _schedule_policies(conn, schema, next_start=datetime.now(UTC) + timedelta(days=3650))
+        seeded = await _seed_history(conn, schema, n_events=20, n_archive=5, n_attempts=5)
         async with conn.transaction():
             report = await disable_hypertables(
                 conn, schema=schema, settings=_vanilla_settings(timescale_dsn, schema)
             )
         assert set(report.converted) == {"job_events", "jobs_archive", "job_attempts_archive"}
+        assert await _hypertable_names(conn, schema) == set()
+        for table, count in seeded.items():
+            assert await conn.fetchval(f'SELECT count(*) FROM "{schema}"."{table}"') == count
+        await _assert_no_disable_debris(conn, schema)
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()
@@ -2596,13 +2603,13 @@ async def test_disable_crash_at_every_swap_stage_converges(
     """The crash matrix: a disable killed at every swap stage converges on
     the re-run to the full vanilla shape with every row.
 
-    The swap is rename-first (the copy is count-verified, the hypertable
-    RENAMES to ``{table}__hypertable_trash``, the migration-built table
-    moves into the freed name, the rows return from the trash twin-
-    verified, and only then is the trash dropped), so after the rename the
+    The swap is rename-first (the rows are copied into a restore heap, the
+    hypertable RENAMES to ``{table}__hypertable_trash``, the migration-built
+    table moves into the freed name, the rows return from the trash
+    twin-verified, and only then is the trash dropped), so after the rename the
     rows exist in TWO places and no order of death loses them. Before any
     ``DROP SCHEMA CASCADE``, the re-run finishes every crashed table's move
-    under the same count/twin verification. Pinned here at
+    under the same twin verification. Pinned here at
     every stage, on the last table of the swap order (job_events, so the
     earlier tables' completions ride along) and on the first (jobs_archive,
     whose retype dependency is the one the old ordering's CASCADE could
@@ -2824,20 +2831,19 @@ async def _crash_copy(
 
 
 async def _assert_no_staging_schema(conn: asyncpg.Connection, schema: str) -> None:
-    """The disable never reached the staging build, so no scratch schema
-    exists for it."""
+    """No vanilla staging scratch schema remains."""
     assert not await conn.fetchval(
         "SELECT EXISTS (SELECT 1 FROM pg_namespace WHERE nspname = $1)",
         f"{schema}__vanilla",
-    ), "a refused disable must not build the staging schema"
+    ), "a disable must not leave the vanilla staging schema behind"
 
 
 async def _assert_no_disable_debris(conn: asyncpg.Connection, schema: str) -> None:
-    """A refused disable leaves the schema byte-identical: no crash copy of
-    any kind and no staging schema."""
+    """The schema carries no disable crash copy of any kind and no staging
+    scratch schema."""
     for copy in _ARCHIVE_CRASH_COPIES:
         assert not await _relation_exists(conn, schema, copy), (
-            f"a refused disable must not create or leave {copy}"
+            f"a disable must not create or leave {copy}"
         )
     await _assert_no_staging_schema(conn, schema)
 
@@ -3330,10 +3336,11 @@ class _AwaitedArchiveWriteConn:
       DELETE of one parent row (the archive expiry sweep's own statement)
       creates a parentless attempt past every earlier census; the next one
       is the locked final census.
-    * ``during-convergence``: the restore heap's ``LOCK TABLE``. Crash
-      convergence is absorbing attempt debris into the live table here, and
-      the delete lands after the preflight census passed, so the
-      post-convergence census is the one that must see the orphan.
+    * ``during-convergence``: the restore heap's ``LOCK TABLE ... IN ACCESS
+      EXCLUSIVE MODE``. Crash convergence is absorbing attempt debris into
+      the live table here, and the delete lands after the preflight census
+      passed, so the post-convergence census is the one that must see the
+      orphan.
 
     The write is awaited, so it is committed before the disable continues:
     no sleep and no timing luck decides the outcome.
@@ -3367,7 +3374,7 @@ class _AwaitedArchiveWriteConn:
         return (
             statement.startswith("LOCK TABLE")
             and '"job_attempts_archive__restore"' in statement
-            and "IN EXCLUSIVE MODE" in statement
+            and "IN ACCESS EXCLUSIVE MODE" in statement
         )
 
     async def execute(self, sql: str, *args: Any) -> str:
@@ -3590,6 +3597,8 @@ class _FinalCensusLockConn:
             not self._fired
             and statement.startswith("LOCK TABLE")
             and "SHARE ROW EXCLUSIVE MODE" in statement
+            and f'"{self._schema}"."jobs_archive"' in statement
+            and f'"{self._schema}"."job_attempts_archive"' in statement
         ):
             self._fired = True
             pid = await self._inner.fetchval("SELECT pg_backend_pid()")
@@ -3812,7 +3821,7 @@ class _WindowWriterConn:
 
     The serialization claim under test: ``_absorb_orphan_rows``' final
     twin check and its ``DROP TABLE`` share one transaction behind
-    ``LOCK TABLE ... IN EXCLUSIVE MODE``, so the one writer that could
+    ``LOCK TABLE ... IN ACCESS EXCLUSIVE MODE``, so the one writer that could
     otherwise destroy a row silently — a worker transaction that opened
     the orphan before the trash rename and commits after — cannot land a
     commit inside the window. This proxy proves the claim deterministically,
@@ -3882,7 +3891,7 @@ class _WindowWriterConn:
 async def test_absorb_lock_holds_the_drop_window_shut_against_a_live_writer(
     timescale_dsn: str,
 ) -> None:
-    """The absorb's ``LOCK TABLE ... IN EXCLUSIVE MODE`` serialization pin.
+    """The absorb's ``LOCK TABLE ... IN ACCESS EXCLUSIVE MODE`` serialization pin.
 
     enable -> seed -> disable through a proxy that, the instant the
     absorb's ``LOCK TABLE`` on the trash arrives, fires a real concurrent

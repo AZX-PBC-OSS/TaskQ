@@ -104,7 +104,15 @@ bounded.
 The conversion is setup-time, idempotent DDL outside the checksummed migration
 ledger. Re-running a deploy converges the schema. A changed chunk interval is
 re-asserted for future chunks only; existing chunks keep the interval they were
-created with.
+created with. Each table-conversion metadata statement is retried on
+PostgreSQL deadlocks (`40P01`) up to three attempts with backoff, logging
+`timescale-ddl-deadlock-retry`; the archive foreign-key drop pre-locks
+`jobs_archive` before `job_attempts_archive` in `ACCESS EXCLUSIVE` mode. During
+`job_events` conversion, `create_hypertable(..., migrate_data => TRUE)`
+acquires `ShareRowExclusiveLock` on the outbound foreign-key parent `jobs` and
+holds it until commit across the data copy, conflicting with `ROW EXCLUSIVE`
+job writes; converting `job_events` therefore also requires the maintenance
+window.
 
 A hypertable requires the partition column in every unique constraint, so
 `jobs_archive`'s primary key becomes `UNIQUE (id, finished_at)`. The
@@ -237,28 +245,94 @@ The disable path:
 
 1. Counts archived job attempts whose job has no row in any archive parent
    table, live or left behind by a crashed earlier run, and refuses before it
-   changes anything if it finds one (see below).
+   renames or swaps anything if it finds one (at most the recovery anchor's
+   forward-only sequence move, which touches no row, can precede the
+   refusal; see below).
 2. Removes every registered policy, idempotently and refusing to swap tables
    under a live policy.
-3. Copies rows into a restore table and verifies the count, exercising the read
-   path and decompressing compressed chunks before any name changes.
-4. Renames the hypertable to `{table}__hypertable_trash`, which is instant and
-   leaves rows in both places.
-5. Moves a vanilla table built by the bundled migrations into the freed name,
-   so primary keys, indexes, foreign keys, column order, and defaults match a
-   schema that never converted.
-6. Restores the rows from the trash and verifies both copies before dropping
-   the trash.
-7. Restores the `job_attempts_archive` foreign key. When the key is missing or
-   was left `NOT VALID`, a live-only census runs once more inside the
-   transaction that creates or validates it, with both archive tables locked
-   against archive writers. A key that is already validated needs neither the
-   lock nor the census.
+3. Copies rows into a restore table in one atomic `CREATE TABLE ... AS SELECT`,
+   exercising the read path and decompressing compressed chunks before any name
+   changes (for `job_events`, also reading `max(id)` from the restore table for
+   sequence anchoring). In autocommit mode, these bulk row copies run outside
+   every `ACCESS EXCLUSIVE` lock; inside a caller-owned transaction, locks
+   taken by earlier table swaps remain held until the outer transaction ends.
+4. Runs the short metadata swap in one transaction (a savepoint inside a
+   caller-owned transaction): parent-first `ACCESS EXCLUSIVE` pre-lock of the
+   direct outbound foreign-key parents and the hypertable plus its inheritance
+   descendants (without `ONLY`), the instant rename of the hypertable to
+   `{table}__hypertable_trash`, deterministic FK-first name cleanup, moving a
+   vanilla table built by the bundled migrations into the freed name still
+   empty, the metadata-only post-move statements (the enum retype on the
+   empty moved-in `jobs_archive`), and the `job_events` sequence anchor past
+   the source and restore-heap maxima and the source sequence's last allocated
+   ID (including allocations whose rows were deleted before the copy). No row work of any
+   size runs under the swap transaction's locks in autocommit mode. PostgreSQL
+   deadlocks (`40P01`) on this swap are retried up to three attempts with
+   backoff, logging `timescale-ddl-deadlock-retry` at warning level;
+   non-deadlock errors propagate immediately.
+5. Restores the rows from the trash, then absorbs both copies under one
+   atomic twin-guarded insert and drop per copy (each locking only the copy in
+   `ACCESS EXCLUSIVE` mode so no pre-rename writer can commit into it before
+   the drop). Evaluating the anti-join inside that single insert avoids a
+   double scan and lets authoritative concurrent deletes on the live table
+   stand. An event row whose parent job a committed cascade delete already
+   took is that delete's artifact and is dropped with the copy (retrying if an
+   in-flight `DELETE FROM jobs` commits during the insert's FK check), while
+   an archive row the expiry sweep took is preserved from the heap instead.
+6. Restores the `job_events -> jobs` and `job_attempts_archive -> jobs_archive`
+   foreign keys, skipping a key that is already validated without locking.
+   The event key returns in PostgreSQL's two steps: `ADD CONSTRAINT ... NOT
+   VALID` under the parent-first `SHARE ROW EXCLUSIVE` lock (metadata-only,
+   milliseconds, with every write from that instant on constrained so a
+   concurrent `DELETE FROM jobs` cascades again), then `VALIDATE CONSTRAINT`
+   (in its own transaction in autocommit mode, checking existing rows without
+   excluding event writers). Event rows a `DELETE FROM jobs` orphaned while no
+   key could cascade them (inside this disable's own swap and row-return
+   window) surface as a typed refusal carrying the one-statement cleanup
+   instead of a raw constraint violation; in autocommit mode the `NOT VALID`
+   constraint remains in place while you clean up and re-run to validate,
+   whereas inside a caller-owned transaction rolling back the outer
+   transaction rolls back a `NOT VALID` add performed in that transaction (a
+   pre-existing `NOT VALID` constraint remains in place). For the archive key, a
+   live-only census runs once more inside the transaction (or savepoint) that
+   creates or validates it. Both foreign-key restorations retry only
+   PostgreSQL deadlocks (`40P01`) up to three attempts with backoff.
 
-No copy is dropped while any of its rows lacks a live twin, so a crash leaves
-every row in a live table or a recoverable copy. Before rebuilding the staging
+No copy is dropped while any of its rescuable rows lacks a live twin (a
+`job_events` row whose parent job is permanently gone is a committed
+cascade's artifact, not a rescuable row), so a crash leaves every row in a
+live table or a recoverable copy. Before rebuilding the staging
 schema or starting a fresh swap, the next run finishes the crashed swap under
-the same count and twin verification.
+the same twin verification, re-anchoring a plain event table over
+any surviving crash copies in one bounded, `ACCESS EXCLUSIVE` transaction
+covering the live table and the trash across the ceiling read and the
+setval. The ceiling is read from the trash's own retired id sequence's
+`last_value` (metadata, never a scan of the index-stripped trash), running
+before the archive census and the absorption, so no writer can
+allocate an id a copy still holds while recovery is in flight. Crash
+convergence, orphan absorption (after severing any legacy outbound foreign
+keys first), and staging foreign-key drops use the same parent-first locking
+and bounded `40P01` retry primitives.
+
+Transaction ownership determines lock lifetime:
+
+- **Autocommit mode** (used by `taskq migrate disable-hypertables`): each
+  table's short metadata swap commits and releases its `ACCESS EXCLUSIVE`
+  locks before row return and orphan absorption run, the final event sequence
+  anchor runs in its own short `SHARE ROW EXCLUSIVE` transaction, and
+  `VALIDATE CONSTRAINT` on `job_events` runs in its own transaction without
+  excluding writers.
+- **Caller-owned transaction** (`async with conn.transaction():`): the swap,
+  row return, orphan absorption, foreign-key restores, and any crash-recovery
+  anchor all execute inside the caller's transaction (using savepoints for
+  bounded retries). Every lock acquired by those steps, including the
+  `ACCESS EXCLUSIVE` locks on earlier swapped tables and direct outbound
+  foreign-key parents (`jobs` when swapping `job_events`), remains held until
+  the outer transaction commits or rolls back, and committing leaves all three
+  tables plain with every restored row present and zero recovery debris. A
+  caller-owned transaction must use `READ COMMITTED` isolation so the swap's
+  `max(id)` capture and row-return absorption see concurrent commits;
+  stable-snapshot transactions are refused before any write.
 
 ### Parentless archive attempts
 
@@ -370,14 +444,23 @@ their rows and nothing is lost; the row-level sweeps continue to run.
 Two more details to know:
 
 - **The copy window.** Workers keep running; the migration lock serializes
-  migrators only. A row committed between the count check and the rename lands
-  in the trash and comes back. The swap refuses loudly if a hypertable's
+  migrators only. A row committed between the restore-table copy and the rename
+  lands in the trash and comes back. The swap refuses loudly if a hypertable's
   widened uniqueness admits rows the vanilla primary key cannot hold.
-- **The event id sequence.** The restored sequence is anchored forward to the
-  greater of its own position and the restored maximum id. On an empty restored
-  table, the next event id can reuse one id the prune watermark already claims
-  gone. A caught-up `watch_reclaims` consumer will not see that one event; a
-  lagging consumer fails visibly. This is one id, once, at the boundary.
+- **The event id sequence.** The restored sequence is anchored forward past
+  the restored maximum and the source sequence's last allocated ID, so IDs
+  whose rows retention deleted before the copy cannot be reissued (with one
+  narrow legacy boundary: an old empty-table anchor persisted at
+  `(last_value=1, is_called=false)` after ID 1 was deleted is
+  indistinguishable from a genuinely fresh sequence and can reissue ID 1). In
+  autocommit mode, the final anchor's maximum read and its `setval` share one
+  short `SHARE ROW EXCLUSIVE` transaction on `job_events`, and an
+  already-called sequence keeps its called flag even when the restored table
+  is empty; inside a caller-owned transaction, any swap or recovery anchor runs
+  under the transaction's retained locks, and the final step re-anchors
+  forward-only without taking an additional `SHARE ROW EXCLUSIVE` lock (leaving
+  already-plain empty sequences untouched). A writer committing around that
+  boundary cannot be handed another writer's ID.
 
 ## Related documentation
 
