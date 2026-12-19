@@ -499,6 +499,10 @@ using `authorize_run`, falling back to `authorize_job` on
 `GET /jobs/{job_id}/decisions` when only `authorize_job` is configured.
 A denied source id is withheld and `cache_provenance_incomplete` is set to
 true on the step or decision response, including `GET /jobs/{job_id}/decisions`.
+Engine `run.forked` decision data receives the same source-run check on run
+trace, run decision, and job decision routes. A denied `source_run_id` is
+removed from that decision's data and its response sets
+`family_links_incomplete=true`.
 Run detail bounds child flow links and hold summaries at 100 rows each in
 every authorization mode. Child flow truncation sets
 `child_flow_ids_truncated` and `family_links_incomplete`; hold truncation sets

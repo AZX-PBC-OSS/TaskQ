@@ -912,7 +912,9 @@ filter with `workflow` as one metadata containment filter served by
   `"different"`, `"unknown"`, `"unavailable"`, or `"too_large"`).
   `value_status` uses `wf_result_hash` only when both rows carry the same
   algorithm version. Direct or shared copied-value provenance can establish
-  `"seeded_identical"` even for a legacy source; other legacy pre-hash rows
+  `"seeded_identical"` even for a legacy source, but differing comparable
+  hashes still report `"different"` when a source was replayed after forking;
+  other legacy pre-hash rows
   remain `"unknown"`, and matching `result_size_bytes` alone never establishes
   equality. Supplying up to 16 `value_targets` resolves `"unknown"` targets
   through one batched in-PostgreSQL `a.result = b.result` comparison within

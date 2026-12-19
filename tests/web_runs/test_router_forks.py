@@ -667,6 +667,42 @@ async def test_http_fork_maps_active_run_backpressure_to_retryable_problem(
     assert roots_after == roots_before
 
 
+async def test_http_fork_source_lock_timeout_is_retryable(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    app, name = _fork_app()
+    source_id = await _run_terminal(
+        app, name, runs_pool, schema, flow_input={"doc_id": "doc-1", "factor": 2}
+    )
+    router = create_router(
+        runs_pool,
+        schema=schema,
+        settings={"admin_acquire_timeout": 0.05},
+        workflow_app=app,
+        allow_forks=True,
+        auth_dependency=_principal_auth(),
+    )
+    async with clean_pg_conn.transaction():
+        await clean_pg_conn.fetchval(
+            f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE',
+            source_id,
+        )
+        async with _client(router) as client:
+            response = await client.post(
+                f"/runs/{source_id}/forks",
+                headers={"Idempotency-Key": "source-lock-timeout", "x-test-principal": "alice"},
+                json={"overrides": {"middle": {"n": 4, "note": "ok"}}},
+            )
+
+    assert response.status_code == 503, response.text
+    assert response.headers["retry-after"] == "2"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"detail": "postgres_unavailable"}
+
+
 async def test_forks_listing_paginates_and_omits_denied_children(
     clean_pg_conn: asyncpg.Connection,
     runs_pool: asyncpg.Pool,

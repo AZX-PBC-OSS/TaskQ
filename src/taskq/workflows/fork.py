@@ -679,18 +679,19 @@ def _validate_override_values(
             try:
                 validated = cast("object", type_adapter_for(result_type).validate_python(value))
             except ValidationError as exc:
-                # Validator messages, context, and union locations can echo the
-                # rejected value. Keep only Pydantic's machine-readable error kind.
-                details = [error["type"] for error in exc.errors(include_input=False)]
+                # Validator messages, context, union locations, and custom error
+                # types can echo the rejected value. Keep diagnostics generic.
                 raise ForkOverrideValidationError(
                     f"override value for step {key!r} does not satisfy its declared "
-                    f"return type {result_type!r}: {details}",
+                    f"return type {result_type!r}: validation failed",
                     step_key=key,
                 ) from exc
             except (ValueError, TypeError) as exc:
+                # Author validators can raise outside Pydantic's ValidationError
+                # wrapper. Their messages are not input-free either.
                 raise ForkOverrideValidationError(
                     f"override value for step {key!r} does not satisfy its declared "
-                    f"return type {result_type!r}: {exc}",
+                    f"return type {result_type!r}: validation raised {type(exc).__name__}",
                     step_key=key,
                 ) from exc
         validated_object: object = validated
@@ -708,7 +709,8 @@ def _validate_override_values(
             result_json = dumps_jsonb_str(envelope)
         except (TypeError, ValueError) as exc:
             raise ForkOverrideValidationError(
-                f"override value for step {key!r} is not JSON-serializable: {exc}",
+                f"override value for step {key!r} is not JSON-serializable: "
+                f"serialization raised {type(exc).__name__}",
                 step_key=key,
             ) from exc
         results[key] = result_json

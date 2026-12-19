@@ -13,6 +13,7 @@ from __future__ import annotations
 import uuid
 from typing import Any, Final
 
+import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from taskq._io_redact import redact_text
@@ -32,6 +33,7 @@ from taskq.web.admin._factory import (
 from taskq.web.admin._wf_actions import DEADLOCK_REFUSAL, RACED_WRITER_ERRORS
 
 _MAX_FORK_ERROR_DETAIL_CHARS: Final[int] = 1024
+_SOURCE_LOCK_REFUSAL: Final[str] = "the source run is busy with another writer; retry the fork"
 
 
 def _safe_fork_detail(exc: Exception | str) -> str:
@@ -252,6 +254,18 @@ def register_fork_action(router: APIRouter) -> None:
                 reason=reason,
                 refusal=str(exc),
                 status_code=429,
+                headers={"Retry-After": "2"},
+            ) from exc
+        except asyncpg.LockNotAvailableError as exc:
+            raise await _refuse_fork(
+                pool,
+                schema=schema,
+                principal=principal,
+                run_id=run_id,
+                node_key=node_key,
+                reason=reason,
+                refusal=_SOURCE_LOCK_REFUSAL,
+                status_code=503,
                 headers={"Retry-After": "2"},
             ) from exc
         except RACED_WRITER_ERRORS as exc:

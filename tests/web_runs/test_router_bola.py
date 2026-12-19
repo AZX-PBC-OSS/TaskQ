@@ -274,6 +274,88 @@ async def test_denied_cache_source_run_id_does_not_leak_through_step_review(
 
 
 @pytest.mark.integration
+async def test_denied_fork_source_run_id_does_not_leak_through_fork_decisions(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    source_run, forked_run = new_job_id(), new_job_id()
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        source_run,
+        step_key="__flow__",
+        metadata={"flow_id": str(source_run), "workflow": "wf_forked"},
+    )
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        forked_run,
+        step_key="__flow__",
+        metadata={
+            "flow_id": str(forked_run),
+            "workflow": "wf_forked",
+            "wf_fork": {"forked_from_run_id": str(source_run)},
+        },
+    )
+    await seed_decision(
+        clean_pg_conn,
+        schema,
+        forked_run,
+        name="run.forked",
+        outcome="forked",
+        origin="engine",
+        detail_extra={
+            "data": {
+                "source_run_id": str(source_run),
+                "overridden_steps": ["score"],
+                "from_steps": [],
+                "seeded_steps": ["score"],
+                "pending_steps": ["done"],
+                "input_replaced": False,
+            }
+        },
+    )
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, action)
+        return run_id != source_run
+
+    router = create_router(runs_pool, schema=schema, authorize_run=_authorize_run)
+    paths = (
+        f"/runs/{forked_run}/trace",
+        f"/runs/{forked_run}/decisions",
+        f"/jobs/{forked_run}/decisions",
+    )
+    async with _client(router) as client:
+        responses = {path: await client.get(path) for path in paths}
+
+    for path, response in responses.items():
+        assert response.status_code == 200, response.text
+        assert str(source_run) not in response.text, path
+    trace_decision = responses[paths[0]].json()["items"][0]["decision"]
+    run_decision = responses[paths[1]].json()["items"][0]
+    job_decision = responses[paths[2]].json()["items"][0]
+    for item in (trace_decision, run_decision, job_decision):
+        assert item["name"] == "run.forked"
+        assert "source_run_id" not in item["data"]
+        assert item["family_links_incomplete"] is True
+
+    async def _allow_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, run_id, action)
+        return True
+
+    allowed_router = create_router(runs_pool, schema=schema, authorize_run=_allow_run)
+    async with _client(allowed_router) as client:
+        allowed = await client.get(paths[1])
+    assert allowed.status_code == 200, allowed.text
+    allowed_item = allowed.json()["items"][0]
+    assert allowed_item["data"]["source_run_id"] == str(source_run)
+    assert allowed_item["family_links_incomplete"] is False
+
+
+@pytest.mark.integration
 @pytest.mark.parametrize("decision_name", ["actor.link", "cache.hit"])
 async def test_actor_decision_data_is_not_mistaken_for_cache_provenance(
     clean_pg_conn: asyncpg.Connection,

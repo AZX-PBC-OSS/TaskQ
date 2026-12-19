@@ -20,7 +20,8 @@ from typing import Annotated, Any, Literal
 
 import asyncpg
 import pytest
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_serializer, field_validator
+from pydantic_core import PydanticCustomError
 
 pytest.importorskip("fastapi", reason="requires taskq[fastapi]")
 pytest.importorskip("jinja2")
@@ -85,6 +86,48 @@ async def _validated_body(ctx: Any, params: Ingest) -> ValidatedResult:
     return ValidatedResult(note="visible")
 
 
+class TypeErrorValidatedResult(BaseModel):
+    note: str
+
+    @field_validator("note")
+    @classmethod
+    def _raise_unwrapped_type_error(cls, value: str) -> str:
+        raise TypeError(f"tenant {value} failed an unwrapped validator")
+
+
+async def _type_error_validated_body(ctx: Any, params: Ingest) -> TypeErrorValidatedResult:
+    return TypeErrorValidatedResult.model_construct(note="visible")
+
+
+class SerializerErrorResult(BaseModel):
+    note: str
+
+    @field_serializer("note")
+    def _serialize_note(self, value: str) -> str:
+        if value == "tenant-acme":
+            raise ValueError(f"tenant {value} failed during serialization")
+        return value
+
+
+async def _serializer_error_body(ctx: Any, params: Ingest) -> SerializerErrorResult:
+    return SerializerErrorResult(note="visible")
+
+
+class CustomErrorResult(BaseModel):
+    note: str
+
+    @field_validator("note")
+    @classmethod
+    def _reject_with_input_as_error_type(cls, value: str) -> str:
+        if value == "tenant-acme":
+            raise PydanticCustomError(value, "the note is not allowed")
+        return value
+
+
+async def _custom_error_body(ctx: Any, params: Ingest) -> CustomErrorResult:
+    return CustomErrorResult(note="visible")
+
+
 class ValidatedCat(BaseModel):
     kind: Literal["cat"] = "cat"
     value: int
@@ -137,6 +180,18 @@ def fork_app_module() -> Iterator[types.ModuleType]:
     @app_obj.workflow("fork_admin_validated_union_flow")
     def fork_admin_validated_union_flow() -> Promise[object]:
         return build(step(_validated_pet_body, Ingest(doc_id="d1"), key="pet"))
+
+    @app_obj.workflow("fork_admin_type_error_validated_flow")
+    def fork_admin_type_error_validated_flow() -> Promise[object]:
+        return build(step(_type_error_validated_body, Ingest(doc_id="d1"), key="validated"))
+
+    @app_obj.workflow("fork_admin_serializer_error_flow")
+    def fork_admin_serializer_error_flow() -> Promise[object]:
+        return build(step(_serializer_error_body, Ingest(doc_id="d1"), key="validated"))
+
+    @app_obj.workflow("fork_admin_custom_error_flow")
+    def fork_admin_custom_error_flow() -> Promise[object]:
+        return build(step(_custom_error_body, Ingest(doc_id="d1"), key="validated"))
 
     module.app = app_obj  # type: ignore[attr-defined]
     sys.modules[MODULE_NAME] = module
@@ -705,6 +760,56 @@ async def test_admin_fork_backpressure_is_a_retryable_audited_refusal(
 
 
 @pytest.mark.integration
+async def test_admin_fork_source_lock_timeout_is_a_retryable_audited_refusal(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    fork_app_module: Any,
+) -> None:
+    schema = module_pg_schema.schema_name
+    app_obj = fork_app_module.app
+    source_id = await _seed_run(module_pg_pool, schema, app_obj, name="fork_admin_flow")
+    app = admin_app(
+        module_pg_pool,
+        schema,
+        settings={"admin_acquire_timeout": 0.05},
+        workflow_app=app_obj,
+        auth_dependency=_fixed_auth(),
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.get("/queues")
+        csrf = _csrf_of(client)
+        async with clean_pg_conn.transaction():
+            await clean_pg_conn.fetchval(
+                f'SELECT id FROM "{schema}".jobs WHERE id = $1 FOR UPDATE',
+                uuid.UUID(source_id),
+            )
+            response = await client.post(
+                f"/api/runs/{source_id}/nodes/src/fork",
+                data={
+                    "csrf_token": csrf,
+                    "override": '"override"',
+                    "reason": "source lock refusal",
+                },
+            )
+
+    assert response.status_code == 503, response.text
+    assert response.headers["retry-after"] == "2"
+    audit = await clean_pg_conn.fetchrow(
+        f'SELECT principal_subject, reason, detail FROM "{schema}".admin_audit '
+        "WHERE action = 'workflow.fork' AND target_id = $1 "
+        "AND detail->>'refused' IS NOT NULL ORDER BY id DESC LIMIT 1",
+        source_id,
+    )
+    assert audit is not None
+    assert audit["principal_subject"] == _CLAIMS.subject
+    assert audit["reason"] == "source lock refusal"
+    assert "busy" in _decode_detail(audit["detail"])["refused"]
+
+
+@pytest.mark.integration
 async def test_admin_fork_validation_refusal_does_not_persist_override_input(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
@@ -766,7 +871,7 @@ async def test_admin_fork_custom_validation_message_does_not_persist_override_in
 
     assert response.status_code == 422, response.text
     assert "tenant-acme" not in response.text
-    assert "value_error" in response.text
+    assert "validation failed" in response.text
     audit = await clean_pg_conn.fetchrow(
         f'SELECT detail FROM "{schema}".admin_audit '
         "WHERE action = 'workflow.fork' AND target_id = $1 "
@@ -775,6 +880,122 @@ async def test_admin_fork_custom_validation_message_does_not_persist_override_in
     )
     assert audit is not None
     assert "tenant-acme" not in json.dumps(_decode_detail(audit["detail"]))
+
+
+@pytest.mark.integration
+async def test_admin_fork_unwrapped_validator_error_does_not_persist_override_input(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    fork_app_module: Any,
+) -> None:
+    schema = module_pg_schema.schema_name
+    app_obj = fork_app_module.app
+    source_id = await _seed_run(
+        module_pg_pool, schema, app_obj, name="fork_admin_type_error_validated_flow"
+    )
+    app = admin_app(module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.get("/queues")
+        response = await client.post(
+            f"/api/runs/{source_id}/nodes/validated/fork",
+            data={
+                "csrf_token": _csrf_of(client),
+                "override": json.dumps({"note": "tenant-acme"}),
+                "reason": "unwrapped validator refusal",
+            },
+        )
+
+    assert response.status_code == 422, response.text
+    assert "tenant-acme" not in response.text
+    assert "TypeError" in response.text
+    audit = await clean_pg_conn.fetchrow(
+        f'SELECT detail FROM "{schema}".admin_audit '
+        "WHERE action = 'workflow.fork' AND target_id = $1 "
+        "AND detail->>'refused' IS NOT NULL ORDER BY id DESC LIMIT 1",
+        source_id,
+    )
+    assert audit is not None
+    assert "tenant-acme" not in json.dumps(_decode_detail(audit["detail"]))
+
+
+@pytest.mark.integration
+async def test_admin_fork_serializer_error_does_not_persist_override_input(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    fork_app_module: Any,
+) -> None:
+    schema = module_pg_schema.schema_name
+    app_obj = fork_app_module.app
+    source_id = await _seed_run(
+        module_pg_pool, schema, app_obj, name="fork_admin_serializer_error_flow"
+    )
+    app = admin_app(module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.get("/queues")
+        response = await client.post(
+            f"/api/runs/{source_id}/nodes/validated/fork",
+            data={
+                "csrf_token": _csrf_of(client),
+                "override": json.dumps({"note": "tenant-acme"}),
+                "reason": "serializer refusal",
+            },
+        )
+
+    assert response.status_code == 422, response.text
+    assert "tenant-acme" not in response.text
+    assert "serialization raised PydanticSerializationError" in response.text
+    audit = await clean_pg_conn.fetchrow(
+        f'SELECT detail FROM "{schema}".admin_audit '
+        "WHERE action = 'workflow.fork' AND target_id = $1 "
+        "AND detail->>'refused' IS NOT NULL ORDER BY id DESC LIMIT 1",
+        source_id,
+    )
+    assert audit is not None
+    assert "tenant-acme" not in json.dumps(_decode_detail(audit["detail"]))
+
+
+@pytest.mark.integration
+async def test_admin_fork_custom_error_type_does_not_persist_override_input(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    fork_app_module: Any,
+) -> None:
+    schema = module_pg_schema.schema_name
+    app_obj = fork_app_module.app
+    source_id = await _seed_run(
+        module_pg_pool, schema, app_obj, name="fork_admin_custom_error_flow"
+    )
+    app = admin_app(module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.get("/queues")
+        response = await client.post(
+            f"/api/runs/{source_id}/nodes/validated/fork",
+            data={
+                "csrf_token": _csrf_of(client),
+                "override": json.dumps({"note": "tenant-acme"}),
+                "reason": "custom error type refusal",
+            },
+        )
+
+    assert response.status_code == 422, response.text
+    audit = await clean_pg_conn.fetchrow(
+        f'SELECT detail FROM "{schema}".admin_audit '
+        "WHERE action = 'workflow.fork' AND target_id = $1 "
+        "AND detail->>'refused' IS NOT NULL ORDER BY id DESC LIMIT 1",
+        source_id,
+    )
+    assert audit is not None
+    exposed = response.text + json.dumps(_decode_detail(audit["detail"]))
+    assert "tenant-acme" not in exposed
 
 
 @pytest.mark.integration
@@ -805,7 +1026,7 @@ async def test_admin_fork_union_validation_location_does_not_persist_tag_input(
 
     assert response.status_code == 422, response.text
     assert "tenant-acme" not in response.text
-    assert "int_parsing" in response.text
+    assert "validation failed" in response.text
     audit = await clean_pg_conn.fetchrow(
         f'SELECT detail FROM "{schema}".admin_audit '
         "WHERE action = 'workflow.fork' AND target_id = $1 "

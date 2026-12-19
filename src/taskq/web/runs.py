@@ -135,7 +135,7 @@ _CASCADE_CANCEL_ERROR_RE: Final[re.Pattern[str]] = re.compile(
     r"^cascaded from ([0-9a-fA-F-]{36})(?::[\s\S]*)?$"
 )
 
-#: asyncpg connection failures, server-side statement timeouts, and socket
+#: asyncpg connection failures, server-side lock/statement timeouts, and socket
 #: errors are the same unavailable-database condition the sibling web
 #: surfaces answer with 503; a SQL error remains this code's bug (500).
 _POSTGRES_OUTAGE_EXCEPTIONS: Final[tuple[type[BaseException], ...]] = (
@@ -143,6 +143,7 @@ _POSTGRES_OUTAGE_EXCEPTIONS: Final[tuple[type[BaseException], ...]] = (
     asyncpg.exceptions.CannotConnectNowError,
     asyncpg.exceptions.TooManyConnectionsError,
     asyncpg.exceptions.QueryCanceledError,
+    asyncpg.exceptions.LockNotAvailableError,
     asyncpg.exceptions.InterfaceError,
     ConnectionError,
     OSError,
@@ -298,7 +299,11 @@ class StepIOViewResponse(StepSummaryResponse):
 
 
 class DecisionRecordResponse(_ResponseModel):
-    """One durable decision record from the ``job_events`` ledger."""
+    """One durable decision record from the ``job_events`` ledger.
+
+    ``family_links_incomplete`` reports that a denied fork source was withheld
+    from an engine ``run.forked`` decision's data.
+    """
 
     job_id: UUID
     event_id: int
@@ -316,6 +321,7 @@ class DecisionRecordResponse(_ResponseModel):
     claim_epoch: int | None = None
     iteration: int | None = None
     cache_provenance_incomplete: bool = False
+    family_links_incomplete: bool = False
 
 
 class DecisionPageResponse(_ResponseModel):
@@ -910,8 +916,8 @@ def _cache_source_run_id(value: object, field: str) -> UUID | None:
         return None
 
 
-def _decision_cache_source_run_id(response: DecisionRecordResponse) -> UUID | None:
-    if response.origin != "engine" or response.name != "cache.hit":
+def _decision_source_run_id(response: DecisionRecordResponse) -> UUID | None:
+    if response.origin != "engine" or response.name not in {"cache.hit", "run.forked"}:
         return None
     return _cache_source_run_id(response.data, "source_run_id")
 
@@ -1343,11 +1349,11 @@ def create_router(
         for response in responses:
             if isinstance(response, TraceEventResponse):
                 decision = response.decision
-                source_id = None if decision is None else _decision_cache_source_run_id(decision)
+                source_id = None if decision is None else _decision_source_run_id(decision)
             elif isinstance(response, StepSummaryResponse):
                 source_id = _cache_source_run_id(response.wf_cache_hit, "run_id")
             elif isinstance(response, DecisionRecordResponse):
-                source_id = _decision_cache_source_run_id(response)
+                source_id = _decision_source_run_id(response)
             else:
                 source_id = None
             if source_id is not None:
@@ -1389,12 +1395,17 @@ def create_router(
                 }
             )
         if isinstance(response, DecisionRecordResponse):
-            source_id = _decision_cache_source_run_id(response)
+            source_id = _decision_source_run_id(response)
             if source_id is None or allowed.get(source_id, False):
                 return response
             data = dict(cast("Mapping[str, object]", response.data))
             data.pop("source_run_id", None)
-            return response.model_copy(update={"data": data, "cache_provenance_incomplete": True})
+            update: dict[str, Any] = {"data": data}
+            if response.name == "run.forked":
+                update["family_links_incomplete"] = True
+            else:
+                update["cache_provenance_incomplete"] = True
+            return response.model_copy(update=update)
         return response
 
     async def _run_summary_responses(

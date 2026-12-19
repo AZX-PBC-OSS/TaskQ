@@ -250,6 +250,16 @@ def test_direct_copied_seed_proves_identity_for_a_legacy_source() -> None:
     assert classify_step_pair(source, copied) == ("unchanged_seeded", "seeded_identical")
 
 
+def test_copied_seed_does_not_hide_a_changed_current_source_hash() -> None:
+    source = _row(hash_value="hash-after-source-replay")
+    copied = _row(
+        hash_value="hash-at-fork-time",
+        wf_fork_seed={"mode": "copied", "source_job_id": str(source.job_id)},
+    )
+
+    assert classify_step_pair(source, copied) == ("unchanged_seeded", "different")
+
+
 def test_plan_value_comparisons_marks_too_large_and_batches_eligible_targets() -> None:
     left_a = _row(step_key="a", result_size_bytes=6, hash_value=None)
     right_a = _row(step_key="a", result_size_bytes=6, hash_value=None)

@@ -247,7 +247,11 @@ def classify_step_pair(
     if not _result_available(a) or not _result_available(b):
         value: ValueStatus = "unavailable"
     elif copied_seed and _shares_copied_value(a, b):
-        value = "seeded_identical"
+        # Provenance fills the legacy no-hash case, but a current, comparable
+        # source hash still wins: the source may have been replayed after the
+        # fork copied its earlier value.
+        comparison = _hash_comparison(a, b)
+        value = "different" if comparison is False else "seeded_identical"
     else:
         comparison = _hash_comparison(a, b)
         if comparison is None:
