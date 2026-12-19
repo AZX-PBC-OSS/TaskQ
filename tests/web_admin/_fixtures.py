@@ -373,6 +373,7 @@ STRICT_CSP_ROUTE_URLS: dict[str, str] = {
     "/batches/{batch_id}": f"/batches/{_CSP_BATCH_ID}",
     "/workflows": "/workflows",
     "/workflows/{run_id}": f"/workflows/{_CSP_JOB_ID}",
+    "/workflows/{run_a}/diff/{run_b}": f"/workflows/{_CSP_JOB_ID}/diff/{_CSP_JOB_ID}",
     "/schedules": "/schedules",
     "/rate-limits": "/rate-limits",
     "/reservations": "/reservations",

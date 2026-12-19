@@ -200,6 +200,15 @@ async def test_diff_step_redacts_error_messages_in_views_and_operations(
     module_pg_schema: ModulePgSchema,
 ) -> None:
     schema = module_pg_schema.schema_name
+    app = WorkflowApp()
+
+    def _append_custom_marker(text: str) -> str:
+        return text + " [custom]"
+
+    @app.workflow("wf_diff_error", redact=_append_custom_marker)
+    def _failing_flow() -> Promise[DiffStage]:
+        return build(step(_diff_entry, key="entry"))
+
     run_a, run_b = new_job_id(), new_job_id()
     for run_id, note in ((run_a, "left"), (run_b, "right")):
         await seed_job(
@@ -222,21 +231,26 @@ async def test_diff_step_redacts_error_messages_in_views_and_operations(
         await clean_pg_conn.execute(
             f'UPDATE "{schema}".jobs SET error_class = $1, error_message = $2 WHERE id = $3',  # noqa: S608  # Why: the schema is fixture-validated; every caller value is bound.
             "RuntimeError",
-            f"{note} failed with password=hunter2",
+            f"{note} failed with password=hunter2 [custom]",
             step_id,
         )
 
-    router = create_router(runs_pool, schema=schema)
+    router = create_router(runs_pool, schema=schema, workflow_app=app)
     async with _client(router) as client:
         response = await client.get(f"/runs/{run_a}/diff/{run_b}/steps/boom")
 
     assert response.status_code == 200, response.text
     assert response.headers["cache-control"] == "no-store"
     assert "hunter2" not in response.text
-    error_ops = [op for op in response.json()["ops"] if op["path"] == "$.error_message"]
+    body = response.json()
+    assert body["a"]["error_message"].count("[custom]") == 1
+    assert body["b"]["error_message"].count("[custom]") == 1
+    error_ops = [op for op in body["ops"] if op["path"] == "$.error_message"]
     assert len(error_ops) == 1
     assert "***" in error_ops[0]["a_value"]
     assert "***" in error_ops[0]["b_value"]
+    assert error_ops[0]["a_value"].count("[custom]") == 1
+    assert error_ops[0]["b_value"].count("[custom]") == 1
 
 
 async def test_diff_step_withholds_denied_cache_provenance(

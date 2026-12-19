@@ -227,11 +227,12 @@ const PANEL_PAYLOADS = {
                 iteration: 0,
             },
         ],
+        can_fork: true,
         decisions_possibly_pruned: false,
         decisions_truncated: true,
         decisions_next_cursor: "2026-09-27T12:00:00+00:00|1",
         io: io({
-            result: { text: HOSTILE_SCRIPT, truncated: false, walk_note: WALK_NOTE },
+            result: { text: JSON.stringify(HOSTILE_SCRIPT), truncated: false, walk_note: WALK_NOTE },
         }),
         children: [
             { map_index: 0, status: "succeeded", attempt: 1, max_attempts: 1, error_class: null },
@@ -296,7 +297,7 @@ function panelPayloadFor(url) {
     }
     const mapMatch = url.match(/[?&]map_index=(\d+)/);
     if (mapMatch) {
-        return Object.assign({}, payload, { map_index: Number(mapMatch[1]) });
+        return Object.assign({}, payload, { map_index: Number(mapMatch[1]), can_fork: false });
     }
     return payload;
 }
@@ -475,6 +476,7 @@ async function pageScenario() {
 
         let resolveCount = 0;
         let abandonCount = 0;
+        let forkCount = 0;
         const fetchStub = (url, options) => {
             const request = {
                 url: String(url),
@@ -485,6 +487,8 @@ async function pageScenario() {
             }
             page.requests.push(request);
             let body;
+            let responseOk = true;
+            let responseStatus = 200;
             if (request.url.endsWith("/resolve")) {
                 body =
                     resolveCount === 0
@@ -501,10 +505,28 @@ async function pageScenario() {
                           ? { status: "no-op", reason: "already abandoned by an earlier submit" }
                           : { status: "refused", reason: "the hold expired before this abandon" };
                 abandonCount += 1;
+            } else if (request.url.endsWith("/fork")) {
+                if (forkCount === 0) {
+                    body = {
+                        status: "forked",
+                        run_id: "run-forked-1",
+                        url: basePath + "/workflows/run-forked-1",
+                    };
+                } else {
+                    body = { detail: "override is not valid JSON" };
+                    responseOk = false;
+                    responseStatus = 400;
+                }
+                forkCount += 1;
             } else {
                 body = panelPayloadFor(request.url);
             }
-            const response = { ok: true, status: 200, json: () => Promise.resolve(body) };
+            const response = {
+                ok: responseOk,
+                status: responseStatus,
+                json: () => Promise.resolve(body),
+                text: () => Promise.resolve(JSON.stringify(body)),
+            };
             if (page.deferPanels && request.url.includes("/nodes/")) {
                 return new Promise((resolve) => {
                     page.deferredPanels.push({ url: request.url, resolve: () => resolve(response) });
@@ -662,6 +684,7 @@ async function pageScenario() {
             urls: requestsSince(page, before),
         };
         facts.panel = { failed: panelFacts(page) };
+        const failedHasForkForm = !!page.panelBody.querySelector('[data-wf-form="fork-node"]');
 
         before = page.requests.length;
         const space = fireKey(graphNodeFor("done"), " ");
@@ -846,6 +869,51 @@ async function pageScenario() {
             afterLatest: latestPanelKey,
             afterStale: page.panelKey.textContent,
         };
+
+        // ── the manual override + fork affordance on a succeeded node ───
+        const forkForm = mustQuery(page.panelBody, '[data-wf-form="fork-node"]');
+        const overrideArea = mustQuery(forkForm, 'textarea[name="override"]');
+        const reasonInput = mustQuery(forkForm, 'input[name="reason"]');
+        const forkLabels = Array.from(forkForm.querySelectorAll("label")).map(function (label) {
+            return { htmlFor: label.htmlFor, text: label.textContent };
+        });
+        const describedBy = overrideArea.getAttribute("aria-describedby");
+        const forkErrorRegion = describedBy ? doc.getElementById(describedBy) : null;
+        const forkFeedback = mustQuery(forkForm, '[data-panel-fork-feedback]');
+        const forkFacts = {
+            failedHasForm: failedHasForkForm,
+            action: forkForm.getAttribute("action"),
+            method: forkForm.method,
+            csrf: fieldValue(forkForm, "csrf_token"),
+            overrideValue: overrideArea.value,
+            labels: forkLabels,
+            describedById: describedBy,
+            errorRole: forkErrorRegion ? forkErrorRegion.getAttribute("role") : null,
+            feedbackRole: forkFeedback.getAttribute("role"),
+            feedbackLive: forkFeedback.getAttribute("aria-live"),
+        };
+        overrideArea.value = '{"note":"override"}';
+        reasonInput.value = "operator override";
+        let beforeFork = page.requests.length;
+        dispatchSubmit(domWindow, forkForm);
+        await settleAll();
+        const forkRequest = page.requests[beforeFork];
+        const resultLink = mustQuery(forkForm, '[data-panel-fork-result-link]');
+        forkFacts.requestUrl = forkRequest.url;
+        forkFacts.requestMethod = forkRequest.method;
+        forkFacts.requestFields = forkRequest.fields;
+        forkFacts.successText = mustQuery(forkForm, '[data-panel-fork-feedback]').textContent;
+        forkFacts.resultHref = resultLink.getAttribute("href");
+        forkFacts.resultLinkText = resultLink.textContent;
+        forkFacts.errorHiddenAfterSuccess = forkErrorRegion.classList.contains("hidden");
+        overrideArea.value = "{not json";
+        dispatchSubmit(domWindow, forkForm);
+        await settleAll();
+        forkFacts.refusedErrorText = forkErrorRegion.textContent;
+        forkFacts.refusedErrorHidden = forkErrorRegion.classList.contains("hidden");
+        forkFacts.refusedErrorRole = forkErrorRegion.getAttribute("role");
+        forkFacts.refusedStatusText = forkFeedback.textContent;
+        facts.fork = forkFacts;
 
         // ── one confirm per rerun on the template's own rerun form ──────
         facts.pageFormConfirm = confirmGuard(page, page.rerunForm);

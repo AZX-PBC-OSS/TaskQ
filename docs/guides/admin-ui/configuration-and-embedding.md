@@ -25,6 +25,11 @@ The checks run before CSRF, so a deployment that never opted in answers `403`
 naming the setting rather than a token error. Buttons are not rendered when the
 deployment cannot serve them.
 
+The workflow run page's manual JSON override and Fork action requires both
+`TASKQ_ADMIN_ACTIONS_ENABLED` and a mounted `workflow_app`. With actions
+disabled the route answers `403`; with actions enabled but no `workflow_app` it
+answers `501`, and the node panel hides the control in either case.
+
 The standalone `taskq ui serve` command builds one `PostgresBackend` over its
 admin pool when actions are enabled, so all backend-mediated routes work there.
 An embedded mount gets them when you pass `backend=` or `client=`. A mount with
@@ -190,7 +195,7 @@ The parameters that matter most:
 | `session_verifier` | `None` | async re-check for long-lived SSE streams |
 | `stream_pool` | `None` | dedicated pool for `LISTEN` connections |
 | `enable_workflows` | settings value | workflow surface switch |
-| `workflow_app` | `None` | mounted `WorkflowApp` for typed resolve and deliver actions |
+| `workflow_app` | `None` | mounted `WorkflowApp` for typed resolve and deliver actions, the audited step-override fork action, and workflow `redact=` hooks |
 | `settings` | `None` | loaded `TaskQSettings` or a field mapping |
 | `include_in_schema` | `False` | whether admin routes appear in `/openapi.json` |
 | `redirect_bare_prefix` | `False` | redirect `{base_path}` to `{base_path}/` for SPA catch-alls |

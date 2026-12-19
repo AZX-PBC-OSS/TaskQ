@@ -896,6 +896,7 @@ def register_actions(router: APIRouter) -> None:
         schema: str = Depends(get_schema),
         map_index: int | None = None,
         wf_app: Any = Depends(get_workflow_app),
+        settings: TaskQSettings = Depends(get_settings),
         decisions_cursor: str | None = None,
         decisions_only: bool = False,
     ) -> dict[str, Any]:
@@ -1067,6 +1068,15 @@ def register_actions(router: APIRouter) -> None:
             ),
             "parent": dict(parent) | {"id": str(parent["id"])} if parent else None,
             "cache_hit": io.wf_cache_hit,
+            # The manual override + fork affordance belongs to whole succeeded
+            # steps only, and only when actions and workflow definitions are
+            # both mounted (the same gate the POST route enforces).
+            "can_fork": bool(
+                settings.admin_actions_enabled
+                and wf_app is not None
+                and io.status == "succeeded"
+                and io.map_index is None
+            ),
             "blocking_reason": io.blocking_reason,
             "wf_route": io.wf_route,
             "wf_skip": io.wf_skip,

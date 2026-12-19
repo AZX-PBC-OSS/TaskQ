@@ -1,0 +1,160 @@
+{% extends "_base.html" %}
+{% set active_page = "workflow_detail" %}
+{% set selected_diff = selected_diff | default(none) %}
+
+{% block title %}Run diff {{ run_a[:8] }} vs {{ run_b[:8] }} - TaskQ Admin{% endblock %}
+
+{% macro diff_badge(value, attr_name) %}
+<span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300" {{ attr_name }}="{{ value }}">{{ value }}</span>
+{% endmacro %}
+
+{% macro side_view(label, side, side_key) %}
+<div class="border border-slate-200 dark:border-slate-800 rounded p-3 text-sm" data-wf-diff-side="{{ side_key }}">
+    <h4 class="text-sm font-semibold mb-1">{{ label }}</h4>
+    {% if not side.present %}
+    <p class="text-slate-500 dark:text-slate-400">The step is absent from this run.</p>
+    {% else %}
+    <div>status: <span class="font-mono text-xs">{{ side.status }}</span></div>
+    {% if side.error_class %}<div class="text-red-600 dark:text-red-400">error: {{ side.error_class }}{% if side.error_message %}: {{ side.error_message }}{% endif %}</div>{% endif %}
+    {% if side.blocking_reason %}<div class="text-xs text-slate-600 dark:text-slate-300">blocking_reason: {{ side.blocking_reason }}</div>{% endif %}
+    {% if side.result_text %}
+    <div class="mt-2 text-xs font-medium text-slate-500 dark:text-slate-400">result (redacted)</div>
+    <pre class="text-xs bg-slate-50 dark:bg-slate-800 p-2 rounded overflow-x-auto mt-1" tabindex="0">{{ side.result_text }}</pre>
+    {% endif %}
+    {% if side.input_text %}
+    <div class="mt-2 text-xs font-medium text-slate-500 dark:text-slate-400">input (redacted)</div>
+    <pre class="text-xs bg-slate-50 dark:bg-slate-800 p-2 rounded overflow-x-auto mt-1" tabindex="0">{{ side.input_text }}</pre>
+    {% endif %}
+    {% if side.capture_text %}
+    <div class="mt-2 text-xs font-medium text-slate-500 dark:text-slate-400">failure capture (redacted){% if side.capture_attempt is not none %} from attempt {{ side.capture_attempt }}{% endif %}</div>
+    <pre class="text-xs bg-slate-50 dark:bg-slate-800 p-2 rounded overflow-x-auto mt-1" tabindex="0">{{ side.capture_text }}</pre>
+    {% elif side.capture_pruned %}
+    <div class="mt-2 text-xs text-slate-500 dark:text-slate-400">failure capture pruned by retention</div>
+    {% elif side.capture_suppressed %}
+    <div class="mt-2 text-xs text-slate-500 dark:text-slate-400">failure capture suppressed by workflow policy</div>
+    {% endif %}
+    {% endif %}
+</div>
+{% endmacro %}
+
+{% block content %}
+<h2 class="text-xl font-semibold tracking-tight mb-4">Run diff</h2>
+
+<div class="bg-white dark:bg-slate-900 shadow rounded-lg p-4 mb-6" data-wf="diff-runs">
+    <div class="flex flex-wrap items-center gap-4 text-sm">
+        <div>Run A: <a class="font-mono text-xs text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500" href="{{ base_path }}/workflows/{{ run_a }}" data-wf="diff-run-a">{{ run_a }}</a></div>
+        <div>Run B: <a class="font-mono text-xs text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500" href="{{ base_path }}/workflows/{{ run_b }}" data-wf="diff-run-b">{{ run_b }}</a></div>
+        <a class="text-xs text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500" href="{{ base_path }}/workflows/{{ run_b }}/diff/{{ run_a }}" data-wf="diff-swap">Swap direction</a>
+    </div>
+</div>
+
+<section aria-labelledby="diff-summary-heading" class="bg-white dark:bg-slate-900 shadow rounded-lg p-4 mb-6">
+    <h3 id="diff-summary-heading" class="text-sm font-semibold mb-2">Summary</h3>
+    <p class="text-sm text-slate-600 dark:text-slate-300" data-wf="diff-summary">{{ total_steps }} step(s) compared between the two runs.</p>
+    {% if total_steps %}
+    <dl class="grid grid-cols-1 md:grid-cols-2 gap-4 mt-3 text-sm">
+        <div>
+            <dt class="text-xs uppercase text-slate-500 dark:text-slate-400">Structural status</dt>
+            <dd class="mt-1">
+                <ul class="flex flex-wrap gap-2">
+                    {% for item in structural_summary %}
+                    <li class="inline-flex items-center gap-1" data-wf-diff-structural-count="{{ item.status }}">{{ diff_badge(item.status, 'data-wf-diff-status') }} <span>{{ item.count }}</span></li>
+                    {% endfor %}
+                </ul>
+            </dd>
+        </div>
+        <div>
+            <dt class="text-xs uppercase text-slate-500 dark:text-slate-400">Value status</dt>
+            <dd class="mt-1">
+                <ul class="flex flex-wrap gap-2">
+                    {% for item in value_summary %}
+                    <li class="inline-flex items-center gap-1" data-wf-diff-value-count="{{ item.status }}">{{ diff_badge(item.status, 'data-wf-diff-status') }} <span>{{ item.count }}</span></li>
+                    {% endfor %}
+                </ul>
+            </dd>
+        </div>
+    </dl>
+    {% endif %}
+</section>
+
+<section aria-labelledby="diff-steps-heading" class="bg-white dark:bg-slate-900 shadow rounded-lg p-4 mb-6">
+    <h3 id="diff-steps-heading" class="text-sm font-semibold mb-2">Steps</h3>
+    {% if not steps %}
+    <p class="text-sm text-slate-500 dark:text-slate-400" data-wf="diff-empty">No step rows to compare between these runs.</p>
+    {% else %}
+    <div class="overflow-x-auto" role="region" aria-label="Run diff steps" tabindex="0">
+        <table class="min-w-full text-sm" data-wf="run-diff-table">
+            <thead>
+                <tr class="text-xs uppercase text-slate-500 dark:text-slate-400">
+                    <th scope="col" class="text-left py-1 pr-4">Step</th>
+                    <th scope="col" class="text-left py-1 pr-4">Structural</th>
+                    <th scope="col" class="text-left py-1 pr-4">Value</th>
+                    <th scope="col" class="text-left py-1 pr-4">Run A status</th>
+                    <th scope="col" class="text-left py-1 pr-4">Run B status</th>
+                    <th scope="col" class="text-left py-1 pr-4">Inspect</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for step in steps %}
+                <tr class="border-t border-slate-100 dark:border-slate-800" data-wf-diff-step="{{ step.step_key }}"{% if step.map_index is not none %} data-wf-diff-map-index="{{ step.map_index }}"{% endif %}>
+                    <td class="py-1.5 pr-4 font-mono text-xs">{{ step.step_key }}{% if step.map_index is not none %} <span class="text-slate-500 dark:text-slate-400">#{{ step.map_index }}</span>{% endif %}</td>
+                    <td class="py-1.5 pr-4">{{ diff_badge(step.structural_status, 'data-wf-diff-structural') }}</td>
+                    <td class="py-1.5 pr-4">{{ diff_badge(step.value_status, 'data-wf-diff-value') }}</td>
+                    <td class="py-1.5 pr-4 text-xs">{{ step.a_status or 'absent' }}</td>
+                    <td class="py-1.5 pr-4 text-xs">{{ step.b_status or 'absent' }}</td>
+                    <td class="py-1.5 pr-4">
+                        <a class="text-xs text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500" href="{{ step.inspect_href }}" data-wf="diff-inspect-link">Inspect<span class="sr-only"> {{ step.step_key }}{% if step.map_index is not none %} #{{ step.map_index }}{% endif %}</span></a>
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% if diff_steps_truncated %}
+    <p class="mt-2 text-xs text-slate-500 dark:text-slate-400" data-wf="diff-steps-truncated">Showing the first {{ steps | length }} of {{ total_steps }} steps. The summary covers every compared step.</p>
+    {% endif %}
+    {% endif %}
+</section>
+
+{% if selected_diff %}
+<section aria-labelledby="step-diff-heading" class="bg-white dark:bg-slate-900 shadow rounded-lg p-4 mb-6" data-wf="step-diff">
+    <div class="flex flex-wrap items-center justify-between gap-2 mb-2">
+        <h3 id="step-diff-heading" class="text-sm font-semibold">Step diff: <span class="font-mono">{{ selected_diff.step_key }}{% if selected_diff.map_index is not none %} #{{ selected_diff.map_index }}{% endif %}</span></h3>
+        <a class="text-xs text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500" href="{{ base_path }}/workflows/{{ run_a }}/diff/{{ run_b }}" data-wf="step-diff-clear">Clear step selection</a>
+    </div>
+    {% if selected_diff.truncated %}
+    <div class="mb-2 rounded border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 p-2 text-xs text-amber-700 dark:text-amber-300" role="status" data-wf="step-diff-truncated">The structural diff stopped at the operation limit; more changes exist.</div>
+    {% endif %}
+    <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
+        {{ side_view('Run A', selected_diff.a, 'a') }}
+        {{ side_view('Run B', selected_diff.b, 'b') }}
+    </div>
+    {% if selected_diff.ops %}
+    <div class="overflow-x-auto" role="region" aria-label="Step diff operations" tabindex="0">
+        <table class="min-w-full text-sm" data-wf="step-diff-ops">
+            <thead>
+                <tr class="text-xs uppercase text-slate-500 dark:text-slate-400">
+                    <th scope="col" class="text-left py-1 pr-4">Path</th>
+                    <th scope="col" class="text-left py-1 pr-4">Change</th>
+                    <th scope="col" class="text-left py-1 pr-4">Run A</th>
+                    <th scope="col" class="text-left py-1 pr-4">Run B</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for op in selected_diff.ops %}
+                <tr class="border-t border-slate-100 dark:border-slate-800" data-wf-diff-op-kind="{{ op.kind }}">
+                    <td class="py-1.5 pr-4 font-mono text-xs align-top"><code>{{ op.path }}</code></td>
+                    <td class="py-1.5 pr-4 align-top">{{ diff_badge(op.kind, 'data-wf-diff-op-badge') }}</td>
+                    <td class="py-1.5 pr-4 align-top"><pre class="text-xs bg-slate-50 dark:bg-slate-800 p-2 rounded overflow-x-auto whitespace-pre-wrap">{{ op.a_text }}</pre></td>
+                    <td class="py-1.5 pr-4 align-top"><pre class="text-xs bg-slate-50 dark:bg-slate-800 p-2 rounded overflow-x-auto whitespace-pre-wrap">{{ op.b_text }}</pre></td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <p class="text-sm text-slate-500 dark:text-slate-400" data-wf="step-diff-empty">No structural path differences in the inspected fields.</p>
+    {% endif %}
+</section>
+{% endif %}
+{% endblock %}

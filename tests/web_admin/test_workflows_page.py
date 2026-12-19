@@ -947,7 +947,7 @@ def test_the_run_page_script_handles_its_interactions_and_renders_hostile_state_
     assert "status: failed" in failed_panel["text"], failed_panel
     assert f"error: EvilError — {facts['hostile']['markup']}" in failed_panel["text"], failed_panel
     succeeded_panel = facts["panel"]["succeeded"]
-    assert facts["hostile"]["script"] in succeeded_panel["bodies"], succeeded_panel
+    assert json.dumps(facts["hostile"]["script"]) in succeeded_panel["bodies"], succeeded_panel
     # Every innerHTML assignment the script made was the mermaid renderer's own
     # SVG or a deliberate clear: no hostile byte ever rode markup.
     allowed = {"", facts["mermaidMarkup"]}

@@ -143,7 +143,7 @@ Methods:
 
 | Method | Returns |
 |---|---|
-| `list_runs(*, workflow=None, status=None, cursor=None, limit=50)` | `Page[RunSummary]` in creation order, newest first (`status=` matches `root_status`). |
+| `list_runs(*, workflow=None, status=None, forked_from_run_id=None, cursor=None, limit=50)` | `Page[RunSummary]` in creation order, newest first (`status=` matches `root_status`; `forked_from_run_id=` filters child forks and combines with `workflow`). |
 | `get_run(run_id)` | `RunReview | None` with root and derived status, timestamps, bounded family links, step counts, and bounded hold summaries (active `held` rows precede historical holds). |
 | `run_exists(run_id)` | Whether the id names a workflow root. |
 | `list_steps(run_id, *, cursor=None, limit=200)` | `Page[StepSummary]` with status, timing, attempts, error class, blocking reason, routing/skip/exit/loop metadata, cache hit, result hash, and result size. |

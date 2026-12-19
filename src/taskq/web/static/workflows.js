@@ -329,6 +329,7 @@
   var panelJobLink = panel ? panel.querySelector('[data-panel="job-link"]') : null;
   var panelRequestSeq = 0;
   var lastPanelTrigger = null;
+  var forkFormSeq = 0;
 
   function announcePanelStatus(text) {
     if (panelStatus) panelStatus.textContent = text;
@@ -480,6 +481,7 @@
     }
     renderUpstream(data.upstream, data.upstream_total);
     renderDecisions(data, requestSeq);
+    renderForkForm(data);
     announcePanelStatus("Loaded node " + label + " (" + data.status + ").");
     if (panelHeading && panelHeading.focus) panelHeading.focus();
   }
@@ -678,6 +680,159 @@
     });
 
     syncFooter(truncated, currentCursor);
+  }
+
+  // -- the manual override + fork affordance (succeeded whole steps only,
+  // when actions and mounted definitions are configured) ----------------
+  function renderForkForm(data) {
+    if (!data.can_fork || !tableHasCsrf()) return;
+    var runId = boot.state ? boot.state.run_id : boot.runId;
+    var seq = ++forkFormSeq;
+    var overrideId = "wf-fork-override-" + seq;
+    var reasonId = "wf-fork-reason-" + seq;
+    var errorId = "wf-fork-error-" + seq;
+    var table = document.querySelector('[data-wf="node-table"]');
+    var token = table ? table.getAttribute("data-csrf") || "" : "";
+
+    var section = document.createElement("div");
+    section.className = "mt-2 border-t border-slate-100 dark:border-slate-800 pt-2";
+    section.setAttribute("data-panel-fork", "1");
+
+    var heading = document.createElement("div");
+    heading.className = "font-semibold";
+    heading.textContent = "Manual override and fork";
+    section.appendChild(heading);
+
+    var form = document.createElement("form");
+    form.method = "post";
+    form.action =
+      BASE + "/api/runs/" + runId + "/nodes/" + encodeURIComponent(data.key) + "/fork";
+    form.setAttribute("data-wf-form", "fork-node");
+    form.className = "mt-1 space-y-2";
+
+    var overrideLabel = document.createElement("label");
+    overrideLabel.className = "block text-xs font-medium";
+    overrideLabel.htmlFor = overrideId;
+    overrideLabel.textContent = "Override result (JSON)";
+    form.appendChild(overrideLabel);
+
+    var textarea = document.createElement("textarea");
+    textarea.id = overrideId;
+    textarea.name = "override";
+    textarea.rows = 4;
+    textarea.required = true;
+    textarea.className = "font-mono text-xs w-full border rounded p-2 dark:bg-slate-800";
+    textarea.setAttribute("aria-describedby", errorId);
+    var result = data.io && data.io.result;
+    if (result && !result.truncated && typeof result.text === "string" && result.text) {
+      // A truncated display is never pre-filled as if it were valid JSON.
+      textarea.value = result.text;
+    }
+    form.appendChild(textarea);
+
+    var reasonLabel = document.createElement("label");
+    reasonLabel.className = "block text-xs font-medium";
+    reasonLabel.htmlFor = reasonId;
+    reasonLabel.textContent = "Reason for fork";
+    form.appendChild(reasonLabel);
+
+    var reasonInput = document.createElement("input");
+    reasonInput.id = reasonId;
+    reasonInput.type = "text";
+    reasonInput.name = "reason";
+    reasonInput.className = "w-full text-xs border rounded p-2 dark:bg-slate-800";
+    form.appendChild(reasonInput);
+
+    var csrfInput = document.createElement("input");
+    csrfInput.type = "hidden";
+    csrfInput.name = "csrf_token";
+    csrfInput.value = token;
+    form.appendChild(csrfInput);
+
+    var button = document.createElement("button");
+    button.type = "submit";
+    button.className = "px-3 py-1.5 rounded bg-blue-600 text-white text-xs hover:bg-blue-700 disabled:opacity-60";
+    button.textContent = "Fork run";
+    form.appendChild(button);
+
+    var statusNote = document.createElement("div");
+    statusNote.className = "text-xs text-slate-600 dark:text-slate-300";
+    statusNote.setAttribute("role", "status");
+    statusNote.setAttribute("aria-live", "polite");
+    statusNote.setAttribute("data-panel-fork-feedback", "1");
+    form.appendChild(statusNote);
+
+    var errorNote = document.createElement("div");
+    errorNote.id = errorId;
+    errorNote.className = "hidden text-xs text-red-600 dark:text-red-400";
+    errorNote.setAttribute("role", "alert");
+    errorNote.setAttribute("data-panel-fork-error", "1");
+    form.appendChild(errorNote);
+
+    form.addEventListener("submit", function (ev) {
+      ev.preventDefault();
+      errorNote.classList.add("hidden");
+      errorNote.textContent = "";
+      statusNote.textContent = "Forking…";
+      button.disabled = true;
+      var fd = new FormData();
+      fd.set("override", textarea.value);
+      fd.set("reason", reasonInput.value);
+      fd.set("csrf_token", csrfInput.value);
+      fetch(form.getAttribute("action"), { method: "POST", body: fd })
+        .then(function (r) {
+          return r.text().then(function (text) {
+            var body = null;
+            try {
+              body = text ? JSON.parse(text) : null;
+            } catch {
+              body = null;
+            }
+            return { ok: r.ok, status: r.status, body: body };
+          });
+        })
+        .then(function (res) {
+          button.disabled = false;
+          var body = res.body || {};
+          if (!res.ok || body.status !== "forked") {
+            var detail =
+              typeof body.detail === "string"
+                ? body.detail
+                : typeof body.reason === "string"
+                  ? body.reason
+                  : "HTTP " + res.status;
+            statusNote.textContent = "";
+            errorNote.textContent = "Fork refused: " + detail;
+            errorNote.classList.remove("hidden");
+            announcePanelStatus("Fork refused.");
+            if (button.focus) button.focus();
+            return;
+          }
+          var targetUrl =
+            typeof body.url === "string" && body.url
+              ? body.url
+              : BASE + "/workflows/" + body.run_id;
+          statusNote.textContent = "Forked run " + body.run_id + ": ";
+          var link = document.createElement("a");
+          link.href = targetUrl;
+          link.className =
+            "text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500";
+          link.setAttribute("data-panel-fork-result-link", "1");
+          link.textContent = "open forked run";
+          statusNote.appendChild(link);
+          announcePanelStatus("Forked run created.");
+        })
+        .catch(function (err) {
+          button.disabled = false;
+          statusNote.textContent = "";
+          errorNote.textContent = "The fork failed: " + err.message;
+          errorNote.classList.remove("hidden");
+          announcePanelStatus("Fork failed.");
+        });
+    });
+
+    section.appendChild(form);
+    panelBody.appendChild(section);
   }
 
   function showPanelError(text) {

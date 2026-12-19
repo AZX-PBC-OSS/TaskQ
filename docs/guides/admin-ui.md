@@ -322,6 +322,37 @@ gated by `TASKQ_ADMIN_UI_ALLOW_RATE_LIMIT_RESET`, not by
 shows one batch and its members. Workflow pages under `/workflows` show runs
 and node states; with the workflow surface disabled they answer `404`.
 
+`GET /admin/workflows/{run_id}` renders the run graph, node table, step trace,
+holds, audit trail, and node detail panel. When a run was created by a fork,
+the page shows a fork provenance banner naming the source run and linking to
+both the source run and the diff view for the source run against this run. A
+source run's page lists up to 50 child forks with links to each fork and to the
+same source-to-fork diff view, with a notice when more exist. Provenance comes
+from the root row's `metadata.wf_fork`; child forks come from
+`RunReviewer.list_forks`.
+
+When `TASKQ_ADMIN_ACTIONS_ENABLED` is true and a `workflow_app` is mounted, the
+node detail panel on a succeeded whole step offers a manual JSON override and
+Fork action. Submitting it with a valid CSRF token posts to
+`POST /admin/api/runs/{run_id}/nodes/{node_key}/fork`, creates a forked run
+through `RunReviewer.fork_run`, returns a link to the new run page, and records
+an `admin_audit` row with the authenticated principal and reason. Invalid JSON,
+Pydantic override validation failures, unsupported targets, non-terminal source
+runs, and other typed fork refusals return structured refusal feedback and
+record an audited refusal row rather than a 500. Without actions enabled the
+route answers `403`; without `workflow_app` it answers `501`, and the panel
+does not advertise the control.
+
+`GET /admin/workflows/{run_a}/diff/{run_b}` renders the two-axis step diff from
+`RunReviewer.diff_runs` with a summary of structural and value statuses and a
+per-step table capped at 200 rows with a truncation notice; the summary covers
+every compared step. The default read never selects `payload` or `result`
+columns. Each displayed row links to an on-demand inspection of that step
+(`?step=<step_key>`, plus `&map_index=<n>` for map children), which renders the
+redacted, walk-budgeted `RunReviewer.diff_step` views and bounded structural
+path operations. Links and query parameters honor `base_path`, and the page
+uses the same strict-CSP markup as the rest of the admin.
+
 ### Dead letters
 
 `GET /admin/dead-letters` lists open episodes, newest first, with age, reason,
@@ -375,10 +406,13 @@ then write the audit row; a failure there is logged as
 `taskq.admin.audit.record_failed`. Alert on a non-zero rate: a wedged
 pool or a missing migration can degrade the trail indefinitely.
 
-No audit row is written for refusals or no-ops. The table has no foreign key to
-jobs on purpose, so pruning a job cannot erase the record of who acted on it.
-Nothing prunes `admin_audit`; archive or truncate it yourself if compliance
-requires a bound.
+Operator-action refusals on the workflow action doors (typed HITL, node
+retry, run rerun, and the manual override fork) write their own audit row with
+`refused` and the refusal reason; ordinary idempotent no-ops such as an
+already-terminal cancel write no row. The table has no foreign key to jobs on
+purpose, so pruning a job cannot erase the record of who acted on it. Nothing
+prunes `admin_audit`; archive or truncate it yourself if compliance requires a
+bound.
 
 To check that the table exists, look for the `01.00.19_03:pre` ledger row, not
 `01.00.19_01:pre`.

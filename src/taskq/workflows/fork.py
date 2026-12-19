@@ -674,7 +674,16 @@ def _validate_override_values(
         if result_type is not object and result_type is not Any:
             try:
                 validated = cast("object", type_adapter_for(result_type).validate_python(value))
-            except (ValidationError, ValueError, TypeError) as exc:
+            except ValidationError as exc:
+                # Validator messages, context, and union locations can echo the
+                # rejected value. Keep only Pydantic's machine-readable error kind.
+                details = [error["type"] for error in exc.errors(include_input=False)]
+                raise ForkOverrideValidationError(
+                    f"override value for step {key!r} does not satisfy its declared "
+                    f"return type {result_type!r}: {details}",
+                    step_key=key,
+                ) from exc
+            except (ValueError, TypeError) as exc:
                 raise ForkOverrideValidationError(
                     f"override value for step {key!r} does not satisfy its declared "
                     f"return type {result_type!r}: {exc}",

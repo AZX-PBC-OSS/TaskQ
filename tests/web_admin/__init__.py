@@ -400,6 +400,11 @@ RENDER_ONLY_SCRIPTS: dict[str, object] = {
     "WHERE j.parent_id = $1": [],
     "WITH step_events AS (": [],
     "AND kind = $2": [],
+    # the workflow run page's child forks and the run diff page's zero-toast
+    # step/edge reads (empty pages for the render tier).
+    "j.metadata @> $1::jsonb": [],
+    "j.metadata->'wf_fork_seed' AS wf_fork_seed": [],
+    "WHERE e.flow_id = ANY($1::uuid[])": [],
     "AS pruned_through_id": StubRecord(
         pruned_through_id=0,
         pruned_updated_at=None,
