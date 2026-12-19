@@ -77,7 +77,7 @@ class _FetchConn:
         self.transactions: list[StubTransaction] = []
 
     def transaction(
-        self, *, readonly: bool = False, isolation: str | None = None
+        self, *, readonly: bool = False, isolation: str | None = None, **_kwargs: object
     ) -> StubTransaction:
         transaction = StubTransaction(readonly=readonly, isolation=isolation)
         self.transactions.append(transaction)

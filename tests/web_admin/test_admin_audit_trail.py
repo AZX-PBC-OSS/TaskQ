@@ -706,6 +706,7 @@ async def test_job_detail_without_audit_table_renders_empty_section(
             resp = await client.get(f"/jobs/{jid}")
             assert resp.status_code == 200
             assert "No admin actions recorded." in resp.text
+            assert "No decisions recorded." in resp.text
     finally:
         drop_conn = await asyncpg.connect(pg_dsn)
         try:

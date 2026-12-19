@@ -795,5 +795,7 @@ async def test_admin_panel_reads_a_real_high_identity_child(
         str(run_id),
         f"child-{child}",
     )
-    body = await endpoint(run_id, "review", wf_pool, wf_schema, 40000)
+    body = await endpoint(
+        run_id, "review", pool=wf_pool, schema=wf_schema, map_index=40000, wf_app=None
+    )
     assert body["map_index"] == 40000, body

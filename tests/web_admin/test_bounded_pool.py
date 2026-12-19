@@ -69,7 +69,7 @@ from taskq.backend.postgres import PostgresBackend, PostgresMutationView
 from taskq.constants import DEFAULT_ADMIN_ACQUIRE_TIMEOUT
 from taskq.settings import TaskQSettings
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
-from taskq.web._pool import BoundedPool
+from taskq.web._pool import BoundedPool, pool_acquire_timeout
 from taskq.web.admin import create_router, setup_admin_state
 from taskq.web.admin._bounded_read import bounded_read_context, bounded_reads
 from taskq.web.admin._bulk_cancel import bulk_cancel_review_digest
@@ -194,6 +194,15 @@ async def test_an_explicit_checkout_bound_leaves_the_handlers_own_timeout_alone(
             raise TimeoutError("the driver gave up")
 
     assert pool.timeouts == [0.25]
+
+
+def test_pool_acquire_timeout_handles_bounded_and_raw_pools() -> None:
+    """pool_acquire_timeout extracts the configured timeout from BoundedPool
+    and returns None when handed a raw pool without the attribute."""
+    raw = _Pool(hang=False)
+    bounded = BoundedPool(raw, acquire_timeout=3.5, role="test")  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool.
+    assert pool_acquire_timeout(bounded) == 3.5
+    assert pool_acquire_timeout(raw) is None
 
 
 # ── The per-statement bounded read ───────────────────────────────────────

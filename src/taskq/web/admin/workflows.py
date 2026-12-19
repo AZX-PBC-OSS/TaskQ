@@ -36,7 +36,7 @@ from taskq._json import dumps_str as _json_dumps_str
 from taskq._json import loads as _json_loads
 from taskq._query import InvalidQueryError
 from taskq._text import truncate_with_dropped_count
-from taskq.web._pool import BoundedPool
+from taskq.web._pool import BoundedPool, pool_acquire_timeout
 from taskq.web.admin._constants import reject_unknown_query_params
 from taskq.web.admin._factory import (
     AdminRouter,
@@ -401,7 +401,7 @@ def register(router: AdminRouter) -> None:
             pool,
             schema,
             workflow_app=wf_app,
-            acquire_timeout=pool.acquire_timeout,
+            acquire_timeout=pool_acquire_timeout(pool),
         )
         try:
             trace_page = await reviewer.get_trace(

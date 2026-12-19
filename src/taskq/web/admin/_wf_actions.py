@@ -66,7 +66,7 @@ from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.constants import BIGINT_MAX, SMALLINT_MAX
 from taskq.obs import record_sse_connection_closed
 from taskq.settings import TaskQSettings
-from taskq.web._pool import BoundedPool
+from taskq.web._pool import BoundedPool, pool_acquire_timeout
 from taskq.web._sse_limit import (
     ADMIN_SSE_BUDGET_KEY,
     ADMIN_SSE_RETRY_AFTER,
@@ -894,8 +894,8 @@ def register_actions(router: APIRouter) -> None:
         node_key: str,
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
-        wf_app: Any = Depends(get_workflow_app),
         map_index: int | None = None,
+        wf_app: Any = Depends(get_workflow_app),
         decisions_cursor: str | None = None,
         decisions_only: bool = False,
     ) -> dict[str, Any]:
@@ -952,7 +952,7 @@ def register_actions(router: APIRouter) -> None:
             pool,
             schema,
             workflow_app=wf_app,
-            acquire_timeout=pool.acquire_timeout,
+            acquire_timeout=pool_acquire_timeout(pool),
         )
         if decisions_only:
             narrow_target: str | tuple[str, int] = (
@@ -1513,7 +1513,7 @@ def register_actions(router: APIRouter) -> None:
             flow_id=JobId(run_id),
             reason=reason,
             principal=principal,
-            acquire_timeout=pool.acquire_timeout,
+            acquire_timeout=pool_acquire_timeout(pool),
         )
         if stopped == 0:
             # Idempotent: an already-terminal run cancels nothing — the
@@ -1592,7 +1592,7 @@ def register_actions(router: APIRouter) -> None:
                 node_key=node_key,
                 reason=reason,
                 principal=principal,
-                acquire_timeout=pool.acquire_timeout,
+                acquire_timeout=pool_acquire_timeout(pool),
             )
         except WorkflowRunError as exc:
             await _audit_rerun_refusal(
@@ -1720,7 +1720,7 @@ def register_actions(router: APIRouter) -> None:
                     node_key=key,
                     reason=reason,
                     principal=principal,
-                    acquire_timeout=pool.acquire_timeout,
+                    acquire_timeout=pool_acquire_timeout(pool),
                 )
                 if rows:
                     keys_applied += 1

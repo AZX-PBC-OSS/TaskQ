@@ -40,7 +40,7 @@ from taskq.constants import ADMIN_SNOOZE_MAX_SECONDS, MIN_DEFERRAL_INTERVAL
 from taskq.exceptions import WorkflowCancellationRequiredError
 from taskq.obs import record_sse_connection_closed, record_sse_listen_degraded
 from taskq.settings import TaskQSettings
-from taskq.web._pool import BoundedPool
+from taskq.web._pool import BoundedPool, pool_acquire_timeout
 from taskq.web._sse_limit import (
     ADMIN_SSE_BUDGET_KEY,
     ADMIN_SSE_RETRY_AFTER,
@@ -1687,51 +1687,66 @@ def register(router: AdminRouter) -> None:
 
         from taskq.inspection import JobInspector
 
-        inspector = JobInspector(pool, schema, acquire_timeout=pool.acquire_timeout)
+        inspector = JobInspector(pool, schema, acquire_timeout=pool_acquire_timeout(pool))
         lineage_view: dict[str, object] | None = None
         if not is_archived:
-            tree = await inspector.get_job_tree(job_id)
-            if tree is not None:
-                nodes_by_id = {node.job_id: node for node in tree.nodes}
-                requested = next(
-                    (node for node in tree.nodes if str(node.job_id) == str(job_id)), None
-                )
-                parent_id: str | None = None
-                if requested is not None and requested.parent_id is not None:
-                    parent_id = str(requested.parent_id)
-                elif isinstance(job_dict.get("parent_id"), str):
-                    parent_id = job_dict["parent_id"]
-                parent_node = next(
-                    (node for node in tree.nodes if str(node.job_id) == parent_id), None
-                )
-                root_node = nodes_by_id.get(tree.root_job_id)
-                connector_ids = {str(connector_id) for connector_id, _ in tree.connector_links}
-                children_page = await inspector.list_children(job_id)
-                lineage_view = {
-                    "parent_id": parent_id,
-                    "parent": _lineage_node_view(parent_node) if parent_node is not None else None,
-                    "parent_is_workflow_connector": parent_id in connector_ids,
-                    "root_job_id": str(tree.root_job_id),
-                    "root": _lineage_node_view(root_node) if root_node is not None else None,
-                    "children": [_lineage_node_view(node) for node in children_page.items],
-                    "children_truncated": children_page.next_cursor is not None,
-                    "lineage_complete": tree.lineage_complete,
-                    "truncated": tree.truncated,
-                    "incomplete_reason": tree.incomplete_reason,
-                    "incomplete_reason_text": _lineage_incomplete_text(
-                        tree.incomplete_reason, tree.truncated
-                    ),
-                }
+            try:
+                tree = await inspector.get_job_tree(job_id)
+                if tree is not None:
+                    nodes_by_id = {node.job_id: node for node in tree.nodes}
+                    requested = next(
+                        (node for node in tree.nodes if str(node.job_id) == str(job_id)), None
+                    )
+                    parent_id: str | None = None
+                    if requested is not None and requested.parent_id is not None:
+                        parent_id = str(requested.parent_id)
+                    elif isinstance(job_dict.get("parent_id"), str):
+                        parent_id = job_dict["parent_id"]
+                    parent_node = next(
+                        (node for node in tree.nodes if str(node.job_id) == parent_id), None
+                    )
+                    root_node = nodes_by_id.get(tree.root_job_id)
+                    connector_ids = {str(connector_id) for connector_id, _ in tree.connector_links}
+                    children_page = await inspector.list_children(job_id)
+                    lineage_view = {
+                        "parent_id": parent_id,
+                        "parent": _lineage_node_view(parent_node)
+                        if parent_node is not None
+                        else None,
+                        "parent_is_workflow_connector": parent_id in connector_ids,
+                        "root_job_id": str(tree.root_job_id),
+                        "root": _lineage_node_view(root_node) if root_node is not None else None,
+                        "children": [_lineage_node_view(node) for node in children_page.items],
+                        "children_truncated": children_page.next_cursor is not None,
+                        "lineage_complete": tree.lineage_complete,
+                        "truncated": tree.truncated,
+                        "incomplete_reason": tree.incomplete_reason,
+                        "incomplete_reason_text": _lineage_incomplete_text(
+                            tree.incomplete_reason, tree.truncated
+                        ),
+                    }
+            except (
+                asyncpg.exceptions.UndefinedColumnError,
+                asyncpg.exceptions.UndefinedTableError,
+            ):
+                lineage_view = None
         active_decisions_cursor = decisions_cursor or None
         try:
             decisions_page = await inspector.list_decisions(job_id, cursor=active_decisions_cursor)
         except InvalidQueryError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        decisions_view = [_decision_view(decision) for decision in decisions_page.items]
-        decisions_possibly_pruned = decisions_page.decisions_possibly_pruned
-        decisions_next_cursor = decisions_page.next_cursor
-        decisions_truncated = decisions_next_cursor is not None
-        decisions_has_prev = active_decisions_cursor is not None
+        except (asyncpg.exceptions.UndefinedColumnError, asyncpg.exceptions.UndefinedTableError):
+            decisions_view: list[dict[str, object]] = []
+            decisions_possibly_pruned = False
+            decisions_next_cursor: str | None = None
+            decisions_truncated = False
+            decisions_has_prev = False
+        else:
+            decisions_view = [_decision_view(decision) for decision in decisions_page.items]
+            decisions_possibly_pruned = decisions_page.decisions_possibly_pruned
+            decisions_next_cursor = decisions_page.next_cursor
+            decisions_truncated = decisions_next_cursor is not None
+            decisions_has_prev = active_decisions_cursor is not None
 
         realtime_mode, mode_label = realtime_ctx
 

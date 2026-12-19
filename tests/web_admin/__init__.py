@@ -213,7 +213,7 @@ class StubConnection:
         )
 
     def transaction(
-        self, *, readonly: bool = False, isolation: str | None = None
+        self, *, readonly: bool = False, isolation: str | None = None, **_kwargs: object
     ) -> StubTransaction:
         # The admin mutation routes wrap their writes in
         # conn.transaction() (the audit row commits with the mutation) and the

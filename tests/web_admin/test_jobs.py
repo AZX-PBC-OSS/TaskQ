@@ -1552,10 +1552,14 @@ class _StatementRecordingPool:
                     return await self._inner.fetchval(sql, *args)
 
                 def transaction(
-                    self, *, readonly: bool = False, isolation: str | None = None
+                    self,
+                    *,
+                    readonly: bool = False,
+                    isolation: str | None = None,
+                    **kwargs: Any,
                 ) -> Any:
                     outer.transactions.append(readonly)
-                    return self._inner.transaction(readonly=readonly, isolation=isolation)
+                    return self._inner.transaction(readonly=readonly, isolation=isolation, **kwargs)
 
                 def __getattr__(self, name: str) -> Any:
                     return getattr(self._inner, name)
