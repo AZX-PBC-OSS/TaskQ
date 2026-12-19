@@ -865,6 +865,24 @@ _workflow_fork_duration = _module_histogram(
         "becoming visible, not just the successes."
     ),
     unit="s",
+    # Seconds-scaled buckets covering fast adoptions/refusals through the
+    # 15s statement ceiling and 30s default write deadline; without explicit
+    # boundaries the SDK defaults to 0..10000 ms buckets.
+    boundaries=(
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        15.0,
+        30.0,
+    ),
 )
 
 _workflow_fork_timeouts = _module_counter(
