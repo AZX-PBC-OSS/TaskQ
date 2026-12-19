@@ -214,7 +214,7 @@ The call accepts at least one of `overrides`, `from_steps`, or a replaced
 | `max_active_runs` | Per-call cap that may only tighten the workflow's declared active-run cap. |
 | `bypass_cache` | Defaults to `True`. Fresh downstream rows and spawned map/route children carry `metadata.wf_bypass_cache = true` and skip warm `wf_step_cache` entries; `False` allows cache hits. |
 | `principal` / `reason` | Optional operator attribution. A supplied principal writes one `admin_audit` row with action `workflow.fork`. |
-| `write_timeout` | Positive finite outer deadline in seconds for the fork write transaction (defaults to `FORK_WRITE_TIMEOUT_SECONDS`, 30 s), with a per-statement `statement_timeout` clamped below it (`FORK_STATEMENT_TIMEOUT_MS`, 15 s). Exceeding either rolls the transaction back and raises `ForkTimeoutError`. |
+| `write_timeout` | Positive finite deadline in seconds bounding both fork phases (defaults to `FORK_WRITE_TIMEOUT_SECONDS`, 30 s): the pre-write read pass runs in one `READ ONLY` transaction and the write transaction holds `FOR SHARE`, each with a transaction-local `statement_timeout` (default `FORK_STATEMENT_TIMEOUT_MS`, 15 s, clamped below the deadline) and `lock_timeout` (derived inside both the statement ceiling and TaskQ's shipped UI/CLI pool bound). Exceeding any bound raises `ForkTimeoutError` naming the bound and phase; a write-phase timeout rolls the transaction back, and a pre-write timeout never claims a write occurred. The effective per-statement ceiling a statement actually faces is `min(FORK_STATEMENT_TIMEOUT_MS, write_timeout, the pool's command_timeout)`; hitting a tighter pool `command_timeout` reports `reason="statement_timeout"` with the measured wait rather than `reason="deadline"`. A custom pool with a tighter client bound can therefore pre-empt the lock wait and report `statement_timeout` rather than `lock_timeout`. |
 
 Node partition and row invariants:
 
@@ -254,7 +254,7 @@ Typed errors exported from `taskq.workflows`:
 | `UnsupportedForkTargetError` | The target or live closure uses a topology outside the supported fork scope. |
 | `ForkPlanTooLargeError` | The materialized row count or aggregate seeded result bytes exceed the configured plan budget. |
 | `ForkRequestConflictError` | A run key was already used for a fork with a different canonical request hash. |
-| `ForkTimeoutError` | The fork write transaction exceeded its statement timeout or outer deadline and rolled back; `reason` names which bound fired. Deliberately not a `TimeoutError` subclass, so web outage handlers report it as a typed, retryable refusal (HTTP 504), never a generic database outage. |
+| `ForkTimeoutError` | A fork phase exceeded a bound and was refused (or rolled back): `reason` names which bound fired (`statement_timeout`, `lock_timeout`, or `deadline`) and `phase` names where (`preflight` never wrote; `write` rolled back). Deliberately not a `TimeoutError` subclass, so web outage handlers report it as a typed, retryable refusal (HTTP 504), never a generic database outage — including the PostgreSQL `lock_timeout` (55P03) a contended source row fires, which the engine classifies itself. |
 
 Current topology scope: static DAG nodes, `gather` joins, parallel static
 joins, `skip=` predicates, whole-node `loop` overrides (validated against the
@@ -308,11 +308,18 @@ reading result values:
 - `diff_step(run_a, run_b, target)` resolves both sides' redacted,
   walk-budgeted `StepIOView`s and a bounded structural path diff
   (`StepDiffView.ops`, capped at `max_diff_ops`). `StepDiffView.truncated`
-  is true when the operation limit stopped the structural diff or the value
-  walk budget cut one or more inspected values, so identical bounded
-  prefixes are never reported as full equality. `max_total_bytes`
-  (default 2 MiB) bounds aggregate upstream hydration per side; parents
-  over the bound appear with `omitted_reason="budget_exceeded"`.
+  is true when the operation limit stopped the structural diff, the value
+  walk budget cut one or more inspected values, or an upstream parent was
+  omitted by the byte budget or the parent-count limit
+  (`omitted_reason="budget_exceeded"` / `"parent_limit"`), so identical
+  bounded prefixes are never reported as full equality. Parents omitted
+  because they never succeeded or their result expired
+  (`"not_succeeded"` / `"result_expired"`) carry no comparable value and
+  do not mark the diff truncated. A persisted JSON `null` result and an
+  absent result compare as different (`has_result` participates in the
+  path diff). `max_total_bytes` (default 2 MiB) bounds aggregate upstream
+  hydration per side; parents over the bound appear with
+  `omitted_reason="budget_exceeded"`.
 
 The standalone HTTP router serves the same reads as
 `GET /runs/{run_a}/diff/{run_b}` and
@@ -507,7 +514,7 @@ Route contracts:
 | `GET /runs/{run_id}/forks` | `authorize_run(request, run_id, "read")` on the source and each returned child. |
 | `POST /runs/{run_id}/forks` | `authorize_run(request, run_id, "fork")` on the source before any write. |
 | `GET /runs/{run_a}/diff/{run_b}` | `authorize_run(..., "diff")` on both runs before reading diff data. |
-| `GET /runs/{run_a}/diff/{run_b}/steps/{step_key}` | `authorize_run(..., "diff")` on both runs before reading diff data. |
+| `GET /runs/{run_a}/diff/{run_b}/steps/{step_key}` | `authorize_run(..., "diff")` and `authorize_run(..., "read_io")` on both runs before reading diff or step-I/O data. |
 | `GET /runs/{run_id}/steps/{step_key}/io` | `authorize_run(request, run_id, "read_io")`. |
 | `GET /runs/{run_id}/decisions` | `authorize_run(request, run_id, "read")`. |
 | `GET /jobs/{job_id}/tree` | `authorize_job(request, job_id, "read")` on the URL job and every other node in the tree. |
@@ -600,10 +607,19 @@ entire bounded window is denied while more rows exist, the response has
 | `GET /jobs/{job_id}/children` | `cursor`, `limit` (1 to 100, default 50) | `items` (each carrying `is_workflow_node`), `next_cursor`, `truncated` |
 | `GET /jobs/{job_id}/decisions` | `cursor`, `limit` (1 to 100, default 100) | `items`, `next_cursor`, `decisions_possibly_pruned` |
 
-Most error responses use a consistent `{"detail": ...}` envelope. Fork `409`
-conflicts and `429` active-run backpressure instead use RFC 9457 Problem
-Details with `application/problem+json`; backpressure also carries
+Most error responses use a consistent `{"detail": ...}` envelope; a shared
+body-boundary refusal (415 non-JSON `Content-Type`, 400 malformed
+`Content-Length`, 413 oversized body) arrives on the fork route as the string
+`detail` form of that envelope. Fork `409` conflicts, `429` active-run
+backpressure, and `504` fork timeouts instead use RFC 9457 Problem Details
+with `application/problem+json`; backpressure and timeout also carry
 `Retry-After: 2`. A missing or invalid `Idempotency-Key` answers `400`.
+When `auth_dependency` is configured, a fork mutation whose dependency
+yields no usable principal identity answers `403` (logged as
+`runs-fork-principal-missing`) rather than silently hashing every
+authenticated caller into one anonymous run-key namespace; only an
+explicitly unauthenticated mount (`auth_dependency=None`, warned at
+startup) uses the anonymous subject.
 Invalid cursors, NUL-bearing text filters, invalid step targets, or `map_index`
 without `step_key` answer `400`. Invalid query parameter shapes (including
 unknown `status` enum values) and out-of-range limits answer `422`. Unknown

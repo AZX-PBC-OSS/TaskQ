@@ -60,6 +60,7 @@ from taskq.workflows.api._graph import (
     GateDecl,
     Promise,
     WorkflowBuildError,
+    _alias_visit_key,  # pyright: ignore[reportPrivateUsage]  # Why: the sibling compile module owns the alias-cycle identity key the loop's payload walk must share.
     active_graph,
     resolve_type_alias,
     union_types,
@@ -236,17 +237,27 @@ def escalation_bindings(
     )
 
 
-def _loop_done_types(annotation: object) -> list[object]:
+def _loop_done_types(
+    annotation: object,
+    seen: frozenset[tuple[object, ...]] = frozenset(),
+) -> list[object]:
     """Collect ``Done`` payload types from a loop body's return annotation.
 
     Non-``Done`` members (``Refine``, plain data) contribute nothing.
     ``Annotated`` validation metadata (Field constraints, discriminators)
     rides on the payloads extracted beneath it, so a constrained payload
-    stays constrained for whole-node override validation.
+    stays constrained for whole-node override validation. A recursive alias
+    reference contributes nothing on revisit — the walk terminates instead
+    of overflowing the recursion stack.
     """
     from types import UnionType
     from typing import Annotated, Union, get_args, get_origin
 
+    key = _alias_visit_key(annotation)
+    if key is not None:
+        if key in seen:
+            return []
+        seen = seen | {key}
     resolved = resolve_type_alias(annotation)
     origin = get_origin(resolved)
     if resolved is Done or origin is Done:
@@ -256,11 +267,11 @@ def _loop_done_types(annotation: object) -> list[object]:
         args = get_args(resolved)
         if not args:
             return [resolved]
-        return [Annotated[payload, *args[1:]] for payload in _loop_done_types(args[0])]
+        return [Annotated[payload, *args[1:]] for payload in _loop_done_types(args[0], seen)]
     if origin is Union or origin is UnionType or origin is list:
         collected: list[object] = []
         for member in get_args(resolved):
-            collected.extend(_loop_done_types(member))
+            collected.extend(_loop_done_types(member, seen))
         return collected
     return []
 
@@ -279,11 +290,13 @@ def _loop_result_type(body: BodyFn) -> object:
         # The lossless projection: Annotated validation metadata must
         # survive to the TypeAdapter that validates whole-node overrides.
         hints = body_hints(inner, include_extras=True)
+        if "return" not in hints:
+            return object
+        return union_types(_loop_done_types(hints["return"]))
     except Exception:
+        # An unexpected alias-resolution failure degrades to the documented
+        # unknown type; compilation never crashes on an annotation.
         return object
-    if "return" not in hints:
-        return object
-    return union_types(_loop_done_types(hints["return"]))
 
 
 def loop(

@@ -12,9 +12,8 @@ from __future__ import annotations
 
 import hashlib
 import uuid
-from typing import Any, Final
+from typing import Any, Final, cast
 
-import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from taskq._io_redact import redact_text
@@ -38,9 +37,6 @@ from taskq.web.runs import fork_principal_identity
 
 _MAX_FORK_ERROR_DETAIL_CHARS: Final[int] = 1024
 _SOURCE_LOCK_REFUSAL: Final[str] = "the source run is busy with another writer; retry the fork"
-_FORK_TIMEOUT_REFUSAL: Final[str] = (
-    "the fork write exceeded its deadline and was rolled back; retry"
-)
 
 
 def _safe_fork_detail(exc: Exception | str) -> str:
@@ -238,8 +234,10 @@ def register_fork_action(router: APIRouter) -> None:
         # the hashed run key isolates principals and never persists the raw
         # nonce, and a deliberate second fork with the same override simply
         # uses the fresh key the form generated.
-        raw_idempotency_key = form.get("idempotency_key")
-        if raw_idempotency_key is not None and not isinstance(raw_idempotency_key, str):
+        raw_idempotency_keys = form.getlist("idempotency_key")
+        if len(raw_idempotency_keys) > 1 or (
+            raw_idempotency_keys and not isinstance(raw_idempotency_keys[0], str)
+        ):
             raise await _refuse_fork(
                 pool,
                 schema=schema,
@@ -250,6 +248,9 @@ def register_fork_action(router: APIRouter) -> None:
                 refusal="idempotency_key form field must be a single value",
                 status_code=400,
             )
+        raw_idempotency_key = cast(
+            "str | None", raw_idempotency_keys[0] if raw_idempotency_keys else None
+        )  # The single-value/string guard above is the form boundary's shape check.
         try:
             idempotency_key = (
                 None
@@ -316,6 +317,10 @@ def register_fork_action(router: APIRouter) -> None:
                 status_code=409,
             ) from exc
         except ForkTimeoutError as exc:
+            # Every bound and phase carries its own truthful engine wording
+            # (a pre-write timeout never claims a rollback); lock contention
+            # keeps the lock-busy refusal so the operator reads the remedy.
+            refusal = _SOURCE_LOCK_REFUSAL if exc.reason == "lock_timeout" else str(exc)
             raise await _refuse_fork(
                 pool,
                 schema=schema,
@@ -323,7 +328,7 @@ def register_fork_action(router: APIRouter) -> None:
                 run_id=run_id,
                 node_key=node_key,
                 reason=reason,
-                refusal=_FORK_TIMEOUT_REFUSAL,
+                refusal=refusal,
                 status_code=504,
                 headers={"Retry-After": "2"},
             ) from exc
@@ -348,18 +353,6 @@ def register_fork_action(router: APIRouter) -> None:
                 reason=reason,
                 refusal=str(exc),
                 status_code=429,
-                headers={"Retry-After": "2"},
-            ) from exc
-        except asyncpg.LockNotAvailableError as exc:
-            raise await _refuse_fork(
-                pool,
-                schema=schema,
-                principal=principal,
-                run_id=run_id,
-                node_key=node_key,
-                reason=reason,
-                refusal=_SOURCE_LOCK_REFUSAL,
-                status_code=503,
                 headers={"Retry-After": "2"},
             ) from exc
         except RACED_WRITER_ERRORS as exc:

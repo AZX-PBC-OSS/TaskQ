@@ -62,6 +62,7 @@ __all__ = [
     "pack_seeded_insert_arrays",
     "pack_static_insert_arrays",
     "resolve_priority",
+    "route_child_rate_limits",
 ]
 
 
@@ -395,6 +396,37 @@ def build_map_fork(
     )
 
 
+def route_child_rate_limits(
+    node: Any,
+    arm: Any,
+    element: object,
+    *,
+    arm_static: tuple[str, ...],
+    source_static: tuple[str, ...],
+    tag: str,
+    child_index: int,
+) -> tuple[str, ...]:
+    """One route child's concrete rate-limit bucket names.
+
+    The arm's own names (its static declarations plus its keyed refs
+    resolved from the element) win; an arm that declares none inherits the
+    source's — static and keyed-off-the-element alike — unless it carries a
+    distinct actor, which severs the cohort. Shared by the runner's route
+    fork and the fork planner's pre-transaction validation so the fallback
+    cannot drift between the two execution paths.
+    """
+    arm_names = arm_static + keyed_rate_limit_names(
+        arm.rate_limits, (element,), what=f"route arm {tag!r}'s child {child_index}"
+    )
+    if arm_names:
+        return arm_names
+    if arm.actor is not None and arm.actor != node.actor:
+        return ()
+    return source_static + keyed_rate_limit_names(
+        tuple(node.rate_limits), (element,), what=f"route arm {tag!r}'s child {child_index}"
+    )
+
+
 def build_route_fork(
     compiled: CompiledWorkflow,
     row: dict[str, Any],
@@ -468,23 +500,14 @@ def build_route_fork(
                 queue=arm.queue or node.map_queue,
                 payload={ITEM_KEY: encode_data_arg(element)},
                 map_index=i,
-                rate_limits=(
-                    (
-                        arm_rate_limits[tag]
-                        + keyed_rate_limit_names(
-                            arm.rate_limits, (element,), what=f"route arm {tag!r}'s child {i}"
-                        )
-                    )
-                    or (
-                        ()
-                        if (arm.actor is not None and arm.actor != node.actor)
-                        else source_rate_limits
-                        + keyed_rate_limit_names(
-                            tuple(node.rate_limits),
-                            (element,),
-                            what=f"route arm {tag!r}'s child {i}",
-                        )
-                    )
+                rate_limits=route_child_rate_limits(
+                    node,
+                    arm,
+                    element,
+                    arm_static=arm_rate_limits[tag],
+                    source_static=source_rate_limits,
+                    tag=tag,
+                    child_index=i,
                 ),
                 reservations=(
                     arm_reservations[tag]

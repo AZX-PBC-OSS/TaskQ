@@ -47,6 +47,7 @@ from taskq._json import dumps_str, sanitize_surrogates
 from taskq._json import loads as _json_loads
 from taskq._json_response import orjson_response_class
 from taskq._query import InvalidQueryError
+from taskq._text import truncate_with_dropped_count
 from taskq.backend._protocol import JobId, JobStatus
 from taskq.constants import BIGINT_MAX, require_schema
 from taskq.inspection import JobInspector
@@ -100,6 +101,7 @@ __all__ = [
     "RunAction",
     "RunAuthorizer",
     "create_router",
+    "extract_fork_principal_identity",
     "fork_principal_identity",
 ]
 
@@ -455,8 +457,8 @@ class ForkRunRequest(BaseModel):
     from_steps: list[str] = Field(default_factory=list[str])
     input: object | None = None
     bypass_cache: bool = True
-    priority: int | None = None
-    max_active_runs: int | None = None
+    priority: int | None = Field(default=None, strict=True)
+    max_active_runs: int | None = Field(default=None, strict=True)
     reason: str | None = None
 
 
@@ -471,6 +473,27 @@ class ForkRunResponse(_ResponseModel):
     seeded_steps: list[str] = Field(default_factory=list[str])
     overridden_steps: list[str] = Field(default_factory=list[str])
     pending_steps: list[str] = Field(default_factory=list[str])
+
+
+class RunsErrorResponse(_ResponseModel):
+    """The runs router's string-detail error envelope."""
+
+    detail: str
+
+
+class RunsValidationErrorResponse(_ResponseModel):
+    """The 422 validation envelope: one string or the sanitized error list."""
+
+    detail: str | list[dict[str, Any]]
+
+
+class ProblemDetailsResponse(_ResponseModel):
+    """The RFC 9457 problem document served on retryable fork refusals."""
+
+    type: str = "about:blank"
+    title: str
+    status: int
+    detail: str
 
 
 class StepDiffResponse(_ResponseModel):
@@ -587,15 +610,67 @@ def _problem_response(
     )
 
 
+def _problem_details_content() -> dict[str, dict[str, dict[str, Any]]]:
+    """The OpenAPI content block for one status served as an RFC 9457
+    problem document (409, 429, 504 on the fork route). Fresh per caller so
+    no two routers ever share a mutable schema block."""
+    return {"application/problem+json": {"schema": ProblemDetailsResponse.model_json_schema()}}
+
+
+def _flatten_body_error_detail(exc: HTTPException) -> HTTPException:
+    """Re-emit one shared body-boundary refusal with a string detail.
+
+    ``_body.py`` raises dict details (``{"error": code, "detail": message}``)
+    so each surface can re-emit in its own established envelope; the runs
+    router's envelope is a plain string ``detail``. Anything else — a host
+    dependency's ``HTTPException``, with any detail shape — passes through
+    unchanged, as the route-contract documentation promises.
+    """
+    detail: object = exc.detail
+    if isinstance(detail, dict):
+        # The shared helper's dict shape: {"error": code, "detail": message}.
+        flat = cast("dict[str, object]", detail)
+        message = flat.get("detail")
+        if isinstance(message, str):
+            return HTTPException(status_code=exc.status_code, detail=message, headers=exc.headers)
+    return exc
+
+
 def _safe_fork_error_detail(exc: Exception) -> str:
     detail = redact_text(str(exc))
     if len(detail) <= _MAX_FORK_ERROR_DETAIL_CHARS:
         return detail
-    return detail[:_MAX_FORK_ERROR_DETAIL_CHARS]
+    return truncate_with_dropped_count(detail, _MAX_FORK_ERROR_DETAIL_CHARS)
 
 
 def _validate_idempotency_key(raw: str | None) -> str:
     return validate_idempotency_key(raw, what="Idempotency-Key header")
+
+
+def extract_fork_principal_identity(principal: Any) -> str | None:
+    """The uncapped, surrogate-sanitized subject a principal carries, if any.
+
+    Mirrors :func:`taskq.audit.principal_subject`'s accepted shapes: an
+    object with a ``str`` ``.subject`` attribute uses it (a blank typed
+    subject never falls through to ``str(principal)``), a bare ``str`` is
+    itself, and any other non-``None`` object uses its ``str()`` — each only
+    when non-blank after stripping. ``None`` when the principal carries no
+    usable identity, which the fork route answers with a fail-closed 403
+    rather than silently collapsing every authenticated caller into the
+    anonymous run-key namespace.
+    """
+    if principal is None:
+        return None
+    subject = getattr(principal, "subject", None)
+    if isinstance(subject, str):
+        raw: str = subject
+    elif isinstance(principal, str):
+        raw = principal
+    else:
+        raw = str(principal)
+    if not raw.strip():
+        return None
+    return cast("str", sanitize_surrogates(raw))
 
 
 def fork_principal_identity(principal: Any) -> str:
@@ -605,20 +680,13 @@ def fork_principal_identity(principal: Any) -> str:
     here would let distinct long or credential-shaped subjects share a fork
     run key (and therefore each other's forks), so the hash scopes on the
     uncapped subject. Shared with the Admin fork action, whose form-driven
-    retries need the same principal isolation.
+    retries need the same principal isolation. The standalone runs route
+    uses the anonymous subject only for explicitly unauthenticated mounts;
+    Admin also retains it for its documented out-of-band auth shape.
     """
     from taskq.audit import ANONYMOUS_SUBJECT
 
-    if principal is None:
-        return ANONYMOUS_SUBJECT
-    subject = getattr(principal, "subject", None)
-    if isinstance(subject, str):
-        raw = subject or ANONYMOUS_SUBJECT
-    elif isinstance(principal, str):
-        raw = principal or ANONYMOUS_SUBJECT
-    else:
-        raw = str(principal) or ANONYMOUS_SUBJECT
-    return cast("str", sanitize_surrogates(raw))
+    return extract_fork_principal_identity(principal) or ANONYMOUS_SUBJECT
 
 
 def _fork_http_run_key(source_run_id: UUID, principal_subject: str, idempotency_key: str) -> str:
@@ -648,13 +716,9 @@ def _parse_value_targets(raw_targets: Sequence[str]) -> tuple[StepTarget, ...]:
 
 
 def _fork_link_response(link: ForkLink) -> ForkLinkResponse:
-    response = ForkLinkResponse.model_validate(link)
-    if response.reason is None:
-        return response
-    redacted = redact_text(response.reason)
-    if redacted == response.reason:
-        return response
-    return response.model_copy(update={"reason": redacted})
+    # The library boundary (review.py::_fork_link_from_record) already
+    # redacts the reason, so the projection here is a plain validation.
+    return ForkLinkResponse.model_validate(link)
 
 
 def _fork_run_response(result: ForkRunResult) -> ForkRunResponse:
@@ -1785,15 +1849,50 @@ def create_router(
         response_model=ForkRunResponse,
         status_code=201,
         responses={
-            200: {"model": ForkRunResponse},
-            504: {"model": dict[str, str], "description": "Fork write timed out"},
+            200: {"model": ForkRunResponse, "description": "Idempotently adopted an existing fork"},
+            400: {
+                "model": RunsErrorResponse,
+                "description": "Malformed header (Content-Length, Idempotency-Key)",
+            },
+            401: {
+                "model": RunsErrorResponse,
+                "description": "Missing or invalid credentials (auth_dependency)",
+            },
+            403: {
+                "model": RunsErrorResponse,
+                "description": "Fork mutations disabled, run not authorized, or "
+                "auth_dependency returned no principal identity",
+            },
+            404: {"model": RunsErrorResponse, "description": "Source run not found"},
+            409: {
+                "description": "Run key reused with a different request, or unsatisfied source state",
+                "content": _problem_details_content(),
+            },
+            413: {
+                "model": RunsErrorResponse,
+                "description": "Request body over the configured byte limit",
+            },
+            415: {"model": RunsErrorResponse, "description": "Content-Type is not JSON"},
+            422: {
+                "model": RunsValidationErrorResponse,
+                "description": "Invalid request body or override validation refusal",
+            },
+            429: {
+                "description": "Active-run admission backpressure; retry later",
+                "content": _problem_details_content(),
+            },
+            503: {"model": RunsErrorResponse, "description": "PostgreSQL unavailable"},
+            504: {
+                "description": "A fork phase exceeded its bound; retry with the same Idempotency-Key",
+                "content": _problem_details_content(),
+            },
         },
         include_in_schema=include_in_schema and forks_enabled,
         dependencies=[Depends(_require_forks_enabled), *fork_mutation_dependencies],
         # The body is read manually inside the handler (after auth, the fork
-        # gate, and run authorization), so FastAPI must not register a
-        # body_field that would parse it first; the OpenAPI contract stays
-        # documented through this explicit requestBody.
+        # gate, run authorization, and the principal gate), so FastAPI must
+        # not register a body_field that would parse it first; the OpenAPI
+        # contract stays documented through this explicit requestBody.
         openapi_extra={
             "requestBody": {
                 "required": True,
@@ -1810,14 +1909,35 @@ def create_router(
         """Create or idempotently adopt a forked run from a terminal source run."""
         auth_deadline = _request_auth_deadline()
         await _authorize_run_request(request, run_id, "fork", deadline=auth_deadline)
+        principal = getattr(request.state, "principal", None)
+        if auth_dependency is not None and extract_fork_principal_identity(principal) is None:
+            # Fail closed: a configured auth dependency that yields no
+            # usable identity must never hash every authenticated caller
+            # into the anonymous run-key namespace (distinct principals
+            # would adopt each other's forks and share audit attribution).
+            logger.warning(
+                "runs-fork-principal-missing",
+                run_id=str(run_id),
+                principal_type=type(principal).__name__,
+            )
+            raise HTTPException(
+                status_code=403,
+                detail="fork mutations require auth_dependency to return a principal identity",
+            )
         validated_key = _validate_idempotency_key(idempotency_key)
 
-        # Bounded body read, strictly after the auth/disabled/authorization
-        # gates: an unauthenticated, disabled, or unauthorized caller never
-        # forces a body byte to be read or buffered.
-        validate_json_post_headers(request, effective_max_fork_body_bytes)
-        bounded_request = bounded_body_request(request, effective_max_fork_body_bytes)
-        raw_body = await bounded_request.body()
+        # Bounded body read, strictly after the auth/disabled/authorization/
+        # principal gates: an unauthenticated, disabled, unauthorized, or
+        # unidentified caller never forces a body byte to be read or
+        # buffered. The shared body-boundary helpers raise dict details
+        # ({"error": code, "detail": message}) so each surface can re-emit
+        # in its own envelope; this surface's envelope is a string detail.
+        try:
+            validate_json_post_headers(request, effective_max_fork_body_bytes)
+            bounded_request = bounded_body_request(request, effective_max_fork_body_bytes)
+            raw_body = await bounded_request.body()
+        except HTTPException as exc:
+            raise _flatten_body_error_detail(exc) from exc
         try:
             decoded_body: object = _json_loads(raw_body)
         except ValueError as exc:
@@ -1858,7 +1978,6 @@ def create_router(
             except (TypeError, ValueError) as exc:
                 raise HTTPException(status_code=422, detail=_safe_fork_error_detail(exc)) from exc
 
-        principal = getattr(request.state, "principal", None)
         run_key = _fork_http_run_key(run_id, fork_principal_identity(principal), validated_key)
         input_value: object = payload.input if "input" in payload.model_fields_set else UNSET
         reviews = _build_reviewer(pool)

@@ -561,6 +561,42 @@ async def test_http_fork_rejects_cap_above_the_declared_limit_as_a_client_error(
     assert response.headers["cache-control"] == "no-store"
 
 
+@pytest.mark.parametrize("field", ["priority", "max_active_runs"])
+async def test_http_fork_rejects_boolean_run_options_as_client_errors(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    field: str,
+) -> None:
+    schema = module_pg_schema.schema_name
+    app, name = _fork_app()
+    source_id = await _run_terminal(
+        app, name, runs_pool, schema, flow_input={"doc_id": "doc-1", "factor": 2}
+    )
+    router = _fork_router(runs_pool, schema, app)
+    roots_before = int(
+        await clean_pg_conn.fetchval(
+            f"SELECT count(*) FROM \"{schema}\".jobs WHERE step_key = '__flow__'"
+        )
+    )
+
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{source_id}/forks",
+            headers={"Idempotency-Key": "boolean-run-option", "x-test-principal": "alice"},
+            json={"overrides": {"middle": {"n": 4, "note": "ok"}}, field: True},
+        )
+
+    assert response.status_code == 422, response.text
+    assert response.headers["cache-control"] == "no-store"
+    roots_after = int(
+        await clean_pg_conn.fetchval(
+            f"SELECT count(*) FROM \"{schema}\".jobs WHERE step_key = '__flow__'"
+        )
+    )
+    assert roots_after == roots_before
+
+
 async def test_http_fork_workflow_builder_value_error_is_not_a_client_refusal(
     clean_pg_conn: asyncpg.Connection,
     runs_pool: asyncpg.Pool,
@@ -698,10 +734,139 @@ async def test_http_fork_source_lock_timeout_is_retryable(
                 json={"overrides": {"middle": {"n": 4, "note": "ok"}}},
             )
 
-    assert response.status_code == 503, response.text
+    # Routine source-row lock contention is the engine's typed, retryable
+    # lock refusal served as 504 Problem Details — never a 503 outage.
+    assert response.status_code == 504, response.text
+    assert response.headers["content-type"].startswith("application/problem+json")
     assert response.headers["retry-after"] == "2"
     assert response.headers["cache-control"] == "no-store"
-    assert response.json() == {"detail": "postgres_unavailable"}
+    problem = response.json()
+    assert problem["status"] == 504
+    assert "lock timeout" in problem["detail"], problem["detail"]
+
+
+async def test_http_fork_fails_closed_when_auth_dependency_yields_no_principal_identity(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    app, name = _fork_app()
+    source_id = await _run_terminal(
+        app, name, runs_pool, schema, flow_input={"doc_id": "doc-1", "factor": 2}
+    )
+    roots_before = int(
+        await clean_pg_conn.fetchval(
+            f"SELECT count(*) FROM \"{schema}\".jobs WHERE step_key = '__flow__'"
+        )
+    )
+
+    async def _raise_only_auth() -> None:
+        # A supported raise-only dependency: it authenticated the caller
+        # (no raise) but returns no identity to hash into the run key.
+        return None
+
+    router = create_router(
+        runs_pool,
+        schema=schema,
+        workflow_app=app,
+        allow_forks=True,
+        auth_dependency=_raise_only_auth,
+    )
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{source_id}/forks",
+            headers={"Idempotency-Key": "raise-only-auth"},
+            json={"overrides": {"middle": {"n": 4, "note": "ok"}}},
+        )
+
+    assert response.status_code == 403, response.text
+    assert "principal identity" in response.json()["detail"]
+    assert response.headers["cache-control"] == "no-store"
+    assert (
+        int(
+            await clean_pg_conn.fetchval(
+                f"SELECT count(*) FROM \"{schema}\".jobs WHERE step_key = '__flow__'"
+            )
+        )
+        == roots_before
+    ), "a refused fork must create zero rows"
+
+
+async def test_http_fork_fails_closed_on_a_blank_principal_subject(
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    app, name = _fork_app()
+    source_id = await _run_terminal(
+        app, name, runs_pool, schema, flow_input={"doc_id": "doc-1", "factor": 2}
+    )
+
+    async def _blank_subject_auth() -> object:
+        return _Principal("   ")
+
+    router = create_router(
+        runs_pool,
+        schema=schema,
+        workflow_app=app,
+        allow_forks=True,
+        auth_dependency=_blank_subject_auth,
+    )
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{source_id}/forks",
+            headers={"Idempotency-Key": "blank-subject"},
+            json={"overrides": {"middle": {"n": 4, "note": "ok"}}},
+        )
+
+    assert response.status_code == 403, response.text
+    assert "principal identity" in response.json()["detail"]
+
+
+async def test_http_fork_invalid_keyed_admission_input_is_a_client_refusal(
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    from taskq.ratelimit.refs import KeyedRateLimitRef
+
+    class _KeyedInput(BaseModel):
+        tenant: str
+
+    schema = module_pg_schema.schema_name
+    suffix = _suffix()
+    step_rl = KeyedRateLimitRef.typed(
+        _KeyedInput,
+        base_name=f"http-step-rl-{suffix}",
+        key_fn=lambda payload: payload.tenant,
+        capacity=10,
+        refill_per_second=10.0,
+    )
+    app = WorkflowApp()
+    name = f"wf_http_fork_keyed_{suffix}"
+
+    @app.workflow(name)
+    def _flow() -> Promise[ForkStage]:
+        entry = step(_entry, key="entry", rate_limits=(step_rl,))
+        middle = step(_middle, entry, key="middle")
+        return build(step(_tail, middle, key="tail"))
+
+    source_id = await _run_terminal(
+        app, name, runs_pool, schema, flow_input={"tenant": "acme", "factor": 2}
+    )
+    router = _fork_router(runs_pool, schema, app)
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{source_id}/forks",
+            headers={"Idempotency-Key": "keyed-invalid-input", "x-test-principal": "alice"},
+            json={"input": {"unexpected": "missing-tenant"}},
+        )
+
+    # An operator payload the keyed refs cannot validate is a 422 client
+    # refusal before any write, never an untyped 500 after one.
+    assert response.status_code == 422, response.text
+    assert "keyed admission" in response.json()["detail"]
+    assert "missing-tenant" not in response.text
 
 
 async def test_forks_listing_paginates_and_omits_denied_children(
@@ -901,7 +1066,10 @@ async def test_fork_post_reads_body_only_after_gates_and_bounds_it(
             content=b'{"overrides": {"middle": "' + b"x" * 128 + b'"}}',
         )
         assert oversized.status_code == 413, oversized.text
-        assert "max_body_bytes" in oversized.text
+        # The runs envelope is a plain string detail; the shared helper's
+        # structured form (with the byte figure) is the enqueue surface's
+        # envelope, not this one's.
+        assert oversized.json()["detail"] == "request body exceeds the configured limit"
 
         malformed = await client.post(
             f"/runs/{source_id}/forks",

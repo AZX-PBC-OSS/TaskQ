@@ -243,9 +243,13 @@ preserved``,
 ``runs-router-no-auth``,                           The standalone runs
 ``runs-authorization-``                            router's unauthenticated
 ``timeout`` / ``-failed``,                         mount, host authorization
-``runs-postgres-``                                 timeouts/failures,
-``unavailable``,                                   PostgreSQL outage, and
-``runs-request-failed``                            unexpected request failure.
+``runs-fork-principal-``                           timeouts/failures, a
+``missing``,                                       configured auth
+``runs-postgres-``                                 dependency that returned
+``unavailable``,                                   no usable principal on a
+``runs-request-failed``                            fork mutation, PostgreSQL
+                                                   outage, and unexpected
+                                                   request failure.
 ``decision-persist-failed``,                       Best-effort decision
 ``decision-attempt-limit-``                        persistence failures,
 ``exceeded``,                                      per-attempt cap notices,
@@ -529,8 +533,9 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         # A workflow author's redact hook raised while a failure was being
         # persisted; the write fails closed to a placeholder instead.
         "workflow-redact-hook-failed",
-        # A fork write transaction exceeded its statement timeout or outer
-        # deadline and rolled back; the typed refusal, counter, and this
+        # A fork phase exceeded a bound — its statement timeout, its lock
+        # wait, or its outer deadline — and was refused (preflight) or
+        # rolled back (write); the typed refusal, counter, and this
         # warning are the failure path's whole record.
         "workflow-fork-timeout",
         "job_timeout",
@@ -643,6 +648,7 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "runs-router-no-auth",
         "runs-authorization-timeout",
         "runs-authorization-failed",
+        "runs-fork-principal-missing",
         "runs-postgres-unavailable",
         "runs-request-failed",
         "pool-release-failed",

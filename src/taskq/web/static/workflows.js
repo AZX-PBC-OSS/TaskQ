@@ -842,7 +842,6 @@
         })
         .then(function (res) {
           button.disabled = false;
-          rotateForkKey();
           var body = res.body || {};
           if (!res.ok || body.status !== "forked") {
             var detail =
@@ -858,6 +857,10 @@
             if (button.focus) button.focus();
             return;
           }
+          // Only a response that confirms the fork succeeded resolves the
+          // retry identity: a proxy 502/504 or a truncated body may follow
+          // a committed backend write, so retrying must reuse the nonce.
+          rotateForkKey();
           var targetUrl =
             typeof body.url === "string" && body.url
               ? body.url

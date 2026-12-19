@@ -812,6 +812,10 @@ def _dsn_sslmode(dsn: str | None) -> str | None:
     return values[-1].strip().lower() or None
 
 
+_UI_POOL_COMMAND_TIMEOUT_SECS: Final[float] = 5.0
+"""Per-query bound shared by TaskQ's UI/CLI pools and their lock-budget callers."""
+
+
 def bounded_lock_budget_ms(budget_ms: float, command_timeout_secs: float | None) -> float:
     """Clamp one enqueue lock budget to fit inside its connection's bound.
 

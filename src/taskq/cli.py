@@ -129,6 +129,7 @@ from taskq.backend.postgres import PostgresBackend
 from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.client._taskq import _ClientSettings  # pyright: ignore[reportPrivateUsage]  # Why: the client's settings object is the one BackendSettings that carries a construction contract already proven against a client-built PostgresBackend; a CLI-local twin would drift from it field by field.
 from taskq.connections import (
+    _UI_POOL_COMMAND_TIMEOUT_SECS,  # pyright: ignore[reportPrivateUsage]  # Why: the shared UI pool bound also sizes fork lock waits; one owner prevents timeout-ordering drift.
     ConnFactory,
     PoolFactory,
     RedisFactory,
@@ -234,13 +235,6 @@ _UI_PG_PING_TIMEOUT_SECS: Final[float] = 0.2
 Mirrors ``WorkerSettings.health_pg_ping_timeout``'s default, the bound
 the worker's readiness ping (worker/health.py) applies to the identical
 probe; an unbounded probe turns a wedged PG into a wedged prober."""
-
-_UI_POOL_COMMAND_TIMEOUT_SECS: Final[float] = 5.0
-"""Per-query ``command_timeout`` for the UI's admin pool. Mirrors
-``WorkerSettings.dispatcher_command_timeout``'s default, the per-query
-bound on every other pool the repo builds. One pool-level bound covers
-every admin-page query on the pool (the sweep's ~20 admin query sites);
-without it a black-holed PG wedges each admin request forever."""
 
 app = typer.Typer(
     name="taskq",

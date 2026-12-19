@@ -429,7 +429,7 @@ async def test_step_diff_stays_denied_for_legacy_read_io_denying_hooks(
     runs_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
 ) -> None:
-    """A pre-Part-2 default-allow hook that denied ``read_io`` keeps denying it.
+    """A legacy default-allow hook that denied ``read_io`` keeps denying it.
 
     Hosts wrote ``return action != "read_io"`` against the old action set;
     upgrading must not silently expose the redacted step I/O the hook was
@@ -491,7 +491,7 @@ async def test_diff_runs_reports_exact_total_and_truncation_at_the_service_cap(
     assert capped.steps[0].step_key == full_body["steps"][0]["step_key"]
 
 
-async def test_step_diff_omits_upstream_parents_over_the_total_byte_budget(
+async def test_step_diff_hydrates_small_upstream_parents_within_total_byte_budget(
     clean_pg_conn: asyncpg.Connection,
     runs_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
@@ -514,3 +514,34 @@ async def test_step_diff_omits_upstream_parents_over_the_total_byte_budget(
         ]
         assert hydrated == [], bounded.text
         assert side["upstream"], "the tiny pipeline must hydrate its parents inline"
+
+
+async def test_step_diff_omits_upstream_parents_over_a_low_total_byte_budget(
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    schema = module_pg_schema.schema_name
+    app, pipeline_name, _ = _diff_app()
+    run_id = await _run_terminal(
+        app, pipeline_name, runs_pool, schema, flow_input={"doc_id": "doc-a", "factor": 2}
+    )
+    # No route knob exists for the aggregate upstream budget, so the low
+    # budget is targeted at the route's own module constant — the exact
+    # value production forwards to RunReviewer.diff_step.
+    from taskq.web import runs as runs_module
+
+    monkeypatch.setattr(runs_module, "_DIFF_UPSTREAM_TOTAL_BYTES", 1)
+    router = create_router(runs_pool, schema=schema, workflow_app=app)
+    async with _client(router) as client:
+        starved = await client.get(f"/runs/{run_id}/diff/{run_id}/steps/tail")
+        assert starved.status_code == 200, starved.text
+        body = starved.json()
+        omitted = [
+            item
+            for item in body["a"]["upstream"]
+            if item.get("omitted_reason") == "budget_exceeded"
+        ]
+        assert omitted, "a 1-byte budget must omit the upstream parents"
+        assert body["truncated"] is True, body
+        assert all(item.get("value") is None for item in omitted)

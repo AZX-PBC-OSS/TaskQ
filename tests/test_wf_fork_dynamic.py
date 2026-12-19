@@ -229,6 +229,10 @@ def _nested_map_workflow(name: str | None = None) -> tuple[WorkflowApp, str]:
 
 
 def _source_row(step_key: str, *, result: str | None) -> ForkSourceRow:
+    # result_truncated mirrors what the snapshot projection folds in SQL:
+    # the marker probe on the loaded copy result.
+    decoded: object = _json_loads(result) if isinstance(result, str) else result
+    carries_marker = isinstance(decoded, dict) and "__truncated__" in decoded
     return ForkSourceRow(
         job_id=JobId(new_uuid()),
         step_key=step_key,
@@ -244,6 +248,7 @@ def _source_row(step_key: str, *, result: str | None) -> ForkSourceRow:
         copy_payload="{}",
         copy_loaded=True,
         metadata={},
+        result_truncated=carries_marker,
     )
 
 
@@ -628,6 +633,38 @@ async def test_fork_route_source_override_spawns_typed_arms_and_executes(
     empty_rows = await _rows_by_step(wf_conn, wf_schema, empty.claim.flow_id)
     assert _meta(empty_rows["media.join"])["wf_bypass_cache"] is True
     assert await _snapshot_run(wf_conn, wf_schema, source_id) == source_before
+
+
+@pytest.mark.integration
+async def test_fork_overridden_route_source_row_stamps_wf_route_metadata(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app, name = _route_workflow()
+    source_id = await _run_source(
+        app, name, wf_pool, wf_schema, flow_input=DynamicEntry(doc_id="source")
+    )
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+
+    item_tag = type_tag(DynamicItem)
+    audio_tag = type_tag(DynamicAudio)
+    forked = await runner.fork_run(
+        source_id,
+        overrides={"media": [DynamicItem(value="alpha")]},
+    )
+    rows = await _rows_by_step(wf_conn, wf_schema, forked.claim.flow_id)
+    assert _meta(rows["media"]).get("wf_route") == {
+        "chosen": [{"arm": item_tag, "target": f"media.item:{item_tag}"}],
+        "skipped": [audio_tag],
+    }
+
+    empty = await runner.fork_run(source_id, overrides={"media": []})
+    empty_rows = await _rows_by_step(wf_conn, wf_schema, empty.claim.flow_id)
+    assert _meta(empty_rows["media"]).get("wf_route") == {
+        "chosen": [],
+        "skipped": [item_tag, audio_tag],
+    }
 
 
 @pytest.mark.integration

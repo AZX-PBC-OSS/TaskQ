@@ -344,12 +344,18 @@ result is redacted or truncated is never pre-filled as the editable override —
 the form explains why and expects the full JSON — and each form carries a
 per-render idempotency nonce, so retrying after a dropped response adopts the
 already-committed fork instead of creating a duplicate (reusing a nonce with a
-different request is an audited `409`). A write transaction that exceeds its
-deadline rolls back and answers an audited `504` with `Retry-After: 2`. The
-affordance appears only on succeeded whole steps of terminal runs, matching the
-fork engine's own gate. Without actions enabled the
-route answers `403`; without `workflow_app` it answers `501`, and the panel
-does not advertise the control.
+different request is an audited `409`). A fork phase that exceeds its bound
+rolls back (a write-phase timeout) or refuses before any write (a pre-write
+timeout) and answers an audited `504` with `Retry-After: 2`, naming which
+bound fired; source-row lock contention keeps its own lock-busy refusal
+wording. The panel's affordance appears only on succeeded whole steps of
+terminal runs — a presentation choice of the Admin UI itself. The fork
+engine's gate is wider: `fork_run` and `POST /runs/{run_id}/forks` accept
+any terminal run (`succeeded`, `failed`, or `cancelled`) and support
+recovering a failed run by overriding the failed step or re-running from it,
+so recovery is not limited to what the panel advertises. Without actions
+enabled the route answers `403`; without `workflow_app` it answers `501`,
+and the panel does not advertise the control.
 
 `GET /admin/workflows/{run_a}/diff/{run_b}` renders the two-axis step diff from
 `RunReviewer.diff_runs` with a summary of structural and value statuses and a

@@ -91,7 +91,14 @@ supply it.
 
 The persisted fork run key is a SHA-256 hash of the source run id, the
 authenticated principal subject, and the `Idempotency-Key` header, so different
-principals never collide and the raw header is never stored. The first
+principals never collide and the raw header is never stored. When
+`auth_dependency` is configured, a fork mutation whose dependency returns no
+usable principal identity (a raise-only or out-of-band dependency yielding
+`None`, or a blank subject) is refused with `403` and the
+`runs-fork-principal-missing` warning — distinct authenticated callers are
+never silently collapsed into one anonymous run-key namespace; only an
+explicitly unauthenticated mount (`auth_dependency=None`) uses the anonymous
+subject. The first
 creation returns `201 Created` with a `Location` header pointing to
 `/runs/{new_run_id}`. An identical retry with the same key, principal, and
 canonical request returns `200 OK` with the existing run. Reusing a key with a
@@ -100,12 +107,16 @@ Details body (`application/problem+json`, carrying `type`, `title`, `status`,
 and `detail`). Typed workflow fork refusals map to explicit statuses: missing
 source `404`; non-terminal source, source-state failure, and request conflict
 `409`; workflow mismatch, override validation, unsupported target, and plan
-budget failures `422`. A fork write transaction that exceeds its statement
-timeout or outer deadline rolls back and answers `504 Gateway Timeout` with
-`Retry-After: 2` and a Problem Details body. Active-run backpressure from a
+budget failures `422`. A fork phase that exceeds its statement timeout, its
+bounded lock wait, or its outer deadline refuses before any write (preflight)
+or rolls back (write) and answers `504 Gateway Timeout` with
+`Retry-After: 2` and a Problem Details body naming which bound fired.
+Active-run backpressure from a
 workflow cap or `max_active_runs` answers `429 Too Many Requests` with
 `Retry-After: 2` and a Problem Details body. All responses carry
-`Cache-Control: no-store`.
+`Cache-Control: no-store`. The route's OpenAPI entry declares the full error
+matrix (`200`, `201`, `400`, `401`, `403`, `404`, `409`, `413`, `415`, `422`,
+`429`, `503`, `504`) with the Problem Details schema on `409`/`429`/`504`.
 
 ## Admin UI router factory
 

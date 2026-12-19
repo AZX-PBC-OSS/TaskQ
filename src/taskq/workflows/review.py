@@ -22,12 +22,16 @@ processing or cancellation never holds a transaction or a pooled connection.
 
 from __future__ import annotations
 
+import asyncio
+import time
 from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import TYPE_CHECKING, Final, Literal, cast
 from uuid import UUID
+
+import asyncpg
 
 from taskq._decisions import DecisionPage, DecisionRecord, Page
 from taskq._ids import canonical_job_id
@@ -58,6 +62,7 @@ from taskq.inspection import (
     validate_limit,
     validate_timeout,
 )
+from taskq.obs._otel import record_workflow_fork_duration
 from taskq.workflows._cache import result_hash_metadata
 from taskq.workflows._sql_diff import DiffSql, diff_sql
 from taskq.workflows._sql_fork import fork_sql
@@ -85,17 +90,17 @@ from taskq.workflows.diff import (
     unknown_comparison_pair,
 )
 from taskq.workflows.fork import (
+    FORK_WRITE_TIMEOUT_SECONDS,
     ForkRunResult,
     ForkSourceNotFoundError,
     ForkWorkflowMismatchError,
+    _fork_timeout_refusal,  # pyright: ignore[reportPrivateUsage]  # Why: the sibling fork engine owns the timeout's telemetry and typed-refusal shape; the reviewer's resolution read is the same preflight phase.
     execute_fork,
     normalize_run_key_argument,
 )
 from taskq.workflows.targets import StepOverride, StepTarget, StepTargetLike
 
 if TYPE_CHECKING:
-    import asyncpg
-
     from taskq.workflows.api._app import WorkflowApp
 
 __all__ = [
@@ -507,6 +512,10 @@ def _fork_link_from_record(rec: asyncpg.Record, source_run: JobId) -> ForkLink:
     fork_meta = _json_object(rec["wf_fork"]) or {}
     forked_from = canonical_job_id(fork_meta.get("forked_from_run_id")) or source_run
     reason_raw = fork_meta.get("reason")
+    # Redacted at the library boundary like every sibling presentation DTO
+    # (StepIOView.error_message, DecisionRecord.reason): an operator-supplied
+    # reason can carry credential-shaped text, and direct RunReviewer callers
+    # must never see it unredacted.
     return ForkLink(
         run_id=JobId(rec["id"]),
         forked_from_run_id=forked_from,
@@ -517,7 +526,7 @@ def _fork_link_from_record(rec: asyncpg.Record, source_run: JobId) -> ForkLink:
         overridden_steps=_metadata_str_tuple(fork_meta.get("overridden_steps")),
         from_steps=_metadata_str_tuple(fork_meta.get("from_steps")),
         input_replaced=fork_meta.get("input_replaced") is True,
-        reason=reason_raw if isinstance(reason_raw, str) else None,
+        reason=redact_text(reason_raw) if isinstance(reason_raw, str) else None,
     )
 
 
@@ -783,33 +792,93 @@ class RunReviewer:
         """
         from taskq.workflows._sql import WorkflowSql
 
-        run = coerce_job_id(source_run_id, what="source_run_id")
-        normalize_run_key_argument(key, run_key)
-        sql = fork_sql(self._schema)
-        async with self._read_session() as conn:
-            root = await conn.fetchrow(sql.source_root, run)
-        if root is None:
-            raise ForkSourceNotFoundError(run)
-        raw_metadata: object = root["metadata"]
-        decoded: object = (
-            _json_loads(raw_metadata) if isinstance(raw_metadata, str) else raw_metadata
-        )
-        metadata: dict[str, object] = (
-            cast("dict[str, object]", decoded) if isinstance(decoded, dict) else {}
-        )
-        workflow = metadata.get("workflow")
-        workflow_name = workflow if isinstance(workflow, str) else None
-        if (
-            self._workflow_app is None
-            or workflow_name is None
-            or not self._workflow_app.has(workflow_name)
-        ):
-            raise ForkWorkflowMismatchError(
-                run,
-                expected_workflow=None,
-                source_workflow=workflow_name,
+        fork_started = time.perf_counter()
+        outcome = "error"
+        try:
+            run = coerce_job_id(source_run_id, what="source_run_id")
+            normalize_run_key_argument(key, run_key)
+            effective_write_timeout = validate_timeout(
+                FORK_WRITE_TIMEOUT_SECONDS if write_timeout is None else write_timeout,
+                what="write_timeout",
             )
-        compiled = self._workflow_app.get(workflow_name)
+            resolution_deadline = asyncio.timeout(effective_write_timeout)
+            sql = fork_sql(self._schema)
+            async with self._read_session() as conn:
+                try:
+                    async with resolution_deadline:
+                        root = await conn.fetchrow(sql.source_root, run)
+                except asyncpg.exceptions.QueryCanceledError as exc:
+                    outcome = "timeout"
+                    raise _fork_timeout_refusal(
+                        run,
+                        workflow="workflow resolution",
+                        reason="statement_timeout",
+                        timeout_s=self._statement_timeout_ms / 1000,
+                        statement_timeout_ms=self._statement_timeout_ms,
+                        phase="preflight",
+                    ) from exc
+                except asyncpg.exceptions.LockNotAvailableError as exc:
+                    outcome = "timeout"
+                    raise _fork_timeout_refusal(
+                        run,
+                        workflow="workflow resolution",
+                        reason="lock_timeout",
+                        timeout_s=effective_write_timeout,
+                        statement_timeout_ms=self._statement_timeout_ms,
+                        phase="preflight",
+                    ) from exc
+                except TimeoutError as exc:
+                    outcome = "timeout"
+                    timeout_reason: Literal["statement_timeout", "deadline"] = (
+                        "deadline" if resolution_deadline.expired() else "statement_timeout"
+                    )
+                    timeout_s = (
+                        effective_write_timeout
+                        if resolution_deadline.expired()
+                        else min(
+                            max(time.perf_counter() - fork_started, 0.0),
+                            effective_write_timeout,
+                        )
+                    )
+                    raise _fork_timeout_refusal(
+                        run,
+                        workflow="workflow resolution",
+                        reason=timeout_reason,
+                        timeout_s=timeout_s,
+                        statement_timeout_ms=self._statement_timeout_ms,
+                        phase="preflight",
+                    ) from exc
+            if root is None:
+                raise ForkSourceNotFoundError(run)
+            raw_metadata: object = root["metadata"]
+            decoded: object = (
+                _json_loads(raw_metadata) if isinstance(raw_metadata, str) else raw_metadata
+            )
+            metadata: dict[str, object] = (
+                cast("dict[str, object]", decoded) if isinstance(decoded, dict) else {}
+            )
+            workflow = metadata.get("workflow")
+            workflow_name = workflow if isinstance(workflow, str) else None
+            if (
+                self._workflow_app is None
+                or workflow_name is None
+                or not self._workflow_app.has(workflow_name)
+            ):
+                raise ForkWorkflowMismatchError(
+                    run,
+                    expected_workflow=None,
+                    source_workflow=workflow_name,
+                )
+            compiled = self._workflow_app.get(workflow_name)
+        except BaseException:
+            # The reviewer has one resolution read before execute_fork. Record
+            # early exits here, then hand the same start instant to the engine
+            # so successful calls produce one observation for the whole lifecycle.
+            record_workflow_fork_duration(
+                time.perf_counter() - fork_started,
+                outcome=outcome,
+            )
+            raise
         return await execute_fork(
             compiled,
             self._pool,
@@ -828,6 +897,7 @@ class RunReviewer:
             acquire_timeout=self._acquire_timeout,
             write_timeout=write_timeout,
             wsql=WorkflowSql.build(self._schema),
+            lifecycle_started=fork_started,
         )
 
     @asynccontextmanager
@@ -1482,8 +1552,8 @@ class RunReviewer:
             return None
         hook = self._hook_for(raw.workflow)
 
-        def _view(value: object | None) -> BoundedValueView | None:
-            if value is None:
+        def _view(value: object | None, *, present: bool | None = None) -> BoundedValueView | None:
+            if present is False or (present is None and value is None):
                 return None
             return bounded_value_view(value, budget=validated_budget, redact=hook)
 
@@ -1548,7 +1618,7 @@ class RunReviewer:
             result_size_bytes=summary.result_size_bytes,
             has_result=summary.has_result,
             input=_view(raw.input),
-            result=_view(raw.result),
+            result=_view(raw.result, present=summary.has_result),
             capture=capture_view,
             capture_attempt=raw.capture_attempt,
             capture_status=raw.capture_status,

@@ -855,11 +855,13 @@ _workflow_fork_duration = _module_histogram(
     "taskq.workflow.fork.duration_seconds",
     attr="_workflow_fork_duration",
     description=(
-        "Duration of fork writes on every write exit path, plus lock-free "
-        "idempotent adoptions. outcome=created is a fresh fork; outcome=replayed is an idempotent "
-        "adoption; outcome=timeout is a rolled-back write that exceeded its "
-        "statement timeout or outer deadline; outcome=error is any other "
-        "refusal or failure. A timeout or error rate is the fork failure path "
+        "Duration of the entire fork lifecycle on every exit path — pre-write "
+        "reads, lock-free idempotent adoptions, validation/budget refusals, "
+        "and the write transaction. outcome=created is a fresh fork; "
+        "outcome=replayed is an idempotent adoption; outcome=timeout is a "
+        "preflight refusal or rolled-back write that exceeded a bound; "
+        "outcome=error is any other refusal or failure. A timeout or error "
+        "rate is the fork failure path "
         "becoming visible, not just the successes."
     ),
     unit="s",
@@ -869,22 +871,27 @@ _workflow_fork_timeouts = _module_counter(
     "taskq.workflow.fork.timeouts",
     attr="_workflow_fork_timeouts",
     description=(
-        "Fork write transactions that exceeded a bound and rolled back, by "
-        "which limit fired: reason=statement_timeout is the per-statement "
-        "ceiling; reason=deadline is the outer write deadline. Both are "
-        "typed, retryable refusals (the HTTP surfaces answer 504), never a "
-        "generic database outage."
+        "Fork phases that exceeded a bound, by which limit fired: "
+        "reason=statement_timeout is the per-statement ceiling "
+        "(server-side GUC or a pool's client command_timeout); "
+        "reason=lock_timeout is the bounded wait for a locked row losing its "
+        "race; reason=deadline is the phase's outer deadline. phase=write "
+        "rolled the transaction back; phase=preflight refused before any "
+        "write. All are typed, retryable refusals (the HTTP surfaces answer "
+        "504), never a generic database outage."
     ),
     unit="1",
 )
 
 
 def record_workflow_fork_duration(elapsed_s: float, *, outcome: str) -> None:
-    """Record one fork write or lock-free idempotent adoption by outcome.
+    """Record one fork lifecycle exit by outcome.
 
-    Unconditional (not gated by ``_otel_enabled``): write exits record from a
-    ``finally`` and lock-free adoptions record before their early return, so
-    failure and replay paths stay visible. ``outcome`` is the closed set
+    Unconditional (not gated by ``_otel_enabled``): the single ``finally``
+    around the whole :func:`~taskq.workflows.fork.execute_fork` lifecycle
+    records on every exit — created, replayed, timeout, and the refusals a
+    rejecting fleet produces — so failure paths stay visible.
+    ``outcome`` is the closed set
     ``created``/``replayed``/``timeout``/``error``.
     """
     try:
@@ -896,11 +903,12 @@ def record_workflow_fork_duration(elapsed_s: float, *, outcome: str) -> None:
 
 
 def record_workflow_fork_timeout(*, reason: str) -> None:
-    """Count one rolled-back fork write by which bound fired.
+    """Count one refused or rolled-back fork phase by which bound fired.
 
     Unconditional: the counter is the failure path's own signal (a metric
     that only fired on success would be a failure dressed as success).
-    ``reason`` is the closed set ``statement_timeout``/``deadline``.
+    ``reason`` is the closed set
+    ``statement_timeout``/``lock_timeout``/``deadline``.
     """
     try:
         _workflow_fork_timeouts.add(1, {"reason": reason})

@@ -529,6 +529,7 @@ async function pageScenario() {
             }
             page.requests.push(request);
             let body;
+            let rawText = null;
             let responseOk = true;
             let responseStatus = 200;
             if (request.url.endsWith("/resolve")) {
@@ -562,10 +563,25 @@ async function pageScenario() {
                         created: true,
                         url: basePath + "/workflows/run-forked-1",
                     };
-                } else {
+                } else if (forkCount === 2) {
                     body = { detail: "override is not valid JSON" };
                     responseOk = false;
                     responseStatus = 400;
+                } else if (forkCount === 3) {
+                    body = { detail: "gateway timeout" };
+                    responseOk = false;
+                    responseStatus = 504;
+                } else if (forkCount === 4) {
+                    rawText = '{"status":"forked",';
+                    responseOk = true;
+                    responseStatus = 200;
+                } else {
+                    body = {
+                        status: "forked",
+                        run_id: "run-forked-2",
+                        created: true,
+                        url: basePath + "/workflows/run-forked-2",
+                    };
                 }
                 forkCount += 1;
             } else {
@@ -575,7 +591,7 @@ async function pageScenario() {
                 ok: responseOk,
                 status: responseStatus,
                 json: () => Promise.resolve(body),
-                text: () => Promise.resolve(JSON.stringify(body)),
+                text: () => Promise.resolve(rawText !== null ? rawText : JSON.stringify(body)),
             };
             if (page.deferPanels && request.url.includes("/nodes/")) {
                 return new Promise((resolve) => {
@@ -984,6 +1000,35 @@ async function pageScenario() {
         forkFacts.refusedErrorHidden = forkErrorRegion.classList.contains("hidden");
         forkFacts.refusedErrorRole = forkErrorRegion.getAttribute("role");
         forkFacts.refusedStatusText = forkFeedback.textContent;
+
+        // Editing the form rotates the retry nonce via the input listener;
+        // an HTTP 504 or an unparseable 200 body must keep the nonce across
+        // retries until a response confirms the fork succeeded.
+        overrideArea.value = '{"note":"retry-after-proxy-error"}';
+        overrideArea.dispatchEvent(new domWindow.Event("input", { bubbles: true }));
+        beforeFork = page.requests.length;
+        dispatchSubmit(domWindow, forkForm);
+        await settleAll();
+        const proxyTimeoutRequest = page.requests[beforeFork];
+        forkFacts.editRotatedKey =
+            !!proxyTimeoutRequest.fields.idempotency_key &&
+            proxyTimeoutRequest.fields.idempotency_key !== refusedRequest.fields.idempotency_key;
+        beforeFork = page.requests.length;
+        dispatchSubmit(domWindow, forkForm);
+        await settleAll();
+        const unparseableResponseRequest = page.requests[beforeFork];
+        forkFacts.retryAfterHttpErrorReusedKey =
+            !!proxyTimeoutRequest.fields.idempotency_key &&
+            proxyTimeoutRequest.fields.idempotency_key ===
+                unparseableResponseRequest.fields.idempotency_key;
+        beforeFork = page.requests.length;
+        dispatchSubmit(domWindow, forkForm);
+        await settleAll();
+        const confirmedRetryRequest = page.requests[beforeFork];
+        forkFacts.retryAfterUnparseableBodyReusedKey =
+            !!unparseableResponseRequest.fields.idempotency_key &&
+            unparseableResponseRequest.fields.idempotency_key ===
+                confirmedRetryRequest.fields.idempotency_key;
 
         // ── a redacted or truncated result is never pre-filled ─────────
         const noPrefill = {};

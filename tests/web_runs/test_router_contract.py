@@ -338,6 +338,117 @@ def test_openapi_exposes_post_fork_only_when_enabled() -> None:
     assert "ForkRunResponse" in components
 
 
+def test_fork_post_openapi_declares_error_matrix_and_problem_details_504() -> None:
+    from taskq.workflows import WorkflowApp
+
+    schema = _app_with_router(_router(allow_forks=True, workflow_app=WorkflowApp())).openapi()
+    responses = schema["paths"]["/runs/{run_id}/forks"]["post"]["responses"]
+
+    assert {
+        "200",
+        "201",
+        "400",
+        "403",
+        "404",
+        "409",
+        "413",
+        "415",
+        "422",
+        "429",
+        "504",
+    } <= set(responses)
+    content_504 = responses["504"].get("content", {})
+    assert "application/problem+json" in content_504, responses["504"]
+
+
+async def test_host_raised_http_exception_details_propagate_unchanged() -> None:
+    from fastapi import HTTPException
+
+    # A host dependency speaks its own error envelope; the runs router
+    # passes the detail through verbatim instead of flattening it into the
+    # string-detail shape the shared body-boundary helpers use.
+    async def _auth() -> str:
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "host_token_invalid", "detail": "host auth refused the token"},
+        )
+
+    router = _router(
+        allow_forks=True,
+        workflow_app=object(),
+        auth_dependency=_auth,
+    )
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={"Idempotency-Key": "valid-key"},
+            json={"overrides": {"step": 1}},
+        )
+
+    assert response.status_code == 401
+    assert response.json() == {
+        "detail": {"error": "host_token_invalid", "detail": "host auth refused the token"}
+    }
+    assert response.headers["cache-control"] == "no-store"
+
+
+async def test_fork_post_flattens_shared_body_errors_to_runs_string_detail_envelope() -> None:
+    from taskq.workflows import WorkflowApp
+
+    async def _principal() -> str:
+        return "operator-alice"
+
+    router = _router(
+        allow_forks=True,
+        workflow_app=WorkflowApp(),
+        auth_dependency=_principal,
+    )
+    async with _client(router) as client:
+        unsupported = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={
+                "Content-Type": "text/plain",
+                "Idempotency-Key": "valid-key-415",
+            },
+            content=b"{}",
+        )
+        bad_length = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": "not-a-number",
+                "Idempotency-Key": "valid-key-400",
+            },
+            content=b"{}",
+        )
+        oversized = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": "99999999",
+                "Idempotency-Key": "valid-key-413",
+            },
+            content=b"{}",
+        )
+
+    assert unsupported.status_code == 415
+    assert isinstance(unsupported.json()["detail"], str), unsupported.json()
+    assert bad_length.status_code == 400
+    assert isinstance(bad_length.json()["detail"], str), bad_length.json()
+    assert oversized.status_code == 413
+    assert isinstance(oversized.json()["detail"], str), oversized.json()
+
+
+def test_fork_error_detail_truncation_reports_the_dropped_count() -> None:
+    detail = runs_mod._safe_fork_error_detail(  # pyright: ignore[reportPrivateUsage]  # Why: the runs error envelope's own bound is the contract under test.
+        ValueError("x" * 1_100)
+    )
+
+    assert len(detail) <= 1_024
+    assert "more characters" in detail
+    assert not detail.endswith("xxx")
+
+
 def test_openapi_operation_ids_are_unique() -> None:
     schema = _app_with_router(_router()).openapi()
 
@@ -649,8 +760,8 @@ async def test_fork_mutation_authorizes_action_fork_before_any_write() -> None:
         calls.append((run_id, action))
         return False
 
-    async def _auth() -> None:
-        return None
+    async def _auth() -> str:
+        return "operator-contract"
 
     router = _router(
         allow_forks=True,
@@ -684,8 +795,8 @@ async def test_fork_mutation_authorizes_action_fork_before_any_write() -> None:
 async def test_fork_mutation_rejects_invalid_idempotency_key_without_querying(
     idempotency_key: str | None,
 ) -> None:
-    async def _auth() -> None:
-        return None
+    async def _auth() -> str:
+        return "operator-contract"
 
     router = _router(
         allow_forks=True,
@@ -784,8 +895,8 @@ async def test_invalid_query_or_target_is_rejected_without_querying(
 
 
 async def test_fork_request_rejects_client_supplied_principal() -> None:
-    async def _auth() -> None:
-        return None
+    async def _auth() -> str:
+        return "operator-contract"
 
     router = _router(
         allow_forks=True,

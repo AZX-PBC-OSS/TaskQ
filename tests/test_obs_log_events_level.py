@@ -120,10 +120,13 @@ _ANOMALY_REPRESENTATIVES = (
     # for lost telemetry needs at every events level.
     "progress-flush-tick-timeout",
     # The standalone runs router's unauthenticated mount, authorization
-    # timeouts/failures, PostgreSQL outage, and unexpected request failure.
+    # timeouts/failures, a configured auth dependency that returned no
+    # usable principal on a fork mutation, PostgreSQL outage, and
+    # unexpected request failure.
     "runs-router-no-auth",
     "runs-authorization-timeout",
     "runs-authorization-failed",
+    "runs-fork-principal-missing",
     "runs-postgres-unavailable",
     "runs-request-failed",
     "migration-concurrent-index-failed",

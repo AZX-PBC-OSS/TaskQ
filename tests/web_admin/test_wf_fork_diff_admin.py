@@ -35,6 +35,8 @@ from taskq.web._pool import pool_acquire_timeout
 from taskq.web.admin import create_router
 from taskq.web.admin.auth._session import IdentityClaims
 from taskq.workflows import FlowRunner, Promise, WorkflowApp, build, map_source, step
+from taskq.workflows._sql_fork import fork_sql
+from tests._wf_fixtures import InTransactionPausePool
 
 from . import StubPool
 from ._fixtures import admin_app, workflows_page_runtime_report
@@ -325,6 +327,20 @@ def test_the_run_page_script_renders_the_fork_form_and_handles_result_and_refusa
     assert fork["refusedStatusText"] == "", fork
 
 
+def test_the_run_page_script_rotates_fork_idempotency_key_only_after_confirmed_success_or_edit() -> (
+    None
+):
+    facts = workflows_page_runtime_report()
+    fork = facts["fork"]
+    assert fork["editRotatedKey"] is True, fork
+    assert fork["retryAfterHttpErrorReusedKey"] is True, (
+        "an HTTP 504 may follow a backend commit; retrying must reuse the idempotency key"
+    )
+    assert fork["retryAfterUnparseableBodyReusedKey"] is True, (
+        "an unparseable 200 response must keep the idempotency key for safe retry"
+    )
+
+
 def test_the_run_page_script_never_pre_fills_a_redacted_or_truncated_result() -> None:
     facts = workflows_page_runtime_report()
     no_prefill = facts["fork"]["noPrefill"]
@@ -404,6 +420,7 @@ def test_workflow_detail_template_renders_provenance_and_child_fork_links() -> N
     assert f'href="/admin/workflows/{source_id}/diff/{run_id}"' in html
     assert f'href="/admin/workflows/{child_id}"' in html
     assert f'href="/admin/workflows/{run_id}/diff/{child_id}"' in html
+    assert f'<span class="sr-only"> run {child_id}</span>' in html
     assert "operator override" in html and "second override" in html
 
 
@@ -467,6 +484,215 @@ def test_workflow_diff_template_renders_two_axis_table_and_selected_step_diff() 
     assert 'id="diff-steps"' in html
     assert "$.result" in html and "override-value" in html
     assert 'role="region"' in html and 'aria-label="Run diff steps"' in html
+
+
+def _render_diff_page(
+    env: Any,
+    *,
+    diff_truncated: bool,
+    diff_steps_truncated: bool,
+    selected_diff: dict[str, Any] | None,
+) -> str:
+    run_a = "11111111-1111-7111-8111-111111111111"
+    run_b = "22222222-2222-7222-8222-222222222222"
+    return env.get_template("workflow_diff.html").render(
+        run_a=run_a,
+        run_b=run_b,
+        steps=[
+            {
+                "step_key": "src",
+                "map_index": None,
+                "structural_status": "overridden",
+                "value_status": "different",
+                "a_status": "succeeded",
+                "b_status": "succeeded",
+                "inspect_href": f"/admin/workflows/{run_a}/diff/{run_b}?step=src#step-diff",
+                "selected": True,
+            }
+        ],
+        total_steps=3,
+        compared_steps=2,
+        diff_truncated=diff_truncated,
+        diff_steps_truncated=diff_steps_truncated,
+        structural_summary=[{"status": "overridden", "count": 1}],
+        value_summary=[{"status": "different", "count": 1}],
+        selected_diff=selected_diff,
+        realtime_mode="polling",
+        mode_label="polling mode",
+    )
+
+
+def _selected_diff_context(
+    *,
+    truncated: bool,
+    value_truncated: bool,
+    ops: list[dict[str, str]],
+) -> dict[str, Any]:
+    return {
+        "step_key": "src",
+        "map_index": None,
+        "truncated": truncated,
+        "value_truncated": value_truncated,
+        "ops": ops,
+        "a": {"present": True, "status": "succeeded", "result_text": '"source-value"'},
+        "b": {"present": True, "status": "succeeded", "result_text": '"override-value"'},
+    }
+
+
+def test_workflow_diff_template_renders_service_cap_and_step_page_truncation_notices() -> None:
+    env = _template_env("/admin")
+    html = _render_diff_page(
+        env,
+        diff_truncated=True,
+        diff_steps_truncated=True,
+        selected_diff=None,
+    )
+    assert "diff service cap compares only the first" in html
+    assert "2 of 3 step(s)" in html
+    assert 'data-wf="diff-steps-truncated"' in html
+    assert "Showing the first 1 of 2 compared steps" in html
+
+
+def test_workflow_diff_template_renders_value_truncation_with_and_without_ops() -> None:
+    env = _template_env("/admin")
+    ops = [
+        {
+            "path": "$.result",
+            "kind": "changed",
+            "a_text": '"source-value"',
+            "b_text": '"override-value"',
+        }
+    ]
+    with_ops = _render_diff_page(
+        env,
+        diff_truncated=False,
+        diff_steps_truncated=False,
+        selected_diff=_selected_diff_context(truncated=False, value_truncated=True, ops=ops),
+    )
+    assert 'data-wf="step-diff-truncated"' in with_ops
+    assert "cut by the walk budget, or an upstream parent was omitted" in with_ops
+    assert "not a finding of equality" in with_ops
+    assert 'data-wf="step-diff-empty"' not in with_ops
+
+    without_ops = _render_diff_page(
+        env,
+        diff_truncated=False,
+        diff_steps_truncated=False,
+        selected_diff=_selected_diff_context(truncated=False, value_truncated=True, ops=[]),
+    )
+    assert 'data-wf="step-diff-empty"' in without_ops
+    assert "cut by the walk budget or the upstream byte/parent limits" in without_ops
+    assert "were not compared" in without_ops
+    # The honest-empty wording never claims complete equality.
+    assert "No structural path differences in the inspected fields." not in without_ops
+
+
+def test_workflow_diff_template_renders_operation_limit_notice_without_value_truncation() -> None:
+    env = _template_env("/admin")
+    ops = [
+        {
+            "path": "$.result",
+            "kind": "changed",
+            "a_text": '"source-value"',
+            "b_text": '"override-value"',
+        }
+    ]
+    html = _render_diff_page(
+        env,
+        diff_truncated=False,
+        diff_steps_truncated=False,
+        selected_diff=_selected_diff_context(truncated=True, value_truncated=False, ops=ops),
+    )
+    assert "The structural diff stopped at the operation limit" in html
+    assert "more changes exist" in html
+    # The value-truncation wording belongs to the other branch.
+    assert "walk budget" not in html
+
+
+def test_selected_step_context_maps_omitted_upstream_to_value_truncated() -> None:
+    from taskq._ids import new_job_id
+    from taskq.web.admin._wf_diff import (  # pyright: ignore[reportPrivateUsage]  # Why: the unit seam under test is the admin module's own projection helper.
+        _selected_step_context,
+    )
+    from taskq.workflows import StepDiffView, StepIOView, StepTarget, UpstreamInput
+
+    view = StepDiffView(
+        run_a=new_job_id(),
+        run_b=new_job_id(),
+        target=StepTarget.parse("tail"),
+        a=StepIOView(
+            job_id=new_job_id(),
+            step_key="tail",
+            status="succeeded",
+            upstream=(
+                UpstreamInput(
+                    parent_id=new_job_id(),
+                    step_key="upstream",
+                    status="succeeded",
+                    result_size_bytes=600_000,
+                    value=None,
+                    omitted_reason="budget_exceeded",
+                ),
+            ),
+        ),
+        b=None,
+        ops=(),
+        truncated=False,
+    )
+    context = _selected_step_context(view)
+    assert context["value_truncated"] is True, (
+        "an omitted upstream parent must read as uninspected, not as equal"
+    )
+    assert context["truncated"] is False
+
+
+def test_workflow_detail_template_renders_the_child_forks_truncation_notice() -> None:
+    env = _template_env("/admin")
+    run_id = "22222222-2222-7222-8222-222222222222"
+    child_id = "33333333-3333-7333-8333-333333333333"
+    run = SimpleNamespace(
+        run_id=run_id,
+        workflow="fork_admin_flow",
+        root_status="succeeded",
+        root_map_children=0,
+        root_map_done=0,
+        cancel_requested_at=None,
+        created_at="2026-09-27T12:00:00+00:00",
+        finished_at="2026-09-27T12:00:01+00:00",
+        parent_flow_id=None,
+        child_flows=[],
+        fork_provenance=None,
+    )
+    html = env.get_template("workflow_detail.html").render(
+        run=run,
+        installed=True,
+        derived="succeeded",
+        refusal_banner=None,
+        nodes=[],
+        holds=[],
+        events=[],
+        child_forks=[
+            {
+                "run_id": child_id,
+                "workflow": "fork_admin_flow",
+                "status": "succeeded",
+                "created_at": "2026-09-27T12:00:02+00:00",
+                "finished_at": None,
+                "overridden_steps": ["src"],
+                "from_steps": [],
+                "input_replaced": False,
+                "reason": "first override",
+            }
+        ],
+        child_forks_truncated=True,
+        boot={},
+        csrf_token="token",
+        actions_enabled=False,
+        realtime_mode="polling",
+        mode_label="polling mode",
+        suppress_refresh=True,
+    )
+    assert "More child forks exist beyond these first 1." in html
 
 
 # ── integration: fork action, audit, provenance, and diff ────────────────
@@ -837,7 +1063,7 @@ async def test_admin_fork_source_lock_timeout_is_a_retryable_audited_refusal(
                 },
             )
 
-    assert response.status_code == 503, response.text
+    assert response.status_code == 504, response.text
     assert response.headers["retry-after"] == "2"
     audit = await clean_pg_conn.fetchrow(
         f'SELECT principal_subject, reason, detail FROM "{schema}".admin_audit '
@@ -1347,6 +1573,18 @@ async def test_admin_fork_idempotency_key_replays_one_run_and_refuses_conflicts(
         )
         assert trailing_newline.status_code == 400, trailing_newline.text
 
+        duplicated = await client.post(
+            f"/api/runs/{source_id}/nodes/src/fork",
+            data={
+                "csrf_token": csrf,
+                "override": json.dumps("admin-override"),
+                "reason": "duplicate nonce fields",
+                "idempotency_key": ["first-nonce", "second-nonce"],
+            },
+        )
+        assert duplicated.status_code == 400, duplicated.text
+        assert "single value" in duplicated.json()["detail"]
+
     roots_after = int(
         await clean_pg_conn.fetchval(
             f"SELECT count(*) FROM \"{schema}\".jobs WHERE step_key = '__flow__'"
@@ -1358,15 +1596,16 @@ async def test_admin_fork_idempotency_key_replays_one_run_and_refuses_conflicts(
         "AND target_id = $1 ORDER BY id",
         source_id,
     )
-    assert len(audit_rows) == audit_before + 4, (
-        "one applied fork, one audited 409 conflict, and two audited 400 refusals"
+    assert len(audit_rows) == audit_before + 5, (
+        "one applied fork, one audited 409 conflict, and three audited 400 refusals"
     )
-    applied = _decode_detail(audit_rows[-4]["detail"])
+    applied = _decode_detail(audit_rows[-5]["detail"])
     assert applied["fork_run_id"] == fork_id
     assert "refused" not in applied
-    assert "already names a fork" in str(audit_rows[-3]["detail"])
+    assert "already names a fork" in str(audit_rows[-4]["detail"])
+    assert "idempotency_key" in str(audit_rows[-3]["detail"])
     assert "idempotency_key" in str(audit_rows[-2]["detail"])
-    assert "idempotency_key" in str(audit_rows[-1]["detail"])
+    assert "single value" in str(audit_rows[-1]["detail"])
 
 
 def test_node_panel_result_face_carries_walk_truncation_and_redaction_flags() -> None:
@@ -1423,29 +1662,34 @@ async def test_admin_fork_answers_audited_504_when_the_write_times_out(
             f"SELECT count(*) FROM \"{schema}\".jobs WHERE step_key = '__flow__'"
         )
     )
-    monkeypatch.setattr(fork_module, "FORK_WRITE_TIMEOUT_SECONDS", 0.05)
-    app = admin_app(module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth())
+    monkeypatch.setattr(fork_module, "FORK_WRITE_TIMEOUT_SECONDS", 0.5)
+    sql = fork_sql(schema)
+    # Two real in-transaction pauses, each (300 ms server-side) under the
+    # 500 ms per-statement ceiling, cumulatively past the 0.5 s outer
+    # deadline — no row lock, so the deadline refusal cannot be pre-empted
+    # by the lock timeout a competing FOR UPDATE would now fire first.
+    pause_pool = InTransactionPausePool(
+        module_pg_pool,
+        pauses={
+            sql.source_root_lock: 0.3,
+            sql.source_node_snapshot: 0.3,
+        },
+    )
+    app = admin_app(pause_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth())
 
-    # A competing FOR UPDATE on the source root stalls the fork's FOR SHARE
-    # past the write deadline.
-    async with clean_pg_conn.transaction():
-        await clean_pg_conn.execute(
-            f"SELECT id FROM \"{schema}\".jobs WHERE id = $1 AND step_key = '__flow__' FOR UPDATE",
-            uuid.UUID(source_id),
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.get("/queues")
+        csrf = _csrf_of(client)
+        timed_out = await client.post(
+            f"/api/runs/{source_id}/nodes/src/fork",
+            data={
+                "csrf_token": csrf,
+                "override": json.dumps("admin-override"),
+                "reason": "must time out",
+            },
         )
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
-        ) as client:
-            await client.get("/queues")
-            csrf = _csrf_of(client)
-            timed_out = await client.post(
-                f"/api/runs/{source_id}/nodes/src/fork",
-                data={
-                    "csrf_token": csrf,
-                    "override": json.dumps("admin-override"),
-                    "reason": "must time out",
-                },
-            )
 
     assert timed_out.status_code == 504, timed_out.text
     assert timed_out.headers["retry-after"] == "2"

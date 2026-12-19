@@ -63,6 +63,12 @@ type _DiffLeaf = str | int | float | bool | None
 
 _SIMPLE_PATH_KEY: Final[re.Pattern[str]] = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 
+#: Upstream omission reasons that leave an uninspected value behind: the
+#: parent exists and succeeded, but the walk budget or parent-count limit
+#: cut it before its value was hydrated. Distinct from ``not_succeeded`` /
+#: ``result_expired``, where no comparable value exists on either side.
+_TRUNCATING_OMISSIONS: Final[frozenset[str]] = frozenset({"budget_exceeded", "parent_limit"})
+
 
 @dataclass(frozen=True, slots=True)
 class ForkLink:
@@ -463,11 +469,15 @@ def _bounded_value(view: BoundedValueView | None) -> object | None:
 
 
 def has_truncated_value(view: StepIOView | None) -> bool:
-    """Whether any inspected value on one step view was cut by the walk budget.
+    """Whether any inspected value on one step view was cut or left uninspected.
 
     Covers the step's own input, result, and capture plus every hydrated
     upstream value, so a deep step diff can report that differences beyond
-    the inspected prefix may exist.
+    the inspected prefix may exist. An upstream parent omitted for
+    ``budget_exceeded`` or ``parent_limit`` counts as cut: its uninspected
+    value may differ even when both sides omit it identically. A parent
+    omitted for ``not_succeeded`` or ``result_expired`` has no value to
+    inspect on either side, so it is not truncation.
     """
     if view is None:
         return False
@@ -477,7 +487,11 @@ def has_truncated_value(view: StepIOView | None) -> bool:
         return True
     if view.capture is not None and view.capture.truncated:
         return True
-    return any(item.value is not None and item.value.truncated for item in view.upstream)
+    return any(
+        (item.value is not None and item.value.truncated)
+        or item.omitted_reason in _TRUNCATING_OMISSIONS
+        for item in view.upstream
+    )
 
 
 def _diff_document(view: StepIOView) -> dict[str, object]:
@@ -492,6 +506,13 @@ def _diff_document(view: StepIOView) -> dict[str, object]:
         "wf_loop_outcome": view.wf_loop_outcome,
         "wf_collect_truncated": view.wf_collect_truncated,
         "input": _bounded_value(view.input),
+        # Presence is part of the value contract: a persisted JSON ``null``
+        # (has_result=True, result=None) and an absent result
+        # (has_result=False, result=None) both project ``result: None`` but
+        # are materially different rows. ``result_size_bytes`` is
+        # deliberately omitted so identical JSON values on legacy (NULL
+        # size) and modern rows do not emit spurious diffs.
+        "has_result": view.has_result,
         "result": _bounded_value(view.result),
         "capture": _bounded_value(view.capture),
         "capture_attempt": view.capture_attempt,

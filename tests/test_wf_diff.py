@@ -38,6 +38,7 @@ from taskq.workflows import (
     StepDiffView,
     StepIOView,
     StepTarget,
+    UpstreamInput,
     WorkflowApp,
     build,
     map_source,
@@ -598,6 +599,93 @@ def test_build_step_diff_ops_propagates_value_walk_truncation() -> None:
     assert truncated is True
 
 
+def test_build_step_diff_ops_treats_upstream_budget_and_limit_omissions_as_truncated() -> None:
+    for omitted_reason in ("budget_exceeded", "parent_limit"):
+        parent_a = UpstreamInput(
+            parent_id=new_job_id(),
+            step_key="upstream",
+            status="succeeded",
+            result_size_bytes=600_000,
+            value=None,
+            omitted_reason=omitted_reason,
+        )
+        parent_b = UpstreamInput(
+            parent_id=new_job_id(),
+            step_key="upstream",
+            status="succeeded",
+            result_size_bytes=600_000,
+            value=None,
+            omitted_reason=omitted_reason,
+        )
+        left = StepIOView(
+            job_id=new_job_id(),
+            step_key="tail",
+            status="succeeded",
+            upstream=(parent_a,),
+        )
+        right = StepIOView(
+            job_id=new_job_id(),
+            step_key="tail",
+            status="succeeded",
+            upstream=(parent_b,),
+        )
+        ops, truncated = build_step_diff_ops(left, right, max_diff_ops=256)
+        assert ops == ()
+        assert truncated is True, f"omitted_reason={omitted_reason!r} must mark diff truncated"
+
+    non_truncated_left = StepIOView(
+        job_id=new_job_id(),
+        step_key="tail",
+        status="succeeded",
+        upstream=(
+            UpstreamInput(
+                parent_id=new_job_id(),
+                step_key="upstream",
+                status="failed",
+                value=None,
+                omitted_reason="not_succeeded",
+            ),
+        ),
+    )
+    non_truncated_right = StepIOView(
+        job_id=new_job_id(),
+        step_key="tail",
+        status="succeeded",
+        upstream=(
+            UpstreamInput(
+                parent_id=new_job_id(),
+                step_key="upstream",
+                status="failed",
+                value=None,
+                omitted_reason="not_succeeded",
+            ),
+        ),
+    )
+    ops, truncated = build_step_diff_ops(non_truncated_left, non_truncated_right, max_diff_ops=256)
+    assert ops == ()
+    assert truncated is False
+
+
+def test_build_step_diff_ops_distinguishes_json_null_result_from_absent_result() -> None:
+    persisted_null = StepIOView(
+        job_id=new_job_id(),
+        step_key="step",
+        status="succeeded",
+        has_result=True,
+        result=BoundedValueView(value=None, truncated=False, redacted=False),
+    )
+    absent_result = StepIOView(
+        job_id=new_job_id(),
+        step_key="step",
+        status="succeeded",
+        has_result=False,
+        result=None,
+    )
+    ops, truncated = build_step_diff_ops(persisted_null, absent_result, max_diff_ops=256)
+    assert truncated is False
+    assert ops, "persisted JSON null must differ from an absent result in deep step diff"
+
+
 # ── Integration workflow bodies and helpers ─────────────────────────────
 
 
@@ -851,6 +939,34 @@ async def test_list_forks_and_fork_filtered_runs_paginate_real_forks(
     source_review = await reviewer.get_run(source_id)
     assert source_review is not None
     assert source_review.forked_from_run_id is None
+
+
+@pytest.mark.integration
+async def test_list_forks_redacts_the_operator_reason_at_the_library_boundary(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app, name = _pipeline_workflow()
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    source_id = await _run_terminal(app, name, wf_pool, wf_schema)
+
+    forked = await runner.fork_run(
+        source_id,
+        overrides={"branch": DiffReport(n=3, note="branch:doc-1:base")},
+        reason=f"retry after rotating {_CANARY_SECRET}",
+    )
+    assert forked.claim.created
+
+    # Direct RunReviewer callers see the same redaction the HTTP surface
+    # serves: an operator reason can carry credential-shaped text, and the
+    # library boundary never hands it back verbatim.
+    reviewer = RunReviewer(wf_pool, wf_schema)
+    page = await reviewer.list_forks(source_id, limit=10)
+    link = next(item for item in page.items if item.run_id == forked.claim.flow_id)
+    assert isinstance(link, ForkLink)
+    assert link.reason is not None
+    assert _CANARY_SECRET not in link.reason
 
 
 @pytest.mark.integration

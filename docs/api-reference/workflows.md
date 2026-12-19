@@ -829,8 +829,10 @@ a single PostgreSQL transaction and return `ForkRunResult`:
 `FlowRunner.fork_run` uses the runner's compiled workflow;
 `RunReviewer.fork_run` resolves the source root's declared workflow through
 its `workflow_app` and raises `ForkWorkflowMismatchError` when it cannot.
-Forking requires a terminal source (`succeeded`, `failed`, or `cancelled`) and
-at least one of `overrides`, `from_steps`, or an explicit `input` (with `UNSET`
+Forking requires a terminal source (`succeeded`, `failed`, or `cancelled`) —
+the engine deliberately accepts failed runs, so a failed run is recoverable
+by overriding the failed step with a corrected value or re-running from it —
+and at least one of `overrides`, `from_steps`, or an explicit `input` (with `UNSET`
 as the omission sentinel). `key` and `run_key` are aliases; a disagreement
 raises `ValueError`. Reusing a run key with the same canonical request hash
 adopts the existing fork; a different request raises
@@ -902,7 +904,8 @@ filter with `workflow` as one metadata containment filter served by
   returns child forks ordered newest first with a `(created_at, id)` keyset
   cursor. `ForkLink` carries `run_id`, `forked_from_run_id`, `workflow`,
   `status`, `created_at`, `finished_at`, `overridden_steps`, `from_steps`,
-  `input_replaced`, and `reason`, with no payload or result reads.
+  `input_replaced`, and `reason` (redacted at the library boundary, like
+  every sibling presentation DTO), with no payload or result reads.
 - `RunReviewer.cursor_for_fork(link)` returns the opaque `(created_at, id)`
   cursor that anchors the next fork page on one `ForkLink`.
 - `RunReviewer.diff_runs(run_a, run_b, *, value_targets=(),
@@ -945,27 +948,45 @@ filter with `workflow` as one metadata containment filter served by
   walk budgeting) and emits a deterministic list of `StepDiffOp` path
   operations (`path`, `kind`, `a_value`, `b_value`) capped at `max_diff_ops`,
   with `StepDiffView.truncated` set when the operation limit stopped the
-  structural diff or the value walk budget cut one or more inspected values
-  (input, result, capture, or any hydrated upstream), so identical bounded
-  prefixes are never reported as full equality. `max_total_bytes` bounds
+  structural diff, the value walk budget cut one or more inspected values
+  (input, result, capture, or any hydrated upstream), or an upstream parent
+  was omitted by the byte budget or the parent-count limit
+  (`omitted_reason="budget_exceeded"` / `"parent_limit"`), so identical
+  bounded prefixes are never reported as full equality. Parents omitted
+  because they never succeeded or their result expired carry no comparable
+  value and do not mark the diff truncated. `max_total_bytes` bounds
   aggregate upstream hydration per side; parents over the bound appear with
-  `omitted_reason="budget_exceeded"` and remain represented in the path diff.
-  The view carries `run_a`, `run_b`, `target`, both redacted views `a` and
-  `b`, `ops`, and `truncated`.
+  `omitted_reason="budget_exceeded"` and remain represented in the path
+  diff, which also compares `has_result` so a persisted JSON `null` and an
+  absent result are never equated. The view carries `run_a`, `run_b`,
+  `target`, both redacted views `a` and `b`, `ops`, and `truncated`.
 
-The fork write transaction is bounded: `execute_fork` (and both `fork_run`
-faces) accept positive finite `write_timeout` seconds (default `FORK_WRITE_TIMEOUT_SECONDS`,
-30 s) with a per-statement `statement_timeout` clamped below it
-(`FORK_STATEMENT_TIMEOUT_MS`, 15 s). Exceeding either rolls the transaction
-back and raises `ForkTimeoutError` — a plain `WorkflowForkError` subclass
-carrying `source_run_id`, `reason` (`"statement_timeout"` or `"deadline"`),
-and `timeout_s`, deliberately not a `TimeoutError`/`OSError` subclass so the
-web surfaces answer it as a typed, retryable refusal (HTTP 504 with
-`Retry-After: 2`) rather than a generic database outage. The
+Both fork phases are bounded: `execute_fork` (and both `fork_run` faces)
+accept positive finite `write_timeout` seconds (default `FORK_WRITE_TIMEOUT_SECONDS`,
+30 s). The pre-write read pass runs in one `READ ONLY` transaction and the
+write transaction holds `FOR SHARE` on the source root, each with a
+transaction-local `statement_timeout` clamped below the deadline
+(`FORK_STATEMENT_TIMEOUT_MS`, 15 s) and a `lock_timeout` derived inside both
+the statement ceiling and TaskQ's shipped UI/CLI pool bound. At those
+defaults, 4 s lock wait < 5 s pool bound < 15 s statement
+ceiling < 30 s deadline. A custom pool with a tighter `command_timeout`
+can pre-empt the lock wait and report `statement_timeout` instead. Exceeding
+any bound raises `ForkTimeoutError` — a
+plain `WorkflowForkError` subclass carrying `source_run_id`, `reason`
+(`"statement_timeout"`, `"lock_timeout"`, or `"deadline"`), `phase`
+(`"preflight"` refused before any write; `"write"` rolled the transaction
+back), and `timeout_s`, deliberately not a `TimeoutError`/`OSError` subclass
+so the web surfaces answer it as a typed, retryable refusal (HTTP 504 with
+`Retry-After: 2`) rather than a generic database outage. The effective
+per-statement ceiling a statement actually faces is
+`min(FORK_STATEMENT_TIMEOUT_MS, write_timeout, the pool's command_timeout)`;
+a tighter pool `command_timeout` firing first reports
+`reason="statement_timeout"` with the measured wait. The
 `workflow-fork-timeout` warning, the `taskq.workflow.fork.timeouts` counter,
-and the `taskq.workflow.fork.duration_seconds` histogram (recorded on every
-write exit path and on lock-free idempotent adoption under `outcome`) make
-the failure and replay paths visible.
+and the `taskq.workflow.fork.duration_seconds` histogram (recorded from one
+`finally` around the whole lifecycle — pre-write reads, adoptions,
+validation refusals, and the write — under `outcome`) make the failure and
+replay paths visible.
 
 The public lineage and diff types exported from `taskq.workflows` (and never
 from the top-level `taskq` package) are `ForkLink`, `RunDiff`, `StepDiff`,

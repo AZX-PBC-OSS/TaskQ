@@ -348,12 +348,7 @@ async def read_map_aggregate(
     results: list[Any] = []
     if not rows and len(join_rows) == 1:
         join_row = join_rows[0]
-        raw_metadata = join_row["metadata"]
-        metadata: object = _loads(raw_metadata) if isinstance(raw_metadata, str) else raw_metadata
-        seed: object = None
-        if isinstance(metadata, dict):
-            seed = cast("dict[str, object]", metadata).get("wf_fork_seed")
-        if isinstance(seed, dict):
+        if bool(join_row["fork_seeded"]):
             raw_result = join_row["result"]
             if raw_result is None:
                 # The fork copied only the seeded auto-join and retention has

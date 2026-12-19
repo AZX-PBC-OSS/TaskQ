@@ -54,7 +54,7 @@
             {% if fork.overridden_steps %}<span class="text-xs text-slate-600 dark:text-slate-300">overridden: <span class="font-mono">{{ fork.overridden_steps | join(', ') }}</span></span>{% endif %}
             {% if fork.from_steps %}<span class="text-xs text-slate-600 dark:text-slate-300">from: <span class="font-mono">{{ fork.from_steps | join(', ') }}</span></span>{% endif %}
             {% if fork.input_replaced %}<span class="text-xs text-slate-600 dark:text-slate-300">input replaced</span>{% endif %}
-            <a href="{{ base_path }}/workflows/{{ run.run_id }}/diff/{{ fork.run_id }}" class="text-xs text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500" data-wf="child-fork-diff-link">Compare</a>
+            <a href="{{ base_path }}/workflows/{{ run.run_id }}/diff/{{ fork.run_id }}" class="text-xs text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500" data-wf="child-fork-diff-link">Compare<span class="sr-only"> run {{ fork.run_id }}</span></a>
         </li>
         {% endfor %}
     </ul>

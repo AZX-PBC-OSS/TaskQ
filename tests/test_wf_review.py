@@ -648,6 +648,40 @@ async def test_run_reviewer_reads_multi_step_workflow(
 
 
 @pytest.mark.integration
+async def test_step_io_view_preserves_a_persisted_json_null_result(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app = WorkflowApp()
+
+    async def return_nothing(ctx: StepContext) -> None:
+        return None
+
+    @app.workflow("wf_review_json_null_result")
+    def _flow() -> Promise[object]:
+        return build(step(return_nothing, key="empty"))
+
+    runner = FlowRunner(app.get("wf_review_json_null_result"), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+    assert await runner.drive(claim.flow_id) == "terminal"
+    # Legacy or foreign rows can carry JSON null; it is distinct from SQL NULL.
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET result = 'null'::jsonb, result_size_bytes = 4 "
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'empty'",
+        claim.flow_id,
+    )
+    reviewer = RunReviewer(wf_pool, wf_schema, workflow_app=app)
+
+    raw = await reviewer.get_step_io(claim.flow_id, "empty")
+    assert raw is not None and raw.has_result is True and raw.result is None
+    view = await reviewer.get_step_io_view(claim.flow_id, "empty")
+
+    assert view is not None and view.has_result is True
+    assert view.result is not None and view.result.value is None
+
+
+@pytest.mark.integration
 async def test_step_io_view_does_not_reapply_workflow_hook_to_capture(
     wf_schema: str,
     wf_pool: asyncpg.Pool,

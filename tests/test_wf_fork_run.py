@@ -17,7 +17,7 @@ import enum
 from collections.abc import AsyncGenerator, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from typing import Annotated, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 from uuid import UUID
 
 import asyncpg
@@ -39,6 +39,7 @@ from taskq.workflows import (
     ChainBarrierSummary,
     Done,
     Exit,
+    FiniteReservationCohort,
     FlowRunner,
     ForkOverrideValidationError,
     ForkPlanTooLargeError,
@@ -90,7 +91,12 @@ from taskq.workflows.fork import (
     validate_fork_source_rows,
 )
 from taskq.workflows.targets import StepTarget
-from tests._wf_fixtures import StatementFaultPool, StatementRecordingPool
+from tests._wf_fixtures import (
+    InTransactionPausePool,
+    SingleCheckoutTimeoutPool,
+    StatementFaultPool,
+    StatementRecordingPool,
+)
 
 
 def _suffix() -> str:
@@ -180,11 +186,48 @@ class _OpaqueUnvalidatedType:
     """Custom runtime object with no Pydantic core schema."""
 
 
+if TYPE_CHECKING:  # pragma: no cover - intentionally absent at runtime
+    from decimal import Decimal as _ForwardOnlyDecimal
+
+
 type _AliasedLoopReturn = Done[ForkLoopOutcome] | Refine[ForkLoopCarry]
 type _AliasedExitReturn = ForkReport | Exit[ForkReport]
 type _AliasedReportList = list[ForkReport]
 type _GenericExitReturn[T] = T | Exit[T]
 type _GenericReportList[T] = list[T]
+type _RecursiveJsonValue = (
+    str | int | float | bool | list[_RecursiveJsonValue] | dict[str, _RecursiveJsonValue] | None
+)
+type _RecursiveLoopReturn = Done[_RecursiveJsonValue] | Refine[ForkLoopCarry]
+type _IdentityAlias[T] = T
+type _ForwardOnlyListAlias = list[_ForwardOnlyDecimal]
+type _ConstAlias[T] = int
+type _UnusedAlias[A, B] = list[A]
+type _ReorderAlias[A, B] = dict[B, A]
+
+
+class _UnresolvedForwardModel(BaseModel):
+    item: _ForwardOnlyDecimal
+
+
+async def _u_recursive_json_step(ctx: StepContext, payload: str) -> _RecursiveJsonValue:
+    return payload
+
+
+async def _u_recursive_loop_body(ctx: StepContext, carry: ForkLoopCarry) -> _RecursiveLoopReturn:
+    return Done(carry.count)
+
+
+async def _u_identity_report_step(ctx: StepContext, entry: ForkEntry) -> _IdentityAlias[ForkReport]:
+    return ForkReport(n=entry.factor, note="identity")
+
+
+async def _u_forward_alias_step(ctx: StepContext) -> _ForwardOnlyListAlias:
+    return []
+
+
+async def _u_unresolved_forward_step(ctx: StepContext) -> _UnresolvedForwardModel:
+    return _UnresolvedForwardModel.model_construct(item="placeholder")
 
 
 async def _u_generic_exit_step(
@@ -633,7 +676,13 @@ def _source_row(
     result: str | None = '{"value": {"n": 1}}',
     result_missing: bool = False,
     result_expired: bool = False,
+    result_truncated: bool | None = None,
 ) -> ForkSourceRow:
+    # result_truncated mirrors what the snapshot projection folds in SQL:
+    # the marker probe on the loaded copy result, unless a test pins the
+    # flag explicitly (the metadata-receipt arm).
+    decoded: object = _json_loads(result) if isinstance(result, str) else result
+    carries_marker = isinstance(decoded, dict) and "__truncated__" in decoded
     return ForkSourceRow(
         job_id=JobId(new_uuid()),
         step_key=step_key,
@@ -649,6 +698,7 @@ def _source_row(
         copy_payload="{}",
         copy_loaded=True,
         metadata={},
+        result_truncated=carries_marker if result_truncated is None else result_truncated,
     )
 
 
@@ -886,6 +936,250 @@ def test_annotated_metadata_survives_to_fork_override_validation() -> None:
         source_run_id=JobId(new_uuid()),
         overrides={"refine": {"kind": "cat", "n": 3}},
     ).overridden_steps == ("refine",)
+
+
+def test_pep695_recursive_identity_and_forward_aliases_compile_cleanly() -> None:
+    # Recursive, identity, and TYPE_CHECKING-only PEP 695 aliases are valid
+    # Python return annotations and must never break ordinary workflow
+    # compilation (step, cached step, loop, or gather).
+    recursive_app = WorkflowApp()
+    recursive_name = f"wf_fork_recursive_alias_{_suffix()}"
+
+    @recursive_app.workflow(recursive_name)
+    def _recursive_flow() -> Promise[_RecursiveJsonValue]:
+        return build(step(_u_recursive_json_step, "x", key="parse"))
+
+    recursive_compiled = recursive_app.get(recursive_name)
+    assert "parse" in recursive_compiled.nodes
+
+    recursive_loop_app = WorkflowApp()
+    recursive_loop_name = f"wf_fork_recursive_loop_alias_{_suffix()}"
+
+    @recursive_loop_app.workflow(recursive_loop_name)
+    def _recursive_loop_flow() -> Promise[Any]:
+        return build(loop("refine", _u_recursive_loop_body, initial=ForkLoopCarry(count=1)))
+
+    recursive_loop_compiled = recursive_loop_app.get(recursive_loop_name)
+    assert "refine" in recursive_loop_compiled.nodes
+
+    identity_app = WorkflowApp()
+    identity_name = f"wf_fork_identity_alias_{_suffix()}"
+
+    @identity_app.workflow(identity_name)
+    def _identity_flow() -> Promise[ForkReport]:
+        return build(step(_u_identity_report_step, ForkEntry(), key="one"))
+
+    identity_compiled = identity_app.get(identity_name)
+    assert identity_compiled.nodes["one"].result_type is not None
+
+    forward_app = WorkflowApp()
+    forward_name = f"wf_fork_forward_alias_{_suffix()}"
+
+    @forward_app.workflow(forward_name)
+    def _forward_flow() -> Promise[object]:
+        return build(step(_u_forward_alias_step, key="load"))
+
+    forward_compiled = forward_app.get(forward_name)
+    assert "load" in forward_compiled.nodes
+
+    # Parameterized aliases substitute by parameter identity, never by
+    # position: Const ignores its parameter, Unused drops the unapplied one,
+    # and Reorder's dict[B, A] cannot silently swap the substituted
+    # arguments.
+    from taskq.workflows.api._graph import unwrap_type_alias
+
+    assert unwrap_type_alias(_ConstAlias[int]) is int
+    assert unwrap_type_alias(_UnusedAlias[int, str]) == list[int]
+    assert unwrap_type_alias(_ReorderAlias[int, str]) == dict[str, int]
+
+    # A CACHED step returning a recursive alias walks the declared return
+    # for the cache-opt-in's exit refusal — the walk that previously looped
+    # forever on the alias's self-reference.
+    cached_app = WorkflowApp()
+    cached_name = f"wf_fork_cached_recursive_alias_{_suffix()}"
+
+    @cached_app.workflow(cached_name)
+    def _cached_flow() -> Promise[Any]:
+        return build(step(_u_recursive_json_step, "x", key="parse", cache=True))
+
+    cached_compiled = cached_app.get(cached_name)
+    assert "parse" in cached_compiled.nodes
+
+    # A gather over a recursive-alias member resolves the JSON array element
+    # walk (the union-of-aliases recursion that previously overflowed the
+    # stack).
+    gather_app = WorkflowApp()
+    gather_name = f"wf_fork_recursive_gather_alias_{_suffix()}"
+
+    @gather_app.workflow(gather_name)
+    def _gather_flow() -> Promise[Any]:
+        source = step(_u_recursive_json_step, "x", key="parse")
+        return build(step(_u_combine, gather([source]), key="tail"))
+
+    gather_compiled = gather_app.get(gather_name)
+    assert "tail" in gather_compiled.nodes
+
+
+def test_fork_override_validation_refuses_pydantic_user_error_without_echoing_input() -> None:
+    app = WorkflowApp()
+    name = f"wf_fork_unresolved_forward_{_suffix()}"
+
+    @app.workflow(name)
+    def _flow() -> Promise[Any]:
+        return build(step(_u_unresolved_forward_step, key="unresolved"))
+
+    canary = "secret-override-canary-value"
+    with pytest.raises(ForkOverrideValidationError) as exc_info:
+        plan_fork(
+            app.get(name),
+            source_run_id=JobId(new_uuid()),
+            overrides={"unresolved": {"item": canary}},
+        )
+    assert canary not in str(exc_info.value)
+
+
+def test_fork_invalid_input_for_keyed_admission_raises_override_validation_error() -> None:
+    from datetime import timedelta
+
+    from taskq.ratelimit.refs import KeyedRateLimitRef, KeyedReservationRef
+
+    suffix = _suffix()
+    run_ref = KeyedReservationRef.typed(
+        ForkAliasedInput,
+        base_name=f"run-lock-{suffix}",
+        key_fn=lambda payload: payload.tenant,
+        slots=1,
+        lease=timedelta(seconds=30),
+    )
+    step_rl = KeyedRateLimitRef.typed(
+        ForkAliasedInput,
+        base_name=f"step-rl-{suffix}",
+        key_fn=lambda payload: payload.tenant,
+        capacity=10,
+        refill_per_second=10.0,
+    )
+    app = WorkflowApp()
+    name = f"wf_fork_keyed_invalid_input_{suffix}"
+
+    @app.workflow(name, run_reservations=(run_ref,))
+    def _flow() -> Promise[ForkReport]:
+        return build(step(_u_base, ForkEntry(), key="entry", rate_limits=(step_rl,)))
+
+    with pytest.raises(ForkOverrideValidationError):
+        plan_fork(
+            app.get(name),
+            source_run_id=JobId(new_uuid()),
+            input={"unexpected": "missing-tenant"},
+        )
+
+
+def test_fork_map_source_override_with_unkeyable_item_is_refused_before_the_transaction() -> None:
+    from taskq.ratelimit.refs import KeyedRateLimitRef
+
+    class _ItemKey(BaseModel):
+        tenant: str
+
+    suffix = _suffix()
+    item_rl = KeyedRateLimitRef.typed(
+        _ItemKey,
+        base_name=f"map-item-rl-{suffix}",
+        key_fn=lambda payload: payload.tenant,
+        capacity=10,
+        refill_per_second=10.0,
+    )
+    app = WorkflowApp()
+    name = f"wf_fork_map_keyed_item_{suffix}"
+
+    @app.workflow(name)
+    def _flow() -> Promise[ForkReport]:
+        source = step(_u_map_source, ForkEntry(), key="media")
+        mapped = map_source(source, _u_map_item, rate_limits=(item_rl,))
+        return build(step(_u_combine, mapped, key="done"))
+
+    # The items satisfy the source's declared return type; the keyed refs
+    # still cannot resolve a bucket from them, and that refusal must land
+    # in plan_fork — before any connection or write transaction opens.
+    with pytest.raises(ForkOverrideValidationError) as exc_info:
+        plan_fork(
+            app.get(name),
+            source_run_id=JobId(new_uuid()),
+            overrides={"media": [ForkItem(value="alpha")]},
+        )
+    assert "keyed admission" in str(exc_info.value)
+
+
+def test_fork_route_source_override_with_unkeyable_element_is_refused_before_the_transaction() -> (
+    None
+):
+    from taskq.ratelimit.refs import KeyedRateLimitRef
+
+    class _ElementKey(BaseModel):
+        tenant: str
+
+    suffix = _suffix()
+    arm_rl = KeyedRateLimitRef.typed(
+        _ElementKey,
+        base_name=f"route-arm-rl-{suffix}",
+        key_fn=lambda payload: payload.tenant,
+        capacity=10,
+        refill_per_second=10.0,
+    )
+    app = WorkflowApp()
+    name = f"wf_fork_route_keyed_element_{suffix}"
+
+    @app.workflow(name)
+    def _flow() -> Promise[ForkReport]:
+        source = step(_u_route_source, ForkEntry(), key="media")
+        routed = route(
+            source,
+            {
+                ForkItem: RouteArm(body=_u_route_item, rate_limits=(arm_rl,)),
+                ForkAudio: RouteArm(body=_u_route_audio),
+            },
+        )
+        return build(step(_u_combine, routed, key="done"))
+
+    # The element routes to a declared arm; the arm's keyed refs cannot
+    # resolve their bucket from it, and the same arm-first fallback the
+    # runner's route fork applies refuses here at plan time.
+    with pytest.raises(ForkOverrideValidationError) as exc_info:
+        plan_fork(
+            app.get(name),
+            source_run_id=JobId(new_uuid()),
+            overrides={"media": [ForkItem(value="alpha")]},
+        )
+    assert "keyed admission" in str(exc_info.value)
+
+
+def test_fork_finite_cohort_rejection_is_typed_and_does_not_echo_the_key() -> None:
+    from datetime import timedelta
+
+    from taskq.ratelimit.refs import KeyedReservationRef
+
+    suffix = _suffix()
+    run_ref = KeyedReservationRef.typed(
+        ForkAliasedInput,
+        base_name=f"run-lock-{suffix}",
+        key_fn=lambda payload: payload.tenant,
+        slots=1,
+        lease=timedelta(seconds=30),
+    )
+    cohort = FiniteReservationCohort(ref=run_ref, keys=("acme",))
+    app = WorkflowApp()
+    name = f"wf_fork_finite_cohort_{suffix}"
+
+    @app.workflow(name, run_reservations=(cohort,))
+    def _flow() -> Promise[ForkReport]:
+        return build(step(_u_base, ForkEntry(), key="entry"))
+
+    with pytest.raises(ForkOverrideValidationError) as exc_info:
+        plan_fork(
+            app.get(name),
+            source_run_id=JobId(new_uuid()),
+            input=ForkAliasedInput(tenantId="not-allowed"),
+        )
+    assert "keyed admission" in str(exc_info.value)
+    assert "not-allowed" not in str(exc_info.value)
 
 
 # ── Unit: DAG cut planning ──────────────────────────────────────────────
@@ -1198,6 +1492,35 @@ def test_fork_write_timeout_rejects_zero_before_opening_a_pool() -> None:
                 write_timeout=0,
             )
         )
+
+
+async def test_reviewer_write_timeout_is_validated_before_reading_the_source() -> None:
+    app, _ = _static_workflow()
+    pool = SingleCheckoutTimeoutPool(cast("asyncpg.Pool", object()), fail_on=1)
+    reviewer = RunReviewer(pool, "reviewer_timeout_validation", workflow_app=app)
+
+    with pytest.raises(ValueError, match="write_timeout"):
+        await reviewer.fork_run(
+            JobId(new_uuid()),
+            overrides={"left": ForkReport(n=1)},
+            write_timeout=0,
+        )
+    assert pool.timeouts == []
+
+
+async def test_fork_cap_above_declaration_is_validated_before_reading_the_source() -> None:
+    app, name = _static_workflow()
+    compiled = replace(app.get(name), max_active_runs=1)
+    pool = SingleCheckoutTimeoutPool(cast("asyncpg.Pool", object()), fail_on=1)
+    runner = FlowRunner(compiled, pool, "fork_cap_validation")
+
+    with pytest.raises(ValueError, match="only tighten"):
+        await runner.fork_run(
+            JobId(new_uuid()),
+            overrides={"left": ForkReport(n=1)},
+            max_active_runs=2,
+        )
+    assert pool.timeouts == []
 
 
 @pytest.mark.parametrize(
@@ -1833,6 +2156,106 @@ async def test_fork_refuses_truncated_gather_with_expired_detail_before_writing(
 
 
 @pytest.mark.integration
+async def test_fork_detects_a_truncated_join_whose_receipt_was_lost(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app = WorkflowApp()
+    name = f"wf_fork_lost_receipt_{_suffix()}"
+
+    @app.workflow(name)
+    def _flow() -> Promise[ForkFatSummary]:
+        half_a = step(
+            _u_emit_fat_half,
+            ForkFatRange(start=0, count=100),
+            key="half_a",
+        )
+        half_b = step(
+            _u_emit_fat_half,
+            ForkFatRange(start=100, count=100),
+            key="half_b",
+        )
+        joined = gather([half_a, half_b])
+        return build(step(_u_consume_fat, joined, key="consumer"))
+
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    source = await runner.create_flow()
+    assert source.created
+    assert await runner.drive(source.flow_id) == "terminal"
+    # Drop the best-effort truncation receipt, as a legacy row (or a lost
+    # receipt write) presents: only the result's own marker remains, and
+    # the SQL-side probe — never a Python decode inside the lock — must
+    # still see it.
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET metadata = metadata - 'wf_collect_truncated' "
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'gather'",
+        source.flow_id,
+    )
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs '
+        "SET result = NULL, result_size_bytes = NULL, "
+        "result_expires_at = clock_timestamp() - interval '1 second' "
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'half_a'",
+        source.flow_id,
+    )
+    roots_before = int(
+        await wf_conn.fetchval(
+            f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
+        )
+    )
+    with pytest.raises(ForkSourceStateError) as exc_info:
+        await runner.fork_run(source.flow_id, from_steps={"consumer"})
+    assert exc_info.value.issues == (("half_a", "result_expired"),)
+    assert (
+        int(
+            await wf_conn.fetchval(
+                f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
+            )
+        )
+        == roots_before
+    ), "the refused fork must roll back to zero new rows"
+
+
+@pytest.mark.integration
+async def test_fork_legacy_null_result_sizes_charge_only_copied_rows(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    huge = '{"value": {"note": "' + "x" * 4096 + '"}}'
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET result_size_bytes = NULL, result = $2 '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'final'",
+        source_id,
+        huge,
+    )
+
+    # A legacy NULL-size PENDING row (final is re-run, never copied) is not
+    # detoasted or charged: the byte budget survives where the ungated
+    # octet_length fallback would have refused.
+    monkeypatch.setattr(fork_module, "FORK_PLAN_MAX_BYTES", 2048)
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    forked = await runner.fork_run(source_id, from_steps={"final"})
+    assert forked.claim.created
+    assert await runner.drive(forked.claim.flow_id) == "terminal"
+
+    # The same legacy NULL-size row in the COPIED prefix is charged by its
+    # real octet_length, so an oversized copy still refuses.
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET result_size_bytes = NULL, result = $2 '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'base'",
+        source_id,
+        huge,
+    )
+    with pytest.raises(ForkPlanTooLargeError):
+        await runner.fork_run(source_id, overrides={"left": ForkReport(n=9)})
+
+
+@pytest.mark.integration
 async def test_fork_cache_bypass_skips_and_allows_warm_step_cache(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
@@ -2385,9 +2808,11 @@ async def test_fork_source_lock_wait_is_bounded(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app, name = _static_workflow()
     source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    reader = setup_meter(monkeypatch)
     runner = FlowRunner(app.get(name), wf_pool, wf_schema, acquire_timeout=0.05)
 
     async with wf_conn.transaction():
@@ -2399,12 +2824,23 @@ async def test_fork_source_lock_wait_is_bounded(
             runner.fork_run(source_id, overrides={"left": ForkReport(n=4)})
         )
         try:
-            with pytest.raises(asyncpg.LockNotAvailableError):
-                await asyncio.wait_for(fork_task, timeout=1.0)
+            with pytest.raises(ForkTimeoutError) as exc_info:
+                await asyncio.wait_for(fork_task, timeout=2.0)
         finally:
             if not fork_task.done():
                 fork_task.cancel()
             await asyncio.gather(fork_task, return_exceptions=True)
+
+    # Routine source-row contention is a typed, retryable refusal with its
+    # own reason — never a raw LockNotAvailableError escaping to the web
+    # outage handlers, and never a nameless deadline report.
+    assert exc_info.value.reason == "lock_timeout"
+    assert exc_info.value.phase == "write"
+    assert exc_info.value.source_run_id == source_id
+    timeout_points = counter_data_points(reader, "taskq.workflow.fork.timeouts")
+    assert [point.attributes for point in timeout_points] == [{"reason": "lock_timeout"}]
+    duration_points = histogram_points(reader, "taskq.workflow.fork.duration_seconds")
+    assert [point.attributes for point in duration_points] == [{"outcome": "timeout"}]
 
 
 @pytest.mark.integration
@@ -2460,6 +2896,36 @@ async def test_fork_run_key_idempotency_and_conflict(
         )
         == roots
     )
+
+
+@pytest.mark.integration
+async def test_fork_empty_run_key_is_honored_and_adopted_on_retry(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+
+    first = await runner.fork_run(
+        source_id,
+        overrides={"left": ForkReport(n=4)},
+        run_key="",
+    )
+    replayed = await runner.fork_run(
+        source_id,
+        overrides={"left": ForkReport(n=4)},
+        run_key="",
+    )
+
+    assert first.claim.created is True
+    assert replayed.claim.created is False
+    assert replayed.claim.flow_id == first.claim.flow_id
+    root_key = await wf_pool.fetchval(
+        f'SELECT idempotency_key FROM "{wf_schema}".jobs WHERE id = $1',
+        first.claim.flow_id,
+    )
+    assert root_key == ""
 
 
 @pytest.mark.integration
@@ -2682,6 +3148,42 @@ async def test_fork_seeds_legacy_null_result_sizes_with_exact_byte_length(
 
 
 @pytest.mark.integration
+async def test_fork_does_not_size_legacy_results_for_pending_exit_descendants(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app, name = _exit_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET result_size_bytes = NULL '
+        "WHERE (metadata->>'flow_id')::uuid = $1",
+        source_id,
+    )
+    sql = fork_sql(wf_schema)
+
+    # Overriding the exit source leaves its skipped descendant pending. That
+    # row cannot be promoted into the copied prefix, so its legacy result
+    # must not be detoasted merely to compute a size the plan never charges.
+    rows = await wf_conn.fetch(
+        sql.source_node_preflight,
+        source_id,
+        ["head"],
+        ["head", "stop", "tail"],
+    )
+    by_step = {str(row["step_key"]): row for row in rows}
+    assert by_step["head"]["result_size_bytes"] is not None
+    assert by_step["tail"]["result_size_bytes"] is None
+
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    forked = await runner.fork_run(
+        source_id,
+        overrides={"stop": ForkReport(n=7, note="override")},
+    )
+    assert await runner.drive(forked.claim.flow_id) == "terminal"
+
+
+@pytest.mark.integration
 async def test_fork_refuses_when_source_mutates_between_preflight_and_lock(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
@@ -2731,6 +3233,8 @@ async def test_fork_mid_transaction_failure_rolls_back_every_fork_row_and_audit(
     wf_schema: str,
     wf_pool: asyncpg.Pool,
 ) -> None:
+    from taskq.audit import _INSERT_SQL  # pyright: ignore[reportPrivateUsage]  # Why: the fault must land on the exact production audit INSERT — the seam's own statement, not a hand-restated copy.
+
     app, name = _static_workflow()
     source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
     roots_before = int(
@@ -2739,8 +3243,17 @@ async def test_fork_mid_transaction_failure_rolls_back_every_fork_row_and_audit(
         )
     )
     audit_before = int(await wf_conn.fetchval(f'SELECT count(*) FROM "{wf_schema}".admin_audit'))
-    root_start_sql = fork_sql(wf_schema).root_start
-    fault_pool = StatementFaultPool(wf_pool, fault_statement=root_start_sql)
+    # The fault fires AFTER the in-transaction audit insert executes, so the
+    # rollback proof covers a committed-looking audit row too — the write
+    # order's last statement, where moving the audit post-commit would
+    # otherwise survive invisibly.
+    audit_insert_sql = _INSERT_SQL.format(schema=wf_schema)
+    fault_pool = StatementFaultPool(
+        wf_pool,
+        fault_statement=audit_insert_sql,
+        fault=asyncpg.InterfaceError("the connection dropped after the audit insert"),
+        fault_after=True,
+    )
     runner = FlowRunner(app.get(name), fault_pool, wf_schema)
 
     with pytest.raises(asyncpg.InterfaceError, match="connection dropped"):
@@ -2750,6 +3263,10 @@ async def test_fork_mid_transaction_failure_rolls_back_every_fork_row_and_audit(
             principal="operator-alice",
             reason="must not survive a mid-transaction failure",
         )
+    assert fault_pool.faulted, "the fault must have fired on the audit insert itself"
+    assert audit_insert_sql in fault_pool.observed, (
+        "the in-transaction audit insert must actually run before the fault"
+    )
     assert (
         int(
             await wf_conn.fetchval(
@@ -2763,7 +3280,7 @@ async def test_fork_mid_transaction_failure_rolls_back_every_fork_row_and_audit(
     ), "a rolled-back fork must leave zero seeded rows"
     assert int(await wf_conn.fetchval(f'SELECT count(*) FROM "{wf_schema}".admin_audit')) == (
         audit_before
-    ), "the direct engine path writes its audit row inside the transaction"
+    ), "the executed audit insert rolls back with every fork row"
 
 
 @pytest.mark.integration
@@ -2827,25 +3344,30 @@ async def test_fork_write_deadline_rolls_back_and_records_timeout_telemetry(
             f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
         )
     )
-    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    sql = fork_sql(wf_schema)
+    # Two real in-transaction pauses, each (300 ms server-side) under the
+    # 500 ms per-statement ceiling, cumulatively past the 0.5 s outer
+    # deadline: the deadline cancels the second pause and the whole
+    # transaction rolls back — no row lock involved, so the deadline reason
+    # cannot be pre-empted by a lock_timeout firing first.
+    pause_pool = InTransactionPausePool(
+        wf_pool,
+        pauses={
+            sql.source_root_lock: 0.3,
+            sql.source_node_snapshot: 0.3,
+        },
+    )
+    runner = FlowRunner(app.get(name), pause_pool, wf_schema)
 
-    # A competing FOR UPDATE on the source root stalls the fork's FOR SHARE
-    # past its write deadline: the outer deadline cancels the blocked
-    # statement and the whole transaction rolls back.
-    async with wf_conn.transaction():
-        await wf_conn.execute(
-            f'SELECT id FROM "{wf_schema}".jobs '
-            "WHERE id = $1 AND step_key = '__flow__' FOR UPDATE",
+    with pytest.raises(ForkTimeoutError) as exc_info:
+        await runner.fork_run(
             source_id,
+            overrides={"left": ForkReport(n=4)},
+            write_timeout=0.5,
         )
-        with pytest.raises(ForkTimeoutError) as exc_info:
-            await runner.fork_run(
-                source_id,
-                overrides={"left": ForkReport(n=4)},
-                write_timeout=0.05,
-            )
-        assert exc_info.value.reason == "deadline"
-        assert exc_info.value.source_run_id == source_id
+    assert exc_info.value.reason == "deadline"
+    assert exc_info.value.phase == "write"
+    assert exc_info.value.source_run_id == source_id
 
     assert (
         int(
@@ -2876,18 +3398,29 @@ async def test_fork_statement_timeout_rolls_back_with_typed_refusal(
             f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
         )
     )
-    lock_statement = fork_sql(wf_schema).source_root_lock
-    fault_pool = StatementFaultPool(
-        wf_pool,
-        fault_statement=lock_statement,
-        fault=asyncpg.exceptions.QueryCanceledError("canceling statement due to statement timeout"),
-    )
-    runner = FlowRunner(app.get(name), fault_pool, wf_schema)
+    sql = fork_sql(wf_schema)
+    # One real in-transaction pg_sleep of 1.5 s with the statement ceiling
+    # tightened to 400 ms (the deadline stays at 2 s, so the outer deadline
+    # cannot race it): PostgreSQL itself cancels the sleep server-side
+    # (57014) — the statement-timeout reason is reached on real GUCs, not
+    # an injected exception.
+    monkeypatch.setattr(fork_module, "FORK_STATEMENT_TIMEOUT_MS", 400)
+    pause_pool = InTransactionPausePool(wf_pool, pauses={sql.source_root_lock: 1.5})
+    runner = FlowRunner(app.get(name), pause_pool, wf_schema)
 
     with pytest.raises(ForkTimeoutError) as exc_info:
-        await runner.fork_run(source_id, overrides={"left": ForkReport(n=4)})
+        await runner.fork_run(
+            source_id,
+            overrides={"left": ForkReport(n=4)},
+            write_timeout=2.0,
+        )
     assert exc_info.value.reason == "statement_timeout"
-    assert exc_info.value.timeout_s == fork_module.FORK_STATEMENT_TIMEOUT_MS / 1000
+    assert exc_info.value.phase == "write"
+    assert exc_info.value.timeout_s == 0.4
+    # The ceilings the fork actually armed inside the transaction:
+    # statement_timeout tightened to 400 ms, and lock_timeout derived inside
+    # both it and the shipped 5 s pool bound (80% of 400 ms).
+    assert pause_pool.observed_gucs == [("400ms", "320ms")]
 
     assert (
         int(
@@ -2899,6 +3432,250 @@ async def test_fork_statement_timeout_rolls_back_with_typed_refusal(
     )
     timeout_points = counter_data_points(reader, "taskq.workflow.fork.timeouts")
     assert [point.attributes for point in timeout_points] == [{"reason": "statement_timeout"}]
+
+
+@pytest.mark.integration
+async def test_fork_arms_unclamped_and_deadline_clamped_ceilings(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    sql = fork_sql(wf_schema)
+    # A zero-second pause only observes the armed GUCs. At the defaults the
+    # full statement ceiling survives (15 s) and the lock budget sits inside
+    # both it and the shipped 5 s pool bound (80% share = 4 s), so a
+    # contended row lock fires 55P03 before any client-side timer.
+    default_pool = InTransactionPausePool(wf_pool, pauses={sql.source_root_lock: 0.0})
+    runner = FlowRunner(app.get(name), default_pool, wf_schema)
+
+    forked = await runner.fork_run(source_id, overrides={"left": ForkReport(n=4)})
+    assert forked.claim.created
+    assert default_pool.observed_gucs == [("15s", "4s")]
+
+    # A smaller write_timeout clamps the statement ceiling with it (2 s
+    # instead of 15 s) and the lock budget follows inside the tighter
+    # ceiling (80% of 2 s).
+    clamped_pool = InTransactionPausePool(wf_pool, pauses={sql.source_root_lock: 0.0})
+    clamped = await FlowRunner(app.get(name), clamped_pool, wf_schema).fork_run(
+        source_id,
+        overrides={"right": ForkReport(n=4)},
+        write_timeout=2.0,
+    )
+    assert clamped.claim.created
+    assert clamped_pool.observed_gucs == [("2s", "1600ms")]
+
+
+@pytest.mark.integration
+async def test_fork_lock_budget_stays_inside_the_shipped_pool_with_a_longer_checkout_bound(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    sql = fork_sql(wf_schema)
+    bounded_pool = await asyncpg.create_pool(
+        module_pg_schema.pg_dsn,
+        min_size=1,
+        max_size=2,
+        command_timeout=5.0,
+    )
+    try:
+        pause_pool = InTransactionPausePool(bounded_pool, pauses={sql.source_root_lock: 0.0})
+        runner = FlowRunner(app.get(name), pause_pool, wf_schema, acquire_timeout=10.0)
+
+        forked = await runner.fork_run(source_id, overrides={"left": ForkReport(n=4)})
+
+        assert forked.claim.created
+        assert pause_pool.observed_gucs == [("15s", "4s")]
+    finally:
+        await asyncio.wait_for(bounded_pool.close(), timeout=5.0)
+
+
+@pytest.mark.integration
+async def test_fork_pool_command_timeout_reports_measured_statement_wait(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    module_pg_schema: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    reader = setup_meter(monkeypatch)
+    sql = fork_sql(wf_schema)
+    # A pool whose client command_timeout (0.3 s) is tighter than both the
+    # server-side ceilings (statement 5 s under the 5 s deadline, lock 4 s):
+    # the client timer fires first, and the refusal must report the measured
+    # wait — the statement_timeout reason with a real elapsed figure — never
+    # a false 5 s write-deadline report.
+    bounded_pool = await asyncpg.create_pool(
+        module_pg_schema.pg_dsn,
+        min_size=1,
+        max_size=2,
+        command_timeout=0.3,
+    )
+    try:
+        pause_pool = InTransactionPausePool(bounded_pool, pauses={sql.source_root_lock: 2.0})
+        runner = FlowRunner(app.get(name), pause_pool, wf_schema)
+
+        with pytest.raises(ForkTimeoutError) as exc_info:
+            await runner.fork_run(
+                source_id,
+                overrides={"left": ForkReport(n=4)},
+                write_timeout=5.0,
+            )
+        assert exc_info.value.reason == "statement_timeout"
+        assert exc_info.value.phase == "write"
+        assert 0 < exc_info.value.timeout_s < 5.0, (
+            "a pool command_timeout firing first reports the measured wait, "
+            f"not the unreached write deadline (got {exc_info.value.timeout_s})"
+        )
+    finally:
+        await asyncio.wait_for(bounded_pool.close(), timeout=5.0)
+    timeout_points = counter_data_points(reader, "taskq.workflow.fork.timeouts")
+    assert [point.attributes for point in timeout_points] == [{"reason": "statement_timeout"}]
+
+
+@pytest.mark.integration
+async def test_fork_pre_write_read_is_bounded_on_a_plain_pool(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    sql = fork_sql(wf_schema)
+    # A slow PRE-WRITE read on a plain pool (no command_timeout of its own):
+    # the preflight's own transaction-local statement ceiling — 200 ms here,
+    # well under the 0.8 s deadline — cancels the sleep server-side, so the
+    # pre-write phase can never stall indefinitely before the write opens.
+    monkeypatch.setattr(fork_module, "FORK_STATEMENT_TIMEOUT_MS", 200)
+    pause_pool = InTransactionPausePool(wf_pool, pauses={sql.source_root: 1.5})
+    runner = FlowRunner(app.get(name), pause_pool, wf_schema)
+
+    with pytest.raises(ForkTimeoutError) as exc_info:
+        await runner.fork_run(
+            source_id,
+            overrides={"left": ForkReport(n=4)},
+            write_timeout=0.8,
+        )
+    assert exc_info.value.reason == "statement_timeout"
+    assert exc_info.value.phase == "preflight"
+    assert exc_info.value.timeout_s == 0.2
+    # A pre-write refusal must never claim a write or a rollback.
+    assert "rolled back" not in str(exc_info.value)
+    assert "refused before any write" in str(exc_info.value)
+    # The preflight's own ceilings were armed inside its READ ONLY
+    # transaction, independently of the write phase.
+    assert pause_pool.observed_gucs == [("200ms", "160ms")]
+
+
+async def test_fork_validation_refusal_records_duration_telemetry(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, name = _static_workflow()
+    reader = setup_meter(monkeypatch)
+    runner = FlowRunner(app.get(name), cast("asyncpg.Pool", object()), "validation_only")
+
+    with pytest.raises(ForkOverrideValidationError):
+        await runner.fork_run(
+            JobId(new_uuid()),
+            overrides={"left": {"n": "not-an-integer"}},
+        )
+
+    duration_points = histogram_points(reader, "taskq.workflow.fork.duration_seconds")
+    assert [point.attributes for point in duration_points] == [{"outcome": "error"}]
+
+
+@pytest.mark.integration
+async def test_reviewer_source_refusal_records_duration_telemetry(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, _ = _static_workflow()
+    reader = setup_meter(monkeypatch)
+    reviewer = RunReviewer(wf_pool, wf_schema, workflow_app=app)
+
+    with pytest.raises(ForkSourceNotFoundError):
+        await reviewer.fork_run(JobId(new_uuid()), overrides={"left": ForkReport(n=4)})
+
+    duration_points = histogram_points(reader, "taskq.workflow.fork.duration_seconds")
+    assert [point.attributes for point in duration_points] == [{"outcome": "error"}]
+
+
+@pytest.mark.integration
+async def test_reviewer_source_resolution_uses_the_fork_deadline(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    reader = setup_meter(monkeypatch)
+    sql = fork_sql(wf_schema)
+    pause_pool = InTransactionPausePool(wf_pool, pauses={sql.source_root: 1.5})
+    reviewer = RunReviewer(pause_pool, wf_schema, workflow_app=app)
+
+    with pytest.raises(ForkTimeoutError) as exc_info:
+        await reviewer.fork_run(
+            source_id,
+            overrides={"left": ForkReport(n=4)},
+            write_timeout=0.2,
+        )
+
+    assert exc_info.value.reason == "deadline"
+    assert exc_info.value.phase == "preflight"
+    assert pause_pool.observed.count(sql.source_root) == 1, (
+        "the workflow-resolution read must be cancelled by the caller's deadline "
+        "rather than running to completion before execute_fork starts"
+    )
+    duration_points = histogram_points(reader, "taskq.workflow.fork.duration_seconds")
+    assert [point.attributes for point in duration_points] == [{"outcome": "timeout"}]
+    timeout_points = counter_data_points(reader, "taskq.workflow.fork.timeouts")
+    assert [point.attributes for point in timeout_points] == [{"reason": "deadline"}]
+
+
+@pytest.mark.integration
+async def test_reviewer_fork_records_one_lifecycle_duration(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    reader = setup_meter(monkeypatch)
+    reviewer = RunReviewer(wf_pool, wf_schema, workflow_app=app)
+
+    forked = await reviewer.fork_run(source_id, overrides={"left": ForkReport(n=4)})
+
+    assert forked.claim.created
+    duration_points = histogram_points(reader, "taskq.workflow.fork.duration_seconds")
+    assert [point.attributes for point in duration_points] == [{"outcome": "created"}]
+
+
+@pytest.mark.integration
+async def test_fork_pre_write_refusal_records_duration_telemetry(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, name = _static_workflow()
+    reader = setup_meter(monkeypatch)
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+
+    # A source that does not exist is refused in the pre-write read pass —
+    # the old lifecycle started recording only after that pass, so a
+    # rejecting fleet was invisible on the duration histogram.
+    with pytest.raises(ForkSourceNotFoundError):
+        await runner.fork_run(JobId(new_uuid()), overrides={"left": ForkReport(n=4)})
+
+    duration_points = histogram_points(reader, "taskq.workflow.fork.duration_seconds")
+    assert [point.attributes for point in duration_points] == [{"outcome": "error"}]
 
 
 @pytest.mark.integration

@@ -174,12 +174,15 @@ WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
 # 10. the user's ``aggregate=`` fn input (decision c): the children's
 # result rows — a read; the fn runs over these at read time. Ordered by
 # ``id`` to match the join's ordered parent read and use the ``(parent_id, id)``
-# index. Metadata lets a seeded fork's auto-join supply the same full collect
-# when the fork has no item rows; a seeded join whose result has since been
-# swept to NULL is still returned (fail-closed at the reader) instead of
-# silently masquerading as an empty map.
+# index. A boolean seeded-join marker (not the full metadata blob) lets a
+# seeded fork's auto-join supply the same full collect when the fork has no
+# item rows; a seeded join whose result has since been swept to NULL is
+# still returned (fail-closed at the reader) instead of silently
+# masquerading as an empty map. Ordinary item rows never ship their
+# metadata across the wire.
 PROGRESS_CHILD_RESULTS_SQL = """\
-SELECT id, step_key, status::text AS status, result, metadata
+SELECT id, step_key, status::text AS status, result,
+       COALESCE(jsonb_typeof(metadata->'wf_fork_seed') = 'object', FALSE) AS fork_seeded
 FROM {schema}.jobs
 WHERE parent_id = $1::uuid AND status = 'succeeded'
   AND (result IS NOT NULL OR metadata ? 'wf_fork_seed')
