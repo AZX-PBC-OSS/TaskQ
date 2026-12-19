@@ -34,6 +34,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sys
 import types
 import uuid
@@ -49,10 +50,26 @@ pytest.importorskip("fastapi", reason="requires taskq[fastapi]")
 pytest.importorskip("jinja2")
 from fastapi import FastAPI
 
+from taskq._ids import new_uuid
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.admin import create_router, setup_admin_state
-from taskq.workflows import FlowRunner, Promise, WorkflowApp, build, map_source, step
+from taskq.workflows import (
+    Done,
+    Exit,
+    FlowRunner,
+    Promise,
+    Refine,
+    RouteArm,
+    WorkflowApp,
+    build,
+    loop,
+    map_source,
+    route,
+    sink,
+    step,
+)
 from taskq.workflows.api import GateDecl
+from tests._wf_fixtures import seed_edge, seed_flow
 
 from . import bounded, revision_memo
 from ._fixtures import workflows_page_runtime_report
@@ -68,6 +85,10 @@ class Approval(BaseModel):
 
 
 class Ingest(BaseModel):
+    doc_id: str
+
+
+class AlternateIngest(BaseModel):
     doc_id: str
 
 
@@ -113,6 +134,54 @@ async def _doomed_solo(ctx: Any, params: Ingest) -> str:
     raise RuntimeError("the doomed solo's permanent failure")
 
 
+_REVIEW_CUSTOM_TOKEN = "review-secret-word"
+_REVIEW_DECISION_SECRET = "sk-canary-decision-1234567890"
+_REVIEW_UPSTREAM_SECRET = "sk-canary-upstream-1234567890"
+
+
+def _review_mask(text: str) -> str:
+    return text.replace(_REVIEW_CUSTOM_TOKEN, "[tenant]")
+
+
+async def _review_source(ctx: Any, params: Ingest) -> list[Ingest | AlternateIngest]:
+    await ctx.record_decision(
+        "review.source",
+        "accepted",
+        reason=f"actor chose the source {_REVIEW_CUSTOM_TOKEN}",
+        alternatives=["accept", "reject"],
+        data={"doc": params.doc_id, "token": _REVIEW_DECISION_SECRET},
+    )
+    return [params]
+
+
+async def _review_branch(ctx: Any, item: Ingest) -> dict[str, object]:
+    return {
+        "doc_id": item.doc_id,
+        "note": _REVIEW_UPSTREAM_SECRET,
+        "marker": _REVIEW_CUSTOM_TOKEN,
+    }
+
+
+async def _review_alternate(ctx: Any, item: AlternateIngest) -> dict[str, object]:
+    return {"doc_id": item.doc_id, "alternate": True}
+
+
+async def _review_never(ctx: Any, params: Any) -> str:
+    raise AssertionError("a skipped body must never run")
+
+
+def _review_always_skip(_state: object) -> bool:
+    return True
+
+
+async def _review_exit(ctx: Any, params: Any) -> Exit[str]:
+    return Exit("review-finished")
+
+
+async def _review_tail(ctx: Any, params: Any) -> str:
+    raise AssertionError("an exit-skipped tail must never run")
+
+
 @pytest.fixture
 def demo_app_module() -> Iterator[types.ModuleType]:
     """The typed door's source (the host's WorkflowApp) — mounted into
@@ -156,6 +225,22 @@ def demo_app_module() -> Iterator[types.ModuleType]:
     def nocapture_flow() -> Promise[object]:
         return build(step(_doomed_solo, Ingest(doc_id="d1"), key="solo-doomed"))
 
+    @app_obj.workflow("admin_review_flow", redact=_review_mask)
+    def review_flow() -> Promise[object]:
+        src = step(_review_source, Ingest(doc_id="d1"), key="src")
+        routed = route(
+            src,
+            {
+                Ingest: RouteArm(body=_review_branch),
+                AlternateIngest: RouteArm(body=_review_alternate),
+            },
+        )
+        optional = step(_review_never, routed, key="optional", skip=_review_always_skip)
+        finish = step(_review_exit, routed, key="finish")
+        tail = step(_review_tail, finish, key="tail")
+        sink(optional, tail)
+        return build(finish)
+
     module.app = app_obj  # type: ignore[attr-defined]
     sys.modules[MODULE_NAME] = module
     yield module
@@ -179,11 +264,13 @@ def _csrf_of(client: Any) -> str:
     return token
 
 
-def _make_admin_app(pool: asyncpg.Pool, schema: str, wf_app: Any = None) -> FastAPI:
-    bundle = create_router(pool, schema=schema, base_path="", workflow_app=wf_app)
+def _make_admin_app(
+    pool: asyncpg.Pool, schema: str, wf_app: Any = None, *, base_path: str = ""
+) -> FastAPI:
+    bundle = create_router(pool, schema=schema, base_path=base_path, workflow_app=wf_app)
     app = FastAPI()
     setup_admin_state(app, bundle)
-    app.include_router(bundle.router)
+    app.include_router(bundle.router, prefix=base_path)
     return app
 
 
@@ -705,6 +792,24 @@ async def test_g7_rows_equal_the_rendered_state(
     # The derivation's output is the page's status line.
     assert boot["state"]["status"] == view.derive()
 
+    # The live snapshot carries the same compact decision metadata as the
+    # server-rendered Decisions column.
+    from taskq.web.admin._wf_rows import run_state_json
+
+    node = view.nodes[0]
+    node.blocking_reason = "join"
+    node.wf_route = {"chosen": ["approve"]}
+    node.wf_skip = {"cause": "route"}
+    node.wf_exit = {"exit_from": "finish"}
+    node.wf_loop_outcome = {"outcome": "refine", "iteration": 2}
+    snapshot_by_key = {item["key"]: item for item in run_state_json(view, seq=2)["nodes"]}
+    snapshot_node = snapshot_by_key[node.key]
+    assert snapshot_node["blocking_reason"] == "join"
+    assert snapshot_node["wf_route"] == {"chosen": ["approve"]}
+    assert snapshot_node["wf_skip"] == {"cause": "route"}
+    assert snapshot_node["wf_exit"] == {"exit_from": "finish"}
+    assert snapshot_node["wf_loop_outcome"] == {"outcome": "refine", "iteration": 2}
+
 
 # ── the page script's observable behaviour (Node + fake DOM) ────────────
 
@@ -761,6 +866,9 @@ def test_the_run_page_script_handles_its_interactions_and_renders_hostile_state_
     assert unknown["chipClass"] == f"{BADGE_CHIP_BASE}{STATUS_CHIP_CLASSES['pending']}", unknown
     assert unknown["chipText"] == "exploded status", unknown
     assert "wf-st-pending" in unknown["graphClass"].split(), unknown
+    assert "blocking_reason: join" in frames["decisionCell"], frames
+    assert 'wf_skip: {"cause":"route"}' in frames["decisionCell"], frames
+    assert unknown["decisionCellCleared"] == "-", unknown
 
     # One confirm per rerun, and a declined confirm submits nothing.
     live = facts["liveFormConfirm"]
@@ -844,6 +952,82 @@ def test_the_run_page_script_handles_its_interactions_and_renders_hostile_state_
     # SVG or a deliberate clear: no hostile byte ever rode markup.
     allowed = {"", facts["mermaidMarkup"]}
     assert [write for write in facts["markupWrites"] if write["markup"] not in allowed] == []
+
+
+def test_the_run_page_script_opens_panels_from_node_rows_and_renders_review_details() -> None:
+    """Clicking a Nodes table row or activating its node-key button opens the
+    node panel; interactive controls inside the row (a rerun form field) do not.
+    The panel renders the decided route metadata, resolved upstream parent
+    inputs (including honest omission reasons), and recorded decisions."""
+    facts = workflows_page_runtime_report()
+    boot = facts["boot"]
+    run_url = f"{boot['basePath']}/api/runs/{boot['runId']}"
+    table = facts["nodesTable"]
+    assert table["rowClickUrls"] == [f"{run_url}/nodes/solo"], table
+    assert table["openerClickUrls"] == [f"{run_url}/nodes/done"], table
+    assert table["openerKeyUrls"] == [f"{run_url}/nodes/done"], table
+    assert table["openerSpaceUrls"] == [f"{run_url}/nodes/done"], table
+    assert table["jobLinkClickUrls"] == [], table
+    assert table["interactiveClickUrls"] == [], table
+    text = table["donePanel"]["text"]
+    assert "wf_route: " in text, text
+    assert "upstream parent inputs (104)" in text, text
+    assert "100 additional upstream parent inputs omitted (total 104)." in text, text
+    assert "parent src (succeeded)" in text, text
+    assert "parent failed-parent (failed)" in text, text
+    assert "omitted: parent status is failed (not succeeded)" in text, text
+    assert "omitted: the parent result exceeds the display budget" in text, text
+    assert "omitted: beyond the parent display limit" in text, text
+    assert "decisions (1)" in text, text
+    assert "iter 0 route.choice=approve" in text, text
+    assert "the actor's reason" in text, text
+    assert "More decisions are recorded; showing the first 1." in text, text
+    assert table["loadMoreUrls"] == [
+        f"{run_url}/nodes/done?decisions_cursor=2026-09-27T12%3A00%3A00%2B00%3A00%7C1&decisions_only=1",
+        f"{run_url}/nodes/done?decisions_cursor=2026-09-27T12%3A00%3A01%2B00%3A00%7C2&decisions_only=1",
+    ], table["loadMoreUrls"]
+    after_more_text = table["donePanelAfterMore"]["text"]
+    assert "decisions (3)" in after_more_text, after_more_text
+    assert "iter 1 route.choice=continue" in after_more_text, after_more_text
+    assert "iter 2 route.followup=finish" in after_more_text, after_more_text
+    assert "More decisions are recorded" not in after_more_text, after_more_text
+    assert table["focusAndAnnouncements"] == {
+        "openFocusOnHeading": True,
+        "openAnnouncement": "Loaded node done (succeeded).",
+        "loadMoreSameButton": True,
+        "loadMoreFocusKeptOnButton": True,
+        "loadMorePage2Announcement": "Loaded 1 more decisions; showing 2.",
+        "lastPageFocusTag": "DIV",
+        "lastPageFocusDecision": "route.followup",
+        "loadMorePage3Announcement": "Loaded 1 more decisions; showing 3.",
+    }
+    assert table["mapChild"]["control"]["tagName"] == "BUTTON", table["mapChild"]
+    assert table["mapChild"]["control"]["type"] == "button", table["mapChild"]
+    assert "focus-visible:ring-2" in table["mapChild"]["control"]["className"], table["mapChild"]
+    assert table["mapChild"]["urls"] == [f"{run_url}/nodes/done?map_index=1"], table["mapChild"]
+    assert table["mapChild"]["panelKey"] == "done #1", table["mapChild"]
+    assert (
+        "Earlier decisions may have been pruned by event retention."
+        in (facts["panel"]["pruned"]["text"])
+    ), facts["panel"]["pruned"]
+    assert table["liveRegions"] == {
+        "statusRegionCount": 1,
+        "statusRole": "status",
+        "statusAriaLive": "polite",
+        "errorRole": "alert",
+        "errorAriaLive": "assertive",
+    }
+    assert table["donePanel"]["scrollTabIndexes"] == ["0"], table
+    assert table["donePanel"]["jobHref"] == "/mnt/app/jobs/job-done", table
+    assert table["donePanel"]["jobHidden"] is False, table
+
+
+def test_the_run_page_panel_keeps_the_latest_node_when_reads_finish_out_of_order() -> None:
+    """A slower earlier node read never replaces the operator's newer selection."""
+    facts = workflows_page_runtime_report()
+    panel = facts["nodesTable"]["outOfOrderPanel"]
+    assert panel["afterLatest"] == "done", panel
+    assert panel["afterStale"] == "done", panel
 
 
 async def test_the_pages_degrade_when_the_workflow_tables_are_absent(
@@ -1437,3 +1621,447 @@ async def test_the_node_panel_honors_the_capture_policies(
         assert io["capture_suppressed"] is True, (
             "CONTRACT: the suppression is a NAMED state, never a silent blank"
         )
+
+
+async def test_run_page_renders_links_trace_and_review_metadata(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    demo_app_module: Any,
+) -> None:
+    """The run detail page surfaces the new review surfaces: clickable node
+    rows (semantic button + row click), per-node job links, the chronological
+    step trace from RunReviewer.get_trace, and the engine/actor decisions."""
+    schema = module_pg_schema.schema_name
+    compiled = sys.modules[MODULE_NAME].app.get("admin_review_flow")  # type: ignore[attr-defined]
+    runner = FlowRunner(compiled, module_pg_pool, schema)
+    claim = await runner.create_flow()
+    run_id = str(claim.flow_id)
+    assert await runner.drive(claim.flow_id) == "terminal"
+    src_job_id = await module_pg_pool.fetchval(
+        f'SELECT id FROM "{schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'src'",
+        claim.flow_id,
+    )
+    app = _make_admin_app(module_pg_pool, schema, wf_app=sys.modules[MODULE_NAME].app)  # type: ignore[attr-defined]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.get(f"/workflows/{run_id}")
+    assert resp.status_code == 200, resp.text[:500]
+    html = resp.text
+    # Clickable, keyboard-accessible node rows: a real button per node key and
+    # the row's pointer affordance.
+    assert 'data-wf-node-open="src"' in html and '<button type="button"' in html
+    assert "focus-visible:ring-2" in html
+    # Each node links to its job detail page.
+    assert f'href="/jobs/{src_job_id}"' in html
+    # The chronological step trace (RunReviewer.get_trace) renders engine and
+    # actor decision events.
+    assert 'data-wf="step-trace"' in html
+    trace_region = html.split('aria-label="Step trace events"', 1)[1].split(">", 1)[0]
+    assert 'tabindex="0"' in trace_region
+    for name in (
+        "review.source",
+        "route.selected",
+        "route.rejected",
+        "step.skipped",
+        "exit.selected",
+    ):
+        assert f'data-wf-trace-name="{name}"' in html, f"missing trace event {name}"
+    # Actor decisions are redacted at write (built-in chain + hook) and the
+    # node table carries the compact engine metadata.
+    assert _REVIEW_CUSTOM_TOKEN not in html
+    assert _REVIEW_DECISION_SECRET not in html
+    assert "wf_route:" in html and "wf_skip:" in html and "wf_exit:" in html
+    assert "blocking_reason:" in html or "blocking_reason" in html
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        src = await client.get(f"/api/runs/{run_id}/nodes/src")
+        finish = await client.get(f"/api/runs/{run_id}/nodes/finish")
+        optional = await client.get(f"/api/runs/{run_id}/nodes/optional")
+        tail = await client.get(f"/api/runs/{run_id}/nodes/tail")
+    assert src.status_code == finish.status_code == optional.status_code == tail.status_code == 200
+    src_body = src.json()
+    assert src_body["job_id"] == str(src_job_id)
+    assert src_body["wf_route"] is not None, src_body
+    assert src_body["wf_route"]["chosen"], src_body["wf_route"]
+    assert src_body["wf_route"]["skipped"], src_body["wf_route"]
+    decision_names = {d["name"] for d in src_body["decisions"]}
+    assert {"review.source", "route.selected", "route.rejected"} <= decision_names, decision_names
+    assert _REVIEW_DECISION_SECRET not in str(src_body["decisions"])
+    assert _REVIEW_CUSTOM_TOKEN not in str(src_body["decisions"])
+    finish_body = finish.json()
+    assert finish_body["wf_exit"] is not None, finish_body
+    assert finish_body["wf_exit"]["exit_from"] == "finish"
+    assert optional.json()["wf_skip"] == {"cause": "predicate", "source": "optional"}
+    assert tail.json()["wf_skip"] == {"cause": "exit", "source": "finish"}
+    # Resolved upstream parent inputs ride the panel redacted (built-in chain +
+    # the workflow's declared hook), keyed by parent step with honest stubs.
+    upstream = finish_body["upstream"]
+    assert upstream, finish_body
+    live_inputs = [item for item in upstream if item["omitted_reason"] is None]
+    assert live_inputs, upstream
+    dumped_upstream = json.dumps(upstream)
+    assert _REVIEW_UPSTREAM_SECRET not in dumped_upstream, dumped_upstream
+    assert _REVIEW_CUSTOM_TOKEN not in dumped_upstream, dumped_upstream
+    assert "***" in dumped_upstream or "[tenant]" in dumped_upstream
+
+    # The mounted base_path prefixes every node's job link.
+    prefixed = _make_admin_app(
+        module_pg_pool,
+        schema,
+        wf_app=sys.modules[MODULE_NAME].app,  # type: ignore[attr-defined]
+        base_path="/taskq/admin",
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=prefixed), base_url="http://test"
+    ) as client:
+        pref_resp = await client.get(f"/taskq/admin/workflows/{run_id}")
+    assert pref_resp.status_code == 200, pref_resp.text[:500]
+    assert f'href="/taskq/admin/jobs/{src_job_id}"' in pref_resp.text
+
+
+async def test_node_panel_reports_honest_upstream_omission_reasons(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+) -> None:
+    """A parent that did not succeed or whose stored result is gone is an
+    honest UpstreamInput stub, never a silently missing parent entry."""
+    schema = module_pg_schema.schema_name
+    flow_id = await seed_flow(clean_pg_conn, schema, status="failed")
+    child_id = new_uuid()
+    missing_result_id = new_uuid()
+    failed_parent_id = new_uuid()
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".jobs (id, actor, queue, payload, max_attempts, '
+        "retry_kind, status, step_key, deps_pending, map_index, metadata, fairness_key, result) "
+        "VALUES ($1, 'wf', 'default', '{}', 1, 'transient', 'pending', 'child', 2, NULL, "
+        "$2::jsonb, $3, NULL), "
+        "($4, 'wf', 'default', '{}', 1, 'transient', 'succeeded', 'parent-empty', 0, NULL, "
+        "$2::jsonb, $3, NULL), "
+        "($5, 'wf', 'default', '{}', 1, 'transient', 'failed', 'parent-failed', 0, NULL, "
+        "$2::jsonb, $3, '{\"value\": 1}'::jsonb)",
+        child_id,
+        json.dumps({"flow_id": str(flow_id), "blocking_reason": "join"}),
+        str(flow_id),
+        missing_result_id,
+        failed_parent_id,
+    )
+    await seed_edge(clean_pg_conn, schema, child_id, missing_result_id, flow_id)
+    await seed_edge(clean_pg_conn, schema, child_id, failed_parent_id, flow_id)
+    app = _make_admin_app(module_pg_pool, schema)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.get(f"/api/runs/{flow_id}/nodes/child")
+        assert resp.status_code == 200, resp.text[:500]
+        by_parent = {item["step_key"]: item for item in resp.json()["upstream"]}
+        assert by_parent["parent-empty"]["omitted_reason"] == "result_expired"
+        assert by_parent["parent-failed"]["omitted_reason"] == "not_succeeded"
+        assert by_parent["parent-empty"]["value"] is None
+        assert by_parent["parent-failed"]["value"] is None
+        assert resp.json()["blocking_reason"] == "join"
+        page = await client.get(f"/workflows/{flow_id}")
+        assert page.status_code == 200, page.text[:500]
+        assert "blocking_reason:" in page.text and "join" in page.text
+
+        await clean_pg_conn.execute(
+            f'INSERT INTO "{schema}".job_events (job_id, kind, detail) '
+            "SELECT $1, 'decision', jsonb_build_object("
+            "'version', 1, 'origin', 'actor', 'name', 'review.choice', 'outcome', 'approve', "
+            "'step_key', 'child') "
+            "FROM generate_series(1, 101)",
+            child_id,
+        )
+        truncated = await client.get(f"/api/runs/{flow_id}/nodes/child")
+        assert truncated.status_code == 200, truncated.text[:500]
+        truncated_body = truncated.json()
+        assert len(truncated_body["decisions"]) == 100
+        assert truncated_body["decisions_truncated"] is True
+        next_cursor = truncated_body["decisions_next_cursor"]
+        assert isinstance(next_cursor, str) and "|" in next_cursor
+
+        second_page = await client.get(
+            f"/api/runs/{flow_id}/nodes/child",
+            params={"decisions_cursor": next_cursor},
+        )
+        assert second_page.status_code == 200, second_page.text[:500]
+        second_body = second_page.json()
+        assert len(second_body["decisions"]) == 1
+        assert second_body["decisions_truncated"] is False
+        assert second_body["decisions_next_cursor"] is None
+
+        bad_cursor = await client.get(
+            f"/api/runs/{flow_id}/nodes/child",
+            params={"decisions_cursor": "not-a-cursor"},
+        )
+        assert bad_cursor.status_code == 400
+
+
+async def test_node_panel_caps_upstream_entries_and_workflow_trace_paginates(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+) -> None:
+    """Large fan-ins cap serialized panel upstream rows at 100 with the full
+    count, and workflow detail trace pagination walks forward cursors and
+    surfaces pruned decision history."""
+    schema = module_pg_schema.schema_name
+    flow_id = await seed_flow(clean_pg_conn, schema, status="succeeded")
+    sink_id = new_uuid()
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".jobs (id, actor, queue, payload, max_attempts, '
+        "retry_kind, status, step_key, deps_pending, map_index, metadata, fairness_key, result) "
+        "VALUES ($1, 'wf', 'default', '{}', 1, 'transient', 'succeeded', 'join', 0, NULL, "
+        "$2::jsonb, $3, '{\"value\": 1}'::jsonb)",
+        sink_id,
+        json.dumps({"flow_id": str(flow_id)}),
+        str(flow_id),
+    )
+    await clean_pg_conn.execute(
+        f"""WITH parents AS (
+                SELECT uuidv7() AS id, gs FROM generate_series(1, 105) AS gs
+            ),
+            ins_jobs AS (
+                INSERT INTO "{schema}".jobs (
+                    id, actor, queue, payload, max_attempts, retry_kind, status,
+                    step_key, deps_pending, map_index, metadata, fairness_key, result,
+                    started_at, finished_at
+                )
+                SELECT id, 'wf', 'default', '{{}}', 1, 'transient', 'succeeded',
+                       'p_' || gs::text, 0, NULL, $1::jsonb, $2,
+                       jsonb_build_object('value', gs), now(), now()
+                FROM parents
+                RETURNING id
+            )
+            INSERT INTO "{schema}".wf_edge (flow_id, parent_id, child_id)
+            SELECT $3::uuid, id, $4::uuid FROM ins_jobs""",
+        json.dumps({"flow_id": str(flow_id)}),
+        str(flow_id),
+        flow_id,
+        sink_id,
+    )
+    app = _make_admin_app(module_pg_pool, schema)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        panel_resp = await client.get(f"/api/runs/{flow_id}/nodes/join")
+        assert panel_resp.status_code == 200, panel_resp.text[:500]
+        panel_body = panel_resp.json()
+        assert panel_body["upstream_total"] == 105
+        assert len(panel_body["upstream"]) == 100
+
+        # 105 parents x 3 lifecycle timestamps > 200 trace page size.
+        first_trace = await client.get(f"/workflows/{flow_id}")
+        assert first_trace.status_code == 200, first_trace.text[:500]
+        assert 'data-wf="trace-next"' in first_trace.text
+        assert 'data-wf="trace-decisions-pruned"' not in first_trace.text
+        match = re.search(r'href="([^"]+\?trace_cursor=[^"]+)"', first_trace.text)
+        assert match is not None, first_trace.text
+        next_href = match.group(1)
+
+        second_trace = await client.get(next_href)
+        assert second_trace.status_code == 200, second_trace.text[:500]
+        assert 'data-wf="trace-first"' in second_trace.text
+        assert 'data-wf="trace-table"' in second_trace.text
+
+        bad_trace = await client.get(f"/workflows/{flow_id}", params={"trace_cursor": "bad"})
+        assert bad_trace.status_code == 400
+
+        await clean_pg_conn.execute(
+            f'INSERT INTO "{schema}".job_events_prune_state '
+            "(singleton, pruned_through_id, updated_at) "
+            "VALUES (true, 1, now() + interval '1 minute') "
+            "ON CONFLICT (singleton) DO UPDATE "
+            "SET pruned_through_id = EXCLUDED.pruned_through_id, "
+            "    updated_at = EXCLUDED.updated_at"
+        )
+        pruned_trace = await client.get(f"/workflows/{flow_id}")
+        assert pruned_trace.status_code == 200, pruned_trace.text[:500]
+        assert 'data-wf="trace-decisions-pruned"' in pruned_trace.text
+
+        pruned_panel = await client.get(f"/api/runs/{flow_id}/nodes/join")
+        assert pruned_panel.status_code == 200, pruned_panel.text[:500]
+        assert pruned_panel.json()["decisions_possibly_pruned"] is True
+
+        narrow_decisions = await client.get(
+            f"/api/runs/{flow_id}/nodes/join", params={"decisions_only": "1"}
+        )
+        assert narrow_decisions.status_code == 200, narrow_decisions.text[:500]
+        narrow_body = narrow_decisions.json()
+        assert set(narrow_body) == {
+            "decisions",
+            "decisions_possibly_pruned",
+            "decisions_truncated",
+            "decisions_next_cursor",
+        }
+        assert narrow_body["decisions_possibly_pruned"] is True
+
+
+async def test_node_panel_decisions_only_skips_io_hydration_and_full_panel_caps_total_bytes(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Narrow decision pagination calls only list_decisions, and full panel
+    reads cap aggregate hydrated upstream parent bytes."""
+    schema = module_pg_schema.schema_name
+    flow_id = await seed_flow(clean_pg_conn, schema, status="succeeded", workflow="wf_panel_budget")
+    combine_id = new_uuid()
+    await clean_pg_conn.execute(
+        f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, max_attempts, retry_kind, status,
+                attempt, step_key, metadata, fairness_key
+            )
+            VALUES ($1, 'wf', 'default', '{{}}'::jsonb, 1, 'transient', 'succeeded',
+                    1, 'combine', jsonb_build_object('flow_id', $2::text), $2::text)""",
+        combine_id,
+        str(flow_id),
+    )
+    large_blob = "B" * (450 * 1024)
+    large_result = json.dumps({"v": large_blob})
+    for idx in range(6):
+        parent_id = new_uuid()
+        await clean_pg_conn.execute(
+            f"""INSERT INTO "{schema}".jobs (
+                    id, actor, queue, payload, result, result_size_bytes,
+                    max_attempts, retry_kind, status, attempt, step_key,
+                    metadata, fairness_key
+                )
+                VALUES ($1, 'wf', 'default', '{{}}'::jsonb, $2::jsonb, $3,
+                        1, 'transient', 'succeeded', 1, $4,
+                        jsonb_build_object('flow_id', $5::text), $5::text)""",
+            parent_id,
+            large_result,
+            len(large_result.encode("utf-8")),
+            f"parent_{idx}",
+            str(flow_id),
+        )
+        await seed_edge(clean_pg_conn, schema, combine_id, parent_id, flow_id)
+    await clean_pg_conn.execute(
+        f"""INSERT INTO "{schema}".job_events (job_id, kind, detail)
+            SELECT $1, 'decision', jsonb_build_object(
+                'version', 1, 'origin', 'actor', 'name', 'step.check',
+                'outcome', 'ok', 'step_key', 'combine')
+            FROM generate_series(1, 102)""",
+        combine_id,
+    )
+
+    app = _make_admin_app(module_pg_pool, schema)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        full = await client.get(f"/api/runs/{flow_id}/nodes/combine")
+        assert full.status_code == 200, full.text[:500]
+        full_body = full.json()
+        assert len(full_body["upstream"]) == 6
+        hydrated = [item for item in full_body["upstream"] if item["omitted_reason"] is None]
+        budgeted = [
+            item for item in full_body["upstream"] if item["omitted_reason"] == "budget_exceeded"
+        ]
+        # 4 * 450 KiB fits under the 2 MiB panel aggregate cap; the remaining
+        # parents report budget_exceeded rather than hydrating unbounded bytes.
+        assert len(hydrated) == 4
+        assert len(budgeted) == 2
+        assert full_body["decisions_truncated"] is True
+        cursor = full_body["decisions_next_cursor"]
+        assert cursor is not None
+
+        from taskq.workflows import RunReviewer
+
+        async def _forbid_io(*args: object, **kwargs: object) -> None:
+            raise AssertionError(f"decisions_only must not call get_step_io_view: {args} {kwargs}")
+
+        monkeypatch.setattr(RunReviewer, "get_step_io_view", _forbid_io)
+        more = await client.get(
+            f"/api/runs/{flow_id}/nodes/combine",
+            params={"decisions_cursor": cursor, "decisions_only": "1"},
+        )
+        assert more.status_code == 200, more.text[:500]
+        more_body = more.json()
+        assert len(more_body["decisions"]) == 2
+        assert more_body["decisions_truncated"] is False
+        assert more_body["decisions_next_cursor"] is None
+
+
+async def test_loop_iteration_coordinates_render_across_all_admin_decision_surfaces(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """Repeated decision names across loop iterations show iter coordinates on
+    the run page trace table, the node panel payload, and the job detail page."""
+    _ = clean_pg_conn
+    schema = module_pg_schema.schema_name
+
+    async def loop_body(ctx: Any, count: int) -> Done[int] | Refine[int]:
+        await ctx.record_decision(
+            "loop.check",
+            "refine" if count == 0 else "done",
+            reason=f"pass {count}",
+        )
+        if count == 0:
+            return Refine(1)
+        return Done(count)
+
+    app_obj = WorkflowApp()
+
+    @app_obj.workflow("admin_loop_iter_flow")
+    def loop_flow() -> Promise[object]:
+        return build(loop("refine_step", loop_body, initial=0, max_iterations=3))
+
+    runner = FlowRunner(app_obj.get("admin_loop_iter_flow"), module_pg_pool, schema)
+    claim = await runner.create_flow()
+    assert await runner.drive(claim.flow_id) == "terminal"
+
+    app = _make_admin_app(module_pg_pool, schema, wf_app=app_obj)
+    transport = httpx.ASGITransport(app=app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        run_page = await client.get(f"/workflows/{claim.flow_id}")
+        assert run_page.status_code == 200, run_page.text[:500]
+        assert "refine_step iter 0" in run_page.text
+        assert "refine_step iter 1" in run_page.text
+
+        panel_resp = await client.get(f"/api/runs/{claim.flow_id}/nodes/refine_step")
+        assert panel_resp.status_code == 200, panel_resp.text[:500]
+        panel_body = panel_resp.json()
+        loop_job_id = panel_body["job_id"]
+        check_decisions = [d for d in panel_body["decisions"] if d["name"] == "loop.check"]
+        assert [d["iteration"] for d in check_decisions] == [0, 1]
+
+        job_page = await client.get(f"/jobs/{loop_job_id}")
+        assert job_page.status_code == 200, job_page.text[:500]
+        assert "refine_step iter 0" in job_page.text
+        assert "refine_step iter 1" in job_page.text
+
+
+async def test_node_panel_does_not_disguise_a_redaction_failure_as_a_missing_node(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A presentation-hook failure stays a server error, not a false 404."""
+    schema = module_pg_schema.schema_name
+
+    def broken_mask(_text: str) -> str:
+        raise ValueError("the tenant redaction hook failed")
+
+    app_obj = WorkflowApp()
+
+    @app_obj.workflow("admin_broken_redaction_flow", redact=broken_mask)
+    def broken_redaction_flow() -> Promise[object]:
+        return build(step(_plain_body, Ingest(doc_id="d1"), key="solo"))
+
+    compiled = app_obj.get("admin_broken_redaction_flow")
+    runner = FlowRunner(compiled, module_pg_pool, schema)
+    claim = await runner.create_flow()
+    assert await runner.drive(claim.flow_id) == "terminal"
+    app = _make_admin_app(module_pg_pool, schema, wf_app=app_obj)
+    transport = httpx.ASGITransport(app=app, raise_app_exceptions=False)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get(f"/api/runs/{claim.flow_id}/nodes/solo")
+
+    assert resp.status_code == 500, resp.text[:500]
+    assert "Node not found" not in resp.text

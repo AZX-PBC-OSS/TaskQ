@@ -901,3 +901,17 @@ def test_the_workflow_run_machinery_boots_without_dynamic_codegen(
     # shape): the page says so instead of rendering a blank box.
     assert result["streamState"] == "static"
     assert "graph renderer unavailable" in result["streamText"]
+
+
+def test_the_workflow_run_rows_and_panel_work_under_the_no_codegen_ban() -> None:
+    """Clicking a Nodes row and keyboard-activating its node button open the
+    node detail panel under V8's literal dynamic-code-generation ban."""
+    from ._fixtures import workflows_page_runtime_report_no_codegen
+
+    facts = workflows_page_runtime_report_no_codegen()
+    boot = facts["boot"]
+    run_url = f"{boot['basePath']}/api/runs/{boot['runId']}"
+    table = facts["nodesTable"]
+    assert table["rowClickUrls"] == [f"{run_url}/nodes/solo"], table
+    assert table["openerKeyUrls"] == [f"{run_url}/nodes/done"], table
+    assert table["interactiveClickUrls"] == [], table

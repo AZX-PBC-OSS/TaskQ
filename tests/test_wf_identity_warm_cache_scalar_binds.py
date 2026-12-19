@@ -272,7 +272,7 @@ async def test_warm_admin_node_panel_bind_serves_high_identity(
     # Warm the child-addressing statement pre-POST. 404 is the cold row's
     # outcome; the statement itself is parsed and cached by this call.
     with pytest.raises(HTTPException) as cold:
-        await endpoint(run_id, "review", pool, schema, LOW)
+        await endpoint(run_id, "review", pool=pool, schema=schema, map_index=LOW, wf_app=None)
     assert cold.value.status_code == 404
 
     await _post(control, schema)
@@ -283,7 +283,7 @@ async def test_warm_admin_node_panel_bind_serves_high_identity(
         _wsql,
         NodeSpec(flow_id=run_id, step_key="review", actor="wf", queue="default", map_index=HIGH),
     )
-    panel = await endpoint(run_id, "review", pool, schema, HIGH)
+    panel = await endpoint(run_id, "review", pool=pool, schema=schema, map_index=HIGH, wf_app=None)
     assert panel["map_index"] == HIGH
     assert panel["key"] == "review"
 

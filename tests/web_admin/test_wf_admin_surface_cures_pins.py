@@ -10,15 +10,16 @@ display chain, the skip-rearm predicate:
   named refusal (the CLI) / the audited refusal row + the ``rerun-raced``
   banner (the route — the audited-refusal law).
 - R2-2 the CAPTURE FACE'S DISPLAY MASK: the input/result faces re-run
-  ``_redact_io_doc`` at display; the capture face trusted the write. The
-  fix: the capture face runs the same display-time chain (a
-  pre-chain-release write's raw canary renders masked).
+  the shared ``redact_json_doc`` chain at display; the capture face
+  trusted the write. The fix: the capture face runs the same
+  display-time chain (a pre-chain-release write's raw canary renders
+  masked).
 - R2-3 the BOUNDED WALK: the result face walked/dumped the ENTIRE doc
   before the 10k display bound (a multi-MB row = a multi-MB walk per
-  drill-down). The fix: ``_bounded_io_projection`` pre-trims the doc
-  (depth/node/char budgets) before the redaction walk, the served text
-  stays POST-redaction (the honesty law), and the named size arm rides
-  the face (``walk_note``) — never a silent discard.
+  drill-down). The fix: the shared ``bounded_value_view`` pre-trims the
+  doc (depth/node/char budgets) before the redaction walk, the served
+  text stays POST-redaction (the honesty law), and the named size arm
+  rides the face (``walk_note``), never a silent discard.
 - R2-4 the SKIP-REARM'S PREDICATE: ``result ? 'skipped'`` was
   key-existence — a foreign writer's ``{"skipped": false}`` matched and
   had its result DELETED. The fix: the engine's own SKIPPED_RESULT
@@ -457,31 +458,34 @@ def test_the_walk_projection_bounds_a_multi_mb_doc() -> None:
     drill-down), and a pathological DEPTH cannot recurse the walk into
     a RecursionError. An under-budget doc is untouched (no note, no
     trim)."""
-    from taskq.web.admin import _wf_actions
+    from taskq._io_redact import WalkBudget, bounded_value_view
 
+    budget = WalkBudget()
     blob = "A" * 2_000_000
-    _projected, note, stats = _wf_actions._bounded_io_projection({"blob": blob})
-    assert stats["chars"] <= _wf_actions._WALK_CHAR_BUDGET, (
-        f"CONTRACT: the walk is CHAR-bounded — processed {stats['chars']} for a "
+    view = bounded_value_view({"blob": blob})
+    assert view.chars_served <= budget.max_chars, (
+        f"CONTRACT: the walk is CHAR-bounded: processed {view.chars_served} for a "
         f"2MB doc (the red walked all of it)"
     )
-    assert stats["nodes"] <= _wf_actions._WALK_NODE_BUDGET
-    assert note is not None and "walk budget" in note, f"the trim is NAMED, never silent: {note!r}"
-    assert "showing the first" in note, note
+    assert view.nodes_walked <= budget.max_nodes
+    assert view.note is not None and "walk budget" in view.note, (
+        f"the trim is NAMED, never silent: {view.note!r}"
+    )
+    assert "showing the first" in view.note, view.note
 
     # a 50k-deep doc cannot RecursionError the display.
     deep: object = "leaf"
     for _ in range(50_000):
         deep = [deep]
-    _p2, note2, stats2 = _wf_actions._bounded_io_projection(deep)
-    assert stats2["nodes"] <= _wf_actions._WALK_NODE_BUDGET
-    assert note2 is not None, "the deep trim is named too"
+    deep_view = bounded_value_view(deep)
+    assert deep_view.nodes_walked <= budget.max_nodes
+    assert deep_view.note is not None, "the deep trim is named too"
 
     # untouched, no note (the common case pays nothing and says nothing).
     small_doc = {"small": "ok", "list": [1, 2, 3]}
-    p3, note3, _s3 = _wf_actions._bounded_io_projection(small_doc)
-    assert note3 is None
-    assert p3 == small_doc
+    small_view = bounded_value_view(small_doc)
+    assert small_view.note is None
+    assert small_view.value == small_doc
 
 
 async def test_the_result_face_answers_bounded_with_the_named_arm(
@@ -809,14 +813,14 @@ def test_masked_key_collisions_keep_every_entry() -> None:
     survives, no raw key byte rides the disambiguation. The red: the
     second entry silently REPLACED the first (the dict keyed on the
     masked name)."""
-    from taskq.web.admin._wf_actions import _redact_io_doc
+    from taskq._io_redact import redact_json_doc
 
     doc = {
         "sk-canary-one-12345": "value-one",
         "rk-canary-two-67890": "value-two",
         "plain": "kept",
     }
-    out = _redact_io_doc(doc)
+    out = redact_json_doc(doc)
     assert isinstance(out, dict)
     assert len(out) == 3, (
         f"CONTRACT: both masked entries SURVIVE (the red kept only the last overwrite), got {out}"
@@ -840,13 +844,13 @@ def test_the_io_display_shares_the_compiled_hold_token_redactor() -> None:
     the retired Python prefilter missed mask here too, on VALUES and KEY
     NAMES both. A second instance here could drift from the masks the
     hold row and this panel are pinned to."""
-    from taskq.web.admin._wf_actions import _redact_io_doc
+    from taskq._io_redact import redact_json_doc
 
     doc = {
         "sk.canary-key-123456": "rk.canary-value-654321",
         "plain": "kept",
     }
-    out = _redact_io_doc(doc)
+    out = redact_json_doc(doc)
     assert isinstance(out, dict)
     assert out == {"***": "***", "plain": "kept"}
     dumped = json.dumps(out)

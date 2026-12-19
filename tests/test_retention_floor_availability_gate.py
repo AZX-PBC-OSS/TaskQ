@@ -31,13 +31,18 @@ stubs is a gate that kills the production sweep loop.
 
 from __future__ import annotations
 
-from datetime import timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import asyncpg
 
 from taskq._ids import new_uuid
-from taskq.backend._retention_floor import retention_policy_floor
+from taskq.backend._retention_floor import (
+    RetentionPolicyProbe,
+    probe_decision_retention_state,
+    probe_retention_policy_horizon,
+    retention_policy_floor,
+)
 from taskq.backend._sweeps import sweep_expired_events
 
 _TEST_EVENT_RETENTION = timedelta(seconds=3600)  # the event sweep's retention bound
@@ -457,6 +462,125 @@ async def test_a_stale_answer_re_asks_when_its_ttl_passes(
         "the positive is bounded by the same TTL: a server that lost the "
         "extension cannot be trusted from a stale answer past the bound"
     )
+
+
+async def test_retention_read_preserves_ambiguity_while_sweep_floor_fails_open() -> None:
+    """The strict probe distinguishes a clean no-policy answer from a probe
+    that could not establish one: sweeps still fail open through the floor,
+    while retention-aware readers receive ``ambiguous=True`` rather than a
+    false clean ``None``."""
+    now = datetime(2025, 1, 10, tzinfo=UTC)
+
+    unreadable = _RecordingConn(
+        availability_rows=[{"?column?": 1}],
+        probe_rows=[{"rows_examined": 3}],
+    )
+    assert await probe_retention_policy_horizon(
+        unreadable, "t_schema", "job_events", "occurred_at"
+    ) == RetentionPolicyProbe(horizon=None, ambiguous=True)
+    assert await retention_policy_floor(unreadable, "t_schema", "job_events", "occurred_at") is None
+
+    empty_probe = _RecordingConn(probe_rows=[])
+    assert await probe_retention_policy_horizon(
+        empty_probe, "t_schema", "job_events", "occurred_at"
+    ) == RetentionPolicyProbe(horizon=None, ambiguous=True)
+
+    armed_without_horizon = _RecordingConn(
+        probe_rows=[
+            {
+                "drop_after": None,
+                "db_now": now,
+                "has_armed_policy": True,
+            }
+        ]
+    )
+    assert await probe_retention_policy_horizon(
+        armed_without_horizon, "t_schema", "job_events", "occurred_at"
+    ) == RetentionPolicyProbe(horizon=None, ambiguous=True)
+
+    no_policy = _RecordingConn(
+        probe_rows=[
+            {
+                "drop_after": None,
+                "db_now": now,
+                "has_armed_policy": False,
+            }
+        ]
+    )
+    assert await probe_retention_policy_horizon(
+        no_policy, "t_schema", "job_events", "occurred_at"
+    ) == RetentionPolicyProbe(horizon=None, ambiguous=False)
+
+    armed = _RecordingConn(
+        probe_rows=[
+            {
+                "drop_after": timedelta(days=2),
+                "db_now": now,
+                "has_armed_policy": True,
+            }
+        ]
+    )
+    assert await probe_retention_policy_horizon(
+        armed, "t_schema", "job_events", "occurred_at", now=now
+    ) == RetentionPolicyProbe(horizon=now - timedelta(days=2), ambiguous=False)
+
+
+async def test_decision_retention_read_records_oldest_chunk_and_flags_missing_coverage() -> None:
+    """Decision readers get the oldest surviving chunk start alongside the
+    policy horizon; a hypertable with no surviving chunk is ambiguous rather
+    than a false clean answer, while a non-hypertable table stays clean."""
+    now = datetime(2025, 1, 10, tzinfo=UTC)
+    chunk_start = now - timedelta(hours=6)
+
+    plain = _RecordingConn(
+        probe_rows=[
+            {
+                "drop_after": None,
+                "db_now": now,
+                "has_armed_policy": False,
+                "is_hypertable": False,
+                "earliest_chunk_start": None,
+            }
+        ]
+    )
+    assert (
+        await probe_decision_retention_state(plain, "t_schema", "job_events", "occurred_at")
+        == RetentionPolicyProbe()
+    )
+
+    hypertable = _RecordingConn(
+        probe_rows=[
+            {
+                "drop_after": timedelta(days=3),
+                "db_now": now,
+                "has_armed_policy": True,
+                "is_hypertable": True,
+                "earliest_chunk_start": chunk_start,
+            }
+        ]
+    )
+    assert await probe_decision_retention_state(
+        hypertable, "t_schema", "job_events", "occurred_at", now=now
+    ) == RetentionPolicyProbe(
+        horizon=now - timedelta(days=3),
+        ambiguous=False,
+        earliest_chunk_start=chunk_start,
+    )
+
+    empty_hypertable = _RecordingConn(
+        probe_rows=[
+            {
+                "drop_after": None,
+                "db_now": now,
+                "has_armed_policy": False,
+                "is_hypertable": True,
+                "earliest_chunk_start": None,
+            }
+        ]
+    )
+    assert await probe_decision_retention_state(
+        empty_hypertable, "t_schema", "job_events", "occurred_at"
+    ) == RetentionPolicyProbe(horizon=None, ambiguous=True)
 
 
 async def test_an_unhashable_underlying_connection_is_answered_not_raised() -> None:

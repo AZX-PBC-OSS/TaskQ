@@ -501,14 +501,18 @@ async def test_admin_node_panel_resolves_identity_against_the_live_schema(
     # Pre-POST (all-smallint): 40000 can never name a child — the typed 400,
     # not the int2 codec's overflow 500 and not a silent fall-through.
     with pytest.raises(HTTPException) as narrow:
-        await endpoint(run_id, "review", pre_only_pool, schema, 40000)
+        await endpoint(
+            run_id, "review", pool=pre_only_pool, schema=schema, map_index=40000, wf_app=None
+        )
     assert narrow.value.status_code == 400
     assert str(SMALLINT_MAX) in str(narrow.value.detail)
 
     # A broken carrier shape is a typed deployment refusal, never a 500.
     await conn.execute(f'ALTER TABLE "{schema}".jobs_archive ALTER COLUMN map_index TYPE integer')
     with pytest.raises(HTTPException) as broken:
-        await endpoint(run_id, "review", pre_only_pool, schema, 40000)
+        await endpoint(
+            run_id, "review", pool=pre_only_pool, schema=schema, map_index=40000, wf_app=None
+        )
     assert broken.value.status_code == 503
 
 

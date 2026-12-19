@@ -66,14 +66,20 @@ from collections.abc import Callable, Collection, Iterable, Sequence
 from contextlib import AbstractAsyncContextManager as AsyncContextManager
 from dataclasses import replace
 from datetime import datetime, timedelta
-from typing import TYPE_CHECKING, Any, ClassVar, Literal
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast
 from uuid import UUID
 
 import structlog
 from pydantic import BaseModel
 
 from taskq._ids import new_uuid
-from taskq._json import dumps_jsonb_str, loads, sanitize_nul_str, sanitize_surrogates
+from taskq._json import (
+    dumps_jsonb_str,
+    loads,
+    normalize_jsonb_value,
+    sanitize_nul_str,
+    sanitize_surrogates,
+)
 from taskq.actor_config import UNSET, ActorConfig, Unset
 from taskq.backend._claim_cursor import ClaimCursor
 from taskq.backend._cursor import (
@@ -86,6 +92,7 @@ from taskq.backend._notify import _SubscriberContext
 from taskq.backend._protocol import (
     BACKEND_PROTOCOL_VERSION,
     EVENT_KIND_CANCEL_REQUEST,
+    EVENT_KIND_DECISION,
     EVENT_KIND_STATE_CHANGE,
     ActorSnapshot,
     AttemptOutcome,
@@ -144,6 +151,12 @@ from taskq.dlq import (
     DiscardBatchResult,
     RedriveBatchResult,
     RedriveOutcome,
+)
+from taskq.inspection import (
+    DecisionCursor,
+    JobDecisionRead,
+    JobLineageDescendants,
+    JobLineageRow,
 )
 from taskq.queue_capacity import (
     BudgetedDispatchState,
@@ -211,6 +224,10 @@ from taskq.testing._reads import (
     _poll_job_events,
     _poll_reclaim_events,
     _queue_summary,
+    _read_job_decisions,
+    _read_job_lineage_ancestors,
+    _read_job_lineage_children,
+    _read_job_lineage_descendants,
     _schedule_read_copy,
 )
 from taskq.testing._runner import (
@@ -424,6 +441,9 @@ class InMemoryBackend:
         # of the PG cascade) so _poll_reclaim_events' gap gate sees the
         # same signal both backends raise.
         self._events_pruned_through: int = 0
+        # The clock instant the prune that advanced the watermark committed;
+        # the decision-retention signal compares a job's creation against it.
+        self._events_pruned_through_at: datetime | None = None
         self._idempotency_index: dict[tuple[str, str], JobId] = {}
         self._event_seq: int = 0
         self._cancel_observed_at: dict[JobId, datetime] = {}
@@ -638,6 +658,26 @@ class InMemoryBackend:
     async def latest_event_id(self, *, visibility_delay: timedelta | None = None) -> int:
         return await _latest_event_id(self, visibility_delay=visibility_delay)
 
+    async def append_decision_event(self, job_id: JobId, envelope: dict[str, object]) -> int:
+        """Append one ``kind='decision'`` row to the event log; return its id.
+
+        The in-memory twin of ``PostgresBackend.append_decision_event`` (the
+        internal ``DecisionSink`` seam). The envelope is JSONB-materialized on
+        the way in, so a caller-held mapping can never alias stored events.
+        """
+        detail = cast("dict[str, object]", normalize_jsonb_value(envelope))
+        self._event_seq += 1
+        self._events.append(
+            EventRow(
+                event_id=self._event_seq,
+                job_id=job_id,
+                occurred_at=self._clock.now(),
+                kind=EVENT_KIND_DECISION,
+                detail=detail,
+            )
+        )
+        return self._event_seq
+
     async def event_prune_watermark(self) -> int:
         """The twin's event-prune watermark (PG:
         ``job_events_prune_state``, migration 01.00.20_02). Advanced by
@@ -648,6 +688,41 @@ class InMemoryBackend:
         getattr-probe they apply to the PG backend.
         """
         return self._events_pruned_through
+
+    async def read_job_lineage_ancestors(
+        self, job_id: JobId, *, max_edges: int
+    ) -> tuple[JobLineageRow, ...]:
+        """Raw ancestor chain snapshot for :class:`~taskq.inspection.JobInspector`."""
+        return await _read_job_lineage_ancestors(self, job_id, max_edges=max_edges)
+
+    async def read_job_lineage_descendants(
+        self,
+        root_job_id: JobId,
+        *,
+        max_depth: int,
+        node_budget: int,
+        ancestor_job_ids: tuple[JobId, ...] = (),
+    ) -> JobLineageDescendants:
+        """Raw bounded descendant walk snapshot for ``JobInspector``."""
+        return await _read_job_lineage_descendants(
+            self,
+            root_job_id,
+            max_depth=max_depth,
+            node_budget=node_budget,
+            ancestor_job_ids=ancestor_job_ids,
+        )
+
+    async def read_job_lineage_children(
+        self, job_id: JobId, *, after: JobId | None, limit: int
+    ) -> tuple[JobLineageRow, ...]:
+        """Raw keyset-ordered direct-children snapshot for ``JobInspector``."""
+        return await _read_job_lineage_children(self, job_id, after=after, limit=limit)
+
+    async def read_job_decisions(
+        self, job_id: JobId, *, after: DecisionCursor | None, limit: int
+    ) -> JobDecisionRead:
+        """Raw decision-event page snapshot for ``JobInspector``."""
+        return await _read_job_decisions(self, job_id, after=after, limit=limit)
 
     def _append_attempt(
         self,

@@ -717,6 +717,96 @@ async def test_chunk_drop_does_not_advance_the_event_watermark(
     )
 
 
+async def test_chunk_drop_flags_decision_history_as_possibly_pruned(
+    timescale_dsn: str, ts_conn: asyncpg.Connection, ts_schema: str
+) -> None:
+    """A chunk-dropped decision history is reported honestly by
+    ``JobInspector.list_decisions`` even though the chunk drop never advances
+    the row-level prune watermark."""
+    from taskq.inspection import JobInspector
+
+    now = datetime.now(UTC)
+    decision_at = now - _AGED_EVENT_OCCURRENCE
+    aged_job = new_uuid()
+    await ts_conn.execute(
+        f"""INSERT INTO {ts_schema}.jobs (id, actor, queue, payload, max_attempts,
+            retry_kind, status, scheduled_at, schedule_to_close, created_at)
+        VALUES ($1, 'test_actor', 'default', '{{"v":1}}'::jsonb, 3, 'transient',
+            'succeeded', $2, $3, $4)""",
+        aged_job,
+        decision_at - timedelta(hours=1),
+        decision_at + timedelta(hours=1),
+        decision_at - timedelta(hours=1),
+    )
+    dropped_decision = int(
+        await ts_conn.fetchval(
+            f"INSERT INTO {ts_schema}.job_events (job_id, occurred_at, kind, detail) "
+            "VALUES ($1, $2, 'decision', $3::jsonb) RETURNING id",
+            aged_job,
+            decision_at,
+            json.dumps(
+                {
+                    "version": 1,
+                    "origin": "actor",
+                    "name": "aged.decision",
+                    "outcome": "ok",
+                }
+            ),
+        )
+    )
+    fresh_job = new_uuid()
+    await ts_conn.execute(
+        f"""INSERT INTO {ts_schema}.jobs (id, actor, queue, payload, max_attempts,
+            retry_kind, status, scheduled_at, schedule_to_close, created_at)
+        VALUES ($1, 'test_actor', 'default', '{{"v":1}}'::jsonb, 3, 'transient',
+            'succeeded', $2, $3, $4)""",
+        fresh_job,
+        now,
+        now + timedelta(hours=1),
+        now,
+    )
+    await ts_conn.execute(
+        f"INSERT INTO {ts_schema}.job_events (job_id, occurred_at, kind, detail) "
+        "VALUES ($1, $2, 'decision', $3::jsonb)",
+        fresh_job,
+        now,
+        json.dumps({"version": 1, "origin": "actor", "name": "fresh.decision", "outcome": "ok"}),
+    )
+
+    await _force_policies_now(ts_conn, ts_schema)
+
+    async def _aged_decision_dropped() -> bool:
+        found = await ts_conn.fetchval(
+            f"SELECT 1 FROM {ts_schema}.job_events WHERE id = $1", dropped_decision
+        )
+        return found is None
+
+    await _wait_for(_aged_decision_dropped, what="the policy to drop the aged decision chunk")
+
+    pool = await asyncpg.create_pool(timescale_dsn, min_size=1, max_size=2)
+    try:
+        inspector = JobInspector(pool, ts_schema)
+        aged_page = await inspector.list_decisions(aged_job)
+        fresh_page = await inspector.list_decisions(fresh_job)
+        await _widen_event_retention_policy(ts_conn, ts_schema, timedelta(days=3))
+        widened_policy_page = await inspector.list_decisions(aged_job)
+    finally:
+        await pool.close()
+
+    assert aged_page.items == []
+    assert aged_page.decisions_possibly_pruned is True, (
+        "the chunk drop removed the aged decision without advancing the "
+        "watermark, so the policy horizon must flag the job"
+    )
+    assert [record.name for record in fresh_page.items] == ["fresh.decision"]
+    assert fresh_page.decisions_possibly_pruned is False
+    assert widened_policy_page.items == []
+    assert widened_policy_page.decisions_possibly_pruned is True, (
+        "widening the policy after the drop must not erase the history's "
+        "already-established pruning signal"
+    )
+
+
 # ── H5: engine parity — the sweep contracts hold on both engines ──────────
 
 

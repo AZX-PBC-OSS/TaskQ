@@ -347,6 +347,7 @@ Surfaces that accept `settings=`:
 | `TaskQ(...)` | [Jobs and clients](jobs-clients.md) |
 | `taskq.web.admin.create_router(...)` | [Admin UI](admin-ui.md) |
 | `taskq.web.progress.create_router(...)` | [Progress](progress.md) |
+| `taskq.web.runs.create_router(...)` | [Run review, decisions, and actor lineage](run-review-and-lineage.md) |
 
 A surface also accepts a plain mapping of field names, resolved through
 `load_with_overrides`, or `None` to keep the environment cascade. Explicit

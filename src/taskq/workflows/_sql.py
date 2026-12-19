@@ -41,6 +41,7 @@ from taskq.backend._pg_capabilities import (
     conn_supports_on_conflict_do_select,
 )
 from taskq.backend._protocol import ConnLike
+from taskq.backend._sql import INSERT_EVENTS_DETAIL_BATCH_SQL
 from taskq.backend._sql_fragments import MIN_DEFERRAL_INTERVAL_SQL
 from taskq.constants import (
     PRIORITY_STAMP_INT_PATTERN,
@@ -61,6 +62,7 @@ from taskq.workflows._sql_claim import fence_current_claim_sql
 from taskq.workflows._sql_finalize import (
     COLLECT_FAN_IN_APPEND_SQL,
     COLLECT_FAN_IN_SQL,
+    DECISION_EVENT_INSERT_SQL,
     DECREMENT_ABSORBED_SQL,
     DECREMENT_SQL,
     EMIT_ADMISSION_LOCK_SQL,
@@ -268,6 +270,10 @@ class WorkflowSql:
     emit_cursor_caller_tx: str
     #: The early exit's downstream skip, written in the exited node's own tx1.
     exit_skip: str
+    #: One engine decision event insert (``job_events``, ``kind='decision'``).
+    decision_event_insert: str
+    #: One batched engine decision event insert (per-row job ids and envelopes).
+    decision_event_batch_insert: str
     emit_admission_lock: str
     emit_root_lock: str
     emit_root_locks: str
@@ -467,6 +473,8 @@ class WorkflowSql:
             emit_cursor=render(EMIT_CURSOR_SQL),
             emit_cursor_caller_tx=render(EMIT_CURSOR_CALLER_TX_SQL),
             exit_skip=render(EXIT_SKIP_SQL_TEMPLATE),
+            decision_event_insert=render(DECISION_EVENT_INSERT_SQL),
+            decision_event_batch_insert=render(INSERT_EVENTS_DETAIL_BATCH_SQL),
             emit_admission_lock=render(EMIT_ADMISSION_LOCK_SQL),
             emit_root_lock=render(EMIT_ROOT_LOCK_SQL),
             emit_root_locks=render(EMIT_ROOT_LOCKS_SQL),

@@ -20,7 +20,7 @@ pytestmark = [pytest.mark.fastapi]
 
 
 class _FakeConn:
-    def transaction(self, *, readonly: bool = False) -> Any:
+    def transaction(self, *, readonly: bool = False, **_kwargs: object) -> Any:
         # Operational reads enter readonly transactions and schedule mutations
         # wrap writes with their audit row; the fake only has to be enterable.
         del readonly

@@ -27,9 +27,13 @@ plus `poll_interval`, `batch_size`, and `visibility_delay`.
 The read model of one `job_events` row, re-exported from
 `taskq.backend._protocol`. `kind` is the column's unconstrained `text`
 (`EventKind` is `str`), so a kind that a later writer mints reads back
-verbatim. `EVENT_KIND_STATE_CHANGE`, `EVENT_KIND_CANCEL_REQUEST`,
-`EVENT_KIND_HEARTBEAT_MISS`, and `EVENT_KIND_PROGRESS` name the kinds the
-column's DDL documents.
+verbatim. Shipped writers emit `EVENT_KIND_STATE_CHANGE`,
+`EVENT_KIND_CANCEL_REQUEST`, and `EVENT_KIND_DECISION`.
+`EVENT_KIND_HEARTBEAT_MISS` and `EVENT_KIND_PROGRESS` are reserved constants
+documented for future or third-party writers. Decision rows decode
+through `DecisionRecord.from_event`; the [Run review, decisions, and actor
+lineage guide](../guides/run-review-and-lineage.md) covers recording and
+reading them.
 
 ::: taskq.backend._protocol.EventRow
 

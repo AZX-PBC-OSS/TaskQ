@@ -60,12 +60,13 @@ from taskq._json import dumps as _json_dumps
 from taskq._json import dumps_jsonb_str as _dumps_jsonb_str
 from taskq._json import dumps_str as _json_dumps_str
 from taskq._json import loads as _json_loads
+from taskq._query import InvalidQueryError
 from taskq.backend._protocol import JobId
 from taskq.backend.statemachine import ACTIVE_STATUSES, TERMINAL_STATUSES
 from taskq.constants import BIGINT_MAX, SMALLINT_MAX
 from taskq.obs import record_sse_connection_closed
 from taskq.settings import TaskQSettings
-from taskq.web._pool import BoundedPool
+from taskq.web._pool import BoundedPool, pool_acquire_timeout
 from taskq.web._sse_limit import (
     ADMIN_SSE_BUDGET_KEY,
     ADMIN_SSE_RETRY_AFTER,
@@ -369,33 +370,22 @@ _RUN_REVISION_SQL = (
 #: the stream's 404-before-first-frame (the existence oracle's refusal).
 _RUN_EXISTS_SQL = "SELECT 1 FROM \"{schema}\".jobs WHERE id = $1 AND step_key = '__flow__'"
 
-#: The node detail panel's read (the recorded failure-down: status header, attempts,
-#: the trace id, captured error, one upstream hop — the causal chain
-#: via parent_id). Map children share one step key (``<src>.item``), so
-#: the panel addresses a child by (step, map_index): the bare read
-#: lands on the first child in map order (deterministic), and the
-#: ``map_index=`` query param selects the row itself — the run page's
-#: observation surface (``watch this item's attempt go 1 → 2``) is
-#: (step, map_index)-addressable, not step-key-arbitrary.
-_NODE_PANEL_SQL = (
-    "SELECT id, step_key, status, attempt, max_attempts, retry_kind, map_index, "
-    "trace_id, error_class, error_message, error_traceback, "
-    "metadata->>'error' AS captured_error, parent_id, "
-    "metadata->'wf_cache_hit' AS cache_hit, "
-    "payload, result, "
-    "created_at, started_at, finished_at "
+#: The node detail panel's metadata reads (never payload or result: the I/O
+#: faces come from RunReviewer.get_step_io_view). Map children share one step
+#: key (``<src>.item``), so the bare read lands on the first child in map
+#: order (deterministic), and the ``map_index=`` query param selects the row
+#: itself.
+_NODE_PANEL_META_SQL = (
+    "SELECT id, retry_kind, map_index, trace_id, error_traceback, "
+    "metadata->>'error' AS captured_error "
     'FROM "{schema}".jobs WHERE step_key = $1 '
     "AND (metadata->>'flow_id')::uuid = $2 AND step_key <> '__flow__' "
     "ORDER BY map_index LIMIT 1"
 )
 
-_NODE_PANEL_CHILD_SQL = (
-    "SELECT id, step_key, status, attempt, max_attempts, retry_kind, map_index, "
-    "trace_id, error_class, error_message, error_traceback, "
-    "metadata->>'error' AS captured_error, parent_id, "
-    "metadata->'wf_cache_hit' AS cache_hit, "
-    "payload, result, "
-    "created_at, started_at, finished_at "
+_NODE_PANEL_CHILD_META_SQL = (
+    "SELECT id, retry_kind, map_index, trace_id, error_traceback, "
+    "metadata->>'error' AS captured_error "
     'FROM "{schema}".jobs WHERE step_key = $1 '
     "AND (metadata->>'flow_id')::uuid = $2 AND map_index = $3::bigint "
     "AND step_key <> '__flow__'"
@@ -415,29 +405,13 @@ _NODE_LEDGER_SQL = (
     'FROM "{schema}".wf_step_ledger WHERE job_id = $1 ORDER BY id'
 )
 
-#: The node I/O panel's capture read: the latest failed attempt's
-#: failure IO-capture with a capture on it (a later attempt's
-#: success must not hide the failed attempt's capture: the diagnostic's
-#: whole point is the failure's input + error), falling back to the
-#: latest terminal ledger row when no failed row carries one. The panel
-#: labels which attempt's capture it shows.
-_NODE_IO_CAPTURE_FAILED_SQL = (
-    'SELECT attempt, status, capture FROM "{schema}".wf_step_ledger '
-    "WHERE job_id = $1 AND status = 'failed' AND capture IS NOT NULL "
-    "ORDER BY attempt DESC LIMIT 1"
-)
-
-_NODE_IO_CAPTURE_SQL = (
-    'SELECT attempt, status, capture FROM "{schema}".wf_step_ledger '
-    "WHERE job_id = $1 AND status IN ('succeeded','failed') "
-    "ORDER BY attempt DESC LIMIT 1"
-)
-
 #: The panel's children render cap (bounded render): a 10k
 #: fan-out's census ships the first cap rows + the total — the "N more"
 #: arm names the rest; the rows stay one indexed query away (the child
 #: read is (step, map_index)-addressable).
 _PANEL_CHILDREN_CAP: Final[int] = 200
+_PANEL_UPSTREAM_CAP: Final[int] = 100
+_PANEL_UPSTREAM_TOTAL_BYTES: Final[int] = 2 * 1024 * 1024
 
 #: The children census read: the cap bounds the rows; ``count(*) over ()``
 #: carries the total in the same statement (one read, no second count).
@@ -448,28 +422,6 @@ _NODE_CHILDREN_SQL = (
     "AND (metadata->>'flow_id')::uuid = $2 AND step_key <> '__flow__' "
     "ORDER BY map_index LIMIT $3"
 )
-
-#: The root-row status read (the pruned-history arm's discriminator):
-#: a failed node with an empty step history on a terminal run is
-#: retention's prune, never a policy suppression.
-_ROOT_STATUS_SQL = "SELECT status FROM \"{schema}\".jobs WHERE id = $1 AND step_key = '__flow__'"
-
-
-def _cache_hit_of(raw: object) -> dict[str, object] | None:
-    """The wf_cache_hit jsonb's decode (str or dict — asyncpg's bare ->
-    lands a string; a typed path a dict). A corrupted row reads None:
-    the receipt is provenance, never load-bearing. The casts are the
-    jsonb boundary's declared contract (RFC 8259: the wire's object keys
-    are strings) — the decode's shape, never an inferred Unknown."""
-    if isinstance(raw, dict):
-        return cast("dict[str, object]", raw)
-    if isinstance(raw, str):
-        try:
-            decoded: object = _json_loads(raw)
-        except ValueError:
-            return None
-        return cast("dict[str, object]", decoded) if isinstance(decoded, dict) else None
-    return None
 
 
 #: The panel's display cap (chars): error_message / error_traceback /
@@ -503,348 +455,85 @@ def _panel_truncated(texts: list[str | None]) -> bool:
     return any(t is not None and len(t) > _PANEL_FIELD_CAP_CHARS for t in texts)
 
 
-#: The walk budget (the bounded-display law):
-#: the result face's redaction walk runs on a pre-trimmed projection —
-#: the doc's depth, node count, and served size each budgeted
-#: before the walk, never a multi-MB walk per drill-down. The size
-#: budget counts the served size — keys, structure, and values (a
-#: values-only count once let a key-heavy doc's keys and
-#: JSON syntax ride free — the served text ran ~46k for a claimed
-#: 1,023, and the panel's own truncation arm fired on top of the
-#: walk's). Every node carries a flat syntax frame (the quotes, colon,
-#: comma, and braces its JSON render needs) beside its content's
-#: length — the json-serialized length's honest proxy. Escape
-#: inflation can still render longer (a kept head's escaped bytes);
-#: the panel's own cap remains the backstop for that, never the first
-#: bound a budgeted doc meets. The budget sits under the display cap
-#: with room for the masks (the served text stays post-redaction —
-#: the honesty law).
-_WALK_DEPTH_BUDGET: Final[int] = 32
-_WALK_NODE_BUDGET: Final[int] = 2_048
-_WALK_CHAR_BUDGET: Final[int] = 8_000
-_WALK_PRUNED_MARKER: Final[str] = "…walk budget exceeded — the rest is not shown…"
-#: The string render's own quote pair — a kept string's served length
-#: is its characters plus the two quotes it renders with.
-_WALK_STRING_QUOTES: Final[int] = 2
-#: The JSON punctuation a node's own render can carry (quotes, colon,
-#: comma, braces) — the flat per-node charge the served-size accounting
-#: adds beside each node's content length.
-_WALK_NODE_SYNTAX_CHARS: Final[int] = 4
-#: The worst cut's own served render (the marker riding a dict entry's
-#: key and value, quoted and coloned, plus the nodes' syntax frames) —
-#: the char budget reserves it so a cut always lands the census at or
-#: under the budget: the census is the served size's honest count,
-#: never an overshoot itself.
-_WALK_CUT_RESERVE: Final[int] = 2 * len(_WALK_PRUNED_MARKER) + 4 * _WALK_NODE_SYNTAX_CHARS
-
-
-def _bounded_io_projection(doc: object) -> tuple[object, str | None, dict[str, int]]:
-    """The display walk's pre-trim: project the
-    doc into the walk budget before the redaction walk — depth, node
-    count, and served size each capped, every cut site carrying
-    the named marker (never a silent discard). Returns (the projected
-    doc, the named size arm — None when the whole doc fit — and the
-    walk's own census: the nodes and served characters actually
-    processed).
-
-    The order is the honesty's own: the trim runs before the redaction
-    (a multi-MB doc never pays the multi-MB walk), and the redaction
-    still runs on everything served (the projected doc's strings go
-    through the same chain — the served text stays post-redaction). A
-    secret cut by the trim is absent entirely (never served raw); a
-    secret inside the kept band is masked by the chain.
-
-    The size budget's unit is the served text (the values-only count
-    under-counted): keys, structure, and values all count —
-    the census is the json-serialized length's honest proxy, and the
-    note's number is the same accounting (a key-heavy doc's keys can no
-    longer ride free past the budget)."""
-    state = {"nodes": 0, "chars": 0, "pruned": 0, "done": 0}
-
-    def _budget_out() -> bool:
-        # The first cut ends the walk: once any site is trimmed, every
-        # further node is the marker — a long list of cheap strings past
-        # the budget must not earn one marker per item (the markers
-        # would out-grow the budget they bound; the red-measure: 300
-        # marker copies ballooned the "bounded" text to 17k). The char
-        # check runs against the budget less the cut's own render
-        # reserve — a cut must land the census at/under the budget.
-        return (
-            bool(state["done"])
-            or state["nodes"] > _WALK_NODE_BUDGET
-            or state["chars"] > _WALK_CHAR_BUDGET - _WALK_CUT_RESERVE
-        )
-
-    def _mark() -> str:
-        state["pruned"] += 1
-        state["done"] = 1
-        # The marker's own content counts (it is served text).
-        state["chars"] += len(_WALK_PRUNED_MARKER)
-        return _WALK_PRUNED_MARKER
-
-    def _marker_key(out: dict[object, object]) -> str:
-        # The collision-safe marker: a doc whose own
-        # entry's key equals the marker string must not be overwritten
-        # by the walk's prune marker — the ordinal suffix disambiguates
-        # until unique (the masked-key collision law's own shape), the
-        # legit entry survives beside the marker.
-        marker_key = _WALK_PRUNED_MARKER
-        ordinal = 2
-        while marker_key in out:
-            marker_key = f"{_WALK_PRUNED_MARKER}[{ordinal}]"
-            ordinal += 1
-        return marker_key
-
-    def _walk(value: object, depth: int) -> object:
-        state["nodes"] += 1
-        # The syntax frame: every node's render carries punctuation
-        # (quotes, colon, comma, braces) — the flat charge that makes
-        # the count a proxy for the served size (keys and
-        # structure charge too).
-        state["chars"] += _WALK_NODE_SYNTAX_CHARS
-        if depth > _WALK_DEPTH_BUDGET or _budget_out():
-            return _mark()
-        if isinstance(value, str):
-            # The string's served render: the pair of quotes rides the
-            # count — the proxy counts the text the panel carries, not
-            # the bare value.
-            rendered = len(value) + _WALK_STRING_QUOTES
-            remaining = _WALK_CHAR_BUDGET - _WALK_CUT_RESERVE - state["chars"]
-            if rendered > remaining:
-                # The cut is named at its own site (the same marker
-                # _bound_for_panel's suffix carries): the kept head rides
-                # with the marker — a partial value never reads as whole,
-                # and a token cut mid-body carries no secret (the body is
-                # the cut part; the head still meets the mask below). The
-                # head is sized so the census lands at/under the budget.
-                head = value[: max(remaining - _WALK_STRING_QUOTES, 0)]
-                state["chars"] += len(head) + _WALK_STRING_QUOTES
-                _mark()
-                return head + _WALK_PRUNED_MARKER
-            state["chars"] += rendered
-            return value
-        if isinstance(value, dict):
-            out: dict[object, object] = {}
-            # The cast is the jsonb boundary's declared contract (RFC
-            # 8259: the wire's object keys are strings) — the same face
-            # _redact_io_doc's walk declares.
-            for k, v in cast("dict[str, object]", value).items():
-                state["nodes"] += 1
-                # The key's served render: the key node's syntax frame
-                # plus the key's own characters (keys charge too).
-                state["chars"] += _WALK_NODE_SYNTAX_CHARS + len(k)
-                if _budget_out():
-                    # The cut replaces this entry: the marker rides as
-                    # the key (collision-safe, above) and the value —
-                    # both contents charge (the frames already have).
-                    state["chars"] += len(_WALK_PRUNED_MARKER)
-                    out[_marker_key(out)] = _mark()
-                    return out
-                out[k] = _walk(v, depth + 1)
-            return out
-        if isinstance(value, list):
-            out_list: list[object] = []
-            for v in cast("list[object]", value):
-                if _budget_out():
-                    # The cut replaces this element: the marker's node
-                    # (frame + content) stands where the element would.
-                    state["nodes"] += 1
-                    state["chars"] += _WALK_NODE_SYNTAX_CHARS
-                    out_list.append(_mark())
-                    return out_list
-                out_list.append(_walk(v, depth + 1))
-            return out_list
-        # The scalar leaf: the jsonb boundary's own scalar kinds — the
-        # exact render length (cheap; no recursion, no big materialize).
-        if value is None or isinstance(value, bool | int | float):
-            state["chars"] += len(_json_dumps_str(value))
-        return value
-
-    projected = _walk(doc, 0)
-    if state["pruned"] == 0:
-        return projected, None, {"nodes": state["nodes"], "chars": state["chars"]}
-    note = (
-        f"the result exceeded the panel's walk budget — showing the first "
-        f"{state['chars']} characters of the SERVED doc (keys, structure, "
-        f"and values counted; {state['nodes']} nodes walked, "
-        f"{state['pruned']} cut sites)"
-    )
-    return projected, note, {"nodes": state["nodes"], "chars": state["chars"]}
-
-
-def _jsonb_doc(raw: object) -> object:
-    """The jsonb column's decode at the panel boundary (asyncpg hands a
-    STR for an untyped jsonb expression; a typed path a dict). A
-    corrupted row reads None — the I/O view is a display, never
-    load-bearing."""
-    if isinstance(raw, str):
-        try:
-            return _json_loads(raw)
-        except ValueError:
-            return None
-    return raw
-
-
-#: The node payload's keys that are the wired input (the runner's own
-#: envelope vocabulary — api/_sql_runner's INPUT_KEY/WF_ARGS_KEY/ITEM_KEY).
-#: Every other payload key is engine bookkeeping and stays off the display.
-_WF_PAYLOAD_INPUT_KEYS: Final[frozenset[str]] = frozenset({"wf_input", "wf_args", "wf_item"})
-
-
-def _redact_io_doc(doc: object) -> object:
-    """The I/O doc's display redaction: the engine's own walk.
-
-    The panel renders jsonb documents the engine wrote, so it runs the
-    capture pipeline's shared walker (:func:`taskq.workflows._capture.redact_json_doc`:
-    ``mask_credentials`` — the vetted chain, the tors pre-pass included —
-    then the hold-context's token-head pass) over every string the doc
-    carries: values and key names both (a ``{"sk-…": …}`` key masks like the
-    value it held), deep nesting and list elements included, with colliding
-    masked keys disambiguated ``***[2]``, ``***[3]``, … until unique.
-    Over-redaction is the safe failure: the row keeps the truth, the panel
-    shows the masked form. No ``redact=`` hook: the workflow's own hook is
-    not resolvable from the rows alone, and the hold context is the surface
-    that carries it.
-
-    Delegation, not a second walk: two walkers is how the panel came to mask
-    key names the hold write left raw, and one shared walker keeps the two
-    surfaces' masks identical."""
-    # Deferred like this module's other ``taskq.workflows`` imports: the admin
-    # package is a display layer over the workflows package, not an import-time
-    # dependency of it.
-    from taskq.workflows._capture import redact_json_doc  # pyright: ignore[reportPrivateUsage]
-
-    return redact_json_doc(doc)
-
-
-def _node_io_view(
-    node: asyncpg.Record,
-    capture_row: asyncpg.Record | None,
-    *,
-    capture_pruned: bool = False,
-) -> dict[str, object]:
-    """The node I/O view (the panel's input/output faces — the engine's
-    own display disciplines, never a raw dump of what a policy
-    suppressed):
-
-    * ``input`` — the node's wired args (the entry input ``wf_input``,
-      the wiring's recorded data args ``wf_args``, the map child's item
-      ``wf_item``), read off the row's payload and redacted through the
-      engine's own pipeline at display (``_redact_io_doc``: the vetted
-      chain → the token-head pass, values and key names both — exactly
-      the hold-context discipline; the rows-alone law keeps the
-      workflow's own ``redact=`` hook unresolvable here, and
-      over-redaction is the safe failure);
-    * ``result`` — the terminal node's result envelope, decoded and
-      unwrapped the read-side display's own way (``{"value": x}`` alone
-      → ``x``, the shape read_map_aggregate decodes), through the same
-      full chain the input face runs (the token-head
-      pass included — the chain-only face once rendered bare ``sk-…``
-      heads raw), bounded, with the ``truncated`` flag computed
-      post-redaction (the flag describes the text served);
-    *   ``capture`` — the failure IO-capture as the engine wrote it,
-        then through the same display-time chain the other faces run
-        (the write's own mask — a pre-chain-
-        release write or a hostile row — is not trusted at display; the
-        panel adds no unmasked byte and only bounds the display),
-        labeled with which attempt's capture it shows
-        (``capture_attempt`` / ``capture_status`` — the latest
-        failed attempt's capture preferred, so a later success's NULL
-        capture cannot hide it);
-    * ``capture_suppressed`` — a FAILED node whose capture policy
-      captured nothing: the defined state, named as such — the panel
-      never substitutes raw rows for a suppressed capture;
-    * ``capture_pruned`` — a failed node whose step history the
-      retention arms deleted (the ledger read finds no rows for an
-      attempted node on a terminal run): the honest arm — the
-      capture was not policy-suppressed, the flow history is gone."""
-    io: dict[str, object] = {
+def _panel_io_from_step_io(io: Any) -> dict[str, object]:
+    """Adapt a RunReviewer StepIOView to the node panel's JSON I/O face."""
+    panel_io: dict[str, object] = {
         "input": None,
         "result": None,
         "capture": None,
-        "capture_suppressed": node["status"] == "failed",
-        "capture_pruned": False,
+        "capture_suppressed": bool(io.capture_suppressed),
+        "capture_pruned": bool(io.capture_pruned),
     }
-
-    payload = _jsonb_doc(node["payload"])
-    if isinstance(payload, dict):
-        wired = {
-            k: v
-            for k, v in cast("dict[str, object]", payload).items()
-            if k in _WF_PAYLOAD_INPUT_KEYS
-        }
-        if wired:
-            io["input"] = _redact_io_doc(wired)
-
-    result = _jsonb_doc(node["result"])
-    if result is not None and node["status"] == "succeeded":
-        # The result face is the success path's (the output's "decoded
-        # result" arm): a failed node's output is the capture below —
-        # the engine writes no result on the failure path, and an empty
-        # envelope rendered as one would be a lie of shape.
-        # The envelope unwrap (the read-side display's own shape): a lone
-        # ``{"value": …}`` is the runner's wrapper, not the body's return.
-        unwrapped: object = result
-        if isinstance(result, dict) and set(cast("dict[str, object]", result)) == {"value"}:
-            unwrapped = cast("dict[str, object]", result)["value"]
-        # The bounded walk: the display walks a
-        # pre-trimmed projection (depth/width/chars budgeted before the
-        # walk — a multi-MB row is a bounded walk, never a multi-MB
-        # dump), then the full chain (the token-head pass included, key
-        # names masked) runs on what is served; the text and its
-        # truncated flag both describe the post-redaction bytes. The trim is
-        # never silent: the named size arm rides the
-        # face when the projection cut.
-        projected, walk_note, _walk_stats = _bounded_io_projection(unwrapped)
-        text = _json_dumps_str(_redact_io_doc(projected))
+    if io.input is not None:
+        panel_io["input"] = io.input.value
+    if io.result is not None and io.status == "succeeded":
+        text = _json_dumps_str(io.result.value)
         face: dict[str, object] = {
             "text": _bound_for_panel(text),
             "truncated": len(text) > _PANEL_FIELD_CAP_CHARS,
         }
-        if walk_note is not None:
-            # The named size arm: the walk
-            # budget's cut is on the record — the served size's honest
-            # count ("the first N characters of the served doc") —
-            # never a silent discard.
-            face["walk_note"] = walk_note
-        io["result"] = face
+        if io.result.note is not None:
+            face["walk_note"] = io.result.note
+        panel_io["result"] = face
+    if io.capture is not None and isinstance(io.capture.value, dict):
+        cap = cast("dict[str, object]", io.capture.value)
+        view: dict[str, object] = {}
+        for key in ("input", "error"):
+            value = cap.get(key)
+            if isinstance(value, str):
+                view[key] = _bound_for_panel(value)
+        marker = cap.get("__truncated__")
+        if marker is not None:
+            view["__truncated__"] = marker
+        if view:
+            panel_io["capture"] = view
+            panel_io["capture_suppressed"] = False
+            panel_io["capture_attempt"] = io.capture_attempt
+            panel_io["capture_status"] = io.capture_status
+    if io.capture_pruned:
+        panel_io["capture_pruned"] = True
+        panel_io["capture_suppressed"] = False
+    return panel_io
 
-    if capture_row is not None:
-        capture = _jsonb_doc(capture_row["capture"])
-        if isinstance(capture, dict):
-            # The capture face's display-time mask (the symmetry's own
-            # logic): the input/result
-            # faces re-run the chain at display (the hostile-row
-            # defense); the capture face trusts the write no longer —
-            # the same chain runs here (a pre-chain-release write's raw
-            # canary renders masked, never raw). The cast is the jsonb
-            # boundary's declared contract (the decode's shape, never an
-            # inferred Unknown).
-            cap_map = cast(
-                "dict[str, object]",
-                _redact_io_doc(cast("dict[str, object]", capture)),
-            )
-            view: dict[str, object] = {}
-            for key in ("input", "error"):
-                value = cap_map.get(key)
-                if isinstance(value, str):
-                    view[key] = _bound_for_panel(value)
-            marker = cap_map.get("__truncated__")
-            if marker is not None:
-                view["__truncated__"] = marker
-            if view:
-                io["capture"] = view
-                io["capture_suppressed"] = False
-                # The capture's label: which attempt's capture the
-                # panel shows — the failed attempt the read preferred.
-                io["capture_attempt"] = capture_row["attempt"]
-                io["capture_status"] = capture_row["status"]
-    if capture_pruned:
-        # The pruned arm wins: the history is gone — naming a
-        # policy suppression here would be the retention lie.
-        io["capture_pruned"] = True
-        io["capture_suppressed"] = False
-    return io
+
+def _panel_upstream(upstream: Any) -> list[dict[str, object]]:
+    """Adapt the resolved upstream parent inputs (already redacted and bounded)."""
+    items: list[dict[str, object]] = []
+    for parent in upstream[:_PANEL_UPSTREAM_CAP]:
+        parent_value = parent.value
+        items.append(
+            {
+                "parent_id": str(parent.parent_id),
+                "step_key": parent.step_key,
+                "map_index": parent.map_index,
+                "status": parent.status,
+                "result_size_bytes": parent.result_size_bytes,
+                "omitted_reason": parent.omitted_reason,
+                "value": None if parent_value is None else parent_value.value,
+                "truncated": bool(parent_value is not None and parent_value.truncated),
+                "note": None if parent_value is None else parent_value.note,
+            }
+        )
+    return items
+
+
+def _panel_decision(decision: Any) -> dict[str, object]:
+    """One recorded decision in the node panel's JSON shape."""
+    return {
+        "event_id": decision.event_id,
+        "occurred_at": decision.occurred_at.isoformat(),
+        "origin": decision.origin,
+        "name": decision.name,
+        "outcome": decision.outcome,
+        "reason": decision.reason,
+        "alternatives": list(decision.alternatives),
+        "correlation_key": decision.correlation_key,
+        "data": decision.data,
+        "step_key": decision.step_key,
+        "map_index": decision.map_index,
+        "attempt": decision.attempt,
+        "iteration": decision.iteration,
+    }
 
 
 async def _audit_rerun_refusal(
@@ -1206,6 +895,9 @@ def register_actions(router: APIRouter) -> None:
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
         map_index: int | None = None,
+        wf_app: Any = Depends(get_workflow_app),
+        decisions_cursor: str | None = None,
+        decisions_only: bool = False,
     ) -> dict[str, Any]:
         """The node detail panel's data (the click → panel surface).
 
@@ -1214,7 +906,12 @@ def register_actions(router: APIRouter) -> None:
         read lands on the first child in map order and carries the
         ``children`` census, so the operator can click through to the
         child whose story they are watching (the demo README's
-        observation: ``watch doc-doomed's attempt go 1 → 2``)."""
+        observation: ``watch doc-doomed's attempt go 1 → 2``).
+
+        When ``decisions_only`` is true, only the next keyset page of
+        decisions for the target is loaded, avoiding repeated metadata,
+        ledger, children, and parent I/O hydration reads.
+        """
         if map_index is not None and (map_index < 0 or map_index > BIGINT_MAX):
             # The identity is a non-negative bigint. A value outside that range
             # can never name a real map sibling — refuse before the driver's
@@ -1246,43 +943,55 @@ def register_actions(router: APIRouter) -> None:
             # identifiers); the read binds it raw — refuse before the
             # bind, never a 500 from the encoding.
             raise HTTPException(status_code=404, detail="no such node")
+
+        # Lazy import: the admin package must not pull taskq.workflows in at
+        # module import time.
+        from taskq.workflows import RunReviewer, StepTarget
+
+        reviewer = RunReviewer(
+            pool,
+            schema,
+            workflow_app=wf_app,
+            acquire_timeout=pool_acquire_timeout(pool),
+        )
+        if decisions_only:
+            narrow_target: str | tuple[str, int] = (
+                node_key if map_index is None else (node_key, map_index)
+            )
+            try:
+                parsed_narrow_target = StepTarget.parse(narrow_target)
+            except (TypeError, ValueError):
+                raise HTTPException(status_code=404, detail="Node not found") from None
+            try:
+                decisions_page = await reviewer.list_decisions(
+                    run_id, target=parsed_narrow_target, cursor=decisions_cursor or None
+                )
+            except InvalidQueryError as exc:
+                raise HTTPException(status_code=400, detail=str(exc)) from exc
+            return {
+                "decisions": [_panel_decision(decision) for decision in decisions_page.items],
+                "decisions_possibly_pruned": decisions_page.decisions_possibly_pruned,
+                "decisions_truncated": decisions_page.next_cursor is not None,
+                "decisions_next_cursor": decisions_page.next_cursor,
+            }
+
         async with pool.acquire() as conn:
             if map_index is None:
-                node = await conn.fetchrow(_NODE_PANEL_SQL.format(schema=schema), node_key, run_id)
+                node_meta = await conn.fetchrow(
+                    _NODE_PANEL_META_SQL.format(schema=schema), node_key, run_id
+                )
             else:
-                node = await conn.fetchrow(
-                    _NODE_PANEL_CHILD_SQL.format(schema=schema), node_key, run_id, map_index
+                node_meta = await conn.fetchrow(
+                    _NODE_PANEL_CHILD_META_SQL.format(schema=schema),
+                    node_key,
+                    run_id,
+                    map_index,
                 )
-            if node is None:
+            if node_meta is None:
                 raise HTTPException(status_code=404, detail="Node not found")
-            parent = await conn.fetchrow(_NODE_PARENT_SQL.format(schema=schema), node["id"])
-            ledger = await conn.fetch(_NODE_LEDGER_SQL.format(schema=schema), node["id"])
-            # The node I/O's capture read: the latest failed
-            # attempt's capture preferred — a later attempt's success
-            # must not hide the failed attempt's capture (the
-            # diagnostic's whole point); the fallback keeps the latest
-            # terminal row's capture when no failed row carries one.
-            capture_row = await conn.fetchrow(
-                _NODE_IO_CAPTURE_FAILED_SQL.format(schema=schema), node["id"]
-            )
-            if capture_row is None:
-                capture_row = await conn.fetchrow(
-                    _NODE_IO_CAPTURE_SQL.format(schema=schema), node["id"]
-                )
-            # The pruned-history discriminator: a failed node with
-            # an attempt on the clock, an empty step history, and a
-            # terminal root is the retention arms' prune — the honest
-            # arm the panel names (never the suppression lie). One
-            # bounded root read decides.
-            capture_pruned = False
-            if (
-                capture_row is None
-                and node["status"] == "failed"
-                and int(node["attempt"]) > 0
-                and not ledger
-            ):
-                root_status = await conn.fetchval(_ROOT_STATUS_SQL.format(schema=schema), run_id)
-                capture_pruned = root_status in TERMINAL_STATUSES
+            node_id = node_meta["id"]
+            parent = await conn.fetchrow(_NODE_PARENT_SQL.format(schema=schema), node_id)
+            ledger = await conn.fetch(_NODE_LEDGER_SQL.format(schema=schema), node_id)
             # The children's render cap (bounded read): the first
             # cap rows + the total (count(*) over ()) — a 10k fan-out
             # ships 200 rows, never 10k; the "N more" arm names the rest.
@@ -1303,39 +1012,66 @@ def register_actions(router: APIRouter) -> None:
             }
             for r in siblings
         ]
+        resolved_map_index = (
+            int(node_meta["map_index"]) if node_meta["map_index"] is not None else None
+        )
+        target: str | tuple[str, int] = (
+            node_key if resolved_map_index is None else (node_key, resolved_map_index)
+        )
+        try:
+            parsed_target = StepTarget.parse(target)
+        except (TypeError, ValueError):
+            # The request target failed StepTarget validation (forbidden
+            # characters or reserved marker), so no declared node can match.
+            raise HTTPException(status_code=404, detail="Node not found") from None
+        io = await reviewer.get_step_io_view(
+            run_id, parsed_target, max_total_bytes=_PANEL_UPSTREAM_TOTAL_BYTES
+        )
+        if io is None:
+            raise HTTPException(status_code=404, detail="Node not found")
+        try:
+            decisions_page = await reviewer.list_decisions(
+                run_id, target=parsed_target, cursor=decisions_cursor or None
+            )
+        except InvalidQueryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        error_class = _bound_for_panel(io.error_class)
+        error_message = _bound_for_panel(io.error_message)
+        error_traceback = _bound_for_panel(node_meta["error_traceback"])
+        captured_error = _bound_for_panel(node_meta["captured_error"])
         return {
-            "key": node["step_key"],
-            "map_index": node["map_index"],
-            "status": node["status"],
-            "attempt": node["attempt"],
-            "max_attempts": node["max_attempts"],
-            "retry_kind": node["retry_kind"],
-            "trace_id": str(node["trace_id"]) if node["trace_id"] else None,
-            "error_class": _bound_for_panel(node["error_class"]),
+            "key": io.step_key,
+            "job_id": str(io.job_id),
+            "map_index": io.map_index,
+            "status": io.status,
+            "attempt": io.attempt,
+            "max_attempts": io.max_attempts,
+            "retry_kind": node_meta["retry_kind"],
+            "trace_id": str(node_meta["trace_id"]) if node_meta["trace_id"] else None,
+            "error_class": error_class,
             # The read-side bound: the display-capped
             # delivery — a foreign/hostile row's 5MB error fields render
             # bounded with the dropped-count named; the full detail
             # stays in the rows (the CLI/SQL surface reads them
             # uncapped).
-            "error_message": _bound_for_panel(node["error_message"]),
-            "error_traceback": _bound_for_panel(node["error_traceback"]),
-            "captured_error": _bound_for_panel(node["captured_error"]),
+            "error_message": error_message,
+            "error_traceback": error_traceback,
+            "captured_error": captured_error,
             "error_truncated": _panel_truncated(
                 [
-                    node["error_class"],
-                    node["error_message"],
-                    node["error_traceback"],
-                    node["captured_error"],
+                    io.error_class,
+                    io.error_message,
+                    node_meta["error_traceback"],
+                    node_meta["captured_error"],
                 ]
             ),
             "parent": dict(parent) | {"id": str(parent["id"])} if parent else None,
-            # The cache-hit receipt (the provenance face): the cross-run cache's hit stamp (address
-            # + producing run + stored instant), None on an executed
-            # step. A step that never executed must not read like one
-            # that did. The jsonb arrives as a JSON string through the
-            # bare -> operator — decoded here so the panel's JSON is the
-            # object the JS renders.
-            "cache_hit": _cache_hit_of(node["cache_hit"]),
+            "cache_hit": io.wf_cache_hit,
+            "blocking_reason": io.blocking_reason,
+            "wf_route": io.wf_route,
+            "wf_skip": io.wf_skip,
+            "wf_exit": io.wf_exit,
+            "wf_loop_outcome": io.wf_loop_outcome,
             "timeline": [
                 dict(r)
                 | {
@@ -1353,15 +1089,24 @@ def register_actions(router: APIRouter) -> None:
             # The children's total (the "N more" arm): the
             # count beyond the render cap — the JS names the rest.
             "children_total": children_total,
+            # Resolved upstream parent inputs, already redacted and bounded by
+            # RunReviewer (honest omitted_reason stubs included) and capped for
+            # the panel payload alongside the full parent count.
+            "upstream": _panel_upstream(io.upstream),
+            "upstream_total": len(io.upstream),
+            "decisions": [_panel_decision(decision) for decision in decisions_page.items],
+            "decisions_possibly_pruned": decisions_page.decisions_possibly_pruned,
+            "decisions_truncated": decisions_page.next_cursor is not None,
+            "decisions_next_cursor": decisions_page.next_cursor,
             # The node I/O (the panel's input/output faces): the wired
             # args, the decoded result, the failure capture — each
-            # through the engine's own display discipline (see
-            # _node_io_view; never a raw dump of a suppressed capture,
-            # and the pruned-history arm names retention's prune).
-            "io": _node_io_view(node, capture_row, capture_pruned=capture_pruned),
-            "created_at": iso_timestamp(node["created_at"]),
-            "started_at": iso_timestamp(node["started_at"]),
-            "finished_at": iso_timestamp(node["finished_at"]),
+            # through RunReviewer's display discipline (never a raw dump
+            # of a suppressed capture, and the pruned-history arm names
+            # retention's prune).
+            "io": _panel_io_from_step_io(io),
+            "created_at": iso_timestamp(io.created_at),
+            "started_at": iso_timestamp(io.started_at),
+            "finished_at": iso_timestamp(io.finished_at),
         }
 
     @router.get("/api/runs/{run_id}/stream")
@@ -1768,7 +1513,7 @@ def register_actions(router: APIRouter) -> None:
             flow_id=JobId(run_id),
             reason=reason,
             principal=principal,
-            acquire_timeout=pool.acquire_timeout,
+            acquire_timeout=pool_acquire_timeout(pool),
         )
         if stopped == 0:
             # Idempotent: an already-terminal run cancels nothing — the
@@ -1847,7 +1592,7 @@ def register_actions(router: APIRouter) -> None:
                 node_key=node_key,
                 reason=reason,
                 principal=principal,
-                acquire_timeout=pool.acquire_timeout,
+                acquire_timeout=pool_acquire_timeout(pool),
             )
         except WorkflowRunError as exc:
             await _audit_rerun_refusal(
@@ -1975,7 +1720,7 @@ def register_actions(router: APIRouter) -> None:
                     node_key=key,
                     reason=reason,
                     principal=principal,
-                    acquire_timeout=pool.acquire_timeout,
+                    acquire_timeout=pool_acquire_timeout(pool),
                 )
                 if rows:
                     keys_applied += 1

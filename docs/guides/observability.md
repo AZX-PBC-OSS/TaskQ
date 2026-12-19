@@ -284,6 +284,7 @@ In a workgroup, ambient `TASKQ_METRICS_PORT` is ignored on children. Set
 | `taskq_admin_sse_listen_connections` | gauge | dedicated LISTEN connections |
 | `taskq_admin_sse_listen_degradations_total` | counter | LISTEN degrade events |
 | `taskq_error_reporter_failures_total` | counter | `ErrorReporter` failures |
+| `taskq_decision_persist_failures_total` | counter | best-effort decision persistence failures (`taskq.decision.persist_failures`), labeled by `error_type` |
 
 ### Cardinality
 
@@ -364,6 +365,14 @@ Every line carries the job and worker context when it applies (`job_id`,
 | `workflow-cancel-terminal-failed` | warning | the engine could not finish a cancelled node |
 | `ratelimit-rollback-failure` | error | a limiter handle could not be released |
 | `ratelimit-cancel-inflight-error` | warning | a cancelled acquire ended with a store error |
+| `decision-persist-failed` | warning | best-effort decision persistence failed; bumped alongside `taskq_decision_persist_failures_total` |
+| `decision-attempt-limit-exceeded` | warning | an actor or step attempt hit the 64-decision per-attempt cap (logged once per attempt) |
+| `decision-dropped-no-sink` | debug | `record_decision` ran on a context with no decision sink wired (logged once per attempt) |
+| `runs-router-no-auth` | warning | `taskq.web.runs.create_router` was mounted without `auth_dependency` |
+| `runs-authorization-timeout` | warning | a runs-router authorization hook exceeded its 5s request deadline (answered 503) |
+| `runs-authorization-failed` | error | a runs-router authorization hook raised an unexpected exception (answered 500) |
+| `runs-postgres-unavailable` | warning | a runs-router read hit a PostgreSQL outage, statement timeout, closed client, or unavailable pool (answered 503); carries `reason` (`database_outage`, `client_closed`, or `pool_unavailable`) |
+| `runs-request-failed` | error | a runs-router handler hit an unexpected exception (answered 500) |
 
 A failed `ErrorReporter` logs a warning and increments
 `taskq_error_reporter_failures_total`.

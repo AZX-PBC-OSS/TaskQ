@@ -211,10 +211,10 @@ def test_masked_key_collision_suffixes_stay_flat_when_an_ordinal_key_exists(
     """A literal ``***[2]`` key must not make the next collision compound its
     suffix: collision disambiguation always counts from the original masked
     key, preserving the documented ``***``, ``***[2]``, ``***[3]`` sequence."""
-    from taskq.web.admin._wf_actions import _redact_io_doc
+    from taskq._io_redact import redact_json_doc
     from taskq.workflows._capture import redact_hold_context
 
-    walk = redact_hold_context if surface == "hold" else _redact_io_doc
+    walk = redact_hold_context if surface == "hold" else redact_json_doc
     out = walk(
         {
             "sk-canary-one-123456": "first",
@@ -281,7 +281,7 @@ def test_hitl_client_context_masks_token_shaped_keys_on_a_raw_row() -> None:
     assert context.reason == "irreversible redaction"
 
 
-# ── _capture.py: the hold-token pass (the shared compiled redactor) ─────
+# ── the hold-token pass (the shared compiled redactor in _io_redact) ────
 
 
 def test_the_hold_token_pass_masks_all_nine_prefixes_with_valid_tails() -> None:
@@ -290,7 +290,7 @@ def test_the_hold_token_pass_masks_all_nine_prefixes_with_valid_tails() -> None:
     the dot-delimited heads the old Python prefilter missed. The left
     boundary keeps an alphanumeric-prefixed word (``desk-``, ``task_``,
     ``disk.``) out of the mask."""
-    from taskq.workflows._capture import _mask_hold_token
+    from taskq._io_redact import mask_hold_token as _mask_hold_token
 
     for head in ("sk", "pk", "rk"):
         for sep in ("-", "_", "."):
@@ -308,7 +308,7 @@ def test_the_hold_token_pass_masks_every_occurrence_in_one_string() -> None:
     """The retired ``re.sub`` masked every match. The compiled replacement
     must resume scanning after a replacement, including when the same token
     occurs again later in one operator-supplied context value."""
-    from taskq.workflows._capture import _mask_hold_token
+    from taskq._io_redact import mask_hold_token as _mask_hold_token
 
     raw = "first=sk-one-123456 second=rk.two_789012 third=sk-one-123456"
 
@@ -332,7 +332,7 @@ def test_the_hold_token_pass_leaves_short_tails_alone() -> None:
     """The tail floor is 7 ``token_dot`` chars: a shorter tail is not the
     token shape (ordinary context values — ``approve``, ``d1``, ``100`` —
     can never match)."""
-    from taskq.workflows._capture import _mask_hold_token
+    from taskq._io_redact import mask_hold_token as _mask_hold_token
 
     for short in ("sk-abc12", "pk_123456", "rk.a1b2c3", "sk-.a1b2c"):
         assert _mask_hold_token(short) == short, short
@@ -342,7 +342,7 @@ def test_the_hold_token_pass_uses_the_token_dot_tail_alphabet() -> None:
     """Tail parity is more than length: dots, underscores, hyphens and ASCII
     alphanumerics all count, while an unsupported character terminates the
     candidate instead of being swept into the mask."""
-    from taskq.workflows._capture import _mask_hold_token
+    from taskq._io_redact import mask_hold_token as _mask_hold_token
 
     for tail in ("abc_def", "abc.def", "abc-def", "ABC1234"):
         assert _mask_hold_token(f"sk-{tail}") == "***", tail
@@ -355,7 +355,7 @@ def test_the_hold_token_pass_keeps_the_ascii_left_boundary_at_unicode_edges() ->
     letter and an underscore are both left boundaries, not token characters.
     A Unicode-aware ``alnum`` interpretation would silently stop masking the
     first reachable hold-token shape."""
-    from taskq.workflows._capture import _mask_hold_token
+    from taskq._io_redact import mask_hold_token as _mask_hold_token
 
     assert _mask_hold_token("ésk-canary-123456") == "é***"
     assert _mask_hold_token("_sk-canary-123456") == "_***"
@@ -365,7 +365,7 @@ def test_the_hold_token_pass_keeps_the_ascii_left_boundary_at_unicode_edges() ->
 def test_the_hold_token_pass_clean_text_returns_the_identical_object() -> None:
     """Clean text pays nothing and allocates nothing: the compiled
     redactor's fast path returns the exact original string object."""
-    from taskq.workflows._capture import _mask_hold_token
+    from taskq._io_redact import mask_hold_token as _mask_hold_token
 
     for clean in ("approve d1 100 nothing secret here", "échec: ünïcödé ✨"):
         assert _mask_hold_token(clean) is clean
@@ -378,8 +378,8 @@ def test_the_hold_pass_composes_mask_credentials_and_keeps_correlation_tokens() 
     the pass intact while a bare hold token in the same string masks."""
     import re
 
+    from taskq._io_redact import mask_hold_token as _mask_hold_token
     from taskq.obs._redact_exc import mask_credentials
-    from taskq.workflows._capture import _mask_hold_token
 
     for head in ("sk_live_", "pk_test_", "rk_live_"):
         composed = _mask_hold_token(
@@ -398,9 +398,9 @@ def test_hold_and_admin_io_compose_credentials_before_hold_tokens() -> None:
     import re
 
     import taskq.workflows._capture as capture
-    from taskq.web.admin._wf_actions import _redact_io_doc
+    from taskq._io_redact import redact_json_doc
 
-    for walk in (capture.redact_hold_context, _redact_io_doc):
+    for walk in (capture.redact_hold_context, redact_json_doc):
         for head in ("sk_live_", "pk_test_", "rk_live_"):
             raw = f"key={head}abcd1234abcd1234abcd1234 bare=rk.dot-canary-123456"
             out = walk({"value": raw})
@@ -420,19 +420,20 @@ def test_hold_and_admin_io_use_the_same_compiled_redactor_instance(
     replacing the capture module's one compiled instance must change both the
     hold-context walk and the Admin I/O walk. A second Admin redactor with an
     identical rule would leave the Admin side untouched and fail this pin."""
+    import taskq._io_redact as io_redact
     import taskq.workflows._capture as capture
-    from taskq.web.admin._wf_actions import _redact_io_doc
+    from taskq._io_redact import redact_json_doc
 
     class _SharedMarker:
         def scrub(self, text: str) -> str:
             return f"shared:{text}"
 
-    monkeypatch.setattr(capture, "_HOLD_TOKEN_REDACTOR", _SharedMarker())
+    monkeypatch.setattr(io_redact, "_HOLD_TOKEN_REDACTOR", _SharedMarker())
 
     # Keys and values both: the hold-context walk and the Admin I/O walk are one
     # walker, so a replaced instance changes every string on both surfaces.
     assert capture.redact_hold_context({"value": "plain"}) == {"shared:value": "shared:plain"}
-    assert _redact_io_doc({"value": "plain"}) == {"shared:value": "shared:plain"}
+    assert redact_json_doc({"value": "plain"}) == {"shared:value": "shared:plain"}
 
 
 # ── engine.py: the NodeSpec guards ──────────────────────────────────────

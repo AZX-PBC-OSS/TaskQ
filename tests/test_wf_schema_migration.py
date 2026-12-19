@@ -91,6 +91,7 @@ _IMPORT_LAW_SURFACES = (
     "import taskq.cli",
     "import taskq.web",
     "import taskq.web.admin.workflows",
+    "import taskq.web.runs",
 )
 
 

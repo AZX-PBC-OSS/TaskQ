@@ -68,6 +68,7 @@ __all__ = [
     "JoinSpec",
     "MapIndexSchemaError",
     "NodeSpec",
+    "SkippedNode",
     "StoredFiniteRetryKind",
     "_consumer_binding",
     "_consumer_binding_doc",
@@ -697,6 +698,15 @@ class FiredJoin:
 
 
 @dataclass(frozen=True, slots=True)
+class SkippedNode:
+    """One downstream row an early exit marked skipped in tx1."""
+
+    job_id: JobId
+    step_key: str
+    map_index: int | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class FinalizeResult:
     applied: bool
     attempt: int | None
@@ -719,6 +729,9 @@ class FinalizeResult:
     #: ``WorkflowCancelled``), so a caller that echoes its own requested class
     #: would publish a story the durable row does not carry.
     error_class: str | None = None
+    #: The downstream rows an early exit marked skipped in tx1 (empty for
+    #: every other transition, and for an exit converted to cancelled).
+    skipped: tuple[SkippedNode, ...] = ()
 
 
 # ── The wire-shape helpers (one home; engine, fork and sweep import) ────

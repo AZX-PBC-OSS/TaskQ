@@ -67,7 +67,9 @@ from taskq.workflows._sql_status import (
 __all__ = [
     "NodeView",
     "WorkflowStatus",
+    "WorkflowStatusFacts",
     "derive_workflow_status",
+    "derive_workflow_status_from_facts",
     "reconstruct_workflow_status",
 ]
 
@@ -142,6 +144,51 @@ class NodeView:
         return self.status == "failed" and not self.absorbed
 
 
+@dataclass(frozen=True, slots=True)
+class WorkflowStatusFacts:
+    """Aggregated node facts consumed by the derivation table.
+
+    The SQL summary reads project these booleans instead of streaming every
+    node row into Python; :func:`derive_workflow_status` reduces a
+    :class:`NodeView` multiset to the same facts so both paths share one
+    precedence order.
+    """
+
+    node_count: int
+    has_running: bool
+    has_unabsorbed_failed: bool
+    has_blocked: bool
+    all_complete: bool
+    has_cancelled: bool
+
+
+def derive_workflow_status_from_facts(facts: WorkflowStatusFacts) -> WorkflowStatus:
+    """The derivation table over pre-aggregated node facts.
+
+    Precedence is applied in order and is exactly the table the
+    :class:`NodeView` path uses:
+
+    1. any running node or cancel in flight;
+    2. any non-absorbed failure (the terminal-crash fold is already in the
+       ``has_unabsorbed_failed``/``all_complete`` facts);
+    3. any held, join-wait, or blocked pending row;
+    4. every node in the complete class (absorbed failures included);
+    5. any cancelled node;
+    6. otherwise pending.
+    """
+    if facts.has_running:
+        return "running"
+    if facts.has_unabsorbed_failed:
+        return "failed"
+    if facts.has_blocked:
+        return "blocked"
+    if facts.node_count > 0 and facts.all_complete:
+        return "complete"
+    if facts.has_cancelled:
+        return "cancelled"
+    return "pending"
+
+
 def derive_workflow_status(nodes: tuple[NodeView, ...]) -> WorkflowStatus:
     """The derivation table, precedence applied in order. the
     TOTALITY IS A PROPERTY: for every input multiset the
@@ -157,38 +204,36 @@ def derive_workflow_status(nodes: tuple[NodeView, ...]) -> WorkflowStatus:
         dataclasses.replace(n, status="failed") if n.status in _TERMINAL_CRASH_CLASS else n
         for n in nodes
     )
-    nodes = folded
-    # 1. any node running or any cancel in flight → running. the
-    #    liveness vocabulary (the crashed-terminal wedge's fix): exactly
-    #    one jobs status is live-executing — ``running``, the reclaim
-    #    arms' only input (a holder that died with budget remaining
-    #    re-pends from here). ``crashed``/``abandoned`` are terminals
-    #    (zero outbound transitions; the reclaim's crashed branch wrote
-    #    them precisely because nothing would ever revive the row) — the
-    #    old predicate read them as "the reclaim's input" and the wedge
-    #    was the proof: nothing ever reclaimed them, the corpse derived
-    #    ``running`` forever.
-    if any(n.status == "running" for n in nodes) or any(n.cancel_in_flight for n in nodes):
-        return "running"
-    # 2. Absorbed failures come first: an absorbed failure derives
-    #    through its parent's outcome — the failed row below reads only
-    #    non-absorbed failures (counts_failed).
-    if any(n.counts_failed for n in nodes):
-        return "failed"
-    # 3. any node held, join-wait, or blocked → blocked (the pending-row
-    #    representations — no hold/pending_join status exists to group).
-    if any(n.is_blocked_row for n in nodes):
-        return "blocked"
-    # 4. all terminal-succeeded/skipped → complete. An absorbed failure
-    #    derives through its parent here: the collect's workflow completes
-    #    with the failure report (the fail-closed gate; the maybe policy).
-    if nodes and all(n.status in ("succeeded", "failed", "skipped") or n.absorbed for n in nodes):
-        return "complete"
-    # 5. any cancelled → cancelled.
-    if any(n.status == "cancelled" for n in nodes):
-        return "cancelled"
+    facts = WorkflowStatusFacts(
+        node_count=len(folded),
+        # 1. any node running or any cancel in flight -> running. the
+        #    liveness vocabulary (the crashed-terminal wedge's fix): exactly
+        #    one jobs status is live-executing (``running``, the reclaim
+        #    arms' only input; a holder that died with budget remaining
+        #    re-pends from here). ``crashed``/``abandoned`` are terminals
+        #    (zero outbound transitions; the reclaim's crashed branch wrote
+        #    them precisely because nothing would ever revive the row); the
+        #    old predicate read them as "the reclaim's input" and the wedge
+        #    was the proof: nothing ever reclaimed them, the corpse derived
+        #    ``running`` forever.
+        has_running=any(n.status == "running" or n.cancel_in_flight for n in folded),
+        # 2. Absorbed failures come first: an absorbed failure derives
+        #    through its parent's outcome; the failed row below reads only
+        #    non-absorbed failures (counts_failed).
+        has_unabsorbed_failed=any(n.counts_failed for n in folded),
+        # 3. any node held, join-wait, or blocked -> blocked (the pending-row
+        #    representations; no hold/pending_join status exists to group).
+        has_blocked=any(n.is_blocked_row for n in folded),
+        # 4. all terminal-succeeded/skipped → complete. An absorbed failure
+        #    derives through its parent here: the collect's workflow completes
+        #    with the failure report (the fail-closed gate; the maybe policy).
+        all_complete=bool(folded)
+        and all(n.status in ("succeeded", "failed", "skipped") or n.absorbed for n in folded),
+        # 5. any cancelled → cancelled.
+        has_cancelled=any(n.status == "cancelled" for n in folded),
+    )
     # 6. nothing scheduled (plain queued nodes remain) → pending.
-    return "pending"
+    return derive_workflow_status_from_facts(facts)
 
 
 # ── the reconstruction (rows-only, one source: the committed node rows) ──

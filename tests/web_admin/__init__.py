@@ -213,7 +213,7 @@ class StubConnection:
         )
 
     def transaction(
-        self, *, readonly: bool = False, isolation: str | None = None
+        self, *, readonly: bool = False, isolation: str | None = None, **_kwargs: object
     ) -> StubTransaction:
         # The admin mutation routes wrap their writes in
         # conn.transaction() (the audit row commits with the mutation) and the
@@ -394,6 +394,18 @@ RENDER_ONLY_SCRIPTS: dict[str, object] = {
     # dead-letters page: the paged open list (the detail page's keyed read
     # carries the same FROM).
     'FROM "taskq".dead_letter_entries': [],
+    # JobInspector / RunReviewer read seams rendered by the job and workflow
+    # detail pages (empty pages, truthful absent lineage, unpruned decisions).
+    "WITH RECURSIVE ancestors AS (": [],
+    "WHERE j.parent_id = $1": [],
+    "WITH step_events AS (": [],
+    "AND kind = $2": [],
+    "AS pruned_through_id": StubRecord(
+        pruned_through_id=0,
+        pruned_updated_at=None,
+        job_created_at=None,
+        timescaledb_present=False,
+    ),
 }
 
 

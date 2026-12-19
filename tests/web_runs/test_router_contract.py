@@ -1,0 +1,552 @@
+"""Factory, authorization, error-contract, and OpenAPI tests for runs router."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import Any
+from uuid import UUID
+
+import pytest
+
+pytest.importorskip("fastapi")
+pytest.importorskip("httpx")
+
+import asyncpg
+import httpx
+import structlog.testing
+from fastapi import FastAPI, HTTPException, Request
+
+import taskq.web.runs as runs_mod
+from taskq._json_response import orjson_response_class
+from taskq.web.runs import create_router
+from tests.web_runs._fixtures import asgi_client
+
+pytestmark = [pytest.mark.fastapi]
+
+_RUN_ID = UUID("0195f0a0-0000-7000-8000-000000000001")
+_JOB_ID = UUID("0195f0a0-0000-7000-8000-000000000002")
+_EXPECTED_PATHS = {
+    "/runs",
+    "/runs/{run_id}",
+    "/runs/{run_id}/input",
+    "/runs/{run_id}/steps",
+    "/runs/{run_id}/trace",
+    "/runs/{run_id}/steps/{step_key}/io",
+    "/runs/{run_id}/decisions",
+    "/jobs/{job_id}/tree",
+    "/jobs/{job_id}/children",
+    "/jobs/{job_id}/decisions",
+}
+
+
+class _UnrequestedPool:
+    """A pool stub that fails loudly if any handler tries to query PostgreSQL."""
+
+    def acquire(self, *args: object, **kwargs: object) -> Any:
+        _ = (args, kwargs)
+        raise AssertionError("the route queried PostgreSQL before failing closed")
+
+
+class _ClientStub:
+    def __init__(self, schema: str = "taskq") -> None:
+        self.schema = schema
+
+
+def _client(router: Any) -> httpx.AsyncClient:
+    return asgi_client(router, raise_app_exceptions=True)
+
+
+def _router(**kwargs: Any) -> Any:
+    return create_router(
+        _UnrequestedPool(),  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool that asserts no query happens.
+        **kwargs,
+    )
+
+
+def _app_with_router(router: Any) -> FastAPI:
+    app = FastAPI()
+    app.include_router(router)
+    return app
+
+
+# ── Factory validation ──────────────────────────────────────────────────
+
+
+@pytest.mark.parametrize("hook_name", ["authorize_run", "authorize_list_runs", "authorize_job"])
+@pytest.mark.parametrize("bad_hook", [object(), lambda *args: True])
+def test_non_async_authorization_hooks_are_refused(hook_name: str, bad_hook: object) -> None:
+    with pytest.raises(TypeError, match=hook_name):
+        _router(**{hook_name: bad_hook})
+
+
+@pytest.mark.parametrize(
+    ("conflict", "value"),
+    [
+        pytest.param("pg_pool", object(), id="pg_pool"),
+        pytest.param("resolve_pg_pool", object(), id="resolve_pg_pool"),
+    ],
+)
+def test_client_is_refused_beside_a_conflicting_pool_source(conflict: str, value: object) -> None:
+    kwargs: dict[str, Any] = {"client": _ClientStub()}
+    if conflict == "pg_pool":
+        kwargs[conflict] = value
+        with pytest.raises(ValueError, match="pg_pool"):
+            create_router(**kwargs)
+        return
+    kwargs[conflict] = value
+    with pytest.raises(ValueError, match="resolve_pg_pool"):
+        create_router(**kwargs)
+
+
+def test_client_refuses_a_conflicting_schema() -> None:
+    with pytest.raises(ValueError, match="does not match the TaskQ client's schema"):
+        create_router(
+            client=_ClientStub("embedder"),  # pyright: ignore[reportArgumentType]  # Why: duck-typed client double.
+            schema="other",
+        )
+
+
+def test_no_pool_source_is_refused() -> None:
+    with pytest.raises(ValueError, match="pg_pool or resolve_pg_pool"):
+        create_router()
+
+
+def test_client_inherits_its_schema_and_composes_with_auth() -> None:
+    async def _auth() -> None: ...
+
+    router = create_router(
+        client=_ClientStub("embedder"),  # pyright: ignore[reportArgumentType]  # Why: duck-typed client double.
+        auth_dependency=_auth,
+    )
+    assert router is not None
+
+
+def test_resolve_pg_pool_alone_is_accepted() -> None:
+    def _resolve() -> None:
+        return None
+
+    router = create_router(resolve_pg_pool=_resolve)
+    assert router is not None
+
+
+def test_authorization_hooks_do_not_satisfy_the_auth_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _allow(*args: object) -> bool:
+        _ = args
+        return True
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "production")
+    with pytest.raises(RuntimeError, match="auth_dependency"):
+        _router(
+            authorize_run=_allow,
+            authorize_list_runs=_allow,
+            authorize_job=_allow,
+        )
+
+
+async def test_pool_resolver_returning_none_is_503() -> None:
+    async def _resolve() -> None:
+        return None
+
+    router = create_router(resolve_pg_pool=_resolve)
+    async with _client(router) as client:
+        response = await client.get("/runs")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "postgres_unavailable"}
+    assert response.headers["retry-after"] == "2"
+    assert response.headers["cache-control"] == "no-store"
+
+
+# ── OpenAPI ─────────────────────────────────────────────────────────────
+
+
+def test_openapi_exposes_all_ten_routes_with_explicit_response_schemas() -> None:
+    schema = _app_with_router(_router()).openapi()
+
+    assert set(schema["paths"]) == _EXPECTED_PATHS
+    for path in _EXPECTED_PATHS:
+        assert "get" in schema["paths"][path]
+    components = schema["components"]["schemas"]
+    for model_name in (
+        "RunPageResponse",
+        "RunReviewResponse",
+        "BoundedValueResponse",
+        "StepSummaryPageResponse",
+        "TraceEventPageResponse",
+        "StepIOViewResponse",
+        "DecisionPageResponse",
+        "JobTreeResponse",
+        "LineageChildrenPageResponse",
+    ):
+        assert model_name in components
+
+
+def test_openapi_operation_ids_are_unique() -> None:
+    schema = _app_with_router(_router()).openapi()
+
+    operation_ids = [
+        operation["operationId"]
+        for path_item in schema["paths"].values()
+        for method, operation in path_item.items()
+        if method in {"get", "head"}
+    ]
+
+    assert len(operation_ids) == len(set(operation_ids))
+
+
+def test_include_in_schema_false_omits_routes_from_openapi() -> None:
+    schema = _app_with_router(_router(include_in_schema=False)).openapi()
+    assert set(schema.get("paths", {})) == set()
+
+
+def test_route_responses_use_the_orjson_response_class() -> None:
+    orjson_cls = orjson_response_class()
+    router = _router()
+    assert router.routes
+    assert all(route.response_class is orjson_cls for route in router.routes)
+
+
+# ── Auth dependency and fail-closed collection ──────────────────────────
+
+
+async def test_auth_dependency_gates_routes_and_marks_errors_no_store() -> None:
+    async def _deny() -> None:
+        raise HTTPException(status_code=401, detail="sign in")
+
+    router = _router(auth_dependency=_deny)
+    async with _client(router) as client:
+        response = await client.get("/runs")
+
+    assert response.status_code == 401
+    assert response.json() == {"detail": "sign in"}
+    assert response.headers["cache-control"] == "no-store"
+
+
+async def test_get_runs_fails_closed_when_only_authorize_run_is_configured() -> None:
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, run_id, action)
+        return True
+
+    router = _router(authorize_run=_authorize_run)
+    async with _client(router) as client:
+        response = await client.get("/runs")
+
+    assert response.status_code == 403
+    assert "collection" in response.json()["detail"]
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("return_value", [False, 1, "yes", None])
+async def test_authorize_list_runs_denial_and_truthy_non_bool_fail_closed(
+    return_value: object,
+) -> None:
+    calls: list[str] = []
+
+    async def _list(request: Request) -> object:
+        _ = request
+        calls.append("list")
+        return return_value
+
+    router = _router(authorize_list_runs=_list)  # pyright: ignore[reportArgumentType]  # Why: deliberately tests non-bool truthy returns.
+    async with _client(router) as client:
+        response = await client.get("/runs")
+    assert response.status_code == 403
+    assert response.headers["cache-control"] == "no-store"
+    assert calls == ["list"]
+
+
+async def test_authorize_list_runs_propagates_host_http_exception() -> None:
+    async def _hide(request: Request) -> bool:
+        _ = request
+        raise HTTPException(status_code=404, detail="run collection not found")
+
+    router = _router(authorize_list_runs=_hide)
+    async with _client(router) as client:
+        response = await client.get("/runs")
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "run collection not found"}
+    assert response.headers["cache-control"] == "no-store"
+
+
+# ── Direct run authorization contract ───────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_action"),
+    [
+        pytest.param(f"/runs/{_RUN_ID}", "read", id="run"),
+        pytest.param(f"/runs/{_RUN_ID}/input", "read_io", id="input"),
+        pytest.param(f"/runs/{_RUN_ID}/steps", "read", id="steps"),
+        pytest.param(f"/runs/{_RUN_ID}/trace", "read", id="trace"),
+        pytest.param(f"/runs/{_RUN_ID}/steps/step/io", "read_io", id="step-io"),
+        pytest.param(f"/runs/{_RUN_ID}/decisions", "read", id="decisions"),
+    ],
+)
+async def test_direct_run_route_authorizes_before_querying_with_action(
+    path: str, expected_action: str
+) -> None:
+    calls: list[tuple[UUID, str]] = []
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = request
+        calls.append((run_id, action))
+        raise HTTPException(status_code=404, detail="run hidden")
+
+    router = _router(authorize_run=_authorize_run)
+    async with _client(router) as client:
+        response = await client.get(path)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "run hidden"}
+    assert response.headers["cache-control"] == "no-store"
+    assert calls == [(_RUN_ID, expected_action)]
+
+
+@pytest.mark.parametrize("return_value", [False, 1, "yes", None])
+async def test_authorize_run_requires_exact_true(return_value: object) -> None:
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> object:
+        _ = (request, run_id, action)
+        return return_value
+
+    router = _router(authorize_run=_authorize_run)  # pyright: ignore[reportArgumentType]  # Why: deliberately tests non-bool truthy returns.
+    async with _client(router) as client:
+        response = await client.get(f"/runs/{_RUN_ID}")
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "not authorized"}
+    assert response.headers["cache-control"] == "no-store"
+
+
+async def test_authorize_run_timeout_is_503_with_retry_after(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, run_id, action)
+        await asyncio.Event().wait()
+        return True
+
+    monkeypatch.setattr(runs_mod, "_AUTHORIZATION_TIMEOUT_SECS", 0.02)
+    router = _router(authorize_run=_authorize_run)
+    with structlog.testing.capture_logs() as logs:
+        async with _client(router) as client:
+            response = await client.get(f"/runs/{_RUN_ID}")
+
+    assert response.status_code == 503
+    assert response.headers["retry-after"] == "2"
+    assert response.headers["cache-control"] == "no-store"
+    assert response.json() == {"detail": "authorization unavailable"}
+    timeout_logs = [entry for entry in logs if entry.get("event") == "runs-authorization-timeout"]
+    assert timeout_logs, logs
+    assert timeout_logs[0]["log_level"] == "warning"
+    assert timeout_logs[0]["operation"] == "run"
+    assert timeout_logs[0]["resource_id"] == str(_RUN_ID)
+
+
+async def test_authorize_run_unexpected_error_is_generic_500() -> None:
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, run_id, action)
+        raise RuntimeError("internal secret token")
+
+    router = _router(authorize_run=_authorize_run)
+    with structlog.testing.capture_logs() as logs:
+        async with _client(router) as client:
+            response = await client.get(f"/runs/{_RUN_ID}")
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "authorization failed"}
+    assert "secret" not in response.text
+    assert response.headers["cache-control"] == "no-store"
+    failed_logs = [entry for entry in logs if entry.get("event") == "runs-authorization-failed"]
+    assert failed_logs, logs
+    assert failed_logs[0]["log_level"] == "error"
+    assert failed_logs[0]["operation"] == "run"
+    assert failed_logs[0]["error_type"] == "RuntimeError"
+
+
+async def test_host_raised_timeout_error_is_500_not_our_503() -> None:
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, run_id, action)
+        raise TimeoutError("host-side timeout")
+
+    router = _router(authorize_run=_authorize_run)
+    async with _client(router) as client:
+        response = await client.get(f"/runs/{_RUN_ID}")
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "authorization failed"}
+
+
+# ── Direct job authorization contract ───────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param(f"/jobs/{_JOB_ID}/tree", id="tree"),
+        pytest.param(f"/jobs/{_JOB_ID}/children", id="children"),
+        pytest.param(f"/jobs/{_JOB_ID}/decisions", id="decisions"),
+    ],
+)
+async def test_direct_job_route_authorizes_before_querying_with_read_action(path: str) -> None:
+    calls: list[tuple[UUID, str]] = []
+
+    async def _authorize_job(request: Request, job_id: UUID, action: str) -> bool:
+        _ = request
+        calls.append((job_id, action))
+        raise HTTPException(status_code=404, detail="job hidden")
+
+    router = _router(authorize_job=_authorize_job)
+    async with _client(router) as client:
+        response = await client.get(path)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "job hidden"}
+    assert response.headers["cache-control"] == "no-store"
+    assert calls == [(_JOB_ID, "read")]
+
+
+async def test_authorize_job_requires_exact_true() -> None:
+    async def _authorize_job(request: Request, job_id: UUID, action: str) -> object:
+        _ = (request, job_id, action)
+        return "truthy"
+
+    router = _router(authorize_job=_authorize_job)  # pyright: ignore[reportArgumentType]  # Why: deliberately tests non-bool truthy return.
+    async with _client(router) as client:
+        response = await client.get(f"/jobs/{_JOB_ID}/tree")
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "not authorized"}
+
+
+async def test_authorize_job_unexpected_error_is_generic_500() -> None:
+    async def _authorize_job(request: Request, job_id: UUID, action: str) -> bool:
+        _ = (request, job_id, action)
+        raise RuntimeError("database password is hunter2")
+
+    router = _router(authorize_job=_authorize_job)
+    async with _client(router) as client:
+        response = await client.get(f"/jobs/{_JOB_ID}/children")
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "authorization failed"}
+    assert "hunter2" not in response.text
+
+
+# ── Invalid query and target validation ─────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_status"),
+    [
+        pytest.param("/runs?limit=0", 422, id="runs-limit-zero"),
+        pytest.param("/runs?limit=101", 422, id="runs-limit-over-max"),
+        pytest.param(f"/jobs/{_JOB_ID}/children?limit=101", 422, id="children-limit-over-max"),
+        pytest.param(f"/jobs/{_JOB_ID}/children?limit=0", 422, id="children-limit-zero"),
+        pytest.param(f"/jobs/{_JOB_ID}/tree?max_nodes=201", 422, id="tree-max-nodes-over-max"),
+        pytest.param(f"/jobs/{_JOB_ID}/tree?max_nodes=0", 422, id="tree-max-nodes-zero"),
+        pytest.param(f"/runs/{_RUN_ID}/steps?limit=201", 422, id="steps-limit-over-max"),
+        pytest.param(f"/runs/{_RUN_ID}/trace?limit=201", 422, id="trace-limit-over-max"),
+        pytest.param(f"/runs/{_RUN_ID}/decisions?limit=101", 422, id="decisions-limit-over-max"),
+        pytest.param(f"/runs/{_RUN_ID}/steps/step/io?map_index=-1", 422, id="negative-map-index"),
+        pytest.param(f"/runs/{_RUN_ID}/decisions?map_index=0", 400, id="map-index-without-step"),
+        pytest.param(f"/runs/{_RUN_ID}/steps/__flow__/io", 400, id="reserved-step-key"),
+        pytest.param("/runs?status=not-a-status", 422, id="runs-invalid-status"),
+        pytest.param("/runs?cursor=not-a-cursor", 400, id="runs-bad-cursor"),
+        pytest.param(
+            f"/jobs/{_JOB_ID}/children?cursor=not-a-cursor", 400, id="children-bad-cursor"
+        ),
+        pytest.param(
+            f"/jobs/{_JOB_ID}/decisions?cursor=not-a-cursor", 400, id="decisions-bad-cursor"
+        ),
+    ],
+)
+async def test_invalid_query_or_target_is_rejected_without_querying(
+    path: str, expected_status: int
+) -> None:
+    router = _router()
+    async with _client(router) as client:
+        response = await client.get(path)
+
+    assert response.status_code == expected_status
+    assert "detail" in response.json()
+    assert response.headers["cache-control"] == "no-store"
+
+
+async def test_validation_error_preserves_fastapi_422_shape() -> None:
+    router = _router()
+    async with _client(router) as client:
+        response = await client.get("/runs?limit=not-a-number")
+
+    assert response.status_code == 422
+    detail = response.json()["detail"]
+    assert isinstance(detail, list)
+    assert detail[0]["loc"][-1] == "limit"
+    assert response.headers["cache-control"] == "no-store"
+
+
+async def test_postgres_outage_returns_503_and_logs_classified_warning() -> None:
+    class _OutagePool:
+        def acquire(self, *args: object, **kwargs: object) -> Any:
+            _ = (args, kwargs)
+            raise asyncpg.exceptions.PostgresConnectionError("connection closed")
+
+    router = create_router(
+        _OutagePool(),  # type: ignore[arg-type]  # Why: outage stub raises before any query runs.
+        schema="taskq",
+    )
+    with structlog.testing.capture_logs() as logs:
+        async with _client(router) as client:
+            response = await client.get("/runs")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "postgres_unavailable"}
+    assert response.headers["retry-after"] == "2"
+    assert response.headers["cache-control"] == "no-store"
+    outage_logs = [entry for entry in logs if entry.get("event") == "runs-postgres-unavailable"]
+    assert outage_logs, logs
+    assert outage_logs[0]["log_level"] == "warning"
+    assert outage_logs[0]["reason"] == "database_outage"
+    assert outage_logs[0]["error_type"] == "PostgresConnectionError"
+
+
+async def test_missing_pool_returns_503_and_logs_classified_warning() -> None:
+    router = create_router(resolve_pg_pool=lambda: None, schema="taskq")
+    with structlog.testing.capture_logs() as logs:
+        async with _client(router) as client:
+            response = await client.get("/runs")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "postgres_unavailable"}
+    assert response.headers["retry-after"] == "2"
+    assert response.headers["cache-control"] == "no-store"
+    outage_logs = [entry for entry in logs if entry.get("event") == "runs-postgres-unavailable"]
+    assert outage_logs, logs
+    assert outage_logs[0]["log_level"] == "warning"
+    assert outage_logs[0]["reason"] == "pool_unavailable"
+
+
+async def test_unexpected_handler_failure_returns_500_and_logs_classified_error() -> None:
+    class _BrokenPool:
+        def acquire(self, *args: object, **kwargs: object) -> Any:
+            _ = (args, kwargs)
+            raise RuntimeError("unexpected internal failure")
+
+    router = create_router(
+        _BrokenPool(),  # type: ignore[arg-type]  # Why: failure stub verifies boundary error logging.
+        schema="taskq",
+    )
+    with structlog.testing.capture_logs() as logs:
+        async with _client(router) as client:
+            response = await client.get("/runs")
+
+    assert response.status_code == 500
+    assert response.json() == {"detail": "internal server error"}
+    assert "unexpected" not in response.text
+    assert response.headers["cache-control"] == "no-store"
+    error_logs = [entry for entry in logs if entry.get("event") == "runs-request-failed"]
+    assert error_logs, logs
+    assert error_logs[0]["log_level"] == "error"
+    assert error_logs[0]["error_type"] == "RuntimeError"

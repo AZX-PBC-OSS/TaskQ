@@ -143,7 +143,7 @@ async def test_early_exit_skip_terminal_removes_the_reservation_key(
     flow = JobId(new_uuid())
     job = await _seed_reserved(wf_conn, wf_schema, flow, "doomed_branch", "pending", width=3)
     await wf_conn.execute(
-        render_sql(EXIT_SKIP_SQL_TEMPLATE, wf_schema), flow, "{}", ["doomed_branch"]
+        render_sql(EXIT_SKIP_SQL_TEMPLATE, wf_schema), flow, "{}", ["doomed_branch"], "{}"
     )
     row = await wf_conn.fetchrow(
         f'SELECT status::text AS status, metadata FROM "{wf_schema}".jobs WHERE id = $1', job
@@ -664,6 +664,7 @@ async def test_terminal_mixed_key_present_and_key_absent_winners(
             job,
             1,
             1,
+            "{}",
         )
         assert captured is not None, "the terminal mark's own fence matched"
         # THE PYTHON SURFACE: the capture no longer rides the terminal

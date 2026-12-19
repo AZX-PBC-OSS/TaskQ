@@ -150,7 +150,7 @@ registered actors and stored configuration stops the boot.
 
 | Environment Variable | Field | Type | Default | Bounds / Notes | Description |
 |---|---|---|---|---|---|
-| `TASKQ_ENVIRONMENT` | `environment` | str | unset | `dev` and `development` are the only values that lift fail-closed auth checks | Deployment label. The values `dev` and `development` are the only ones that let the admin, progress, and health routes skip their auth requirements. |
+| `TASKQ_ENVIRONMENT` | `environment` | str | unset | `dev` and `development` are the only values that lift fail-closed auth checks | Deployment label. The values `dev` and `development` are the only ones that let the admin, progress, runs, and health routes skip their auth requirements. |
 | `TASKQ_WORKER_LABEL` | `worker_label` | str | unset | no NUL character | Human-readable label stored in the workers table for correlation with supervisors and external monitoring. |
 | `TASKQ_WORKGROUP_INSTANCE` | `workgroup_instance` | str | unset | UUID | Identifier of the workgroup supervisor that launched this worker. |
 | `TASKQ_DI_REGISTRY` | `di_registry` | str | unset | `module:attr` | Reference to this worker's `ProviderRegistry`: an instance or a synchronous zero-argument factory. |
@@ -389,6 +389,14 @@ governs the admin UI, progress, and SAML callback routers in the same process.
 | `TASKQ_ENQUEUE_REQUIRE_AUTH` | `enqueue_require_auth` | bool | `true` | | Fails closed when the enqueue router is mounted without an auth dependency or `TASKQ_ENQUEUE_TOKEN` outside a development environment. |
 | `TASKQ_ENQUEUE_TOKEN` | `enqueue_token` | secret | unset | empty loads as unset; otherwise printable ASCII with no spaces/tabs/control characters | Bearer token for the enqueue router when no explicit `auth_dependency` is passed. Distinct from the admin and health credentials. |
 | `TASKQ_ENQUEUE_MAX_BODY_BYTES` | `enqueue_max_body_bytes` | int | `1048576` | `64` to `104857600`, bytes | Largest HTTP enqueue request body accepted. Declared lengths above the bound fail before the body is read; chunked or understated bodies are cut off during the read. |
+
+## Run Review API
+
+The runs JSON router has its own fail-closed authentication gate.
+
+| Environment Variable | Field | Type | Default | Bounds / Notes | Description |
+|---|---|---|---|---|---|
+| `TASKQ_RUNS_REQUIRE_AUTH` | `runs_require_auth` | bool | `true` | | Fails closed when the `taskq.web.runs` review router is mounted without an auth dependency outside a development environment. |
 
 ## OIDC and SAML SSO
 

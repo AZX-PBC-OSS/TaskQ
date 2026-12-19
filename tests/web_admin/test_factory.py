@@ -979,7 +979,7 @@ async def test_stalled_clock_offset_probe_times_out_bounds_statement_and_prevent
             return None
 
     class _StallingConn:
-        def transaction(self, *, readonly: bool = False) -> _Tx:
+        def transaction(self, *, readonly: bool = False, **_kwargs: object) -> _Tx:
             return _Tx(readonly)
 
         async def execute(self, sql: str, *args: object) -> str:

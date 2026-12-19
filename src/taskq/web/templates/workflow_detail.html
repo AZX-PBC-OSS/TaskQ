@@ -11,6 +11,8 @@
 {% if not installed %}
 <div class="bg-yellow-50 dark:bg-yellow-900/20 border border-yellow-200 dark:border-yellow-800 rounded-lg p-3 text-sm text-yellow-700 dark:text-yellow-300">{{ notice_text }}</div>
 {% elif run %}
+{% set trace_events = trace_events | default([]) %}
+{% set trace_truncated = trace_truncated | default(false) %}
 {% if refusal_banner %}
 {# the refused-op banner (the defined state the redirect lands on — never a
    400 wall). #}
@@ -117,18 +119,26 @@
 <div class="bg-white dark:bg-slate-900 shadow rounded-lg p-4 mb-6" data-wf="node-table"
      {% if actions_enabled %}data-csrf="{{ csrf_token }}"{% endif %}>
     <h3 class="text-sm font-semibold mb-1">Nodes</h3>
-    <p class="text-xs text-slate-500 dark:text-slate-400 mb-2">Source: jobs rows by metadata.flow_id — the collapsed projection (a map's children live in their source's counter; the drill-down panel reads every row). Statuses patch live from the SSE stream.</p>
+    <p class="text-xs text-slate-500 dark:text-slate-400 mb-2">Source: jobs rows by metadata.flow_id. The projection is collapsed: a map's children live in their source's counter, and the drill-down panel reads every row. Statuses and decision metadata patch live from the SSE stream.</p>
     <table class="min-w-full text-sm">
         <thead><tr class="text-xs uppercase text-slate-500 dark:text-slate-400">
             <th class="text-left py-1 pr-4">Node</th><th class="text-left py-1 pr-4">Status</th>
             <th class="text-left py-1 pr-4">Map</th><th class="text-left py-1 pr-4">Hold</th>
             <th class="text-left py-1 pr-4">Error</th>
+            <th class="text-left py-1 pr-4">Decisions</th>
             {% if actions_enabled %}<th class="text-left py-1 pr-4">Actions</th>{% endif %}
         </tr></thead>
         <tbody>
             {% for n in nodes %}
-            <tr class="border-t border-slate-100 dark:border-slate-800" data-wf-node-row="{{ n.key }}">
-                <td class="py-1.5 pr-4 font-mono text-xs">{{ n.key }}</td>
+            <tr class="border-t border-slate-100 dark:border-slate-800 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50" data-wf-node-row="{{ n.key }}">
+                <td class="py-1.5 pr-4 font-mono text-xs">
+                    <button type="button" data-wf-node-open="{{ n.key }}"
+                            class="text-left text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 focus-visible:ring-offset-1 dark:focus-visible:ring-offset-slate-900">{{ n.key }}<span class="sr-only"> open details</span></button>
+                    {% if n.job_id %}
+                    <a href="{{ base_path }}/jobs/{{ n.job_id }}" data-wf-node-job-link
+                       class="ml-1 text-[11px] text-slate-500 dark:text-slate-400 hover:text-blue-600 dark:hover:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500">job {{ n.job_id[:8] }}</a>
+                    {% endif %}
+                </td>
                 <td class="py-1.5 pr-4">
                     <span data-wf-node-chip class="{{ badge_chip_base }}{{ status_chip_classes.get(n.status, status_chip_classes['pending']) }}">{{ n.status }}</span>
                     {% if n.deferral_label %}
@@ -151,6 +161,15 @@
                 <td class="py-1.5 pr-4 font-mono text-xs" data-wf-node-map>{% if n.map_children > 0 %}{{ n.map_done }}/{{ n.map_children }}{% else %}—{% endif %}</td>
                 <td class="py-1.5 pr-4 text-xs" data-wf-node-hold>{% if n.hold %}<span data-wf-held="1">⏳ held</span>{% elif n.join_wait %}join-wait{% else %}—{% endif %}</td>
                 <td class="py-1.5 pr-4 font-mono text-xs" data-wf-node-error>{% if n.error_class %}<span class="text-red-600 dark:text-red-400">{{ n.error_class }}</span>{% else %}—{% endif %}</td>
+                <td class="py-1.5 pr-4 text-xs" data-wf-node-decisions>
+                    {% if n.blocking_reason or n.wf_route or n.wf_skip or n.wf_exit or n.wf_loop_outcome %}
+                    {% if n.blocking_reason %}<div><span class="text-slate-500 dark:text-slate-400">blocking_reason:</span> {{ n.blocking_reason }}</div>{% endif %}
+                    {% if n.wf_route %}<div><span class="text-slate-500 dark:text-slate-400">wf_route:</span> <code>{{ n.wf_route | tojson }}</code></div>{% endif %}
+                    {% if n.wf_skip %}<div><span class="text-slate-500 dark:text-slate-400">wf_skip:</span> <code>{{ n.wf_skip | tojson }}</code></div>{% endif %}
+                    {% if n.wf_exit %}<div><span class="text-slate-500 dark:text-slate-400">wf_exit:</span> <code>{{ n.wf_exit | tojson }}</code></div>{% endif %}
+                    {% if n.wf_loop_outcome %}<div><span class="text-slate-500 dark:text-slate-400">wf_loop_outcome:</span> <code>{{ n.wf_loop_outcome | tojson }}</code></div>{% endif %}
+                    {% else %}-{% endif %}
+                </td>
                 {% if actions_enabled %}
                 <td class="py-1.5 pr-4" data-wf-node-actions>
                     {% if n.status == 'failed' %}
@@ -171,6 +190,77 @@
     </table>
 </div>
 {% endif %}
+
+<div class="bg-white dark:bg-slate-900 shadow rounded-lg p-4 mb-6" data-wf="step-trace">
+    <h3 class="text-sm font-semibold mb-1">Step trace</h3>
+    <p class="text-xs text-slate-500 dark:text-slate-400 mb-2">Chronological step lifecycle and decision events (source: RunReviewer.get_trace).</p>
+    {% if trace_decisions_possibly_pruned %}
+    <div class="mb-2 rounded border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 p-2 text-xs text-amber-700 dark:text-amber-300" role="status" data-wf="trace-decisions-pruned">
+        Earlier decisions may have been pruned by event retention.
+    </div>
+    {% endif %}
+    {% if not trace_events %}
+    <p class="text-sm text-slate-500 dark:text-slate-400">No trace events recorded yet.</p>
+    {% if trace_has_prev %}
+    <nav class="flex items-center gap-3 text-xs mt-2" aria-label="Step trace pagination" data-wf="trace-pagination">
+        <a href="{{ base_path }}/workflows/{{ run.run_id }}" class="text-blue-600 dark:text-blue-400 hover:underline" data-wf="trace-first">First</a>
+    </nav>
+    {% endif %}
+    {% else %}
+    <div class="overflow-x-auto" role="region" aria-label="Step trace events" tabindex="0">
+        <table class="min-w-full text-sm" data-wf="trace-table">
+            <thead><tr class="text-xs uppercase text-slate-500 dark:text-slate-400">
+                <th class="text-left py-1 pr-4">When</th>
+                <th class="text-left py-1 pr-4">Kind</th>
+                <th class="text-left py-1 pr-4">Step</th>
+                <th class="text-left py-1 pr-4">Origin</th>
+                <th class="text-left py-1 pr-4">Name</th>
+                <th class="text-left py-1 pr-4">Outcome</th>
+                <th class="text-left py-1 pr-4">Reason</th>
+                <th class="text-left py-1 pr-4">Data</th>
+            </tr></thead>
+            <tbody>
+                {% for e in trace_events %}
+                <tr class="border-t border-slate-100 dark:border-slate-800" data-wf-trace-kind="{{ e.kind }}" data-wf-trace-name="{{ e.name }}">
+                    <td class="py-1.5 pr-4 text-xs whitespace-nowrap">{{ e.occurred_at }}</td>
+                    <td class="py-1.5 pr-4 font-mono text-xs">{{ e.kind }}</td>
+                    <td class="py-1.5 pr-4 font-mono text-xs">{{ e.step_key or '-' }}{% if e.map_index is not none %} #{{ e.map_index }}{% endif %}{% if e.iteration is not none %} iter {{ e.iteration }}{% endif %}</td>
+                    <td class="py-1.5 pr-4 text-xs">{{ e.origin or '-' }}</td>
+                    <td class="py-1.5 pr-4 text-xs">{{ e.name }}</td>
+                    <td class="py-1.5 pr-4 text-xs">{{ e.outcome or e.status or '-' }}</td>
+                    <td class="py-1.5 pr-4 text-xs">
+                        {{ e.reason or '-' }}
+                        {% if e.alternatives %}<div class="text-slate-500 dark:text-slate-400">alternatives: {{ e.alternatives | join(', ') }}</div>{% endif %}
+                        {% if e.correlation_key %}<div class="text-slate-500 dark:text-slate-400">correlation: {{ e.correlation_key }}</div>{% endif %}
+                    </td>
+                    <td class="py-1.5 pr-4 text-xs">
+                        {% if e.data_text %}
+                        <details>
+                            <summary class="cursor-pointer text-blue-600 dark:text-blue-400">data</summary>
+                            <pre class="text-xs bg-slate-50 dark:bg-slate-800 p-1 rounded overflow-x-auto" tabindex="0">{{ e.data_text }}</pre>
+                        </details>
+                        {% else %}-{% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% if trace_has_prev or trace_next_cursor %}
+    <nav class="flex flex-wrap items-center gap-3 text-xs mt-2" aria-label="Step trace pagination" data-wf="trace-pagination">
+        {% if trace_has_prev %}
+        <a href="{{ base_path }}/workflows/{{ run.run_id }}" class="text-blue-600 dark:text-blue-400 hover:underline" data-wf="trace-first">First</a>
+        {% endif %}
+        {% if trace_truncated %}
+        <span class="text-slate-500 dark:text-slate-400">{% if trace_has_prev %}More trace events exist beyond this page.{% else %}More trace events exist beyond the first {{ trace_events | length }}.{% endif %}</span>
+        {% endif %}
+        {% if trace_next_cursor %}
+        <a href="{{ base_path }}/workflows/{{ run.run_id }}?trace_cursor={{ trace_next_cursor | urlencode }}" class="text-blue-600 dark:text-blue-400 hover:underline" data-wf="trace-next">Next</a>
+        {% endif %}
+    </nav>
+    {% endif %}
+    {% endif %}
+</div>
 
 {# the waiting-on state + the deadline + the declared payload schema + a
    prefilled valid example — the operator knows what to deliver without
@@ -297,11 +387,14 @@
    loading/empty/error states are the JS contract). #}
 <div id="wf-panel" class="bg-white dark:bg-slate-900 shadow rounded-lg p-4 mb-6 hidden" role="region" aria-label="Node detail">
     <div class="flex items-center justify-between mb-2">
-        <h3 class="text-sm font-semibold">Node detail <span class="font-mono text-xs text-slate-500" data-panel="key"></span></h3>
-        <button type="button" data-panel="close" class="text-xs text-slate-500 hover:text-slate-700" aria-label="Close panel">close</button>
+        <h3 class="text-sm font-semibold focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded" data-panel="heading" tabindex="-1">Node detail <span class="font-mono text-xs text-slate-500" data-panel="key"></span>
+            <a data-panel="job-link" class="hidden font-mono text-xs text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500"></a>
+        </h3>
+        <button type="button" data-panel="close" class="text-xs text-slate-500 hover:text-slate-700 rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500" aria-label="Close panel">close</button>
     </div>
+    <div data-panel="status" class="sr-only" role="status" aria-live="polite"></div>
     <div data-panel="loading" class="text-sm text-slate-500 dark:text-slate-400">loading…</div>
-    <div data-panel="error" class="hidden text-sm text-red-600 dark:text-red-400"></div>
+    <div data-panel="error" class="hidden text-sm text-red-600 dark:text-red-400" role="alert" aria-live="assertive"></div>
     <div data-panel="body" class="hidden text-sm space-y-2"></div>
     {# the node I/O (the wired input + the decoded output/capture — the JS fills
        it from the panel fetch; the hidden default is the defined state

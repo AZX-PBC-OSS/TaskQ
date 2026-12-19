@@ -78,6 +78,7 @@ __all__ = [
     "Step",
     "chain_fork",
     "chain_start",
+    "outcome_tag",
     "type_tag",
 ]
 
@@ -117,6 +118,19 @@ def type_tag(cls: type) -> str:
     chain's steps and the graph's arms route the same union the same
     way)."""
     return f"{cls.__module__}.{cls.__qualname__}"
+
+
+def outcome_tag(outcome: object) -> str:
+    """The chain route's dispatch tag for one body outcome.
+
+    An enum member dispatches on its literal value, a bare string is its own
+    tag, and a union element dispatches on its runtime type's tag.
+    """
+    if isinstance(outcome, enum.Enum):
+        return str(outcome.value)
+    if isinstance(outcome, str):
+        return outcome
+    return type_tag(type(outcome))
 
 
 class RouterNotTotal(Exception):
@@ -219,6 +233,10 @@ class Route:
         """The route's arms' VALUES (the Chain's declaration check reads
         them — never the private map)."""
         return set(self._routes.values())
+
+    def arm_tags(self) -> tuple[str, ...]:
+        """The route's declared outcome tags, in declaration order."""
+        return tuple(self._routes)
 
     def next_step(self, outcome: str) -> str | None:
         """The runtime door — the route's arm for *outcome*, or ``None``
@@ -382,14 +400,7 @@ class Chain:
         step = self.steps[step_key]
         if step.route is None:
             return None
-        if isinstance(outcome, enum.Enum):
-            outcome_str = str(outcome.value)
-        elif isinstance(outcome, str):
-            outcome_str = outcome
-        else:
-            # the body returned the union element itself — the element's
-            # runtime type is the dispatch key.
-            outcome_str = type_tag(type(outcome))
+        outcome_str = outcome_tag(outcome)
         nxt = step.route.next_step(outcome_str)
         if nxt is DONE or nxt is None:
             return None

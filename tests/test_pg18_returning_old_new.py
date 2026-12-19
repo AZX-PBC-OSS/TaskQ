@@ -722,7 +722,18 @@ async def test_terminal_mark_captures_the_post_epq_reservation_width(
     try:
         terminal_task = asyncio.create_task(
             module_pg_pool.fetchrow(
-                wsql.terminal_mark, job_id, "succeeded", "{}", 2, None, None, None, worker_id, 1, 1
+                wsql.terminal_mark,
+                job_id,
+                "succeeded",
+                "{}",
+                2,
+                None,
+                None,
+                None,
+                worker_id,
+                1,
+                1,
+                "{}",
             )
         )
         await _wait_for_parked_statement(clean_pg_conn, query_marker="%THE RESERVATION CAPTURE%")
@@ -779,7 +790,18 @@ async def test_terminal_mark_refuses_a_malformed_reservation_width(
         # survives.
         with pytest.raises(asyncpg.exceptions.DataError):
             await module_pg_pool.fetchrow(
-                wsql.terminal_mark, job_id, "succeeded", "{}", 2, None, None, None, worker_id, 1, 1
+                wsql.terminal_mark,
+                job_id,
+                "succeeded",
+                "{}",
+                2,
+                None,
+                None,
+                None,
+                worker_id,
+                1,
+                1,
+                "{}",
             )
         job = await clean_pg_conn.fetchrow(
             f'SELECT status::text AS status, metadata FROM "{schema}".jobs '  # noqa: S608  # Why: schema is a test-fixture identifier.

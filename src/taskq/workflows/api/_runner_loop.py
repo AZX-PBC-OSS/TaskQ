@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, Any, Literal, Protocol, cast
 import asyncpg
 import structlog
 
+from taskq._decisions import DecisionAttemptState
 from taskq._ids import new_uuid
 from taskq._json import dumps_jsonb_str
 from taskq.backend._protocol import JobId
@@ -28,6 +29,10 @@ from taskq.context import CancelOrigin
 from taskq.exceptions import RetryAfter, Snooze
 from taskq.obs import get_logger, safe_str
 from taskq.workflows._capture import redact_capture
+from taskq.workflows._decision_events import (
+    emit_loop_completed,
+    loop_outcome_metadata,
+)
 from taskq.workflows._emit import EmitBackpressure
 from taskq.workflows._machinery import MachineryTimeoutError, recorded_fault
 from taskq.workflows._progress import MESSAGE_TERMINAL_MAX, ProgressEmitter
@@ -135,6 +140,8 @@ class _LoopHost(Protocol):
         ledger_id: JobId | None = None,
         ledger_claimed_at: datetime | None = None,
         collected: list[object] | None = None,
+        loop_outcome: Literal["refine", "done"] | None = None,
+        loop_iteration: int | None = None,
         # Required here (no default) so the loop driver cannot finalize a
         # loop-sourced fork without the run's per-call override — and the
         # concrete ``FlowRunner._finalize_success`` now declares the same
@@ -530,6 +537,9 @@ class LoopOps(_LoopHost):
         carry_committed = iteration > 0
 
         max_wall = 10_000  # the driver's own bound (a hang is a defect with no stack)
+        # Iteration contexts are fresh, but actor decisions within this drive
+        # share one 64-record budget.
+        decision_state = DecisionAttemptState()
         for _ in range(max_wall):
             # Author-supplied predicate code has its own boundary: every
             # Exception, including ConnectionError, exhausts the loop instead
@@ -564,6 +574,8 @@ class LoopOps(_LoopHost):
                         ledger_id=ledger_id,
                         ledger_claimed_at=ledger_claimed_at,
                         run_priority=run_priority,
+                        loop_outcome="done",
+                        loop_iteration=iteration,
                     )
                     if success_final.applied and success_final.outcome == "cancelled":
                         return "cancelled"
@@ -611,6 +623,8 @@ class LoopOps(_LoopHost):
                         ledger_id=ledger_id,
                         ledger_claimed_at=ledger_claimed_at,
                         run_priority=run_priority,
+                        loop_outcome="done",
+                        loop_iteration=iteration,
                     )
                     if success_final.applied and success_final.outcome == "cancelled":
                         return "cancelled"
@@ -685,6 +699,7 @@ class LoopOps(_LoopHost):
                     loop_iteration=iteration,
                     cancel_state=cancel_state,
                     acquire_timeout=self._acquire_timeout,
+                    decision_state=decision_state,
                 )
                 # the carry's typed contract, at the one point a carry reaches
                 # a body: re-hydrated through the declared type's validator —
@@ -894,6 +909,8 @@ class LoopOps(_LoopHost):
                         ledger_id=ledger_id,
                         ledger_claimed_at=ledger_claimed_at,
                         run_priority=run_priority,
+                        loop_outcome="done",
+                        loop_iteration=iteration,
                     )
                     if success_final.applied and success_final.outcome == "cancelled":
                         return "cancelled"
@@ -933,7 +950,13 @@ class LoopOps(_LoopHost):
                 advanced = await conn.fetchval(
                     render_loop_sql(LOOP_ADVANCE_SQL, self.schema),
                     row["id"],
-                    dumps_jsonb_str({"carry": jsonable(carry), "iteration": iteration + 1}),
+                    dumps_jsonb_str(
+                        {
+                            "carry": jsonable(carry),
+                            "iteration": iteration + 1,
+                            "wf_loop_outcome": loop_outcome_metadata("refine", iteration),
+                        }
+                    ),
                     spec.max_iterations if spec.max_iterations is not None else 2**31 - 1,
                     self._worker_id,
                     attempt,
@@ -950,6 +973,18 @@ class LoopOps(_LoopHost):
                     claim_epoch=claim_epoch,
                     redact=self._redact_hook(),
                 )
+            await emit_loop_completed(
+                self.pool,
+                self.wsql,
+                job_id=JobId(row["id"]),
+                step_key=row["step_key"],
+                map_index=row["map_index"],
+                attempt=attempt,
+                claim_epoch=claim_epoch,
+                iteration=iteration,
+                outcome="refine",
+                acquire_timeout=self._acquire_timeout,
+            )
             iteration += 1
 
         # the driver's own bound exhausted — the loud refusal (never a

@@ -25,7 +25,17 @@ if TYPE_CHECKING:
 
 logger = structlog.get_logger("taskq.web.pool")
 
-__all__ = ["BoundedPool"]
+__all__ = ["BoundedPool", "pool_acquire_timeout"]
+
+
+def pool_acquire_timeout(pool: object) -> float | None:
+    """Return *pool*'s configured acquire timeout, or ``None`` for a raw pool."""
+    timeout = getattr(pool, "acquire_timeout", None)
+    return (
+        float(timeout)
+        if isinstance(timeout, (int, float)) and not isinstance(timeout, bool)
+        else None
+    )
 
 
 class BoundedPool:

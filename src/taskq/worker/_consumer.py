@@ -43,6 +43,7 @@ from opentelemetry import trace
 from opentelemetry.trace import SpanKind
 from pydantic import BaseModel
 
+from taskq._decisions import as_decision_sink
 from taskq._forkguard import assert_own_process
 from taskq._shield import shield_until_complete, shield_with_retrieval
 from taskq._validation import validate_actor_payload
@@ -1691,6 +1692,7 @@ async def consume_one_job(
             parent_id=job.parent_id,
             root_job_id=lineage.root_job_id,
             span=consumer_span if not isinstance(consumer_span, trace.NonRecordingSpan) else None,
+            _decision_sink=as_decision_sink(backend),
             _progress_buffers=_progress_buffers,
             _progress_dirty_event=_progress_dirty_event,
             _progress_event_loop=(

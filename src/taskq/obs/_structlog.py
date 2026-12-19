@@ -240,6 +240,16 @@ preserved``,
                                                    ``done`` rather than
                                                    serving keepalives
                                                    through an outage.
+``runs-router-no-auth``,                           The standalone runs
+``runs-authorization-``                            router's unauthenticated
+``timeout`` / ``-failed``,                         mount, host authorization
+``runs-postgres-``                                 timeouts/failures,
+``unavailable``,                                   PostgreSQL outage, and
+``runs-request-failed``                            unexpected request failure.
+``decision-persist-failed``,                       Best-effort decision
+``decision-attempt-limit-``                        persistence failures,
+``exceeded``,                                      per-attempt cap notices,
+``decision-dropped-no-sink``                       and unwired-sink notices.
 ``dev-worker-exit``,
 ``dev-import-failed``,
 ``*-handler-unavailable``,
@@ -499,6 +509,12 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
 _ANOMALY_EVENTS: frozenset[str] = frozenset(
     {
         "job-failed",
+        # Decision-record persistence: a sink failure or the once-per-attempt
+        # 64-cap warning is an anomaly; an unwired context logs once at debug
+        # (suppressed when TASKQ_LOG_EVENTS_LEVEL=off).
+        "decision-persist-failed",
+        "decision-attempt-limit-exceeded",
+        "decision-dropped-no-sink",
         "heartbeat-tick-failure",
         "heartbeat-tick-unexpected-error",
         "heartbeat-post-tx-failure",
@@ -617,6 +633,14 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         "sse-progress-reconcile-unavailable",
         "sse-progress-reconcile-missing",
         "progress-stream-resolver-not-reinvocable",
+        # The standalone runs router: an unauthenticated mount, host
+        # authorization timeouts/failures, PostgreSQL outage, and an
+        # unexpected request failure are all operator-visible anomalies.
+        "runs-router-no-auth",
+        "runs-authorization-timeout",
+        "runs-authorization-failed",
+        "runs-postgres-unavailable",
+        "runs-request-failed",
         "pool-release-failed",
         "pool-conn-dead-on-acquire",
         # The progress flush tick overran its whole-tick deadline: a hung

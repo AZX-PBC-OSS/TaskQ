@@ -12,12 +12,14 @@ Canonical imports:
 import importlib.metadata
 
 from taskq import events
+from taskq._decisions import DecisionPage, DecisionReceipt, DecisionRecord, Page
 from taskq._fire_policy import (
     ActorFirePolicy,
     ActorFirePolicyLike,
     project_actor_fire_policy,
 )
 from taskq._ids import new_uuid
+from taskq._io_redact import BoundedValueView, WalkBudget
 from taskq._validation import validate_actor_payload
 from taskq.actor import ActorFn, ActorFnWithCtx, ActorHandler, ActorRef, actor
 from taskq.actor_config_ops import ActorConfigRow, DeregisterResult
@@ -182,6 +184,7 @@ from taskq.exceptions import (
     WorkflowCancellationRequiredError,
     WorkflowRetryRequiredError,
 )
+from taskq.inspection import JobInspector, JobTreeView, LineageNode
 from taskq.obs import ErrorReporter, NullErrorReporter
 from taskq.progress import ProgressEvent
 from taskq.ratelimit import verify_reservation_slots
@@ -243,6 +246,7 @@ __all__ = [
     "BatchMaxPendingExceededError",
     "BatchRow",
     "BatchSummary",
+    "BoundedValueView",
     "BulkCancelResult",
     "CancelPhase",
     "CancelResult",
@@ -261,6 +265,9 @@ __all__ = [
     "DeadLetterSourceStatus",
     "DeadLetterState",
     "DeadLetterSummary",
+    "DecisionPage",
+    "DecisionReceipt",
+    "DecisionRecord",
     "DependencyCycle",
     "DeregisterResult",
     "DiscardBatchResult",
@@ -289,12 +296,15 @@ __all__ = [
     "JobFilter",
     "JobHandle",
     "JobId",
+    "JobInspector",
     "JobPage",
     "JobRetryState",
     "JobRow",
     "JobSortField",
     "JobStatus",
+    "JobTreeView",
     "JobsClient",
+    "LineageNode",
     "MaxActiveRunsExceededError",
     "MaxActiveRunsLockTimeoutError",
     "MaxPendingExceededError",
@@ -305,6 +315,7 @@ __all__ = [
     "OIDCSettings",
     "OnCancel",
     "OnSuccess",
+    "Page",
     "PartialBatchError",
     "PayloadFactoryCallable",
     "PayloadValidationError",
@@ -363,6 +374,7 @@ __all__ = [
     "UniqueForLockTimeoutError",
     "UnknownQueueError",
     "UnsupportedPostgresVersionError",
+    "WalkBudget",
     "WorkerBootError",
     "WorkerBootPolicy",
     "WorkerConnections",

@@ -84,7 +84,9 @@ from taskq.backend._txn_gucs import deadlock_backoff_seconds
 from taskq.backend.statemachine import assert_valid_transition
 from taskq.constants import CANCEL_ORIGIN_PEER_FAILURE
 from taskq.obs import get_logger
+from taskq.workflows._cache import result_hash_metadata
 from taskq.workflows._capture import build_capture, redact_capture
+from taskq.workflows._decision_events import skip_metadata
 from taskq.workflows._fork import insert_fork
 from taskq.workflows._policy import (
     TerminalEffect,
@@ -106,6 +108,7 @@ from taskq.workflows._types import (
     FiredJoin,
     ForkSpec,
     NodeSpec,
+    SkippedNode,
     _consumer_bindings,
     _join_metadata,
     _jsonb,
@@ -263,12 +266,6 @@ async def _deadlock_retry[T](coro_factory: Callable[[], Awaitable[T]]) -> T:
 # ── Finalize: tx1 + tx2 ─────────────────────────────────────────────────
 
 
-def _jsonb_len(value: dict[str, object] | None) -> int | None:
-    if value is None:
-        return None
-    return len(_jsonb(value).encode("utf-8"))
-
-
 @dataclass(frozen=True, slots=True)
 class _Tx1Outcome:
     applied: bool
@@ -285,6 +282,8 @@ class _Tx1Outcome:
     #: read under tx1's entry lock): a barrier-declaring run's terminals settle
     #: their armed barrier in tx2, every other run pays nothing there.
     chain_barrier: bool = False
+    #: The downstream rows an early exit marked skipped in tx1.
+    skipped: tuple[SkippedNode, ...] = ()
 
 
 async def _classify_own_ledger_no_match(
@@ -367,6 +366,7 @@ async def _run_tx1(
     terminal_effect: TerminalEffect | None = None,
     terminal_reason: TerminalEffectReason = "retry_exhausted",
     exit_descendants: Sequence[str] = (),
+    metadata: dict[str, object] | None = None,
 ) -> _Tx1Outcome:
     """tx1 in one transaction: the fenced terminal mark; the ledger's
     terminal write; the fork's children + edges + join node. Returns
@@ -455,6 +455,9 @@ async def _run_tx1(
             # The result was never the run's to publish, so nothing downstream
             # is forked on the strength of it.
             fork = None
+            # The body's transition metadata (route/skip/exit/loop/hash) belongs
+            # to the outcome the cancel overrode, never to this cancelled row.
+            metadata = None
         elif outcome == "cancelled" and root is not None:
             # Re-arbitrate an already-cancelled request under the root lock too.
             # The unwind door selects its provisional class before it reaches
@@ -466,18 +469,27 @@ async def _run_tx1(
                 # A peer-cancelled row on a still-running root records the peer
                 # cause, so the jobs row, ledger row and every projection agree.
                 error_class = CANCEL_ORIGIN_PEER_FAILURE
+        result_json = _jsonb(result)
+        result_size_bytes = None if result is None else len(result_json.encode("utf-8"))
+        if result is not None and outcome != "cancelled":
+            # The persisted result envelope is the hash's single source of truth;
+            # computed only after a cancellation conversion has dropped the
+            # body's would-not-publish result.
+            metadata = dict(metadata) if metadata else {}
+            metadata["wf_result_hash"] = result_hash_metadata(result_json)
         rec = await conn.fetchrow(
             wsql.terminal_mark,
             job_id,
             outcome,
-            _jsonb(result),
-            _jsonb_len(result),
+            result_json,
+            result_size_bytes,
             error_class,
             error_message,
             error_traceback,
             worker_id,
             attempt,
             claim_epoch,
+            _jsonb(metadata) if metadata else "{}",
         )
         if rec is None:
             # Fenced out (a reclaimed row, a cancelled flow, a wrong
@@ -509,7 +521,7 @@ async def _run_tx1(
                 wsql.ledger_terminal_by_id,
                 ledger_id,
                 outcome,
-                _jsonb(result),
+                result_json,
                 error_class,
                 error_message,
                 _jsonb(capture) if capture is not None else None,
@@ -527,16 +539,31 @@ async def _run_tx1(
                     conn, wsql, ledger_id, flow_id, step_key, outcome
                 )
 
+        skipped_nodes: tuple[SkippedNode, ...] = ()
         if exit_descendants and outcome == "succeeded":
             # The early exit's terminal and its downstream skips are ONE tx1.
             # A separate post-finalize write opened both a claimable race and
             # an unrecoverable terminal-to-skip crash window. The converted
             # outcome above is authoritative: a cancelled exit skips nothing.
-            await conn.execute(
+            skip_result_json = _jsonb({"skipped": True, "exit_from": step_key})
+            skip_patch = {
+                "wf_skip": skip_metadata("exit", step_key),
+                "wf_result_hash": result_hash_metadata(skip_result_json),
+            }
+            skip_rows = await conn.fetch(
                 wsql.exit_skip,
                 flow_id,
-                _jsonb({"skipped": True, "exit_from": step_key}),
+                skip_result_json,
                 list(exit_descendants),
+                _jsonb(skip_patch),
+            )
+            skipped_nodes = tuple(
+                SkippedNode(
+                    job_id=JobId(row["id"]),
+                    step_key=str(row["step_key"]),
+                    map_index=row["map_index"],
+                )
+                for row in skip_rows
             )
         if fork is not None:
             await insert_fork(
@@ -607,6 +634,7 @@ async def _run_tx1(
             error_class=error_class,
             intent_created=intent_created,
             chain_barrier=bool(root["chain_barrier"]) if root is not None else False,
+            skipped=skipped_nodes,
         )
 
 
@@ -1053,6 +1081,7 @@ async def finalize_node(
     terminal_reason: TerminalEffectReason = "retry_exhausted",
     skip_fan_in: bool = False,
     exit_descendants: Sequence[str] = (),
+    metadata: dict[str, object] | None = None,
     acquire_timeout: float | None = None,
 ) -> FinalizeResult:
     """Finalize one workflow node: tx1 then (rowcount-gated) tx2.
@@ -1178,6 +1207,7 @@ async def finalize_node(
                 terminal_effect=terminal_effect,
                 terminal_reason=terminal_reason,
                 exit_descendants=exit_descendants,
+                metadata=metadata,
             )
 
     tx1 = await _deadlock_retry(_tx1)
@@ -1264,4 +1294,5 @@ async def finalize_node(
         error_class=tx1.error_class,
         fired=fired,
         intent_created=tx1.intent_created,
+        skipped=tx1.skipped,
     )

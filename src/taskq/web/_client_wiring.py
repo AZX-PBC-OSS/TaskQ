@@ -4,10 +4,10 @@ An embedded host that already owns a :class:`taskq.client.TaskQ` instance
 should not hand-wire the PostgreSQL pool, the Redis client, a readiness
 check, and the schema the client already holds. :func:`client_pool_resolver`,
 :func:`client_redis_resolver`, and :func:`client_pool_readiness` are exactly
-the resolvers :func:`taskq.web.progress.create_router` consumes, so request
-entry, the mid-stream resolution a credential rotation needs, and the
-fail-closed lifecycle gate all read one live source instead of a snapshot
-taken at construction.
+the resolvers :func:`taskq.web.progress.create_router` and
+:func:`taskq.web.runs.create_router` consume, so request entry, the mid-stream
+resolution a credential rotation needs, and the fail-closed lifecycle gate all
+read one live source instead of a snapshot taken at construction.
 
 Two properties settle the shape:
 
@@ -26,8 +26,7 @@ Two properties settle the shape:
   never reported as a lifecycle outage.
 
 Importing this leaf pulls in no admin page module, no Jinja2, and no Redis
-driver, so a standalone progress mount stays free of the admin UI's
-dependencies.
+driver, so standalone router mounts stay free of the admin UI's dependencies.
 """
 
 from collections.abc import Callable
@@ -57,10 +56,10 @@ __all__ = [
 def _client_not_open() -> AdminPoolUnavailableError:
     """The web surfaces' refusal for a client that was closed or never opened."""
     return AdminPoolUnavailableError(
-        "the TaskQ client this progress router was mounted with is not open, so its "
+        "the TaskQ client this web router was mounted with is not open, so its "
         "PostgreSQL pool and Redis client are unavailable: call TaskQ.open() before "
-        "serving progress requests. A client closed after opening fails closed; reopen "
-        "it only when its provider ownership permits reopening."
+        "serving requests. A client closed after opening fails closed; reopen it only "
+        "when its provider ownership permits reopening."
     )
 
 
@@ -84,11 +83,13 @@ def reject_client_resource_conflicts(
     *,
     client: "TaskQ | None",
     pg_pool: asyncpg.Pool | None,
-    redis_client: Any,
-    resolve_pg_pool: Callable[..., Any] | None,
-    resolve_redis_client: Callable[..., Any] | None,
-    pool_readiness: Callable[..., Any] | None,
-    resolve_schema: Callable[..., Any] | None,
+    redis_client: Any = None,
+    resolve_pg_pool: Callable[..., Any] | None = None,
+    resolve_redis_client: Callable[..., Any] | None = None,
+    pool_readiness: Callable[..., Any] | None = None,
+    resolve_schema: Callable[..., Any] | None = None,
+    router_name: str = "progress",
+    client_resources: str = "PostgreSQL pool, Redis client, schema, and live resolvers",
 ) -> None:
     """Refuse a client wired together with resources it already owns.
 
@@ -118,10 +119,9 @@ def reject_client_resource_conflicts(
     ]
     if supplied:
         raise ValueError(
-            "progress create_router: client= supplies its own PostgreSQL pool, Redis "
-            f"client, schema, and live resolvers, so passing {', '.join(supplied)} "
-            "alongside it leaves two live resources competing for the same progress "
-            "routes; drop the conflicting argument(s)"
+            f"{router_name} create_router: client= supplies its own {client_resources}, "
+            f"so passing {', '.join(supplied)} alongside it leaves two live resources "
+            f"competing for the same {router_name} routes; drop the conflicting argument(s)"
         )
 
 
@@ -137,9 +137,10 @@ def resolve_client_schema(schema: str | None, client: "TaskQ | None", settings_s
     schema while the client writes another; an explicit schema that matches is
     a confirmation of the client's own.
 
-    Shared by both ``taskq.web.progress`` and ``taskq.web.admin`` so standalone
-    and embedded mounts enforce one schema precedence rule without loading
-    admin-only dependencies into standalone progress mounts.
+    Shared by ``taskq.web.progress``, ``taskq.web.runs``, and
+    ``taskq.web.admin`` so standalone and embedded mounts enforce one schema
+    precedence rule without loading admin-only dependencies into standalone
+    mounts.
     """
     if client is not None:
         if schema is not None and schema != client.schema:

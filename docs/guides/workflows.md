@@ -320,6 +320,14 @@ The run and step spans, their attributes, and the redaction rules: see
 The graph, node panel, holds, audit trail, and live stream: see
 [The admin run explorer](workflows/operations.md#the-admin-run-explorer).
 
+### Run review, decisions, and actor lineage {#run-review-decisions-and-actor-lineage}
+
+`RunReviewer` for workflow summaries, traces, resolved step I/O, and
+redacted views, `JobContext.record_decision` and `StepContext.record_decision`
+for durable decisions, `JobInspector` and `JobsClient` for actor lineage, and
+the standalone fail-closed JSON router `taskq.web.runs.create_router`: see
+[Run review, decisions, and actor lineage](run-review-and-lineage.md).
+
 ### Auditing a run from the rows {#the-audit-recipe-what-did-this-run-actually-do}
 
 The queries that reconstruct a run's story without application logs: see
@@ -342,6 +350,9 @@ How the pruner stays out of a live run's way: see
   these verbs.
 - [Pattern catalog](patterns.md): which orchestrator pattern maps to which
   API here.
+- [Run review, decisions, and actor lineage](run-review-and-lineage.md):
+  inspecting runs and steps, recording decisions, reading actor lineage, and
+  embedding the runs JSON router.
 - [Cancellation](cancellation.md), [Retries](retries.md), and
   [Rate limiting](rate-limiting.md): the runtime policies a step inherits.
 - [Alert runbooks](runbooks.md): what to do when a workflow alert fires.

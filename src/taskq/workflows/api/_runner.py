@@ -82,6 +82,15 @@ from taskq.workflows._capability import (
     required_workflow_schema,
     validate_required_worker_schema,
 )
+from taskq.workflows._decision_events import (
+    emit_cache_hit,
+    emit_loop_completed,
+    emit_route_decisions,
+    emit_step_skipped,
+    loop_outcome_metadata,
+    route_metadata,
+    skip_metadata,
+)
 from taskq.workflows._emit import EmitBackpressure, prime_pool_target, run_pays_emit_capacity
 from taskq.workflows._machinery import (
     MachineryTimeoutError,
@@ -221,6 +230,7 @@ from taskq.workflows.api._sql_runner import (
 from taskq.workflows.chain import (
     Chain,
     _EngineRouterNotTotal,  # pyright: ignore[reportPrivateUsage]  # Why: the engine's own route refusal subclass is the class its own finalize boundaries must catch; the underscore keeps it out of the caller-catchable surface.
+    type_tag,
 )
 from taskq.workflows.definitions import FanInBoundExceededError, validate_fork
 from taskq.workflows.engine import finalize_node
@@ -291,8 +301,8 @@ def _bounded_collect(values: list[object]) -> dict[str, object]:
     730,001-byte envelope (11.1x the cap every plain job's terminal
     enforces non-retryably); the ceiling at the fan-in bound was
     ~305 MiB of jsonb in one row. The byte measure is the finalize's
-    own (``_jsonb`` → utf-8 length — ``engine._jsonb_len``'s shape), so
-    the recorded ``result_size_bytes`` IS the bounded number."""
+    own (``_jsonb`` → utf-8 length), so the recorded
+    ``result_size_bytes`` IS the bounded number."""
     detail_home = (
         "the full collect lives on the children's own result rows (the "
         "fork-spawned .item rows / the gather's parents); this join row "
@@ -2595,8 +2605,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         chain_success: tuple[Any, object, dict[str, object]] | None = None
         # The typed early-exit's encoded envelope, captured (and validated)
         # inside the body boundary and finalized at the machinery boundary
-        # after the emitter's one close.
+        # after the emitter's one close, plus the payload's declared type tag.
         exit_result: dict[str, object] | None = None
+        exit_tag: str | None = None
 
         # the miss path's envelope, None on the hit path (the hit's finalize is
         # the tail's — below — and returns before the miss finalize reads
@@ -2841,6 +2852,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                         # the emitter's one close.
                         exit_payload = cast("Exit[object]", outcome_value)  # pyright: ignore[reportUnknownArgumentType]  # Why: the body's object-typed return — the isinstance guard is the runtime shape check; the sentinel's payload is the walk's boundary.
                         exit_result = {"value": jsonable(exit_payload.payload), "exit": True}
+                        exit_tag = type_tag(type(exit_payload.payload))
                         _jsonb(exit_result)
                     else:
                         if node is not None and node.map_arms is not None:
@@ -3084,12 +3096,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # (the re-raise — the driver's loop counts it).
             # Anything else re-raises unchanged (the loud escape).
             if exit_result is not None:
+                assert exit_tag is not None  # set beside exit_result in the body boundary
                 exit_final = await self._finalize_exit(
                     flow_id,
                     row,
                     attempt,
                     node,
                     exit_result,
+                    exit_tag=exit_tag,
                     claim_epoch=claim_epoch,
                     ledger_id=ledger_id,
                     ledger_claimed_at=ledger_claimed_at,
@@ -3152,6 +3166,19 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 if final.applied and final.outcome == "succeeded":
                     await self._write_cache_receipt(
                         JobId(row["id"]), row["step_key"], flow_id, cache_hit
+                    )
+                    await emit_cache_hit(
+                        self.pool,
+                        self.wsql,
+                        job_id=JobId(row["id"]),
+                        step_key=row["step_key"],
+                        map_index=row["map_index"],
+                        attempt=attempt,
+                        claim_epoch=claim_epoch,
+                        address=cache_hit.address,
+                        source_run_id=cache_hit.run_id,
+                        stored_at=cache_hit.stored_at,
+                        acquire_timeout=self._acquire_timeout,
                     )
                 return _committed_success_label(final)
                 # the map fork's build (and the fork's own validation,
@@ -3525,6 +3552,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         ledger_id: JobId | None = None,
         ledger_claimed_at: Any = None,
         collected: list[object] | None = None,
+        loop_outcome: Literal["refine", "done"] | None = None,
+        loop_iteration: int | None = None,
     ) -> FinalizeResult:
         """The success finalize (the fenced terminal + the ledger row +
         the fork): the FinalizeResult is RETURNED now — the
@@ -3585,6 +3614,27 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                     f"(the join never spawns, the flow wedges): {row['step_key']!r}"
                 )
             fork = prebuilt_route_fork
+        route_meta: dict[str, object] | None = None
+        if node is not None and node.map_arms is not None and fork is not None:
+            source_key = str(row["step_key"])
+            chosen_keys = {child.step_key for child in fork.children}
+            declared_arms = tuple(str(tag) for tag in cast("dict[str, object]", node.map_arms))
+            chosen_arms = [
+                (tag, route_child_key(source_key, tag))
+                for tag in declared_arms
+                if route_child_key(source_key, tag) in chosen_keys
+            ]
+            route_meta = route_metadata(chosen_arms, declared_arms)
+        loop_patch = (
+            loop_outcome_metadata(loop_outcome, loop_iteration)
+            if loop_outcome is not None and loop_iteration is not None
+            else None
+        )
+        transition_metadata: dict[str, object] = {}
+        if route_meta is not None:
+            transition_metadata["wf_route"] = route_meta
+        if loop_patch is not None:
+            transition_metadata["wf_loop_outcome"] = loop_patch
         final = await finalize_node(
             self.pool,
             self.wsql,
@@ -3596,6 +3646,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             claim_epoch=claim_epoch,
             outcome="succeeded",
             result=result,
+            metadata=transition_metadata or None,
             fork=fork,
             map_index=row["map_index"],
             ledger_id=ledger_id,
@@ -3638,6 +3689,31 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 KIND_NODE_TERMINAL,
                 {"outcome": "succeeded", "step_key": row["step_key"]},
             )
+            if route_meta is not None:
+                await emit_route_decisions(
+                    self.pool,
+                    self.wsql,
+                    job_id=JobId(row["id"]),
+                    step_key=row["step_key"],
+                    map_index=row["map_index"],
+                    attempt=attempt,
+                    claim_epoch=claim_epoch,
+                    route=route_meta,
+                    acquire_timeout=self._acquire_timeout,
+                )
+            if loop_outcome is not None and loop_iteration is not None:
+                await emit_loop_completed(
+                    self.pool,
+                    self.wsql,
+                    job_id=JobId(row["id"]),
+                    step_key=row["step_key"],
+                    map_index=row["map_index"],
+                    attempt=attempt,
+                    claim_epoch=claim_epoch,
+                    iteration=loop_iteration,
+                    outcome=loop_outcome,
+                    acquire_timeout=self._acquire_timeout,
+                )
         elif final.applied:
             # A body that returned after the run was cancelled committed the
             # cancelled verdict, not its requested success. Project that same
@@ -4284,6 +4360,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             claim_epoch=claim_epoch,
             outcome="succeeded",
             result=dict(SKIPPED_RESULT),
+            metadata={"wf_skip": skip_metadata("predicate", row["step_key"])},
             map_index=row["map_index"],
             ledger_id=ledger_id,
             ledger_claimed_at=ledger_claimed_at,
@@ -4307,6 +4384,19 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 KIND_NODE_TERMINAL,
                 payload,
             )
+            if skipped_final.outcome == "succeeded":
+                await emit_step_skipped(
+                    self.pool,
+                    self.wsql,
+                    job_id=JobId(row["id"]),
+                    step_key=row["step_key"],
+                    map_index=row["map_index"],
+                    attempt=attempt,
+                    claim_epoch=claim_epoch,
+                    cause="predicate",
+                    source=row["step_key"],
+                    acquire_timeout=self._acquire_timeout,
+                )
         return skipped_final
 
     # ── reads ────────────────────────────────────────────────────────

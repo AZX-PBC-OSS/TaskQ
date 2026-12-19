@@ -13,6 +13,7 @@ import inspect
 import subprocess
 import sys
 import textwrap
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol, TypeVar, get_args, get_origin, get_overloads, get_type_hints
 from uuid import UUID
@@ -35,6 +36,7 @@ _NEW_EXPORTS = [
     "ActorQueueCoverageError",
     "ActorQueueResolutionUnavailableError",
     "Backend",
+    "BoundedValueView",
     "Clock",
     "CronDefinitionOwner",
     "CronScheduleOwner",
@@ -46,13 +48,19 @@ _NEW_EXPORTS = [
     "DeadLetterSourceStatus",
     "DeadLetterState",
     "DeadLetterSummary",
+    "DecisionPage",
+    "DecisionRecord",
+    "DecisionReceipt",
     "DiscardBatchResult",
     "FakeClock",
+    "JobInspector",
     "JobPage",
     "JobRow",
     "JobStatus",
+    "JobTreeView",
     "NotFinished",
     "OIDCSettings",
+    "Page",
     "PayloadFactoryCallable",
     "ProgressTreeTooLargeError",
     "QueueDepthSummary",
@@ -68,8 +76,10 @@ _NEW_EXPORTS = [
     "ScheduleConvergenceResult",
     "SystemClock",
     "TERMINAL_STATUSES",
+    "LineageNode",
     "TaskQClient",
     "TaskQSettings",
+    "WalkBudget",
     "WorkerBootError",
     "WorkerBootPolicy",
     "WorkerFleetSummary",
@@ -460,6 +470,7 @@ _EVENTS_EXPORTS = [
     "DEFAULT_EVENT_POLL_LIMIT",
     "DEFAULT_EVENT_VISIBILITY_DELAY",
     "EVENT_KIND_CANCEL_REQUEST",
+    "EVENT_KIND_DECISION",
     "EVENT_KIND_HEARTBEAT_MISS",
     "EVENT_KIND_PROGRESS",
     "EVENT_KIND_STATE_CHANGE",
@@ -491,6 +502,78 @@ def test_events_reexports_the_packages_own_types() -> None:
     assert taskq.events.EventRow is taskq.EventRow
     assert taskq.events.EventRetentionGapError is taskq.EventRetentionGapError
     assert taskq.events.EventKind is taskq.backend.EventKind
+    assert taskq.events.EVENT_KIND_DECISION is taskq.backend.EVENT_KIND_DECISION
+
+
+def test_decision_and_redaction_carriers_resolve_to_their_defining_modules() -> None:
+    """The shared decision, pagination, and bounded-view carriers are one
+    object on the top-level package and in their defining neutral module, and
+    the value carriers are frozen slotted dataclasses."""
+    from taskq import _decisions, _io_redact, inspection
+
+    for name, defining in (
+        ("DecisionPage", _decisions),
+        ("DecisionRecord", _decisions),
+        ("DecisionReceipt", _decisions),
+        ("Page", _decisions),
+        ("JobTreeView", inspection),
+        ("LineageNode", inspection),
+        ("WalkBudget", _io_redact),
+        ("BoundedValueView", _io_redact),
+    ):
+        assert getattr(taskq, name) is getattr(defining, name), name
+        cls = getattr(taskq, name)
+        assert dataclasses.is_dataclass(cls), name
+        assert hasattr(cls, "__slots__"), name
+
+
+@pytest.mark.parametrize(
+    "instance",
+    [
+        pytest.param(
+            taskq.DecisionRecord(
+                job_id=UUID(int=0),
+                event_id=1,
+                occurred_at=datetime(2025, 1, 1, tzinfo=UTC),
+                origin="actor",
+                name="route",
+                outcome="primary",
+            ),
+            id="decision-record",
+        ),
+        pytest.param(taskq.DecisionReceipt(persisted=True), id="decision-receipt"),
+        pytest.param(taskq.DecisionPage(items=[]), id="decision-page"),
+        pytest.param(taskq.Page[str](items=[]), id="page"),
+        pytest.param(taskq.WalkBudget(), id="walk-budget"),
+        pytest.param(taskq.BoundedValueView(value=None, truncated=False), id="bounded-view"),
+    ],
+)
+def test_decision_and_redaction_carriers_are_frozen(instance: object) -> None:
+    field = dataclasses.fields(instance)[0]
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        setattr(instance, field.name, None)
+
+
+def test_inspector_and_lineage_view_models_are_public_neutral_core() -> None:
+    """``JobInspector`` and its frozen slotted view models resolve to
+    ``taskq.inspection``."""
+    import taskq.inspection
+
+    assert taskq.JobInspector is taskq.inspection.JobInspector
+    assert taskq.JobTreeView is taskq.inspection.JobTreeView
+    assert taskq.LineageNode is taskq.inspection.LineageNode
+    assert inspect.isclass(taskq.JobInspector)
+    for view in (taskq.JobTreeView, taskq.LineageNode):
+        assert dataclasses.is_dataclass(view)
+        assert hasattr(view, "__slots__")
+
+
+def test_page_generic_instantiates_with_items_and_cursor() -> None:
+    """``Page[T]`` carries a list of items plus an optional keyset cursor."""
+    page = taskq.Page[str](items=["a"], next_cursor="cursor-1")
+    assert page.items == ["a"]
+    assert page.next_cursor == "cursor-1"
+    assert taskq.Page[str](items=[]).next_cursor is None
 
 
 def test_backend_reexports_event_poll_validation_helpers() -> None:
@@ -1038,6 +1121,57 @@ def test_wf_aggregate_read_surfaces_are_public_on_workflows_only() -> None:
         assert name not in taskq.__all__
     assert workflows_mod.AggregateRead is progress_read_mod.AggregateRead
     assert workflows_mod.read_map_aggregate is progress_read_mod.read_map_aggregate
+
+
+def test_wf_review_surfaces_are_public_on_workflows_only() -> None:
+    """``RunReviewer`` and its target/result/view carriers are public on
+    ``taskq.workflows`` (the surface the HTTP and Admin layers consume),
+    and stay off the top-level package so ``import taskq`` remains free of
+    ``taskq.workflows``."""
+    import taskq.workflows as workflows_mod
+    import taskq.workflows.review as review_mod
+    import taskq.workflows.targets as targets_mod
+
+    review_exports = (
+        "HoldSummary",
+        "OmittedReason",
+        "ResolvedInput",
+        "ResolvedStepIO",
+        "RunReview",
+        "RunReviewer",
+        "RunSummary",
+        "StepIOView",
+        "StepSummary",
+        "TraceEvent",
+        "TraceKind",
+        "TracePage",
+        "UpstreamInput",
+    )
+    for name in (*review_exports, "StepTarget"):
+        assert name in workflows_mod.__all__, f"taskq.workflows.{name} missing from __all__"
+        assert not hasattr(taskq, name), f"taskq.{name} must stay workflows-scoped"
+        assert name not in taskq.__all__
+    for name in review_exports:
+        assert getattr(workflows_mod, name) is getattr(review_mod, name)
+        assert not name.startswith("_")
+    assert workflows_mod.StepTarget is targets_mod.StepTarget
+
+    for handler in (
+        "list_runs",
+        "get_run",
+        "list_steps",
+        "get_trace",
+        "get_run_input",
+        "get_run_input_view",
+        "get_step_io",
+        "iter_step_inputs",
+        "get_step_io_view",
+        "list_decisions",
+        "cursor_for_run",
+    ):
+        assert callable(getattr(workflows_mod.RunReviewer, handler)), handler
+    assert dataclasses.is_dataclass(workflows_mod.StepTarget)
+    assert hasattr(workflows_mod.StepTarget, "__slots__")
 
 
 def test_migration_start_callback_error_is_public_on_the_migrate_module_only() -> None:

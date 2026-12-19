@@ -111,9 +111,13 @@ _TIMESCALE_IMAGE = (
 # Same pin as test_admin_on_hypertables.py: the current compose-stack Redis.
 _REDIS_IMAGE = "redis:8.10.3"
 
-# Every seeded timestamp derives from this fixed instant (the differential
-# requires both engines to seed byte-identical rows).
-_BASE = datetime(2026, 9, 20, 12, 0, 0, tzinfo=UTC)
+# Every seeded timestamp derives from this one instant, computed once at
+# module import (the differential requires both engines to seed byte-identical
+# rows). Anchoring relative to now keeps all seeded jobs inside the 7-day event
+# retention policy window regardless of calendar date (matching
+# test_admin_on_hypertables.py), while pinning noon UTC keeps the -3d and -1d
+# archive populations cleanly in separate 1-day chunks without crossing midnight.
+_BASE = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0) - timedelta(days=2)
 
 # The running job's progress state, seeded as jsonb: it carries the shapes
 # the JS fingerprint machine must treat identically on both engines — a
@@ -278,6 +282,18 @@ async def _seed_schema(conn: asyncpg.Connection, schema: str, plan: _SeedPlan) -
             )
             for r in plan.archive
         ],
+    )
+
+    # Seed one baseline event predating every job on both engines so the
+    # converted job_events hypertable has an established chunk covering the
+    # seeded timeline (matching test_admin_on_hypertables.py) instead of an
+    # empty hypertable that retention-aware decision readers conservatively
+    # flag as ambiguous.
+    await conn.execute(
+        f"""INSERT INTO {schema}.job_events (job_id, occurred_at, kind, detail)
+        VALUES ($1, $2, 'state_change', '{{"seq": 1}}'::jsonb)""",
+        plan.terminal_progress,
+        _BASE - timedelta(days=4),
     )
 
     # Attempts for the first three archive rows: the succeeded outcomes

@@ -96,6 +96,26 @@ _PINNED_BY_TEST: dict[str, tuple[str, str]] = {
         "tests.test_in_memory_read_isolation",
         "test_get_events_rows_do_not_alias_storage",
     ),
+    "append_decision_event": (
+        "tests.test_in_memory_read_isolation",
+        "test_append_decision_event_does_not_alias_storage",
+    ),
+    "read_job_decisions": (
+        "tests.test_in_memory_read_isolation",
+        "test_read_job_decisions_rows_do_not_alias_storage",
+    ),
+    "read_job_lineage_ancestors": (
+        "tests.test_in_memory_read_isolation",
+        "test_read_job_lineage_reads_return_detached_snapshots",
+    ),
+    "read_job_lineage_children": (
+        "tests.test_in_memory_read_isolation",
+        "test_read_job_lineage_reads_return_detached_snapshots",
+    ),
+    "read_job_lineage_descendants": (
+        "tests.test_in_memory_read_isolation",
+        "test_read_job_lineage_reads_return_detached_snapshots",
+    ),
     "poll_reclaim_events": (
         "tests.test_in_memory_read_isolation",
         "test_poll_reclaim_events_rows_do_not_alias_storage",

@@ -42,6 +42,7 @@ __all__ = [
     "emit_park_predicate_qualified",
     "queue_cap_slot_counts_sql",
     "workflow_cancel_excluded_row",
+    "workflow_node_row_sql",
     "workflow_retry_excluded_row",
 ]
 
@@ -51,6 +52,18 @@ __all__ = [
 #: statement and the in-memory twin alike, so the two backends write the same
 #: label.
 ADMIN_SNOOZE_EVENT_REASON: Final[str] = "admin_snooze"
+
+
+def workflow_node_row_sql(alias: str = "") -> str:
+    """Render the workflow-node predicate for one ``jobs`` alias.
+
+    The unqualified form is :data:`WORKFLOW_NODE_ROW_SQL`; queries whose
+    recursive CTEs carry the jobs columns alongside a ``jobs`` relation use
+    the alias-qualified form so the predicate cannot bind to the wrong scope.
+    """
+    q = f"{alias}." if alias else ""
+    return f"({q}metadata ? 'flow_id' AND {q}step_key IS NOT NULL AND {q}step_key <> '__flow__')"
+
 
 #: A workflow NODE, not merely a row whose free-form metadata mentions a flow.
 #: Vanilla jobs may carry a user ``flow_id``/fairness cohort with NULL
@@ -62,9 +75,7 @@ ADMIN_SNOOZE_EVENT_REASON: Final[str] = "admin_snooze"
 #: fragment module, because both ``backend/_sweeps.py`` and
 #: ``backend/_sql_templates.py`` consume it and the sweep implementation must
 #: not become a template dependency.
-WORKFLOW_NODE_ROW_SQL: Final[str] = (
-    "(metadata ? 'flow_id' AND step_key IS NOT NULL AND step_key <> '__flow__')"
-)
+WORKFLOW_NODE_ROW_SQL: Final[str] = workflow_node_row_sql()
 
 #: The caller-owned emit's internal hold mark, recognised only on the
 #: canonical workflow-node shape. Vanilla job metadata is caller-owned: a

@@ -32,8 +32,11 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from jinja2 import Environment
 
+from taskq._json import dumps_str as _json_dumps_str
 from taskq._json import loads as _json_loads
-from taskq.web._pool import BoundedPool
+from taskq._query import InvalidQueryError
+from taskq._text import truncate_with_dropped_count
+from taskq.web._pool import BoundedPool, pool_acquire_timeout
 from taskq.web.admin._constants import reject_unknown_query_params
 from taskq.web.admin._factory import (
     AdminRouter,
@@ -44,6 +47,7 @@ from taskq.web.admin._factory import (
     get_schema,
     get_settings,
     get_templates,
+    get_workflow_app,
 )
 from taskq.web.admin._wf_actions import (
     RERUN_NOT_APPLIED_BANNER,
@@ -68,6 +72,17 @@ logger = structlog.get_logger("taskq.web.admin.workflows")
 #: a read-only page with no filters pages badly; cap the render and say
 #: when the cap bit).
 _RUNS_PAGE_SIZE = 200
+#: The workflow detail page's trace render cap and per-event data bound.
+_TRACE_PAGE_SIZE = 200
+_TRACE_DATA_DISPLAY_LIMIT = 2_000
+
+
+def _trace_data_text(data: object) -> str | None:
+    """The decision data's bounded display text (or None when absent)."""
+    if data is None:
+        return None
+    rendered = _json_dumps_str(data)
+    return truncate_with_dropped_count(rendered, _TRACE_DATA_DISPLAY_LIMIT)
 
 
 def _park_predicate() -> str:
@@ -185,6 +200,7 @@ REFUSAL_BANNERS: Final[dict[str, str]] = {
     ),
 }
 _REFUSAL_PARAM: Final[str] = "error"
+_TRACE_CURSOR_PARAM: Final[str] = "trace_cursor"
 
 #: ``rerun-partial:<rows>:<keys>:<total>`` — the half-rerun's counts ride the
 #: closed vocabulary's key.
@@ -310,11 +326,12 @@ def register(router: AdminRouter) -> None:
         csrf_token: str = Depends(get_csrf_token),
         settings: Any = Depends(get_settings),
         base_path: str = Depends(get_base_path),
+        wf_app: Any = Depends(get_workflow_app),
     ) -> HTMLResponse:
-        # The refusal banner's param is declared (the cancel route's 303
-        # carries it — the operator lands on the refused-op banner, the
-        # defined state, never the 400 wall the empty allowed-set built).
-        reject_unknown_query_params(request, (_REFUSAL_PARAM,))
+        # The refusal banner and trace pagination params are declared so
+        # unknown params still fail closed with 400.
+        reject_unknown_query_params(request, (_REFUSAL_PARAM, _TRACE_CURSOR_PARAM))
+        trace_cursor = request.query_params.get(_TRACE_CURSOR_PARAM) or None
         installed = True
         view: RunView | None = None
         events: list[asyncpg.Record] = []
@@ -337,6 +354,11 @@ def register(router: AdminRouter) -> None:
                     nodes=[],
                     holds=[],
                     events=[],
+                    trace_events=[],
+                    trace_truncated=False,
+                    trace_next_cursor=None,
+                    trace_has_prev=False,
+                    trace_decisions_possibly_pruned=False,
                     boot=None,
                     csrf_token=csrf_token,
                     actions_enabled=False,
@@ -359,6 +381,11 @@ def register(router: AdminRouter) -> None:
                         nodes=[],
                         holds=[],
                         events=[],
+                        trace_events=[],
+                        trace_truncated=False,
+                        trace_next_cursor=None,
+                        trace_has_prev=False,
+                        trace_decisions_possibly_pruned=False,
                         boot=None,
                         csrf_token=csrf_token,
                         actions_enabled=False,
@@ -368,9 +395,47 @@ def register(router: AdminRouter) -> None:
                     return HTMLResponse(content=html)
             raise HTTPException(status_code=404, detail="Workflow run not found")
 
+        from taskq.workflows import RunReviewer
+
+        reviewer = RunReviewer(
+            pool,
+            schema,
+            workflow_app=wf_app,
+            acquire_timeout=pool_acquire_timeout(pool),
+        )
+        try:
+            trace_page = await reviewer.get_trace(
+                run_id, cursor=trace_cursor, limit=_TRACE_PAGE_SIZE
+            )
+        except InvalidQueryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        trace_events = [
+            {
+                "occurred_at": event.occurred_at.isoformat(),
+                "kind": event.kind,
+                "name": event.name,
+                "step_key": event.step_key,
+                "map_index": event.map_index,
+                "iteration": event.decision.iteration if event.decision is not None else None,
+                "status": event.status,
+                "origin": event.origin,
+                "outcome": event.outcome,
+                "reason": event.reason,
+                "alternatives": (
+                    list(event.decision.alternatives) if event.decision is not None else []
+                ),
+                "correlation_key": (
+                    event.decision.correlation_key if event.decision is not None else None
+                ),
+                "data_text": _trace_data_text(event.data),
+            }
+            for event in trace_page.items
+        ]
+
         nodes = [
             {
                 "key": n.key,
+                "job_id": n.job_id,
                 "status": n.status,
                 "status_class": status_class(n.status),
                 "hold": n.hold is not None,
@@ -384,6 +449,11 @@ def register(router: AdminRouter) -> None:
                 # the same row's-truth pattern, rendered beside the deferral
                 # line.
                 "deadline_label": n.deadline_label,
+                "blocking_reason": n.blocking_reason,
+                "wf_route": n.wf_route,
+                "wf_skip": n.wf_skip,
+                "wf_exit": n.wf_exit,
+                "wf_loop_outcome": n.wf_loop_outcome,
             }
             # the map children render through their source's hexagon — the
             # page's node projection is the collapsed one, the derivation reads
@@ -457,6 +527,11 @@ def register(router: AdminRouter) -> None:
                 }
                 for e in events
             ],
+            trace_events=trace_events,
+            trace_truncated=trace_page.next_cursor is not None,
+            trace_next_cursor=trace_page.next_cursor,
+            trace_has_prev=trace_cursor is not None,
+            trace_decisions_possibly_pruned=trace_page.decisions_possibly_pruned,
             boot=boot,
             csrf_token=csrf_token,
             actions_enabled=settings.admin_actions_enabled,

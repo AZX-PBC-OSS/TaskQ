@@ -157,6 +157,13 @@ class RunNode:
     # the time left; negative = the expiry's age; ``None`` = the face doesn't
     # render the reality (the bound alone).
     deadline_remaining_s: float | None = None
+    # the row id (the node's job detail page) and the compact engine
+    # decision metadata the workflow review surfaces render.
+    job_id: str = ""
+    wf_route: dict[str, Any] | None = None
+    wf_skip: dict[str, Any] | None = None
+    wf_exit: dict[str, Any] | None = None
+    wf_loop_outcome: dict[str, Any] | None = None
 
     @property
     def deadline_label(self) -> str | None:
@@ -563,6 +570,11 @@ def _run_view_from_rows(
                     if r.get("deadline_remaining_s") is not None
                     else None
                 ),
+                job_id=str(r["id"]) if r.get("id") is not None else "",
+                wf_route=_decode_stamp(r.get("wf_route")),
+                wf_skip=_decode_stamp(r.get("wf_skip")),
+                wf_exit=_decode_stamp(r.get("wf_exit")),
+                wf_loop_outcome=_decode_stamp(r.get("wf_loop_outcome")),
             )
         )
     return RunView(
@@ -660,6 +672,11 @@ def run_state_json(view: RunView, *, seq: int) -> dict[str, Any]:
                 # (the Error column patches live, the same snapshot the chips
                 # patch from).
                 "error_class": n.error_class,
+                "blocking_reason": n.blocking_reason,
+                "wf_route": n.wf_route,
+                "wf_skip": n.wf_skip,
+                "wf_exit": n.wf_exit,
+                "wf_loop_outcome": n.wf_loop_outcome,
                 "hold": n.hold is not None,
                 "map_done": n.map_done,
                 "map_children": n.map_children,

@@ -69,7 +69,7 @@ class _ClockConn:
 
     async def fetchrow(self, query: str, *args: object) -> StubRecord | None:
         norm = " ".join(query.split())
-        if ".queues" in norm or ".reservation_slots" in norm:
+        if ".queues" in norm or ".reservation_slots" in norm or ".job_events_prune_state" in norm:
             return None
         return self._fetchrow
 
@@ -92,7 +92,7 @@ class _ClockConn:
     async def execute(self, query: str, *args: object) -> str:
         return ""
 
-    def transaction(self, *, readonly: bool = False) -> _AcqCtx:
+    def transaction(self, *, readonly: bool = False, **_kwargs: object) -> _AcqCtx:
         # The admin reads open one READ ONLY transaction per statement; this
         # double holds nothing to make atomic, so the read block is enterable and
         # yields the same connection. A non-read-only block means the render tried

@@ -196,6 +196,18 @@
         errCell.classList.remove("text-red-600", "dark:text-red-400");
       }
     }
+    var decisionCell = row.querySelector('[data-wf-node-decisions]');
+    if (decisionCell) {
+      var decisionLines = [];
+      if (node.blocking_reason) decisionLines.push("blocking_reason: " + node.blocking_reason);
+      if (node.wf_route) decisionLines.push("wf_route: " + JSON.stringify(node.wf_route));
+      if (node.wf_skip) decisionLines.push("wf_skip: " + JSON.stringify(node.wf_skip));
+      if (node.wf_exit) decisionLines.push("wf_exit: " + JSON.stringify(node.wf_exit));
+      if (node.wf_loop_outcome) {
+        decisionLines.push("wf_loop_outcome: " + JSON.stringify(node.wf_loop_outcome));
+      }
+      decisionCell.textContent = decisionLines.length ? decisionLines.join(" ") : "-";
+    }
     // the node's chip cell (one query — the deferral line's and the deadline line's
     // shared anchor).
     var chipEl = row.querySelector('[data-wf-node-chip]');
@@ -309,16 +321,49 @@
 
   // ── the node panel (one delegated listener; loading/empty/error) ─────
   var panel = document.getElementById("wf-panel");
+  var panelHeading = panel ? panel.querySelector('[data-panel="heading"]') : null;
+  var panelStatus = panel ? panel.querySelector('[data-panel="status"]') : null;
   var panelLoading = panel ? panel.querySelector('[data-panel="loading"]') : null;
   var panelError = panel ? panel.querySelector('[data-panel="error"]') : null;
   var panelBody = panel ? panel.querySelector('[data-panel="body"]') : null;
+  var panelJobLink = panel ? panel.querySelector('[data-panel="job-link"]') : null;
+  var panelRequestSeq = 0;
+  var lastPanelTrigger = null;
+
+  function announcePanelStatus(text) {
+    if (panelStatus) panelStatus.textContent = text;
+  }
+
+  function formatNodeLabel(key, mapIndex) {
+    return key + (mapIndex !== null && mapIndex !== undefined ? " #" + mapIndex : "");
+  }
+
+  function buildPanelUrl(key, mapIndex, decisionsCursor, decisionsOnly) {
+    var url = boot.streamUrl.replace(/stream$/, "") + "nodes/" + encodeURIComponent(key);
+    var params = [];
+    if (mapIndex !== undefined && mapIndex !== null) {
+      params.push("map_index=" + encodeURIComponent(mapIndex));
+    }
+    if (decisionsCursor !== undefined && decisionsCursor !== null && decisionsCursor !== "") {
+      params.push("decisions_cursor=" + encodeURIComponent(decisionsCursor));
+    }
+    if (decisionsOnly) {
+      params.push("decisions_only=1");
+    }
+    return params.length ? url + "?" + params.join("&") : url;
+  }
 
   function openPanel(key, mapIndex) {
     if (!panel) return;
+    if (document.activeElement && !panel.contains(document.activeElement)) {
+      lastPanelTrigger = document.activeElement;
+    }
+    var requestSeq = ++panelRequestSeq;
     panel.classList.remove("hidden");
     panelLoading.classList.remove("hidden");
     panelError.classList.add("hidden");
     panelBody.classList.add("hidden");
+    if (panelJobLink) panelJobLink.classList.add("hidden");
     var ioHost = panel.querySelector('[data-panel="io"]');
     if (ioHost) ioHost.classList.add("hidden");
     var state = keyState(key);
@@ -328,12 +373,8 @@
       showPanelError("No row for node " + key + " — the run's node rows are the panel's source (source: jobs by metadata.flow_id).");
       return;
     }
-    var url = boot.streamUrl.replace(/stream$/, "") + "nodes/" + encodeURIComponent(key);
-    if (mapIndex !== undefined && mapIndex !== null) {
-      // a map's children share one step key — the child is addressed by (step,
-      // map_index).
-      url += "?map_index=" + encodeURIComponent(mapIndex);
-    }
+    announcePanelStatus("Loading node " + formatNodeLabel(key, mapIndex) + "…");
+    var url = buildPanelUrl(key, mapIndex, null, false);
     var t0 = performance.now();
     fetch(url)
       .then(function (r) {
@@ -341,21 +382,28 @@
         return r.json();
       })
       .then(function (data) {
+        if (requestSeq !== panelRequestSeq) return;
         window.__wfPanelLatencyMs = performance.now() - t0; // the latency band's probe
-        renderPanel(data);
+        renderPanel(data, requestSeq);
       })
       .catch(function (err) {
+        if (requestSeq !== panelRequestSeq) return;
         showPanelError("The panel's read failed: " + err.message + " — retry by clicking the node again.");
       });
   }
 
-  function renderPanel(data) {
+  function renderPanel(data, requestSeq) {
     panelLoading.classList.add("hidden");
     panelBody.classList.remove("hidden");
     renderIo(data.io);
+    var label = formatNodeLabel(data.key, data.map_index);
     // The key span lives in the panel's heading, outside panelBody.
-    panel.querySelector('[data-panel="key"]').textContent =
-      data.key + (data.map_index !== null && data.map_index !== undefined ? " #" + data.map_index : "");
+    panel.querySelector('[data-panel="key"]').textContent = label;
+    if (panelJobLink && data.job_id) {
+      panelJobLink.href = BASE + "/jobs/" + encodeURIComponent(data.job_id);
+      panelJobLink.textContent = "job " + data.job_id.slice(0, 8);
+      panelJobLink.classList.remove("hidden");
+    }
     var lines = [
       "status: " + data.status,
       "attempt: " + data.attempt + "/" + data.max_attempts + (data.retry_kind ? " (" + data.retry_kind + ")" : ""),
@@ -363,6 +411,11 @@
       data.cache_hit ? "cache_hit: the body did NOT run — an earlier run's cached result was delivered (producing run " + (data.cache_hit.run_id || "?") + ")" : null,
       data.error_class ? "error: " + data.error_class + " — " + (data.error_message || "") : null,
       data.parent ? "upstream hop: " + data.parent.step_key + " (" + data.parent.status + ")" : null,
+      data.blocking_reason ? "blocking_reason: " + data.blocking_reason : null,
+      data.wf_route ? "wf_route: " + JSON.stringify(data.wf_route) : null,
+      data.wf_skip ? "wf_skip: " + JSON.stringify(data.wf_skip) : null,
+      data.wf_exit ? "wf_exit: " + JSON.stringify(data.wf_exit) : null,
+      data.wf_loop_outcome ? "wf_loop_outcome: " + JSON.stringify(data.wf_loop_outcome) : null,
       "created: " + (data.created_at || "—"),
       "started: " + (data.started_at || "—"),
       "finished: " + (data.finished_at || "—")
@@ -375,22 +428,23 @@
     });
     var children = data.children || [];
     if (children.length) {
-      // one clickable row per child, in map order — the operator watches one child's
-      // story (its attempt ladder) by (step, map_index), never a
-      // step-key-arbitrary read. the bounded render: the server caps the
-      // rows and carries the total — the "N more" arm names the rest, never
-      // a 10k DOM.
+      // One keyboard-accessible button per child, in map order: the operator
+      // watches one child's story (its attempt ladder) by (step, map_index).
+      // The server caps the rows and carries the total; the overflow note
+      // names the rest.
       var h = document.createElement("div");
       h.className = "font-semibold mt-2";
       var total = typeof data.children_total === "number" ? data.children_total : children.length;
       h.textContent = "map children (" + total + ")";
       panelBody.appendChild(h);
       children.forEach(function (c) {
-        var div = document.createElement("div");
-        div.className = "font-mono text-xs cursor-pointer hover:underline text-blue-600 dark:text-blue-400";
-        div.textContent = "#" + c.map_index + "  " + c.status + "  attempt " + c.attempt + "/" + c.max_attempts + (c.error_class ? "  " + c.error_class : "");
-        div.addEventListener("click", function () { openPanel(data.key, c.map_index); });
-        panelBody.appendChild(div);
+        var btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "block text-left font-mono text-xs hover:underline text-blue-600 dark:text-blue-400 rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500";
+        btn.setAttribute("data-panel-map-child", String(c.map_index));
+        btn.textContent = "#" + c.map_index + "  " + c.status + "  attempt " + c.attempt + "/" + c.max_attempts + (c.error_class ? "  " + c.error_class : "");
+        btn.addEventListener("click", function () { openPanel(data.key, c.map_index); });
+        panelBody.appendChild(btn);
       });
       var more = total - children.length;
       if (more > 0) {
@@ -424,11 +478,212 @@
         panelBody.appendChild(div);
       });
     }
+    renderUpstream(data.upstream, data.upstream_total);
+    renderDecisions(data, requestSeq);
+    announcePanelStatus("Loaded node " + label + " (" + data.status + ").");
+    if (panelHeading && panelHeading.focus) panelHeading.focus();
+  }
+
+  function appendPanelBlock(title, bodyText) {
+    var heading = document.createElement("div");
+    heading.className = "font-semibold mt-2";
+    heading.textContent = title;
+    panelBody.appendChild(heading);
+    if (bodyText !== null && bodyText !== undefined) {
+      var pre = document.createElement("pre");
+      pre.className = "text-xs bg-slate-50 dark:bg-slate-800 p-2 rounded overflow-x-auto";
+      pre.tabIndex = 0;
+      pre.textContent = bodyText;
+      panelBody.appendChild(pre);
+    }
+    return heading;
+  }
+
+  function omittedReasonText(reason, status) {
+    if (reason === "not_succeeded") return "parent status is " + (status || "unknown") + " (not succeeded)";
+    if (reason === "result_expired") return "the parent result is no longer stored (expired or pruned)";
+    if (reason === "budget_exceeded") return "the parent result exceeds the display budget";
+    if (reason === "parent_limit") return "beyond the parent display limit";
+    return String(reason || "omitted");
+  }
+
+  function renderUpstream(upstream, upstreamTotal) {
+    var list = Array.isArray(upstream) ? upstream : [];
+    var total = typeof upstreamTotal === "number" ? upstreamTotal : list.length;
+    if (!list.length && total <= 0) return;
+    appendPanelBlock("upstream parent inputs (" + total + ")", null);
+    list.forEach(function (parent) {
+      var label = "parent " + parent.step_key +
+        (parent.map_index !== null && parent.map_index !== undefined ? " #" + parent.map_index : "") +
+        " (" + parent.status + ")";
+      if (parent.omitted_reason) {
+        var omitted = document.createElement("div");
+        omitted.className = "text-xs text-amber-700 dark:text-amber-300";
+        omitted.setAttribute("data-wf-upstream-omitted", parent.omitted_reason);
+        omitted.textContent = label + " (omitted: " + omittedReasonText(parent.omitted_reason, parent.status) + ")";
+        panelBody.appendChild(omitted);
+        return;
+      }
+      var body = JSON.stringify(parent.value, null, 2);
+      if (parent.note) body += "\n" + parent.note;
+      appendPanelBlock(label, body);
+    });
+    var hiddenUpstream = total - list.length;
+    if (hiddenUpstream > 0) {
+      var omittedSummary = document.createElement("div");
+      omittedSummary.className = "text-xs text-slate-500 dark:text-slate-400 mt-1";
+      omittedSummary.setAttribute("data-panel-upstream-truncated", "1");
+      omittedSummary.textContent =
+        hiddenUpstream + " additional upstream parent inputs omitted (total " + total + ").";
+      panelBody.appendChild(omittedSummary);
+    }
+  }
+
+  function appendDecisionRows(container, decisions) {
+    var firstRow = null;
+    decisions.forEach(function (decision) {
+      var iterPart =
+        decision.iteration !== null && decision.iteration !== undefined
+          ? " iter " + decision.iteration
+          : "";
+      var parts = [
+        (decision.occurred_at || "") + " " + (decision.origin || "") + iterPart + " " +
+          decision.name + "=" + decision.outcome
+      ];
+      if (decision.reason) parts.push("reason: " + decision.reason);
+      if (decision.alternatives && decision.alternatives.length) {
+        parts.push("alternatives: " + decision.alternatives.join(", "));
+      }
+      if (decision.correlation_key) parts.push("correlation: " + decision.correlation_key);
+      if (decision.data !== null && decision.data !== undefined) {
+        parts.push("data: " + JSON.stringify(decision.data));
+      }
+      var row = document.createElement("div");
+      row.className = "font-mono text-xs whitespace-pre-wrap focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500 rounded";
+      row.tabIndex = -1;
+      row.setAttribute("data-wf-decision", decision.name);
+      row.textContent = parts.join(" | ");
+      container.appendChild(row);
+      if (!firstRow) firstRow = row;
+    });
+    return firstRow;
+  }
+
+  function renderDecisions(data, requestSeq) {
+    var decisions = Array.isArray(data.decisions) ? data.decisions : [];
+    var possiblyPruned = Boolean(data.decisions_possibly_pruned);
+    var truncated = Boolean(data.decisions_truncated);
+    var currentCursor = data.decisions_next_cursor || null;
+    var prunedNote = null;
+
+    function ensurePrunedNote() {
+      if (prunedNote) return;
+      prunedNote = document.createElement("div");
+      prunedNote.className = "text-xs text-amber-700 dark:text-amber-300 mt-2";
+      prunedNote.setAttribute("data-panel-decisions-pruned", "1");
+      prunedNote.textContent = "Earlier decisions may have been pruned by event retention.";
+      panelBody.appendChild(prunedNote);
+    }
+
+    if (possiblyPruned) ensurePrunedNote();
+    if (!decisions.length) return;
+    var renderedCount = decisions.length;
+    var heading = appendPanelBlock("decisions (" + renderedCount + ")", null);
+    heading.tabIndex = -1;
+    var listHost = document.createElement("div");
+    listHost.setAttribute("data-panel-decisions-list", "1");
+    panelBody.appendChild(listHost);
+    appendDecisionRows(listHost, decisions);
+
+    var footer = document.createElement("div");
+    footer.className = "text-xs text-slate-500 dark:text-slate-400 mt-1 flex flex-wrap items-center gap-2";
+    footer.setAttribute("data-panel-decisions-footer", "1");
+    panelBody.appendChild(footer);
+
+    var summary = document.createElement("span");
+    summary.setAttribute("data-panel-decisions-truncated", "1");
+    footer.appendChild(summary);
+
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "text-xs text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500";
+    btn.setAttribute("data-panel-decisions-more", "1");
+    btn.textContent = "Load more decisions";
+    footer.appendChild(btn);
+
+    var errSpan = document.createElement("span");
+    errSpan.className = "hidden text-red-600 dark:text-red-400";
+    errSpan.setAttribute("role", "alert");
+    footer.appendChild(errSpan);
+
+    function syncFooter(isTruncated, cursor) {
+      currentCursor = cursor || null;
+      if (!isTruncated) {
+        footer.classList.add("hidden");
+        btn.classList.add("hidden");
+        summary.textContent = "";
+        return;
+      }
+      footer.classList.remove("hidden");
+      summary.textContent = "More decisions are recorded; showing the first " + renderedCount + ".";
+      if (currentCursor) {
+        btn.classList.remove("hidden");
+        btn.disabled = false;
+        btn.textContent = "Load more decisions";
+      } else {
+        btn.classList.add("hidden");
+      }
+    }
+
+    btn.addEventListener("click", function () {
+      if (!currentCursor) return;
+      btn.disabled = true;
+      btn.textContent = "Loading…";
+      errSpan.classList.add("hidden");
+      errSpan.textContent = "";
+      fetch(buildPanelUrl(data.key, data.map_index, currentCursor, true))
+        .then(function (r) {
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          return r.json();
+        })
+        .then(function (nextData) {
+          if (requestSeq !== panelRequestSeq) return;
+          if (nextData.decisions_possibly_pruned) ensurePrunedNote();
+          var moreDecisions = Array.isArray(nextData.decisions) ? nextData.decisions : [];
+          var firstNewRow = appendDecisionRows(listHost, moreDecisions);
+          renderedCount += moreDecisions.length;
+          heading.textContent = "decisions (" + renderedCount + ")";
+          var hasMore = Boolean(nextData.decisions_truncated);
+          var nextCur = nextData.decisions_next_cursor || null;
+          syncFooter(hasMore, nextCur);
+          announcePanelStatus(
+            "Loaded " + moreDecisions.length + " more decisions; showing " + renderedCount + "."
+          );
+          if (hasMore && nextCur) {
+            if (btn.focus) btn.focus();
+          } else if (firstNewRow && firstNewRow.focus) {
+            firstNewRow.focus();
+          } else if (heading.focus) {
+            heading.focus();
+          }
+        })
+        .catch(function (err) {
+          if (requestSeq !== panelRequestSeq) return;
+          btn.disabled = false;
+          btn.textContent = "Load more decisions";
+          errSpan.textContent = "Could not load more decisions: " + err.message;
+          errSpan.classList.remove("hidden");
+          if (btn.focus) btn.focus();
+        });
+    });
+
+    syncFooter(truncated, currentCursor);
   }
 
   function showPanelError(text) {
     panelLoading.classList.add("hidden");
     panelBody.classList.add("hidden");
+    announcePanelStatus("");
     panelError.textContent = text;
     panelError.classList.remove("hidden");
   }
@@ -508,7 +763,45 @@
     });
     panel.querySelector('[data-panel="close"]').addEventListener("click", function () {
       panel.classList.add("hidden");
+      announcePanelStatus("");
+      if (lastPanelTrigger && document.contains(lastPanelTrigger) && lastPanelTrigger.focus) {
+        lastPanelTrigger.focus();
+      }
     });
+    // Nodes table rows open the same panel: the node key is a real button
+    // (semantic focus/activation), the row itself is a pointer convenience,
+    // and interactive controls inside the row keep their own behaviour.
+    var nodeTable = document.querySelector('[data-wf="node-table"]');
+    if (nodeTable) {
+      nodeTable.addEventListener("click", function (ev) {
+        var target = ev.target;
+        if (!target || !target.closest) return;
+        var opener = target.closest("[data-wf-node-open]");
+        if (opener) {
+          openPanel(opener.getAttribute("data-wf-node-open"));
+          return;
+        }
+        if (target.closest("a, button, input, select, textarea, label, form")) return;
+        var row = target.closest("[data-wf-node-row]");
+        if (row) openPanel(row.getAttribute("data-wf-node-row"));
+      });
+      nodeTable.addEventListener("keydown", function (ev) {
+        if (ev.key !== "Enter" && ev.key !== " ") return;
+        var target = ev.target;
+        if (!target || !target.closest) return;
+        var opener = target.closest("[data-wf-node-open]");
+        if (opener) {
+          ev.preventDefault();
+          openPanel(opener.getAttribute("data-wf-node-open"));
+          return;
+        }
+        var row = target.closest("[data-wf-node-row]");
+        if (row && target === row) {
+          ev.preventDefault();
+          openPanel(row.getAttribute("data-wf-node-row"));
+        }
+      });
+    }
   }
 
   // ── the Resolve form (the typed door's guarded POST: form-encoded —

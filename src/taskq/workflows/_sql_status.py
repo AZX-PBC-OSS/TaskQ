@@ -273,6 +273,15 @@ FAILURE_TERMINAL_STATUSES_SQL: Final[str] = (
     "(" + ",".join(f"'{s}'" for s in sorted(TERMINAL_STATUSES - {"succeeded", "cancelled"})) + ")"
 )
 
+#: The statuses that count as complete-class members in the derivation's
+#: terminal-complete row after the crashed/abandoned fold: every terminal
+#: status except cancelled, plus the collector's skipped vocabulary.
+COMPLETE_MEMBER_STATUSES_SQL: Final[str] = (
+    "("
+    + ",".join(f"'{s}'" for s in sorted((set(TERMINAL_STATUSES) - {"cancelled"}) | {"skipped"}))
+    + ")"
+)
+
 
 # ── the absorption record (the flow-fenced join fix) ──────
 # One predicate, and every rendering site applies its own status gate:
@@ -500,6 +509,10 @@ WORKFLOW_NODES_SQL = (
     """\
 SELECT j.id, j.step_key, j.map_index, j.status, j.deps_pending, j.parent_id,
        j.metadata->>'blocking_reason' AS blocking_reason,
+       j.metadata->'wf_route' AS wf_route,
+       j.metadata->'wf_skip' AS wf_skip,
+       j.metadata->'wf_exit' AS wf_exit,
+       j.metadata->'wf_loop_outcome' AS wf_loop_outcome,
        j.attempt, j.max_attempts,
        j.started_at,
        -- THE DEFERRAL FACES (the run page's "why is this step sitting

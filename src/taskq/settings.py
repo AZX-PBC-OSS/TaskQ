@@ -726,6 +726,15 @@ class TaskQSettings(DotEnvConfig):
         "before the body is read, and chunked or understated bodies are cut "
         "off during the read.",
     )
+    runs_require_auth: bool = Field(
+        default=True,
+        description="TASKQ_RUNS_REQUIRE_AUTH. When True (the default), "
+        "taskq.web.runs.create_router raises RuntimeError if auth_dependency "
+        "is None in a non-dev environment, failing closed. Set to False to "
+        "suppress the error and allow unauthenticated run-review, step-I/O, "
+        "decision, and job-lineage endpoints in non-dev (not recommended - "
+        "only for deployments that authenticate at the ingress).",
+    )
     admin_host: str = Field(
         default="0.0.0.0",  # noqa: S104  # Why: default bind address for the admin UI server; production deployments override via TASKQ_ADMIN_HOST env var.
         description="TASKQ_ADMIN_HOST. Bind address for ``taskq ui serve``.",
@@ -1424,8 +1433,9 @@ class TaskQSettings(DotEnvConfig):
 
         The dev label is the single carve-out from the fail-closed auth
         gates (admin UI, health/metrics token, progress router, enqueue
-        router): ``TASKQ_ENVIRONMENT`` set to ``dev`` or ``development`` lets
-        those surfaces start without auth so local development needs no token
+        router, runs router): ``TASKQ_ENVIRONMENT`` set to ``dev`` or
+        ``development`` lets those surfaces start without auth so local
+        development needs no token
         machinery. Any other value - including unset - is not dev, so the
         gates fail closed.
         """

@@ -21,6 +21,7 @@ import pytest
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import (
+    EVENT_KIND_DECISION,
     BatchFilter,
     BatchRow,
     EnqueueArgs,
@@ -365,6 +366,101 @@ async def test_get_events_rows_do_not_alias_storage() -> None:
 
     reread = await backend.get_events(row.id)
     assert all("injected" not in e.detail for e in reread)
+
+
+async def test_append_decision_event_does_not_alias_storage() -> None:
+    """The decision write seam isolates in both directions: the caller's
+    envelope mapping is JSONB-materialized on write, and the event row read
+    back owns its detail tree."""
+    backend = _make_backend()
+    row = await backend.enqueue(_args())
+    inner: dict[str, object] = {"value": 1}
+    data: dict[str, object] = {"nested": inner}
+    envelope: dict[str, object] = {
+        "version": 1,
+        "origin": "actor",
+        "name": "choose_route",
+        "outcome": "primary",
+        "data": data,
+    }
+
+    event_id = await backend.append_decision_event(row.id, envelope)
+    assert isinstance(event_id, int)
+
+    envelope["name"] = "mutated"
+    inner["value"] = 999
+
+    events = await backend.get_events(row.id)
+    decision = next(e for e in events if e.kind == EVENT_KIND_DECISION)
+    assert decision.detail["name"] == "choose_route"
+    assert decision.detail["data"] == {"nested": {"value": 1}}
+
+    decision.detail["injected"] = True
+    reread = await backend.get_events(row.id)
+    decision_reread = next(e for e in reread if e.kind == EVENT_KIND_DECISION)
+    assert "injected" not in decision_reread.detail
+
+
+async def test_read_job_lineage_reads_return_detached_snapshots() -> None:
+    """The raw lineage helpers hand out snapshot rows, not live views: a later
+    job transition or new child cannot change a result already returned."""
+    backend = _make_backend()
+    root = await backend.enqueue(_args())
+    child = await backend.enqueue(replace(_args(), parent_id=root.id))
+
+    ancestors = await backend.read_job_lineage_ancestors(child.id, max_edges=8)
+    children = await backend.read_job_lineage_children(root.id, after=None, limit=10)
+    descendants = await backend.read_job_lineage_descendants(root.id, max_depth=4, node_budget=10)
+    assert [row.job_id for row in ancestors] == [child.id, root.id]
+    assert [row.job_id for row in children] == [child.id]
+    assert [row.job_id for row in descendants.descendants] == [child.id]
+
+    await backend.enqueue(replace(_args(), parent_id=root.id))
+    worker_id = new_uuid()
+    claimed = await backend.dispatch_batch(worker_id, ["default"], 10, timedelta(seconds=60))
+    claimed_child = next(row for row in claimed if row.id == child.id)
+    await backend.mark_succeeded(
+        child.id,
+        worker_id,
+        {"ok": True},
+        attempt=claimed_child.attempt,
+        claim_epoch=claimed_child.claim_epoch,
+    )
+
+    assert len(await backend.read_job_lineage_children(root.id, after=None, limit=10)) == 2
+    assert ancestors[0].status == "pending"
+    assert children[0].status == "pending"
+    assert descendants.descendants[0].status == "pending"
+
+
+async def test_read_job_decisions_rows_do_not_alias_storage() -> None:
+    """The raw decision page returns copied event rows; mutating a nested
+    detail tree cannot reach the stored event log."""
+    backend = _make_backend()
+    row = await backend.enqueue(_args())
+    envelope: dict[str, object] = {
+        "version": 1,
+        "origin": "actor",
+        "name": "choose_route",
+        "outcome": "primary",
+        "data": {"nested": {"value": 1}},
+    }
+    await backend.append_decision_event(row.id, envelope)
+
+    page = await backend.read_job_decisions(row.id, after=None, limit=10)
+    assert len(page.events) == 1
+    detail = page.events[0].detail
+    data = detail["data"]
+    assert isinstance(data, dict)
+    nested = data["nested"]
+    assert isinstance(nested, dict)
+    nested["value"] = 999
+    detail["injected"] = True
+
+    reread = await backend.read_job_decisions(row.id, after=None, limit=10)
+    reread_detail = reread.events[0].detail
+    assert "injected" not in reread_detail
+    assert reread_detail["data"] == {"nested": {"value": 1}}
 
 
 async def test_poll_reclaim_events_rows_do_not_alias_storage() -> None:

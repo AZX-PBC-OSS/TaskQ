@@ -98,6 +98,11 @@ async def test_a_late_success_on_a_cancelled_run_commits_one_cancelled_verdict(
         outcome="succeeded",
         result={"value": 42},
         fork=fork,
+        metadata={
+            "wf_route": {"chosen": [{"arm": "A", "target": "a.item"}], "skipped": ["B"]},
+            "wf_exit": {"exit_from": "a", "tag": "Done", "summary": "42"},
+            "wf_loop_outcome": {"outcome": "done", "iteration": 1},
+        },
         ledger_id=ledger_id,
         ledger_claimed_at=claimed_at,
     )
@@ -115,6 +120,27 @@ async def test_a_late_success_on_a_cancelled_run_commits_one_cancelled_verdict(
     if isinstance(published, str):
         published = json.loads(published)
     assert not published, f"the cancelled run published the body's result: {state['result']!r}"
+
+    raw_metadata = await wf_conn.fetchval(
+        f'SELECT metadata FROM "{wf_schema}".jobs WHERE id = $1', node_id
+    )
+    metadata_doc = json.loads(raw_metadata) if isinstance(raw_metadata, str) else raw_metadata
+    assert isinstance(metadata_doc, dict)
+    for suppressed_key in (
+        "wf_route",
+        "wf_skip",
+        "wf_exit",
+        "wf_loop_outcome",
+        "wf_result_hash",
+    ):
+        assert suppressed_key not in metadata_doc, (
+            f"cancelled conversion leaked {suppressed_key}: {metadata_doc!r}"
+        )
+    decision_events = await wf_conn.fetchval(
+        f"SELECT count(*) FROM \"{wf_schema}\".job_events WHERE job_id = $1 AND kind = 'decision'",
+        node_id,
+    )
+    assert decision_events == 0, f"cancelled conversion wrote {decision_events} decision events"
 
     ledger = await _ledger_row(wf_conn, wf_schema, ledger_id)
     assert ledger["status"] == "cancelled", (

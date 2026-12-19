@@ -183,11 +183,13 @@ their own `READ ONLY` transaction with a transaction-local `statement_timeout =
 '2000ms'` under one 6 s aggregate deadline; a timeout answers `503` with
 `Retry-After: 5`, and ordinary SQL errors stay `500`.
 
-`GET /admin/jobs/{job_id}` shows the job, its attempts, and its event log.
-Tracebacks are truncated at 2000 characters. An archived job loads from
-`jobs_archive` and `job_attempts_archive` and shows an archived banner. Its
-event log is empty because the archive move cascades the event rows, and the
-page says so rather than claiming no events were recorded.
+`GET /admin/jobs/{job_id}` shows the job, its lineage (parent, root, and direct
+children links with incomplete or truncated lineage named), its recorded
+decisions, its attempts, and its event log. Tracebacks are truncated at 2000
+characters. An archived job loads from `jobs_archive` and `job_attempts_archive`
+and shows an archived banner. Its lineage section names the archived state. Its
+event and decision logs are empty because the archive move cascades those rows,
+and the page says so rather than claiming none were recorded.
 
 The job page's action forms appear only when the deployment can serve them:
 

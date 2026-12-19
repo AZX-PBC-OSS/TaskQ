@@ -1,7 +1,8 @@
 # Lifecycle Events
 
 Job transitions of record are appended to the `job_events` table: terminal state
-changes, retries, cancel requests, reclaims, and operator deferrals.
+changes, retries, cancel requests, reclaims, operator deferrals, and structured
+decisions from actors and the workflow engine.
 `TaskQ.watch_events()` (or `taskq.events.watch_events()`) tails that log as a resumable,
 filterable, poll-only feed of `EventRow` objects carrying `event_id`, `job_id`,
 `occurred_at`, `kind`, and `detail`.
@@ -66,8 +67,18 @@ if you dedupe on `event_id`.
 
 ## What lands in the log
 
-`job_events` is written in the same transaction as the transition it records, so an event
-exists exactly when its transition committed. Today's writers append:
+Lifecycle rows (`state_change` and `cancel_request`) are written in the same
+transaction as the transition they record, so each event exists exactly when
+its transition committed. `decision` rows are written best-effort in an
+independent short transaction (or post-commit for workflow engine transitions),
+so a sink error never fails the actor or step; check `DecisionReceipt`, watch
+`taskq.decision.persist_failures`, and rely on the transition-atomic
+`jobs.metadata` fields (`wf_route`, `wf_skip`, `wf_exit`, `wf_loop_outcome`,
+`wf_result_hash`) for authoritative workflow transition facts. Cache and
+collect-truncation metadata (`wf_cache_hit`, `wf_collect_truncated`) are
+best-effort post-commit receipts whose loss is logged via
+`step-cache-receipt-lost` and `collect-truncation-receipt-lost`. Today's writers
+append:
 
 - `state_change`: a transition of record. That covers a job's terminal state
   (`succeeded`, `failed`, `cancelled`, `crashed`, `abandoned`), a retry or `Snooze`
@@ -82,6 +93,11 @@ exists exactly when its transition committed. Today's writers append:
   cancel of a running job writes this row alone (the cooperative `cancel_phase = 1`
   request); a cancel of a pending or scheduled job cancels it directly and writes the
   `state_change` plus this row.
+- `decision`: a best-effort structured, redacted decision recorded by an actor
+  with `JobContext.record_decision`, by a workflow step with
+  `StepContext.record_decision`, or post-commit by the workflow engine for
+  structural transitions. Decode it with `DecisionRecord.from_event(event)`.
+  See [Run review, decisions, and actor lineage](run-review-and-lineage.md).
 
 `job_events.kind` is unconstrained `text` and `EventKind` is `str`, not a closed union.
 The column's DDL also mentions `heartbeat_miss` and `progress`, and a future or

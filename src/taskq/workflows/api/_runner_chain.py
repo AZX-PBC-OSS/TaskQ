@@ -14,7 +14,9 @@ from typing import TYPE_CHECKING, Any, Protocol
 import asyncpg
 
 from taskq.backend._protocol import JobId
+from taskq.workflows._decision_events import emit_route_decisions, route_metadata
 from taskq.workflows.api._runner_codec import encode_result
+from taskq.workflows.chain import outcome_tag
 from taskq.workflows.engine import finalize_node
 
 if TYPE_CHECKING:
@@ -87,6 +89,13 @@ class ChainOps(_ChainHost):
             map_index=row["map_index"],
             run_priority=run_priority,
         )
+        step_decl = chain.steps.get(step_key)
+        route_meta: dict[str, object] | None = None
+        if step_decl is not None and step_decl.route is not None:
+            route_meta = route_metadata(
+                [(outcome_tag(outcome), None if child is None else child.step_key)],
+                step_decl.route.arm_tags(),
+            )
         fork = chain_fork(child, trace_id=row.get("trace_id"))
         chain_final = await finalize_node(
             self.pool,
@@ -99,6 +108,7 @@ class ChainOps(_ChainHost):
             claim_epoch=claim_epoch,
             outcome="succeeded",
             result=encode_result(outcome),
+            metadata={"wf_route": route_meta} if route_meta is not None else None,
             fork=fork,
             map_index=row["map_index"],
             ledger_id=ledger_id,
@@ -107,4 +117,16 @@ class ChainOps(_ChainHost):
             acquire_timeout=self._acquire_timeout,
         )
         await self._drain_created_intent(flow_id, chain_final.intent_created)
+        if chain_final.applied and chain_final.outcome == "succeeded" and route_meta is not None:
+            await emit_route_decisions(
+                self.pool,
+                self.wsql,
+                job_id=JobId(row["id"]),
+                step_key=step_key,
+                map_index=row["map_index"],
+                attempt=attempt,
+                claim_epoch=claim_epoch,
+                route=route_meta,
+                acquire_timeout=self._acquire_timeout,
+            )
         return chain_final

@@ -1,7 +1,8 @@
 """Resumable, poll-only subscription to the fleet's job-lifecycle events.
 
 TaskQ's recorded job transitions are appended to ``taskq.job_events``. Today's
-writers emit ``state_change`` and ``cancel_request``; the column also documents
+writers emit ``state_change``, ``cancel_request`` and ``decision`` (structured
+actor and workflow-engine decision records); the column also documents
 ``heartbeat_miss`` and ``progress`` for future or third-party writers. This
 module tails that log from a caller-persisted ``event_id`` cursor and yields
 :class:`EventRow` objects::
@@ -97,6 +98,7 @@ from taskq.backend._protocol import (
     DEFAULT_EVENT_POLL_LIMIT,
     DEFAULT_EVENT_VISIBILITY_DELAY,
     EVENT_KIND_CANCEL_REQUEST,
+    EVENT_KIND_DECISION,
     EVENT_KIND_HEARTBEAT_MISS,
     EVENT_KIND_PROGRESS,
     EVENT_KIND_STATE_CHANGE,
@@ -114,6 +116,7 @@ __all__ = [
     "DEFAULT_EVENT_POLL_LIMIT",
     "DEFAULT_EVENT_VISIBILITY_DELAY",
     "EVENT_KIND_CANCEL_REQUEST",
+    "EVENT_KIND_DECISION",
     "EVENT_KIND_HEARTBEAT_MISS",
     "EVENT_KIND_PROGRESS",
     "EVENT_KIND_STATE_CHANGE",

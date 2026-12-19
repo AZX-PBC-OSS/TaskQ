@@ -21,6 +21,8 @@ from fastapi.responses import HTMLResponse, RedirectResponse
 from jinja2 import Environment
 
 from taskq._close import CLOSE_TIMEOUT_SECS
+from taskq._json import dumps_str as _json_dumps_str
+from taskq._query import InvalidQueryError
 from taskq._shield import shield_with_retrieval
 from taskq._text import truncate_with_dropped_count
 from taskq.backend._cursor import CursorValue, JobOrdering, SortColumn
@@ -38,7 +40,7 @@ from taskq.constants import ADMIN_SNOOZE_MAX_SECONDS, MIN_DEFERRAL_INTERVAL
 from taskq.exceptions import WorkflowCancellationRequiredError
 from taskq.obs import record_sse_connection_closed, record_sse_listen_degraded
 from taskq.settings import TaskQSettings
-from taskq.web._pool import BoundedPool
+from taskq.web._pool import BoundedPool, pool_acquire_timeout
 from taskq.web._sse_limit import (
     ADMIN_SSE_BUDGET_KEY,
     ADMIN_SSE_RETRY_AFTER,
@@ -793,6 +795,56 @@ def _blob_display_text(value: Any) -> str | None:
     return _truncate_traceback(value if isinstance(value, str) else str(value))
 
 
+_LINEAGE_INCOMPLETE_MESSAGES: dict[str, str] = {
+    "missing_parent": "Lineage incomplete: an ancestor job is missing from the live jobs table.",
+    "archived_parent": "Lineage incomplete: an ancestor job has been archived.",
+    "depth_limit": "Lineage truncated at the depth limit; more distant ancestors or descendants are not shown.",
+    "node_limit": "Lineage truncated at the node limit; additional jobs are not shown.",
+    "cycle": "Lineage truncated: a parent cycle was detected.",
+}
+
+
+def _lineage_incomplete_text(reason: str | None, truncated: bool) -> str | None:
+    if reason is not None:
+        return _LINEAGE_INCOMPLETE_MESSAGES.get(reason, f"Lineage incomplete: {reason}.")
+    if truncated:
+        return "Lineage truncated; additional jobs are not shown."
+    return None
+
+
+def _lineage_node_view(node: Any) -> dict[str, object]:
+    return {
+        "job_id": str(node.job_id),
+        "actor": node.actor,
+        "queue": node.queue,
+        "status": node.status,
+        "step_key": node.step_key,
+        "attempt": node.attempt,
+        "max_attempts": node.max_attempts,
+    }
+
+
+def _decision_view(decision: Any) -> dict[str, object]:
+    data_text = (
+        None if decision.data is None else _blob_display_text(_json_dumps_str(decision.data))
+    )
+    return {
+        "event_id": decision.event_id,
+        "occurred_at": decision.occurred_at.isoformat(),
+        "origin": decision.origin,
+        "name": decision.name,
+        "outcome": decision.outcome,
+        "reason": decision.reason,
+        "alternatives": list(decision.alternatives),
+        "correlation_key": decision.correlation_key,
+        "step_key": decision.step_key,
+        "map_index": decision.map_index,
+        "attempt": decision.attempt,
+        "iteration": decision.iteration,
+        "data_text": data_text,
+    }
+
+
 async def _resolve_filter_args(
     schema: str,
     *,
@@ -1527,6 +1579,7 @@ def register(router: AdminRouter) -> None:
         job_id: uuid.UUID,
         request: Request,
         error: str | None = None,
+        decisions_cursor: str | None = None,
         csrf_token: str = Depends(get_csrf_token),
         pool: BoundedPool = Depends(get_admin_pool),
         schema: str = Depends(get_schema),
@@ -1632,6 +1685,69 @@ def register(router: AdminRouter) -> None:
         for e in events_list:
             e["detail"] = _blob_display_text(decode_jsonb(e.get("detail")))
 
+        from taskq.inspection import JobInspector
+
+        inspector = JobInspector(pool, schema, acquire_timeout=pool_acquire_timeout(pool))
+        lineage_view: dict[str, object] | None = None
+        if not is_archived:
+            try:
+                tree = await inspector.get_job_tree(job_id)
+                if tree is not None:
+                    nodes_by_id = {node.job_id: node for node in tree.nodes}
+                    requested = next(
+                        (node for node in tree.nodes if str(node.job_id) == str(job_id)), None
+                    )
+                    parent_id: str | None = None
+                    if requested is not None and requested.parent_id is not None:
+                        parent_id = str(requested.parent_id)
+                    elif isinstance(job_dict.get("parent_id"), str):
+                        parent_id = job_dict["parent_id"]
+                    parent_node = next(
+                        (node for node in tree.nodes if str(node.job_id) == parent_id), None
+                    )
+                    root_node = nodes_by_id.get(tree.root_job_id)
+                    connector_ids = {str(connector_id) for connector_id, _ in tree.connector_links}
+                    children_page = await inspector.list_children(job_id)
+                    lineage_view = {
+                        "parent_id": parent_id,
+                        "parent": _lineage_node_view(parent_node)
+                        if parent_node is not None
+                        else None,
+                        "parent_is_workflow_connector": parent_id in connector_ids,
+                        "root_job_id": str(tree.root_job_id),
+                        "root": _lineage_node_view(root_node) if root_node is not None else None,
+                        "children": [_lineage_node_view(node) for node in children_page.items],
+                        "children_truncated": children_page.next_cursor is not None,
+                        "lineage_complete": tree.lineage_complete,
+                        "truncated": tree.truncated,
+                        "incomplete_reason": tree.incomplete_reason,
+                        "incomplete_reason_text": _lineage_incomplete_text(
+                            tree.incomplete_reason, tree.truncated
+                        ),
+                    }
+            except (
+                asyncpg.exceptions.UndefinedColumnError,
+                asyncpg.exceptions.UndefinedTableError,
+            ):
+                lineage_view = None
+        active_decisions_cursor = decisions_cursor or None
+        try:
+            decisions_page = await inspector.list_decisions(job_id, cursor=active_decisions_cursor)
+        except InvalidQueryError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except (asyncpg.exceptions.UndefinedColumnError, asyncpg.exceptions.UndefinedTableError):
+            decisions_view: list[dict[str, object]] = []
+            decisions_possibly_pruned = False
+            decisions_next_cursor: str | None = None
+            decisions_truncated = False
+            decisions_has_prev = False
+        else:
+            decisions_view = [_decision_view(decision) for decision in decisions_page.items]
+            decisions_possibly_pruned = decisions_page.decisions_possibly_pruned
+            decisions_next_cursor = decisions_page.next_cursor
+            decisions_truncated = decisions_next_cursor is not None
+            decisions_has_prev = active_decisions_cursor is not None
+
         realtime_mode, mode_label = realtime_ctx
 
         # The mutation-refusal banner: keyed to the mutation redirects'
@@ -1655,6 +1771,12 @@ def register(router: AdminRouter) -> None:
             snooze_min_seconds=_SNOOZE_MIN_SECONDS,
             snooze_max_seconds=ADMIN_SNOOZE_MAX_SECONDS,
             error_text=error_text,
+            lineage=lineage_view,
+            decisions=decisions_view,
+            decisions_possibly_pruned=decisions_possibly_pruned,
+            decisions_truncated=decisions_truncated,
+            decisions_next_cursor=decisions_next_cursor,
+            decisions_has_prev=decisions_has_prev,
             workflow_cancel_required=workflow_node,
             workflow_retry_required=workflow_retry_required,
             workflow_run_id=workflow_run_id,
