@@ -19,7 +19,7 @@ display chain, the skip-rearm predicate:
   drill-down). The fix: the shared ``bounded_value_view`` pre-trims the
   doc (depth/node/char budgets) before the redaction walk, the served
   text stays POST-redaction (the honesty law), and the named size arm
-  rides the face (``walk_note``) — never a silent discard.
+  rides the face (``walk_note``), never a silent discard.
 - R2-4 the SKIP-REARM'S PREDICATE: ``result ? 'skipped'`` was
   key-existence — a foreign writer's ``{"skipped": false}`` matched and
   had its result DELETED. The fix: the engine's own SKIPPED_RESULT
@@ -464,7 +464,7 @@ def test_the_walk_projection_bounds_a_multi_mb_doc() -> None:
     blob = "A" * 2_000_000
     view = bounded_value_view({"blob": blob})
     assert view.chars_served <= budget.max_chars, (
-        f"CONTRACT: the walk is CHAR-bounded — processed {view.chars_served} for a "
+        f"CONTRACT: the walk is CHAR-bounded: processed {view.chars_served} for a "
         f"2MB doc (the red walked all of it)"
     )
     assert view.nodes_walked <= budget.max_nodes

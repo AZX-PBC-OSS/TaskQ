@@ -206,23 +206,23 @@ def derive_workflow_status(nodes: tuple[NodeView, ...]) -> WorkflowStatus:
     )
     facts = WorkflowStatusFacts(
         node_count=len(folded),
-        # 1. any node running or any cancel in flight → running. the
+        # 1. any node running or any cancel in flight -> running. the
         #    liveness vocabulary (the crashed-terminal wedge's fix): exactly
-        #    one jobs status is live-executing — ``running``, the reclaim
-        #    arms' only input (a holder that died with budget remaining
+        #    one jobs status is live-executing (``running``, the reclaim
+        #    arms' only input; a holder that died with budget remaining
         #    re-pends from here). ``crashed``/``abandoned`` are terminals
         #    (zero outbound transitions; the reclaim's crashed branch wrote
-        #    them precisely because nothing would ever revive the row) — the
+        #    them precisely because nothing would ever revive the row); the
         #    old predicate read them as "the reclaim's input" and the wedge
         #    was the proof: nothing ever reclaimed them, the corpse derived
         #    ``running`` forever.
         has_running=any(n.status == "running" or n.cancel_in_flight for n in folded),
         # 2. Absorbed failures come first: an absorbed failure derives
-        #    through its parent's outcome — the failed row below reads only
+        #    through its parent's outcome; the failed row below reads only
         #    non-absorbed failures (counts_failed).
         has_unabsorbed_failed=any(n.counts_failed for n in folded),
-        # 3. any node held, join-wait, or blocked → blocked (the pending-row
-        #    representations — no hold/pending_join status exists to group).
+        # 3. any node held, join-wait, or blocked -> blocked (the pending-row
+        #    representations; no hold/pending_join status exists to group).
         has_blocked=any(n.is_blocked_row for n in folded),
         # 4. all terminal-succeeded/skipped → complete. An absorbed failure
         #    derives through its parent here: the collect's workflow completes

@@ -48,7 +48,7 @@ def test_the_walk_budget_counts_the_served_size_key_heavy_doc() -> None:
     served = _json_dumps_str(view.value)
     assert len(served) <= view.chars_served, (
         f"THE UNIT LIE: the served text ran {len(served)} characters for a "
-        f"claimed {view.chars_served} — the budget must count the served size "
+        f"claimed {view.chars_served}: the budget must count the served size "
         "(keys, structure, and values), not the string values alone"
     )
     assert len(served) < 10_000, (

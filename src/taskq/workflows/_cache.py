@@ -109,8 +109,8 @@ def result_hash_metadata(encoded_result: str) -> dict[str, object]:
 
     *encoded_result* is the row's already-encoded JSON text (``_jsonb``'s
     ``dumps_jsonb_str`` product), so the hash covers exactly the persisted
-    envelope — body returns may carry enum/datetime leaves the jsonb encoder
-    normalizes, which ``content_hash`` itself refuses — and callers that
+    envelope (body returns may carry enum/datetime leaves the jsonb encoder
+    normalizes, which ``content_hash`` itself refuses), and callers that
     already encode for the bind pay no second serialization. The digest is the
     same Rust-backed canonical JSON hash the step cache's address uses.
     """

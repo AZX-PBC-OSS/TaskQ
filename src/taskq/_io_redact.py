@@ -87,7 +87,7 @@ def apply_redact_hook(text: str, redact: Callable[[str], str]) -> str:
 #: tails never reach the length floor. Over-redaction is the safe failure for
 #: these surfaces: the durable row keeps the truth and the operator reads the
 #: masked one. One module-level ``CompiledRedactor`` (GIL-free Rust,
-#: zero-allocation identity return on clean text) serves every surface — a
+#: zero-allocation identity return on clean text) serves every surface; a
 #: second instance could drift from the masks they are all pinned to. No
 #: ``max_input_chars``: the callers already bound the document, and either
 #: overflow mode would break this path's contract (``"throw"`` raises inside a
@@ -141,16 +141,16 @@ def redact_json_doc(
 
     The masked-key collision law: two keys that mask to the same ``***`` must
     not overwrite each other (a dict keyed on the masked name keeps only the
-    last) — colliding masked keys are disambiguated ``***[2]``, ``***[3]``,
-    … until unique: every masked entry survives, no raw key byte rides, and
+    last); colliding masked keys are disambiguated ``***[2]``, ``***[3]``,
+    ... until unique: every masked entry survives, no raw key byte rides, and
     the ordinal keeps the count on the record. Non-string keys (not a JSON
     object shape) are left as they are.
 
     *redact* is the workflow author's hook and runs on string VALUES only,
     after the built-in masks. Running it on keys would let a hook that formats
     every string it sees rename the hold envelope's structural keys
-    (``reason``/``tool``/``args``) in persisted ``wf_signals.payload`` — the
-    document ``HitlClient._context`` reads ``payload.get("reason")`` from.
+    (``reason``/``tool``/``args``) in persisted ``wf_signals.payload`` (the
+    document ``HitlClient._context`` reads ``payload.get("reason")`` from).
     """
 
     def _walk(value: object) -> object:
@@ -158,7 +158,7 @@ def redact_json_doc(
             return redact_text(value, redact=redact)
         if isinstance(value, dict):
             # The cast is the jsonb boundary's declared contract (RFC 8259:
-            # the wire's object keys are strings) — the decode's shape.
+            # the wire's object keys are strings), matching the decode's shape.
             walked: dict[object, object] = {}
             for key, item in cast("dict[object, object]", value).items():
                 masked_key = mask_document_string(key) if isinstance(key, str) else key
@@ -182,8 +182,8 @@ class WalkBudget:
 
     ``max_depth`` bounds nesting, ``max_nodes`` bounds how many JSON nodes
     the walk visits, and ``max_chars`` bounds the served size (keys,
-    structure, and values counted — the json-serialized length's honest
-    proxy). All three default to the display pipeline's house budget.
+    structure, and values counted, an honest proxy for the json-serialized
+    length). All three default to the display pipeline's house budget.
     """
 
     max_depth: int = 32
@@ -251,8 +251,8 @@ def _project_bounded(doc: object, budget: WalkBudget) -> tuple[object, str | Non
     multi-megabyte walk) and the served content still goes through the chain
     afterwards. Every cut site carries the named marker (never a silent
     discard); the first cut ends the walk so markers cannot out-grow the
-    budget they bound. The size budget counts keys, structure, and values —
-    the served size, not the string values alone."""
+    budget they bound. The size budget counts keys, structure, and values
+    (the served size, not the string values alone)."""
     nodes = 0
     chars = 0
     cut_sites = 0
