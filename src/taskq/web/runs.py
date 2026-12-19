@@ -1530,7 +1530,16 @@ def create_router(
                 except RequestValidationError as exc:
                     return _error_response(
                         422,
-                        jsonable_encoder(exc.errors()),
+                        jsonable_encoder(
+                            [
+                                {
+                                    key: value
+                                    for key, value in error.items()
+                                    if key not in {"input", "url"}
+                                }
+                                for error in exc.errors()
+                            ]
+                        ),
                     )
                 except StarletteHTTPException as exc:
                     return _error_response(
@@ -1792,8 +1801,6 @@ def create_router(
             ForkPlanTooLargeError,
             WorkflowForkError,
         ) as exc:
-            raise HTTPException(status_code=422, detail=_safe_fork_error_detail(exc)) from exc
-        except ValueError as exc:
             raise HTTPException(status_code=422, detail=_safe_fork_error_detail(exc)) from exc
 
         response_body = _fork_run_response(result).model_dump(mode="json")

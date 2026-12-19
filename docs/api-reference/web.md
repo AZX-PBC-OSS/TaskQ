@@ -47,7 +47,9 @@ rotation](../guides/progress.md).
 The [Run review, decisions, and actor lineage
 guide](../guides/run-review-and-lineage.md) covers mounting, fail-closed
 authentication, per-resource authorization, endpoint parameters, and response
-shapes.
+shapes. The [Observability guide](../guides/observability.md) documents the
+classified `runs-*` log events, `run.forked` decision event, and
+decision-persistence metric that cover fork and diff requests.
 
 ### Fork and diff options
 

@@ -399,7 +399,7 @@ async def test_admin_fork_creates_run_with_audit_and_renders_provenance_and_chil
             data={
                 "csrf_token": csrf,
                 "override": json.dumps("admin-override"),
-                "reason": "operator override",
+                "reason": "operator override password=hunter2",
             },
         )
         assert created.status_code == 200, created.text
@@ -418,7 +418,7 @@ async def test_admin_fork_creates_run_with_audit_and_renders_provenance_and_chil
         )
         assert audit is not None
         assert audit["principal_subject"] == _CLAIMS.subject
-        assert audit["reason"] == "operator override"
+        assert audit["reason"] == "operator override password=hunter2"
         detail = _decode_detail(audit["detail"])
         assert detail["fork_run_id"] == fork_id
         assert detail["overridden_steps"] == ["src"]
@@ -449,12 +449,16 @@ async def test_admin_fork_creates_run_with_audit_and_renders_provenance_and_chil
         assert f'href="/workflows/{source_id}"' in fork_page.text
         assert f'href="/workflows/{source_id}/diff/{fork_id}"' in fork_page.text
         assert "overridden steps" in fork_page.text
+        assert "hunter2" not in fork_page.text
+        assert "***" in fork_page.text
 
         source_page = await client.get(f"/workflows/{source_id}")
         assert source_page.status_code == 200
         assert f'data-wf-child-fork="{fork_id}"' in source_page.text
         assert f'href="/workflows/{fork_id}"' in source_page.text
         assert f'href="/workflows/{source_id}/diff/{fork_id}"' in source_page.text
+        assert "hunter2" not in source_page.text
+        assert "***" in source_page.text
 
 
 @pytest.mark.integration

@@ -879,7 +879,10 @@ keys, streaming `Chain`/`chain_source`/`chain_barrier` targets or closures,
 results fail closed with `UnsupportedForkTargetError`. A non-truncated copied
 map join supplies `read_map_aggregate` from its seeded full result when no
 item rows were materialized. Forking is best-effort replay and does not
-sandbox clocks, network calls, or external side effects.
+sandbox clocks, network calls, or external side effects. The task-oriented
+walkthrough, row invariants, and operational guidance live in the
+[Run review, decisions, and actor lineage guide](../guides/run-review-and-lineage.md)
+and [Running workflows in production](../guides/workflows/operations.md).
 
 ## Fork lineage and run diff (`list_forks`, `diff_runs`, `diff_step`)
 
@@ -927,7 +930,10 @@ filter with `workflow` as one metadata containment filter served by
 The public lineage and diff types exported from `taskq.workflows` (and never
 from the top-level `taskq` package) are `ForkLink`, `RunDiff`, `StepDiff`,
 `StepDiffOp`, `StepDiffOpKind`, `StepDiffView`, `StructuralStatus`, and
-`ValueStatus`.
+`ValueStatus`. See [Run review, decisions, and actor lineage](../guides/run-review-and-lineage.md)
+for the rendered views and the HTTP and Admin UI consumers, and
+[Observability](../guides/observability.md) for the `run.forked` decision
+event and classified `runs-*` log events.
 
 ## The runner (create, drive, result)
 

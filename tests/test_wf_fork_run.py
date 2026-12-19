@@ -12,6 +12,7 @@ audit and decision events, and source immutability.
 
 from __future__ import annotations
 
+import asyncio
 import enum
 from collections.abc import Sequence
 from dataclasses import replace
@@ -1960,6 +1961,33 @@ async def test_fork_source_lookup_and_workflow_mismatch_refuse_before_writes(
     assert claim.created
     with pytest.raises(ForkSourceNotTerminalError):
         await non_terminal_runner.fork_run(claim.flow_id, overrides={"left": ForkReport(n=1)})
+
+
+@pytest.mark.integration
+async def test_fork_source_lock_wait_is_bounded(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema, acquire_timeout=0.05)
+
+    async with wf_conn.transaction():
+        await wf_conn.fetchval(
+            f'SELECT id FROM "{wf_schema}".jobs WHERE id = $1 FOR UPDATE',
+            source_id,
+        )
+        fork_task = asyncio.create_task(
+            runner.fork_run(source_id, overrides={"left": ForkReport(n=4)})
+        )
+        try:
+            with pytest.raises(asyncpg.LockNotAvailableError):
+                await asyncio.wait_for(fork_task, timeout=1.0)
+        finally:
+            if not fork_task.done():
+                fork_task.cancel()
+            await asyncio.gather(fork_task, return_exceptions=True)
 
 
 @pytest.mark.integration

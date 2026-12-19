@@ -689,6 +689,11 @@ stay `500`. Failed snapshots cache nothing.
 
 - [Configuration and embedding](admin-ui/configuration-and-embedding.md):
   write actions, CSRF, dedicated pools, subpaths, CSP, and customization.
+- [Run review, decisions, and actor lineage](run-review-and-lineage.md):
+  `RunReviewer`, the runs JSON router, fork lineage, and run diff.
+- [Running workflows in production](workflows/operations.md): workflow
+  capacity, fork replay, and row-level audit queries.
 - [CLI](cli.md): `taskq ui serve` and every command the pages mirror.
-- [Observability](observability.md): the metrics behind the pages.
+- [Observability](observability.md): the metrics and classified log events
+  behind the pages.
 - [Runbooks](runbooks.md): what to do when a page shows a fault.

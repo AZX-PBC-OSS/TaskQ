@@ -199,6 +199,10 @@ class ForkOverrideValidationError(WorkflowForkError):
         super().__init__(message)
 
 
+class _ForkOptionValidationError(ForkOverrideValidationError, ValueError):
+    """A client-correctable fork option, retaining the Python ValueError contract."""
+
+
 class ForkSourceStateError(WorkflowForkError):
     """One or more required source prerequisites are unmet.
 
@@ -1410,21 +1414,24 @@ async def execute_fork(
 
     source_run_id = coerce_job_id(source_run_id, what="source_run_id")
     run_key = normalize_run_key_argument(key, run_key)
-    if priority is not None:
-        check_priority_domain(priority, what="the forked run's priority override")
-    if max_active_runs is not None:
-        validate_max_active_runs(max_active_runs, what="fork_run's max_active_runs")
-    plan = plan_fork(
-        compiled,
-        source_run_id=source_run_id,
-        overrides=overrides,
-        from_steps=from_steps,
-        input=input,
-        bypass_cache=bypass_cache,
-        priority=priority,
-        max_active_runs=max_active_runs,
-        reason=reason,
-    )
+    try:
+        if priority is not None:
+            check_priority_domain(priority, what="the forked run's priority override")
+        if max_active_runs is not None:
+            validate_max_active_runs(max_active_runs, what="fork_run's max_active_runs")
+        plan = plan_fork(
+            compiled,
+            source_run_id=source_run_id,
+            overrides=overrides,
+            from_steps=from_steps,
+            input=input,
+            bypass_cache=bypass_cache,
+            priority=priority,
+            max_active_runs=max_active_runs,
+            reason=reason,
+        )
+    except ValueError as exc:
+        raise _ForkOptionValidationError(str(exc)) from exc
     effective_wsql = wsql if wsql is not None else WorkflowSql.build(schema)
     sql = fork_sql(schema)
     all_node_keys = tuple(sorted(compiled.nodes))
@@ -1505,18 +1512,33 @@ async def execute_fork(
     validate_fork_source_rows(compiled, plan.cut, rows)
     enforce_fork_plan_budget(plan, rows)
 
-    effective_cap = resolve_max_active_runs(
-        compiled.max_active_runs,
-        max_active_runs,
-        workflow=compiled.name,
-    )
+    try:
+        effective_cap = resolve_max_active_runs(
+            compiled.max_active_runs,
+            max_active_runs,
+            workflow=compiled.name,
+        )
+    except ValueError as exc:
+        raise _ForkOptionValidationError(str(exc)) from exc
     pre_root_fp = _root_fingerprint(source_root)
     pre_rows_fp = _source_rows_fingerprint(rows)
+    lock_timeout_ms = max(
+        1,
+        int(
+            DEFAULT_MAX_ACTIVE_RUNS_LOCK_TIMEOUT_MS
+            if acquire_timeout is None
+            else acquire_timeout * 1000
+        ),
+    )
 
     async with (
         machinery_checkout(pool, timeout=acquire_timeout, operation="fork create") as conn,
         machinery_transaction(conn, operation="fork create"),
     ):
+        await machinery_statement(
+            conn.execute("SELECT set_config('lock_timeout', $1, true)", str(lock_timeout_ms)),
+            operation="fork lock timeout",
+        )
         locked_rec = await machinery_statement(
             conn.fetchrow(sql.source_root_lock, source_run_id),
             operation="fork source lock",

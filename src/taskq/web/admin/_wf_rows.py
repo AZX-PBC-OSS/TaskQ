@@ -27,6 +27,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from taskq._humantime import split_seconds
+from taskq._io_redact import redact_text
 from taskq._json import loads as _json_loads
 from taskq._text import truncate_with_dropped_count
 from taskq.backend._protocol import ConnLike
@@ -412,7 +413,7 @@ def _decode_fork_provenance(raw: object) -> ForkProvenance | None:
         overridden_steps=_string_tuple(doc.get("overridden_steps")),
         from_steps=_string_tuple(doc.get("from_steps")),
         input_replaced=doc.get("input_replaced") is True,
-        reason=reason_raw if isinstance(reason_raw, str) else None,
+        reason=redact_text(reason_raw) if isinstance(reason_raw, str) else None,
     )
 
 

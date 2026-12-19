@@ -16,12 +16,13 @@ run roots, node jobs, dependency edges, step ledger rows, hold signals, and
 - `FlowRunner.fork_run` and `RunReviewer.fork_run` for creating immutable,
   lineage-linked forked runs.
 
-Read methods return trusted data or presentation views. Writes happen only
-through explicit verbs such as `RunReviewer.fork_run` and
-`FlowRunner.fork_run`, which create a new forked run in one atomic transaction
-and never mutate the source run's rows. The HTTP router and Admin UI only
-expose presentation views, so redaction and display bounds happen before a
-response leaves the process.
+Read methods return trusted data or presentation views. The only writes are
+explicit fork verbs such as `RunReviewer.fork_run` and `FlowRunner.fork_run`,
+the opt-in standalone fork route, and the audited Admin fork action. They
+create a new forked run in one atomic transaction and never mutate the source
+run's rows. Read responses from the HTTP router and Admin UI use presentation
+views, so redaction and display bounds happen before a response leaves the
+process.
 
 ## Recording decisions
 
@@ -609,6 +610,13 @@ Both surfaces are described in
 ## Related guides
 
 - [Workflows](workflows.md): building and operating workflow DAGs.
+- [Running workflows in production](workflows/operations.md): fork replay
+  operations, the admin run explorer and diff page, and row-level audit
+  queries.
+- [Observability](observability.md): the `run.forked` decision event,
+  classified `runs-*` log events, and decision-persistence metrics.
+- [Admin UI](admin-ui.md): the run page views that render fork provenance,
+  child forks, and run diff.
 - [Admin UI configuration and embedding](admin-ui/configuration-and-embedding.md):
   mounting the Admin UI and the runs router together.
 - [Lifecycle events](lifecycle-events.md): the event feed and decision records.

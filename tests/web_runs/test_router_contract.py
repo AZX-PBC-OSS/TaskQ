@@ -772,6 +772,24 @@ async def test_validation_error_preserves_fastapi_422_shape() -> None:
     assert response.headers["cache-control"] == "no-store"
 
 
+async def test_fork_validation_error_does_not_echo_rejected_override_input() -> None:
+    secret = "sk-live-rejected-override-secret"
+    router = _router(allow_forks=True, workflow_app=object())
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={"Idempotency-Key": "valid-key"},
+            json={"overrides": [{"score": secret}]},
+        )
+
+    assert response.status_code == 422
+    assert secret not in response.text
+    detail = response.json()["detail"]
+    assert isinstance(detail, list)
+    assert detail[0]["loc"][-1] == "overrides"
+    assert response.headers["cache-control"] == "no-store"
+
+
 async def test_postgres_outage_returns_503_and_logs_classified_warning() -> None:
     class _OutagePool:
         def acquire(self, *args: object, **kwargs: object) -> Any:

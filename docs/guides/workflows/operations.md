@@ -269,11 +269,14 @@ Setup notes:
 - Mount the admin router with its auth posture configured: `TASKQ_ENVIRONMENT=dev`
   locally, or an `auth_dependency`. The mount refuses an unauthenticated
   configuration.
-- The run page's Resolve, Deliver, and Cancel actions need
-  `TASKQ_ADMIN_ACTIONS_ENABLED=true`. Without it they return 403.
-- The actions return 501 when the admin process has no `WorkflowApp` mounted,
-  because resolving a hold validates and drives the payload through the
-  definitions.
+- The run page's Resolve, Deliver, Cancel, and manual override Fork actions
+  need `TASKQ_ADMIN_ACTIONS_ENABLED=true`. Without it they return 403.
+- The Resolve, Deliver, and manual override Fork actions return 501 when the
+  admin process has no `WorkflowApp` mounted: resolving and delivering validate
+  through the definitions, and the fork validates the JSON override against
+  the compiled step's declared result type. Cancel, abandon, retry, and rerun
+  act on the engine rows without a `WorkflowApp`. The node panel hides the
+  fork control when either prerequisite is missing.
 - An embedded host replaces `/admin` with its configured `base_path`. The
   bundle's links and form actions follow that prefix.
 
@@ -304,12 +307,85 @@ What the page shows:
   error inline and the hold survives.
 - **The audit trail.** Every operator action, including refused ones, is a row
   with the principal, the action, and the reason. Reads are not audited.
+- **Fork provenance and child forks.** A run created by a fork shows a banner
+  naming the source run, links to the source run and its diff, and the
+  overridden/from/input-replaced summary from `metadata.wf_fork`. A source run
+  lists up to 50 child forks with links to each fork and its diff.
+- **Manual override and Fork.** On a succeeded whole step, the node panel
+  offers a manual JSON override and Fork action when actions are enabled and a
+  `WorkflowApp` is mounted. The form posts through the CSRF-protected
+  `POST /admin/api/runs/{run_id}/nodes/{node_key}/fork` route, delegates to
+  `RunReviewer.fork_run`, records an `admin_audit` row for both applied forks
+  and audited refusals, and links to the new run.
+- **The run diff page.** `/admin/workflows/{run_a}/diff/{run_b}` renders the
+  two-axis `RunReviewer.diff_runs` summary and per-step table (up to 200 rows,
+  with the summary covering every compared step), and `?step=<step_key>`
+  (plus `&map_index=<n>` for map children) renders the redacted, walk-budgeted
+  `RunReviewer.diff_step` views and bounded structural operations.
 - **The live stream.** `/admin/api/runs/{id}/stream` sends revisioned full
   snapshots over SSE. `Last-Event-ID` resumes the cursor, so a reconnect never
   loses state. A revoked admin session ends the stream at the next poll. An
   unknown run id is a 404 at subscribe.
 - **Without JavaScript.** The page is the server-rendered snapshot from page
   load, and it says so where the live badge would be.
+
+## Forking a run and comparing runs
+
+A completed run (`succeeded`, `failed`, or `cancelled`) can be forked into a
+new immutable run whose upstream nodes are seeded from the source and whose
+downstream closure runs again. `FlowRunner.fork_run` uses the runner's
+compiled workflow; `RunReviewer.fork_run` resolves the source run's workflow
+through the mounted `WorkflowApp`. The standalone runs router exposes the same
+service when `allow_forks=True` and `workflow_app` is mounted, and the Admin
+run page exposes an audited, CSRF-protected override fork on succeeded steps
+when `TASKQ_ADMIN_ACTIONS_ENABLED=true` and a `WorkflowApp` is mounted.
+
+Operational properties:
+
+- The source run is never modified. Fork creation locks its root row `FOR
+  SHARE`, re-checks terminal status and the validated source fingerprint inside
+  one write transaction, and materializes every seeded, pending, edge, child,
+  and join row atomically.
+- Replay is best-effort: copied and overridden nodes keep their recorded
+  results, and downstream nodes run normally. TaskQ does not sandbox clocks,
+  network calls, or external side effects.
+- Seeded nodes (copied and overridden) are `succeeded` with `attempt = 0`, no
+  `started_at`, zero `wf_step_ledger`, `job_attempts`, and `wf_join_fire` rows,
+  and provenance under `metadata.wf_fork_seed`. Downstream pending rows run
+  with `metadata.wf_bypass_cache = true` by default so a warm
+  `wf_step_cache` entry does not hide a replay; pass `bypass_cache=False` to
+  allow a cache hit.
+- Forking a `map_source` or `route()` source spawns its children and derived
+  join in the same transaction; an empty item list materializes a born-zero
+  join. Direct `<source>.join` overrides seed the join result as a static row
+  and wire its consumers. Per-item `map_index` and `iteration` targets,
+  streaming chains, and `<source>.join` in `from_steps` are refused with typed
+  errors. See [Run review, decisions, and actor lineage](../run-review-and-lineage.md)
+  for the full topology scope and error table.
+- The new root carries `metadata.wf_fork` with the source run id, overridden
+  and `from_steps` lists, input-replacement flag, canonical request hash,
+  principal, and reason. A supplied principal writes one `admin_audit` row
+  (`workflow.fork`); the fork also records a best-effort `run.forked` decision
+  event on the new root.
+- HTTP fork idempotency is principal-scoped: `POST /runs/{run_id}/forks`
+  requires an `Idempotency-Key` header, hashes it with the source run and
+  authenticated principal into the persisted run key, returns `201` with a
+  `Location` header on creation and `200` on an identical retry, and answers
+  `409` Problem Details when the key is reused with a different canonical
+  request. Authorization checks `fork` on the source and `diff` on both runs
+  before reading; denied requests fail closed with `403`.
+- Compare two runs with `RunReviewer.diff_runs`, `RunReviewer.diff_step`,
+  `GET /runs/{run_a}/diff/{run_b}`,
+  `GET /runs/{run_a}/diff/{run_b}/steps/{step_key}`, or
+  `GET /admin/workflows/{run_a}/diff/{run_b}`. The default diff reads step
+  metadata and result hashes without selecting `payload` or `result`; deep
+  step diff always loads redacted, walk-budgeted presentation views.
+
+See [Run review, decisions, and actor lineage](../run-review-and-lineage.md) for
+the Python and HTTP reference, [Web API reference](../../api-reference/web.md)
+for the runs router contract, [Admin UI](../admin-ui.md) for the browser
+surfaces, and [Observability](../observability.md) for the `run.forked`
+decision event and classified `runs-*` log events.
 
 ## Auditing a run from the rows
 
@@ -326,7 +402,7 @@ Then use these tables:
 
 | Table | One row per | Useful columns |
 | --- | --- | --- |
-| `jobs` | The run root (`step_key='__flow__'`), each node, each map child | `step_key`, `deps_pending`, `map_index`, `parent_id`, `code_version`, `metadata` (`flow_id`, `workflow`, `blocking_reason`, `failed_parent`, `wf_cache_hit`), plus the usual status, attempt, lease, and error columns |
+| `jobs` | The run root (`step_key='__flow__'`), each node, each map child | `step_key`, `deps_pending`, `map_index`, `parent_id`, `code_version`, `metadata` (`flow_id`, `workflow`, `blocking_reason`, `failed_parent`, `wf_cache_hit`, `wf_fork`, `wf_fork_seed`, `wf_bypass_cache`), plus the usual status, attempt, lease, and error columns |
 | `wf_edge` | A dependency edge | `child_id`, `parent_id`, `failure_policy`; the join counter's only truth |
 | `wf_join_fire` | A fired join, unique per join node | Proves a join fired at most once |
 | `wf_outbox` | A pending consumer delivery | `delivered` false means the drain still owes rows |
@@ -405,6 +481,12 @@ To remove a bad cached result, evict its address with
 `taskq wf cache evict --address-prefix <prefix> --yes` or delete the row. The
 next run re-executes and refills it.
 
+A forked run's root carries `metadata.wf_fork` with `forked_from_run_id`,
+`overridden_steps`, `from_steps`, `input_replaced`, and `request_hash`. Seeded
+fork nodes carry `metadata.wf_fork_seed` (`mode` is `copied` or `overridden`)
+and no `wf_step_ledger` or `job_attempts` rows; fresh downstream rows carry
+`metadata.wf_bypass_cache = true` when the fork was created with cache bypass.
+
 ## Troubleshooting
 
 Work through these in order.
@@ -423,7 +505,12 @@ Work through these in order.
    re-armed, so re-run instead. A join over a cancelled parent is terminalised
    as `cancelled` with `error_class='CancelledByCancelledParent'`, so it never
    waits forever.
-5. **Is it slow or is its holder dead?** A running row older than a minute
+5. **Is this a fork or replay?** Check the run root's `metadata.wf_fork` for
+   lineage and the run's `run.forked` decision. Seeded fork nodes are
+   `succeeded` with `attempt = 0` and no ledger rows, so zero attempts there
+   is expected rather than a failed claim; downstream nodes marked
+   `metadata.wf_bypass_cache = true` intentionally ignore warm cache entries.
+6. **Is it slow or is its holder dead?** A running row older than a minute
    prints its age and lease state. `taskq job show <job_id>` shows
    `locked_by_worker`, `last_heartbeat_at`, and `lock_expires_at`. A fresh
    lease means work in progress. A lapsed lease means a dead holder; the
@@ -431,7 +518,7 @@ Work through these in order.
    leader is running. If the whole fleet died, start a worker first. Confirm
    the death with `taskq job events <job_id>`, which carries a `state_change`
    row with `reason: lock_expired` and the dead worker's id.
-6. **Still stuck?** Open the admin run page. It renders the same derivation,
+7. **Still stuck?** Open the admin run page. It renders the same derivation,
    the attempt ledger, and the audit trail. If the CLI and the page disagree,
    the rows are right.
 

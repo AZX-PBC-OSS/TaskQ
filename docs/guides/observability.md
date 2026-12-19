@@ -341,6 +341,25 @@ Every line carries the job and worker context when it applies (`job_id`,
 `actor`, `queue`, `worker_id`, `trace_id`). The `state_change` event carries
 `from_state` and `to_state`.
 
+### Decision events
+
+Workflow steps and actors record durable decision rows in `job_events`
+(`kind='decision'`) rather than log lines. Read them through the event feed,
+`RunReviewer.list_decisions`/`get_trace`, or the run and job pages. The engine
+also records best-effort post-commit transition decisions: `route.selected`,
+`route.rejected`, `exit.selected`, `step.skipped`, `loop.completed`,
+`cache.hit`, and `run.forked`.
+
+`run.forked` lands on the new forked run's root row with `outcome='forked'` and
+data naming `source_run_id`, `overridden_steps`, `from_steps`, `seeded_steps`,
+`pending_steps`, and `input_replaced`. The fork is already durable when this
+write runs; a persistence failure logs the classified warning
+`decision-persist-failed`, increments `taskq_decision_persist_failures_total`,
+and leaves the root's `metadata.wf_fork` (and the `admin_audit` row when a
+principal was supplied) as the authoritative record. The full decision-event
+contract is summarized in the
+[Run review, decisions, and actor lineage guide](run-review-and-lineage.md).
+
 ### Events worth alerting on
 
 | Event | Level | Meaning |
@@ -365,14 +384,14 @@ Every line carries the job and worker context when it applies (`job_id`,
 | `workflow-cancel-terminal-failed` | warning | the engine could not finish a cancelled node |
 | `ratelimit-rollback-failure` | error | a limiter handle could not be released |
 | `ratelimit-cancel-inflight-error` | warning | a cancelled acquire ended with a store error |
-| `decision-persist-failed` | warning | best-effort decision persistence failed; bumped alongside `taskq_decision_persist_failures_total` |
+| `decision-persist-failed` | warning | best-effort decision persistence failed, including engine events such as `run.forked`; bumped alongside `taskq_decision_persist_failures_total` |
 | `decision-attempt-limit-exceeded` | warning | an actor or step attempt hit the 64-decision per-attempt cap (logged once per attempt) |
 | `decision-dropped-no-sink` | debug | `record_decision` ran on a context with no decision sink wired (logged once per attempt) |
-| `runs-router-no-auth` | warning | `taskq.web.runs.create_router` was mounted without `auth_dependency` |
-| `runs-authorization-timeout` | warning | a runs-router authorization hook exceeded its 5s request deadline (answered 503) |
-| `runs-authorization-failed` | error | a runs-router authorization hook raised an unexpected exception (answered 500) |
-| `runs-postgres-unavailable` | warning | a runs-router read hit a PostgreSQL outage, statement timeout, closed client, or unavailable pool (answered 503); carries `reason` (`database_outage`, `client_closed`, or `pool_unavailable`) |
-| `runs-request-failed` | error | a runs-router handler hit an unexpected exception (answered 500) |
+| `runs-router-no-auth` | warning | `taskq.web.runs.create_router` was mounted without `auth_dependency`; covers review, fork, diff, and job lineage routes |
+| `runs-authorization-timeout` | warning | a runs-router authorization hook on a run, fork, diff, or job lineage request exceeded its 5s request deadline (answered 503) |
+| `runs-authorization-failed` | error | a runs-router authorization hook on a run, fork, diff, or job lineage request raised an unexpected exception (answered 500) |
+| `runs-postgres-unavailable` | warning | a runs-router request, including fork creation and diff reads, hit a PostgreSQL outage, statement timeout, closed client, or unavailable pool (answered 503); carries `reason` (`database_outage`, `client_closed`, or `pool_unavailable`) |
+| `runs-request-failed` | error | a runs-router handler, including fork creation and diff routes, hit an unexpected exception (answered 500) |
 
 A failed `ErrorReporter` logs a warning and increments
 `taskq_error_reporter_failures_total`.
@@ -446,3 +465,7 @@ structured logs remain the baseline signal.
 - [Operations](ops.md): the metrics to watch day to day.
 - [Deployment](deployment.md): scrape and exporter setup in containers.
 - [Insights](insights.md): SQL answers when metrics are not enough.
+- [Run review, decisions, and actor lineage](run-review-and-lineage.md):
+  decision records, fork provenance, and the runs router.
+- [Running workflows in production](workflows/operations.md): fork replay
+  operations, the admin run explorer, and row-level audit queries.

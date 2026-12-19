@@ -529,6 +529,80 @@ async def test_http_fork_maps_typed_engine_errors(
     assert roots_after == roots_before
 
 
+async def test_http_fork_rejects_cap_above_the_declared_limit_as_a_client_error(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    app = WorkflowApp()
+    name = f"wf_http_fork_capped_{_suffix()}"
+
+    @app.workflow(name, max_active_runs=1)
+    def _flow() -> Promise[ForkStage]:
+        entry = step(_entry, key="entry")
+        middle = step(_middle, entry, key="middle")
+        return build(step(_tail, middle, key="tail"))
+
+    source_id = await _run_terminal(
+        app, name, runs_pool, schema, flow_input={"doc_id": "doc-1", "factor": 2}
+    )
+    router = _fork_router(runs_pool, schema, app)
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{source_id}/forks",
+            headers={"Idempotency-Key": "cap-above-declared", "x-test-principal": "alice"},
+            json={"overrides": {"middle": {"n": 4, "note": "ok"}}, "max_active_runs": 2},
+        )
+
+    assert response.status_code == 422, response.text
+    assert "only tighten" in response.json()["detail"]
+    assert response.headers["cache-control"] == "no-store"
+
+
+async def test_http_fork_workflow_builder_value_error_is_not_a_client_refusal(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    app, name = _fork_app()
+    source_id = await _run_terminal(
+        app, name, runs_pool, schema, flow_input={"doc_id": "doc-1", "factor": 2}
+    )
+
+    class BrokenWorkflowApp:
+        def has(self, workflow_name: str) -> bool:
+            return workflow_name == name
+
+        def get(self, workflow_name: str) -> Any:
+            raise ValueError(f"workflow compilation failed for tenant-acme: {workflow_name}")
+
+    router = create_router(
+        runs_pool,
+        schema=schema,
+        workflow_app=BrokenWorkflowApp(),  # type: ignore[arg-type]  # Why: duck-typed app verifies host builder failures cross the server-error boundary.
+        allow_forks=True,
+        auth_dependency=_principal_auth(),
+    )
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{source_id}/forks",
+            headers={"Idempotency-Key": "builder-failure", "x-test-principal": "alice"},
+            json={"overrides": {"middle": {"n": 4, "note": "ok"}}},
+        )
+
+    assert response.status_code == 500, response.text
+    assert response.json() == {"detail": "internal server error"}
+    assert "tenant-acme" not in response.text
+    refusal_count = await clean_pg_conn.fetchval(
+        f'SELECT count(*)::int FROM "{schema}".admin_audit '
+        "WHERE action = 'workflow.fork' AND target_id = $1",
+        str(source_id),
+    )
+    assert refusal_count == 0
+
+
 async def test_http_fork_maps_plan_budget_error(
     clean_pg_conn: asyncpg.Connection,
     runs_pool: asyncpg.Pool,

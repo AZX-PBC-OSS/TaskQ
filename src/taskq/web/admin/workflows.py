@@ -32,6 +32,7 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from jinja2 import Environment
 
+from taskq._io_redact import redact_text
 from taskq._json import dumps_str as _json_dumps_str
 from taskq._json import loads as _json_loads
 from taskq._query import InvalidQueryError
@@ -427,7 +428,7 @@ def register(router: AdminRouter) -> None:
                 "overridden_steps": list(link.overridden_steps),
                 "from_steps": list(link.from_steps),
                 "input_replaced": link.input_replaced,
-                "reason": link.reason,
+                "reason": None if link.reason is None else redact_text(link.reason),
             }
             for link in forks_page.items
         ]
@@ -545,6 +546,7 @@ def register(router: AdminRouter) -> None:
                     # detail's jsonb (asyncpg hands it as str without a
                     # codec) parses here so the template can render what
                     # was refused, not just that a row exists.
+                    "reason": (redact_text(e["reason"]) if isinstance(e["reason"], str) else None),
                     "detail": (
                         _json_loads(e["detail"]) if isinstance(e["detail"], str) else e["detail"]
                     ),
