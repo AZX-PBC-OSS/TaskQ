@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.5.2...v0.6.0) (2026-12-19)
+
+
+### Features
+
+* **enqueue,web:** add language-neutral HTTP enqueue router and versioned SQL contract ([#1110](https://github.com/AZX-PBC-OSS/TaskQ/issues/1110)) ([aaad350](https://github.com/AZX-PBC-OSS/TaskQ/commit/aaad35036ffdb5d9dcc5ee4c954ef27d8e8a5967))
+* **worker:** allow opting into autonomous sub-enqueues without fallback warnings ([4b1fce8](https://github.com/AZX-PBC-OSS/TaskQ/commit/4b1fce89f3fe7ed0757264d32a4289d4251efe33))
+* **workflows,web:** add run review, routing and decision visibility, and actor lineage ([#1112](https://github.com/AZX-PBC-OSS/TaskQ/issues/1112)) ([53cb64f](https://github.com/AZX-PBC-OSS/TaskQ/commit/53cb64fcd64b637b978cfb5c9db12e5807b20b9a))
+
+
+### Bug Fixes
+
+* **obs,deps:** adopt tors 0.28 strict header redaction rules and pin ty 1.5.0 ([#1114](https://github.com/AZX-PBC-OSS/TaskQ/issues/1114)) ([f314271](https://github.com/AZX-PBC-OSS/TaskQ/commit/f314271549a18b708bae0f533dc54566f983ec69))
+
 ## [0.5.2](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.5.1...v0.5.2) (2026-12-19)
 
 
