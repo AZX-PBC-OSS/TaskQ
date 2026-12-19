@@ -551,7 +551,7 @@ async function pageScenario() {
             } else if (request.url.endsWith("/fork")) {
                 if (forkCount === 0) {
                     // The lost response: the fork committed, but the client
-                    // never saw it — the submit must retry with the same
+                    // never saw it; the submit must retry with the same
                     // idempotency key.
                     forkCount += 1;
                     return Promise.reject(new Error("the network dropped the response"));

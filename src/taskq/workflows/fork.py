@@ -781,7 +781,7 @@ def _validate_override_values(
                 # Author validators can raise outside Pydantic's ValidationError
                 # wrapper, a type with no Pydantic core schema raises
                 # PydanticSchemaGenerationError, and a model with an
-                # unresolved forward reference raises PydanticUserError —
+                # unresolved forward reference raises PydanticUserError,
                 # both PydanticUserError subclasses (a RuntimeError, not a
                 # TypeError). None of these messages is input-free.
                 raise ForkOverrideValidationError(
@@ -1176,7 +1176,7 @@ def validate_fork_source_rows(
     # Graph-shape drift: every static node of the compiled graph must have a
     # source row (the create path materializes all of them upfront). A static
     # node absent from the snapshot means the workflow definition changed
-    # between the source run and this fork — accepting it would mix UUID
+    # between the source run and this fork; accepting it would mix UUID
     # epochs and reorder gather inputs, so the fork refuses. Only derived
     # <source>.join rows are exempt: a failed or skipped fan-out source
     # legitimately never materialized its join, recoverable by overriding.
@@ -1524,8 +1524,8 @@ def _stamp_fork_seed_metadata(
             if key in source_row.metadata:
                 base.metadata[key] = source_row.metadata[key]
     if mode == "overridden" and node.map_arms is not None and isinstance(override_value, list):
-        # An overridden route source carries its own routing decision — the
-        # same durable marker a fresh route execution stamps — so Admin and
+        # An overridden route source carries its own routing decision (the
+        # same durable marker a fresh route execution stamps) so Admin and
         # fork-to-fork diffs see which arms the override chose.
         base.metadata["wf_route"] = _route_override_metadata(
             node, cast("list[object]", override_value)
@@ -1847,7 +1847,7 @@ async def execute_fork(
     # keeps its full 15 s on generous pools (only write_timeout can tighten
     # it), while the lock budget is derived inside both that ceiling and the
     # command_timeout TaskQ-built pools carry, so a contended row lock fires
-    # PostgreSQL's 55P03 — a typed, retryable refusal — before any
+    # PostgreSQL's 55P03 (a typed, retryable refusal) before any
     # client-side timer can pre-empt it with a nameless TimeoutError. At the
     # shipped defaults: lock_timeout (4 s) < pool command_timeout (5 s) <
     # statement_timeout (15 s) < write_timeout (30 s).
@@ -1873,9 +1873,9 @@ async def execute_fork(
         DEFAULT_MAX_ACTIVE_RUNS_LOCK_TIMEOUT_MS, effective_lock_timeout_ms
     )
 
-    # One duration observation covers the whole lifecycle — preflight reads,
-    # replay adoption, validation/budget refusals, and the write transaction
-    # — so a rejecting fleet is visible on the histogram, never silent.
+    # One duration observation covers the whole lifecycle (preflight reads,
+    # replay adoption, validation/budget refusals, and the write transaction),
+    # so a rejecting fleet is visible on the histogram, never silent.
     try:
         # Pre-write read pass: validate the source state and build the plan
         # without holding a write lock across validation. A committed run
@@ -2010,7 +2010,7 @@ async def execute_fork(
                 ) from exc
 
         # Between the phases: pure-Python validation on the metadata-only
-        # preflight rows — no lock held, no connection checked out.
+        # preflight rows: no lock held, no connection checked out.
         plan = _preserve_copied_exit_skips(compiled, plan, preflight_rows)
         copied_keys = plan.copied_steps
         validate_fork_source_rows(compiled, plan.cut, preflight_rows)

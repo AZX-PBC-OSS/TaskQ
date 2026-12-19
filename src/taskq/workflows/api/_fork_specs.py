@@ -410,7 +410,7 @@ def route_child_rate_limits(
 
     The arm's own names (its static declarations plus its keyed refs
     resolved from the element) win; an arm that declares none inherits the
-    source's — static and keyed-off-the-element alike — unless it carries a
+    source's (static and keyed-off-the-element alike) unless it carries a
     distinct actor, which severs the cohort. Shared by the runner's route
     fork and the fork planner's pre-transaction validation so the fallback
     cannot drift between the two execution paths.

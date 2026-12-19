@@ -71,8 +71,8 @@ decision-persistence metric that cover fork and diff requests.
 authorizes `"diff"` against both run ids before reading diff data and answers
 `403` when either is denied. The step-diff route serves the same redacted
 input/result/capture/upstream views as the step I/O route, so it authorizes
-both `"diff"` and `"read_io"` against both run ids — a legacy default-allow
-hook written as `return action != "read_io"` therefore keeps denying step
+both `"diff"` and `"read_io"` against both run ids, so a legacy default-allow
+hook written as `return action != "read_io"` keeps denying step
 diffs after an upgrade instead of silently exposing them; write explicit
 allow-list authorizers rather than default-allow hooks. The fork mutation
 authorizes `"fork"` on the source run before any write. Principal identity
@@ -95,7 +95,7 @@ principals never collide and the raw header is never stored. When
 `auth_dependency` is configured, a fork mutation whose dependency returns no
 usable principal identity (a raise-only or out-of-band dependency yielding
 `None`, or a blank subject) is refused with `403` and the
-`runs-fork-principal-missing` warning — distinct authenticated callers are
+`runs-fork-principal-missing` warning; distinct authenticated callers are
 never silently collapsed into one anonymous run-key namespace; only an
 explicitly unauthenticated mount (`auth_dependency=None`) uses the anonymous
 subject. The first

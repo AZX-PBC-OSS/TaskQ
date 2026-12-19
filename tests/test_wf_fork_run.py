@@ -723,8 +723,8 @@ def _source_row(
 class _ConcurrentMutationPool(StatementRecordingPool):
     """Real-pool proxy that commits one concurrent source mutation mid-fork.
 
-    The mutation runs on the write transaction's checkout — between the
-    preflight snapshot and the locked re-read — through the caller's own
+    The mutation runs on the write transaction's checkout (between the
+    preflight snapshot and the locked re-read) through the caller's own
     side connection, exactly the concurrent-writer window the fingerprint
     comparison exists to catch.
     """
@@ -1011,7 +1011,7 @@ def test_pep695_recursive_identity_and_forward_aliases_compile_cleanly() -> None
     assert unwrap_type_alias(_ReorderAlias[int, str]) == dict[str, int]
 
     # A CACHED step returning a recursive alias walks the declared return
-    # for the cache-opt-in's exit refusal — the walk that previously looped
+    # for the cache-opt-in's exit refusal, the walk that previously looped
     # forever on the alias's self-reference.
     cached_app = WorkflowApp()
     cached_name = f"wf_fork_cached_recursive_alias_{_suffix()}"
@@ -1116,7 +1116,7 @@ def test_fork_map_source_override_with_unkeyable_item_is_refused_before_the_tran
 
     # The items satisfy the source's declared return type; the keyed refs
     # still cannot resolve a bucket from them, and that refusal must land
-    # in plan_fork — before any connection or write transaction opens.
+    # in plan_fork, before any connection or write transaction opens.
     with pytest.raises(ForkOverrideValidationError) as exc_info:
         plan_fork(
             app.get(name),
@@ -2248,7 +2248,7 @@ async def test_fork_detects_a_truncated_join_whose_receipt_was_lost(
     assert await runner.drive(source.flow_id) == "terminal"
     # Drop the best-effort truncation receipt, as a legacy row (or a lost
     # receipt write) presents: only the result's own marker remains, and
-    # the SQL-side probe — never a Python decode inside the lock — must
+    # the SQL-side probe (never a Python decode inside the lock) must
     # still see it.
     await wf_conn.execute(
         f"UPDATE \"{wf_schema}\".jobs SET metadata = metadata - 'wf_collect_truncated' "
@@ -2895,7 +2895,7 @@ async def test_fork_source_lock_wait_is_bounded(
             await asyncio.gather(fork_task, return_exceptions=True)
 
     # Routine source-row contention is a typed, retryable refusal with its
-    # own reason — never a raw LockNotAvailableError escaping to the web
+    # own reason, never a raw LockNotAvailableError escaping to the web
     # outage handlers, and never a nameless deadline report.
     assert exc_info.value.reason == "lock_timeout"
     assert exc_info.value.phase == "write"
@@ -3262,7 +3262,7 @@ async def test_fork_refuses_when_source_mutates_between_preflight_and_lock(
 
     async def _mutate_source_step() -> None:
         # A concurrent re-execution of the source's base step: new attempt,
-        # new result, new hash receipt — every fingerprint leg changes.
+        # new result, new hash receipt: every fingerprint leg changes.
         await wf_conn.execute(
             f'UPDATE "{wf_schema}".jobs SET attempt = attempt + 1, result = $1, '
             "result_size_bytes = $2, "
@@ -3296,7 +3296,7 @@ async def test_fork_mid_transaction_failure_rolls_back_every_fork_row_and_audit(
     wf_schema: str,
     wf_pool: asyncpg.Pool,
 ) -> None:
-    from taskq.audit import _INSERT_SQL  # pyright: ignore[reportPrivateUsage]  # Why: the fault must land on the exact production audit INSERT — the seam's own statement, not a hand-restated copy.
+    from taskq.audit import _INSERT_SQL  # pyright: ignore[reportPrivateUsage]  # Why: the fault must land on the exact production audit INSERT, the seam's own statement, not a hand-restated copy.
 
     app, name = _static_workflow()
     source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
@@ -3307,9 +3307,9 @@ async def test_fork_mid_transaction_failure_rolls_back_every_fork_row_and_audit(
     )
     audit_before = int(await wf_conn.fetchval(f'SELECT count(*) FROM "{wf_schema}".admin_audit'))
     # The fault fires AFTER the in-transaction audit insert executes, so the
-    # rollback proof covers a committed-looking audit row too — the write
+    # rollback proof covers a committed-looking audit row too (the write
     # order's last statement, where moving the audit post-commit would
-    # otherwise survive invisibly.
+    # otherwise survive invisibly).
     audit_insert_sql = _INSERT_SQL.format(schema=wf_schema)
     fault_pool = StatementFaultPool(
         wf_pool,
@@ -3411,8 +3411,8 @@ async def test_fork_write_deadline_rolls_back_and_records_timeout_telemetry(
     # Two real in-transaction pauses, each (300 ms server-side) under the
     # 500 ms per-statement ceiling, cumulatively past the 0.5 s outer
     # deadline: the deadline cancels the second pause and the whole
-    # transaction rolls back — no row lock involved, so the deadline reason
-    # cannot be pre-empted by a lock_timeout firing first.
+    # transaction rolls back (no row lock involved, so the deadline reason
+    # cannot be pre-empted by a lock_timeout firing first).
     pause_pool = InTransactionPausePool(
         wf_pool,
         pauses={
@@ -3465,7 +3465,7 @@ async def test_fork_statement_timeout_rolls_back_with_typed_refusal(
     # One real in-transaction pg_sleep of 1.5 s with the statement ceiling
     # tightened to 400 ms (the deadline stays at 2 s, so the outer deadline
     # cannot race it): PostgreSQL itself cancels the sleep server-side
-    # (57014) — the statement-timeout reason is reached on real GUCs, not
+    # (57014): the statement-timeout reason is reached on real GUCs, not
     # an injected exception.
     monkeypatch.setattr(fork_module, "FORK_STATEMENT_TIMEOUT_MS", 400)
     pause_pool = InTransactionPausePool(wf_pool, pauses={sql.source_root_lock: 1.5})
@@ -3572,7 +3572,7 @@ async def test_fork_pool_command_timeout_reports_measured_statement_wait(
     # A pool whose client command_timeout (0.3 s) is tighter than both the
     # server-side ceilings (statement 5 s under the 5 s deadline, lock 4 s):
     # the client timer fires first, and the refusal must report the measured
-    # wait — the statement_timeout reason with a real elapsed figure — never
+    # wait (the statement_timeout reason with a real elapsed figure), never
     # a false 5 s write-deadline report.
     bounded_pool = await asyncpg.create_pool(
         module_pg_schema.pg_dsn,
@@ -3613,8 +3613,8 @@ async def test_fork_pre_write_read_is_bounded_on_a_plain_pool(
     source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
     sql = fork_sql(wf_schema)
     # A slow PRE-WRITE read on a plain pool (no command_timeout of its own):
-    # the preflight's own transaction-local statement ceiling — 200 ms here,
-    # well under the 0.8 s deadline — cancels the sleep server-side, so the
+    # the preflight's own transaction-local statement ceiling (200 ms here,
+    # well under the 0.8 s deadline) cancels the sleep server-side, so the
     # pre-write phase can never stall indefinitely before the write opens.
     monkeypatch.setattr(fork_module, "FORK_STATEMENT_TIMEOUT_MS", 200)
     pause_pool = InTransactionPausePool(wf_pool, pauses={sql.source_root: 1.5})
@@ -3732,7 +3732,7 @@ async def test_fork_pre_write_refusal_records_duration_telemetry(
     reader = setup_meter(monkeypatch)
     runner = FlowRunner(app.get(name), wf_pool, wf_schema)
 
-    # A source that does not exist is refused in the pre-write read pass —
+    # A source that does not exist is refused in the pre-write read pass:
     # the old lifecycle started recording only after that pass, so a
     # rejecting fleet was invisible on the duration histogram.
     with pytest.raises(ForkSourceNotFoundError):

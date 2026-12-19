@@ -130,8 +130,8 @@ def validate_idempotency_key(raw: str | None, *, what: str) -> str:
 
     *what* names the request slot the key arrived in (for example
     ``"Idempotency-Key header"`` or ``"idempotency_key form field"``); the
-    accepted shape — 1 to 128 visible ASCII characters, no control
-    characters — is the one rule both fork surfaces share.
+    accepted shape (1 to 128 visible ASCII characters, no control
+    characters) is the one rule both fork surfaces share.
     """
     if raw is None:
         raise HTTPException(status_code=400, detail=f"{what} is required")

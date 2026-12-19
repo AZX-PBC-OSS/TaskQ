@@ -1647,8 +1647,8 @@ async def test_admin_fork_answers_audited_504_when_the_write_times_out(
     sql = fork_sql(schema)
     # Two real in-transaction pauses, each (300 ms server-side) under the
     # 500 ms per-statement ceiling, cumulatively past the 0.5 s outer
-    # deadline — no row lock, so the deadline refusal cannot be pre-empted
-    # by the lock timeout a competing FOR UPDATE would now fire first.
+    # deadline (no row lock, so the deadline refusal cannot be pre-empted
+    # by the lock timeout a competing FOR UPDATE would now fire first).
     pause_pool = InTransactionPausePool(
         module_pg_pool,
         pauses={

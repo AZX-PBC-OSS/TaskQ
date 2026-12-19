@@ -1342,7 +1342,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
 
         # The shared base row below encodes the author's payloads and
         # resolves their keyed rate-limit and reservation names through the
-        # declared models — the same source of truth the fork engine's
+        # declared models, the same source of truth the fork engine's
         # seeded and pending inserts consume; only this path's own metadata
         # stamps and the two inserts are the machinery's.
 

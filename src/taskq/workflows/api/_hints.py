@@ -163,7 +163,7 @@ def body_hints(body: Callable[..., object], *, include_extras: bool = False) -> 
     Memoized per body; the returned dict is the CALLER's copy, so mutating
     it cannot corrupt the resolution every later rule and codec reads.
 
-    ``include_extras=True`` is the LOSSLESS projection — ``Annotated``
+    ``include_extras=True`` is the LOSSLESS projection: ``Annotated``
     shells (Field constraints, discriminators) survive for consumers that
     hand the annotation to a ``TypeAdapter``. The default metadata-free
     view is for structural inspection; :func:`unwrap_type_alias` extends

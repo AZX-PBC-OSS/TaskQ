@@ -533,8 +533,8 @@ _ANOMALY_EVENTS: frozenset[str] = frozenset(
         # A workflow author's redact hook raised while a failure was being
         # persisted; the write fails closed to a placeholder instead.
         "workflow-redact-hook-failed",
-        # A fork phase exceeded a bound — its statement timeout, its lock
-        # wait, or its outer deadline — and was refused (preflight) or
+        # A fork phase exceeded a bound (its statement timeout, its lock
+        # wait, or its outer deadline) and was refused (preflight) or
         # rolled back (write); the typed refusal, counter, and this
         # warning are the failure path's whole record.
         "workflow-fork-timeout",

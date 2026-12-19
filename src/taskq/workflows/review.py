@@ -1106,7 +1106,7 @@ class RunReviewer:
             # Legacy rows can hold a real result while result_size_bytes is
             # NULL; resolve the exact sizes for exactly the pairs a value
             # comparison could charge before the budget is planned. The
-            # default run diff stays zero-detoast — this targeted query
+            # default run diff stays zero-detoast; this targeted query
             # computes the sizes inside PostgreSQL and transfers only the
             # numbers, using the same effective-size fragment the fork
             # preflight charges.

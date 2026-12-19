@@ -163,8 +163,8 @@ def _redact_json_doc_tracked(
     """:func:`redact_json_doc`'s walk, also reporting whether masking changed anything.
 
     The flag is true when any string value or string object key was modified
-    (including a collision ordinal). Container normalization alone — a tuple
-    becoming the list its JSON encoding produces — is not redaction and does
+    (including a collision ordinal). Container normalization alone (a tuple
+    becoming the list its JSON encoding produces) is not redaction and does
     not set it, so a presentation surface can refuse to pre-fill a value as
     if it were the operator's own text exactly when the served text is masked.
     """

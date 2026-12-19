@@ -714,7 +714,7 @@ async def test_http_fork_source_lock_timeout_is_retryable(
             )
 
     # Routine source-row lock contention is the engine's typed, retryable
-    # lock refusal served as 504 Problem Details — never a 503 outage.
+    # lock refusal served as 504 Problem Details, never a 503 outage.
     assert response.status_code == 504, response.text
     assert response.headers["content-type"].startswith("application/problem+json")
     assert response.headers["retry-after"] == "2"
@@ -1012,7 +1012,7 @@ async def test_fork_post_reads_body_only_after_gates_and_bounds_it(
 
     Authentication and the fork gate pass first; the body is then refused
     with 415 for a non-JSON Content-Type, 413 past the configured byte
-    limit, and a sanitized 422 for malformed JSON — none of which echo the
+    limit, and a sanitized 422 for malformed JSON, none of which echo the
     rejected input or reach the database.
     """
     _ = clean_pg_conn

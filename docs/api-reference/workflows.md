@@ -829,9 +829,9 @@ a single PostgreSQL transaction and return `ForkRunResult`:
 `FlowRunner.fork_run` uses the runner's compiled workflow;
 `RunReviewer.fork_run` resolves the source root's declared workflow through
 its `workflow_app` and raises `ForkWorkflowMismatchError` when it cannot.
-Forking requires a terminal source (`succeeded`, `failed`, or `cancelled`) —
-the engine deliberately accepts failed runs, so a failed run is recoverable
-by overriding the failed step with a corrected value or re-running from it —
+Forking requires a terminal source (`succeeded`, `failed`, or `cancelled`;
+the engine deliberately accepts failed runs so a failed run is recoverable
+by overriding the failed step with a corrected value or re-running from it)
 and at least one of `overrides`, `from_steps`, or an explicit `input` (with `UNSET`
 as the omission sentinel). `key` and `run_key` are aliases; a disagreement
 raises `ValueError`. Reusing a run key with the same canonical request hash
@@ -871,7 +871,7 @@ predicates, whole-node `loop` overrides, `map_source` and typed `route()`
 source overrides (including empty-list born-zero joins and arm-typed
 children), direct `<source>.join` overrides, `Exit` recovery, and `input=`
 replacement are supported. Override values are validated against the step's
-declared result type — PEP 695 type aliases resolve to their underlying
+declared result type: PEP 695 type aliases resolve to their underlying
 type while `Annotated` validation metadata (Field constraints, union
 discriminators) survives the resolution, so a constrained or discriminated
 declaration refuses values its own type rejects. Route override elements are
@@ -932,9 +932,9 @@ filter with `workflow` as one metadata containment filter served by
   `"seeded_identical"` even for a legacy source, but differing comparable
   hashes still report `"different"` when a source was replayed after forking;
   other legacy pre-hash rows
-  remain `"unknown"` — a legacy row with no stored `result_size_bytes` still
+  remain `"unknown"` (a legacy row with no stored `result_size_bytes` still
   holds a comparable result, while `"unavailable"` marks a side with no
-  persisted result at all — and matching `result_size_bytes` alone never
+  persisted result at all), and matching `result_size_bytes` alone never
   establishes equality. Supplying up to 16 `value_targets` resolves
   `"unknown"` targets through one batched in-PostgreSQL `a.result = b.result`
   comparison within `max_value_bytes`; legacy rows without a stored size get
@@ -971,7 +971,7 @@ the statement ceiling and TaskQ's shipped UI/CLI pool bound. At those
 defaults, 4 s lock wait < 5 s pool bound < 15 s statement
 ceiling < 30 s deadline. A custom pool with a tighter `command_timeout`
 can pre-empt the lock wait and report `statement_timeout` instead. Exceeding
-any bound raises `ForkTimeoutError` — a
+any bound raises `ForkTimeoutError`, a
 plain `WorkflowForkError` subclass carrying `source_run_id`, `reason`
 (`"statement_timeout"`, `"lock_timeout"`, or `"deadline"`), `phase`
 (`"preflight"` refused before any write; `"write"` rolled the transaction
@@ -984,8 +984,8 @@ a tighter pool `command_timeout` firing first reports
 `reason="statement_timeout"` with the measured wait. The
 `workflow-fork-timeout` warning, the `taskq.workflow.fork.timeouts` counter,
 and the `taskq.workflow.fork.duration_seconds` histogram (recorded from one
-`finally` around the whole lifecycle — pre-write reads, adoptions,
-validation refusals, and the write — under `outcome`) make the failure and
+`finally` around the whole lifecycle, covering pre-write reads, adoptions,
+validation refusals, and the write, under `outcome`) make the failure and
 replay paths visible.
 
 The public lineage and diff types exported from `taskq.workflows` (and never

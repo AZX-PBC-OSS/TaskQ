@@ -59,7 +59,7 @@ LIMIT $4
 # The bounded two-run step read: each side's CTE resolves only
 # (id, step_key, map_index) per compared address, the FULL OUTER JOIN pairs
 # them, ``count(*) OVER ()`` carries the exact total past the LIMIT, and only
-# the outer query joins ``jobs`` for the <= max_steps selected pairs — so
+# the outer query joins ``jobs`` for the <= max_steps selected pairs, so
 # rows beyond the cap never touch metadata or TOAST, and error text crosses
 # the wire only as an md5 receipt (never a multi-megabyte raw string).
 _RUN_STEPS_TEMPLATE: Final[str] = """\
@@ -134,7 +134,7 @@ ORDER BY p.step_key ASC, p.map_index ASC NULLS FIRST
 
 # Child-scoped parent-set aggregation: one row (an md5 receipt of the
 # ordered parent addresses) per selected step, served by the
-# (child_id, parent_id) primary key — a 32,768-parent join costs one hash
+# (child_id, parent_id) primary key; a 32,768-parent join costs one hash
 # row on the wire instead of 32,768 edge rows.
 _RUN_EDGES_TEMPLATE: Final[str] = """\
 SELECT e.child_id,

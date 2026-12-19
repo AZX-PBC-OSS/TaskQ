@@ -513,7 +513,7 @@ async def test_step_diff_omits_upstream_parents_over_a_low_total_byte_budget(
         app, pipeline_name, runs_pool, schema, flow_input={"doc_id": "doc-a", "factor": 2}
     )
     # No route knob exists for the aggregate upstream budget, so the low
-    # budget is targeted at the route's own module constant — the exact
+    # budget is targeted at the route's own module constant, the exact
     # value production forwards to RunReviewer.diff_step.
     from taskq.web import runs as runs_module
 

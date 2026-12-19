@@ -33,9 +33,9 @@ _SOURCE_ROOT_LOCK_TEMPLATE: Final[str] = _SOURCE_ROOT_TEMPLATE + "FOR SHARE\n"
 # The preflight reads metadata and size columns only, so the row/byte plan
 # budget is enforced before any result is detoasted or transferred. Modern
 # rows (result_size_bytes IS NOT NULL) never touch j.result; legacy NULL-size
-# rows fall back to octet_length(j.result::text) — the exact uncompressed
+# rows fall back to octet_length(j.result::text) (the exact uncompressed
 # byte length, deliberately not pg_column_size, whose compressed TOAST
-# accounting would under-report and defeat the byte budget — but ONLY for
+# accounting would under-report and defeat the byte budget), but ONLY for
 # rows the fork will actually copy (the $2 copied keys, plus exit-skip rows
 # whose skip source is already copied and which _preserve_copied_exit_skips
 # can therefore promote after the preflight), so a pending or overridden

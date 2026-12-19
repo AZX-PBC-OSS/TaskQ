@@ -250,7 +250,7 @@ def _loop_done_types(
     ``Annotated`` validation metadata (Field constraints, discriminators)
     rides on the payloads extracted beneath it, so a constrained payload
     stays constrained for whole-node override validation. A recursive alias
-    reference contributes nothing on revisit — the walk terminates instead
+    reference contributes nothing on revisit, so the walk terminates instead
     of overflowing the recursion stack.
     """
     from types import UnionType

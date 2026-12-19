@@ -223,7 +223,7 @@ def encode_result(value: object) -> dict[str, object] | None:
 #: adds the ``exit`` marker beside its payload (``{"value": … , "exit": true}``);
 #: the ``_bounded_collect``'s truncated envelope adds the two honest
 #: markers (the ``__truncated__`` count + the ``detail_home`` pointer).
-#: A body's bare dict return never collides with any of those shapes —
+#: A body's bare dict return never collides with any of those shapes:
 #: ``encode_result`` wraps it, so the decode sees the body's dict inside
 #: the envelope's ``value``, never at the envelope's own key set.
 _RESULT_ENVELOPE_KEYS: frozenset[str] = frozenset({"value", "exit", "__truncated__", "detail_home"})

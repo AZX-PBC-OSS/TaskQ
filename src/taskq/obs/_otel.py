@@ -855,7 +855,7 @@ _workflow_fork_duration = _module_histogram(
     "taskq.workflow.fork.duration_seconds",
     attr="_workflow_fork_duration",
     description=(
-        "Duration of the entire fork lifecycle on every exit path — pre-write "
+        "Duration of the entire fork lifecycle on every exit path: pre-write "
         "reads, lock-free idempotent adoptions, validation/budget refusals, "
         "and the write transaction. outcome=created is a fresh fork; "
         "outcome=replayed is an idempotent adoption; outcome=timeout is a "
@@ -890,8 +890,8 @@ def record_workflow_fork_duration(elapsed_s: float, *, outcome: str) -> None:
 
     Unconditional (not gated by ``_otel_enabled``): the single ``finally``
     around the whole :func:`~taskq.workflows.fork.execute_fork` lifecycle
-    records on every exit — created, replayed, timeout, and the refusals a
-    rejecting fleet produces — so failure paths stay visible.
+    records on every exit (created, replayed, timeout, and the refusals a
+    rejecting fleet produces) so failure paths stay visible.
     ``outcome`` is the closed set
     ``created``/``replayed``/``timeout``/``error``.
     """

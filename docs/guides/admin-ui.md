@@ -350,7 +350,7 @@ rolls back (a write-phase timeout) or refuses before any write (a pre-write
 timeout) and answers an audited `504` with `Retry-After: 2`, naming which
 bound fired; source-row lock contention keeps its own lock-busy refusal
 wording. The panel's affordance appears only on succeeded whole steps of
-terminal runs — a presentation choice of the Admin UI itself. The fork
+terminal runs, a presentation choice of the Admin UI itself. The fork
 engine's gate is wider: `fork_run` and `POST /runs/{run_id}/forks` accept
 any terminal run (`succeeded`, `failed`, or `cancelled`) and support
 recovering a failed run by overriding the failed step or re-running from it,

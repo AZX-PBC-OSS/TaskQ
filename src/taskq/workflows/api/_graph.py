@@ -210,7 +210,7 @@ def _keyed_key_fn_arg(
         try:
             if isinstance(payload, BaseModel):
                 return ref.payload_type.model_validate(payload.model_dump(by_alias=True))
-            return ref.payload_type.model_validate(  # type: ignore[invalid-argument-type]  # Why: the raw-dict/raw-JSON arm — model_validate rejects non-dict shapes itself, the same boundary the registry's conversion runs.
+            return ref.payload_type.model_validate(  # type: ignore[invalid-argument-type]  # Why: the raw-dict/raw-JSON arm; model_validate rejects non-dict shapes itself, the same boundary the registry's conversion runs.
                 payload, by_name=True, by_alias=True
             )
         except ValidationError as exc:
@@ -1122,7 +1122,7 @@ def alias_visit_key(annotation: object) -> tuple[object, ...] | None:
     A bare alias keys on the alias object. A parameterized alias keys on
     the underlying :class:`TypeAliasType` plus its arguments, so two fresh
     ``Alias[int]`` instances (each subscript mints one) are the same node
-    while ``Alias[int]`` and ``Alias[str]`` stay distinct — the identity a
+    while ``Alias[int]`` and ``Alias[str]`` stay distinct, which is the identity a
     recursive walk needs to cut polymorphic cycles such as
     ``type Rec[T] = T | list[Rec[T]]``.
     """
@@ -1196,7 +1196,7 @@ def _specialize_type_alias(value: object, mapping: Mapping[object, object]) -> o
     try:
         # Generic aliases expose no common subscript protocol across
         # typing/builtins forms; the cast is this walk's contained dynamic
-        # boundary — its result leaves as the annotated object.
+        # boundary; its result leaves as the annotated object.
         return cast("Any", value)[substituted]
     except TypeError:
         # The value declares parameters but rejects the substituted set
@@ -1218,8 +1218,8 @@ def _walk_type_aliases(
 
     A parameterized alias specializes its value's own type parameters
     (``Alias[int]`` becomes the value with ``T := int``). Ancestor keys
-    bound the walk — passed by the recursive type inspectors so a
-    recursive alias cannot loop — and the depth cap bounds any walk a key
+    bound the walk (passed by the recursive type inspectors so a
+    recursive alias cannot loop), and the depth cap bounds any walk a key
     cannot see. Returns ``(resolved, updated_ancestors)``; an alias whose
     value or nested quoted forward reference cannot evaluate (such as a
     ``TYPE_CHECKING``-only name) degrades to ``object``.
@@ -1275,7 +1275,7 @@ def unwrap_type_alias(
     ``typing.get_origin`` and ``typing.get_args`` cannot see through a PEP
     695 alias, so every recursive type inspection resolves aliases first,
     and an ``Annotated`` shell unwraps to the wrapped annotation so origin
-    checks see the structural type. This is the INSPECTION primitive — the
+    checks see the structural type. This is the INSPECTION primitive, the
     metadata-free view. The annotation handed to a ``TypeAdapter`` must come
     from :func:`resolve_type_alias` instead, or the declaration's validation
     metadata is lost.
@@ -1317,7 +1317,7 @@ def _unwrap_exit_annotation(
     override of that step validates against ``T``. Unions of data and
     ``Exit[data]`` collapse to the data union. ``Annotated`` validation
     metadata (Field constraints, discriminators) survives every shell this
-    walk unwraps — the type handed to override validation must enforce what
+    walk unwraps, so the type handed to override validation enforces what
     the declaration declared. A recursive alias reference is kept as the
     reference itself (Pydantic validates recursive aliases), never looped.
     """

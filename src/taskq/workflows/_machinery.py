@@ -131,7 +131,7 @@ async def machinery_transaction(
     block's original exception is passed into ``__aexit__`` through the
     statement marker: an author ``TimeoutError`` still propagates unchanged,
     while an expiry committing or rolling back the machinery's own transaction
-    is reclaimed. ``readonly=True`` opens the transaction ``READ ONLY`` — the
+    is reclaimed. ``readonly=True`` opens the transaction ``READ ONLY``, the
     mode a pure read pass uses so its own server-side ceilings and snapshots
     are transaction-scoped.
     """

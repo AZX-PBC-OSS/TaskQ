@@ -179,8 +179,8 @@ class DiffRow:
     code_version: str | None = None
     result_size_bytes: int | None = None
     #: Whether the row's result value exists. Legacy rows can hold a real
-    #: result while ``result_size_bytes`` is NULL, so presence — not the
-    #: size column — decides the value is comparable.
+    #: result while ``result_size_bytes`` is NULL, so presence (not the
+    #: size column) decides the value is comparable.
     result_present: bool = True
     wf_result_hash: dict[str, object] | None = None
     wf_fork_seed: dict[str, object] | None = None
@@ -284,7 +284,7 @@ def classify_step_pair(
     differences are never masked by seed provenance: a real status, error,
     route, code, or structural-metadata difference outranks any
     ``unchanged_seeded`` reading, and ``unchanged_seeded`` itself requires
-    linked copy provenance. ``"overridden"`` preserves two distinct links —
+    linked copy provenance. ``"overridden"`` preserves two distinct links:
     a direct override of the other side's source row (including recovering
     a failed source step), and a sibling-fork override where one side
     overrode a step the other copied, with no structural difference.
@@ -401,7 +401,7 @@ def plan_value_comparisons(
 
     ``resolved_sizes`` carries the exact sizes the caller resolved for
     legacy rows (a real result whose ``result_size_bytes`` is NULL). A side
-    whose exact size cannot be established is never compared — an unknown
+    whose exact size cannot be established is never compared; an unknown
     size is not a free size, so the target stays ``"unknown"`` rather than
     riding the budget at zero cost. Targets whose combined bytes exceed the
     remaining budget are marked ``"too_large"``; every eligible target is

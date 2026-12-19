@@ -996,7 +996,7 @@ class StatementFaultPool(StatementRecordingPool):
     again, so a caller's transaction observes a connection failure mid-pass and
     the retry through the same pool sees the real database. By default the
     fault raises BEFORE the statement runs; ``fault_after=True`` lets the real
-    statement execute first and drops the connection right after it — the
+    statement execute first and drops the connection right after it, the
     shape that proves an in-transaction write (an audit row) still rolls back
     with everything else when the commit path dies. ``observed`` names the
     statements forwarded, the evidence of where the fault landed.
@@ -1020,7 +1020,7 @@ class _InTransactionPauseConn:
 
     Every statement is forwarded to the real connection; a chosen one first
     observes the transaction-local GUCs the fork armed, then runs one real
-    server-side ``pg_sleep`` — so the bound under test fires exactly where
+    server-side ``pg_sleep``, so the bound under test fires exactly where
     production fires it: PostgreSQL's own ``statement_timeout`` /
     ``lock_timeout`` GUCs, or the pool's client ``command_timeout``.
     """

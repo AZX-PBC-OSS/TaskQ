@@ -623,8 +623,8 @@ def _flatten_body_error_detail(exc: HTTPException) -> HTTPException:
 
     ``_body.py`` raises dict details (``{"error": code, "detail": message}``)
     so each surface can re-emit in its own established envelope; the runs
-    router's envelope is a plain string ``detail``. Anything else — a host
-    dependency's ``HTTPException``, with any detail shape — passes through
+    router's envelope is a plain string ``detail``. Anything else (a host
+    dependency's ``HTTPException``, with any detail shape) passes through
     unchanged, as the route-contract documentation promises.
     """
     detail: object = exc.detail
@@ -654,7 +654,7 @@ def extract_fork_principal_identity(principal: Any) -> str | None:
     Mirrors :func:`taskq.audit.principal_subject`'s accepted shapes: an
     object with a ``str`` ``.subject`` attribute uses it (a blank typed
     subject never falls through to ``str(principal)``), a bare ``str`` is
-    itself, and any other non-``None`` object uses its ``str()`` — each only
+    itself, and any other non-``None`` object uses its ``str()``, each only
     when non-blank after stripping. ``None`` when the principal carries no
     usable identity, which the fork route answers with a fail-closed 403
     rather than silently collapsing every authenticated caller into the
@@ -1288,7 +1288,7 @@ def create_router(
         step-diff route ``GET /runs/{run_a}/diff/{run_b}/steps/{step_key}``
         authorizes both ``"diff"`` and ``"read_io"`` on both runs (it serves
         the same redacted input/result/capture/upstream views as the step
-        I/O route), answering 403 when either is denied — so a legacy
+        I/O route), answering 403 when either is denied, so a legacy
         default-allow hook that denied ``read_io`` keeps denying step diffs
         instead of silently exposing them; ``POST /runs/{run_id}/forks``
         authorizes ``"fork"`` on the source run before any write. On ``GET

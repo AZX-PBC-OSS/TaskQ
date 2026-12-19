@@ -192,7 +192,7 @@ async def lookup_step_cache(
     ``{"value": …}`` wrapper UNTOUCHED): the hit's finalize writes it
     back byte-equal to what the producing run's body-run wrote. The
     consumers' TYPED decode happens downstream, through the ordinary
-    parents' result path (R3's face) — never here.
+    parents' result path, never here.
 
     *metadata* is the node row's own metadata. A row stamped
     ``metadata.wf_bypass_cache = true`` skips the lookup entirely, so a
