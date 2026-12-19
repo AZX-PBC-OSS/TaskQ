@@ -339,19 +339,36 @@ through `RunReviewer.fork_run`, returns a link to the new run page, and records
 an `admin_audit` row with the authenticated principal and reason. Invalid JSON,
 Pydantic override validation failures, unsupported targets, non-terminal source
 runs, and other typed fork refusals return structured refusal feedback and
-record an audited refusal row rather than a 500. Without actions enabled the
+record an audited refusal row rather than a 500. A fork form whose displayed
+result is redacted or truncated is never pre-filled as the editable override —
+the form explains why and expects the full JSON — and each form carries a
+per-render idempotency nonce, so retrying after a dropped response adopts the
+already-committed fork instead of creating a duplicate (reusing a nonce with a
+different request is an audited `409`). A write transaction that exceeds its
+deadline rolls back and answers an audited `504` with `Retry-After: 2`. The
+affordance appears only on succeeded whole steps of terminal runs, matching the
+fork engine's own gate. Without actions enabled the
 route answers `403`; without `workflow_app` it answers `501`, and the panel
 does not advertise the control.
 
 `GET /admin/workflows/{run_a}/diff/{run_b}` renders the two-axis step diff from
 `RunReviewer.diff_runs` with a summary of structural and value statuses and a
 per-step table capped at 200 rows with a truncation notice; the summary covers
-every compared step. The default read never selects `payload` or `result`
-columns. Each displayed row links to an on-demand inspection of that step
-(`?step=<step_key>`, plus `&map_index=<n>` for map children), which renders the
-redacted, walk-budgeted `RunReviewer.diff_step` views and bounded structural
-path operations. Links and query parameters honor `base_path`, and the page
-uses the same strict-CSP markup as the rest of the admin.
+every compared step, and when the run diff service's 2,000-step cap truncates
+the comparison the summary says so and reports the exact total. The default
+read never selects `payload` or `result` columns, and error text renders
+bounded like the value fields. Each displayed row links to an on-demand
+inspection of that step (`?step=<step_key>`, plus `&map_index=<n>` for map
+children), which renders the redacted, walk-budgeted `RunReviewer.diff_step`
+views and bounded structural path operations; the link targets the step diff
+section (`#step-diff`) so the browser scrolls to and focuses it, the selected
+row is highlighted with a visible marker and `aria-current`, and the
+clear-selection link returns to the steps table (`#diff-steps`). Truncation
+notices distinguish the operation limit from the value walk budget: a notice
+that inspected values were cut says differences beyond the inspected prefix
+may not be shown, never that no differences exist. Links and query parameters
+honor `base_path`, and the page uses the same strict-CSP markup as the rest of
+the admin.
 
 ### Dead letters
 

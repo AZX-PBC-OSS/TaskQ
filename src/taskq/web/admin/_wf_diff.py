@@ -35,6 +35,9 @@ from taskq.web.admin._factory import (
 
 _DIFF_VALUE_DISPLAY_LIMIT: Final[int] = 4_000
 _DIFF_STEP_PAGE_SIZE: Final[int] = 200
+#: Aggregate upstream-hydration budget for one inspected step (matches the
+#: standalone HTTP step-diff route and the node panel's bound).
+_DIFF_UPSTREAM_TOTAL_BYTES: Final[int] = 2 * 1024 * 1024
 _STRUCTURAL_STATUS_ORDER: Final[tuple[str, ...]] = (
     "added",
     "removed",
@@ -70,6 +73,12 @@ def _bounded_view_text(view: Any) -> str | None:
     return text
 
 
+def _bounded_error_text(text: str | None) -> str | None:
+    if text is None:
+        return None
+    return truncate_with_dropped_count(text, _DIFF_VALUE_DISPLAY_LIMIT)
+
+
 def _step_side_context(view: Any) -> dict[str, Any]:
     if view is None:
         return {"present": False}
@@ -77,8 +86,10 @@ def _step_side_context(view: Any) -> dict[str, Any]:
         "present": True,
         "job_id": str(view.job_id),
         "status": view.status,
-        "error_class": view.error_class,
-        "error_message": view.error_message,
+        # The same display bound as the value fields: a hostile or foreign
+        # row's multi-megabyte error text never renders whole on this page.
+        "error_class": _bounded_error_text(view.error_class),
+        "error_message": _bounded_error_text(view.error_message),
         "blocking_reason": view.blocking_reason,
         "input_text": _bounded_view_text(view.input),
         "result_text": _bounded_view_text(view.result),
@@ -91,6 +102,10 @@ def _step_side_context(view: Any) -> dict[str, Any]:
 
 
 def _selected_step_context(view: Any) -> dict[str, Any]:
+    # Lazy import: the admin package must not pull taskq.workflows in at
+    # module import time.
+    from taskq.workflows import has_truncated_value
+
     target = view.target
     ops: list[dict[str, str]] = []
     for op in view.ops:
@@ -100,7 +115,11 @@ def _selected_step_context(view: Any) -> dict[str, Any]:
     return {
         "step_key": target.step_key,
         "map_index": target.map_index,
+        # Two honest truncation signals: the operation limit, and the value
+        # walk budget cutting one or more inspected values (identical bounded
+        # prefixes do not mean the full values are equal).
         "truncated": bool(view.truncated),
+        "value_truncated": has_truncated_value(view.a) or has_truncated_value(view.b),
         "ops": ops,
         "a": _step_side_context(view.a),
         "b": _step_side_context(view.b),
@@ -179,7 +198,11 @@ def register_diff_page(router: APIRouter) -> None:
             params = [("step", step.step_key)]
             if step.map_index is not None:
                 params.append(("map_index", str(step.map_index)))
-            inspect_href = f"{base_path}/workflows/{run_a}/diff/{run_b}?{urlencode(params)}"
+            # The fragment targets the section's focus target so the browser
+            # scrolls to and focuses the selected diff.
+            inspect_href = (
+                f"{base_path}/workflows/{run_a}/diff/{run_b}?{urlencode(params)}#step-diff"
+            )
             steps.append(
                 {
                     "step_key": step.step_key,
@@ -191,22 +214,35 @@ def register_diff_page(router: APIRouter) -> None:
                     "a_job_id": None if step.a_job_id is None else str(step.a_job_id),
                     "b_job_id": None if step.b_job_id is None else str(step.b_job_id),
                     "inspect_href": inspect_href,
+                    "selected": (
+                        selected_target is not None
+                        and step.step_key == selected_target.step_key
+                        and step.map_index == selected_target.map_index
+                    ),
                 }
             )
 
         selected_diff: dict[str, Any] | None = None
         if selected_target is not None:
-            step_view = await reviewer.diff_step(run_a, run_b, selected_target)
+            step_view = await reviewer.diff_step(
+                run_a,
+                run_b,
+                selected_target,
+                max_total_bytes=_DIFF_UPSTREAM_TOTAL_BYTES,
+            )
             if step_view.a is None and step_view.b is None:
                 raise HTTPException(status_code=404, detail="Step not found in either run")
             selected_diff = _selected_step_context(step_view)
 
+        total_steps = diff.total_steps if diff.total_steps is not None else len(diff.steps)
         realtime_mode, mode_label = realtime_ctx
         html = tmpl.get_template("workflow_diff.html").render(
             run_a=str(run_a),
             run_b=str(run_b),
             steps=steps,
-            total_steps=len(diff.steps),
+            total_steps=total_steps,
+            compared_steps=len(diff.steps),
+            diff_truncated=diff.truncated,
             diff_steps_truncated=len(steps) < len(diff.steps),
             structural_summary=_status_summary(structural_counts, _STRUCTURAL_STATUS_ORDER),
             value_summary=_status_summary(value_counts, _VALUE_STATUS_ORDER),

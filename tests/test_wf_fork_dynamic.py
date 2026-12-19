@@ -34,9 +34,12 @@ from taskq.workflows import (
     build,
     gather,
     map_source,
+    read_map_aggregate,
     route,
     step,
 )
+from taskq.workflows._sql import WorkflowSql
+from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
 from taskq.workflows.chain import type_tag
 from taskq.workflows.fork import (
     ForkCut,
@@ -232,16 +235,14 @@ def _source_row(step_key: str, *, result: str | None) -> ForkSourceRow:
         status="succeeded",
         attempt=1,
         max_attempts=3,
-        payload_raw="{}",
-        payload_md5="payload",
         result_size_bytes=None if result is None else len(result.encode("utf-8")),
         result_expires_at=None,
         result_missing=result is None,
         result_expired=False,
-        result_md5=None if result is None else "result-md5",
         metadata_md5="metadata",
         copy_result=result,
         copy_payload="{}",
+        copy_loaded=True,
         metadata={},
     )
 
@@ -888,3 +889,31 @@ async def test_fork_dynamic_join_preserves_source_gather_parent_order(
 
     assert await runner.drive(forked.claim.flow_id) == "terminal"
     assert await runner.result(forked.claim.flow_id) == {"n": 15, "note": expected_note}
+
+
+@pytest.mark.integration
+async def test_read_map_aggregate_fails_closed_when_seeded_join_result_expires(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app, name = _map_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=DynamicEntry())
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    forked = await runner.fork_run(source_id, from_steps={"done"})
+    assert await runner.drive(forked.claim.flow_id) == "terminal"
+
+    fork_rows = await _rows_by_step(wf_conn, wf_schema, forked.claim.flow_id)
+    media_id = JobId(fork_rows["media"]["id"])
+    join_id = JobId(fork_rows["media.join"]["id"])
+    wsql = WorkflowSql.build(wf_schema)
+
+    before_expiry = await read_map_aggregate(wf_pool, wsql, forked.claim.flow_id, media_id)
+    assert before_expiry.children == 2
+
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET result = NULL WHERE id = $1',
+        join_id,
+    )
+    with pytest.raises(WorkflowResultDetailUnavailableError):
+        await read_map_aggregate(wf_pool, wsql, forked.claim.flow_id, media_id)

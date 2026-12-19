@@ -19,6 +19,7 @@ from taskq.web.runs import create_router
 from taskq.workflows import (
     FlowRunner,
     Promise,
+    RunReviewer,
     StepContext,
     WorkflowApp,
     build,
@@ -176,7 +177,14 @@ async def test_diff_runs_and_step_diff_are_redacted_and_authorized(
     assert steps["entry"]["value_status"] == "seeded_identical"
     assert steps["middle"]["structural_status"] == "overridden"
     assert steps["middle"]["value_status"] == "different"
-    assert set(calls) == {(source_id, "diff"), (fork_id, "diff")}
+    # The step-diff route serves the same redacted I/O views as the step I/O
+    # route, so it authorizes "read_io" alongside "diff" on both runs.
+    assert set(calls) == {
+        (source_id, "diff"),
+        (fork_id, "diff"),
+        (source_id, "read_io"),
+        (fork_id, "read_io"),
+    }
 
     assert step_diff.status_code == 200, step_diff.text
     assert step_diff.headers["cache-control"] == "no-store"
@@ -387,7 +395,10 @@ async def test_diff_routes_fail_closed_when_either_run_is_denied(
     assert response.headers["cache-control"] == "no-store"
     assert response.json() == {"detail": "not authorized"}
     assert str(denied_id) not in response.text
-    assert set(calls) == {(run_a, "diff"), (run_b, "diff")}
+    expected_actions = {"diff", "read_io"} if path_kind == "step" else {"diff"}
+    assert set(calls) == {
+        (run_id, action) for run_id in (run_a, run_b) for action in expected_actions
+    }
 
 
 async def test_diff_routes_return_404_for_missing_runs_or_steps(
@@ -411,3 +422,95 @@ async def test_diff_routes_return_404_for_missing_runs_or_steps(
     assert missing_diff.headers["cache-control"] == "no-store"
     assert missing_step.status_code == 404
     assert missing_step.headers["cache-control"] == "no-store"
+
+
+async def test_step_diff_stays_denied_for_legacy_read_io_denying_hooks(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A pre-Part-2 default-allow hook that denied ``read_io`` keeps denying it.
+
+    Hosts wrote ``return action != "read_io"`` against the old action set;
+    upgrading must not silently expose the redacted step I/O the hook was
+    written to withhold, so the step-diff route requires both ``diff`` and
+    ``read_io`` on both runs.
+    """
+    _ = clean_pg_conn
+    schema = module_pg_schema.schema_name
+    app, pipeline_name, _ = _diff_app()
+    run_id = await _run_terminal(
+        app, pipeline_name, runs_pool, schema, flow_input={"doc_id": "doc-a", "factor": 2}
+    )
+
+    async def _legacy_default_allow(request: Request, run_id: UUID, action: str) -> bool:
+        _ = request, run_id
+        return action != "read_io"
+
+    router = create_router(
+        runs_pool,
+        schema=schema,
+        workflow_app=app,
+        authorize_run=_legacy_default_allow,
+    )
+    async with _client(router) as client:
+        metadata_diff = await client.get(f"/runs/{run_id}/diff/{run_id}")
+        step_diff = await client.get(f"/runs/{run_id}/diff/{run_id}/steps/tail")
+
+    assert metadata_diff.status_code == 200, metadata_diff.text
+    assert step_diff.status_code == 403, step_diff.text
+    assert step_diff.json() == {"detail": "not authorized"}
+
+
+async def test_diff_runs_reports_exact_total_and_truncation_at_the_service_cap(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    _ = clean_pg_conn
+    schema = module_pg_schema.schema_name
+    app, pipeline_name, _ = _diff_app()
+    run_id = await _run_terminal(
+        app, pipeline_name, runs_pool, schema, flow_input={"doc_id": "doc-a", "factor": 2}
+    )
+    router = create_router(runs_pool, schema=schema, workflow_app=app)
+    async with _client(router) as client:
+        full = await client.get(f"/runs/{run_id}/diff/{run_id}")
+        assert full.status_code == 200, full.text
+        full_body = full.json()
+        # The route serves the service default: an untruncated page with the
+        # exact total.
+        assert full_body["total_steps"] == len(full_body["steps"])
+        assert full_body["truncated"] is False
+
+    reviewer = RunReviewer(runs_pool, schema, workflow_app=app)
+    capped = await reviewer.diff_runs(run_id, run_id, max_steps=1)
+    assert capped.truncated is True
+    assert capped.total_steps == full_body["total_steps"]
+    assert len(capped.steps) == 1
+    assert capped.steps[0].step_key == full_body["steps"][0]["step_key"]
+
+
+async def test_step_diff_omits_upstream_parents_over_the_total_byte_budget(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    _ = clean_pg_conn
+    schema = module_pg_schema.schema_name
+    app, pipeline_name, _ = _diff_app()
+    run_id = await _run_terminal(
+        app, pipeline_name, runs_pool, schema, flow_input={"doc_id": "doc-a", "factor": 2}
+    )
+    router = create_router(runs_pool, schema=schema, workflow_app=app)
+    async with _client(router) as client:
+        # The route's aggregate upstream budget (2 MiB) hydrates both parents
+        # of "tail" (a tiny pipeline), so the default view is complete.
+        bounded = await client.get(f"/runs/{run_id}/diff/{run_id}/steps/tail")
+        assert bounded.status_code == 200, bounded.text
+        side = bounded.json()["a"]
+        hydrated = [
+            item for item in side["upstream"] if item.get("omitted_reason") == "budget_exceeded"
+        ]
+        assert hydrated == [], bounded.text
+        assert side["upstream"], "the tiny pipeline must hydrate its parents inline"

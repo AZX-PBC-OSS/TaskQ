@@ -377,7 +377,13 @@ _RUN_EXISTS_SQL = "SELECT 1 FROM \"{schema}\".jobs WHERE id = $1 AND step_key = 
 #: itself.
 _NODE_PANEL_META_SQL = (
     "SELECT id, retry_kind, map_index, trace_id, error_traceback, "
-    "metadata->>'error' AS captured_error "
+    "metadata->>'error' AS captured_error, "
+    # The source root's status in the same statement (one PK lookup): the
+    # fork affordance must match execute_fork's terminal-source gate, so a
+    # succeeded step under a still-running root never advertises a fork the
+    # engine would refuse with 409.
+    '(SELECT status::text FROM "{schema}".jobs WHERE id = $2 '
+    "AND step_key = '__flow__') AS root_status "
     'FROM "{schema}".jobs WHERE step_key = $1 '
     "AND (metadata->>'flow_id')::uuid = $2 AND step_key <> '__flow__' "
     "ORDER BY map_index LIMIT 1"
@@ -385,7 +391,9 @@ _NODE_PANEL_META_SQL = (
 
 _NODE_PANEL_CHILD_META_SQL = (
     "SELECT id, retry_kind, map_index, trace_id, error_traceback, "
-    "metadata->>'error' AS captured_error "
+    "metadata->>'error' AS captured_error, "
+    '(SELECT status::text FROM "{schema}".jobs WHERE id = $2 '
+    "AND step_key = '__flow__') AS root_status "
     'FROM "{schema}".jobs WHERE step_key = $1 '
     "AND (metadata->>'flow_id')::uuid = $2 AND map_index = $3::bigint "
     "AND step_key <> '__flow__'"
@@ -470,7 +478,11 @@ def _panel_io_from_step_io(io: Any) -> dict[str, object]:
         text = _json_dumps_str(io.result.value)
         face: dict[str, object] = {
             "text": _bound_for_panel(text),
-            "truncated": len(text) > _PANEL_FIELD_CAP_CHARS,
+            # A walk-truncated result is always short of the full value even
+            # when it fits the panel cap, and a redacted one contains mask
+            # text the operator must never commit back as an override.
+            "truncated": bool(io.result.truncated or len(text) > _PANEL_FIELD_CAP_CHARS),
+            "redacted": bool(io.result.redacted),
         }
         if io.result.note is not None:
             face["walk_note"] = io.result.note
@@ -947,7 +959,7 @@ def register_actions(router: APIRouter) -> None:
 
         # Lazy import: the admin package must not pull taskq.workflows in at
         # module import time.
-        from taskq.workflows import RunReviewer, StepTarget
+        from taskq.workflows import FORK_TERMINAL_STATUSES, RunReviewer, StepTarget
 
         reviewer = RunReviewer(
             pool,
@@ -1069,13 +1081,15 @@ def register_actions(router: APIRouter) -> None:
             "parent": dict(parent) | {"id": str(parent["id"])} if parent else None,
             "cache_hit": io.wf_cache_hit,
             # The manual override + fork affordance belongs to whole succeeded
-            # steps only, and only when actions and workflow definitions are
-            # both mounted (the same gate the POST route enforces).
+            # steps of a TERMINAL run only, and only when actions and workflow
+            # definitions are both mounted (the same gates the fork service
+            # enforces: a still-running root would be refused 409 on submit).
             "can_fork": bool(
                 settings.admin_actions_enabled
                 and wf_app is not None
                 and io.status == "succeeded"
                 and io.map_index is None
+                and node_meta["root_status"] in FORK_TERMINAL_STATUSES
             ),
             "blocking_reason": io.blocking_reason,
             "wf_route": io.wf_route,

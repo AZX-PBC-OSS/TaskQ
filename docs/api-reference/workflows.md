@@ -816,7 +816,7 @@ Boundaries:
 
 `FlowRunner.fork_run(source_run_id, *, overrides=None, from_steps=(), input=UNSET,
 key=None, run_key=None, priority=None, max_active_runs=None,
-bypass_cache=True, principal=None, reason=None)` and
+bypass_cache=True, principal=None, reason=None, write_timeout=None)` and
 `RunReviewer.fork_run(...)` create one immutable, lineage-linked forked run in
 a single PostgreSQL transaction and return `ForkRunResult`:
 
@@ -862,15 +862,20 @@ top-level `taskq` package): `StepTargetLike`, `StepOverride`, `ForkRunResult`,
 `WorkflowForkError`, `ForkSourceNotFoundError`, `ForkSourceNotTerminalError`,
 `ForkWorkflowMismatchError`, `ForkOverrideValidationError`,
 `ForkSourceStateError`, `UnsupportedForkTargetError`, `ForkPlanTooLargeError`,
-and `ForkRequestConflictError`.
+`ForkRequestConflictError`, and `ForkTimeoutError`.
 
 Topology scope: static DAGs, `gather` joins, parallel static joins, `skip=`
 predicates, whole-node `loop` overrides, `map_source` and typed `route()`
 source overrides (including empty-list born-zero joins and arm-typed
 children), direct `<source>.join` overrides, `Exit` recovery, and `input=`
-replacement are supported. Route override elements are validated against the
-declared arms, and fan-in and map-index ceilings are checked before the write
-transaction. Overriding a fan-out source together with its own derived join is
+replacement are supported. Override values are validated against the step's
+declared result type — PEP 695 type aliases resolve to their underlying
+type while `Annotated` validation metadata (Field constraints, union
+discriminators) survives the resolution, so a constrained or discriminated
+declaration refuses values its own type rejects. Route override elements are
+validated against the declared arms, and fan-in and map-index ceilings are
+checked before the write transaction. Overriding a fan-out source together
+with its own derived join is
 refused with `ForkOverrideValidationError`, as is a nested derived join whose
 live intermediate join is itself a fan-out source. Per-item
 `map_index`/`iteration` targets, derived `<source>.item`/`<source>.item:<tag>`
@@ -901,38 +906,71 @@ filter with `workflow` as one metadata containment filter served by
 - `RunReviewer.cursor_for_fork(link)` returns the opaque `(created_at, id)`
   cursor that anchors the next fork page on one `ForkLink`.
 - `RunReviewer.diff_runs(run_a, run_b, *, value_targets=(),
-  max_value_bytes=8 * 1024 * 1024) -> RunDiff` compares two runs by metadata
-  without projecting `payload` or `result`. `RunDiff` carries `run_a`, `run_b`,
-  and `steps`; each `StepDiff` carries `step_key`, `map_index`, optional
+  max_value_bytes=8 * 1024 * 1024, max_steps=2000) -> RunDiff` compares two
+  runs by metadata without projecting `payload` or `result`. `RunDiff` carries
+  `run_a`, `run_b`, `steps`, `total_steps`, and `truncated`; compared steps
+  are capped at `max_steps` while `total_steps` reports the exact compared-step
+  total and `truncated` is true when `steps` holds only the first `max_steps`
+  of them. Each `StepDiff` carries `step_key`, `map_index`, optional
   `a_job_id`/`b_job_id` and `a_status`/`b_status`, plus a
   `structural_status` (`"added"`, `"removed"`,
   `"unchanged_seeded"`, `"overridden"`, `"status_changed"`, `"error_changed"`,
   `"route_changed"`, `"code_changed"`, `"metadata_changed"`, or
   `"unchanged"`) and a `value_status` (`"seeded_identical"`, `"equal"`,
   `"different"`, `"unknown"`, `"unavailable"`, or `"too_large"`).
-  `value_status` uses `wf_result_hash` only when both rows carry the same
+  Classification is symmetric across `(a, b)` and `(b, a)`, paired status,
+  error, route, code, and structural-metadata differences are never masked by
+  fork provenance, and `"unchanged_seeded"` requires linked copy provenance
+  (a direct copy, a sibling copy of the same source row, or a fork-of-a-fork
+  copying an overridden source). Error text is compared as an md5 receipt, so
+  raw error messages never cross the wire. `value_status` uses
+  `wf_result_hash` only when both rows carry the same
   algorithm version. Direct or shared copied-value provenance can establish
   `"seeded_identical"` even for a legacy source, but differing comparable
   hashes still report `"different"` when a source was replayed after forking;
   other legacy pre-hash rows
-  remain `"unknown"`, and matching `result_size_bytes` alone never establishes
-  equality. Supplying up to 16 `value_targets` resolves `"unknown"` targets
-  through one batched in-PostgreSQL `a.result = b.result` comparison within
-  `max_value_bytes`; overflow targets report `"too_large"` and result bytes
-  never cross the wire.
+  remain `"unknown"` — a legacy row with no stored `result_size_bytes` still
+  holds a comparable result, while `"unavailable"` marks a side with no
+  persisted result at all — and matching `result_size_bytes` alone never
+  establishes equality. Supplying up to 16 `value_targets` resolves
+  `"unknown"` targets through one batched in-PostgreSQL `a.result = b.result`
+  comparison within `max_value_bytes`; legacy rows without a stored size get
+  their exact size computed inside PostgreSQL before the budget is charged,
+  overflow targets report `"too_large"`, and result bytes never cross the
+  wire.
 - `RunReviewer.diff_step(run_a, run_b, target, *, budget=WalkBudget(),
-  max_diff_ops=256) -> StepDiffView` loads both step views exclusively through
+  max_diff_ops=256, max_total_bytes=2 * 1024 * 1024) -> StepDiffView` loads
+  both step views exclusively through
   `get_step_io_view` (built-in redaction, the workflow's `redact=` hook, and
   walk budgeting) and emits a deterministic list of `StepDiffOp` path
   operations (`path`, `kind`, `a_value`, `b_value`) capped at `max_diff_ops`,
-  with `StepDiffView.truncated` set when more differences exist. The view
-  carries `run_a`, `run_b`, `target`, both redacted views `a` and `b`, `ops`,
-  and `truncated`.
+  with `StepDiffView.truncated` set when the operation limit stopped the
+  structural diff or the value walk budget cut one or more inspected values
+  (input, result, capture, or any hydrated upstream), so identical bounded
+  prefixes are never reported as full equality. `max_total_bytes` bounds
+  aggregate upstream hydration per side; parents over the bound appear with
+  `omitted_reason="budget_exceeded"` and remain represented in the path diff.
+  The view carries `run_a`, `run_b`, `target`, both redacted views `a` and
+  `b`, `ops`, and `truncated`.
+
+The fork write transaction is bounded: `execute_fork` (and both `fork_run`
+faces) accept positive finite `write_timeout` seconds (default `FORK_WRITE_TIMEOUT_SECONDS`,
+30 s) with a per-statement `statement_timeout` clamped below it
+(`FORK_STATEMENT_TIMEOUT_MS`, 15 s). Exceeding either rolls the transaction
+back and raises `ForkTimeoutError` — a plain `WorkflowForkError` subclass
+carrying `source_run_id`, `reason` (`"statement_timeout"` or `"deadline"`),
+and `timeout_s`, deliberately not a `TimeoutError`/`OSError` subclass so the
+web surfaces answer it as a typed, retryable refusal (HTTP 504 with
+`Retry-After: 2`) rather than a generic database outage. The
+`workflow-fork-timeout` warning, the `taskq.workflow.fork.timeouts` counter,
+and the `taskq.workflow.fork.duration_seconds` histogram (recorded on every
+write exit path and on lock-free idempotent adoption under `outcome`) make
+the failure and replay paths visible.
 
 The public lineage and diff types exported from `taskq.workflows` (and never
 from the top-level `taskq` package) are `ForkLink`, `RunDiff`, `StepDiff`,
-`StepDiffOp`, `StepDiffOpKind`, `StepDiffView`, `StructuralStatus`, and
-`ValueStatus`. See [Run review, decisions, and actor lineage](../guides/run-review-and-lineage.md)
+`StepDiffOp`, `StepDiffOpKind`, `StepDiffView`, `StructuralStatus`,
+`ValueStatus`, and the `has_truncated_value` predicate. See [Run review, decisions, and actor lineage](../guides/run-review-and-lineage.md)
 for the rendered views and the HTTP and Admin UI consumers, and
 [Observability](../guides/observability.md) for the `run.forked` decision
 event and classified `runs-*` log events.

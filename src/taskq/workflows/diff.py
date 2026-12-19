@@ -34,6 +34,7 @@ __all__ = [
     "StepDiffView",
     "StructuralStatus",
     "ValueStatus",
+    "has_truncated_value",
 ]
 
 type StructuralStatus = Literal[
@@ -95,11 +96,26 @@ class StepDiff:
 
 @dataclass(frozen=True, slots=True)
 class RunDiff:
-    """The two-axis step diff between two workflow runs."""
+    """The two-axis step diff between two workflow runs.
+
+    ``total_steps`` is the exact number of compared steps across both runs;
+    ``truncated`` is true when ``steps`` holds only the first ``max_steps``
+    of them. Both default to an untruncated full-page reading so legacy
+    three-argument constructions keep their meaning.
+    """
 
     run_a: JobId
     run_b: JobId
     steps: tuple[StepDiff, ...]
+    total_steps: int | None = None
+    truncated: bool = False
+
+    def __post_init__(self) -> None:
+        # Derived, never stored independently: an omitted total means the
+        # page is the whole diff, and truncation follows from the counts.
+        total = len(self.steps) if self.total_steps is None else self.total_steps
+        object.__setattr__(self, "total_steps", total)
+        object.__setattr__(self, "truncated", total > len(self.steps))
 
 
 @dataclass(frozen=True, slots=True)
@@ -127,7 +143,15 @@ class StepDiffView:
 
 @dataclass(frozen=True, slots=True)
 class DiffRow:
-    """One metadata-only step row snapshot used for two-axis classification."""
+    """One metadata-only step row snapshot used for two-axis classification.
+
+    ``error_class``/``error_message`` carry the raw values in hand-built
+    rows and md5 receipts in SQL-loaded rows (raw error text never crosses
+    the wire); classification compares them for equality only.
+    ``parents_hash`` is the SQL-side aggregate receipt of the parent set,
+    compared alongside ``parents`` so both construction styles detect a
+    parent-set change.
+    """
 
     job_id: JobId
     step_key: str
@@ -137,6 +161,10 @@ class DiffRow:
     error_message: str | None = None
     code_version: str | None = None
     result_size_bytes: int | None = None
+    #: Whether the row's result value exists. Legacy rows can hold a real
+    #: result while ``result_size_bytes`` is NULL, so presence — not the
+    #: size column — decides the value is comparable.
+    result_present: bool = True
     wf_result_hash: dict[str, object] | None = None
     wf_fork_seed: dict[str, object] | None = None
     wf_route: dict[str, object] | None = None
@@ -146,6 +174,7 @@ class DiffRow:
     wf_collect_truncated: dict[str, object] | None = None
     blocking_reason: str | None = None
     parents: frozenset[tuple[str, int | None]] = frozenset()
+    parents_hash: str | None = None
 
 
 def _seed_mode(row: DiffRow) -> str | None:
@@ -156,11 +185,18 @@ def _seed_mode(row: DiffRow) -> str | None:
     return mode if isinstance(mode, str) else None
 
 
-def _copied_source_job_id(row: DiffRow) -> str | None:
-    if _seed_mode(row) != "copied" or row.wf_fork_seed is None:
+def _seed_source_job_id(row: DiffRow) -> str | None:
+    seed = row.wf_fork_seed
+    if not isinstance(seed, dict):
         return None
-    source_job_id = row.wf_fork_seed.get("source_job_id")
+    source_job_id = seed.get("source_job_id")
     return source_job_id if isinstance(source_job_id, str) else None
+
+
+def _copied_source_job_id(row: DiffRow) -> str | None:
+    if _seed_mode(row) != "copied":
+        return None
+    return _seed_source_job_id(row)
 
 
 def _shares_copied_value(a: DiffRow, b: DiffRow) -> bool:
@@ -173,8 +209,19 @@ def _shares_copied_value(a: DiffRow, b: DiffRow) -> bool:
     )
 
 
+def _overrides_other(a: DiffRow, b: DiffRow) -> bool:
+    """Whether one row is a direct override of the other's source row.
+
+    Symmetric by construction: true from either side when the overridden
+    row's ``source_job_id`` names the other row.
+    """
+    if _seed_mode(a) == "overridden" and _seed_source_job_id(a) == str(b.job_id):
+        return True
+    return _seed_mode(b) == "overridden" and _seed_source_job_id(b) == str(a.job_id)
+
+
 def _result_available(row: DiffRow) -> bool:
-    return row.status == "succeeded" and row.result_size_bytes is not None
+    return row.status == "succeeded" and row.result_present
 
 
 def _hash_comparison(a: DiffRow, b: DiffRow) -> bool | None:
@@ -206,6 +253,7 @@ def _structural_metadata(row: DiffRow) -> tuple[object, ...]:
         row.wf_loop_outcome,
         row.wf_collect_truncated,
         row.parents,
+        row.parents_hash,
     )
 
 
@@ -213,7 +261,17 @@ def classify_step_pair(
     a: DiffRow | None,
     b: DiffRow | None,
 ) -> tuple[StructuralStatus, ValueStatus]:
-    """Classify one step-key pair on the structural and value axes."""
+    """Classify one step-key pair on the structural and value axes.
+
+    Every predicate is symmetric across ``(a, b)`` and ``(b, a)`` and paired
+    differences are never masked by seed provenance: a real status, error,
+    route, code, or structural-metadata difference outranks any
+    ``unchanged_seeded`` reading, and ``unchanged_seeded`` itself requires
+    linked copy provenance. ``"overridden"`` preserves two distinct links —
+    a direct override of the other side's source row (including recovering
+    a failed source step), and a sibling-fork override where one side
+    overrode a step the other copied, with no structural difference.
+    """
     if a is None and b is None:
         raise ValueError("at least one side of a step diff pair must be present")
     if a is None:
@@ -221,16 +279,10 @@ def classify_step_pair(
     if b is None:
         return "removed", "unavailable"
 
-    a_mode = _seed_mode(a)
-    b_mode = _seed_mode(b)
-    seed_mode = b_mode if b_mode in ("copied", "overridden") else a_mode
-    copied_seed = seed_mode == "copied"
-    overridden_seed = seed_mode == "overridden"
+    shared_copy = _shares_copied_value(a, b)
 
-    if overridden_seed:
+    if _overrides_other(a, b):
         structural: StructuralStatus = "overridden"
-    elif copied_seed:
-        structural = "unchanged_seeded"
     elif a.status != b.status:
         structural = "status_changed"
     elif (a.error_class, a.error_message) != (b.error_class, b.error_message):
@@ -241,15 +293,19 @@ def classify_step_pair(
         structural = "code_changed"
     elif _structural_metadata(a) != _structural_metadata(b):
         structural = "metadata_changed"
+    elif shared_copy:
+        structural = "unchanged_seeded"
+    elif _seed_mode(a) == "overridden" or _seed_mode(b) == "overridden":
+        structural = "overridden"
     else:
         structural = "unchanged"
 
     if not _result_available(a) or not _result_available(b):
         value: ValueStatus = "unavailable"
-    elif copied_seed and _shares_copied_value(a, b):
-        # Provenance fills the legacy no-hash case, but a current, comparable
-        # source hash still wins: the source may have been replayed after the
-        # fork copied its earlier value.
+    elif shared_copy:
+        # Linked provenance resolves the legacy no-hash case, but a current,
+        # comparable source hash still wins: the source may have been
+        # replayed after the fork copied its earlier value.
         comparison = _hash_comparison(a, b)
         value = "different" if comparison is False else "seeded_identical"
     else:
@@ -257,7 +313,7 @@ def classify_step_pair(
         if comparison is None:
             value = "unknown"
         elif comparison:
-            value = "seeded_identical" if copied_seed else "equal"
+            value = "equal"
         else:
             value = "different"
 
@@ -295,30 +351,60 @@ def parse_value_targets(raw: object) -> tuple[StepTarget, ...]:
     return tuple(parsed)
 
 
+def unknown_comparison_pair(
+    target: StepTarget,
+    index_by_key: Mapping[tuple[str, int | None], int],
+    classified: Sequence[tuple[DiffRow | None, DiffRow | None, StructuralStatus, ValueStatus]],
+) -> tuple[int, DiffRow, DiffRow] | None:
+    """The classified pair behind one value target a comparison could resolve.
+
+    Shared by the caller (which resolves exact sizes for the pair's legacy
+    rows before the budget is charged) and by
+    :func:`plan_value_comparisons` (which charges the budget), so the two
+    never disagree about eligibility.
+    """
+    index = index_by_key.get((target.step_key, target.map_index))
+    if index is None:
+        return None
+    left, right, _, value = classified[index]
+    if value != "unknown" or left is None or right is None:
+        return None
+    return index, left, right
+
+
 def plan_value_comparisons(
     targets: Sequence[StepTarget],
     index_by_key: Mapping[tuple[str, int | None], int],
     classified: Sequence[tuple[DiffRow | None, DiffRow | None, StructuralStatus, ValueStatus]],
     *,
     max_value_bytes: int,
+    resolved_sizes: Mapping[JobId, int] | None = None,
 ) -> tuple[dict[int, ValueStatus], list[tuple[int, JobId, JobId]]]:
     """Choose which ``"unknown"`` targets fit the byte budget for SQL comparison.
 
-    Targets whose combined ``result_size_bytes`` exceed the remaining budget are
-    marked ``"too_large"``; every eligible target is returned for one batched
-    comparison so the aggregate compared bytes never exceed ``max_value_bytes``.
+    ``resolved_sizes`` carries the exact sizes the caller resolved for
+    legacy rows (a real result whose ``result_size_bytes`` is NULL). A side
+    whose exact size cannot be established is never compared — an unknown
+    size is not a free size, so the target stays ``"unknown"`` rather than
+    riding the budget at zero cost. Targets whose combined bytes exceed the
+    remaining budget are marked ``"too_large"``; every eligible target is
+    returned for one batched comparison so the aggregate compared bytes
+    never exceed ``max_value_bytes``.
     """
+    sizes: Mapping[JobId, int] = {} if resolved_sizes is None else resolved_sizes
     updates: dict[int, ValueStatus] = {}
     pending: list[tuple[int, JobId, JobId]] = []
     used_bytes = 0
     for target in targets:
-        index = index_by_key.get((target.step_key, target.map_index))
-        if index is None:
+        pair = unknown_comparison_pair(target, index_by_key, classified)
+        if pair is None:
             continue
-        left, right, _, value = classified[index]
-        if value != "unknown" or left is None or right is None:
+        index, left, right = pair
+        left_size = sizes.get(left.job_id, left.result_size_bytes)
+        right_size = sizes.get(right.job_id, right.result_size_bytes)
+        if left_size is None or right_size is None:
             continue
-        cost = (left.result_size_bytes or 0) + (right.result_size_bytes or 0)
+        cost = left_size + right_size
         if cost > max_value_bytes - used_bytes:
             updates[index] = "too_large"
             continue
@@ -374,6 +460,24 @@ def _diff_node(
 
 def _bounded_value(view: BoundedValueView | None) -> object | None:
     return None if view is None else view.value
+
+
+def has_truncated_value(view: StepIOView | None) -> bool:
+    """Whether any inspected value on one step view was cut by the walk budget.
+
+    Covers the step's own input, result, and capture plus every hydrated
+    upstream value, so a deep step diff can report that differences beyond
+    the inspected prefix may exist.
+    """
+    if view is None:
+        return False
+    if view.input is not None and view.input.truncated:
+        return True
+    if view.result is not None and view.result.truncated:
+        return True
+    if view.capture is not None and view.capture.truncated:
+        return True
+    return any(item.value is not None and item.value.truncated for item in view.upstream)
 
 
 def _diff_document(view: StepIOView) -> dict[str, object]:
@@ -446,4 +550,7 @@ def build_step_diff_ops(
             _diff_node("$", _diff_document(a), _diff_document(b), emit)
     except _DiffLimitReachedError:
         pass
-    return tuple(ops), truncated
+    # Value-walk truncation is part of the same honesty contract as the
+    # operation limit: identical bounded prefixes do not mean the full
+    # values are equal.
+    return tuple(ops), truncated or has_truncated_value(a) or has_truncated_value(b)

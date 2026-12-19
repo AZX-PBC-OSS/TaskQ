@@ -20,7 +20,7 @@ concurrently without seeing each other's wiring.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, MutableSequence, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timedelta
@@ -79,6 +79,7 @@ __all__ = [
     "route_child_key",
     "sink",
     "step",
+    "unwrap_type_alias",
 ]
 
 #: A step body: the coroutine the runner executes for one node —
@@ -1064,7 +1065,7 @@ def declared_exit_return(body: object) -> bool:
     returned = body_hints(cast("Callable[..., object]", body)).get("return")
     stack: list[object] = [returned]
     while stack:
-        ann = stack.pop()
+        ann = unwrap_type_alias(stack.pop())
         if ann is None:
             continue
         if ann is Exit or get_origin(ann) is Exit:
@@ -1092,27 +1093,104 @@ def union_types(types: Sequence[object]) -> object:
     return cast("object", combined)
 
 
+def _walk_type_aliases(annotation: object, *, unwrap_annotated: bool) -> object:
+    """The shared PEP 695 alias walk both unwrappers delegate to.
+
+    A parameterized alias specializes its value's own type parameters
+    (``Alias[int]`` becomes the value with ``T := int``). Visited ids bound
+    the walk so a recursive alias cannot loop forever.
+    """
+    from typing import Annotated, TypeAliasType, get_args, get_origin
+
+    seen: set[int] = set()
+    current = annotation
+    while True:
+        if isinstance(current, TypeAliasType):
+            if id(current) in seen:
+                return current
+            seen.add(id(current))
+            current = current.__value__
+            continue
+        origin = get_origin(current)
+        if isinstance(origin, TypeAliasType):
+            if id(current) in seen:
+                return current
+            seen.add(id(current))
+            args = get_args(current)
+            params = getattr(origin, "__type_params__", ())
+            if args and len(args) == len(params):
+                current = origin.__value__[args]
+            else:
+                current = origin.__value__
+            continue
+        if unwrap_annotated and origin is Annotated:
+            if id(current) in seen:
+                return current
+            seen.add(id(current))
+            args = get_args(current)
+            if not args:
+                return current
+            current = args[0]
+            continue
+        return current
+
+
+def unwrap_type_alias(annotation: object) -> object:
+    """Resolve PEP 695 ``TypeAliasType`` wrappers to the underlying annotation.
+
+    ``typing.get_origin`` and ``typing.get_args`` cannot see through a PEP
+    695 alias, so every recursive type inspection resolves aliases first,
+    and an ``Annotated`` shell unwraps to the wrapped annotation so origin
+    checks see the structural type. This is the INSPECTION primitive — the
+    metadata-free view. The annotation handed to a ``TypeAdapter`` must come
+    from :func:`resolve_type_alias` instead, or the declaration's validation
+    metadata is lost.
+    """
+    return _walk_type_aliases(annotation, unwrap_annotated=True)
+
+
+def resolve_type_alias(annotation: object) -> object:
+    """Resolve PEP 695 ``TypeAliasType`` wrappers, keeping ``Annotated`` shells.
+
+    The VALIDATION-FACING counterpart to :func:`unwrap_type_alias`: Pydantic
+    reads Field constraints and union discriminators from ``Annotated``
+    metadata, so a declared result type must reach the ``TypeAdapter`` with
+    its metadata intact. The walk stops at an ``Annotated`` shell; the
+    consumer resolves the wrapped type through its own recursion.
+    """
+    return _walk_type_aliases(annotation, unwrap_annotated=False)
+
+
 def _unwrap_exit_annotation(annotation: object) -> object:
     """The data result type behind a declared return annotation.
 
     An ``Exit[T]`` body's persisted result is the payload ``T``, so an
     override of that step validates against ``T``. Unions of data and
-    ``Exit[data]`` collapse to the data union.
+    ``Exit[data]`` collapse to the data union. ``Annotated`` validation
+    metadata (Field constraints, discriminators) survives every shell this
+    walk unwraps — the type handed to override validation must enforce what
+    the declaration declared.
     """
     from types import UnionType
-    from typing import Union
+    from typing import Annotated, Union
 
-    if annotation is Exit or get_origin(annotation) is Exit:
-        args = get_args(annotation)
+    resolved = resolve_type_alias(annotation)
+    origin = get_origin(resolved)
+    if resolved is Exit or origin is Exit:
+        args = get_args(resolved)
         return args[0] if args else object
-    origin = get_origin(annotation)
+    if origin is Annotated:
+        args = get_args(resolved)
+        if not args:
+            return resolved
+        return Annotated[_unwrap_exit_annotation(args[0]), *args[1:]]
     if origin is Union or origin is UnionType:
-        return union_types([_unwrap_exit_annotation(member) for member in get_args(annotation)])
+        return union_types([_unwrap_exit_annotation(member) for member in get_args(resolved)])
     if origin is list:
-        args = get_args(annotation)
+        args = get_args(resolved)
         if args:
             return list[_unwrap_exit_annotation(args[0])]
-    return annotation
+    return resolved
 
 
 def result_type_from_body(body: object) -> object:
@@ -1121,7 +1199,10 @@ def result_type_from_body(body: object) -> object:
         return object
     try:
         inner = inner_fn(body)
-        hints = body_hints(cast("Callable[..., object]", inner))
+        # The lossless projection: Annotated validation metadata (Field
+        # constraints, discriminators) must survive to the TypeAdapter that
+        # validates fork overrides against this type.
+        hints = body_hints(cast("Callable[..., object]", inner), include_extras=True)
     except Exception:
         return object
     if "return" not in hints:
@@ -1138,6 +1219,7 @@ def _json_array_element_type(annotation: object) -> tuple[object, bool] | None:
     from types import UnionType
     from typing import Union
 
+    annotation = unwrap_type_alias(annotation)
     origin = get_origin(annotation)
     if origin is Union or origin is UnionType:
         members = get_args(annotation)
@@ -1149,12 +1231,13 @@ def _json_array_element_type(annotation: object) -> tuple[object, bool] | None:
         definite = len(present) == len(members) and all(item[1] for item in present)
         return element, definite
     container = origin or annotation
-    if container not in (list, tuple, Sequence):
+    # A Sequence or MutableSequence may be an array-backed list/tuple or a
+    # scalar such as bytes or str; list and tuple are definite arrays.
+    if container not in (list, tuple, Sequence, MutableSequence):
         return None
     args = get_args(annotation)
     if container is tuple and len(args) > 1 and args[-1] is not Ellipsis:
         return union_types(args), True
-    # A Sequence may be an array-backed list/tuple or a scalar such as bytes.
     return (args[0] if args else object), container in (list, tuple)
 
 

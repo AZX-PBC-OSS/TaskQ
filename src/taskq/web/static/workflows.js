@@ -684,6 +684,23 @@
 
   // -- the manual override + fork affordance (succeeded whole steps only,
   // when actions and mounted definitions are configured) ----------------
+
+  // A cryptographically random per-render nonce: retries after a dropped
+  // response reuse the same key (so the server adopts the same fork run),
+  // while an edit or a completed attempt rotates to a fresh one.
+  function newForkIdempotencyKey() {
+    if (window.crypto && typeof window.crypto.randomUUID === "function") {
+      return window.crypto.randomUUID();
+    }
+    var bytes = new Uint8Array(16);
+    window.crypto.getRandomValues(bytes);
+    var hex = "";
+    for (var i = 0; i < bytes.length; i++) {
+      hex += ("0" + bytes[i].toString(16)).slice(-2);
+    }
+    return hex;
+  }
+
   function renderForkForm(data) {
     if (!data.can_fork || !tableHasCsrf()) return;
     var runId = boot.state ? boot.state.run_id : boot.runId;
@@ -691,6 +708,8 @@
     var overrideId = "wf-fork-override-" + seq;
     var reasonId = "wf-fork-reason-" + seq;
     var errorId = "wf-fork-error-" + seq;
+    var prefillNoteId = "wf-fork-prefill-note-" + seq;
+    var idempotencyKey = newForkIdempotencyKey();
     var table = document.querySelector('[data-wf="node-table"]');
     var token = table ? table.getAttribute("data-csrf") || "" : "";
 
@@ -722,13 +741,34 @@
     textarea.rows = 4;
     textarea.required = true;
     textarea.className = "font-mono text-xs w-full border rounded p-2 dark:bg-slate-800";
-    textarea.setAttribute("aria-describedby", errorId);
     var result = data.io && data.io.result;
-    if (result && !result.truncated && typeof result.text === "string" && result.text) {
-      // A truncated display is never pre-filled as if it were valid JSON.
+    var prefillable =
+      result &&
+      !result.truncated &&
+      !result.redacted &&
+      typeof result.text === "string" &&
+      result.text;
+    if (prefillable) {
       textarea.value = result.text;
     }
+    textarea.setAttribute(
+      "aria-describedby",
+      prefillable ? errorId : errorId + " " + prefillNoteId
+    );
     form.appendChild(textarea);
+
+    if (!prefillable && result) {
+      // A truncated display is missing the tail of the value, and a redacted
+      // one contains mask text: neither may be pre-filled as if it were the
+      // operator's own valid JSON.
+      var prefillNote = document.createElement("div");
+      prefillNote.id = prefillNoteId;
+      prefillNote.className = "text-xs text-amber-700 dark:text-amber-300";
+      prefillNote.setAttribute("data-panel-fork-prefill-note", "1");
+      prefillNote.textContent =
+        "The displayed result is truncated or redacted, so it was not pre-filled; provide the full override JSON.";
+      form.appendChild(prefillNote);
+    }
 
     var reasonLabel = document.createElement("label");
     reasonLabel.className = "block text-xs font-medium";
@@ -769,6 +809,14 @@
     errorNote.setAttribute("data-panel-fork-error", "1");
     form.appendChild(errorNote);
 
+    // An edit changes the request, so it rotates the retry identity; a
+    // dropped response keeps it, and a completed attempt resolves it.
+    function rotateForkKey() {
+      idempotencyKey = newForkIdempotencyKey();
+    }
+    textarea.addEventListener("input", rotateForkKey);
+    reasonInput.addEventListener("input", rotateForkKey);
+
     form.addEventListener("submit", function (ev) {
       ev.preventDefault();
       errorNote.classList.add("hidden");
@@ -778,6 +826,7 @@
       var fd = new FormData();
       fd.set("override", textarea.value);
       fd.set("reason", reasonInput.value);
+      fd.set("idempotency_key", idempotencyKey);
       fd.set("csrf_token", csrfInput.value);
       fetch(form.getAttribute("action"), { method: "POST", body: fd })
         .then(function (r) {
@@ -793,6 +842,7 @@
         })
         .then(function (res) {
           button.disabled = false;
+          rotateForkKey();
           var body = res.body || {};
           if (!res.ok || body.status !== "forked") {
             var detail =

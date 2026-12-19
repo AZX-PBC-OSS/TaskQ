@@ -8,18 +8,30 @@ children, join, consumer bindings, placement inheritance, and fan-in bounds.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import timedelta
 from typing import TYPE_CHECKING, Any, cast
+from uuid import UUID
 
+from taskq._ids import new_uuid
+from taskq._json import dumps_jsonb_str
 from taskq._json import loads as _json_loads
 from taskq.retry import RetryPolicy
-from taskq.workflows._policy import RetrySpec, declared_retry_kind
+from taskq.workflows._policy import (
+    RetrySpec,
+    declared_retry_kind,
+    resolve_reservation_names,
+    row_retry_curve,
+)
 from taskq.workflows._types import (
     MAP_INDEX_CEILING,
     ChildSpec,
     ConsumerBinding,
     ForkSpec,
     JoinSpec,
+    _jsonb,
+    _row_metadata,
 )
 from taskq.workflows.api._graph import (
     keyed_rate_limit_names,
@@ -27,21 +39,28 @@ from taskq.workflows.api._graph import (
     reservation_names,
     route_child_key,
 )
-from taskq.workflows.api._runner_codec import encode_data_arg
-from taskq.workflows.api._sql_runner import ITEM_KEY
+from taskq.workflows.api._runner_codec import WF_NODE_KIND_KEY, encode_data_arg
+from taskq.workflows.api._sql_runner import INPUT_KEY, ITEM_KEY, WF_ARGS_KEY
 from taskq.workflows.chain import (
     _EngineRouterNotTotal,  # pyright: ignore[reportPrivateUsage]  # Why: the engine's own route refusal subclass is the class its finalize boundaries must catch.
     type_tag,
 )
 from taskq.workflows.definitions import validate_fork
+from taskq.workflows.ledger import step_idempotency_key, step_idempotency_scope
 
 if TYPE_CHECKING:
+    from taskq.backend._protocol import JobId
+    from taskq.workflows._policy import PolicyReservation
     from taskq.workflows.api._app import CompiledWorkflow
 
 __all__ = [
+    "StaticNodeInsertRow",
     "build_map_fork",
     "build_route_fork",
+    "build_static_node_base",
     "node_retry_spec",
+    "pack_seeded_insert_arrays",
+    "pack_static_insert_arrays",
     "resolve_priority",
 ]
 
@@ -63,6 +82,184 @@ def resolve_priority(*levels: int | None) -> int:
         if value is not None:
             return value
     return 0
+
+
+def static_payload(node: Any, new_input: object) -> dict[str, object]:
+    """The node's birth payload: run input for parentless nodes, declared data args."""
+    data_args = [value for kind, value in node.args if kind == "d"]
+    payload: dict[str, object] = {}
+    if not node.parents:
+        payload[INPUT_KEY] = encode_data_arg(new_input)
+    if data_args:
+        payload[WF_ARGS_KEY] = [encode_data_arg(value) for value in data_args]
+    return payload
+
+
+def static_admission_terms(
+    node: Any,
+    new_input: object,
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """The node's concrete rate-limit and reservation bucket names at birth.
+
+    A parentless node resolves keyed refs from the run's own input first (one
+    bucket per run), then the node's data args; a joined node resolves from
+    its declared args only (the wiring refuses keyed shapes there).
+    """
+    declared_args = tuple(value for kind, value in node.args if kind == "d")
+    key_payloads = (new_input, *declared_args) if not node.parents else declared_args
+    limits = rate_limit_names(
+        node.rate_limits, what=f"step {node.key!r}'s rate_limits"
+    ) + keyed_rate_limit_names(
+        node.rate_limits, key_payloads, what=f"step {node.key!r}'s rate_limits"
+    )
+    reservations = resolve_reservation_names(
+        cast("Sequence[PolicyReservation]", tuple(node.reservations)),
+        key_payloads,
+        what=f"step {node.key!r}'s reservations",
+    )
+    return limits, reservations
+
+
+@dataclass(frozen=True, slots=True)
+class StaticNodeInsertRow:
+    """One static node's shared insert columns for the create and fork paths.
+
+    ``metadata`` stays mutable so each birth path can stamp its own
+    path-specific keys (fork provenance and replay hints in ``fork.py``,
+    barrier and reserved-parent stamps in ``_runner.py``) into the shared
+    base before packing. ``deps_pending`` and the three seeded columns are
+    used only by the insert that needs them and default for the rest.
+    """
+
+    node_id: UUID
+    step_key: str
+    actor: str
+    queue: str
+    payload_json: str
+    max_attempts: int
+    retry_kind: str
+    idempotency_scope: str
+    idempotency_key: str
+    priority: int
+    start_to_close: timedelta | None
+    fairness_key: str
+    required_worker_schema: int | None
+    retry_curve: tuple[float, float, str, float]
+    metadata: dict[str, object]
+    deps_pending: int = 0
+    result_json: str | None = None
+    result_size_bytes: int | None = None
+    parent_id: UUID | None = None
+    code_version: str | None = None
+
+
+def build_static_node_base(
+    node: Any,
+    *,
+    flow_id: JobId,
+    new_input: object,
+    run_priority: int | None = None,
+    required_worker_schema: int | None = None,
+    node_id: UUID | None = None,
+) -> StaticNodeInsertRow:
+    """The static insert columns every birth path shares.
+
+    Payload encoding, keyed admission names, the retry curve, resolved
+    priority, idempotency identity, fairness cohort, base row metadata, and
+    the bodyless-gather marker are stated once here so the create and fork
+    ``unnest`` inserts cannot drift apart. Path-specific metadata is stamped
+    by each caller afterwards.
+    """
+    retry_spec = node_retry_spec(node)
+    limits, reservations = static_admission_terms(node, new_input)
+    metadata = _row_metadata(
+        flow_id,
+        rate_limits=limits,
+        reservations=reservations,
+        retry=retry_spec,
+    )
+    if node.kind == "gather" and node.body is None:
+        # The durable flatten marker: a bodyless ``gather`` is the one kind
+        # whose collect flattens its parents' lists one level, and every
+        # reader rebuilding a truncated collect applies the same rule.
+        metadata[WF_NODE_KIND_KEY] = "gather"
+    return StaticNodeInsertRow(
+        node_id=node_id if node_id is not None else new_uuid(),
+        step_key=node.key,
+        actor=node.actor,
+        queue=node.queue,
+        payload_json=dumps_jsonb_str(static_payload(node, new_input)),
+        max_attempts=node.max_attempts,
+        retry_kind=retry_spec.policy.kind if retry_spec is not None else "transient",
+        idempotency_scope=step_idempotency_scope(flow_id),
+        idempotency_key=step_idempotency_key(node.key),
+        priority=resolve_priority(run_priority, node.priority),
+        start_to_close=node.start_to_close,
+        fairness_key=str(flow_id),
+        required_worker_schema=required_worker_schema,
+        retry_curve=row_retry_curve(retry_spec.policy if retry_spec is not None else None),
+        metadata=metadata,
+    )
+
+
+def pack_static_insert_arrays(rows: Sequence[StaticNodeInsertRow]) -> tuple[object, ...]:
+    """The 19 positional ``unnest`` arrays for ``STATIC_NODES_INSERT_SQL``."""
+    return (
+        [row.node_id for row in rows],
+        [row.actor for row in rows],
+        [row.queue for row in rows],
+        [row.payload_json for row in rows],
+        [row.max_attempts for row in rows],
+        [row.retry_kind for row in rows],
+        [row.step_key for row in rows],
+        [row.deps_pending for row in rows],
+        [_jsonb(row.metadata) for row in rows],
+        [row.idempotency_scope for row in rows],
+        [row.idempotency_key for row in rows],
+        [row.priority for row in rows],
+        [row.start_to_close for row in rows],
+        [row.fairness_key for row in rows],
+        [row.required_worker_schema for row in rows],
+        [row.retry_curve[0] for row in rows],
+        [row.retry_curve[1] for row in rows],
+        [row.retry_curve[2] for row in rows],
+        [row.retry_curve[3] for row in rows],
+    )
+
+
+def pack_seeded_insert_arrays(rows: Sequence[StaticNodeInsertRow]) -> tuple[object, ...]:
+    """The 22 positional ``unnest`` arrays for the fork seeded insert.
+
+    The same shared columns as the static insert minus ``deps_pending``
+    (seeded rows are born terminal with zero pending dependencies), plus the
+    four seeded columns: ``result``, ``result_size_bytes``, ``parent_id``,
+    and ``code_version`` (a copied row preserves the producing code's
+    version).
+    """
+    return (
+        [row.node_id for row in rows],
+        [row.actor for row in rows],
+        [row.queue for row in rows],
+        [row.payload_json for row in rows],
+        [row.max_attempts for row in rows],
+        [row.retry_kind for row in rows],
+        [row.step_key for row in rows],
+        [_jsonb(row.metadata) for row in rows],
+        [row.idempotency_scope for row in rows],
+        [row.idempotency_key for row in rows],
+        [row.priority for row in rows],
+        [row.start_to_close for row in rows],
+        [row.fairness_key for row in rows],
+        [row.required_worker_schema for row in rows],
+        [row.retry_curve[0] for row in rows],
+        [row.retry_curve[1] for row in rows],
+        [row.retry_curve[2] for row in rows],
+        [row.retry_curve[3] for row in rows],
+        [row.result_json for row in rows],
+        [row.result_size_bytes for row in rows],
+        [row.parent_id for row in rows],
+        [row.code_version for row in rows],
+    )
 
 
 def first_declared(*levels: timedelta | None) -> timedelta | None:

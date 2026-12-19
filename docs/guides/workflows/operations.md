@@ -255,9 +255,10 @@ detail rows, credentials in URIs and headers, tokens, and signed URLs never
 reach the exporter.
 
 With `TASKQ_OTEL_ENABLED=false` no span is created and no attribute document is
-built, so a run under tracing and a run without it write the same rows. No
-workflow metric is added beyond the leader's fleet gauge
-`taskq.wf_progress_nodes_total`; per-node truth lives in the rows.
+built, so a run under tracing and a run without it write the same rows. Workflow
+metrics are the leader's fleet gauge `taskq.wf_progress_nodes_total` plus the
+fork write-transaction duration and timeout instruments documented in
+[Observability](../observability.md); per-node truth lives in the rows.
 
 ## The admin run explorer
 
@@ -319,9 +320,14 @@ What the page shows:
   and audited refusals, and links to the new run.
 - **The run diff page.** `/admin/workflows/{run_a}/diff/{run_b}` renders the
   two-axis `RunReviewer.diff_runs` summary and per-step table (up to 200 rows,
-  with the summary covering every compared step), and `?step=<step_key>`
-  (plus `&map_index=<n>` for map children) renders the redacted, walk-budgeted
-  `RunReviewer.diff_step` views and bounded structural operations.
+  with the summary covering every compared step; when the run diff service's
+  2,000-step cap truncates the comparison, the summary says so and reports the
+  exact total), and `?step=<step_key>` (plus `&map_index=<n>` for map
+  children) renders the redacted, walk-budgeted `RunReviewer.diff_step` views
+  and bounded structural operations. The Inspect link targets the step diff
+  section (`#step-diff`) so the browser scrolls to and focuses it, the
+  selected row is highlighted with a visible marker, and the clear-selection
+  link returns to the steps table (`#diff-steps`).
 - **The live stream.** `/admin/api/runs/{id}/stream` sends revisioned full
   snapshots over SSE. `Last-Event-ID` resumes the cursor, so a reconnect never
   loses state. A revoked admin session ends the stream at the next poll. An
@@ -372,8 +378,13 @@ Operational properties:
   authenticated principal into the persisted run key, returns `201` with a
   `Location` header on creation and `200` on an identical retry, and answers
   `409` Problem Details when the key is reused with a different canonical
-  request. Authorization checks `fork` on the source and `diff` on both runs
-  before reading; denied requests fail closed with `403`.
+  request. The fork POST body is read only after the auth, fork, and
+  authorization gates, inside `max_fork_body_bytes` (default 1 MiB;
+  `415`/`400`/`413` refusals otherwise), and a fork write transaction that
+  exceeds its statement timeout or outer deadline rolls back and answers
+  `504` with `Retry-After: 2`. Authorization checks `fork` on the source,
+  `diff` on both runs for the metadata diff, and both `diff` and `read_io` on
+  both runs for the step diff; denied requests fail closed with `403`.
 - Compare two runs with `RunReviewer.diff_runs`, `RunReviewer.diff_step`,
   `GET /runs/{run_a}/diff/{run_b}`,
   `GET /runs/{run_a}/diff/{run_b}/steps/{step_key}`, or

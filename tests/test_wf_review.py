@@ -1120,11 +1120,15 @@ VALUES ($1, $2, $3, 'custom.child', 1234, 1, 1, 'succeeded')""",
     )
     await wf_conn.execute(f'ANALYZE "{wf_schema}".jobs')
     await wf_conn.execute(f'ANALYZE "{wf_schema}".wf_step_ledger')
+    from taskq.workflows._sql_diff import (  # pyright: ignore[reportPrivateUsage]  # Why: EXPLAIN must audit the production statements.
+        diff_sql,
+    )
     from taskq.workflows._sql_review import (  # pyright: ignore[reportPrivateUsage]  # Why: EXPLAIN must audit the production statements.
         review_sql,
     )
 
     sql = review_sql(wf_schema)
+    dsql = diff_sql(wf_schema)
     target_wf_json = dumps_jsonb_str({"workflow": "wf_target"})
     checks = (
         ("runs_page", sql.runs_page, (None, 51)),
@@ -1155,6 +1159,15 @@ VALUES ($1, $2, $3, 'custom.child', 1234, 1, 1, 'succeeded')""",
         ("run_node_summary", sql.run_node_summary, (run_id,)),
         ("run_holds", sql.run_holds, (run_id, 101)),
         ("run_child_flows", sql.run_child_flows, (run_id, 101)),
+        # The bounded run-diff pairing: both per-run CTEs must serve from the
+        # workflow-node index over this hostile, interleaved jobs table, not
+        # degenerate into sequential scans now that the shape is a CTE pair
+        # with a FULL OUTER JOIN and LIMIT.
+        (
+            "diff_run_steps_bounded",
+            dsql.run_steps,
+            (run_id, map_run_id, 2000),
+        ),
     )
     for name, statement, args in checks:
         async with wf_conn.transaction():
@@ -1440,3 +1453,124 @@ async def test_large_payload_fan_in_zero_toast_bounded_view_and_batched_stream(
         for parent_id, item in expired_by_id.items()
         if parent_id != expired_parent_id
     )
+
+
+# ── Unit: redaction tracking and bounded parent hydration ────────────────
+
+
+def test_bounded_value_view_reports_whether_redaction_changed_anything() -> None:
+    from taskq._io_redact import bounded_value_view
+
+    clean = bounded_value_view({"note": "ordinary text"})
+    assert clean.redacted is False
+    assert clean.truncated is False
+
+    masked_value = bounded_value_view({"token": "sk-live-0123456789abcdef"})
+    assert masked_value.redacted is True
+
+    masked_key = bounded_value_view({"sk-live-0123456789abcdef": "value"})
+    assert masked_key.redacted is True
+
+    # Container normalization alone (a tuple becoming its JSON list) is not
+    # redaction and must not set the flag.
+    normalized = bounded_value_view({"items": (1, 2, 3)})
+    assert normalized.redacted is False
+
+
+def test_bounded_value_view_positional_census_fields_keep_their_meaning() -> None:
+    view = BoundedValueView({"note": "cut"}, True, "truncated", 17, 23)
+
+    assert view.nodes_walked == 17
+    assert view.chars_served == 23
+    assert view.redacted is False
+
+
+def test_parent_hydration_fails_closed_on_unknown_result_size_under_a_budget() -> None:
+    from taskq.workflows.review import _ParentManifestRow, _plan_parent_hydration
+
+    known = _ParentManifestRow(
+        parent_id=new_job_id(),
+        step_key="small",
+        map_index=None,
+        status="succeeded",
+        result_size_bytes=10,
+        result_missing=False,
+    )
+    unknown = _ParentManifestRow(
+        parent_id=new_job_id(),
+        step_key="legacy",
+        map_index=None,
+        status="succeeded",
+        result_size_bytes=None,
+        result_missing=False,
+    )
+
+    # A bounded plan refuses an unknown size (it cannot be charged honestly)
+    # instead of treating it as free.
+    plan, selected = _plan_parent_hydration(
+        [known, unknown],
+        max_parents=50,
+        max_parent_bytes=512 * 1024,
+        max_total_bytes=2 * 1024 * 1024,
+    )
+    reasons = {row.step_key: reason for row, reason in plan}
+    assert reasons["small"] is None
+    assert reasons["legacy"] == "budget_exceeded"
+    assert [row.step_key for row in selected] == ["small"]
+
+    # An unbounded plan has no budget to defeat, so the unknown size is
+    # simply hydrated.
+    unbounded_plan, unbounded_selected = _plan_parent_hydration(
+        [known, unknown],
+        max_parents=50,
+        max_parent_bytes=None,
+        max_total_bytes=None,
+    )
+    assert all(reason is None for _row, reason in unbounded_plan)
+    assert [row.step_key for row in unbounded_selected] == ["small", "legacy"]
+
+
+@pytest.mark.integration
+async def test_step_io_view_hydrates_legacy_null_size_parents_within_the_byte_budget(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    class Plain(BaseModel):
+        n: int = 1
+
+    async def _plain_base(ctx: StepContext) -> Plain:
+        return Plain(n=2)
+
+    async def _plain_tail(ctx: StepContext, previous: Plain) -> Plain:
+        return Plain(n=previous.n + 1)
+
+    app = WorkflowApp()
+
+    @app.workflow("wf_review_legacy_sizes")
+    def _flow() -> Promise[object]:
+        base = step(_plain_base, key="base")
+        return build(step(_plain_tail, base, key="tail"))
+
+    runner = FlowRunner(app.get("wf_review_legacy_sizes"), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+    assert await runner.drive(claim.flow_id) == "terminal"
+
+    # Legacy rows predate the size stamp; the manifest must fill the exact
+    # uncompressed length so the byte budget still bounds them.
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET result_size_bytes = NULL '
+        "WHERE (metadata->>'flow_id')::uuid = $1",
+        claim.flow_id,
+    )
+    reviewer = RunReviewer(wf_pool, wf_schema, workflow_app=app)
+    view = await reviewer.get_step_io_view(
+        claim.flow_id,
+        StepTarget.parse("tail"),
+        max_parent_bytes=512 * 1024,
+        max_total_bytes=2 * 1024 * 1024,
+    )
+    assert view is not None
+    assert [item.step_key for item in view.upstream] == ["base"]
+    assert all(item.omitted_reason is None for item in view.upstream)
+    assert view.upstream[0].value is not None

@@ -1,15 +1,16 @@
 """The workflow-run page's audited manual fork door.
 
-The node detail panel exposes this action only on a whole, succeeded step,
-and only when both admin actions and mounted workflow definitions are
-configured. The fork service enforces the terminal-source rule. Every applied
-fork and every audited refusal lands an ``admin_audit`` row; the fork itself is
-delegated to :class:`~taskq.workflows.RunReviewer` so the Admin UI never re-implements the
+The node detail panel exposes this action only on a whole, succeeded step of
+a terminal run, and only when both admin actions and mounted workflow
+definitions are configured. The fork service enforces the terminal-source
+rule. Every applied fork and every audited refusal lands an ``admin_audit``
+row; the fork itself is delegated to :class:`~taskq.workflows.RunReviewer` so the Admin UI never re-implements the
 fork transaction, DAG cut, or override validation.
 """
 
 from __future__ import annotations
 
+import hashlib
 import uuid
 from typing import Any, Final
 
@@ -17,9 +18,11 @@ import asyncpg
 from fastapi import APIRouter, Depends, HTTPException, Request
 
 from taskq._io_redact import redact_text
+from taskq._json import dumps_str
 from taskq._json import loads as _json_loads
 from taskq._text import truncate_with_dropped_count
 from taskq.backend._protocol import JobId
+from taskq.web._body import validate_idempotency_key
 from taskq.web._pool import BoundedPool, pool_acquire_timeout
 from taskq.web.admin._factory import (
     get_admin_pool,
@@ -31,9 +34,13 @@ from taskq.web.admin._factory import (
     validate_csrf,
 )
 from taskq.web.admin._wf_actions import DEADLOCK_REFUSAL, RACED_WRITER_ERRORS
+from taskq.web.runs import fork_principal_identity
 
 _MAX_FORK_ERROR_DETAIL_CHARS: Final[int] = 1024
 _SOURCE_LOCK_REFUSAL: Final[str] = "the source run is busy with another writer; retry the fork"
+_FORK_TIMEOUT_REFUSAL: Final[str] = (
+    "the fork write exceeded its deadline and was rolled back; retry"
+)
 
 
 def _safe_fork_detail(exc: Exception | str) -> str:
@@ -110,6 +117,34 @@ def _parse_map_index(raw: object) -> int | None:
         raise ValueError("map_index must be an integer") from None
 
 
+def _admin_fork_run_key(
+    run_id: uuid.UUID,
+    node_key: str,
+    principal_subject: str,
+    idempotency_key: str,
+) -> str:
+    """The retry-scoped run key for one admin fork form submission.
+
+    The key hashes the admin fork salt, the addressed run and node, the
+    uncapped principal subject, and the per-render client nonce: a dropped
+    response retried with the same nonce adopts the same fork run instead of
+    creating a duplicate, while a deliberate repeat fork (fresh nonce) and a
+    different operator (different subject) never collide. The raw nonce is
+    never persisted.
+    """
+    canonical = dumps_str(
+        {
+            "surface": "admin-fork",
+            "run_id": str(run_id),
+            "node_key": node_key,
+            "principal_subject": principal_subject,
+            "idempotency_key": idempotency_key,
+        },
+        sort_keys=True,
+    )
+    return "admin-fork:" + hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
 def register_fork_action(router: APIRouter) -> None:
     """Attach the node-panel manual override + fork route to *router*."""
 
@@ -169,6 +204,7 @@ def register_fork_action(router: APIRouter) -> None:
             ForkSourceNotFoundError,
             ForkSourceNotTerminalError,
             ForkSourceStateError,
+            ForkTimeoutError,
             RunReviewer,
             StepOverride,
             StepTarget,
@@ -198,6 +234,51 @@ def register_fork_action(router: APIRouter) -> None:
         from taskq.web.admin._audit import ANONYMOUS_SUBJECT
 
         fork_principal = principal if principal is not None else ANONYMOUS_SUBJECT
+        # A per-render client nonce makes a lost-response retry idempotent:
+        # the hashed run key isolates principals and never persists the raw
+        # nonce, and a deliberate second fork with the same override simply
+        # uses the fresh key the form generated.
+        raw_idempotency_key = form.get("idempotency_key")
+        if raw_idempotency_key is not None and not isinstance(raw_idempotency_key, str):
+            raise await _refuse_fork(
+                pool,
+                schema=schema,
+                principal=principal,
+                run_id=run_id,
+                node_key=node_key,
+                reason=reason,
+                refusal="idempotency_key form field must be a single value",
+                status_code=400,
+            )
+        try:
+            idempotency_key = (
+                None
+                if raw_idempotency_key in (None, "")
+                else validate_idempotency_key(
+                    raw_idempotency_key, what="idempotency_key form field"
+                )
+            )
+        except HTTPException as exc:
+            raise await _refuse_fork(
+                pool,
+                schema=schema,
+                principal=principal,
+                run_id=run_id,
+                node_key=node_key,
+                reason=reason,
+                refusal=str(exc.detail),
+                status_code=400,
+            ) from exc
+        run_key = (
+            None
+            if idempotency_key is None
+            else _admin_fork_run_key(
+                run_id,
+                node_key,
+                fork_principal_identity(fork_principal),
+                idempotency_key,
+            )
+        )
         reviewer = RunReviewer(
             pool,
             schema,
@@ -210,6 +291,7 @@ def register_fork_action(router: APIRouter) -> None:
                 overrides=[override],
                 principal=fork_principal,
                 reason=reason,
+                run_key=run_key,
             )
         except ForkSourceNotFoundError as exc:
             raise await _refuse_fork(
@@ -232,6 +314,18 @@ def register_fork_action(router: APIRouter) -> None:
                 reason=reason,
                 refusal=str(exc),
                 status_code=409,
+            ) from exc
+        except ForkTimeoutError as exc:
+            raise await _refuse_fork(
+                pool,
+                schema=schema,
+                principal=principal,
+                run_id=run_id,
+                node_key=node_key,
+                reason=reason,
+                refusal=_FORK_TIMEOUT_REFUSAL,
+                status_code=504,
+                headers={"Retry-After": "2"},
             ) from exc
         except WorkflowForkError as exc:
             raise await _refuse_fork(
@@ -285,5 +379,6 @@ def register_fork_action(router: APIRouter) -> None:
             "status": "forked",
             "run_id": str(flow_id),
             "source_run_id": str(run_id),
+            "created": result.claim.created,
             "url": f"{base_path}/workflows/{flow_id}",
         }

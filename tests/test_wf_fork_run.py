@@ -14,19 +14,25 @@ from __future__ import annotations
 
 import asyncio
 import enum
-from collections.abc import Sequence
+from collections.abc import AsyncGenerator, Sequence
+from contextlib import asynccontextmanager
 from dataclasses import replace
-from typing import Any, cast
+from typing import Annotated, Any, Literal, cast
 from uuid import UUID
 
 import asyncpg
 import pytest
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from taskq._ids import new_uuid
 from taskq._json import loads as _json_loads
 from taskq.backend._protocol import JobId
 from taskq.exceptions import MaxActiveRunsExceededError
+from taskq.testing.otel import (
+    counter_data_points,
+    histogram_points,
+    setup_meter,
+)
 from taskq.workflows import (
     DONE,
     Chain,
@@ -37,9 +43,11 @@ from taskq.workflows import (
     ForkOverrideValidationError,
     ForkPlanTooLargeError,
     ForkRequestConflictError,
+    ForkRunResult,
     ForkSourceNotFoundError,
     ForkSourceNotTerminalError,
     ForkSourceStateError,
+    ForkTimeoutError,
     ForkWorkflowMismatchError,
     Promise,
     Refine,
@@ -62,10 +70,12 @@ from taskq.workflows import (
     sink,
     step,
 )
+from taskq.workflows import fork as fork_module
 from taskq.workflows._root_metadata import (
     RESERVED_ROOT_METADATA_KEYS,
     refuse_reserved_root_metadata,
 )
+from taskq.workflows._sql_fork import fork_sql
 from taskq.workflows.api._app import CompiledWorkflow
 from taskq.workflows.api._graph import BodyFn, NodeDecl, result_type_from_body
 from taskq.workflows.fork import (
@@ -80,6 +90,7 @@ from taskq.workflows.fork import (
     validate_fork_source_rows,
 )
 from taskq.workflows.targets import StepTarget
+from tests._wf_fixtures import StatementFaultPool, StatementRecordingPool
 
 
 def _suffix() -> str:
@@ -157,6 +168,104 @@ class ForkLoopOutcome(BaseModel):
 
 class ForkChainOutcome(enum.Enum):
     OK = "ok"
+
+
+class ForkLooseReport(BaseModel):
+    model_config = ConfigDict(extra="allow")
+    n: int = 0
+    note: str = ""
+
+
+class _OpaqueUnvalidatedType:
+    """Custom runtime object with no Pydantic core schema."""
+
+
+type _AliasedLoopReturn = Done[ForkLoopOutcome] | Refine[ForkLoopCarry]
+type _AliasedExitReturn = ForkReport | Exit[ForkReport]
+type _AliasedReportList = list[ForkReport]
+type _GenericExitReturn[T] = T | Exit[T]
+type _GenericReportList[T] = list[T]
+
+
+async def _u_generic_exit_step(
+    ctx: StepContext, entry: ForkEntry
+) -> _GenericExitReturn[ForkReport]:
+    return Exit(ForkReport(n=entry.factor, note="generic-exit"))
+
+
+async def _u_generic_report_list(
+    ctx: StepContext, entry: ForkEntry
+) -> _GenericReportList[ForkReport]:
+    return [ForkReport(n=entry.factor, note="generic-item")]
+
+
+async def _u_aliased_loop_body(ctx: StepContext, carry: ForkLoopCarry) -> _AliasedLoopReturn:
+    return Done(ForkLoopOutcome(total=carry.count))
+
+
+async def _u_aliased_exit_step(ctx: StepContext, entry: ForkEntry) -> _AliasedExitReturn:
+    return Exit(ForkReport(n=entry.factor, note="exit"))
+
+
+async def _u_aliased_report_list(ctx: StepContext, entry: ForkEntry) -> _AliasedReportList:
+    return [ForkReport(n=entry.factor, note="item")]
+
+
+async def _u_annotated_positive(ctx: StepContext, entry: ForkEntry) -> Annotated[int, Field(gt=0)]:
+    return entry.factor
+
+
+async def _u_annotated_exit_positive(
+    ctx: StepContext, entry: ForkEntry
+) -> Exit[Annotated[int, Field(gt=0)]]:
+    return Exit(entry.factor)
+
+
+class ForkTagCounted(BaseModel):
+    kind: Literal["cat"]
+    n: int
+
+
+class ForkTagDefault(BaseModel):
+    kind: Literal["dog"] = "dog"
+    note: str = "good"
+
+
+async def _u_annotated_tagged(
+    ctx: StepContext, entry: ForkEntry
+) -> Annotated[ForkTagCounted | ForkTagDefault, Field(discriminator="kind")]:
+    return ForkTagCounted(kind="cat", n=entry.factor)
+
+
+async def _u_annotated_tagged_loop(
+    ctx: StepContext, carry: ForkLoopCarry
+) -> Annotated[Done[ForkTagCounted] | Refine[ForkLoopCarry], Field(discriminator="kind")]:
+    return Done(ForkTagCounted(kind="cat", n=carry.count))
+
+
+async def _u_opaque_return(ctx: StepContext, entry: ForkEntry) -> _OpaqueUnvalidatedType:
+    return _OpaqueUnvalidatedType()
+
+
+async def _u_loose_base(ctx: StepContext, entry: ForkEntry) -> ForkLooseReport:
+    return ForkLooseReport(n=entry.factor, note="base")
+
+
+async def _u_loose_stop(ctx: StepContext, report: ForkLooseReport) -> Exit[ForkLooseReport]:
+    return Exit(ForkLooseReport(n=report.n + 100, note="exit"))
+
+
+async def _u_loose_tail1(ctx: StepContext, report: ForkLooseReport) -> ForkLooseReport:
+    return ForkLooseReport(n=report.n + 1, note=f"tail1:{report.note}")
+
+
+async def _u_loose_tail2(ctx: StepContext, report: ForkLooseReport) -> ForkLooseReport:
+    extras = dict(report.model_extra or {})
+    return ForkLooseReport(n=report.n + 1, note=f"tail2-extras={extras}")
+
+
+async def _u_tagged_report(ctx: StepContext, tag: str) -> ForkReport:
+    return ForkReport(n=1, note=tag)
 
 
 _CALLS: dict[str, int] = {}
@@ -531,18 +640,41 @@ def _source_row(
         status=status,
         attempt=1,
         max_attempts=3,
-        payload_raw="{}",
-        payload_md5="payload",
         result_size_bytes=None if result is None else len(result.encode("utf-8")),
         result_expires_at=None,
         result_missing=result_missing,
         result_expired=result_expired,
-        result_md5=None if result is None else "result-md5",
         metadata_md5="metadata",
         copy_result=result,
         copy_payload="{}",
+        copy_loaded=True,
         metadata={},
     )
+
+
+class _ConcurrentMutationPool(StatementRecordingPool):
+    """Real-pool proxy that commits one concurrent source mutation mid-fork.
+
+    The mutation runs on the write transaction's checkout — between the
+    preflight snapshot and the locked re-read — through the caller's own
+    side connection, exactly the concurrent-writer window the fingerprint
+    comparison exists to catch.
+    """
+
+    def __init__(self, pool: asyncpg.Pool, *, mutate: Any) -> None:
+        super().__init__(pool)
+        self._mutate = mutate
+        self._checkouts = 0
+
+    @asynccontextmanager
+    async def acquire(self, **kwargs: object) -> AsyncGenerator[Any]:
+        self._checkouts += 1
+        if self._checkouts == 2:
+            # Checkout 1 is the preflight read region; checkout 2 opens the
+            # write transaction, so the mutation lands between the snapshots.
+            await self._mutate()
+        async with super().acquire(**kwargs) as conn:
+            yield conn
 
 
 # ── Unit: compile-time metadata and reserved root metadata ──────────────
@@ -572,6 +704,188 @@ def test_reserved_root_metadata_rejects_wf_fork() -> None:
     assert "wf_fork" in RESERVED_ROOT_METADATA_KEYS
     with pytest.raises(ValueError, match="wf_fork"):
         refuse_reserved_root_metadata({"wf_fork": {"forked_from_run_id": "forged"}})
+
+
+def test_pep695_type_aliases_and_schema_errors_honour_fork_override_validation() -> None:
+    # 1. PEP 695 alias inside Done[...] must validate overrides instead of collapsing to object.
+    loop_app = WorkflowApp()
+    loop_name = f"wf_fork_alias_loop_{_suffix()}"
+
+    @loop_app.workflow(loop_name)
+    def _loop_flow() -> Promise[Any]:
+        return build(loop("refine", _u_aliased_loop_body, initial=ForkLoopCarry(count=1)))
+
+    with pytest.raises(ForkOverrideValidationError):
+        plan_fork(
+            loop_app.get(loop_name),
+            source_run_id=JobId(new_uuid()),
+            overrides={"refine": {"total": "not-an-int"}},
+        )
+
+    # 2. PEP 695 alias wrapping an Exit union must accept a valid data override.
+    exit_app = WorkflowApp()
+    exit_name = f"wf_fork_alias_exit_{_suffix()}"
+
+    @exit_app.workflow(exit_name)
+    def _exit_flow() -> Promise[_AliasedExitReturn]:
+        return build(step(_u_aliased_exit_step, ForkEntry(), key="stop"))
+
+    exit_plan = plan_fork(
+        exit_app.get(exit_name),
+        source_run_id=JobId(new_uuid()),
+        overrides={"stop": ForkReport(n=5, note="override")},
+    )
+    assert exit_plan.overridden_steps == ("stop",)
+
+    # 3. PEP 695 alias for a list parent in gather must accept a flattened list override.
+    gather_app = WorkflowApp()
+    gather_name = f"wf_fork_alias_gather_{_suffix()}"
+
+    @gather_app.workflow(gather_name)
+    def _gather_flow() -> Promise[ForkReport]:
+        left = step(_u_aliased_report_list, ForkEntry(), key="left")
+        right = step(_u_aliased_report_list, ForkEntry(), key="right")
+        joined = gather([left, right])
+        return build(step(_u_combine, joined, key="final"))
+
+    gather_plan = plan_fork(
+        gather_app.get(gather_name),
+        source_run_id=JobId(new_uuid()),
+        overrides={"gather": [ForkReport(n=7, note="flat")]},
+    )
+    assert gather_plan.overridden_steps == ("gather",)
+
+    # 4. Schema-generation failures must surface as typed ForkOverrideValidationError.
+    opaque_app = WorkflowApp()
+    opaque_name = f"wf_fork_opaque_return_{_suffix()}"
+
+    @opaque_app.workflow(opaque_name)
+    def _opaque_flow() -> Promise[Any]:
+        return build(step(_u_opaque_return, ForkEntry(), key="opaque"))
+
+    with pytest.raises(ForkOverrideValidationError):
+        plan_fork(
+            opaque_app.get(opaque_name),
+            source_run_id=JobId(new_uuid()),
+            overrides={"opaque": {"any": "value"}},
+        )
+
+
+def test_parameterized_pep695_aliases_specialize_fork_result_types() -> None:
+    exit_app = WorkflowApp()
+    exit_name = f"wf_fork_generic_alias_exit_{_suffix()}"
+
+    @exit_app.workflow(exit_name)
+    def _exit_flow() -> Promise[_GenericExitReturn[ForkReport]]:
+        return build(step(_u_generic_exit_step, ForkEntry(), key="stop"))
+
+    exit_plan = plan_fork(
+        exit_app.get(exit_name),
+        source_run_id=JobId(new_uuid()),
+        overrides={"stop": ForkReport(n=5, note="override")},
+    )
+    assert exit_plan.overridden_steps == ("stop",)
+
+    gather_app = WorkflowApp()
+    gather_name = f"wf_fork_generic_alias_gather_{_suffix()}"
+
+    @gather_app.workflow(gather_name)
+    def _gather_flow() -> Promise[ForkReport]:
+        left = step(_u_generic_report_list, ForkEntry(), key="left")
+        right = step(_u_generic_report_list, ForkEntry(), key="right")
+        joined = gather([left, right])
+        return build(step(_u_combine, joined, key="final"))
+
+    gather_compiled = gather_app.get(gather_name)
+    assert gather_compiled.nodes["gather"].result_type == list[ForkReport]
+    gather_plan = plan_fork(
+        gather_compiled,
+        source_run_id=JobId(new_uuid()),
+        overrides={"gather": [ForkReport(n=7, note="flat")]},
+    )
+    assert gather_plan.overridden_steps == ("gather",)
+
+
+def test_annotated_metadata_survives_to_fork_override_validation() -> None:
+    # Field constraints and union discriminators ride ``Annotated`` metadata;
+    # the alias-resolution walk must not strip the shell before the declared
+    # result type reaches override validation.
+    constraint_app = WorkflowApp()
+    constraint_name = f"wf_fork_annotated_constraint_{_suffix()}"
+
+    @constraint_app.workflow(constraint_name)
+    def _constraint_flow() -> Promise[Any]:
+        return build(step(_u_annotated_positive, ForkEntry(), key="positive"))
+
+    with pytest.raises(ForkOverrideValidationError):
+        plan_fork(
+            constraint_app.get(constraint_name),
+            source_run_id=JobId(new_uuid()),
+            overrides={"positive": -1},
+        )
+    assert plan_fork(
+        constraint_app.get(constraint_name),
+        source_run_id=JobId(new_uuid()),
+        overrides={"positive": 5},
+    ).overridden_steps == ("positive",)
+
+    # The same constraint under an ``Exit[...]`` payload shell.
+    exit_wrapped_app = WorkflowApp()
+    exit_wrapped_name = f"wf_fork_annotated_exit_{_suffix()}"
+
+    @exit_wrapped_app.workflow(exit_wrapped_name)
+    def _exit_wrapped_flow() -> Promise[Any]:
+        return build(step(_u_annotated_exit_positive, ForkEntry(), key="stop"))
+
+    with pytest.raises(ForkOverrideValidationError):
+        plan_fork(
+            exit_wrapped_app.get(exit_wrapped_name),
+            source_run_id=JobId(new_uuid()),
+            overrides={"stop": -1},
+        )
+
+    # A discriminated union's discriminator must survive: with it present, a
+    # payload missing the tag key is refused, where the stripped union would
+    # accept it through the member whose tag defaults.
+    tagged_app = WorkflowApp()
+    tagged_name = f"wf_fork_annotated_tagged_{_suffix()}"
+
+    @tagged_app.workflow(tagged_name)
+    def _tagged_flow() -> Promise[Any]:
+        return build(step(_u_annotated_tagged, ForkEntry(), key="tagged"))
+
+    with pytest.raises(ForkOverrideValidationError):
+        plan_fork(
+            tagged_app.get(tagged_name),
+            source_run_id=JobId(new_uuid()),
+            overrides={"tagged": {"note": "missing-kind"}},
+        )
+    assert plan_fork(
+        tagged_app.get(tagged_name),
+        source_run_id=JobId(new_uuid()),
+        overrides={"tagged": {"kind": "cat", "n": 3}},
+    ).overridden_steps == ("tagged",)
+
+    # The whole-loop result type keeps the shell's discriminator through the
+    # Done-payload extraction, so a whole-node override is held to the tag.
+    loop_app = WorkflowApp()
+    loop_name = f"wf_fork_annotated_loop_{_suffix()}"
+
+    @loop_app.workflow(loop_name)
+    def _tagged_loop_flow() -> Promise[Any]:
+        return build(loop("refine", _u_annotated_tagged_loop, initial=ForkLoopCarry(count=1)))
+
+    with pytest.raises(ForkOverrideValidationError):
+        plan_fork(
+            loop_app.get(loop_name),
+            source_run_id=JobId(new_uuid()),
+            overrides={"refine": {"n": 3}},
+        )
+    assert plan_fork(
+        loop_app.get(loop_name),
+        source_run_id=JobId(new_uuid()),
+        overrides={"refine": {"kind": "cat", "n": 3}},
+    ).overridden_steps == ("refine",)
 
 
 # ── Unit: DAG cut planning ──────────────────────────────────────────────
@@ -872,6 +1186,20 @@ def test_fork_request_alias_and_empty_request_validation() -> None:
         asyncio.run(runner.fork_run(JobId(new_uuid()), key="one", run_key="two"))
 
 
+def test_fork_write_timeout_rejects_zero_before_opening_a_pool() -> None:
+    app, name = _static_workflow()
+    runner = FlowRunner(app.get(name), cast("Any", object()), "taskq")
+
+    with pytest.raises(ValueError, match="write_timeout must be a positive finite number"):
+        asyncio.run(
+            runner.fork_run(
+                JobId(new_uuid()),
+                overrides={"left": ForkReport(n=1)},
+                write_timeout=0,
+            )
+        )
+
+
 @pytest.mark.parametrize(
     ("target", "value"),
     [
@@ -1080,11 +1408,15 @@ def test_fork_validates_nested_truncated_gather_detail_parents() -> None:
     )
     inner_key = next(key for key in gathers if key != outer_key)
     truncated = '{"value": [], "__truncated__": 1, "detail_home": "parents"}'
+    # A real terminal run carries a row for every static node, the pending
+    # "final" included (the create path materializes the whole graph), so the
+    # graph-drift fail-closed check sees the complete snapshot.
     rows = {
         "base": _source_row("base"),
         "left": _source_row("left"),
         "right": _source_row("right"),
         "tail": _source_row("tail"),
+        "final": _source_row("final"),
         inner_key: _source_row(inner_key, result=truncated),
         outer_key: _source_row(outer_key, result=truncated),
     }
@@ -1653,6 +1985,91 @@ async def test_fork_from_steps_recovers_exit_descendant_closure(
 
 
 @pytest.mark.integration
+async def test_fork_from_steps_below_preserved_exit_skip_does_not_feed_skip_envelope(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app = WorkflowApp()
+    name = f"wf_fork_exit_deep_recovery_{_suffix()}"
+
+    @app.workflow(name)
+    def _flow() -> Promise[ForkLooseReport]:
+        head = step(_u_loose_base, ForkEntry(), key="head")
+        stop = step(_u_loose_stop, head, key="stop")
+        tail1 = step(_u_loose_tail1, stop, key="tail1")
+        tail2 = step(_u_loose_tail2, tail1, key="tail2")
+        return build(tail2)
+
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    claim = await runner.create_flow(input=ForkEntry())
+    assert await runner.drive(claim.flow_id) == "terminal"
+
+    # tail2's declared parent tail1 holds an internal skip envelope (the exit
+    # skipped it), so re-running tail2 from below the skip must fail closed
+    # naming tail1 rather than feeding the envelope as parent data.
+    with pytest.raises(ForkSourceStateError) as exc_info:
+        await runner.fork_run(claim.flow_id, from_steps={"tail2"})
+    assert ("tail1", "exit_skipped") in exc_info.value.issues
+
+    roots = await wf_pool.fetch(
+        f"SELECT count(*)::int AS roots FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
+    )
+    assert roots[0]["roots"] == 1, "the refused fork must write no rows"
+
+
+@pytest.mark.integration
+async def test_fork_after_additive_graph_change_does_not_reorder_gather_inputs(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    name = f"wf_fork_additive_gather_{_suffix()}"
+
+    v1_app = WorkflowApp()
+
+    @v1_app.workflow(name)
+    def _flow_v1() -> Promise[ForkReport]:
+        existing = step(_u_tagged_report, "x", key="x")
+        joined = gather([existing])
+        return build(step(_u_combine, joined, key="final"))
+
+    v1_runner = FlowRunner(v1_app.get(name), wf_pool, wf_schema)
+    source_claim = await v1_runner.create_flow()
+    assert await v1_runner.drive(source_claim.flow_id) == "terminal"
+
+    # Simulate a redeployed process registering the evolved workflow definition.
+    from taskq.workflows.definitions import get_registry
+
+    get_registry()._workflows.pop(name, None)  # pyright: ignore[reportPrivateUsage]  # Why: redeploy replaces the process-wide definition registry entry.
+
+    v2_app = WorkflowApp()
+
+    @v2_app.workflow(name)
+    def _flow_v2() -> Promise[ForkReport]:
+        added = step(_u_tagged_report, "aa", key="aa")
+        existing = step(_u_tagged_report, "x", key="x")
+        joined = gather([added, existing])
+        return build(step(_u_combine, joined, key="final"))
+
+    v2_runner = FlowRunner(v2_app.get(name), wf_pool, wf_schema)
+    fresh_claim = await v2_runner.create_flow()
+    assert await v2_runner.drive(fresh_claim.flow_id) == "terminal"
+    fresh_result = await v2_runner.result(fresh_claim.flow_id)
+
+    # The evolved graph's new "aa" node has no source row, so the fork fails
+    # closed naming it: accepting it would mix UUID epochs and reorder the
+    # gather's inputs ([x, aa] instead of [aa, x]).
+    with pytest.raises(ForkSourceStateError) as exc_info:
+        await v2_runner.fork_run(source_claim.flow_id, from_steps={"aa"})
+    assert ("aa", "missing") in exc_info.value.issues
+
+    roots = await wf_pool.fetch(
+        f"SELECT count(*)::int AS roots FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
+    )
+    assert roots[0]["roots"] == 2, "source + fresh run only; the refused fork wrote no rows"
+    assert fresh_result == {"n": 2, "note": "aa+x"}
+
+
+@pytest.mark.integration
 async def test_fork_preserves_exit_skip_from_a_copied_parallel_branch(
     wf_schema: str,
     wf_pool: asyncpg.Pool,
@@ -1995,9 +2412,11 @@ async def test_fork_run_key_idempotency_and_conflict(
     wf_conn: asyncpg.Connection,
     wf_schema: str,
     wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     app, name = _static_workflow()
     source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    reader = setup_meter(monkeypatch)
     runner = FlowRunner(app.get(name), wf_pool, wf_schema)
     first = await runner.fork_run(
         source_id,
@@ -2016,6 +2435,11 @@ async def test_fork_run_key_idempotency_and_conflict(
     )
     assert duplicate.claim.created is False
     assert duplicate.claim.flow_id == first.claim.flow_id
+    duration_points = histogram_points(reader, "taskq.workflow.fork.duration_seconds")
+    assert [point.attributes for point in duration_points] == [
+        {"outcome": "created"},
+        {"outcome": "replayed"},
+    ]
     roots = int(
         await wf_conn.fetchval(
             f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
@@ -2175,3 +2599,362 @@ async def test_fork_run_reservations_and_source_state_validation(
         )
         == roots_before
     )
+
+
+# ── Integration: plan budget before detoasting, legacy sizes, failure
+# injection, and the bounded write transaction ────────────────────────────
+
+
+@pytest.mark.integration
+async def test_fork_plan_budget_refuses_oversized_source_before_reading_results(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    huge = "x" * 200_000
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET result = $1, result_size_bytes = $2 '
+        "WHERE (metadata->>'flow_id')::uuid = $3 AND step_key = 'base'",
+        f'{{"value": {{"note": "{huge}", "n": 1}}}}',
+        200_000,
+        source_id,
+    )
+    monkeypatch.setattr(fork_module, "FORK_PLAN_MAX_BYTES", 1024)
+    recording_pool = StatementRecordingPool(wf_pool)
+    runner = FlowRunner(app.get(name), recording_pool, wf_schema)
+
+    with pytest.raises(ForkPlanTooLargeError, match="byte budget"):
+        await runner.fork_run(source_id, from_steps={"final"})
+
+    preflight_statements = [sql for sql, _ in recording_pool.statements if "octet_length" in sql]
+    assert len(preflight_statements) == 1, "the preflight must be the single sizing read"
+    prepared = await wf_conn.prepare(preflight_statements[0])
+    projected = {attribute.name for attribute in prepared.get_attributes()}
+    assert {"payload", "result", "result_md5", "payload_md5"}.isdisjoint(projected), (
+        f"the preflight must not project result or payload columns: {projected}"
+    )
+    # The write transaction never opens: no FOR SHARE lock and no copy-loaded
+    # snapshot ran before the refusal.
+    assert not any("FOR SHARE" in sql for sql, _ in recording_pool.statements)
+    assert not any("copy_result" in sql for sql, _ in recording_pool.statements)
+    roots = int(
+        await wf_conn.fetchval(
+            f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
+        )
+    )
+    assert roots == 1
+
+
+@pytest.mark.integration
+async def test_fork_seeds_legacy_null_result_sizes_with_exact_byte_length(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    # Legacy rows predate the result_size_bytes stamp: the fork must still
+    # enforce and seed the exact uncompressed byte length.
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET result_size_bytes = NULL '
+        "WHERE (metadata->>'flow_id')::uuid = $1",
+        source_id,
+    )
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    forked = await runner.fork_run(source_id, from_steps={"final"})
+    assert await runner.drive(forked.claim.flow_id) == "terminal"
+
+    seeded = await wf_conn.fetch(
+        f'SELECT step_key, result, result_size_bytes FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND metadata ? 'wf_fork_seed'",
+        forked.claim.flow_id,
+    )
+    assert seeded
+    for row in seeded:
+        if row["result"] is None:
+            assert row["result_size_bytes"] is None
+        else:
+            exact = await wf_conn.fetchval("SELECT octet_length($1::jsonb::text)", row["result"])
+            assert row["result_size_bytes"] == exact, row["step_key"]
+
+
+@pytest.mark.integration
+async def test_fork_refuses_when_source_mutates_between_preflight_and_lock(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    roots_before = int(
+        await wf_conn.fetchval(
+            f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
+        )
+    )
+
+    async def _mutate_source_step() -> None:
+        # A concurrent re-execution of the source's base step: new attempt,
+        # new result, new hash receipt — every fingerprint leg changes.
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs SET attempt = attempt + 1, result = $1, '
+            "result_size_bytes = $2, "
+            "metadata = jsonb_set(metadata, '{wf_result_hash,value}', to_jsonb($3::text)) "
+            "WHERE (metadata->>'flow_id')::uuid = $4 AND step_key = 'base'",
+            '{"value": {"n": 41, "note": "replayed"}}',
+            34,
+            "replayed-hash",
+            source_id,
+        )
+
+    mutating_pool = _ConcurrentMutationPool(wf_pool, mutate=_mutate_source_step)
+    runner = FlowRunner(app.get(name), mutating_pool, wf_schema)
+
+    with pytest.raises(ForkSourceStateError) as exc_info:
+        await runner.fork_run(source_id, from_steps={"final"})
+    assert exc_info.value.issues == ((str(source_id), "changed"),)
+    assert (
+        int(
+            await wf_conn.fetchval(
+                f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
+            )
+        )
+        == roots_before
+    )
+
+
+@pytest.mark.integration
+async def test_fork_mid_transaction_failure_rolls_back_every_fork_row_and_audit(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    roots_before = int(
+        await wf_conn.fetchval(
+            f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
+        )
+    )
+    audit_before = int(await wf_conn.fetchval(f'SELECT count(*) FROM "{wf_schema}".admin_audit'))
+    root_start_sql = fork_sql(wf_schema).root_start
+    fault_pool = StatementFaultPool(wf_pool, fault_statement=root_start_sql)
+    runner = FlowRunner(app.get(name), fault_pool, wf_schema)
+
+    with pytest.raises(asyncpg.InterfaceError, match="connection dropped"):
+        await runner.fork_run(
+            source_id,
+            overrides={"left": ForkReport(n=4)},
+            principal="operator-alice",
+            reason="must not survive a mid-transaction failure",
+        )
+    assert (
+        int(
+            await wf_conn.fetchval(
+                f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
+            )
+        )
+        == roots_before
+    )
+    assert not await wf_conn.fetchval(
+        f"SELECT EXISTS (SELECT 1 FROM \"{wf_schema}\".jobs WHERE metadata ? 'wf_fork_seed')"
+    ), "a rolled-back fork must leave zero seeded rows"
+    assert int(await wf_conn.fetchval(f'SELECT count(*) FROM "{wf_schema}".admin_audit')) == (
+        audit_before
+    ), "the direct engine path writes its audit row inside the transaction"
+
+
+@pytest.mark.integration
+async def test_concurrent_same_run_key_forks_create_one_run_or_refuse_conflict(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+
+    identical = await asyncio.gather(
+        runner.fork_run(source_id, overrides={"left": ForkReport(n=4)}, run_key="race-identical"),
+        runner.fork_run(source_id, overrides={"left": ForkReport(n=4)}, run_key="race-identical"),
+    )
+    created = [result.claim.created for result in identical]
+    assert created.count(True) == 1, identical
+    assert created.count(False) == 1, identical
+    assert {result.claim.flow_id for result in identical} == {identical[0].claim.flow_id}, (
+        "the losing racer must adopt the winner's run"
+    )
+
+    conflicting = await asyncio.gather(
+        runner.fork_run(source_id, overrides={"left": ForkReport(n=5)}, run_key="race-conflict"),
+        runner.fork_run(source_id, overrides={"left": ForkReport(n=6)}, run_key="race-conflict"),
+        return_exceptions=True,
+    )
+    outcomes = {type(outcome) for outcome in conflicting}
+    assert outcomes <= {ForkRunResult, ForkRequestConflictError}
+    assert any(isinstance(outcome, ForkRequestConflictError) for outcome in conflicting)
+    assert (
+        sum(
+            1
+            for outcome in conflicting
+            if isinstance(outcome, ForkRunResult) and outcome.claim.created
+        )
+        == 1
+    )
+
+    roots = int(
+        await wf_conn.fetchval(
+            f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
+        )
+    )
+    assert roots == 3, "source + one identical-race fork + one conflicting-race fork"
+
+
+@pytest.mark.integration
+async def test_fork_write_deadline_rolls_back_and_records_timeout_telemetry(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    reader = setup_meter(monkeypatch)
+    roots_before = int(
+        await wf_conn.fetchval(
+            f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
+        )
+    )
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+
+    # A competing FOR UPDATE on the source root stalls the fork's FOR SHARE
+    # past its write deadline: the outer deadline cancels the blocked
+    # statement and the whole transaction rolls back.
+    async with wf_conn.transaction():
+        await wf_conn.execute(
+            f'SELECT id FROM "{wf_schema}".jobs '
+            "WHERE id = $1 AND step_key = '__flow__' FOR UPDATE",
+            source_id,
+        )
+        with pytest.raises(ForkTimeoutError) as exc_info:
+            await runner.fork_run(
+                source_id,
+                overrides={"left": ForkReport(n=4)},
+                write_timeout=0.05,
+            )
+        assert exc_info.value.reason == "deadline"
+        assert exc_info.value.source_run_id == source_id
+
+    assert (
+        int(
+            await wf_conn.fetchval(
+                f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
+            )
+        )
+        == roots_before
+    )
+    timeout_points = counter_data_points(reader, "taskq.workflow.fork.timeouts")
+    assert [point.attributes for point in timeout_points] == [{"reason": "deadline"}]
+    duration_points = histogram_points(reader, "taskq.workflow.fork.duration_seconds")
+    assert [point.attributes for point in duration_points] == [{"outcome": "timeout"}]
+
+
+@pytest.mark.integration
+async def test_fork_statement_timeout_rolls_back_with_typed_refusal(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    reader = setup_meter(monkeypatch)
+    roots_before = int(
+        await wf_conn.fetchval(
+            f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
+        )
+    )
+    lock_statement = fork_sql(wf_schema).source_root_lock
+    fault_pool = StatementFaultPool(
+        wf_pool,
+        fault_statement=lock_statement,
+        fault=asyncpg.exceptions.QueryCanceledError("canceling statement due to statement timeout"),
+    )
+    runner = FlowRunner(app.get(name), fault_pool, wf_schema)
+
+    with pytest.raises(ForkTimeoutError) as exc_info:
+        await runner.fork_run(source_id, overrides={"left": ForkReport(n=4)})
+    assert exc_info.value.reason == "statement_timeout"
+    assert exc_info.value.timeout_s == fork_module.FORK_STATEMENT_TIMEOUT_MS / 1000
+
+    assert (
+        int(
+            await wf_conn.fetchval(
+                f"SELECT count(*) FROM \"{wf_schema}\".jobs WHERE step_key = '__flow__'"
+            )
+        )
+        == roots_before
+    )
+    timeout_points = counter_data_points(reader, "taskq.workflow.fork.timeouts")
+    assert [point.attributes for point in timeout_points] == [{"reason": "statement_timeout"}]
+
+
+@pytest.mark.integration
+async def test_fork_seeded_rows_match_freshly_created_rows_on_shared_columns(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    fresh = await runner.create_flow(input=ForkEntry())
+    assert await runner.drive(fresh.flow_id) == "terminal"
+    forked = await runner.fork_run(source_id, from_steps={"final"})
+    assert await runner.drive(forked.claim.flow_id) == "terminal"
+
+    shared_columns = (
+        "step_key, actor, queue, payload, max_attempts, retry_kind, priority, "
+        "start_to_close, retry_base_seconds, retry_cap_seconds, retry_backoff, "
+        "retry_jitter, metadata->'rate_limits' AS rate_limits, "
+        "metadata->'reservations' AS reservations"
+    )
+    fresh_rows = {
+        row["step_key"]: row
+        for row in await wf_conn.fetch(
+            f'SELECT {shared_columns} FROM "{wf_schema}".jobs '
+            "WHERE (metadata->>'flow_id')::uuid = $1 AND map_index IS NULL "
+            "AND step_key <> '__flow__'",
+            fresh.flow_id,
+        )
+    }
+    seeded_rows = await wf_conn.fetch(
+        f'SELECT {shared_columns} FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND metadata ? 'wf_fork_seed' "
+        "AND step_key = ANY($2::text[])",
+        forked.claim.flow_id,
+        ["base", "left", "right"],
+    )
+    assert {row["step_key"] for row in seeded_rows} == {"base", "left", "right"}, (
+        "the fork must seed the whole copied prefix"
+    )
+    for row in seeded_rows:
+        twin = fresh_rows[row["step_key"]]
+        for column in (
+            "actor",
+            "queue",
+            "payload",
+            "max_attempts",
+            "retry_kind",
+            "priority",
+            "start_to_close",
+            "retry_base_seconds",
+            "retry_cap_seconds",
+            "retry_backoff",
+            "retry_jitter",
+            "rate_limits",
+            "reservations",
+        ):
+            assert row[column] == twin[column], (row["step_key"], column)

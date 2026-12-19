@@ -331,7 +331,9 @@ async def read_map_aggregate(
 
     # Keep all item rows (including route arms <parent>.item:<type-tag>, even
     # if a route type is named join). A fork may instead materialize only the
-    # seeded auto-join; its full result is the same aggregate input.
+    # seeded auto-join; its full result is the same aggregate input. A swept
+    # item row (result NULL) never hydrates: only the seeded auto-join is
+    # retained result-less so its expiry can fail closed below.
     join_rows = [
         r
         for r in rows
@@ -340,7 +342,8 @@ async def read_map_aggregate(
     rows = [
         r
         for r in rows
-        if ".item:" in str(r["step_key"]) or not str(r["step_key"]).endswith(".join")
+        if r["result"] is not None
+        and (".item:" in str(r["step_key"]) or not str(r["step_key"]).endswith(".join"))
     ]
     results: list[Any] = []
     if not rows and len(join_rows) == 1:
@@ -352,6 +355,16 @@ async def read_map_aggregate(
             seed = cast("dict[str, object]", metadata).get("wf_fork_seed")
         if isinstance(seed, dict):
             raw_result = join_row["result"]
+            if raw_result is None:
+                # The fork copied only the seeded auto-join and retention has
+                # since swept its result: the collected aggregate is gone and
+                # no item detail rows exist to rebuild it, so the read fails
+                # closed instead of reporting a plausible empty map.
+                raise WorkflowResultDetailUnavailableError(
+                    node_id=join_row["id"],
+                    step_key=str(join_row["step_key"]),
+                    reason="the seeded map join's result expired and its item detail rows are absent",
+                )
             carries_marker, _marker = truncation_marker(raw_result)
             if carries_marker:
                 raise WorkflowResultDetailUnavailableError(

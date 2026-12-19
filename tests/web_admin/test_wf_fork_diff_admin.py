@@ -298,17 +298,48 @@ def test_the_run_page_script_renders_the_fork_form_and_handles_result_and_refusa
     assert "Reason for fork" in labels.values(), fork
     assert fork["describedById"] and fork["errorRole"] == "alert", fork
     assert fork["feedbackRole"] == "status" and fork["feedbackLive"] == "polite", fork
+
+    # A dropped response fails visibly and re-enables the submit button; the
+    # retry reuses the same idempotency key so the server adopts the
+    # already-committed fork instead of creating a duplicate.
+    assert "The fork failed: the network dropped the response" in fork["lostErrorText"], fork
+    assert fork["lostErrorHidden"] is False, fork
+    assert fork["lostButtonEnabled"] is True, fork
+    assert fork["retryReusedKey"] is True, fork
+
     assert fork["requestUrl"] == f"{run_url}/nodes/done/fork", fork
     assert fork["requestFields"]["override"] == '{"note":"override"}', fork
     assert fork["requestFields"]["reason"] == "operator override", fork
     assert fork["requestFields"]["csrf_token"] == "the-csrf-token", fork
+    assert fork["requestFields"]["idempotency_key"], fork
     assert fork["resultHref"] == f"{boot['basePath']}/workflows/run-forked-1", fork
     assert fork["resultLinkText"] == "open forked run", fork
     assert fork["errorHiddenAfterSuccess"] is True, fork
     assert "run-forked-1" in fork["successText"], fork
+
+    # A completed attempt resolves the retry identity, so the next submit
+    # carries a fresh key.
+    assert fork["rotatedKeyAfterCompletion"] is True, fork
     assert "Fork refused: override is not valid JSON" in fork["refusedErrorText"], fork
     assert fork["refusedErrorHidden"] is False and fork["refusedErrorRole"] == "alert", fork
     assert fork["refusedStatusText"] == "", fork
+
+
+def test_the_run_page_script_never_pre_fills_a_redacted_or_truncated_result() -> None:
+    facts = workflows_page_runtime_report()
+    no_prefill = facts["fork"]["noPrefill"]
+
+    for node_key, reason in (("masked", "redacted"), ("cut", "truncated")):
+        case = no_prefill[node_key]
+        assert case["formPresent"] is True, (node_key, case)
+        assert case["overrideValue"] == "", (
+            f"a {reason} result must never be pre-filled as the operator's own JSON"
+        )
+        assert case["noteText"] and "not pre-filled" in case["noteText"], (node_key, case)
+        assert case["noteDescribesArea"] is True, (
+            f"the {reason} pre-fill note must be referenced by the textarea's "
+            f"aria-describedby: {case}"
+        )
 
 
 def _template_env(base_path: str = "/admin") -> Any:
@@ -391,16 +422,21 @@ def test_workflow_diff_template_renders_two_axis_table_and_selected_step_diff() 
                 "value_status": "different",
                 "a_status": "succeeded",
                 "b_status": "succeeded",
-                "inspect_href": f"/admin/workflows/{run_a}/diff/{run_b}?step=src",
+                "inspect_href": f"/admin/workflows/{run_a}/diff/{run_b}?step=src#step-diff",
+                "selected": True,
             }
         ],
         total_steps=1,
+        compared_steps=1,
+        diff_truncated=False,
+        diff_steps_truncated=False,
         structural_summary=[{"status": "overridden", "count": 1}],
         value_summary=[{"status": "different", "count": 1}],
         selected_diff={
             "step_key": "src",
             "map_index": None,
             "truncated": False,
+            "value_truncated": False,
             "ops": [
                 {
                     "path": "$.result",
@@ -418,11 +454,17 @@ def test_workflow_diff_template_renders_two_axis_table_and_selected_step_diff() 
     assert "Run diff" in html
     assert f'href="/admin/workflows/{run_a}"' in html
     assert f'href="/admin/workflows/{run_b}"' in html
-    assert f'href="/admin/workflows/{run_a}/diff/{run_b}?step=src"' in html
+    assert f'href="/admin/workflows/{run_a}/diff/{run_b}?step=src#step-diff"' in html
     assert 'data-wf-diff-structural="overridden"' in html
     assert 'data-wf-diff-value="different"' in html
     assert 'scope="col"' in html
     assert 'data-wf="step-diff"' in html
+    assert 'id="step-diff"' in html
+    assert 'tabindex="-1"' in html
+    assert 'data-wf-diff-selected="true"' in html
+    assert 'aria-current="true"' in html
+    assert f'href="/admin/workflows/{run_a}/diff/{run_b}#diff-steps"' in html
+    assert 'id="diff-steps"' in html
     assert "$.result" in html and "override-value" in html
     assert 'role="region"' in html and 'aria-label="Run diff steps"' in html
 
@@ -1133,21 +1175,26 @@ async def test_workflow_diff_page_renders_diff_and_redacted_step_inspection_with
         assert f'href="/admin/workflows/{fork_id}"' in html
         assert 'data-wf-diff-step="src"' in html
         assert 'data-wf-diff-structural="overridden"' in html
-        assert f'href="/admin/workflows/{source_id}/diff/{fork_id}?step=src"' in html, (
-            "the inspect link honors base_path"
+        assert f'href="/admin/workflows/{source_id}/diff/{fork_id}?step=src#step-diff"' in html, (
+            "the inspect link honors base_path and targets the step-diff section"
         )
         assert 'data-wf="run-diff-table"' in html
         assert "data-wf-diff-value" in html
         assert 'data-wf-diff-step="tail"' not in html
         assert 'data-wf-diff-structural-count="status_changed"' in html
         assert 'data-wf="diff-steps-truncated"' in html
-        assert "Showing the first 1 of 2 steps" in html
+        assert "Showing the first 1 of 2 compared steps" in html
         assert "The summary covers every compared step" in html
 
         inspected = await client.get(f"/admin/workflows/{source_id}/diff/{fork_id}?step=src")
         assert inspected.status_code == 200, inspected.text[:500]
         inspected_html = inspected.text
         assert 'data-wf="step-diff"' in inspected_html
+        assert 'id="step-diff"' in inspected_html
+        assert 'tabindex="-1"' in inspected_html
+        assert 'data-wf-diff-selected="true"' in inspected_html
+        assert 'aria-current="true"' in inspected_html
+        assert f'href="/admin/workflows/{source_id}/diff/{fork_id}#diff-steps"' in inspected_html
         assert 'data-wf="step-diff-ops"' in inspected_html
         assert "source-value" in inspected_html
         assert "overridden" in inspected_html
@@ -1174,3 +1221,249 @@ async def test_workflow_diff_page_renders_diff_and_redacted_step_inspection_with
     assert not hasattr(module_pg_pool, "acquire_timeout"), (
         "the real asyncpg pool must stay usable through pool_acquire_timeout"
     )
+
+
+@pytest.mark.integration
+async def test_admin_node_panel_hides_fork_when_root_is_still_running(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    fork_app_module: Any,
+) -> None:
+    schema = module_pg_schema.schema_name
+    app_obj = fork_app_module.app
+    source_id = await _seed_run(module_pg_pool, schema, app_obj, name="fork_admin_flow")
+    await clean_pg_conn.execute(
+        f"UPDATE \"{schema}\".jobs SET status = 'running' WHERE id = $1",
+        uuid.UUID(source_id),
+    )
+
+    app = admin_app(module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        panel = await client.get(f"/api/runs/{source_id}/nodes/src")
+    assert panel.status_code == 200
+    assert panel.json()["status"] == "succeeded"
+    assert panel.json()["can_fork"] is False
+
+
+@pytest.mark.integration
+async def test_workflow_diff_page_bounds_large_error_fields(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    fork_app_module: Any,
+) -> None:
+    schema = module_pg_schema.schema_name
+    app_obj = fork_app_module.app
+    run_a = await _seed_run(module_pg_pool, schema, app_obj, name="fork_admin_flow")
+    run_b = await _seed_run(module_pg_pool, schema, app_obj, name="fork_admin_flow")
+    huge_class = "E" * 12_000
+    huge_message = "M" * 12_000
+    await clean_pg_conn.execute(
+        f'UPDATE "{schema}".jobs '
+        "SET error_class = $1, error_message = $2 "
+        "WHERE (metadata->>'flow_id')::uuid = $3 AND step_key = 'src'",
+        huge_class,
+        huge_message,
+        uuid.UUID(run_a),
+    )
+
+    app = admin_app(module_pg_pool, schema, workflow_app=app_obj)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        resp = await client.get(f"/workflows/{run_a}/diff/{run_b}?step=src")
+    assert resp.status_code == 200
+    assert huge_class not in resp.text
+    assert huge_message not in resp.text
+    assert "more characters" in resp.text or "truncated" in resp.text.lower()
+
+
+@pytest.mark.integration
+async def test_admin_fork_idempotency_key_replays_one_run_and_refuses_conflicts(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    fork_app_module: Any,
+) -> None:
+    schema = module_pg_schema.schema_name
+    app_obj = fork_app_module.app
+    source_id = await _seed_run(module_pg_pool, schema, app_obj, name="fork_admin_flow")
+    roots_before = int(
+        await clean_pg_conn.fetchval(
+            f"SELECT count(*) FROM \"{schema}\".jobs WHERE step_key = '__flow__'"
+        )
+    )
+    audit_before = int(
+        await clean_pg_conn.fetchval(
+            f"SELECT count(*) FROM \"{schema}\".admin_audit WHERE action = 'workflow.fork'"
+        )
+    )
+    app = admin_app(module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        await client.get("/queues")
+        csrf = _csrf_of(client)
+        form = {
+            "csrf_token": csrf,
+            "override": json.dumps("admin-override"),
+            "reason": "retry after a dropped response",
+            "idempotency_key": "admin-fork-nonce-1",
+        }
+        created = await client.post(f"/api/runs/{source_id}/nodes/src/fork", data=form)
+        assert created.status_code == 200, created.text
+        created_body = created.json()
+        assert created_body["created"] is True
+        fork_id = created_body["run_id"]
+
+        # The lost-response retry adopts the already-committed fork: same
+        # run, no duplicate, and zero duplicate audit rows.
+        retried = await client.post(f"/api/runs/{source_id}/nodes/src/fork", data=form)
+        assert retried.status_code == 200, retried.text
+        retried_body = retried.json()
+        assert retried_body["run_id"] == fork_id
+        assert retried_body["created"] is False
+
+        # Reusing the key with a different request is a conflict, audited.
+        conflicted = await client.post(
+            f"/api/runs/{source_id}/nodes/src/fork",
+            data={**form, "override": json.dumps("different-override")},
+        )
+        assert conflicted.status_code == 409, conflicted.text
+
+        # A malformed key is refused before any fork work.
+        malformed = await client.post(
+            f"/api/runs/{source_id}/nodes/src/fork",
+            data={**form, "idempotency_key": "bad key"},
+        )
+        assert malformed.status_code == 400, malformed.text
+
+        trailing_newline = await client.post(
+            f"/api/runs/{source_id}/nodes/src/fork",
+            data={**form, "idempotency_key": "looks-valid\n"},
+        )
+        assert trailing_newline.status_code == 400, trailing_newline.text
+
+    roots_after = int(
+        await clean_pg_conn.fetchval(
+            f"SELECT count(*) FROM \"{schema}\".jobs WHERE step_key = '__flow__'"
+        )
+    )
+    assert roots_after == roots_before + 1, "the replay must not create a second fork"
+    audit_rows = await clean_pg_conn.fetch(
+        f"SELECT detail FROM \"{schema}\".admin_audit WHERE action = 'workflow.fork' "
+        "AND target_id = $1 ORDER BY id",
+        source_id,
+    )
+    assert len(audit_rows) == audit_before + 4, (
+        "one applied fork, one audited 409 conflict, and two audited 400 refusals"
+    )
+    applied = _decode_detail(audit_rows[-4]["detail"])
+    assert applied["fork_run_id"] == fork_id
+    assert "refused" not in applied
+    assert "already names a fork" in str(audit_rows[-3]["detail"])
+    assert "idempotency_key" in str(audit_rows[-2]["detail"])
+    assert "idempotency_key" in str(audit_rows[-1]["detail"])
+
+
+def test_node_panel_result_face_carries_walk_truncation_and_redaction_flags() -> None:
+    from types import SimpleNamespace
+
+    from taskq._io_redact import BoundedValueView
+    from taskq.web.admin._wf_actions import (  # pyright: ignore[reportPrivateUsage]  # Why: the panel's JSON I/O face is this suite's owning contract.
+        _panel_io_from_step_io,
+    )
+
+    def _face(result: BoundedValueView) -> dict[str, object]:
+        return _panel_io_from_step_io(
+            SimpleNamespace(
+                input=None,
+                result=result,
+                capture=None,
+                capture_suppressed=False,
+                capture_pruned=False,
+                status="succeeded",
+            )
+        )
+
+    clean = _face(BoundedValueView(value={"n": 1}, truncated=False, redacted=False))
+    assert clean["result"] == {"text": '{"n":1}', "truncated": False, "redacted": False}
+
+    walk_cut = _face(BoundedValueView(value={"n": 1}, truncated=True, redacted=False))
+    assert walk_cut["result"] == {"text": '{"n":1}', "truncated": True, "redacted": False}, (
+        "a walk-truncated result is short of the full value even when it fits the panel cap"
+    )
+
+    masked = _face(BoundedValueView(value={"token": "***"}, truncated=False, redacted=True))
+    assert masked["result"] == {
+        "text": '{"token":"***"}',
+        "truncated": False,
+        "redacted": True,
+    }, "the JS refuses to pre-fill mask text exactly when this flag is set"
+
+
+@pytest.mark.integration
+async def test_admin_fork_answers_audited_504_when_the_write_times_out(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    fork_app_module: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from taskq.workflows import fork as fork_module
+
+    schema = module_pg_schema.schema_name
+    app_obj = fork_app_module.app
+    source_id = await _seed_run(module_pg_pool, schema, app_obj, name="fork_admin_flow")
+    roots_before = int(
+        await clean_pg_conn.fetchval(
+            f"SELECT count(*) FROM \"{schema}\".jobs WHERE step_key = '__flow__'"
+        )
+    )
+    monkeypatch.setattr(fork_module, "FORK_WRITE_TIMEOUT_SECONDS", 0.05)
+    app = admin_app(module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth())
+
+    # A competing FOR UPDATE on the source root stalls the fork's FOR SHARE
+    # past the write deadline.
+    async with clean_pg_conn.transaction():
+        await clean_pg_conn.execute(
+            f"SELECT id FROM \"{schema}\".jobs WHERE id = $1 AND step_key = '__flow__' FOR UPDATE",
+            uuid.UUID(source_id),
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            await client.get("/queues")
+            csrf = _csrf_of(client)
+            timed_out = await client.post(
+                f"/api/runs/{source_id}/nodes/src/fork",
+                data={
+                    "csrf_token": csrf,
+                    "override": json.dumps("admin-override"),
+                    "reason": "must time out",
+                },
+            )
+
+    assert timed_out.status_code == 504, timed_out.text
+    assert timed_out.headers["retry-after"] == "2"
+    assert "rolled back" in timed_out.json()["detail"]
+    assert "retry" in timed_out.json()["detail"]
+    assert (
+        int(
+            await clean_pg_conn.fetchval(
+                f"SELECT count(*) FROM \"{schema}\".jobs WHERE step_key = '__flow__'"
+            )
+        )
+        == roots_before
+    ), "the timed-out fork must leave zero committed rows"
+    refusal = await clean_pg_conn.fetchrow(
+        f"SELECT detail FROM \"{schema}\".admin_audit WHERE action = 'workflow.fork' "
+        "AND target_id = $1 ORDER BY id DESC LIMIT 1",
+        source_id,
+    )
+    assert refusal is not None
+    assert "refused" in _decode_detail(refusal["detail"])
+    assert "deadline" in str(refusal["detail"])

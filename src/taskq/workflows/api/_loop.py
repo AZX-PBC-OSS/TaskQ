@@ -61,6 +61,7 @@ from taskq.workflows.api._graph import (
     Promise,
     WorkflowBuildError,
     active_graph,
+    resolve_type_alias,
     union_types,
 )
 from taskq.workflows.api._hints import body_hints, inner_fn
@@ -235,6 +236,35 @@ def escalation_bindings(
     )
 
 
+def _loop_done_types(annotation: object) -> list[object]:
+    """Collect ``Done`` payload types from a loop body's return annotation.
+
+    Non-``Done`` members (``Refine``, plain data) contribute nothing.
+    ``Annotated`` validation metadata (Field constraints, discriminators)
+    rides on the payloads extracted beneath it, so a constrained payload
+    stays constrained for whole-node override validation.
+    """
+    from types import UnionType
+    from typing import Annotated, Union, get_args, get_origin
+
+    resolved = resolve_type_alias(annotation)
+    origin = get_origin(resolved)
+    if resolved is Done or origin is Done:
+        args = get_args(resolved)
+        return [args[0] if args else object]
+    if origin is Annotated:
+        args = get_args(resolved)
+        if not args:
+            return [resolved]
+        return [Annotated[payload, *args[1:]] for payload in _loop_done_types(args[0])]
+    if origin is Union or origin is UnionType or origin is list:
+        collected: list[object] = []
+        for member in get_args(resolved):
+            collected.extend(_loop_done_types(member))
+        return collected
+    return []
+
+
 def _loop_result_type(body: BodyFn) -> object:
     """The loop's result type: the payload type of its ``Done[...]`` return.
 
@@ -242,32 +272,18 @@ def _loop_result_type(body: BodyFn) -> object:
     persisted result is the ``Done`` payload, so a whole-node fork override
     validates against that payload type.
     """
-    from types import UnionType
-    from typing import Union, get_args, get_origin
-
     try:
         inner = inner_fn(body)
         if not callable(inner):
             return object
-        hints = body_hints(inner)
+        # The lossless projection: Annotated validation metadata must
+        # survive to the TypeAdapter that validates whole-node overrides.
+        hints = body_hints(inner, include_extras=True)
     except Exception:
         return object
     if "return" not in hints:
         return object
-    done_types: list[object] = []
-    stack: list[object] = [hints["return"]]
-    while stack:
-        annotation = stack.pop()
-        if annotation is None:
-            continue
-        if annotation is Done or get_origin(annotation) is Done:
-            args = get_args(annotation)
-            done_types.append(args[0] if args else object)
-            continue
-        origin = get_origin(annotation)
-        if origin is Union or origin is UnionType or origin is list:
-            stack.extend(get_args(annotation))
-    return union_types(done_types)
+    return union_types(_loop_done_types(hints["return"]))
 
 
 def loop(

@@ -851,6 +851,63 @@ def record_chain_barrier_settled(count: int, *, outcome: str, seat: str) -> None
         )
 
 
+_workflow_fork_duration = _module_histogram(
+    "taskq.workflow.fork.duration_seconds",
+    attr="_workflow_fork_duration",
+    description=(
+        "Duration of fork writes on every write exit path, plus lock-free "
+        "idempotent adoptions. outcome=created is a fresh fork; outcome=replayed is an idempotent "
+        "adoption; outcome=timeout is a rolled-back write that exceeded its "
+        "statement timeout or outer deadline; outcome=error is any other "
+        "refusal or failure. A timeout or error rate is the fork failure path "
+        "becoming visible, not just the successes."
+    ),
+    unit="s",
+)
+
+_workflow_fork_timeouts = _module_counter(
+    "taskq.workflow.fork.timeouts",
+    attr="_workflow_fork_timeouts",
+    description=(
+        "Fork write transactions that exceeded a bound and rolled back, by "
+        "which limit fired: reason=statement_timeout is the per-statement "
+        "ceiling; reason=deadline is the outer write deadline. Both are "
+        "typed, retryable refusals (the HTTP surfaces answer 504), never a "
+        "generic database outage."
+    ),
+    unit="1",
+)
+
+
+def record_workflow_fork_duration(elapsed_s: float, *, outcome: str) -> None:
+    """Record one fork write or lock-free idempotent adoption by outcome.
+
+    Unconditional (not gated by ``_otel_enabled``): write exits record from a
+    ``finally`` and lock-free adoptions record before their early return, so
+    failure and replay paths stay visible. ``outcome`` is the closed set
+    ``created``/``replayed``/``timeout``/``error``.
+    """
+    try:
+        _workflow_fork_duration.record(elapsed_s, {"outcome": outcome})
+    except Exception:
+        _log.warning(
+            "otel-metric-record-failed", instrument_name="taskq.workflow.fork.duration_seconds"
+        )
+
+
+def record_workflow_fork_timeout(*, reason: str) -> None:
+    """Count one rolled-back fork write by which bound fired.
+
+    Unconditional: the counter is the failure path's own signal (a metric
+    that only fired on success would be a failure dressed as success).
+    ``reason`` is the closed set ``statement_timeout``/``deadline``.
+    """
+    try:
+        _workflow_fork_timeouts.add(1, {"reason": reason})
+    except Exception:
+        _log.warning("otel-metric-record-failed", instrument_name="taskq.workflow.fork.timeouts")
+
+
 #: Why the ``queue`` label is capped on the job-side instruments
 #: ------------------------------------------------------------
 #: Unlike ``actor`` (bounded by the registered actor set the user ships),

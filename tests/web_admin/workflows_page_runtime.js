@@ -240,6 +240,48 @@ const PANEL_PAYLOADS = {
         ],
         children_total: 8,
     },
+    masked: {
+        key: "masked",
+        job_id: "job-masked",
+        map_index: null,
+        status: "succeeded",
+        attempt: 1,
+        max_attempts: 1,
+        retry_kind: null,
+        trace_id: null,
+        cache_hit: null,
+        error_class: null,
+        error_message: null,
+        parent: null,
+        timeline: [],
+        can_fork: true,
+        io: io({
+            result: { text: '{"token": "***"}', truncated: false, redacted: true },
+        }),
+        children: [],
+        children_total: 0,
+    },
+    cut: {
+        key: "cut",
+        job_id: "job-cut",
+        map_index: null,
+        status: "succeeded",
+        attempt: 1,
+        max_attempts: 1,
+        retry_kind: null,
+        trace_id: null,
+        cache_hit: null,
+        error_class: null,
+        error_message: null,
+        parent: null,
+        timeline: [],
+        can_fork: true,
+        io: io({
+            result: { text: '{"note": "…__WALK_PRUNED__"}', truncated: true, redacted: false },
+        }),
+        children: [],
+        children_total: 0,
+    },
 };
 
 function panelPayloadFor(url) {
@@ -507,9 +549,17 @@ async function pageScenario() {
                 abandonCount += 1;
             } else if (request.url.endsWith("/fork")) {
                 if (forkCount === 0) {
+                    // The lost response: the fork committed, but the client
+                    // never saw it — the submit must retry with the same
+                    // idempotency key.
+                    forkCount += 1;
+                    return Promise.reject(new Error("the network dropped the response"));
+                }
+                if (forkCount === 1) {
                     body = {
                         status: "forked",
                         run_id: "run-forked-1",
+                        created: true,
                         url: basePath + "/workflows/run-forked-1",
                     };
                 } else {
@@ -650,6 +700,8 @@ async function pageScenario() {
                 snapshotNode(hostileKey, "failed", "KeyError"),
                 snapshotNode("pruned", "failed", "RuntimeError"),
                 snapshotNode("done", "succeeded"),
+                snapshotNode("masked", "succeeded"),
+                snapshotNode("cut", "succeeded"),
             ],
         });
         await settleAll();
@@ -872,6 +924,7 @@ async function pageScenario() {
 
         // ── the manual override + fork affordance on a succeeded node ───
         const forkForm = mustQuery(page.panelBody, '[data-wf-form="fork-node"]');
+        const forkButton = mustQuery(forkForm, 'button[type="submit"]');
         const overrideArea = mustQuery(forkForm, 'textarea[name="override"]');
         const reasonInput = mustQuery(forkForm, 'input[name="reason"]');
         const forkLabels = Array.from(forkForm.querySelectorAll("label")).map(function (label) {
@@ -897,22 +950,65 @@ async function pageScenario() {
         let beforeFork = page.requests.length;
         dispatchSubmit(domWindow, forkForm);
         await settleAll();
-        const forkRequest = page.requests[beforeFork];
+        const lostRequest = page.requests[beforeFork];
+        forkFacts.lostErrorText = forkErrorRegion.textContent;
+        forkFacts.lostErrorHidden = forkErrorRegion.classList.contains("hidden");
+        forkFacts.lostButtonEnabled = !forkButton.disabled;
+        // The retry after the dropped response must reuse the same retry
+        // identity so the server adopts the already-committed fork.
+        beforeFork = page.requests.length;
+        dispatchSubmit(domWindow, forkForm);
+        await settleAll();
+        const retriedRequest = page.requests[beforeFork];
         const resultLink = mustQuery(forkForm, '[data-panel-fork-result-link]');
-        forkFacts.requestUrl = forkRequest.url;
-        forkFacts.requestMethod = forkRequest.method;
-        forkFacts.requestFields = forkRequest.fields;
+        forkFacts.requestUrl = retriedRequest.url;
+        forkFacts.requestMethod = retriedRequest.method;
+        forkFacts.requestFields = retriedRequest.fields;
+        forkFacts.retryReusedKey =
+            !!lostRequest.fields.idempotency_key &&
+            lostRequest.fields.idempotency_key === retriedRequest.fields.idempotency_key;
         forkFacts.successText = mustQuery(forkForm, '[data-panel-fork-feedback]').textContent;
         forkFacts.resultHref = resultLink.getAttribute("href");
         forkFacts.resultLinkText = resultLink.textContent;
         forkFacts.errorHiddenAfterSuccess = forkErrorRegion.classList.contains("hidden");
+        // A completed attempt resolves the retry identity, and an edit
+        // rotates it too: the next submit carries a fresh key.
         overrideArea.value = "{not json";
         dispatchSubmit(domWindow, forkForm);
         await settleAll();
+        const refusedRequest = page.requests[page.requests.length - 1];
+        forkFacts.rotatedKeyAfterCompletion =
+            !!refusedRequest.fields.idempotency_key &&
+            refusedRequest.fields.idempotency_key !== retriedRequest.fields.idempotency_key;
         forkFacts.refusedErrorText = forkErrorRegion.textContent;
         forkFacts.refusedErrorHidden = forkErrorRegion.classList.contains("hidden");
         forkFacts.refusedErrorRole = forkErrorRegion.getAttribute("role");
         forkFacts.refusedStatusText = forkFeedback.textContent;
+
+        // ── a redacted or truncated result is never pre-filled ─────────
+        const noPrefill = {};
+        for (const nodeKey of ["masked", "cut"]) {
+            const openLink = mustQuery(
+                rowFor(doc, cssEscape, nodeKey),
+                '[data-wf-node-open="' + nodeKey + '"]'
+            );
+            openLink.dispatchEvent(
+                new domWindow.MouseEvent("click", { bubbles: true, cancelable: true })
+            );
+            await settleAll();
+            const form = page.panelBody.querySelector('[data-wf-form="fork-node"]');
+            const area = form ? form.querySelector('textarea[name="override"]') : null;
+            const note = form ? form.querySelector('[data-panel-fork-prefill-note]') : null;
+            const noteId = note ? note.id : null;
+            noPrefill[nodeKey] = {
+                formPresent: !!form,
+                overrideValue: area ? area.value : null,
+                noteText: note ? note.textContent : null,
+                describedBy: area ? area.getAttribute("aria-describedby") : null,
+                noteDescribesArea: !!(area && noteId && (area.getAttribute("aria-describedby") || "").includes(noteId)),
+            };
+        }
+        forkFacts.noPrefill = noPrefill;
         facts.fork = forkFacts;
 
         // ── one confirm per rerun on the template's own rerun form ──────

@@ -82,6 +82,7 @@ from taskq.workflows.diff import (
     classify_step_pair,
     parse_value_targets,
     plan_value_comparisons,
+    unknown_comparison_pair,
 )
 from taskq.workflows.fork import (
     ForkRunResult,
@@ -130,6 +131,12 @@ type TraceKind = Literal["step.created", "step.started", "step.finished", "decis
 _DEFAULT_ACQUIRE_TIMEOUT_S: Final[float] = 5.0
 _DEFAULT_WALK_BUDGET: Final[WalkBudget] = WalkBudget()
 DEFAULT_STATEMENT_TIMEOUT_S: Final[float] = 5.0
+#: Service cap on the steps one ``diff_runs`` call classifies; the exact
+#: total is still reported through :attr:`RunDiff.total_steps`.
+DEFAULT_DIFF_MAX_STEPS: Final[int] = 2_000
+#: Default aggregate upstream-hydration budget for one ``diff_step`` side
+#: (matches the node panel's ``_PANEL_UPSTREAM_TOTAL_BYTES``).
+_DEFAULT_DIFF_UPSTREAM_TOTAL_BYTES: Final[int] = 2 * 1024 * 1024
 _INLINE_PARENT_BATCH_SIZE: Final[int] = 16
 _MAX_RUN_HOLDS: Final[int] = 100
 _MAX_RUN_CHILD_FLOW_LINKS: Final[int] = 100
@@ -517,26 +524,35 @@ def _fork_link_from_record(rec: asyncpg.Record, source_run: JobId) -> ForkLink:
 def _diff_row_from_record(
     rec: asyncpg.Record,
     *,
-    parents: frozenset[tuple[str, int | None]],
+    side: Literal["a", "b"],
+    parents_hash: str | None,
 ) -> DiffRow:
+    """Decode one side of a paired run-steps record into a :class:`DiffRow`.
+
+    The paired query prefixes every side column with ``a_``/``b_``; error
+    text arrives as an md5 receipt (the SQL projection never ships the raw
+    string), and the parent set arrives as the aggregated ``parents_hash``
+    receipt.
+    """
     return DiffRow(
-        job_id=JobId(rec["id"]),
+        job_id=JobId(rec[f"{side}_id"]),
         step_key=str(rec["step_key"]),
         map_index=_optional_int(rec["map_index"]),
-        status=cast("JobStatus", str(rec["status"])),
-        error_class=_optional_str(rec["error_class"]),
-        error_message=_optional_str(rec["error_message"]),
-        code_version=_optional_str(rec["code_version"]),
-        result_size_bytes=_optional_int(rec["result_size_bytes"]),
-        wf_result_hash=_json_object(rec["wf_result_hash"]),
-        wf_fork_seed=_json_object(rec["wf_fork_seed"]),
-        wf_route=_json_object(rec["wf_route"]),
-        wf_skip=_json_object(rec["wf_skip"]),
-        wf_exit=_json_object(rec["wf_exit"]),
-        wf_loop_outcome=_json_object(rec["wf_loop_outcome"]),
-        wf_collect_truncated=_json_object(rec["wf_collect_truncated"]),
-        blocking_reason=_optional_str(rec["blocking_reason"]),
-        parents=parents,
+        status=cast("JobStatus", str(rec[f"{side}_status"])),
+        error_class=_optional_str(rec[f"{side}_error_class"]),
+        error_message=_optional_str(rec[f"{side}_error_message"]),
+        code_version=_optional_str(rec[f"{side}_code_version"]),
+        result_size_bytes=_optional_int(rec[f"{side}_result_size_bytes"]),
+        result_present=bool(rec[f"{side}_result_present"]),
+        wf_result_hash=_json_object(rec[f"{side}_wf_result_hash"]),
+        wf_fork_seed=_json_object(rec[f"{side}_wf_fork_seed"]),
+        wf_route=_json_object(rec[f"{side}_wf_route"]),
+        wf_skip=_json_object(rec[f"{side}_wf_skip"]),
+        wf_exit=_json_object(rec[f"{side}_wf_exit"]),
+        wf_loop_outcome=_json_object(rec[f"{side}_wf_loop_outcome"]),
+        wf_collect_truncated=_json_object(rec[f"{side}_wf_collect_truncated"]),
+        blocking_reason=_optional_str(rec[f"{side}_blocking_reason"]),
+        parents_hash=parents_hash,
     )
 
 
@@ -668,7 +684,16 @@ def _plan_parent_hydration(
         if max_parents is not None and hydrated >= max_parents:
             plan.append((row, "parent_limit"))
             continue
-        size = row.result_size_bytes or 0
+        size = row.result_size_bytes
+        if size is None:
+            # An unknown size cannot be charged honestly against a byte
+            # budget, so a bounded plan fails closed rather than treating
+            # it as free. (The SQL manifest fills the size in except for a
+            # NULL result, which the result_missing arm already named.)
+            if max_parent_bytes is not None or max_total_bytes is not None:
+                plan.append((row, "budget_exceeded"))
+                continue
+            size = 0
         if max_parent_bytes is not None and size > max_parent_bytes:
             plan.append((row, "budget_exceeded"))
             continue
@@ -747,6 +772,7 @@ class RunReviewer:
         bypass_cache: bool = True,
         principal: object = None,
         reason: str | None = None,
+        write_timeout: float | None = None,
     ) -> ForkRunResult:
         """Fork a terminal run, resolving its workflow through ``workflow_app``.
 
@@ -800,6 +826,7 @@ class RunReviewer:
             principal=principal,
             reason=reason,
             acquire_timeout=self._acquire_timeout,
+            write_timeout=write_timeout,
             wsql=WorkflowSql.build(self._schema),
         )
 
@@ -939,8 +966,14 @@ class RunReviewer:
         *,
         value_targets: Collection[StepTargetLike] = (),
         max_value_bytes: int = 8 * 1024 * 1024,
+        max_steps: int = DEFAULT_DIFF_MAX_STEPS,
     ) -> RunDiff:
         """Compare two runs by metadata and result hashes without reading values.
+
+        The compared steps are capped at *max_steps* (the exact total is
+        reported through ``total_steps``/``truncated``); rows beyond the cap
+        never touch metadata or TOAST, and error text is compared as an md5
+        receipt rather than crossing the wire.
 
         When ``value_targets`` is supplied, legacy or hash-mismatched
         ``"unknown"`` targets resolve through one batched in-PostgreSQL
@@ -951,50 +984,42 @@ class RunReviewer:
         run_b_id = coerce_job_id(run_b, what="run_b")
         targets = parse_value_targets(value_targets)
         byte_cap = _validate_non_negative_int(max_value_bytes, what="max_value_bytes")
+        step_cap = _validate_non_negative_int(max_steps, what="max_steps")
+        if step_cap < 1:
+            raise ValueError(f"max_steps must be >= 1, got {max_steps}")
 
         async with self._read_session() as conn:
-            step_rows = await conn.fetch(self._diff_sql.run_steps, [run_a_id, run_b_id])
-            edge_rows = await conn.fetch(self._diff_sql.run_edges, [run_a_id, run_b_id])
-
-            addresses: dict[JobId, tuple[str, int | None]] = {}
-            flows: list[tuple[JobId, asyncpg.Record]] = []
-            for rec in step_rows:
-                flow_id = JobId(rec["flow_id"])
-                addresses[JobId(rec["id"])] = (
-                    str(rec["step_key"]),
-                    _optional_int(rec["map_index"]),
-                )
-                flows.append((flow_id, rec))
-
-            parents_by_flow: dict[JobId, dict[JobId, set[tuple[str, int | None]]]] = {
-                run_a_id: {},
-                run_b_id: {},
-            }
-            for rec in edge_rows:
-                flow_id = JobId(rec["flow_id"])
-                by_child = parents_by_flow.get(flow_id)
-                if by_child is None:
-                    continue
-                child_id = JobId(rec["child_id"])
-                parent_id = JobId(rec["parent_id"])
-                by_child.setdefault(child_id, set()).add(
-                    addresses.get(parent_id, ("__flow__", None))
-                )
+            pair_rows = await conn.fetch(self._diff_sql.run_steps, run_a_id, run_b_id, step_cap)
+            total_steps = int(pair_rows[0]["total_steps"]) if pair_rows else 0
+            selected_ids: list[JobId] = []
+            for rec in pair_rows:
+                if rec["a_id"] is not None:
+                    selected_ids.append(JobId(rec["a_id"]))
+                if rec["b_id"] is not None:
+                    selected_ids.append(JobId(rec["b_id"]))
+            parents_hash_by_child: dict[JobId, str] = {}
+            if selected_ids:
+                edge_rows = await conn.fetch(self._diff_sql.run_edges, selected_ids)
+                parents_hash_by_child = {
+                    JobId(rec["child_id"]): str(rec["parents_hash"]) for rec in edge_rows
+                }
 
             rows_by_run: dict[JobId, dict[tuple[str, int | None], DiffRow]] = {
                 run_a_id: {},
                 run_b_id: {},
             }
-            for flow_id, rec in flows:
-                by_key = rows_by_run.get(flow_id)
-                if by_key is None:
-                    continue
-                job_id = JobId(rec["id"])
-                row = _diff_row_from_record(
-                    rec,
-                    parents=frozenset(parents_by_flow[flow_id].get(job_id, ())),
-                )
-                by_key[(row.step_key, row.map_index)] = row
+            for rec in pair_rows:
+                key = (str(rec["step_key"]), _optional_int(rec["map_index"]))
+                if rec["a_id"] is not None:
+                    by_key = rows_by_run[run_a_id]
+                    by_key[key] = _diff_row_from_record(
+                        rec, side="a", parents_hash=parents_hash_by_child.get(JobId(rec["a_id"]))
+                    )
+                if rec["b_id"] is not None:
+                    by_key = rows_by_run[run_b_id]
+                    by_key[key] = _diff_row_from_record(
+                        rec, side="b", parents_hash=parents_hash_by_child.get(JobId(rec["b_id"]))
+                    )
 
             rows_a = rows_by_run[run_a_id]
             rows_b = rows_by_run[run_b_id]
@@ -1010,11 +1035,35 @@ class RunReviewer:
                 classified.append((left, right, structural, value))
 
             index_by_key = {key: index for index, key in enumerate(keys)}
+            # Legacy rows can hold a real result while result_size_bytes is
+            # NULL; resolve the exact sizes for exactly the pairs a value
+            # comparison could charge before the budget is planned. The
+            # default run diff stays zero-detoast — this targeted query
+            # computes the sizes inside PostgreSQL and transfers only the
+            # numbers, using the same effective-size fragment the fork
+            # preflight charges.
+            legacy_size_ids: list[JobId] = []
+            for target in targets:
+                pair = unknown_comparison_pair(target, index_by_key, classified)
+                if pair is None:
+                    continue
+                for row in pair[1:]:
+                    if row.result_size_bytes is None:
+                        legacy_size_ids.append(row.job_id)
+            resolved_sizes: dict[JobId, int] = {}
+            if legacy_size_ids:
+                size_rows = await conn.fetch(self._diff_sql.result_sizes, legacy_size_ids)
+                resolved_sizes = {
+                    JobId(rec["id"]): int(rec["result_size_bytes"])
+                    for rec in size_rows
+                    if rec["result_size_bytes"] is not None
+                }
             updates, pending_compare = plan_value_comparisons(
                 targets,
                 index_by_key,
                 classified,
                 max_value_bytes=byte_cap,
+                resolved_sizes=resolved_sizes,
             )
 
             if pending_compare:
@@ -1050,7 +1099,12 @@ class RunReviewer:
                     b_status=None if right is None else right.status,
                 )
             )
-        return RunDiff(run_a=run_a_id, run_b=run_b_id, steps=tuple(steps))
+        return RunDiff(
+            run_a=run_a_id,
+            run_b=run_b_id,
+            steps=tuple(steps),
+            total_steps=total_steps,
+        )
 
     async def diff_step(
         self,
@@ -1060,15 +1114,29 @@ class RunReviewer:
         *,
         budget: WalkBudget = _DEFAULT_WALK_BUDGET,
         max_diff_ops: int = 256,
+        max_total_bytes: int | None = _DEFAULT_DIFF_UPSTREAM_TOTAL_BYTES,
     ) -> StepDiffView:
-        """Diff one step's redacted, walk-budgeted presentation views."""
+        """Diff one step's redacted, walk-budgeted presentation views.
+
+        *max_total_bytes* bounds the aggregate upstream hydration per side
+        (``None`` leaves it unbounded); parents over the bound are omitted
+        with ``omitted_reason="budget_exceeded"`` and still appear in the
+        structural diff.
+        """
         run_a_id = coerce_job_id(run_a, what="run_a")
         run_b_id = coerce_job_id(run_b, what="run_b")
         parsed_target = StepTarget.parse(target)
         validated_budget = _validate_budget(budget)
         validated_max_ops = _validate_non_negative_int(max_diff_ops, what="max_diff_ops")
-        left = await self.get_step_io_view(run_a_id, parsed_target, budget=validated_budget)
-        right = await self.get_step_io_view(run_b_id, parsed_target, budget=validated_budget)
+        validated_max_total = _validate_non_negative_optional(
+            max_total_bytes, what="max_total_bytes"
+        )
+        left = await self.get_step_io_view(
+            run_a_id, parsed_target, budget=validated_budget, max_total_bytes=validated_max_total
+        )
+        right = await self.get_step_io_view(
+            run_b_id, parsed_target, budget=validated_budget, max_total_bytes=validated_max_total
+        )
         ops, truncated = build_step_diff_ops(left, right, max_diff_ops=validated_max_ops)
         return StepDiffView(
             run_a=run_a_id,

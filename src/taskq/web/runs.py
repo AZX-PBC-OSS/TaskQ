@@ -39,10 +39,12 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field
+from pydantic import ValidationError as PydanticValidationError
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from taskq._io_redact import redact_text
 from taskq._json import dumps_str, sanitize_surrogates
+from taskq._json import loads as _json_loads
 from taskq._json_response import orjson_response_class
 from taskq._query import InvalidQueryError
 from taskq.backend._protocol import JobId, JobStatus
@@ -59,6 +61,11 @@ from taskq.web._authorization import (
     AuthTimedOut,
     evaluate_authorization,
     is_async_callable,
+)
+from taskq.web._body import (
+    bounded_body_request,
+    validate_idempotency_key,
+    validate_json_post_headers,
 )
 from taskq.web._client_wiring import (
     client_pool_resolver,
@@ -93,6 +100,7 @@ __all__ = [
     "RunAction",
     "RunAuthorizer",
     "create_router",
+    "fork_principal_identity",
 ]
 
 logger = get_logger("taskq.web.runs")
@@ -125,7 +133,10 @@ _MAX_DECISIONS_LIMIT: Final[int] = 100
 _MAX_TREE_NODES: Final[int] = 200
 _MAX_VALUE_TARGETS: Final[int] = 16
 _MAX_FORK_ERROR_DETAIL_CHARS: Final[int] = 1024
-_IDEMPOTENCY_KEY_RE: Final[re.Pattern[str]] = re.compile(r"^[\x21-\x7e]{1,128}$")
+#: Default fork POST body byte limit and the step-diff upstream hydration
+#: budget (matching the admin diff page's bound).
+_DEFAULT_FORK_MAX_BODY_BYTES: Final[int] = 1_048_576
+_DIFF_UPSTREAM_TOTAL_BYTES: Final[int] = 2 * 1024 * 1024
 _PG_UNAVAILABLE_DETAIL: Final[str] = "postgres_unavailable"
 _RETRY_AFTER_HEADERS: Final[dict[str, str]] = {"Retry-After": "2"}
 _CHILD_JOIN_SIGNAL_PREFIX: Final[str] = "__child__:"
@@ -476,11 +487,18 @@ class StepDiffResponse(_ResponseModel):
 
 
 class RunDiffResponse(_ResponseModel):
-    """The two-axis step diff between two workflow runs."""
+    """The two-axis step diff between two workflow runs.
+
+    ``total_steps`` is the exact number of compared steps across both runs
+    and ``truncated`` is true when ``steps`` holds only the first
+    ``max_steps`` of them (the service cap).
+    """
 
     run_a: UUID
     run_b: UUID
     steps: list[StepDiffResponse] = Field(default_factory=list[StepDiffResponse])
+    total_steps: int = 0
+    truncated: bool = False
 
 
 class StepTargetResponse(_ResponseModel):
@@ -577,27 +595,17 @@ def _safe_fork_error_detail(exc: Exception) -> str:
 
 
 def _validate_idempotency_key(raw: str | None) -> str:
-    if raw is None:
-        raise HTTPException(
-            status_code=400,
-            detail="Idempotency-Key header is required",
-        )
-    if _IDEMPOTENCY_KEY_RE.match(raw) is None:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                "Idempotency-Key header must be 1 to 128 visible ASCII characters "
-                "with no control characters"
-            ),
-        )
-    return raw
+    return validate_idempotency_key(raw, what="Idempotency-Key header")
 
 
-def _fork_principal_identity(principal: Any) -> str:
-    """Return the uncapped subject used only inside the fork key hash.
+def fork_principal_identity(principal: Any) -> str:
+    """Return the uncapped subject used only inside a fork run-key hash.
 
     Audit subjects are masked and capped for storage. Using that lossy form
-    here would let distinct long or credential-shaped subjects share a fork.
+    here would let distinct long or credential-shaped subjects share a fork
+    run key (and therefore each other's forks), so the hash scopes on the
+    uncapped subject. Shared with the Admin fork action, whose form-driven
+    retries need the same principal isolation.
     """
     from taskq.audit import ANONYMOUS_SUBJECT
 
@@ -679,6 +687,8 @@ def _run_diff_response(diff: RunDiff) -> RunDiffResponse:
             )
             for step in diff.steps
         ],
+        total_steps=diff.total_steps if diff.total_steps is not None else len(diff.steps),
+        truncated=diff.truncated,
     )
 
 
@@ -1096,6 +1106,7 @@ def create_router(
     authorize_list_runs: ListRunsAuthorizer | None = None,
     authorize_job: JobAuthorizer | None = None,
     allow_forks: bool = False,
+    max_fork_body_bytes: int | None = None,
     mutation_dependencies: Sequence[params.Depends | params.Security] | None = None,
     resolve_pg_pool: Callable[..., asyncpg.Pool | Awaitable[asyncpg.Pool | None] | None]
     | None = None,
@@ -1121,7 +1132,9 @@ def create_router(
     ``201 Created`` with ``Location`` on first creation, ``200 OK`` on an
     identical retry, and ``409 Conflict`` formatted as RFC 9457 Problem Details
     (``application/problem+json``) when the key is reused with a different
-    canonical request hash. The principal comes only from ``auth_dependency``.
+    canonical request hash. A fork write transaction that exceeds its
+    deadline answers ``504 Gateway Timeout`` with ``Retry-After: 2``. The
+    principal comes only from ``auth_dependency``.
 
     Parameters
     ----------
@@ -1158,9 +1171,14 @@ def create_router(
         Optional async per-run hook ``(request, run_id, action) -> bool`` with
         ``action`` in ``"read"``, ``"read_io"``, ``"diff"``, or ``"fork"``.
         Only an exact ``True`` allows access. On direct run routes it runs
-        before any PostgreSQL query; ``GET /runs/{run_a}/diff/{run_b}`` and its
-        step-diff route authorize ``"diff"`` on both runs before reading diff
-        data and answer 403 when either is denied; ``POST /runs/{run_id}/forks``
+        before any PostgreSQL query; ``GET /runs/{run_a}/diff/{run_b}``
+        authorizes ``"diff"`` on both runs before reading diff data, and its
+        step-diff route ``GET /runs/{run_a}/diff/{run_b}/steps/{step_key}``
+        authorizes both ``"diff"`` and ``"read_io"`` on both runs (it serves
+        the same redacted input/result/capture/upstream views as the step
+        I/O route), answering 403 when either is denied — so a legacy
+        default-allow hook that denied ``read_io`` keeps denying step diffs
+        instead of silently exposing them; ``POST /runs/{run_id}/forks``
         authorizes ``"fork"`` on the source run before any write. On ``GET
         /runs`` it filters the bounded window alongside *authorize_list_runs*
         and fails closed with HTTP 403 when *authorize_list_runs* is omitted.
@@ -1185,6 +1203,12 @@ def create_router(
         Opt-in gate for ``POST /runs/{run_id}/forks``. Defaults to ``False``;
         the fork mutation is refused with HTTP 403 unless both this flag is
         true and *workflow_app* is supplied.
+    max_fork_body_bytes:
+        Optional per-router fork POST body byte limit (default 1 MiB). The
+        body is read only after authentication, the fork gate, and run
+        authorization have all passed, and is refused with HTTP 415 for a
+        non-JSON ``Content-Type``, 400 for a malformed ``Content-Length``,
+        and 413 for a declared or received body over the limit.
     mutation_dependencies:
         Optional sequence of ``fastapi.Depends(...)`` or
         ``fastapi.Security(...)`` entries attached only to the fork mutation
@@ -1207,6 +1231,20 @@ def create_router(
         settings_to_resolve = mapping_settings
     resolved_settings = resolve_router_settings(settings_to_resolve)
     fork_mutation_dependencies = _validate_mutation_dependencies(mutation_dependencies)
+
+    raw_max_fork_body_bytes: object = max_fork_body_bytes
+    if raw_max_fork_body_bytes is not None:
+        if (
+            isinstance(raw_max_fork_body_bytes, bool)
+            or not isinstance(raw_max_fork_body_bytes, int)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: runtime validation rejects untyped callers of the public factory.
+            or raw_max_fork_body_bytes < 1
+        ):
+            raise ValueError(
+                f"max_fork_body_bytes must be a positive integer, got {raw_max_fork_body_bytes!r}"
+            )
+        effective_max_fork_body_bytes = raw_max_fork_body_bytes
+    else:
+        effective_max_fork_body_bytes = _DEFAULT_FORK_MAX_BODY_BYTES
 
     for hook_name, hook in (
         ("authorize_run", authorize_run),
@@ -1312,14 +1350,29 @@ def create_router(
             )
 
     async def _authorize_diff_runs(
-        request: Request, run_a: UUID, run_b: UUID, *, deadline: float
+        request: Request,
+        run_a: UUID,
+        run_b: UUID,
+        *,
+        deadline: float,
+        include_io: bool = False,
     ) -> None:
+        """Authorize a diff read on both runs; step-I/O diffs also need ``read_io``.
+
+        The metadata-only diff authorizes ``"diff"``; a step-I/O diff
+        (``include_io=True``) additionally authorizes ``"read_io"`` on both
+        runs, so a legacy default-allow hook that denied ``read_io`` keeps
+        denying the redacted input/result/capture/upstream views instead of
+        silently exposing them after an upgrade.
+        """
         if authorize_run is None:
             return
         unique_ids = list(dict.fromkeys((run_a, run_b)))
+        actions: tuple[RunAction, ...] = ("diff", "read_io") if include_io else ("diff",)
         checks = [
-            (run_id, functools.partial(authorize_run, request, run_id, "diff"))
+            (run_id, functools.partial(authorize_run, request, run_id, action))
             for run_id in unique_ids
+            for action in actions
         ]
         flags = await _authorized_flags(checks, operation="run_diff", deadline=deadline)
         if not all(flags):
@@ -1731,14 +1784,26 @@ def create_router(
         "/runs/{run_id}/forks",
         response_model=ForkRunResponse,
         status_code=201,
-        responses={200: {"model": ForkRunResponse}},
+        responses={
+            200: {"model": ForkRunResponse},
+            504: {"model": dict[str, str], "description": "Fork write timed out"},
+        },
         include_in_schema=include_in_schema and forks_enabled,
         dependencies=[Depends(_require_forks_enabled), *fork_mutation_dependencies],
+        # The body is read manually inside the handler (after auth, the fork
+        # gate, and run authorization), so FastAPI must not register a
+        # body_field that would parse it first; the OpenAPI contract stays
+        # documented through this explicit requestBody.
+        openapi_extra={
+            "requestBody": {
+                "required": True,
+                "content": {"application/json": {"schema": ForkRunRequest.model_json_schema()}},
+            }
+        },
     )
     async def create_fork(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         run_id: UUID,
         request: Request,
-        payload: ForkRunRequest,
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         pool: asyncpg.Pool = Depends(_get_pool),
     ) -> JSONResponse:
@@ -1746,6 +1811,25 @@ def create_router(
         auth_deadline = _request_auth_deadline()
         await _authorize_run_request(request, run_id, "fork", deadline=auth_deadline)
         validated_key = _validate_idempotency_key(idempotency_key)
+
+        # Bounded body read, strictly after the auth/disabled/authorization
+        # gates: an unauthenticated, disabled, or unauthorized caller never
+        # forces a body byte to be read or buffered.
+        validate_json_post_headers(request, effective_max_fork_body_bytes)
+        bounded_request = bounded_body_request(request, effective_max_fork_body_bytes)
+        raw_body = await bounded_request.body()
+        try:
+            decoded_body: object = _json_loads(raw_body)
+        except ValueError as exc:
+            raise RequestValidationError(
+                [{"type": "json_invalid", "loc": ["body"], "msg": str(exc)}]
+            ) from exc
+        try:
+            payload = ForkRunRequest.model_validate(decoded_body)
+        except PydanticValidationError as exc:
+            # Re-raised as RequestValidationError so the route boundary
+            # emits the sanitized 422 envelope (input and url stripped).
+            raise RequestValidationError(exc.errors()) from exc
 
         from taskq.actor_config import UNSET
         from taskq.exceptions import BackpressureError
@@ -1756,6 +1840,7 @@ def create_router(
             ForkSourceNotFoundError,
             ForkSourceNotTerminalError,
             ForkSourceStateError,
+            ForkTimeoutError,
             ForkWorkflowMismatchError,
             StepOverride,
             StepTarget,
@@ -1774,7 +1859,7 @@ def create_router(
                 raise HTTPException(status_code=422, detail=_safe_fork_error_detail(exc)) from exc
 
         principal = getattr(request.state, "principal", None)
-        run_key = _fork_http_run_key(run_id, _fork_principal_identity(principal), validated_key)
+        run_key = _fork_http_run_key(run_id, fork_principal_identity(principal), validated_key)
         input_value: object = payload.input if "input" in payload.model_fields_set else UNSET
         reviews = _build_reviewer(pool)
         try:
@@ -1798,6 +1883,13 @@ def create_router(
             )
         except ForkSourceNotFoundError as exc:
             raise HTTPException(status_code=404, detail=_safe_fork_error_detail(exc)) from exc
+        except ForkTimeoutError as exc:
+            return _problem_response(
+                504,
+                title="Gateway Timeout",
+                detail=_safe_fork_error_detail(exc),
+                headers=_RETRY_AFTER_HEADERS,
+            )
         except BackpressureError as exc:
             return _problem_response(
                 429,
@@ -1857,13 +1949,15 @@ def create_router(
     ) -> StepDiffViewResponse:
         """Compare one step across two runs using redacted, walk-budgeted views."""
         auth_deadline = _request_auth_deadline()
-        await _authorize_diff_runs(request, run_a, run_b, deadline=auth_deadline)
+        await _authorize_diff_runs(request, run_a, run_b, deadline=auth_deadline, include_io=True)
         target = _parse_target(step_key, map_index)
         reviews = _build_reviewer(pool)
         await _require_run_exists(reviews, run_a)
         if run_b != run_a:
             await _require_run_exists(reviews, run_b)
-        view = await reviews.diff_step(run_a, run_b, target)
+        view = await reviews.diff_step(
+            run_a, run_b, target, max_total_bytes=_DIFF_UPSTREAM_TOTAL_BYTES
+        )
         if view.a is None and view.b is None:
             raise HTTPException(status_code=404, detail="step not found")
         a_response = None if view.a is None else _step_io_view_response(view.a)

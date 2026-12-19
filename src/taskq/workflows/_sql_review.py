@@ -334,7 +334,14 @@ def _render_review_sql(schema: str) -> ReviewSql:
     )
 
     parent_manifest = (
-        "SELECT p.id, p.step_key, p.map_index, p.status, p.result_size_bytes, "
+        "SELECT p.id, p.step_key, p.map_index, p.status, "
+        # Legacy NULL-size rows get their exact uncompressed byte length
+        # in-database (octet_length, never pg_column_size: compressed TOAST
+        # under-reports and would defeat the byte caps); modern rows
+        # short-circuit COALESCE without touching p.result.
+        "COALESCE(p.result_size_bytes, "
+        "CASE WHEN p.result IS NULL THEN NULL "
+        "ELSE octet_length(p.result::text) END) AS result_size_bytes, "
         "(p.result IS NULL) AS result_missing\n"
         f'FROM "{schema}".wf_edge e\n'
         f'JOIN "{schema}".jobs p ON p.id = e.parent_id\n'

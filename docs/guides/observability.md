@@ -277,6 +277,8 @@ In a workgroup, ambient `TASKQ_METRICS_PORT` is ignored on children. Set
 | `taskq_wf_progress_nodes_total` | gauge | workflow node states by declared workflow |
 | `taskq_workflows_chain_barriers_armed` | gauge | chain barriers still waiting on work |
 | `taskq_workflows_oldest_armed_barrier_age_seconds` | gauge | age of the oldest waiting barrier |
+| `taskq_workflow_fork_duration_seconds` | histogram | fork write duration on every write exit path, plus lock-free idempotent adoptions (`taskq.workflow.fork.duration_seconds`), labeled by `outcome`: `created`, `replayed`, `timeout`, or `error` — failure and replay paths are visible, not only fresh creations |
+| `taskq_workflow_fork_timeouts_total` | counter | fork write transactions that exceeded a bound and rolled back (`taskq.workflow.fork.timeouts`), labeled by `reason`: `statement_timeout` or `deadline` |
 | `taskq_progress_publish_failures_total` | counter | failed Redis publishes by channel |
 | `taskq_progress_flush_failures_total` | counter | failed progress flushes to Postgres (`taskq.progress.flush_failures`), labeled by `stage` and `error_type`: `stage="per_job"` (one job's flush update failed), `stage="batch"` (one bounded row-batch's statement failed inside a flush tick, losing every job in that batch this tick), `stage="pool"` (no Postgres connection could be obtained outside tick expiry: the pool getter failed, or a checkout failed or timed out before the tick deadline), `stage="tick"` (the whole flush tick exceeded its deadline, cancelling the tick and counting every remaining dirty job not already flushed or recorded under another stage; those buffers wait for the next tick), and `stage="workflow_node"` (a workflow node's `ProgressEmitter` flush or close wait/drain failed, losing that node's buffered progress). Every stage uses one strictly summable unit: one lost job flush attempt, so a failed batch statement, pool checkout, or timed-out tick adds one per affected job with no double-counting across stages. Keeping the stages distinct lets alert rules separate pool-wide outages and stalled ticks from single-job, batch, or workflow-node losses. |
 | `taskq_admin_sse_connections` | gauge | admin SSE connections by topic |
@@ -392,6 +394,7 @@ contract is summarized in the
 | `runs-authorization-failed` | error | a runs-router authorization hook on a run, fork, diff, or job lineage request raised an unexpected exception (answered 500) |
 | `runs-postgres-unavailable` | warning | a runs-router request, including fork creation and diff reads, hit a PostgreSQL outage, statement timeout, closed client, or unavailable pool (answered 503); carries `reason` (`database_outage`, `client_closed`, or `pool_unavailable`) |
 | `runs-request-failed` | error | a runs-router handler, including fork creation and diff routes, hit an unexpected exception (answered 500) |
+| `workflow-fork-timeout` | warning | a fork write transaction exceeded its statement timeout or outer deadline and rolled back; carries `source_run_id`, `workflow`, `reason` (`statement_timeout` or `deadline`), `timeout_s`, and `statement_timeout_ms`, and is counted on `taskq_workflow_fork_timeouts_total`. Both HTTP surfaces answer a typed, retryable 504, never a generic outage |
 
 A failed `ErrorReporter` logs a warning and increments
 `taskq_error_reporter_failures_total`.

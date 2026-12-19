@@ -53,20 +53,31 @@ decision-persistence metric that cover fork and diff requests.
 
 ### Fork and diff options
 
-`create_router` accepts two additional options for fork mutations:
+`create_router` accepts additional options for fork mutations:
 
 - `allow_forks: bool = False` opts into `POST /runs/{run_id}/forks`. The route
   returns `403` unless both `allow_forks=True` and `workflow_app` are supplied.
+- `max_fork_body_bytes: int | None = None` caps the fork POST body (default
+  1 MiB). The body is read only after authentication, the fork gate, and run
+  authorization have all passed, and is refused with `415` for a non-JSON
+  `Content-Type`, `400` for a malformed `Content-Length`, and `413` for a
+  declared or received body over the limit.
 - `mutation_dependencies` is an optional sequence of `fastapi.Depends(...)` or
   `fastapi.Security(...)` entries attached only to the fork mutation route,
   running after the router's authentication dependency.
 
 `RunAction` is the authorization action passed to `authorize_run`:
-`"read"`, `"read_io"`, `"diff"`, or `"fork"`. Diff routes authorize `"diff"`
-against both run ids before reading diff data and answer `403` when either is
-denied. The fork mutation authorizes `"fork"` on the source run before any
-write. Principal identity comes only from the return value of
-`auth_dependency`; request JSON cannot supply it.
+`"read"`, `"read_io"`, `"diff"`, or `"fork"`. The metadata-only diff route
+authorizes `"diff"` against both run ids before reading diff data and answers
+`403` when either is denied. The step-diff route serves the same redacted
+input/result/capture/upstream views as the step I/O route, so it authorizes
+both `"diff"` and `"read_io"` against both run ids — a legacy default-allow
+hook written as `return action != "read_io"` therefore keeps denying step
+diffs after an upgrade instead of silently exposing them; write explicit
+allow-list authorizers rather than default-allow hooks. The fork mutation
+authorizes `"fork"` on the source run before any write. Principal identity
+comes only from the return value of `auth_dependency`; request JSON cannot
+supply it.
 
 ### Fork and diff endpoints
 
@@ -74,9 +85,9 @@ write. Principal identity comes only from the return value of
 |---|---|
 | `GET /runs?forked_from_run_id={run_id}` | Filters runs by fork lineage using the metadata GIN index. A denied source id is withheld from each row as `forked_from_run_id=null` with `family_links_incomplete=true`. |
 | `GET /runs/{run_id}/forks` | Keyset page of child `ForkLink` rows (`cursor`, `limit` 1 to 100, default 50). Denied child runs are omitted from both `items` and `next_cursor`. |
-| `POST /runs/{run_id}/forks` | Enabled only with `allow_forks=True` and `workflow_app`. Requires an `Idempotency-Key` header of 1 to 128 visible ASCII characters. The request body accepts `overrides`, `from_steps`, `input`, `bypass_cache`, `priority`, `max_active_runs`, and `reason`; unknown fields, including any client-supplied principal, are rejected with `422`. |
-| `GET /runs/{run_a}/diff/{run_b}` | Two-axis run diff over step metadata and result hashes. Accepts repeated `value_target` query parameters (maximum 16) for in-database value comparison. |
-| `GET /runs/{run_a}/diff/{run_b}/steps/{step_key}` | Redacted, walk-budgeted deep step diff, with optional `map_index` query parameter. |
+| `POST /runs/{run_id}/forks` | Enabled only with `allow_forks=True` and `workflow_app`. Requires an `Idempotency-Key` header of 1 to 128 visible ASCII characters. The request body accepts `overrides`, `from_steps`, `input`, `bypass_cache`, `priority`, `max_active_runs`, and `reason`; unknown fields, including any client-supplied principal, are rejected with `422`. The body is read after the auth, fork, and authorization gates inside `max_fork_body_bytes`. |
+| `GET /runs/{run_a}/diff/{run_b}` | Two-axis run diff over step metadata and result hashes. Accepts repeated `value_target` query parameters (maximum 16) for in-database value comparison. The response carries `total_steps` (the exact compared-step total) and `truncated` (true when the service's `max_steps` cap, default 2000, cut the page). |
+| `GET /runs/{run_a}/diff/{run_b}/steps/{step_key}` | Redacted, walk-budgeted deep step diff, with optional `map_index` query parameter. Authorizes both `"diff"` and `"read_io"` on both runs; aggregate upstream hydration is bounded at 2 MiB per side. |
 
 The persisted fork run key is a SHA-256 hash of the source run id, the
 authenticated principal subject, and the `Idempotency-Key` header, so different
@@ -89,9 +100,12 @@ Details body (`application/problem+json`, carrying `type`, `title`, `status`,
 and `detail`). Typed workflow fork refusals map to explicit statuses: missing
 source `404`; non-terminal source, source-state failure, and request conflict
 `409`; workflow mismatch, override validation, unsupported target, and plan
-budget failures `422`. Active-run backpressure from a workflow cap or
-`max_active_runs` answers `429 Too Many Requests` with `Retry-After: 2` and a
-Problem Details body. All responses carry `Cache-Control: no-store`.
+budget failures `422`. A fork write transaction that exceeds its statement
+timeout or outer deadline rolls back and answers `504 Gateway Timeout` with
+`Retry-After: 2` and a Problem Details body. Active-run backpressure from a
+workflow cap or `max_active_runs` answers `429 Too Many Requests` with
+`Retry-After: 2` and a Problem Details body. All responses carry
+`Cache-Control: no-store`.
 
 ## Admin UI router factory
 

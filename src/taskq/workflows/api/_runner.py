@@ -112,7 +112,6 @@ from taskq.workflows._obs import (
 from taskq.workflows._policy import (
     TerminalEffect,
     resolve_reservation_names,
-    row_retry_curve,
 )
 from taskq.workflows._progress import (
     KIND_NODE_STARTED,
@@ -140,9 +139,7 @@ from taskq.workflows._sql_finalize import (
 from taskq.workflows._types import (
     FinalizeResult,
     ForkSpec,
-    NodeSpec,
     _jsonb,
-    _row_metadata,
 )
 from taskq.workflows._unique_for import (
     DEFAULT_UNIQUE_FOR_LOCK_TIMEOUT_MS,
@@ -164,22 +161,21 @@ from taskq.workflows.api._ctx_wait import HoldMintFencedError, NodeHeldError
 from taskq.workflows.api._deps import deps_param_declared
 from taskq.workflows.api._deps_factory import DepsResolution, DepsRotation, Generation
 from taskq.workflows.api._fork_specs import (
+    StaticNodeInsertRow,
     build_map_fork,
     build_route_fork,
+    build_static_node_base,
+    pack_static_insert_arrays,
 )
-from taskq.workflows.api._fork_specs import resolve_priority as _resolve_priority
 from taskq.workflows.api._graph import (
     Exit,
     NodeDecl,
-    keyed_rate_limit_names,
-    rate_limit_names,
     route_child_key,
 )
 from taskq.workflows.api._reflect import CallableMemo
 from taskq.workflows.api._runner_chain import ChainOps
 from taskq.workflows.api._runner_codec import (
     FLOW_INPUT_UNREAD,
-    WF_NODE_KIND_KEY,
     FlowEntryShim,
     decode_flow_input,
     decode_result_with_detail,
@@ -240,8 +236,6 @@ from taskq.workflows.ledger import (
     RunClaim,
     insert_flow_run,
     run_idempotency_scope,
-    step_idempotency_key,
-    step_idempotency_scope,
 )
 from taskq.workflows.targets import StepOverride, StepTargetLike
 
@@ -343,18 +337,6 @@ def _bounded_collect(values: list[object]) -> dict[str, object]:
         "__truncated__": len(values) - len(kept),
         "detail_home": detail_home,
     }
-
-
-@dataclass(frozen=True, slots=True)
-class _StaticNodeRow:
-    """One static node's resolved row values, bound column-by-column by
-    :meth:`FlowRunner._insert_static_nodes`' single ``unnest`` insert."""
-
-    node_id: UUID
-    spec: NodeSpec
-    metadata: dict[str, object]
-    deps_pending: int
-    retry_curve: tuple[float, float, str, float]
 
 
 def _post_barrier_nodes(nodes: Mapping[str, NodeDecl]) -> dict[str, list[str]]:
@@ -1209,6 +1191,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         bypass_cache: bool = True,
         principal: object = None,
         reason: str | None = None,
+        write_timeout: float | None = None,
     ) -> ForkRunResult:
         """Create an immutable forked run from a terminal source run.
 
@@ -1234,6 +1217,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             principal=principal,
             reason=reason,
             acquire_timeout=self._acquire_timeout,
+            write_timeout=write_timeout,
             wsql=self.wsql,
         )
 
@@ -1356,11 +1340,13 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         ]
         node_ids = {key: new_uuid() for key in static_keys}
 
-        # The row build below encodes the author's payloads and resolves their
-        # keyed rate-limit and reservation names through the declared models;
-        # only the two inserts are the machinery's.
+        # The shared base row below encodes the author's payloads and
+        # resolves their keyed rate-limit and reservation names through the
+        # declared models — the same source of truth the fork engine's
+        # seeded and pending inserts consume; only this path's own metadata
+        # stamps and the two inserts are the machinery's.
 
-        rows: list[_StaticNodeRow] = []
+        rows: list[StaticNodeInsertRow] = []
         edge_children: list[UUID] = []
         edge_parents: list[UUID] = []
         edge_policies: list[str] = []
@@ -1372,12 +1358,14 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             # join carries the reserved dep, so it can never dispatch before
             # the join's terminal. A descendant riding only the outbox's
             # side-channel would leave an arg resolution with no result.
-            data_args = [v for kind, v in node.args if kind == "d"]
-            payload: dict[str, object] = (
-                {INPUT_KEY: encode_data_arg(input)} if not node.parents else {}
+            base = build_static_node_base(
+                node,
+                flow_id=flow_id,
+                new_input=input,
+                run_priority=run_priority,
+                required_worker_schema=required_worker_schema,
+                node_id=node_ids[key],
             )
-            if data_args:
-                payload[WF_ARGS_KEY] = [encode_data_arg(v) for v in data_args]
             parent_keys = tuple(dict.fromkeys(node.parents))
             static_parents = [parent for parent in parent_keys if parent in node_ids]
             reserved_parents = [
@@ -1391,99 +1379,38 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             deps_pending = (
                 (1 if barrier_dependency else 0) + len(static_parents) + len(reserved_parents)
             )
-            spec = NodeSpec(
-                flow_id=flow_id,
-                step_key=key,
-                actor=node.actor,
-                queue=node.queue,
-                payload=payload,
-                parents=(),
-                deps_pending=deps_pending,
-                max_attempts=node.max_attempts,
-                retry_kind=node.retry_kind or "transient",
-                # the per-call override > the node's declared (the handle's
-                # folded in at the wiring) > the column default.
-                priority=_resolve_priority(run_priority, node.priority),
-                # the node's own resolution (the step's own or the handle's
-                # folded in at the wiring) — no run-level face exists.
-                start_to_close=node.start_to_close,
-                required_worker_schema=(required_worker_schema),
-                retry=(node.execution_policy.retry if node.execution_policy is not None else None),
-            )
-            # a step declaring rate_limits carries the bucket names on its
-            # metadata, and a step declaring reservations carries their names
-            # beside them (the claim path's read). A keyed ref resolves its
-            # concrete name from the row's declared payload values — for a
-            # parentless node the run's own input first (one bucket per run),
-            # then the node's data args; the wiring refuses the keyed shape on
-            # a node whose args resolve from parents.
-            declared_args = tuple(v for kind, v in node.args if kind == "d")
-            key_payloads = (input, *declared_args) if not node.parents else declared_args
-            static_rl = rate_limit_names(
-                node.rate_limits, what=f"step {key!r}'s rate_limits"
-            ) + keyed_rate_limit_names(
-                node.rate_limits, key_payloads, what=f"step {key!r}'s rate_limits"
-            )
-            static_res = resolve_reservation_names(
-                tuple(node.reservations),
-                key_payloads,
-                what=f"step {key!r}'s reservations",
-            )
-            row_meta: dict[str, object] = _row_metadata(
-                flow_id,
-                rate_limits=static_rl,
-                reservations=static_res,
-                retry=spec.retry,
-            )
             if node.kind == "chain_source":
                 # The public/logical source ordinal is born once before its
                 # first claim. Park/wake preserve it; only a genuine source
                 # failure disposition advances it.
-                row_meta["wf_source_logical_attempt"] = 1
+                base.metadata["wf_source_logical_attempt"] = 1
             if key in post_barrier:
                 # The emit-capacity exemption's marker: the family behind a
                 # barrier is stamped with the barrier keys it waits behind, so
                 # only the still-armed barrier's own downstream waits are
                 # exempt from the live charge.
-                row_meta[WF_POST_BARRIER_KEY] = post_barrier[key]
+                base.metadata[WF_POST_BARRIER_KEY] = post_barrier[key]
             if barrier_dependency:
                 # The barrier's dependency is RESERVED, not an edge: the
                 # source-to-barrier relation is not a join, so the row's own
                 # birth stamp arms it and the barrier's release owns the
                 # decrement. The row also carries WHAT it drains so the
                 # release probe and crash healer need no compiled graph.
-                row_meta["blocking_reason"] = BLOCKING_REASON_CHAIN_BARRIER
-                row_meta[WF_BARRIER_SOURCE_KEY] = node.barrier_source
-                row_meta[WF_BARRIER_STEPS_KEY] = _barrier_step_keys(self.compiled, node)
+                base.metadata["blocking_reason"] = BLOCKING_REASON_CHAIN_BARRIER
+                base.metadata[WF_BARRIER_SOURCE_KEY] = node.barrier_source
+                base.metadata[WF_BARRIER_STEPS_KEY] = _barrier_step_keys(self.compiled, node)
             if reserved_parents:
                 # Recorded by parent key, not just counted: the sweep
                 # re-derives the counter from the edge ledger, where a fork
                 # join's unwritten edge is invisible.
-                row_meta["reserved_parents"] = reserved_parents
+                base.metadata["reserved_parents"] = reserved_parents
             if len(static_parents) + len(reserved_parents):
                 # The join-wait mark every joined row carries (the stamp the
                 # failed-parent cascade and the sweep's re-derive key on);
                 # the edge pass's stamp was the last word before, so it stays
                 # the last word here.
-                row_meta["blocking_reason"] = BLOCKING_REASON_JOIN
-            if node.kind == "gather" and node.body is None:
-                # THE DURABLE FLATTEN MARKER, born with the row: a bodyless
-                # ``gather`` is the one kind whose collect flattens its
-                # parents' lists one level, and every reader rebuilding a
-                # truncated collect applies the same rule — including
-                # ``ChildHandle._ok_result``, which holds no compiled graph.
-                row_meta[WF_NODE_KIND_KEY] = "gather"
-
-            retry_curve = row_retry_curve(spec.retry_policy)
-            rows.append(
-                _StaticNodeRow(
-                    node_id=node_ids[key],
-                    spec=spec,
-                    metadata=row_meta,
-                    deps_pending=deps_pending,
-                    retry_curve=retry_curve,
-                )
-            )
+                base.metadata["blocking_reason"] = BLOCKING_REASON_JOIN
+            rows.append(replace(base, deps_pending=deps_pending))
             for parent in static_parents:
                 edge_children.append(node_ids[key])
                 edge_parents.append(node_ids[parent])
@@ -1493,26 +1420,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
             await machinery_statement(
                 conn.execute(
                     render_sql(STATIC_NODES_INSERT_SQL, self.schema),
-                    [row.node_id for row in rows],
-                    [row.spec.actor for row in rows],
-                    [row.spec.queue for row in rows],
-                    [_jsonb(row.spec.payload) for row in rows],
-                    [row.spec.max_attempts for row in rows],
-                    [row.spec.retry_kind for row in rows],
-                    [row.spec.step_key for row in rows],
-                    [row.deps_pending for row in rows],
-                    [_jsonb(row.metadata) for row in rows],
-                    [step_idempotency_scope(flow_id)] * len(rows),
-                    [step_idempotency_key(row.spec.step_key) for row in rows],
-                    [row.spec.priority for row in rows],
-                    [row.spec.start_to_close for row in rows],
-                    # the run's flow_id; one cohort per run on the round-robin queues.
-                    [str(flow_id)] * len(rows),
-                    [row.spec.required_worker_schema for row in rows],
-                    [row.retry_curve[0] for row in rows],
-                    [row.retry_curve[1] for row in rows],
-                    [row.retry_curve[2] for row in rows],
-                    [row.retry_curve[3] for row in rows],
+                    *pack_static_insert_arrays(rows),
                 ),
                 operation="static nodes insert",
             )

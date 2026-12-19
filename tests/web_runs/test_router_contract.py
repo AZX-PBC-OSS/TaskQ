@@ -210,6 +210,39 @@ async def test_fork_mutation_fails_closed_when_disabled(
     assert response.headers["cache-control"] == "no-store"
 
 
+async def test_fork_post_rejects_unauthenticated_and_disabled_before_parsing_body() -> None:
+    async def _reject_unauthenticated() -> None:
+        raise HTTPException(status_code=401, detail="authentication required")
+
+    unauth_router = _router(
+        allow_forks=True,
+        workflow_app=object(),
+        auth_dependency=_reject_unauthenticated,
+    )
+    async with _client(unauth_router) as client:
+        unauth_resp = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={
+                "Content-Type": "application/json",
+                "Idempotency-Key": "valid-key",
+            },
+            content=b"{malformed-json",
+        )
+    assert unauth_resp.status_code == 401
+
+    disabled_router = _router(allow_forks=False, workflow_app=None)
+    async with _client(disabled_router) as client:
+        disabled_resp = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={
+                "Content-Type": "application/json",
+                "Idempotency-Key": "valid-key",
+            },
+            content=b"{malformed-json",
+        )
+    assert disabled_resp.status_code == 403
+
+
 def test_authorization_hooks_do_not_satisfy_the_auth_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -293,9 +326,15 @@ def test_openapi_exposes_post_fork_only_when_enabled() -> None:
     operations = schema["paths"]["/runs/{run_id}/forks"]
 
     assert "post" in operations
-    assert {"200", "201"} <= set(operations["post"]["responses"])
+    assert {"200", "201", "504"} <= set(operations["post"]["responses"])
+    # The body is read manually inside the handler (after the auth and fork
+    # gates), so its OpenAPI contract comes from the explicit requestBody.
+    request_body = operations["post"]["requestBody"]
+    assert request_body["required"] is True
+    body_schema = request_body["content"]["application/json"]["schema"]
+    assert body_schema["title"] == "ForkRunRequest"
+    assert body_schema["additionalProperties"] is False
     components = schema["components"]["schemas"]
-    assert "ForkRunRequest" in components
     assert "ForkRunResponse" in components
 
 
@@ -594,7 +633,12 @@ async def test_diff_routes_authorize_both_runs_with_diff_action_and_hide_denial(
     assert response.status_code == 403
     assert response.json() == {"detail": "not authorized"}
     assert response.headers["cache-control"] == "no-store"
-    assert set(calls) == {(_RUN_ID, "diff"), (_JOB_ID, "diff")}
+    # The step-diff route serves the same redacted I/O views as the step
+    # I/O route, so it authorizes "read_io" alongside "diff" on both runs.
+    expected_actions = {"diff", "read_io"} if path.endswith("/steps/step") else {"diff"}
+    assert set(calls) == {
+        (run_id, action) for run_id in (_RUN_ID, _JOB_ID) for action in expected_actions
+    }
 
 
 async def test_fork_mutation_authorizes_action_fork_before_any_write() -> None:

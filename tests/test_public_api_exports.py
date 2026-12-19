@@ -1193,6 +1193,7 @@ def test_wf_diff_surfaces_are_public_on_workflows_only() -> None:
         "StepDiffView",
         "StructuralStatus",
         "ValueStatus",
+        "has_truncated_value",
     )
     for name in diff_exports:
         assert name in workflows_mod.__all__, f"taskq.workflows.{name} missing from __all__"
@@ -1255,6 +1256,7 @@ def test_wf_fork_surfaces_are_public_on_workflows_only() -> None:
         "ForkSourceNotFoundError",
         "ForkSourceNotTerminalError",
         "ForkSourceStateError",
+        "ForkTimeoutError",
         "ForkWorkflowMismatchError",
         "UnsupportedForkTargetError",
     )

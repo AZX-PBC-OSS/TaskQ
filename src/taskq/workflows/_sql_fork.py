@@ -30,25 +30,55 @@ WHERE id = $1 AND step_key = '__flow__'
 
 _SOURCE_ROOT_LOCK_TEMPLATE: Final[str] = _SOURCE_ROOT_TEMPLATE + "FOR SHARE\n"
 
-# The source snapshot is taken once before the write transaction to validate
-# the plan and once under the root lock to detect a concurrent mutation. The
-# md5 columns keep the fingerprint cheap while the copy columns read the full
-# payload/result only for the copied prefix.
-_SOURCE_NODE_SNAPSHOT_TEMPLATE: Final[str] = """\
+# The preflight reads metadata and size columns only, so the row/byte plan
+# budget is enforced before any result is detoasted or transferred. Modern
+# rows (result_size_bytes IS NOT NULL) never touch j.result; legacy NULL-size
+# rows fall back to octet_length(j.result::text) — the exact uncompressed
+# byte length, deliberately not pg_column_size, whose compressed TOAST
+# accounting would under-report and defeat the byte budget. One shared
+# fragment (spliced by the renderer) keeps the preflight and locked
+# fingerprint byte-identical, and the run-diff's targeted legacy-size
+# resolution splices the same fragment so both features charge identical
+# byte semantics.
+RESULT_SIZE_BYTES_SQL: Final[str] = """\
+CASE WHEN j.result_size_bytes IS NOT NULL THEN j.result_size_bytes
+     WHEN j.result IS NULL THEN NULL
+     ELSE octet_length(j.result::text) END AS result_size_bytes"""
+
+_SOURCE_NODE_PREFLIGHT_TEMPLATE: Final[str] = """\
 SELECT j.id, j.step_key, j.status::text AS status, j.attempt, j.max_attempts,
-       j.payload, md5(j.payload::text) AS payload_md5,
-       j.result_size_bytes, j.result_expires_at,
+       __result_size_bytes__,
+       j.result_expires_at,
        (j.result IS NULL) AS result_missing,
        (j.result_expires_at IS NOT NULL AND j.result_expires_at <= clock_timestamp())
            AS result_expired,
-       CASE WHEN j.result IS NULL THEN NULL ELSE md5(j.result::text) END AS result_md5,
        md5(j.metadata::text) AS metadata_md5,
-       CASE WHEN j.step_key = ANY($2::text[])
-                 OR j.metadata->'wf_skip'->>'cause' = 'exit'
-            THEN j.result ELSE NULL END AS copy_result,
-       CASE WHEN j.step_key = ANY($2::text[])
-                 OR j.metadata->'wf_skip'->>'cause' = 'exit'
-            THEN j.payload ELSE NULL END AS copy_payload,
+       j.code_version,
+       j.metadata
+FROM {schema}.jobs j
+WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
+  AND j.metadata ? 'flow_id'
+  AND j.step_key = ANY($2::text[])
+  AND j.map_index IS NULL
+ORDER BY j.step_key
+"""
+
+# The locked snapshot runs once inside the write transaction, after preflight
+# validation has passed and the finalized copied prefix is known ($2, which
+# includes every preserved exit-skip row). It projects the same metadata and
+# result_size_bytes expression as the preflight so the two fingerprints always
+# agree, and reads the full payload/result only for the copied prefix.
+_SOURCE_NODE_SNAPSHOT_TEMPLATE: Final[str] = """\
+SELECT j.id, j.step_key, j.status::text AS status, j.attempt, j.max_attempts,
+       __result_size_bytes__,
+       j.result_expires_at,
+       (j.result IS NULL) AS result_missing,
+       (j.result_expires_at IS NOT NULL AND j.result_expires_at <= clock_timestamp())
+           AS result_expired,
+       md5(j.metadata::text) AS metadata_md5,
+       j.code_version,
+       CASE WHEN j.step_key = ANY($2::text[]) THEN j.result ELSE NULL END AS copy_result,
+       CASE WHEN j.step_key = ANY($2::text[]) THEN j.payload ELSE NULL END AS copy_payload,
        j.metadata
 FROM {schema}.jobs j
 WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
@@ -84,14 +114,16 @@ ORDER BY step_key
 # Seeded rows (copied and overridden) are terminal succeeded rows with zero
 # attempts, no started instant, and provenance on metadata.wf_fork_seed. The
 # result expiry is recomputed from the row's cohort TTL at fork time rather
-# than copied from the source row.
+# than copied from the source row. A copied row preserves the source's
+# code_version (the result was produced by that code); an overridden row
+# leaves it NULL (the value is operator-supplied, not code-produced).
 _SEEDED_NODES_INSERT_TEMPLATE: Final[str] = """\
 INSERT INTO {schema}.jobs
     (id, actor, queue, payload, status, attempt, max_attempts, retry_kind,
      step_key, deps_pending, started_at, finished_at, result, result_size_bytes,
      result_expires_at, parent_id, metadata, idempotency_scope, idempotency_key, priority,
      start_to_close, fairness_key, required_worker_schema, retry_base_seconds,
-     retry_cap_seconds, retry_backoff, retry_jitter)
+     retry_cap_seconds, retry_backoff, retry_jitter, code_version)
 SELECT r.id, r.actor, r.queue, r.payload, 'succeeded'::"{schema}".job_status, 0,
        r.max_attempts, r.retry_kind, r.step_key, 0, NULL, clock_timestamp(),
        r.result, r.result_size_bytes,
@@ -100,18 +132,20 @@ SELECT r.id, r.actor, r.queue, r.payload, 'succeeded'::"{schema}".job_status, 0,
             ELSE NULL END,
        r.parent_id, r.metadata, r.idempotency_scope, r.idempotency_key, r.priority,
        r.start_to_close, r.fairness_key, r.required_worker_schema,
-       r.retry_base_seconds, r.retry_cap_seconds, r.retry_backoff, r.retry_jitter
+       r.retry_base_seconds, r.retry_cap_seconds, r.retry_backoff, r.retry_jitter,
+       r.code_version
 FROM unnest(
     $1::uuid[], $2::text[], $3::text[], $4::jsonb[], $5::smallint[], $6::text[],
     $7::text[], $8::jsonb[], $9::text[], $10::text[], $11::smallint[],
     $12::interval[], $13::text[], $14::integer[], $15::double precision[],
     $16::double precision[], $17::text[], $18::double precision[], $19::jsonb[],
-    $20::int[], $21::uuid[]
+    $20::int[], $21::uuid[], $22::text[]
 ) AS r(
     id, actor, queue, payload, max_attempts, retry_kind, step_key, metadata,
     idempotency_scope, idempotency_key, priority, start_to_close, fairness_key,
     required_worker_schema, retry_base_seconds, retry_cap_seconds,
-    retry_backoff, retry_jitter, result, result_size_bytes, parent_id
+    retry_backoff, retry_jitter, result, result_size_bytes, parent_id,
+    code_version
 )
 LEFT JOIN {schema}.actor_config AS ac ON ac.actor = r.actor
 """
@@ -127,6 +161,7 @@ class ForkSql:
 
     source_root: str
     source_root_lock: str
+    source_node_preflight: str
     source_node_snapshot: str
     existing_root_by_key: str
     existing_root_by_id: str
@@ -137,12 +172,22 @@ class ForkSql:
     root_start: str
 
 
+_RESULT_SIZE_SUBS: Final[tuple[tuple[str, str], ...]] = (
+    ("__result_size_bytes__", RESULT_SIZE_BYTES_SQL),
+)
+
+
 def _render_fork_sql(schema: str) -> ForkSql:
     require_schema(schema)
     return ForkSql(
         source_root=shared_render(_SOURCE_ROOT_TEMPLATE, schema),
         source_root_lock=shared_render(_SOURCE_ROOT_LOCK_TEMPLATE, schema),
-        source_node_snapshot=shared_render(_SOURCE_NODE_SNAPSHOT_TEMPLATE, schema),
+        source_node_preflight=shared_render(
+            _SOURCE_NODE_PREFLIGHT_TEMPLATE, schema, subs=_RESULT_SIZE_SUBS
+        ),
+        source_node_snapshot=shared_render(
+            _SOURCE_NODE_SNAPSHOT_TEMPLATE, schema, subs=_RESULT_SIZE_SUBS
+        ),
         existing_root_by_key=shared_render(_EXISTING_ROOT_BY_KEY_TEMPLATE, schema),
         existing_root_by_id=shared_render(_EXISTING_ROOT_BY_ID_TEMPLATE, schema),
         existing_seeded_steps=shared_render(_EXISTING_SEEDED_STEPS_TEMPLATE, schema),

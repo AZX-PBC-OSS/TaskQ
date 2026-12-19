@@ -846,12 +846,13 @@ async def test_reviewer_http_and_admin_agree_on_fork_lineage_and_diff_over_same_
     assert 'data-wf-diff-structural="overridden"' in diff_html
     assert 'data-wf-diff-value="different"' in diff_html
     assert (
-        f'href="/workflows/{world.source_run_id}/diff/{world.admin_fork_id}?step=score"'
+        f'href="/workflows/{world.source_run_id}/diff/{world.admin_fork_id}?step=score#step-diff"'
         in diff_html
     )
 
     step_diff_html = admin_step_diff_page.text
     assert 'data-wf="step-diff"' in step_diff_html
+    assert 'id="step-diff"' in step_diff_html
     assert 'data-wf="step-diff-ops"' in step_diff_html
     assert "$.result.n" in step_diff_html
     assert "[custom]" in step_diff_html

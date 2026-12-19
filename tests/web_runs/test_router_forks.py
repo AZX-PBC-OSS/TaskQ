@@ -33,6 +33,7 @@ from taskq.workflows import (
     step,
 )
 from taskq.workflows import fork as fork_module
+from tests._wf_fixtures import StatementFaultPool
 from tests.web_runs._fixtures import asgi_client as _client
 from tests.web_runs._fixtures import seed_job
 
@@ -856,3 +857,112 @@ async def test_runs_collection_filters_fork_lineage_and_withholds_denied_source(
         assert str(source_id) not in detail.text
         assert detail.json()["forked_from_run_id"] is None
         assert detail.json()["family_links_incomplete"] is True
+
+
+async def test_fork_post_reads_body_only_after_gates_and_bounds_it(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """The fork POST body is read after the gates and inside the byte limit.
+
+    Authentication and the fork gate pass first; the body is then refused
+    with 415 for a non-JSON Content-Type, 413 past the configured byte
+    limit, and a sanitized 422 for malformed JSON — none of which echo the
+    rejected input or reach the database.
+    """
+    _ = clean_pg_conn
+    schema = module_pg_schema.schema_name
+    app, name = _fork_app()
+    source_id = await _run_terminal(
+        app, name, runs_pool, schema, flow_input={"doc_id": "doc-1", "factor": 2}
+    )
+    router = create_router(
+        runs_pool,
+        schema=schema,
+        workflow_app=app,
+        allow_forks=True,
+        auth_dependency=_principal_auth(),
+        max_fork_body_bytes=64,
+    )
+    headers = {"Idempotency-Key": "body-boundary-key", "x-test-principal": "alice"}
+    async with _client(router) as client:
+        wrong_type = await client.post(
+            f"/runs/{source_id}/forks",
+            headers={**headers, "Content-Type": "text/plain"},
+            content=b"not json",
+        )
+        assert wrong_type.status_code == 415, wrong_type.text
+        assert wrong_type.headers["cache-control"] == "no-store"
+
+        oversized = await client.post(
+            f"/runs/{source_id}/forks",
+            headers={**headers, "Content-Type": "application/json"},
+            content=b'{"overrides": {"middle": "' + b"x" * 128 + b'"}}',
+        )
+        assert oversized.status_code == 413, oversized.text
+        assert "max_body_bytes" in oversized.text
+
+        malformed = await client.post(
+            f"/runs/{source_id}/forks",
+            headers={**headers, "Content-Type": "application/json"},
+            content=b"{malformed-json",
+        )
+        assert malformed.status_code == 422, malformed.text
+        assert malformed.headers["cache-control"] == "no-store"
+        assert "input" not in malformed.text
+        assert "malformed-json" not in malformed.text
+
+        non_object = await client.post(
+            f"/runs/{source_id}/forks",
+            headers={**headers, "Content-Type": "application/json"},
+            content=b"[1, 2, 3]",
+        )
+        assert non_object.status_code == 422, non_object.text
+        assert "input" not in non_object.text
+
+
+async def test_fork_post_answers_504_when_the_write_transaction_times_out(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    _ = clean_pg_conn
+    schema = module_pg_schema.schema_name
+    app, name = _fork_app()
+    source_id = await _run_terminal(
+        app, name, runs_pool, schema, flow_input={"doc_id": "doc-1", "factor": 2}
+    )
+    from taskq.workflows._sql_fork import fork_sql
+
+    fault_pool = StatementFaultPool(
+        runs_pool,
+        fault_statement=fork_sql(schema).source_root_lock,
+        fault=asyncpg.exceptions.QueryCanceledError("canceling statement due to statement timeout"),
+    )
+    router = create_router(
+        fault_pool,
+        schema=schema,
+        workflow_app=app,
+        allow_forks=True,
+        auth_dependency=_principal_auth(),
+    )
+    async with _client(router) as client:
+        timed_out = await client.post(
+            f"/runs/{source_id}/forks",
+            headers={"Idempotency-Key": "timeout-key", "x-test-principal": "alice"},
+            json={"overrides": {"middle": {"n": 10, "note": "corrected"}}},
+        )
+
+    assert timed_out.status_code == 504, timed_out.text
+    assert timed_out.headers["content-type"].startswith("application/problem+json")
+    assert timed_out.headers["retry-after"] == "2"
+    assert timed_out.headers["cache-control"] == "no-store"
+    problem = timed_out.json()
+    assert problem["status"] == 504
+    assert problem["title"]
+    assert problem["detail"]
+    roots = await clean_pg_conn.fetchval(
+        f"SELECT count(*) FROM \"{schema}\".jobs WHERE step_key = '__flow__'"
+    )
+    assert roots == 1, "the timed-out fork must leave zero committed rows"

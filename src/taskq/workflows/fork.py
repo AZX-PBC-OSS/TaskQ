@@ -16,12 +16,16 @@ and audits a supplied principal.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
+import time
 from collections.abc import Collection, Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any, Final, cast
+from dataclasses import dataclass, field, replace
+from typing import TYPE_CHECKING, Any, Final, Literal, cast
 
-from pydantic import ValidationError
+import asyncpg
+import structlog
+from pydantic import PydanticSchemaGenerationError, ValidationError
 
 from taskq._ids import new_uuid
 from taskq._json import dumps_jsonb_str, dumps_str
@@ -30,6 +34,8 @@ from taskq.actor_config import UNSET
 from taskq.audit import bound_reason, principal_subject, record_admin_action
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.constants import SMALLINT_MAX, check_priority_domain
+from taskq.obs import get_logger
+from taskq.obs._otel import record_workflow_fork_duration, record_workflow_fork_timeout
 from taskq.workflows._admission import (
     DEFAULT_MAX_ACTIVE_RUNS_LOCK_TIMEOUT_MS,
     admit_active_run,
@@ -58,24 +64,22 @@ from taskq.workflows._machinery import (
     machinery_transaction,
 )
 from taskq.workflows._policy import (
-    RetrySpec,
     resolve_reservation_names,
-    row_retry_curve,
 )
 from taskq.workflows._sql import BLOCKING_REASON_JOIN
 from taskq.workflows._sql_barrier import WF_CHAIN_BARRIER_KEY
 from taskq.workflows._sql_fork import ForkSql, fork_sql
-from taskq.workflows._types import MAP_INDEX_CEILING, _jsonb, _row_metadata
+from taskq.workflows._types import MAP_INDEX_CEILING
 from taskq.workflows.api._fork_specs import (
+    StaticNodeInsertRow,
     build_map_fork,
     build_route_fork,
-    node_retry_spec,
-    resolve_priority,
+    build_static_node_base,
+    pack_seeded_insert_arrays,
+    pack_static_insert_arrays,
 )
 from taskq.workflows.api._graph import (
     NodeDecl,
-    keyed_rate_limit_names,
-    rate_limit_names,
 )
 from taskq.workflows.api._hints import ctx_input_reads
 from taskq.workflows.api._runner_codec import (
@@ -83,14 +87,12 @@ from taskq.workflows.api._runner_codec import (
     decode_flow_input,
     encode_data_arg,
 )
-from taskq.workflows.api._sql_runner import INPUT_KEY, WF_ARGS_KEY
+from taskq.workflows.api._sql_runner import INPUT_KEY
 from taskq.workflows.definitions import MAX_FAN_IN_PER_JOIN
 from taskq.workflows.ledger import (
     RunClaim,
     insert_flow_run,
     run_idempotency_scope,
-    step_idempotency_key,
-    step_idempotency_scope,
 )
 from taskq.workflows.targets import StepOverride, StepTarget, StepTargetLike
 
@@ -102,6 +104,9 @@ if TYPE_CHECKING:
 __all__ = [
     "FORK_PLAN_MAX_BYTES",
     "FORK_PLAN_MAX_ROWS",
+    "FORK_STATEMENT_TIMEOUT_MS",
+    "FORK_TERMINAL_STATUSES",
+    "FORK_WRITE_TIMEOUT_SECONDS",
     "ForkOverrideValidationError",
     "ForkPlan",
     "ForkPlanLimits",
@@ -112,6 +117,7 @@ __all__ = [
     "ForkSourceNotTerminalError",
     "ForkSourceRow",
     "ForkSourceStateError",
+    "ForkTimeoutError",
     "ForkWorkflowMismatchError",
     "UnsupportedForkTargetError",
     "WorkflowForkError",
@@ -123,7 +129,17 @@ __all__ = [
 FORK_PLAN_MAX_ROWS: Final[int] = 65_536
 FORK_PLAN_MAX_BYTES: Final[int] = 256 * 1024 * 1024
 
-_FORK_TERMINAL_STATUSES: Final[frozenset[str]] = frozenset({"succeeded", "failed", "cancelled"})
+#: Outer deadline for the fork write transaction (the statements between
+#: ``BEGIN`` and ``COMMIT`` while the source root is locked ``FOR SHARE``),
+#: and the per-statement ceiling armed inside it. The statement ceiling is
+#: always clamped below the outer deadline so a single stuck statement fails
+#: first with its own reason.
+FORK_WRITE_TIMEOUT_SECONDS: Final[float] = 30.0
+FORK_STATEMENT_TIMEOUT_MS: Final[int] = 15_000
+
+#: The source-root statuses a fork accepts; the Admin fork affordance
+#: reads the same set so the advertised door matches the enforced one.
+FORK_TERMINAL_STATUSES: Final[frozenset[str]] = frozenset({"succeeded", "failed", "cancelled"})
 _DERIVED_ITEM_MARKER: Final[str] = ".item"
 _CHAIN_TARGET_KINDS: Final[frozenset[str]] = frozenset({"chain_source", "chain_barrier"})
 _COPIED_METADATA_KEYS: Final[tuple[str, ...]] = (
@@ -139,6 +155,8 @@ _COPIED_METADATA_KEYS: Final[tuple[str, ...]] = (
     "wf_retry",
     "blocking_reason",
 )
+
+logger: structlog.stdlib.BoundLogger = get_logger(__name__)
 
 
 class WorkflowForkError(Exception):
@@ -207,8 +225,8 @@ class ForkSourceStateError(WorkflowForkError):
     """One or more required source prerequisites are unmet.
 
     ``issues`` lists every failing prerequisite as ``(step_key, status)``
-    where status is the source row's status, ``"missing"``, or
-    ``"result_expired"``.
+    where status is the source row's status, ``"missing"``,
+    ``"result_expired"``, or ``"exit_skipped"``.
     """
 
     def __init__(self, issues: Sequence[tuple[str, str]]) -> None:
@@ -261,6 +279,32 @@ class ForkRequestConflictError(WorkflowForkError):
         super().__init__(
             f"run key {run_key!r} already names a fork{existing} with a different "
             "canonical request hash"
+        )
+
+
+class ForkTimeoutError(WorkflowForkError):
+    """The fork write transaction exceeded its deadline and rolled back.
+
+    Deliberately a plain :class:`WorkflowForkError` subclass and not a
+    ``TimeoutError``/``OSError`` subclass: the web outage handlers classify
+    those as a generic database outage, while a fork timeout is a typed,
+    retryable refusal naming the source run and which bound fired.
+    """
+
+    def __init__(
+        self,
+        source_run_id: JobId,
+        *,
+        reason: Literal["statement_timeout", "deadline"],
+        timeout_s: float,
+    ) -> None:
+        self.source_run_id = source_run_id
+        self.reason = reason
+        self.timeout_s = timeout_s
+        bound = "statement timeout" if reason == "statement_timeout" else "write deadline"
+        super().__init__(
+            f"fork of run {source_run_id} exceeded its {bound} of {timeout_s:g}s "
+            "and was rolled back; retry the fork"
         )
 
 
@@ -345,24 +389,40 @@ class _SourceRoot:
 
 @dataclass(frozen=True, slots=True)
 class ForkSourceRow:
+    """One source node row as one pass of the two-phase snapshot read it.
+
+    The preflight pass (metadata and size columns only) builds rows with
+    ``copy_loaded=False`` and empty ``copy_result``/``copy_payload``; the
+    single locked snapshot inside the write transaction builds rows with
+    ``copy_loaded=True`` and the copied prefix's full values. Copy-dependent
+    validation arms therefore run only where the values are actually present.
+    """
+
     job_id: JobId
     step_key: str
     status: str
     attempt: int
     max_attempts: int
-    payload_raw: object
-    payload_md5: str | None
     result_size_bytes: int | None
     result_expires_at: object
     result_missing: bool
     result_expired: bool
-    result_md5: str | None
     metadata_md5: str | None
     copy_result: object
     copy_payload: object
+    copy_loaded: bool
     metadata: dict[str, object]
+    #: The code-version hash the source row's body executed under. A seeded
+    #: copy preserves it (the copied result was produced by that code), so a
+    #: direct source-vs-copy pair compares code identity exactly instead of
+    #: hash-vs-NULL.
+    code_version: str | None = None
 
     def fingerprint(self) -> tuple[object, ...]:
+        # The md5 receipts the two passes share: metadata_md5 carries
+        # wf_result_hash, and result_missing/result_size_bytes/status/attempt
+        # catch concurrent state, retry, expiry, or hash changes without
+        # detoasting or hashing every node's result and payload.
         return (
             self.step_key,
             str(self.job_id),
@@ -371,9 +431,8 @@ class ForkSourceRow:
             self.result_missing,
             self.result_size_bytes,
             self.result_expires_at,
-            self.result_md5,
             self.metadata_md5,
-            self.payload_md5,
+            self.code_version,
         )
 
 
@@ -686,9 +745,11 @@ def _validate_override_values(
                     f"return type {result_type!r}: validation failed",
                     step_key=key,
                 ) from exc
-            except (ValueError, TypeError) as exc:
+            except (ValueError, TypeError, PydanticSchemaGenerationError) as exc:
                 # Author validators can raise outside Pydantic's ValidationError
-                # wrapper. Their messages are not input-free either.
+                # wrapper, and a type with no Pydantic core schema raises
+                # PydanticSchemaGenerationError (a RuntimeError, not a
+                # TypeError). Neither message is input-free.
                 raise ForkOverrideValidationError(
                     f"override value for step {key!r} does not satisfy its declared "
                     f"return type {result_type!r}: validation raised {type(exc).__name__}",
@@ -869,15 +930,19 @@ def _truncated_detail_parents(
     return extra
 
 
-def _is_copied_exit_skip(row: ForkSourceRow | None, copied: set[str]) -> bool:
-    if row is None:
-        return False
+def _is_exit_skip_row(row: ForkSourceRow) -> bool:
+    """Whether the row holds an internal exit-skip envelope, not a real result."""
     raw_skip: object = row.metadata.get("wf_skip")
     if not isinstance(raw_skip, dict):
         return False
-    skip = cast("dict[str, object]", raw_skip)
-    if skip.get("cause") != "exit":
+    return cast("dict[str, object]", raw_skip).get("cause") == "exit"
+
+
+def _is_copied_exit_skip(row: ForkSourceRow | None, copied: set[str]) -> bool:
+    """Whether an exit-skipped row's skip was caused by a step still copied."""
+    if row is None or not _is_exit_skip_row(row):
         return False
+    skip = cast("dict[str, object]", row.metadata["wf_skip"])
     source = skip.get("source")
     return isinstance(source, str) and source in copied
 
@@ -936,11 +1001,29 @@ def validate_fork_source_rows(
     cut: ForkCut,
     rows: Mapping[str, ForkSourceRow],
 ) -> None:
-    """Validate every copied prerequisite against the source snapshot."""
+    """Validate every copied prerequisite against the source snapshot.
+
+    Runs on the metadata-only preflight rows (copy-dependent arms are gated
+    on ``copy_loaded`` and re-checked on the locked snapshot) and again in
+    full inside the write transaction, before any fork row is written.
+    """
     issues: dict[str, str] = {}
 
     def _add(key: str, status: str) -> None:
         issues.setdefault(key, status)
+
+    # Graph-shape drift: every static node of the compiled graph must have a
+    # source row (the create path materializes all of them upfront). A static
+    # node absent from the snapshot means the workflow definition changed
+    # between the source run and this fork — accepting it would mix UUID
+    # epochs and reorder gather inputs, so the fork refuses. Only derived
+    # <source>.join rows are exempt: a failed or skipped fan-out source
+    # legitimately never materialized its join, recoverable by overriding.
+    for key in sorted(compiled.nodes):
+        if compiled.nodes[key].is_fork_spawned_join and key not in cut.copied_steps:
+            continue
+        if key not in rows:
+            _add(key, "missing")
 
     for key in cut.copied_steps:
         row = rows.get(key)
@@ -951,12 +1034,36 @@ def validate_fork_source_rows(
             _add(key, row.status)
             continue
         node = compiled.nodes[key]
-        if node.is_fork_spawned_join and _result_json_has_truncation(row.copy_result):
+        if (
+            row.copy_loaded
+            and node.is_fork_spawned_join
+            and _result_json_has_truncation(row.copy_result)
+        ):
             raise UnsupportedForkTargetError(
                 key,
                 "a copied truncated <source>.join result cannot rebuild its detail rows",
             )
-    required = set(cut.required_copied_steps) | _truncated_detail_parents(compiled, cut, rows)
+
+    # Exit-skipped rows carry an internal skip envelope in place of a real
+    # step result, so a live-consumed parent must never feed one downstream.
+    # The checked set is exactly what the pending closure reads (declared
+    # parents plus truncated-detail reconstruction reads), never
+    # ``cut.required_copied_steps``: preserved exit-skipped branches that
+    # nothing live consumes (including a copied terminal) stay preserved.
+    copied = set(cut.copied_steps)
+    truncated_detail_parents = _truncated_detail_parents(compiled, cut, rows)
+    consumed_parents = {
+        parent
+        for key in cut.pending_steps
+        for parent in compiled.nodes[key].parents
+        if parent in copied
+    } | truncated_detail_parents
+    for key in sorted(consumed_parents):
+        row = rows.get(key)
+        if row is not None and _is_exit_skip_row(row):
+            _add(key, "exit_skipped")
+
+    required = set(cut.required_copied_steps) | truncated_detail_parents
     for key in sorted(required):
         row = rows.get(key)
         if row is None:
@@ -965,7 +1072,10 @@ def validate_fork_source_rows(
         if row.status != "succeeded":
             _add(key, row.status)
             continue
-        if row.result_missing or row.result_expired or row.copy_result is None:
+        if row.result_missing or row.result_expired:
+            _add(key, "result_expired")
+            continue
+        if row.copy_loaded and row.copy_result is None:
             _add(key, "result_expired")
     if issues:
         raise ForkSourceStateError([(key, issues[key]) for key in sorted(issues)])
@@ -1161,24 +1271,45 @@ def _source_root_from_record(rec: Any) -> _SourceRoot:
     )
 
 
-def _source_node_from_record(rec: Any) -> ForkSourceRow:
+def _preflight_row_from_record(rec: Any) -> ForkSourceRow:
+    """Decode one metadata-only preflight record (no copy values loaded)."""
     return ForkSourceRow(
         job_id=JobId(rec["id"]),
         step_key=str(rec["step_key"]),
         status=str(rec["status"]),
         attempt=int(rec["attempt"] or 0),
         max_attempts=int(rec["max_attempts"] or 1),
-        payload_raw=rec["payload"],
-        payload_md5=rec["payload_md5"],
         result_size_bytes=rec["result_size_bytes"],
         result_expires_at=rec["result_expires_at"],
         result_missing=bool(rec["result_missing"]),
         result_expired=bool(rec["result_expired"]),
-        result_md5=rec["result_md5"],
+        metadata_md5=rec["metadata_md5"],
+        copy_result=None,
+        copy_payload=None,
+        copy_loaded=False,
+        metadata=_decode_object(rec["metadata"]),
+        code_version=rec["code_version"],
+    )
+
+
+def _snapshot_row_from_record(rec: Any) -> ForkSourceRow:
+    """Decode one locked-snapshot record with the copied prefix's values."""
+    return ForkSourceRow(
+        job_id=JobId(rec["id"]),
+        step_key=str(rec["step_key"]),
+        status=str(rec["status"]),
+        attempt=int(rec["attempt"] or 0),
+        max_attempts=int(rec["max_attempts"] or 1),
+        result_size_bytes=rec["result_size_bytes"],
+        result_expires_at=rec["result_expires_at"],
+        result_missing=bool(rec["result_missing"]),
+        result_expired=bool(rec["result_expired"]),
         metadata_md5=rec["metadata_md5"],
         copy_result=rec["copy_result"],
         copy_payload=rec["copy_payload"],
+        copy_loaded=True,
         metadata=_decode_object(rec["metadata"]),
+        code_version=rec["code_version"],
     )
 
 
@@ -1197,95 +1328,54 @@ def _root_fingerprint(root: _SourceRoot) -> tuple[object, ...]:
 
 
 # ── row builders ─────────────────────────────────────────────────────────
+#
+# The shared birth-row columns (payload encoding, keyed admission names,
+# retry curve, resolved priority, idempotency identity, base metadata, and
+# the bodyless-gather marker) come from
+# :func:`taskq.workflows.api._fork_specs.build_static_node_base`; the stamps
+# below add only what a fork row carries beyond a freshly created one.
 
 
-def _static_payload(node: NodeDecl, new_input: object) -> dict[str, object]:
-    data_args = [value for kind, value in node.args if kind == "d"]
-    payload: dict[str, object] = {}
-    if not node.parents:
-        payload[INPUT_KEY] = encode_data_arg(new_input)
-    if data_args:
-        payload[WF_ARGS_KEY] = [encode_data_arg(value) for value in data_args]
-    return payload
-
-
-def _admission_terms(node: NodeDecl, new_input: object) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    declared_args = tuple(value for kind, value in node.args if kind == "d")
-    key_payloads = (new_input, *declared_args) if not node.parents else declared_args
-    limits = rate_limit_names(
-        node.rate_limits, what=f"step {node.key!r}'s rate_limits"
-    ) + keyed_rate_limit_names(
-        node.rate_limits, key_payloads, what=f"step {node.key!r}'s rate_limits"
-    )
-    reservations = resolve_reservation_names(
-        cast("Sequence[PolicyReservation]", tuple(node.reservations)),
-        key_payloads,
-        what=f"step {node.key!r}'s reservations",
-    )
-    return limits, reservations
-
-
-def _seeded_metadata(
-    *,
-    new_flow_id: JobId,
-    source_run_id: JobId,
+def _stamp_fork_seed_metadata(
+    base: StaticNodeInsertRow,
     node: NodeDecl,
+    *,
+    source_run_id: JobId,
     mode: str,
     source_row: ForkSourceRow | None,
-    new_input: object,
-    retry_spec: RetrySpec | None,
     result_json: str | None,
-) -> dict[str, object]:
-    limits, reservations = _admission_terms(node, new_input)
-    metadata = _row_metadata(
-        new_flow_id,
-        rate_limits=limits,
-        reservations=reservations,
-        retry=retry_spec,
-    )
+) -> None:
+    """Stamp one seeded row's fork provenance onto the shared base metadata."""
     if mode == "copied" and source_row is not None:
         for key in _COPIED_METADATA_KEYS:
             if key in source_row.metadata:
-                metadata[key] = source_row.metadata[key]
-    if node.parents and "blocking_reason" not in metadata:
-        metadata["blocking_reason"] = BLOCKING_REASON_JOIN
-    metadata["wf_fork_seed"] = {
+                base.metadata[key] = source_row.metadata[key]
+    if node.parents and "blocking_reason" not in base.metadata:
+        base.metadata["blocking_reason"] = BLOCKING_REASON_JOIN
+    base.metadata["wf_fork_seed"] = {
         "mode": mode,
         "source_run_id": str(source_run_id),
         "source_step_key": node.key,
         **({"source_job_id": str(source_row.job_id)} if source_row is not None else {}),
     }
     if result_json is not None:
-        metadata["wf_result_hash"] = result_hash_metadata(result_json)
-    return metadata
+        base.metadata["wf_result_hash"] = result_hash_metadata(result_json)
 
 
-def _pending_metadata(
+def _stamp_fork_pending_metadata(
+    base: StaticNodeInsertRow,
     *,
-    new_flow_id: JobId,
-    node: NodeDecl,
-    new_input: object,
-    retry_spec: RetrySpec | None,
     bypass_cache: bool,
-    has_materialized_parent: bool,
     source_job_id: JobId | None,
-) -> dict[str, object]:
-    limits, reservations = _admission_terms(node, new_input)
-    metadata = _row_metadata(
-        new_flow_id,
-        rate_limits=limits,
-        reservations=reservations,
-        retry=retry_spec,
-    )
+    has_materialized_parent: bool,
+) -> None:
+    """Stamp one fresh pending row's fork replay hints onto the base metadata."""
     if bypass_cache:
-        metadata[BYPASS_CACHE_KEY] = True
+        base.metadata[BYPASS_CACHE_KEY] = True
     if source_job_id is not None:
-        metadata["wf_fork_source_job_id"] = str(source_job_id)
-    if node.kind == "gather" and node.body is None:
-        metadata[WF_NODE_KIND_KEY] = "gather"
+        base.metadata["wf_fork_source_job_id"] = str(source_job_id)
     if has_materialized_parent:
-        metadata["blocking_reason"] = BLOCKING_REASON_JOIN
-    return metadata
+        base.metadata["blocking_reason"] = BLOCKING_REASON_JOIN
 
 
 def _build_root_metadata(
@@ -1389,6 +1479,27 @@ async def _read_existing_fork_hash(
     return existing_hash if isinstance(existing_hash, str) else None
 
 
+def _fork_timeout_refusal(
+    source_run_id: JobId,
+    *,
+    workflow: str,
+    reason: Literal["statement_timeout", "deadline"],
+    timeout_s: float,
+    statement_timeout_ms: int,
+) -> ForkTimeoutError:
+    """Count, log, and build the typed refusal for one exceeded fork bound."""
+    record_workflow_fork_timeout(reason=reason)
+    logger.warning(
+        "workflow-fork-timeout",
+        source_run_id=str(source_run_id),
+        workflow=workflow,
+        reason=reason,
+        timeout_s=timeout_s,
+        statement_timeout_ms=statement_timeout_ms,
+    )
+    return ForkTimeoutError(source_run_id, reason=reason, timeout_s=timeout_s)
+
+
 async def execute_fork(
     compiled: CompiledWorkflow,
     pool: Any,
@@ -1406,15 +1517,26 @@ async def execute_fork(
     principal: object = None,
     reason: str | None = None,
     acquire_timeout: float | None = None,
+    write_timeout: float | None = None,
     wsql: WorkflowSql | None = None,
 ) -> ForkRunResult:
-    """Create one forked run atomically, or adopt an identical existing one."""
-    from taskq.inspection import coerce_job_id
+    """Create one forked run atomically, or adopt an identical existing one.
+
+    The write transaction is bounded by *write_timeout* seconds (default
+    :data:`FORK_WRITE_TIMEOUT_SECONDS`) with a per-statement
+    ``statement_timeout`` clamped below it; exceeding either bound rolls the
+    transaction back and raises :class:`ForkTimeoutError`.
+    """
+    from taskq.inspection import coerce_job_id, validate_timeout
     from taskq.workflows._admission import validate_max_active_runs
     from taskq.workflows._sql import WorkflowSql
     from taskq.workflows.api._runner_codec import FlowEntryShim
 
     source_run_id = coerce_job_id(source_run_id, what="source_run_id")
+    effective_write_timeout = validate_timeout(
+        FORK_WRITE_TIMEOUT_SECONDS if write_timeout is None else write_timeout,
+        what="write_timeout",
+    )
     run_key = normalize_run_key_argument(key, run_key)
     try:
         if priority is not None:
@@ -1447,11 +1569,14 @@ async def execute_fork(
     # without holding a write lock across validation. A committed run key
     # with the same request hash adopts the existing fork lock-free before
     # the source snapshot is re-read, so a replay stays idempotent even if
-    # source results have since aged out.
+    # source results have since aged out. The preflight is metadata-only:
+    # no result or payload is detoasted or transferred before the plan
+    # budget has been enforced.
     async with machinery_region(
         pool, timeout=acquire_timeout, operation="fork validation"
     ) as read_conn:
         if provided_run_key is not None:
+            replay_started = time.perf_counter()
             existing_rec = await read_conn.fetchrow(
                 sql.existing_root_by_key, run_scope, provided_run_key
             )
@@ -1475,6 +1600,10 @@ async def execute_fork(
                     sql.existing_seeded_steps,
                     existing_flow_id,
                     list(all_node_keys),
+                )
+                record_workflow_fork_duration(
+                    time.perf_counter() - replay_started,
+                    outcome="replayed",
                 )
                 return _replayed_fork_result(
                     RunClaim(
@@ -1500,19 +1629,20 @@ async def execute_fork(
                 expected_workflow=compiled.name,
                 source_workflow=source_workflow if isinstance(source_workflow, str) else None,
             )
-        if source_root.status not in _FORK_TERMINAL_STATUSES:
+        if source_root.status not in FORK_TERMINAL_STATUSES:
             raise ForkSourceNotTerminalError(source_run_id, source_root.status)
-        snapshot_recs = await read_conn.fetch(
-            sql.source_node_snapshot,
+        preflight_recs = await read_conn.fetch(
+            sql.source_node_preflight,
             source_run_id,
-            list(copied_keys),
             list(all_node_keys),
         )
-        rows = {str(rec["step_key"]): _source_node_from_record(rec) for rec in snapshot_recs}
-    plan = _preserve_copied_exit_skips(compiled, plan, rows)
+        preflight_rows = {
+            str(rec["step_key"]): _preflight_row_from_record(rec) for rec in preflight_recs
+        }
+    plan = _preserve_copied_exit_skips(compiled, plan, preflight_rows)
     copied_keys = plan.copied_steps
-    validate_fork_source_rows(compiled, plan.cut, rows)
-    enforce_fork_plan_budget(plan, rows)
+    validate_fork_source_rows(compiled, plan.cut, preflight_rows)
+    enforce_fork_plan_budget(plan, preflight_rows)
 
     try:
         effective_cap = resolve_max_active_runs(
@@ -1523,7 +1653,8 @@ async def execute_fork(
     except ValueError as exc:
         raise _ForkOptionValidationError(str(exc)) from exc
     pre_root_fp = _root_fingerprint(source_root)
-    pre_rows_fp = _source_rows_fingerprint(rows)
+    pre_rows_fp = _source_rows_fingerprint(preflight_rows)
+    del preflight_rows
     lock_timeout_ms = max(
         1,
         int(
@@ -1532,273 +1663,347 @@ async def execute_fork(
             else acquire_timeout * 1000
         ),
     )
+    effective_statement_timeout_ms = min(
+        FORK_STATEMENT_TIMEOUT_MS, max(1, int(effective_write_timeout * 1000))
+    )
 
-    async with (
-        machinery_checkout(pool, timeout=acquire_timeout, operation="fork create") as conn,
-        machinery_transaction(conn, operation="fork create"),
-    ):
-        await machinery_statement(
-            conn.execute("SELECT set_config('lock_timeout', $1, true)", str(lock_timeout_ms)),
-            operation="fork lock timeout",
-        )
-        locked_rec = await machinery_statement(
-            conn.fetchrow(sql.source_root_lock, source_run_id),
-            operation="fork source lock",
-        )
-        if locked_rec is None:
-            raise ForkSourceNotFoundError(source_run_id)
-        locked_root = _source_root_from_record(locked_rec)
-        if locked_root.status not in _FORK_TERMINAL_STATUSES:
-            raise ForkSourceNotTerminalError(source_run_id, locked_root.status)
-        locked_workflow = locked_root.metadata.get("workflow")
-        if not isinstance(locked_workflow, str) or locked_workflow != compiled.name:
-            raise ForkWorkflowMismatchError(
-                source_run_id,
-                expected_workflow=compiled.name,
-                source_workflow=locked_workflow if isinstance(locked_workflow, str) else None,
-            )
-        locked_snapshot = await machinery_statement(
-            conn.fetch(
-                sql.source_node_snapshot,
-                source_run_id,
-                list(copied_keys),
-                list(all_node_keys),
-            ),
-            operation="fork source fingerprint",
-        )
-        locked_rows = {
-            str(rec["step_key"]): _source_node_from_record(rec) for rec in locked_snapshot
-        }
-        if (
-            _root_fingerprint(locked_root) != pre_root_fp
-            or _source_rows_fingerprint(locked_rows) != pre_rows_fp
-        ):
-            raise ForkSourceStateError([(str(source_run_id), "changed")])
-        validate_fork_source_rows(compiled, plan.cut, locked_rows)
+    # The fork write transaction holds FOR SHARE on the source root and any
+    # admission advisory lock for its whole body, so the body runs inside an
+    # outer deadline with a per-statement ceiling armed on the connection.
+    # A pool checkout stall stays outside the deadline: it is an
+    # infrastructure outage (the outage handlers' 503), not a fork refusal.
+    fork_outcome: str = "error"
+    fork_started = time.perf_counter()
+    try:
+        async with machinery_checkout(
+            pool, timeout=acquire_timeout, operation="fork create"
+        ) as conn:
+            try:
+                async with asyncio.timeout(effective_write_timeout):
+                    async with machinery_transaction(conn, operation="fork create"):
+                        await machinery_statement(
+                            conn.execute(
+                                "SELECT set_config('lock_timeout', $1, true)",
+                                str(lock_timeout_ms),
+                            ),
+                            operation="fork lock timeout",
+                        )
+                        # String-encoded like lock_timeout above: asyncpg
+                        # would infer an int parameter and fail set_config's
+                        # (text, text, bool) signature.
+                        await machinery_statement(
+                            conn.execute(
+                                "SELECT set_config('statement_timeout', $1, true)",
+                                str(effective_statement_timeout_ms),
+                            ),
+                            operation="fork statement timeout",
+                        )
+                        locked_rec = await machinery_statement(
+                            conn.fetchrow(sql.source_root_lock, source_run_id),
+                            operation="fork source lock",
+                        )
+                        if locked_rec is None:
+                            raise ForkSourceNotFoundError(source_run_id)
+                        locked_root = _source_root_from_record(locked_rec)
+                        if locked_root.status not in FORK_TERMINAL_STATUSES:
+                            raise ForkSourceNotTerminalError(source_run_id, locked_root.status)
+                        locked_workflow = locked_root.metadata.get("workflow")
+                        if not isinstance(locked_workflow, str) or locked_workflow != compiled.name:
+                            raise ForkWorkflowMismatchError(
+                                source_run_id,
+                                expected_workflow=compiled.name,
+                                source_workflow=(
+                                    locked_workflow if isinstance(locked_workflow, str) else None
+                                ),
+                            )
+                        # The single copy-loaded read: the finalized copied
+                        # prefix (preserved exit-skip rows included) is the
+                        # only set whose result and payload cross the wire.
+                        locked_snapshot = await machinery_statement(
+                            conn.fetch(
+                                sql.source_node_snapshot,
+                                source_run_id,
+                                list(copied_keys),
+                                list(all_node_keys),
+                            ),
+                            operation="fork source fingerprint",
+                        )
+                        locked_rows = {
+                            str(rec["step_key"]): _snapshot_row_from_record(rec)
+                            for rec in locked_snapshot
+                        }
+                        if (
+                            _root_fingerprint(locked_root) != pre_root_fp
+                            or _source_rows_fingerprint(locked_rows) != pre_rows_fp
+                        ):
+                            raise ForkSourceStateError([(str(source_run_id), "changed")])
+                        validate_fork_source_rows(compiled, plan.cut, locked_rows)
+                        enforce_fork_plan_budget(plan, locked_rows)
 
-        effective_input = (
-            input if plan.input_replaced else decode_flow_input(locked_root.payload_raw)
-        )
+                        effective_input = (
+                            input
+                            if plan.input_replaced
+                            else decode_flow_input(locked_root.payload_raw)
+                        )
 
-        if effective_cap is not None:
-            admitted = await machinery_statement(
-                admit_active_run(
-                    conn,
-                    effective_wsql,
+                        if effective_cap is not None:
+                            admitted = await machinery_statement(
+                                admit_active_run(
+                                    conn,
+                                    effective_wsql,
+                                    workflow=compiled.name,
+                                    scope=run_scope,
+                                    cap=effective_cap,
+                                    timeout_ms=DEFAULT_MAX_ACTIVE_RUNS_LOCK_TIMEOUT_MS,
+                                    run_key=provided_run_key,
+                                ),
+                                operation="fork active run admission",
+                            )
+                            if admitted is not None:
+                                existing_hash = await _read_existing_fork_hash(
+                                    conn,
+                                    sql,
+                                    by_key=False,
+                                    run_scope=run_scope,
+                                    run_key=final_run_key,
+                                    flow_id=admitted.flow_id,
+                                )
+                                if existing_hash != plan.request_hash:
+                                    raise ForkRequestConflictError(
+                                        provided_run_key or final_run_key,
+                                        existing_run_id=admitted.flow_id,
+                                        existing_hash=existing_hash,
+                                        requested_hash=plan.request_hash,
+                                    )
+                                fork_outcome = "replayed"
+                                return _fork_result(admitted, source_run_id, plan)
+
+                        required_schema = _required_schema_for(compiled, locked_root)
+                        root_extra = _build_root_metadata(
+                            compiled=compiled,
+                            source_root=locked_root,
+                            plan=plan,
+                            priority=priority,
+                            new_input=effective_input,
+                            principal=principal,
+                            reason=reason,
+                        )
+                        root_payload = {INPUT_KEY: encode_data_arg(effective_input)}
+                        claim = await machinery_statement(
+                            insert_flow_run(
+                                conn,
+                                effective_wsql,
+                                entry=FlowEntryShim(compiled.name, root_payload),
+                                run_key=final_run_key,
+                                extra_metadata=root_extra,
+                                required_worker_schema=required_schema,
+                            ),
+                            operation="fork root insert",
+                        )
+                        if not claim.created:
+                            existing_hash = await _read_existing_fork_hash(
+                                conn,
+                                sql,
+                                by_key=True,
+                                run_scope=run_scope,
+                                run_key=final_run_key,
+                                flow_id=None,
+                            )
+                            if existing_hash != plan.request_hash:
+                                raise ForkRequestConflictError(
+                                    provided_run_key or final_run_key,
+                                    existing_run_id=claim.flow_id,
+                                    existing_hash=existing_hash,
+                                    requested_hash=plan.request_hash,
+                                )
+                            fork_outcome = "replayed"
+                            return _fork_result(claim, source_run_id, plan)
+
+                        new_flow_id = claim.flow_id
+                        dynamic_source_keys = tuple(
+                            key
+                            for key in plan.overridden_steps
+                            if compiled.nodes[key].is_fan_out_source
+                        )
+                        dynamic_join_keys = {f"{key}.join" for key in dynamic_source_keys}
+                        materialized = (
+                            set(plan.overridden_steps)
+                            | set(plan.copied_steps)
+                            | set(plan.pending_steps)
+                        )
+                        static_materialized = materialized - dynamic_join_keys
+                        static_pending_keys = tuple(
+                            key for key in plan.pending_steps if key not in dynamic_join_keys
+                        )
+                        pending_set = set(plan.pending_steps)
+                        node_ids = {key: new_uuid() for key in sorted(static_materialized)}
+
+                        # Seeded rows (overridden + copied prefix), built from
+                        # the locked snapshot so a concurrent source mutation
+                        # can never seed stale values.
+                        seeded_keys = sorted(
+                            (set(plan.overridden_steps) | set(plan.copied_steps))
+                            - dynamic_join_keys
+                        )
+                        seeded_metadata: dict[str, dict[str, object]] = {}
+                        if seeded_keys:
+                            seeded_arrays, seeded_metadata = _seeded_insert_arrays(
+                                compiled=compiled,
+                                seeded_keys=seeded_keys,
+                                plan=plan,
+                                rows=locked_rows,
+                                node_ids=node_ids,
+                                new_flow_id=new_flow_id,
+                                source_run_id=source_run_id,
+                                effective_input=effective_input,
+                                priority=priority,
+                                required_schema=required_schema,
+                            )
+                            await machinery_statement(
+                                conn.execute(sql.seeded_nodes_insert, *seeded_arrays),
+                                operation="fork seeded nodes insert",
+                            )
+
+                        # Fresh pending rows for the live downstream closure. A live derived
+                        # join's row is materialized by insert_fork below, not by this static
+                        # pending insert; its consumer still counts it as a pending parent.
+                        if static_pending_keys:
+                            pending_arrays = _pending_insert_arrays(
+                                compiled=compiled,
+                                pending_keys=static_pending_keys,
+                                pending_set=pending_set,
+                                node_ids=node_ids,
+                                materialized=materialized,
+                                new_flow_id=new_flow_id,
+                                rows=locked_rows,
+                                effective_input=effective_input,
+                                priority=priority,
+                                required_schema=required_schema,
+                                bypass_cache=bypass_cache,
+                            )
+                            await machinery_statement(
+                                conn.execute(sql.pending_nodes_insert, *pending_arrays),
+                                operation="fork pending nodes insert",
+                            )
+
+                        # Edges between static materialized nodes (copied/overridden parents
+                        # feed pending children's argument resolution; pending parents carry
+                        # the dependency counter). A live derived join's edges are written by
+                        # insert_fork below.
+                        child_ids: list[Any] = []
+                        parent_ids: list[Any] = []
+                        policies: list[str] = []
+                        for key in sorted(static_materialized):
+                            node = compiled.nodes[key]
+                            for parent in dict.fromkeys(node.parents):
+                                if parent in static_materialized:
+                                    child_ids.append(node_ids[key])
+                                    parent_ids.append(node_ids[parent])
+                                    policies.append(node.on_failure)
+                        if child_ids:
+                            await machinery_statement(
+                                conn.execute(
+                                    sql.edges_insert,
+                                    child_ids,
+                                    parent_ids,
+                                    [new_flow_id] * len(child_ids),
+                                    policies,
+                                ),
+                                operation="fork edges insert",
+                            )
+
+                        # Overridden fan-out sources spawn their children and join inside this
+                        # same transaction. Empty lists still materialize the join row and fire
+                        # it born-zero; override direct joins were already seeded above.
+                        for key in sorted(dynamic_source_keys):
+                            node = compiled.nodes[key]
+                            override_value = plan.override_values[key]
+                            source_row: dict[str, Any] = {
+                                "id": node_ids[key],
+                                "step_key": key,
+                                "metadata": seeded_metadata[key],
+                            }
+                            if node.map_item is not None:
+                                dynamic_fork = build_map_fork(
+                                    compiled,
+                                    source_row,
+                                    node,
+                                    {"value": override_value},
+                                    run_priority=priority,
+                                )
+                            else:
+                                dynamic_fork = build_route_fork(
+                                    compiled,
+                                    source_row,
+                                    node,
+                                    override_value,
+                                    run_priority=priority,
+                                )
+                            await machinery_statement(
+                                insert_fork(
+                                    conn,
+                                    effective_wsql,
+                                    flow_id=new_flow_id,
+                                    parent_id=JobId(node_ids[key]),
+                                    parent_step_key=key,
+                                    fork=dynamic_fork,
+                                    bypass_cache=bypass_cache,
+                                    join_source_job_id=(
+                                        source_join.job_id
+                                        if (source_join := locked_rows.get(f"{key}.join"))
+                                        is not None
+                                        else None
+                                    ),
+                                ),
+                                operation="fork dynamic fan-out insert",
+                            )
+                        await machinery_statement(
+                            conn.execute(sql.root_start, new_flow_id),
+                            operation="fork root start",
+                        )
+                        if principal is not None:
+                            await record_admin_action(
+                                conn,
+                                schema=schema,
+                                principal=principal,
+                                action="workflow.fork",
+                                target_type="workflow_run",
+                                target_id=str(source_run_id),
+                                reason=reason,
+                                detail={
+                                    "fork_run_id": str(new_flow_id),
+                                    "overridden_steps": list(plan.overridden_steps),
+                                    "from_steps": from_steps_list,
+                                    "input_replaced": plan.input_replaced,
+                                },
+                            )
+            except asyncpg.exceptions.QueryCanceledError as exc:
+                fork_outcome = "timeout"
+                raise _fork_timeout_refusal(
+                    source_run_id,
                     workflow=compiled.name,
-                    scope=run_scope,
-                    cap=effective_cap,
-                    timeout_ms=DEFAULT_MAX_ACTIVE_RUNS_LOCK_TIMEOUT_MS,
-                    run_key=provided_run_key,
-                ),
-                operation="fork active run admission",
-            )
-            if admitted is not None:
-                existing_hash = await _read_existing_fork_hash(
-                    conn,
-                    sql,
-                    by_key=False,
-                    run_scope=run_scope,
-                    run_key=final_run_key,
-                    flow_id=admitted.flow_id,
-                )
-                if existing_hash != plan.request_hash:
-                    raise ForkRequestConflictError(
-                        provided_run_key or final_run_key,
-                        existing_run_id=admitted.flow_id,
-                        existing_hash=existing_hash,
-                        requested_hash=plan.request_hash,
-                    )
-                return _fork_result(admitted, source_run_id, plan)
-
-        required_schema = _required_schema_for(compiled, locked_root)
-        root_extra = _build_root_metadata(
-            compiled=compiled,
-            source_root=locked_root,
-            plan=plan,
-            priority=priority,
-            new_input=effective_input,
-            principal=principal,
-            reason=reason,
+                    reason="statement_timeout",
+                    timeout_s=effective_statement_timeout_ms / 1000,
+                    statement_timeout_ms=effective_statement_timeout_ms,
+                ) from exc
+            except TimeoutError as exc:
+                # MachineryTimeoutError (a TimeoutError subclass) marks a
+                # machinery statement that ran out of its bound; the asyncio
+                # deadline surfaces here as a bare TimeoutError.
+                fork_outcome = "timeout"
+                raise _fork_timeout_refusal(
+                    source_run_id,
+                    workflow=compiled.name,
+                    reason="deadline",
+                    timeout_s=effective_write_timeout,
+                    statement_timeout_ms=effective_statement_timeout_ms,
+                ) from exc
+        fork_outcome = "created"
+    finally:
+        record_workflow_fork_duration(
+            time.perf_counter() - fork_started,
+            outcome=fork_outcome,
         )
-        root_payload = {INPUT_KEY: encode_data_arg(effective_input)}
-        claim = await machinery_statement(
-            insert_flow_run(
-                conn,
-                effective_wsql,
-                entry=FlowEntryShim(compiled.name, root_payload),
-                run_key=final_run_key,
-                extra_metadata=root_extra,
-                required_worker_schema=required_schema,
-            ),
-            operation="fork root insert",
-        )
-        if not claim.created:
-            existing_hash = await _read_existing_fork_hash(
-                conn,
-                sql,
-                by_key=True,
-                run_scope=run_scope,
-                run_key=final_run_key,
-                flow_id=None,
-            )
-            if existing_hash != plan.request_hash:
-                raise ForkRequestConflictError(
-                    provided_run_key or final_run_key,
-                    existing_run_id=claim.flow_id,
-                    existing_hash=existing_hash,
-                    requested_hash=plan.request_hash,
-                )
-            return _fork_result(claim, source_run_id, plan)
-
-        new_flow_id = claim.flow_id
-        dynamic_source_keys = tuple(
-            key for key in plan.overridden_steps if compiled.nodes[key].is_fan_out_source
-        )
-        dynamic_join_keys = {f"{key}.join" for key in dynamic_source_keys}
-        materialized = set(plan.overridden_steps) | set(plan.copied_steps) | set(plan.pending_steps)
-        static_materialized = materialized - dynamic_join_keys
-        static_pending_keys = tuple(
-            key for key in plan.pending_steps if key not in dynamic_join_keys
-        )
-        pending_set = set(plan.pending_steps)
-        node_ids = {key: new_uuid() for key in sorted(static_materialized)}
-
-        # Seeded rows (overridden + copied prefix).
-        seeded_keys = sorted(
-            (set(plan.overridden_steps) | set(plan.copied_steps)) - dynamic_join_keys
-        )
-        seeded_metadata: dict[str, dict[str, object]] = {}
-        if seeded_keys:
-            seeded_arrays, seeded_metadata = _seeded_insert_arrays(
-                compiled=compiled,
-                seeded_keys=seeded_keys,
-                plan=plan,
-                rows=rows,
-                node_ids=node_ids,
-                new_flow_id=new_flow_id,
-                source_run_id=source_run_id,
-                effective_input=effective_input,
-                priority=priority,
-                required_schema=required_schema,
-            )
-            await machinery_statement(
-                conn.execute(sql.seeded_nodes_insert, *seeded_arrays),
-                operation="fork seeded nodes insert",
-            )
-
-        # Fresh pending rows for the live downstream closure. A live derived
-        # join's row is materialized by insert_fork below, not by this static
-        # pending insert; its consumer still counts it as a pending parent.
-        if static_pending_keys:
-            pending_arrays = _pending_insert_arrays(
-                compiled=compiled,
-                pending_keys=static_pending_keys,
-                pending_set=pending_set,
-                node_ids=node_ids,
-                materialized=materialized,
-                new_flow_id=new_flow_id,
-                rows=rows,
-                effective_input=effective_input,
-                priority=priority,
-                required_schema=required_schema,
-                bypass_cache=bypass_cache,
-            )
-            await machinery_statement(
-                conn.execute(sql.pending_nodes_insert, *pending_arrays),
-                operation="fork pending nodes insert",
-            )
-
-        # Edges between static materialized nodes (copied/overridden parents
-        # feed pending children's argument resolution; pending parents carry
-        # the dependency counter). A live derived join's edges are written by
-        # insert_fork below.
-        child_ids: list[Any] = []
-        parent_ids: list[Any] = []
-        policies: list[str] = []
-        for key in sorted(static_materialized):
-            node = compiled.nodes[key]
-            for parent in dict.fromkeys(node.parents):
-                if parent in static_materialized:
-                    child_ids.append(node_ids[key])
-                    parent_ids.append(node_ids[parent])
-                    policies.append(node.on_failure)
-        if child_ids:
-            await machinery_statement(
-                conn.execute(
-                    sql.edges_insert,
-                    child_ids,
-                    parent_ids,
-                    [new_flow_id] * len(child_ids),
-                    policies,
-                ),
-                operation="fork edges insert",
-            )
-
-        # Overridden fan-out sources spawn their children and join inside this
-        # same transaction. Empty lists still materialize the join row and fire
-        # it born-zero; override direct joins were already seeded above.
-        for key in sorted(dynamic_source_keys):
-            node = compiled.nodes[key]
-            override_value = plan.override_values[key]
-            source_row: dict[str, Any] = {
-                "id": node_ids[key],
-                "step_key": key,
-                "metadata": seeded_metadata[key],
-            }
-            if node.map_item is not None:
-                dynamic_fork = build_map_fork(
-                    compiled,
-                    source_row,
-                    node,
-                    {"value": override_value},
-                    run_priority=priority,
-                )
-            else:
-                dynamic_fork = build_route_fork(
-                    compiled,
-                    source_row,
-                    node,
-                    override_value,
-                    run_priority=priority,
-                )
-            await machinery_statement(
-                insert_fork(
-                    conn,
-                    effective_wsql,
-                    flow_id=new_flow_id,
-                    parent_id=JobId(node_ids[key]),
-                    parent_step_key=key,
-                    fork=dynamic_fork,
-                    bypass_cache=bypass_cache,
-                    join_source_job_id=(
-                        source_join.job_id
-                        if (source_join := rows.get(f"{key}.join")) is not None
-                        else None
-                    ),
-                ),
-                operation="fork dynamic fan-out insert",
-            )
-        await machinery_statement(
-            conn.execute(sql.root_start, new_flow_id),
-            operation="fork root start",
-        )
-        if principal is not None:
-            await record_admin_action(
-                conn,
-                schema=schema,
-                principal=principal,
-                action="workflow.fork",
-                target_type="workflow_run",
-                target_id=str(source_run_id),
-                reason=reason,
-                detail={
-                    "fork_run_id": str(new_flow_id),
-                    "overridden_steps": list(plan.overridden_steps),
-                    "from_steps": from_steps_list,
-                    "input_replaced": plan.input_replaced,
-                },
-            )
     # Strictly post-commit and best-effort: the fork is durable, and the
     # decision sink swallows its own persistence failures.
     await emit_run_forked(
@@ -1873,40 +2078,25 @@ def _seeded_insert_arrays(
     priority: int | None,
     required_schema: int | None,
 ) -> tuple[tuple[object, ...], dict[str, dict[str, object]]]:
+    insert_rows: list[StaticNodeInsertRow] = []
     seeded_metadata: dict[str, dict[str, object]] = {}
-    ids: list[Any] = []
-    actors: list[str] = []
-    queues: list[str] = []
-    payloads: list[str] = []
-    max_attemptses: list[int] = []
-    retry_kinds: list[str] = []
-    step_keys: list[str] = []
-    metadatas: list[str] = []
-    scopes: list[str] = []
-    idem_keys: list[str] = []
-    priorities: list[int] = []
-    deadlines: list[object] = []
-    fairness: list[str] = []
-    required_schemas: list[object] = []
-    base_s: list[float] = []
-    cap_s: list[float] = []
-    backoffs: list[str] = []
-    jitters: list[float] = []
-    results: list[object] = []
-    result_sizes: list[object] = []
-    parent_ids: list[object] = []
 
     for key in seeded_keys:
         node = compiled.nodes[key]
-        retry_spec = node_retry_spec(node)
-        curve = row_retry_curve(retry_spec.policy if retry_spec is not None else None)
         source_row = rows.get(key)
+        base = build_static_node_base(
+            node,
+            flow_id=new_flow_id,
+            new_input=effective_input,
+            run_priority=priority,
+            required_worker_schema=required_schema,
+            node_id=node_ids[key],
+        )
         if key in plan.override_results:
             mode = "overridden"
             result_json: str | None = plan.override_results[key]
             result_size: int | None = len(result_json.encode("utf-8"))
-            payload_doc = _static_payload(node, effective_input)
-            payload_json = dumps_jsonb_str(payload_doc)
+            row = base
         else:
             mode = "copied"
             result_json = (
@@ -1930,64 +2120,32 @@ def _seeded_insert_arrays(
                 payload_json = (
                     raw_payload if isinstance(raw_payload, str) else dumps_jsonb_str(raw_payload)
                 )
+                row = replace(base, payload_json=payload_json)
             else:
-                payload_json = dumps_jsonb_str(_static_payload(node, effective_input))
-        metadata = _seeded_metadata(
-            new_flow_id=new_flow_id,
+                row = base
+        _stamp_fork_seed_metadata(
+            row,
+            node,
             source_run_id=source_run_id,
-            node=node,
             mode=mode,
             source_row=source_row,
-            new_input=effective_input,
-            retry_spec=retry_spec,
             result_json=result_json,
         )
-        seeded_metadata[key] = metadata
-        ids.append(node_ids[key])
-        actors.append(node.actor)
-        queues.append(node.queue)
-        payloads.append(payload_json)
-        max_attemptses.append(node.max_attempts)
-        retry_kinds.append(retry_spec.policy.kind if retry_spec is not None else "transient")
-        step_keys.append(key)
-        metadatas.append(_jsonb(metadata))
-        scopes.append(step_idempotency_scope(new_flow_id))
-        idem_keys.append(step_idempotency_key(key))
-        priorities.append(resolve_priority(priority, node.priority))
-        deadlines.append(node.start_to_close)
-        fairness.append(str(new_flow_id))
-        required_schemas.append(required_schema)
-        base_s.append(curve[0])
-        cap_s.append(curve[1])
-        backoffs.append(curve[2])
-        jitters.append(curve[3])
-        results.append(result_json)
-        result_sizes.append(result_size)
-        parent_ids.append(node_ids[node.parents[0]] if node.is_fork_spawned_join else None)
-    arrays = (
-        ids,
-        actors,
-        queues,
-        payloads,
-        max_attemptses,
-        retry_kinds,
-        step_keys,
-        metadatas,
-        scopes,
-        idem_keys,
-        priorities,
-        deadlines,
-        fairness,
-        required_schemas,
-        base_s,
-        cap_s,
-        backoffs,
-        jitters,
-        results,
-        result_sizes,
-        parent_ids,
-    )
-    return arrays, seeded_metadata
+        seeded_metadata[key] = row.metadata
+        insert_rows.append(
+            replace(
+                row,
+                result_json=result_json,
+                result_size_bytes=result_size,
+                parent_id=node_ids[node.parents[0]] if node.is_fork_spawned_join else None,
+                code_version=(
+                    None
+                    if mode == "overridden"
+                    else (source_row.code_version if source_row is not None else None)
+                ),
+            )
+        )
+    return pack_seeded_insert_arrays(insert_rows), seeded_metadata
 
 
 def _pending_insert_arrays(
@@ -2004,81 +2162,28 @@ def _pending_insert_arrays(
     required_schema: int | None,
     bypass_cache: bool,
 ) -> tuple[object, ...]:
-    ids: list[Any] = []
-    actors: list[str] = []
-    queues: list[str] = []
-    payloads: list[str] = []
-    max_attemptses: list[int] = []
-    retry_kinds: list[str] = []
-    step_keys: list[str] = []
-    deps: list[int] = []
-    metadatas: list[str] = []
-    scopes: list[str] = []
-    idem_keys: list[str] = []
-    priorities: list[int] = []
-    deadlines: list[object] = []
-    fairness: list[str] = []
-    required_schemas: list[object] = []
-    base_s: list[float] = []
-    cap_s: list[float] = []
-    backoffs: list[str] = []
-    jitters: list[float] = []
+    insert_rows: list[StaticNodeInsertRow] = []
 
     for key in pending_keys:
         node = compiled.nodes[key]
-        retry_spec = node_retry_spec(node)
-        curve = row_retry_curve(retry_spec.policy if retry_spec is not None else None)
+        source_row = rows.get(key)
+        base = build_static_node_base(
+            node,
+            flow_id=new_flow_id,
+            new_input=effective_input,
+            run_priority=priority,
+            required_worker_schema=required_schema,
+            node_id=node_ids[key],
+        )
         materialized_parents = [
             parent for parent in dict.fromkeys(node.parents) if parent in materialized
         ]
         deps_pending = sum(1 for parent in materialized_parents if parent in pending_set)
-        source_row = rows.get(key)
-        metadata = _pending_metadata(
-            new_flow_id=new_flow_id,
-            node=node,
-            new_input=effective_input,
-            retry_spec=retry_spec,
+        _stamp_fork_pending_metadata(
+            base,
             bypass_cache=bypass_cache,
-            has_materialized_parent=bool(materialized_parents),
             source_job_id=source_row.job_id if source_row is not None else None,
+            has_materialized_parent=bool(materialized_parents),
         )
-        ids.append(node_ids[key])
-        actors.append(node.actor)
-        queues.append(node.queue)
-        payloads.append(dumps_jsonb_str(_static_payload(node, effective_input)))
-        max_attemptses.append(node.max_attempts)
-        retry_kinds.append(retry_spec.policy.kind if retry_spec is not None else "transient")
-        step_keys.append(key)
-        deps.append(deps_pending)
-        metadatas.append(_jsonb(metadata))
-        scopes.append(step_idempotency_scope(new_flow_id))
-        idem_keys.append(step_idempotency_key(key))
-        priorities.append(resolve_priority(priority, node.priority))
-        deadlines.append(node.start_to_close)
-        fairness.append(str(new_flow_id))
-        required_schemas.append(required_schema)
-        base_s.append(curve[0])
-        cap_s.append(curve[1])
-        backoffs.append(curve[2])
-        jitters.append(curve[3])
-    return (
-        ids,
-        actors,
-        queues,
-        payloads,
-        max_attemptses,
-        retry_kinds,
-        step_keys,
-        deps,
-        metadatas,
-        scopes,
-        idem_keys,
-        priorities,
-        deadlines,
-        fairness,
-        required_schemas,
-        base_s,
-        cap_s,
-        backoffs,
-        jitters,
-    )
+        insert_rows.append(replace(base, deps_pending=deps_pending))
+    return pack_static_insert_arrays(insert_rows)

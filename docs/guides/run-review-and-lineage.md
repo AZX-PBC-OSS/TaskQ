@@ -6,6 +6,9 @@ run roots, node jobs, dependency edges, step ledger rows, hold signals, and
 
 - `RunReviewer` for workflow run summaries, steps, chronological traces,
   decisions, run inputs, and resolved step I/O.
+- `RunReviewer.list_forks` for a run's child-fork lineage, and
+  `RunReviewer.diff_runs` / `RunReviewer.diff_step` for two-axis run
+  comparisons and redacted deep step diffs.
 - `JobContext.record_decision` and `StepContext.record_decision` for durable
   structured decisions from actors and workflow steps.
 - `JobInspector` and the `JobsClient` delegates for actor lineage trees, direct
@@ -155,8 +158,12 @@ Methods:
 | `get_step_io_view(run_id, target, *, include_upstream=True, max_parents=50, max_parent_bytes=512 * 1024, max_total_bytes=None, budget=WalkBudget())` | Always-redacted, walk-budgeted `StepIOView | None`. |
 | `iter_step_inputs(run_id, target, *, batch_size=16)` | Async iterator of raw `ResolvedInput` values streamed in bounded batches. |
 | `list_decisions(run_id, *, target=None, cursor=None, limit=100)` | `DecisionPage` plus `decisions_possibly_pruned`. |
-| `fork_run(source_run_id, *, overrides=None, from_steps=(), input=UNSET, key=None, run_key=None, priority=None, max_active_runs=None, bypass_cache=True, principal=None, reason=None)` | `ForkRunResult` for a new or idempotently adopted forked run; resolves the source workflow through `workflow_app`. |
+| `fork_run(source_run_id, *, overrides=None, from_steps=(), input=UNSET, key=None, run_key=None, priority=None, max_active_runs=None, bypass_cache=True, principal=None, reason=None, write_timeout=None)` | `ForkRunResult` for a new or idempotently adopted forked run; resolves the source workflow through `workflow_app`. |
+| `list_forks(run_id, *, cursor=None, limit=50)` | `Page[ForkLink]` of the run's child forks in creation order (newest first), projected without payload or result reads. |
+| `diff_runs(run_a, run_b, *, value_targets=(), max_value_bytes=8 * 1024 * 1024, max_steps=2000)` | `RunDiff` classifying each compared step on the structural and value axes; `total_steps` is the exact compared-step total and `truncated` is true when `steps` holds only the first `max_steps` of them. `value_targets` resolves legacy or hash-mismatched values through one batched in-PostgreSQL comparison bounded by `max_value_bytes`. |
+| `diff_step(run_a, run_b, target, *, budget=WalkBudget(), max_diff_ops=256, max_total_bytes=2 * 1024 * 1024)` | `StepDiffView` with both sides' redacted, walk-budgeted views, a bounded structural path diff, and `truncated` true when the operation limit or the value walk budget cut the inspection. `max_total_bytes` bounds aggregate upstream hydration per side; omitted parents appear with `omitted_reason="budget_exceeded"`. |
 | `cursor_for_run(summary)` | Opaque cursor anchored on one run summary. |
+| `cursor_for_fork(link)` | Opaque cursor anchored on one fork link. |
 
 Paged methods use forward-only live keyset pagination. A row committed behind
 an emitted cursor is outside that continuation and appears on a fresh traversal
@@ -207,6 +214,7 @@ The call accepts at least one of `overrides`, `from_steps`, or a replaced
 | `max_active_runs` | Per-call cap that may only tighten the workflow's declared active-run cap. |
 | `bypass_cache` | Defaults to `True`. Fresh downstream rows and spawned map/route children carry `metadata.wf_bypass_cache = true` and skip warm `wf_step_cache` entries; `False` allows cache hits. |
 | `principal` / `reason` | Optional operator attribution. A supplied principal writes one `admin_audit` row with action `workflow.fork`. |
+| `write_timeout` | Positive finite outer deadline in seconds for the fork write transaction (defaults to `FORK_WRITE_TIMEOUT_SECONDS`, 30 s), with a per-statement `statement_timeout` clamped below it (`FORK_STATEMENT_TIMEOUT_MS`, 15 s). Exceeding either rolls the transaction back and raises `ForkTimeoutError`. |
 
 Node partition and row invariants:
 
@@ -241,11 +249,12 @@ Typed errors exported from `taskq.workflows`:
 | `ForkSourceNotFoundError` | The source run id does not name a workflow root. |
 | `ForkSourceNotTerminalError` | The source run has not reached a terminal status. |
 | `ForkWorkflowMismatchError` | The source run belongs to another workflow, or its workflow cannot be resolved through `workflow_app`. |
-| `ForkOverrideValidationError` | An override target or value failed validation, including `Exit(...)` values and invalid payloads. |
-| `ForkSourceStateError` | Required copied prerequisites are missing, non-succeeded, or result-expired; `issues` lists every `(step_key, status)`. |
+| `ForkOverrideValidationError` | An override target or value failed validation, including `Exit(...)` values, payloads a declared return type rejects, and types Pydantic cannot build a schema for. |
+| `ForkSourceStateError` | Required copied prerequisites are missing, non-succeeded, or result-expired, a live-consumed parent holds an exit-skip envelope, or the compiled graph drifted from the source run's rows; `issues` lists every `(step_key, status)`. |
 | `UnsupportedForkTargetError` | The target or live closure uses a topology outside the supported fork scope. |
 | `ForkPlanTooLargeError` | The materialized row count or aggregate seeded result bytes exceed the configured plan budget. |
 | `ForkRequestConflictError` | A run key was already used for a fork with a different canonical request hash. |
+| `ForkTimeoutError` | The fork write transaction exceeded its statement timeout or outer deadline and rolled back; `reason` names which bound fired. Deliberately not a `TimeoutError` subclass, so web outage handlers report it as a typed, retryable refusal (HTTP 504), never a generic database outage. |
 
 Current topology scope: static DAG nodes, `gather` joins, parallel static
 joins, `skip=` predicates, whole-node `loop` overrides (validated against the
@@ -266,6 +275,50 @@ in `from_steps` are refused with `UnsupportedForkTargetError`; copying a
 truncated `<source>.join` result also fails closed with that error. For a
 non-truncated copied map join, `read_map_aggregate` reads the seeded full
 result when the fork has no item rows.
+
+### Comparing runs and inspecting fork lineage
+
+`RunReviewer` reads a run's fork lineage and compares two runs without
+reading result values:
+
+- `list_forks(run_id)` pages the run's child forks (`ForkLink` carries
+  `run_id`, `forked_from_run_id`, workflow, status, timestamps,
+  `overridden_steps`, `from_steps`, `input_replaced`, and the redacted
+  `reason`); `cursor_for_fork(link)` anchors the next page.
+- `RunSummary.forked_from_run_id` and `RunReview.forked_from_run_id` name a
+  run's own source when it is a fork, and `list_runs(forked_from_run_id=...)`
+  filters a source's children.
+- `diff_runs(run_a, run_b)` classifies every compared step on two axes:
+  `structural_status` (`added`, `removed`, `unchanged_seeded`, `overridden`,
+  `status_changed`, `error_changed`, `route_changed`, `code_changed`,
+  `metadata_changed`, `unchanged`) and `value_status` (`seeded_identical`,
+  `equal`, `different`, `unknown`, `unavailable`, `too_large`). The
+  classification is symmetric across `(a, b)` and `(b, a)`, paired
+  differences are never masked by fork provenance, and `unchanged_seeded`
+  requires linked copy provenance. Compared steps are capped at
+  `max_steps` (default 2000) while `RunDiff.total_steps` reports the exact
+  total and `RunDiff.truncated` reports whether the page was cut; error
+  text is compared as an md5 receipt so raw multi-megabyte messages never
+  cross the wire. `value_targets` (at most 16) resolves legacy or
+  hash-mismatched values through one batched in-PostgreSQL
+  `a.result = b.result` comparison bounded by `max_value_bytes`; a legacy
+  row without a stored `result_size_bytes` gets its exact size computed
+  inside PostgreSQL before the budget is charged, so a NULL size never
+  rides the comparison for free.
+- `diff_step(run_a, run_b, target)` resolves both sides' redacted,
+  walk-budgeted `StepIOView`s and a bounded structural path diff
+  (`StepDiffView.ops`, capped at `max_diff_ops`). `StepDiffView.truncated`
+  is true when the operation limit stopped the structural diff or the value
+  walk budget cut one or more inspected values, so identical bounded
+  prefixes are never reported as full equality. `max_total_bytes`
+  (default 2 MiB) bounds aggregate upstream hydration per side; parents
+  over the bound appear with `omitted_reason="budget_exceeded"`.
+
+The standalone HTTP router serves the same reads as
+`GET /runs/{run_a}/diff/{run_b}` and
+`GET /runs/{run_a}/diff/{run_b}/steps/{step_key}` (see
+[`docs/api-reference/web.md`](../api-reference/web.md)), and the Admin UI's
+run diff page renders them.
 
 ### Choosing a step target
 
@@ -292,8 +345,8 @@ The presentation methods (`get_run_input_view`, `get_step_io_view`) always
 redact through TaskQ's built-in chain and the workflow's `redact=` hook, then
 apply a `WalkBudget` (`max_depth=32`, `max_nodes=2048`, `max_chars=8000` by
 default). A `BoundedValueView` carries `value`, `truncated`, `note`,
-`nodes_walked`, and `chars_served`. There is no unredacted flag on either
-presentation method.
+`nodes_walked`, `chars_served`, and `redacted` (whether masking changed the
+served document). There is no unredacted flag on either presentation method.
 
 ### Resolved step I/O and bounded parent hydration
 
@@ -410,6 +463,7 @@ Factory parameters:
 | `authorize_list_runs` | `None` | Optional async collection hook `(request) -> bool`. |
 | `authorize_job` | `None` | Optional async per-job hook `(request, job_id, action) -> bool`, with `action="read"`. |
 | `allow_forks` | `False` | Opt-in switch for `POST /runs/{run_id}/forks`. The mutation also requires `workflow_app`; otherwise it answers `403`. |
+| `max_fork_body_bytes` | `None` (1 MiB) | Maximum fork POST body size. The body is read only after authentication, the fork gate, and run authorization; invalid media types, malformed lengths, and oversize bodies are refused before workflow execution. |
 | `mutation_dependencies` | `None` | Optional sequence of `fastapi.Depends(...)` or `fastapi.Security(...)` entries attached only to the fork mutation, after authentication. |
 | `include_in_schema` | `True` | Whether the routes appear in the host OpenAPI schema. |
 | `route_class` | `APIRoute` | Route class the router wraps for error translation and `Cache-Control: no-store`. |

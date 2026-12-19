@@ -21,6 +21,7 @@ from pydantic import BaseModel
 
 from taskq import BoundedValueView, Page, WalkBudget
 from taskq._ids import new_job_id, new_uuid
+from taskq._io_redact import bounded_value_view
 from taskq._json import dumps_jsonb_str
 from taskq._query import InvalidQueryError
 from taskq.backend._protocol import JobId
@@ -72,6 +73,7 @@ def _row(
     error_message: str | None = None,
     code_version: str | None = "code-v1",
     result_size_bytes: int | None = 10,
+    result_present: bool = True,
     hash_algorithm: str = _HASH_ALGORITHM,
     hash_value: str | None = "hash-a",
     wf_fork_seed: dict[str, object] | None = None,
@@ -92,6 +94,7 @@ def _row(
         error_message=error_message,
         code_version=code_version,
         result_size_bytes=result_size_bytes,
+        result_present=result_present,
         wf_result_hash=(
             None if hash_value is None else {"algorithm": hash_algorithm, "value": hash_value}
         ),
@@ -103,6 +106,18 @@ def _row(
         wf_collect_truncated=wf_collect_truncated,
         blocking_reason=blocking_reason,
         parents=parents,
+    )
+
+
+def _linked_copied_row(source: DiffRow, **overrides: object) -> DiffRow:
+    """A copied seed row whose ``source_job_id`` provenance links it to *source*."""
+    return _row(
+        wf_fork_seed={
+            "mode": "copied",
+            "source_step_key": "step",
+            "source_job_id": str(source.job_id),
+        },
+        **overrides,
     )
 
 
@@ -137,8 +152,8 @@ def _reviewer_without_database() -> RunReviewer:
         pytest.param(None, _row(), ("added", "unavailable"), id="added"),
         pytest.param(_row(), None, ("removed", "unavailable"), id="removed"),
         pytest.param(
-            _row(),
-            _row(wf_fork_seed={"mode": "copied", "source_step_key": "step"}),
+            (seed_source := _row()),
+            _linked_copied_row(seed_source),
             ("unchanged_seeded", "seeded_identical"),
             id="copied-seed",
         ),
@@ -149,11 +164,12 @@ def _reviewer_without_database() -> RunReviewer:
             id="overridden",
         ),
         pytest.param(
-            _row(wf_fork_seed={"mode": "overridden"}, hash_value="hash-b"),
-            _row(
-                hash_value="hash-b",
-                wf_fork_seed={"mode": "copied", "source_step_key": "step"},
+            (
+                overridden_seed_source := _row(
+                    wf_fork_seed={"mode": "overridden"}, hash_value="hash-b"
+                )
             ),
+            _linked_copied_row(overridden_seed_source, hash_value="hash-b"),
             ("unchanged_seeded", "seeded_identical"),
             id="copied-from-overridden-source",
         ),
@@ -204,6 +220,103 @@ def test_classify_step_pair_covers_every_structural_status(
     assert classify_step_pair(left, right) == expected
 
 
+def test_classify_step_pair_is_symmetric_and_never_masks_paired_differences() -> None:
+    # 1. Swapping an overridden row and a copied row from another source must
+    # produce the same structural classification and never claim unchanged_seeded.
+    unrelated_source_id = str(new_job_id())
+    overridden = _row(
+        hash_value="hash-override",
+        wf_fork_seed={"mode": "overridden", "source_job_id": unrelated_source_id},
+    )
+    copied_sibling = _row(
+        hash_value="hash-source",
+        wf_fork_seed={"mode": "copied", "source_job_id": unrelated_source_id},
+    )
+    forward = classify_step_pair(overridden, copied_sibling)
+    swapped = classify_step_pair(copied_sibling, overridden)
+    assert forward == swapped
+    assert forward[0] != "unchanged_seeded"
+
+    # 2. A copied row linked directly to its overridden source must report
+    # unchanged_seeded symmetrically in both directions when nothing differs.
+    copied_from_overridden = _row(
+        hash_value="hash-override",
+        wf_fork_seed={"mode": "copied", "source_job_id": str(overridden.job_id)},
+    )
+    assert classify_step_pair(overridden, copied_from_overridden) == (
+        "unchanged_seeded",
+        "seeded_identical",
+    )
+    assert classify_step_pair(copied_from_overridden, overridden) == (
+        "unchanged_seeded",
+        "seeded_identical",
+    )
+
+    # 3. Copied seed provenance must never mask status, error, route, code, or
+    # structural metadata differences in either direction.
+    base_source = _row(hash_value="hash-a")
+    copied_of_base = _row(
+        hash_value="hash-a",
+        wf_fork_seed={"mode": "copied", "source_job_id": str(base_source.job_id)},
+    )
+    differing_cases = [
+        (
+            _row(
+                job_id=base_source.job_id,
+                status="failed",
+                error_class="Boom",
+                error_message="boom",
+                result_size_bytes=None,
+                hash_value=None,
+            ),
+            "status_changed",
+        ),
+        (
+            _row(
+                job_id=base_source.job_id,
+                error_class="Boom",
+                error_message="boom",
+                hash_value="hash-a",
+            ),
+            "error_changed",
+        ),
+        (
+            _row(
+                job_id=base_source.job_id,
+                wf_route={"chosen": [{"arm": "a", "target": "a.item"}]},
+                hash_value="hash-a",
+            ),
+            "route_changed",
+        ),
+        (
+            _row(job_id=base_source.job_id, code_version="v2", hash_value="hash-a"),
+            "code_changed",
+        ),
+        (
+            _row(
+                job_id=base_source.job_id,
+                wf_skip={"cause": "predicate", "source": "gate"},
+                hash_value="hash-a",
+            ),
+            "metadata_changed",
+        ),
+    ]
+    for mutated_source, expected_structural in differing_cases:
+        assert classify_step_pair(mutated_source, copied_of_base)[0] == expected_structural
+        assert classify_step_pair(copied_of_base, mutated_source)[0] == expected_structural
+
+    # 4. Unlinked copied seeds from unrelated sources must not claim unchanged_seeded.
+    unrelated_a = _row(
+        hash_value="hash-a",
+        wf_fork_seed={"mode": "copied", "source_job_id": str(new_job_id())},
+    )
+    unrelated_b = _row(
+        hash_value="hash-b",
+        wf_fork_seed={"mode": "copied", "source_job_id": str(new_job_id())},
+    )
+    assert classify_step_pair(unrelated_a, unrelated_b)[0] != "unchanged_seeded"
+
+
 def test_classify_step_pair_covers_every_value_status() -> None:
     base = _row()
     assert classify_step_pair(base, _row(hash_value="hash-a")) == ("unchanged", "equal")
@@ -215,17 +328,17 @@ def test_classify_step_pair_covers_every_value_status() -> None:
     legacy_left = _row(result_size_bytes=64, hash_value=None)
     legacy_right = _row(result_size_bytes=64, hash_value=None)
     assert classify_step_pair(legacy_left, legacy_right) == ("unchanged", "unknown")
-    assert classify_step_pair(base, _row(result_size_bytes=None, hash_value=None)) == (
-        "unchanged",
-        "unavailable",
-    )
+    # A legacy row's real result with a NULL size column is comparable
+    # (present, not sized); a succeeded row with no persisted result is not.
+    null_size_left = _row(result_size_bytes=None, hash_value=None)
+    null_size_right = _row(result_size_bytes=None, hash_value=None)
+    assert classify_step_pair(null_size_left, null_size_right) == ("unchanged", "unknown")
+    assert classify_step_pair(
+        base, _row(result_size_bytes=None, hash_value=None, result_present=False)
+    ) == ("unchanged", "unavailable")
     copied_left = _row(result_size_bytes=None, hash_value=None)
-    copied_right = _row(
-        result_size_bytes=None,
-        hash_value=None,
-        wf_fork_seed={"mode": "copied", "source_step_key": "step"},
-    )
-    assert classify_step_pair(copied_left, copied_right) == ("unchanged_seeded", "unavailable")
+    copied_right = _linked_copied_row(copied_left, result_size_bytes=None, hash_value=None)
+    assert classify_step_pair(copied_left, copied_right) == ("unchanged_seeded", "seeded_identical")
 
 
 def test_copied_seeds_from_unrelated_sources_do_not_claim_identical_values() -> None:
@@ -238,7 +351,7 @@ def test_copied_seeds_from_unrelated_sources_do_not_claim_identical_values() -> 
         wf_fork_seed={"mode": "copied", "source_job_id": str(new_job_id())},
     )
 
-    assert classify_step_pair(left, right) == ("unchanged_seeded", "different")
+    assert classify_step_pair(left, right) == ("unchanged", "different")
 
 
 def test_direct_copied_seed_proves_identity_for_a_legacy_source() -> None:
@@ -303,6 +416,42 @@ def test_plan_value_comparisons_marks_too_large_and_batches_eligible_targets() -
     )
     assert updates_known == {}
     assert pending_known == []
+
+    # Legacy rows (a real result, a NULL size column) never ride the budget
+    # at zero cost: unresolved sizes leave the target "unknown", and
+    # resolved sizes are charged exactly.
+    legacy_left = _row(step_key="c", result_size_bytes=None, hash_value=None)
+    legacy_right = _row(step_key="c", result_size_bytes=None, hash_value=None)
+    legacy_classified: list[tuple[DiffRow | None, DiffRow | None, Any, Any]] = [
+        (legacy_left, legacy_right, "unchanged", "unknown")
+    ]
+    updates_unresolved, pending_unresolved = plan_value_comparisons(
+        (StepTarget("c"),),
+        {("c", None): 0},
+        legacy_classified,
+        max_value_bytes=1_000_000,
+    )
+    assert updates_unresolved == {}
+    assert pending_unresolved == []
+    resolved = {legacy_left.job_id: 4, legacy_right.job_id: 4}
+    updates_charged, pending_charged = plan_value_comparisons(
+        (StepTarget("c"),),
+        {("c", None): 0},
+        legacy_classified,
+        max_value_bytes=8,
+        resolved_sizes=resolved,
+    )
+    assert updates_charged == {}
+    assert pending_charged == [(0, legacy_left.job_id, legacy_right.job_id)]
+    updates_over_cap, pending_over_cap = plan_value_comparisons(
+        (StepTarget("c"),),
+        {("c", None): 0},
+        legacy_classified,
+        max_value_bytes=7,
+        resolved_sizes=resolved,
+    )
+    assert updates_over_cap == {0: "too_large"}
+    assert pending_over_cap == []
 
 
 # ── Unit: value_targets and cursor validation ───────────────────────────
@@ -422,6 +571,31 @@ def test_build_step_diff_ops_is_deterministic_and_bounded() -> None:
     removed, removed_truncated = build_step_diff_ops(left, None, max_diff_ops=1)
     assert [(op.path, op.kind) for op in removed] == [("$", "removed")]
     assert removed_truncated is False
+
+
+def test_build_step_diff_ops_propagates_value_walk_truncation() -> None:
+    prefix = "a" * 9_000
+    left_result = bounded_value_view(prefix + "X", budget=WalkBudget())
+    right_result = bounded_value_view(prefix + "Y", budget=WalkBudget())
+    assert left_result.truncated is True
+    assert right_result.truncated is True
+    assert left_result.value == right_result.value
+
+    left = StepIOView(
+        job_id=new_job_id(),
+        step_key="step",
+        status="succeeded",
+        result=left_result,
+    )
+    right = StepIOView(
+        job_id=new_job_id(),
+        step_key="step",
+        status="succeeded",
+        result=right_result,
+    )
+    ops, truncated = build_step_diff_ops(left, right, max_diff_ops=256)
+    assert ops == ()
+    assert truncated is True
 
 
 # ── Integration workflow bodies and helpers ─────────────────────────────
@@ -843,7 +1017,9 @@ async def test_diff_runs_distinguishes_copied_values_from_unrelated_forks(
     )
 
     base = _steps_by_key(diff)["base"]
-    assert base.structural_status == "unchanged_seeded"
+    # The two copied seeds come from unrelated source runs: no linked
+    # provenance, so the pair is plain "unchanged" (never "unchanged_seeded").
+    assert base.structural_status == "unchanged"
     assert base.value_status == "different"
 
 
@@ -916,6 +1092,55 @@ async def test_diff_runs_resolves_legacy_values_in_one_batched_query(
         max_value_bytes=1,
     )
     assert _steps_by_key(too_large)["tail"].value_status == "too_large"
+
+
+@pytest.mark.integration
+async def test_diff_runs_resolves_null_size_legacy_results_within_the_value_budget(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app, name = _pipeline_workflow()
+    runner = FlowRunner(app.get(name), wf_pool, wf_schema)
+    source_id = await _run_terminal(app, name, wf_pool, wf_schema)
+    fork_same = await runner.fork_run(
+        source_id,
+        overrides={"branch": DiffReport(n=3, note="branch:doc-1:base")},
+    )
+    assert await runner.drive(fork_same.claim.flow_id) == "terminal"
+
+    # A pre-size-column legacy row: a real result with no wf_result_hash and
+    # no result_size_bytes. The result's presence, not the size column,
+    # decides the value is comparable.
+    for run_id in (source_id, fork_same.claim.flow_id):
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs '
+            "SET metadata = metadata - 'wf_result_hash', result_size_bytes = NULL "
+            "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'branch'",
+            run_id,
+        )
+
+    reviewer = RunReviewer(wf_pool, wf_schema)
+    unresolved = await reviewer.diff_runs(source_id, fork_same.claim.flow_id)
+    assert _steps_by_key(unresolved)["branch"].value_status == "unknown"
+
+    resolved = await reviewer.diff_runs(
+        source_id,
+        fork_same.claim.flow_id,
+        value_targets=["branch"],
+    )
+    assert _steps_by_key(resolved)["branch"].value_status == "equal"
+
+    # The legacy pair's exact sizes are resolved before charging the budget,
+    # so a small cap refuses the comparison instead of letting a NULL size
+    # ride at zero cost.
+    too_large = await reviewer.diff_runs(
+        source_id,
+        fork_same.claim.flow_id,
+        value_targets=["branch"],
+        max_value_bytes=1,
+    )
+    assert _steps_by_key(too_large)["branch"].value_status == "too_large"
 
 
 @pytest.mark.integration
