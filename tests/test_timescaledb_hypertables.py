@@ -2603,13 +2603,13 @@ async def test_disable_crash_at_every_swap_stage_converges(
     """The crash matrix: a disable killed at every swap stage converges on
     the re-run to the full vanilla shape with every row.
 
-    The swap is rename-first (the copy is count-verified, the hypertable
-    RENAMES to ``{table}__hypertable_trash``, the migration-built table
-    moves into the freed name, the rows return from the trash twin-
-    verified, and only then is the trash dropped), so after the rename the
+    The swap is rename-first (the rows are copied into a restore heap, the
+    hypertable RENAMES to ``{table}__hypertable_trash``, the migration-built
+    table moves into the freed name, the rows return from the trash
+    twin-verified, and only then is the trash dropped), so after the rename the
     rows exist in TWO places and no order of death loses them. Before any
     ``DROP SCHEMA CASCADE``, the re-run finishes every crashed table's move
-    under the same count/twin verification. Pinned here at
+    under the same twin verification. Pinned here at
     every stage, on the last table of the swap order (job_events, so the
     earlier tables' completions ride along) and on the first (jobs_archive,
     whose retype dependency is the one the old ordering's CASCADE could

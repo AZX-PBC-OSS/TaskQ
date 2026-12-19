@@ -487,18 +487,18 @@ jobs:
 
   test-timescale:
     # The optional-TimescaleDB lane (TASKQ_TIMESCALEDB_HYPERTABLES): the
-    # marked family's six files, run for real. The containers are
+    # marked family's seven files, run for real. The containers are
     # testcontainers booted by the fixtures themselves (the family's
     # timescale_container and the shared pg_dsn pair), so this job needs
     # only Docker on the runner. TASKQ_TEST_TIMESCALEDB_IMAGE is pinned
-    # to the same tag the family defaults to. These six files are the
+    # to the same tag the family defaults to. These seven files are the
     # timescale-marked family (the marker the other lanes deselect), not
     # every Timescale-container module: eight more boot their
     # own containers and remain in the fast matrix (the root
     # three-mode-lifecycle, standing-matrix, deploy-e2e and upgrade-flip
     # files, and the four web_admin hypertable files). Serially, not
     # under xdist: the loadgroup already pins each module's tests to one
-    # worker, but the six launchers would still share a runner, and
+    # worker, but the seven launchers would still share a runner, and
     # shared-runner contention widens each module's own launcher races,
     # so the lane runs them serially against TimescaleDB 2.32.1-pg18.
     runs-on: ubuntu-latest

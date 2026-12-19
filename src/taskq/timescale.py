@@ -1861,14 +1861,21 @@ def _live_archive_orphan_refusal(schema: str, orphan_count: int, note: str) -> s
     )
 
 
-def _event_orphan_refusal(schema: str, *, in_transaction: bool = False) -> str:
+def _event_orphan_refusal(
+    schema: str, *, in_transaction: bool = False, added_this_run: bool = True
+) -> str:
     """The refusal for event rows orphaned while no event foreign key was in
     place to cascade their parent's delete away."""
-    if in_transaction:
+    if in_transaction and added_this_run:
         constraint_note = (
             "The constraint was added as NOT VALID inside the caller's transaction; "
             "rolling back that transaction rolls back the constraint as well, so new "
             "writes remain unconstrained until you clean up the orphaned rows and re-run."
+        )
+    elif in_transaction:
+        constraint_note = (
+            "The pre-existing NOT VALID constraint remains in place even if the caller's "
+            "transaction rolls back, so new writes stay constrained."
         )
     else:
         constraint_note = (
@@ -2074,15 +2081,15 @@ async def _restore_vanilla_behaviors(conn: asyncpg.Connection, schema: str) -> b
     # the retired source sequence's allocated position, so rows deleted
     # before the copy cannot make the restored sequence reissue their IDs.
     if conn.is_in_transaction():
-        # A caller-owned transaction: this run's swap or crash convergence
-        # has already anchored inside ACCESS EXCLUSIVE locks the
-        # transaction retains (or a prior run's anchor stands, the GREATEST
-        # being forward-only), and a SHARE ROW EXCLUSIVE taken here would
-        # be retained the same way -- every event writer blocked for the
-        # rest of the disable. A re-anchor over live rows is safe without
-        # that lock. An empty table needs no row-derived anchor, but an
-        # uncalled legacy position above 1 must still advance; fresh and
-        # already-called empty sequences remain untouched.
+        # Inside a caller-owned transaction, skip taking an extra
+        # SHARE ROW EXCLUSIVE lock on job_events (which would stay held until
+        # the outer commit even on an already-plain rerun whose FKs are
+        # already validated). Any swap or crash-recovery anchor in this
+        # transaction already ran under retained ACCESS EXCLUSIVE locks, and
+        # forward-only GREATEST protects live rows here. An empty table needs
+        # no row-derived anchor, except an uncalled legacy position above 1
+        # must still advance; fresh and already-called empty sequences stay
+        # untouched.
         event_id_ceiling = await conn.fetchval(
             f'SELECT max(id) FROM "{schema}".job_events'  # noqa: S608  # Why: schema is _IDENT_RE-validated; table name is module-owned.
         )
@@ -2140,7 +2147,7 @@ async def _restore_vanilla_behaviors(conn: asyncpg.Connection, schema: str) -> b
         is not True
     ):
 
-        async def add_event_foreign_key() -> None:
+        async def add_event_foreign_key() -> bool:
             await conn.execute(
                 f'LOCK TABLE "{schema}"."jobs", "{schema}"."job_events" IN SHARE ROW EXCLUSIVE MODE'
             )
@@ -2159,8 +2166,10 @@ async def _restore_vanilla_behaviors(conn: asyncpg.Connection, schema: str) -> b
                         not_valid=True,
                     )
                 )
+                return True
+            return False
 
-        await _run_ddl_with_deadlock_retry(
+        added_this_run = await _run_ddl_with_deadlock_retry(
             conn,
             operation="restore_job_events_foreign_key",
             schema=schema,
@@ -2181,9 +2190,14 @@ async def _restore_vanilla_behaviors(conn: asyncpg.Connection, schema: str) -> b
         except asyncpg.ForeignKeyViolationError as exc:
             # In autocommit mode the NOT VALID add has committed, so new writes
             # stay constrained; inside a caller transaction rolling back the
-            # outer transaction rolls back the NOT VALID add as well.
+            # outer transaction rolls back the NOT VALID add only if this run
+            # created it.
             raise TimescaleDBUnavailableError(
-                _event_orphan_refusal(schema, in_transaction=conn.is_in_transaction())
+                _event_orphan_refusal(
+                    schema,
+                    in_transaction=conn.is_in_transaction(),
+                    added_this_run=added_this_run,
+                )
             ) from exc
     return await _restore_archive_attempts_foreign_key(conn, schema)
 
@@ -2653,7 +2667,7 @@ async def _converge_crashed_swaps(
       with no staging table left, the heap IS the recovery and renames
       into place (rows preserved; the shape is degraded, logged loudly).
 
-    Every branch is count/twin-verified; nothing holding a row whose live
+    Every branch is twin-verified; nothing holding a row whose live
     twin is missing is ever dropped. ``converged`` names the tables a
     stranded state was found (and finished) for; ``debris_absorbed`` names
     the tables for which a trash or restore crash copy was present and
@@ -2877,12 +2891,15 @@ async def _restore_vanilla_table(
     place (``SET SCHEMA`` carries its indexes, constraints, defaults, and
     owned sequence across). The stages:
 
-    1. The rows are copied into a bare restore heap and the copy is
-       count-verified — this exercises the FULL read path (compressed
-       chunks decompress) before any name moves; a copy that cannot be
-       read back is a loud refusal while the hypertable is still intact.
-    2. The metadata swap runs in one bounded-retry transaction: the
-       outbound FK parents and hypertable are pre-locked recursively, the
+    1. The rows are copied into a bare restore heap in one atomic
+       ``CREATE TABLE ... AS SELECT``. This exercises the full read path
+       (compressed chunks decompress) before any name moves; a copy that
+       cannot be read back fails loudly while the hypertable is still
+       intact. For ``job_events``, the restore heap's ``max(id)`` is read
+       for sequence anchoring.
+    2. The metadata swap runs in one bounded-retry transaction: direct
+       outbound FK parents and the hypertable plus its inheritance
+       descendants are pre-locked, the
        event id ceiling across the restore heap, current source, and retired
        source sequence is captured for ``job_events``, the hypertable
        RENAMES to ``{table}__hypertable_trash``, the trash's vanilla names
@@ -2893,10 +2910,10 @@ async def _restore_vanilla_table(
        ``id = 1`` publication window between ``SET SCHEMA`` and the anchor,
        and no row work of any size runs under the swap's locks.
     3. The rows return from the trash, then both copies are twin-verified
-       and absorbed. That twin proof, not another point-in-time count that a
-       retention delete can immediately make stale, is the no-loss guarantee
+       and absorbed. That twin proof, not a point-in-time count that
+       concurrent writes can immediately make stale, is the no-loss guarantee
        while the restored table accepts writes. A row committed between the
-       count-verify and the rename landed in the trash. A row deleted after
+       restore-heap copy and the rename landed in the trash. A row deleted after
        the heap copy is an authoritative delete: a ``job_events`` row whose parent job
        is gone is a committed cascade's artifact, dropped with the heap
        (:func:`_event_row_parent_exists`); an archive row the expiry
@@ -2919,11 +2936,6 @@ async def _restore_vanilla_table(
         return False
     trash = f"{table}{_TRASH_SUFFIX}"
     restore_heap = f"{table}{_RESTORE_SUFFIX}"
-    source_count = await conn.fetchval(
-        # Why noqa S608: schema is _IDENT_RE-validated; the table and copy
-        # names are module-owned constants, never input.
-        f'SELECT count(*) FROM "{schema}"."{table}"'  # noqa: S608
-    )
     await _run_ddl_with_deadlock_retry(
         conn,
         operation="drop_leftover_restore_heap",
@@ -2932,26 +2944,14 @@ async def _restore_vanilla_table(
         body=lambda: conn.execute(f'DROP TABLE IF EXISTS "{schema}"."{restore_heap}"'),
     )
     await conn.execute(
-        # Why noqa S608: module-owned identifiers only, as above.
+        # Why noqa S608: schema is _IDENT_RE-validated; the table and copy
+        # names are module-owned constants, never input.
         f'CREATE TABLE "{schema}"."{restore_heap}" AS SELECT * FROM "{schema}"."{table}"'  # noqa: S608
     )
     restore_heap_max_id: int | None = None
     if table == "job_events":
-        staged = await conn.fetchrow(
-            f'SELECT count(*) AS row_count, max(id) AS max_id FROM "{schema}"."{restore_heap}"'  # noqa: S608
-        )
-        # An aggregate without GROUP BY always returns exactly one row.
-        assert staged is not None
-        staged_count = staged["row_count"]
-        restore_heap_max_id = staged["max_id"]
-    else:
-        staged_count = await conn.fetchval(
-            f'SELECT count(*) FROM "{schema}"."{restore_heap}"'  # noqa: S608
-        )
-    if staged_count != source_count:
-        raise RuntimeError(
-            f"the {table} row copy is short: staged {staged_count} of "
-            f"{source_count} rows; refusing to touch the hypertable"
+        restore_heap_max_id = await conn.fetchval(
+            f'SELECT max(id) FROM "{schema}"."{restore_heap}"'  # noqa: S608
         )
     # The widened-uniqueness pre-flight, before any name moves.
     await _refuse_vanilla_key_duplicates(conn, schema, table, restore_heap)
@@ -3050,8 +3050,8 @@ async def disable_hypertables(
 
     The mechanics per hypertable: the vanilla shape is cloned from a
     scratch schema (``{schema}__vanilla``) that the bundled migrations
-    themselves build fresh — never re-typed by hand, so it cannot drift
-    from the migrations — the rows are copied out and count-verified, the
+    themselves build fresh (never re-typed by hand, so it cannot drift
+    from the migrations), the rows are copied out into a restore heap, the
     hypertable RENAMES to ``{table}__hypertable_trash`` (metadata-only:
     from that moment the rows exist in two places and the vanilla name is
     free), the migration-built table moves into place (``SET SCHEMA``,
@@ -3066,14 +3066,14 @@ async def disable_hypertables(
     ``NOT VALID``-then-``VALIDATE`` two steps, and the event id sequence's
     position) are restored unconditionally and idempotently afterward. The
     in-memory
-    twins need nothing: vanilla semantics are the default — there is
+    twins need nothing: vanilla semantics are the default, so there is
     nothing to disable but the schema.
 
     Crash safety is structural, not procedural: no copy is dropped while
     any of its rows lacks a live twin, so a crashed run leaves every row in
     a live table or a recoverable trash or heap copy. The next disable's
     :func:`_converge_crashed_swaps` finishes every crashed table's move
-    under the same twin/count verification before any ``DROP SCHEMA
+    under the same twin verification before any ``DROP SCHEMA
     CASCADE``, the one statement that could ever destroy a dependency a
     crash left dangling. The staging schema is
     dropped on the success path; a crashed run leaves it behind and the

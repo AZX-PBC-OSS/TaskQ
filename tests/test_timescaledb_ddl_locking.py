@@ -450,6 +450,186 @@ async def test_disable_preserves_archive_rows_expiring_during_row_return(
         await disable_conn.close()
 
 
+async def test_disable_survives_concurrent_inserts_and_deletes_in_copy_window(
+    timescale_dsn: str,
+) -> None:
+    """Concurrent inserts and deletes across the pre-swap copy window must not
+    abort the disable, lose committed inserts, or resurrect deleted rows."""
+    schema = "tscopywin_" + new_uuid().hex[:12]
+    setup_conn = await asyncpg.connect(timescale_dsn)
+    disable_conn = await asyncpg.connect(timescale_dsn)
+    writer_conn = await asyncpg.connect(timescale_dsn)
+    try:
+        seeded = await _enable_for_disable_test(
+            setup_conn, timescale_dsn, schema, n_events=5, n_archive=3, n_attempts=3
+        )
+        now = datetime.now(UTC)
+        pre_copy_deleted_archive = await _seed_archived_parent_with_attempt(
+            setup_conn,
+            schema,
+            finished_at=now,
+            expire_at=now + timedelta(days=7),
+        )
+        surviving_parent = new_uuid()
+        await _seed_parent_job(setup_conn, schema, surviving_parent)
+        pre_copy_deleted_event_id = int(
+            await setup_conn.fetchval(
+                f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+                "VALUES ($1, clock_timestamp(), 'state_change', "
+                "jsonb_build_object('origin', 'pre-copy-deleted')) RETURNING id",
+                surviving_parent,
+            )
+        )
+        post_copy_cascade_parent = new_uuid()
+        await _seed_parent_job(setup_conn, schema, post_copy_cascade_parent)
+        post_copy_cascade_event_id = int(
+            await setup_conn.fetchval(
+                f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+                "VALUES ($1, clock_timestamp(), 'state_change', "
+                "jsonb_build_object('origin', 'post-copy-cascaded')) RETURNING id",
+                post_copy_cascade_parent,
+            )
+        )
+
+        hooks_fired: set[str] = set()
+        post_copy_inserted_archive: Any = None
+        pre_copy_inserted_event_ids: list[int] = []
+        post_copy_inserted_event_id: int | None = None
+
+        async def before_statement(method: str, statement: str) -> None:
+            if method != "execute":
+                return
+            if statement.startswith(f'CREATE TABLE "{schema}"."jobs_archive__restore"'):
+                hooks_fired.add("jobs_archive_before")
+                await writer_conn.execute(
+                    f'DELETE FROM "{schema}".job_attempts_archive WHERE job_id = $1',
+                    pre_copy_deleted_archive,
+                )
+                await writer_conn.execute(
+                    f'DELETE FROM "{schema}".jobs_archive WHERE id = $1',
+                    pre_copy_deleted_archive,
+                )
+            elif statement.startswith(f'CREATE TABLE "{schema}"."job_events__restore"'):
+                hooks_fired.add("job_events_before")
+                await writer_conn.execute(
+                    f'DELETE FROM "{schema}".job_events WHERE id = $1',
+                    pre_copy_deleted_event_id,
+                )
+                for idx in range(2):
+                    inserted_id = int(
+                        await writer_conn.fetchval(
+                            f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+                            "VALUES ($1, clock_timestamp(), 'state_change', "
+                            "jsonb_build_object('origin', $2::text)) RETURNING id",
+                            surviving_parent,
+                            f"pre-copy-inserted-{idx}",
+                        )
+                    )
+                    pre_copy_inserted_event_ids.append(inserted_id)
+
+        async def after_statement(method: str, statement: str) -> None:
+            nonlocal post_copy_inserted_archive, post_copy_inserted_event_id
+            if method != "execute":
+                return
+            if statement.startswith(f'CREATE TABLE "{schema}"."jobs_archive__restore"'):
+                hooks_fired.add("jobs_archive_after")
+                post_copy_inserted_archive = await _seed_archived_parent_with_attempt(
+                    writer_conn,
+                    schema,
+                    finished_at=datetime.now(UTC),
+                    expire_at=datetime.now(UTC) + timedelta(days=7),
+                )
+            elif statement.startswith(f'CREATE TABLE "{schema}"."job_events__restore"'):
+                hooks_fired.add("job_events_after")
+                post_copy_inserted_event_id = int(
+                    await writer_conn.fetchval(
+                        f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+                        "VALUES ($1, clock_timestamp(), 'state_change', "
+                        "jsonb_build_object('origin', 'post-copy-inserted')) RETURNING id",
+                        surviving_parent,
+                    )
+                )
+                await writer_conn.execute(
+                    f'DELETE FROM "{schema}".jobs WHERE id = $1',
+                    post_copy_cascade_parent,
+                )
+
+        proxy = _HookConn(disable_conn, before=before_statement, after=after_statement)
+        report = await disable_hypertables(
+            proxy,  # pyright: ignore[reportArgumentType]  # Why: the hook proxy is the seam under test.
+            schema=schema,
+            settings=_vanilla_settings(timescale_dsn, schema),
+        )
+
+        assert set(report.converted) == {"jobs_archive", "job_attempts_archive", "job_events"}
+        assert hooks_fired == {
+            "jobs_archive_before",
+            "jobs_archive_after",
+            "job_events_before",
+            "job_events_after",
+        }
+        assert post_copy_inserted_archive is not None
+        assert post_copy_inserted_event_id is not None
+
+        assert (
+            await setup_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs_archive WHERE id = $1',
+                pre_copy_deleted_archive,
+            )
+            == 0
+        ), "pre-copy deleted archive row must not be resurrected"
+        assert (
+            await setup_conn.fetchval(
+                f'SELECT count(*) FROM "{schema}".jobs_archive WHERE id = $1',
+                post_copy_inserted_archive,
+            )
+            == 1
+        ), "post-copy inserted archive row must not be lost"
+        assert await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".jobs_archive') == (
+            seeded["jobs_archive"] + 1
+        )
+        assert await setup_conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".job_attempts_archive'
+        ) == (seeded["job_attempts_archive"] + 1)
+
+        for deleted_id in (pre_copy_deleted_event_id, post_copy_cascade_event_id):
+            assert (
+                await setup_conn.fetchval(
+                    f'SELECT count(*) FROM "{schema}".job_events WHERE id = $1',
+                    deleted_id,
+                )
+                == 0
+            ), "deleted or cascade-deleted event must not be resurrected"
+        for inserted_id in (*pre_copy_inserted_event_ids, post_copy_inserted_event_id):
+            assert (
+                await setup_conn.fetchval(
+                    f'SELECT count(*) FROM "{schema}".job_events WHERE id = $1',
+                    inserted_id,
+                )
+                == 1
+            ), "concurrently inserted event must not be lost"
+        assert await setup_conn.fetchval(f'SELECT count(*) FROM "{schema}".job_events') == (
+            seeded["job_events"] + len(pre_copy_inserted_event_ids) + 1
+        )
+
+        next_event_id = int(
+            await setup_conn.fetchval(
+                f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+                "VALUES ($1, clock_timestamp(), 'state_change', '{}'::jsonb) RETURNING id",
+                surviving_parent,
+            )
+        )
+        assert next_event_id > post_copy_inserted_event_id
+        assert await _hypertable_names(setup_conn, schema) == set()
+        assert await _archive_attempts_fk_validated(setup_conn, schema)
+        await _assert_no_disable_debris(setup_conn, schema)
+    finally:
+        await setup_conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await setup_conn.close()
+        await disable_conn.close()
+        await writer_conn.close()
+
+
 async def test_disable_converges_crash_debris_holding_cascade_deleted_events(
     timescale_dsn: str,
 ) -> None:
@@ -3036,6 +3216,60 @@ async def test_caller_transaction_event_orphan_refusal_reports_rollback_semantic
             schema,
         )
         assert persisted is None, "rolling back the caller transaction must roll back NOT VALID"
+    finally:
+        await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await conn.close()
+
+
+async def test_caller_transaction_event_orphan_refusal_keeps_preexisting_not_valid(
+    timescale_dsn: str,
+) -> None:
+    """When NOT VALID already existed before a caller transaction, the refusal
+    must state that the pre-existing constraint survives rollback."""
+    schema = "tscallerfkpre_" + new_uuid().hex[:12]
+    conn = await asyncpg.connect(timescale_dsn)
+    try:
+        await _migrate(conn, schema)
+        await conn.execute(
+            f'ALTER TABLE "{schema}".job_events DROP CONSTRAINT job_events_job_id_fkey'
+        )
+        await conn.execute(
+            f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+            "VALUES ($1, clock_timestamp(), 'state_change', '{}'::jsonb)",
+            new_uuid(),
+        )
+        # First autocommit run leaves NOT VALID committed in place.
+        with pytest.raises(TimescaleDBUnavailableError):
+            await disable_hypertables(
+                conn,
+                schema=schema,
+                settings=_vanilla_settings(timescale_dsn, schema),
+            )
+
+        # Rerun inside a caller-owned transaction without cleaning up yet.
+        with pytest.raises(TimescaleDBUnavailableError) as refusal:
+            async with conn.transaction():
+                await disable_hypertables(
+                    conn,
+                    schema=schema,
+                    settings=_vanilla_settings(timescale_dsn, schema),
+                )
+
+        message = str(refusal.value)
+        assert "pre-existing NOT VALID constraint remains in place" in message
+        assert "rolling back that transaction rolls back the constraint" not in message
+        persisted = await conn.fetchval(
+            """
+            SELECT c.convalidated
+            FROM pg_constraint c
+            JOIN pg_class t ON t.oid = c.conrelid
+            JOIN pg_namespace n ON n.oid = t.relnamespace
+            WHERE c.conname = 'job_events_job_id_fkey' AND c.contype = 'f'
+              AND n.nspname = $1 AND t.relname = 'job_events'
+            """,
+            schema,
+        )
+        assert persisted is False, "pre-existing NOT VALID constraint must survive caller rollback"
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()

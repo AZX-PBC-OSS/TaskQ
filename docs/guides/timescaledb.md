@@ -107,9 +107,12 @@ re-asserted for future chunks only; existing chunks keep the interval they were
 created with. Each table-conversion metadata statement is retried on
 PostgreSQL deadlocks (`40P01`) up to three attempts with backoff, logging
 `timescale-ddl-deadlock-retry`; the archive foreign-key drop pre-locks
-`jobs_archive` before `job_attempts_archive` in `ACCESS EXCLUSIVE` mode. The
-conversion never holds `jobs` locked across `create_hypertable(migrate_data =>
-TRUE)`.
+`jobs_archive` before `job_attempts_archive` in `ACCESS EXCLUSIVE` mode. During
+`job_events` conversion, `create_hypertable(..., migrate_data => TRUE)`
+acquires `ShareRowExclusiveLock` on the outbound foreign-key parent `jobs` and
+holds it until commit across the data copy, conflicting with `ROW EXCLUSIVE`
+job writes; converting `job_events` therefore also requires the maintenance
+window.
 
 A hypertable requires the partition column in every unique constraint, so
 `jobs_archive`'s primary key becomes `UNIQUE (id, finished_at)`. The
@@ -247,9 +250,12 @@ The disable path:
    refusal; see below).
 2. Removes every registered policy, idempotently and refusing to swap tables
    under a live policy.
-3. Copies rows into a restore table and verifies the count, exercising the read
-   path and decompressing compressed chunks before any name changes. The bulk
-   row copies run outside every `ACCESS EXCLUSIVE` lock.
+3. Copies rows into a restore table in one atomic `CREATE TABLE ... AS SELECT`,
+   exercising the read path and decompressing compressed chunks before any name
+   changes (for `job_events`, also reading `max(id)` from the restore table for
+   sequence anchoring). In autocommit mode, these bulk row copies run outside
+   every `ACCESS EXCLUSIVE` lock; inside a caller-owned transaction, locks
+   taken by earlier table swaps remain held until the outer transaction ends.
 4. Runs the short metadata swap in one transaction (a savepoint inside a
    caller-owned transaction): parent-first `ACCESS EXCLUSIVE` pre-lock of the
    direct outbound foreign-key parents and the hypertable plus its inheritance
@@ -286,7 +292,8 @@ The disable path:
    instead of a raw constraint violation; in autocommit mode the `NOT VALID`
    constraint remains in place while you clean up and re-run to validate,
    whereas inside a caller-owned transaction rolling back the outer
-   transaction rolls back the `NOT VALID` add as well. For the archive key, a
+   transaction rolls back a `NOT VALID` add performed in that transaction (a
+   pre-existing `NOT VALID` constraint remains in place). For the archive key, a
    live-only census runs once more inside the transaction (or savepoint) that
    creates or validates it. Both foreign-key restorations retry only
    PostgreSQL deadlocks (`40P01`) up to three attempts with backoff.
@@ -296,7 +303,7 @@ No copy is dropped while any of its rescuable rows lacks a live twin (a
 cascade's artifact, not a rescuable row), so a crash leaves every row in a
 live table or a recoverable copy. Before rebuilding the staging
 schema or starting a fresh swap, the next run finishes the crashed swap under
-the same count and twin verification, re-anchoring a plain event table over
+the same twin verification, re-anchoring a plain event table over
 any surviving crash copies in one bounded, `ACCESS EXCLUSIVE` transaction
 covering the live table and the trash across the ceiling read and the
 setval. The ceiling is read from the trash's own retired id sequence's
@@ -318,8 +325,10 @@ Transaction ownership determines lock lifetime:
 - **Caller-owned transaction** (`async with conn.transaction():`): the swap,
   row return, orphan absorption, foreign-key restores, and any crash-recovery
   anchor all execute inside the caller's transaction (using savepoints for
-  bounded retries). Every lock acquired by those steps remains held until the
-  outer transaction commits or rolls back, and committing leaves all three
+  bounded retries). Every lock acquired by those steps, including the
+  `ACCESS EXCLUSIVE` locks on earlier swapped tables and direct outbound
+  foreign-key parents (`jobs` when swapping `job_events`), remains held until
+  the outer transaction commits or rolls back, and committing leaves all three
   tables plain with every restored row present and zero recovery debris. A
   caller-owned transaction must use `READ COMMITTED` isolation so the swap's
   `max(id)` capture and row-return absorption see concurrent commits;
@@ -435,8 +444,8 @@ their rows and nothing is lost; the row-level sweeps continue to run.
 Two more details to know:
 
 - **The copy window.** Workers keep running; the migration lock serializes
-  migrators only. A row committed between the count check and the rename lands
-  in the trash and comes back. The swap refuses loudly if a hypertable's
+  migrators only. A row committed between the restore-table copy and the rename
+  lands in the trash and comes back. The swap refuses loudly if a hypertable's
   widened uniqueness admits rows the vanilla primary key cannot hold.
 - **The event id sequence.** The restored sequence is anchored forward past
   the restored maximum and the source sequence's last allocated ID, so IDs
@@ -447,10 +456,11 @@ Two more details to know:
   autocommit mode, the final anchor's maximum read and its `setval` share one
   short `SHARE ROW EXCLUSIVE` transaction on `job_events`, and an
   already-called sequence keeps its called flag even when the restored table
-  is empty; inside a caller-owned transaction, the swap or recovery anchor
-  already runs under the transaction's locks and the final step re-anchors
-  without taking an additional `SHARE ROW EXCLUSIVE` lock. A writer
-  committing around that boundary cannot be handed another writer's ID.
+  is empty; inside a caller-owned transaction, any swap or recovery anchor runs
+  under the transaction's retained locks, and the final step re-anchors
+  forward-only without taking an additional `SHARE ROW EXCLUSIVE` lock (leaving
+  already-plain empty sequences untouched). A writer committing around that
+  boundary cannot be handed another writer's ID.
 
 ## Related documentation
 
