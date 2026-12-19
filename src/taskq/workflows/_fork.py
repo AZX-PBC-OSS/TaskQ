@@ -50,11 +50,15 @@ async def insert_fork(
     parent_id: JobId,
     parent_step_key: str,
     fork: ForkSpec,
+    bypass_cache: bool = False,
+    join_source_job_id: JobId | None = None,
 ) -> tuple[list[JobId], JobId | None]:
     """The fork's writes, inside the CALLER's transaction (tx1): the child
     rows, the edge rows, the join node — parallel-array chunks, ids minted
     app-side (uuid7 via the seam). never a second transaction: the parent's
     terminal mark, the children, and the join share one tx, one now()."""
+    from taskq.workflows._cache import BYPASS_CACHE_KEY
+
     validate_fork(fork)  # the empty fork is a build-time refusal, never a runtime dragon
     children = fork.children
     for child in children:
@@ -122,6 +126,7 @@ async def insert_fork(
                         reservations=c.reservations,
                         retry=c.retry,
                     )
+                    | ({BYPASS_CACHE_KEY: True} if bypass_cache else {})
                 )
                 for c in chunk
             ],
@@ -163,6 +168,9 @@ async def insert_fork(
         )
 
     join_id: JobId | None = None
+    join_source_metadata = (
+        {"wf_fork_source_job_id": str(join_source_job_id)} if join_source_job_id is not None else {}
+    )
     if fork.join is not None:
         # The DSL never pre-inserts a join (create_flow skips map joins), and
         # since #745 no binding names one. The probe can still find a row
@@ -213,6 +221,9 @@ async def insert_fork(
                 child_driven=fork.join.child_driven,
                 reservations=fork.join.reservations,
             )
+            if bypass_cache:
+                join_doc[BYPASS_CACHE_KEY] = True
+            join_doc.update(join_source_metadata)
             join_doc.pop("flow_id", None)
             # The status leg repeats the probe's guard INSIDE the write: a
             # worker can claim the pending row between the SELECT and this
@@ -294,6 +305,8 @@ async def insert_fork(
                         # join reads the stamp — the depth-N cohort guarantee.
                         reservations=fork.join.reservations,
                     )
+                    | ({BYPASS_CACHE_KEY: True} if bypass_cache else {})
+                    | join_source_metadata
                 ),
                 f"workflow:{flow_id}",
                 f"wf:{flow_id}:{parent_step_key}:{fork.join.step_key}",

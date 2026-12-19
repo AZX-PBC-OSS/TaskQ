@@ -51,8 +51,8 @@ from taskq.workflows._policy import canonical_retry_kind
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._sweep import _drain_outbox_once, drain_outbox
 from taskq.workflows._types import ChildSpec, EmitChild, FiniteRetryKind, ForkSpec, NodeSpec
+from taskq.workflows.api._fork_specs import node_retry_spec as _node_retry_spec
 from taskq.workflows.api._graph import NodeDecl
-from taskq.workflows.api._runner import _node_retry_spec
 from taskq.workflows.api._runner_codec import FlowEntryShim
 from taskq.workflows.chain import type_tag
 from taskq.workflows.definitions import WorkflowDef

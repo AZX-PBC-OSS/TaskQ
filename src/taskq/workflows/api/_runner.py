@@ -66,7 +66,6 @@ from taskq.backend._protocol import ConnLike, JobId, JobStatus
 from taskq.constants import DEFAULT_DISPATCHER_COMMAND_TIMEOUT
 from taskq.exceptions import RetryAfter, Snooze
 from taskq.obs import get_logger, safe_start_span
-from taskq.retry import RetryPolicy
 from taskq.workflows._admission import (
     DEFAULT_MAX_ACTIVE_RUNS_LOCK_TIMEOUT_MS,
     admit_active_run,
@@ -111,9 +110,7 @@ from taskq.workflows._obs import (
     step_span_name,
 )
 from taskq.workflows._policy import (
-    RetrySpec,
     TerminalEffect,
-    declared_retry_kind,
     resolve_reservation_names,
     row_retry_curve,
 )
@@ -141,10 +138,8 @@ from taskq.workflows._sql_finalize import (
     WF_POST_BARRIER_KEY,
 )
 from taskq.workflows._types import (
-    ChildSpec,
     FinalizeResult,
     ForkSpec,
-    JoinSpec,
     NodeSpec,
     _jsonb,
     _row_metadata,
@@ -168,12 +163,16 @@ from taskq.workflows.api._ctx_cancel import CancelCarrier
 from taskq.workflows.api._ctx_wait import HoldMintFencedError, NodeHeldError
 from taskq.workflows.api._deps import deps_param_declared
 from taskq.workflows.api._deps_factory import DepsResolution, DepsRotation, Generation
+from taskq.workflows.api._fork_specs import (
+    build_map_fork,
+    build_route_fork,
+)
+from taskq.workflows.api._fork_specs import resolve_priority as _resolve_priority
 from taskq.workflows.api._graph import (
     Exit,
     NodeDecl,
     keyed_rate_limit_names,
     rate_limit_names,
-    reservation_names,
     route_child_key,
 )
 from taskq.workflows.api._reflect import CallableMemo
@@ -233,7 +232,7 @@ from taskq.workflows.chain import (
     _EngineRouterNotTotal,  # pyright: ignore[reportPrivateUsage]  # Why: the engine's own route refusal subclass is the class its own finalize boundaries must catch; the underscore keeps it out of the caller-catchable surface.
     type_tag,
 )
-from taskq.workflows.definitions import FanInBoundExceededError, validate_fork
+from taskq.workflows.definitions import FanInBoundExceededError
 from taskq.workflows.engine import finalize_node
 from taskq.workflows.fork import ForkRunResult, execute_fork
 from taskq.workflows.ledger import (
@@ -356,44 +355,6 @@ class _StaticNodeRow:
     metadata: dict[str, object]
     deps_pending: int
     retry_curve: tuple[float, float, str, float]
-
-
-def _node_retry_spec(node: Any) -> RetrySpec | None:
-    """Lower an ordinary static node's compatibility retry row for consumers."""
-    resolved = getattr(node, "execution_policy", None)
-    if resolved is not None and resolved.retry is not None:
-        return resolved.retry
-    kind = declared_retry_kind(node.retry_kind or "transient")
-    if node.max_attempts == 3 and kind == "transient":
-        return None
-    return RetrySpec(policy=RetryPolicy(max_attempts=node.max_attempts, kind=kind))
-
-
-def _resolve_priority(*levels: int | None) -> int:
-    """the PRECEDENCE LAW'S ARITHMETIC (the priority surface), stated
-    once: the first non-``None`` level wins; ``None`` everywhere = the
-    column default's own value (0). The levels, in the law's order: the
-    explicit per-call override, the step's declaration, the arm's
-    override, the actor handle's declaration."""
-    for value in levels:
-        if value is not None:
-            return value
-    return 0
-
-
-def _first_declared(*levels: timedelta | None) -> timedelta | None:
-    """the DEADLINE RESOLUTION'S ARITHMETIC (the wf start_to_close bound
-    — the priority helper's own shape, the coalesce the timedelta's
-    ``None``-or-value face needs): the first non-``None`` level wins;
-    ``None`` everywhere = nothing declared (the row's column NULL — the
-    worker's ``default_start_to_close`` applies at the enforcement, the
-    resolution chain's own tail). The levels, in the law's order: the
-    arm's own declaration, the arm body handle's declaration, the source
-    node's declaration."""
-    for value in levels:
-        if value is not None:
-            return value
-    return None
 
 
 def _post_barrier_nodes(nodes: Mapping[str, NodeDecl]) -> dict[str, list[str]]:
@@ -1251,8 +1212,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
     ) -> ForkRunResult:
         """Create an immutable forked run from a terminal source run.
 
-        ``overrides`` replaces named static step results; ``from_steps`` re-runs
-        the named nodes and their downstream closure; ``input`` replaces the
+        ``overrides`` replaces named step or derived fan-out join results;
+        ``from_steps`` re-runs the named nodes and their downstream closure; ``input`` replaces the
         run input without reusing ``None`` as the omission sentinel. The
         source run is never mutated. See :mod:`taskq.workflows.fork` for the
         acceptance rules and typed refusals.
@@ -3913,23 +3874,6 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                 error=str(exc)[:200],
             )
 
-    @staticmethod
-    def _source_row_reservations(row: dict[str, Any], *, what: str) -> tuple[str, ...]:
-        """The claimed source row's ALREADY-RESOLVED reservation names
-        (its own metadata's stamp — the static insert resolved them from
-        the run's input and the declared args, keyed refs included): the
-        fork's children ride them verbatim (the run's own cohort, never
-        a per-item re-derivation). A row that carries no stamp (the
-        undeclared face) contributes nothing."""
-        raw: object = row.get("metadata")
-        meta: object = _json_loads(raw) if isinstance(raw, str) else raw
-        if not isinstance(meta, dict):
-            return ()
-        names: object = meta.get("reservations")  # pyright: ignore[reportUnknownMemberType,reportUnknownVariableType,reportAny]  # Why: the Any-contract walk — the jsonb round-trip's dict is Unknown by construction; the isinstance guards below assert the shape.
-        if not isinstance(names, list):
-            return ()
-        return tuple(str(n) for n in names if isinstance(n, str))  # pyright: ignore[reportUnknownVariableType]  # Why: the same walk — the list's members are Unknown; the isinstance is the boundary.
-
     def _map_fork(
         self,
         row: dict[str, Any],
@@ -3939,173 +3883,13 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         run_priority: int | None = None,
         map_index_ceiling: int | None = None,
     ) -> ForkSpec:
-        """The map source's finalize fork: N children (the item body,
-        one per list element — fresh jobs, per-item ledger identity) +
-        the join whose consumers are the wiring's downstream nodes (the
-        outbox carries the consumer bindings — the cascade
-        fix), except a nested map's join, which its own fork writes.
-        A body return that is not a list forks ZERO children (the
-        map over nothing — the join fires empty, the collect states it).
-        The typed route's sibling (``_route_fork``) refuses that shape
-        instead: its arm set is a TOTALITY CONTRACT over the source's
-        declared union members, so a non-list return is a shape the
-        declared contract cannot express — there is no honest zero-child
-        fork of a typed dispatch that promises one child per element of a
-        declared sum. The plain map derives its children from whatever the
-        body produced, and "no items" is a well-defined corpus with a
-        well-defined empty join, so ``[]`` is the honest answer there.
-
-        ``run_priority`` is the RUN's per-call override (the wf-priority
-        fix): the children and the join land at the RESOLVED priority —
-        the override > the source node's declaration > the column
-        default (the children share the source's cohort, so the source's
-        resolution is theirs). A map body wired as an ``@app.actor``
-        HANDLE adds ITS declared priority as the CHILDREN'S actor level
-        (never folded into the source node); the
-        join stays the source's resolution."""
-        from taskq.workflows._emit import MapIndexExhaustedError
-        from taskq.workflows._types import MAP_INDEX_CEILING, ConsumerBinding
-
-        ceiling = MAP_INDEX_CEILING if map_index_ceiling is None else map_index_ceiling
-        raw_items = result.get("value") if result is not None else None
-        items: list[object] = (
-            list(raw_items) if isinstance(raw_items, list) else []  # pyright: ignore[reportUnknownArgumentType]  # Why: the Any-contract walk — the envelope's value is the body's own return, jsonb-round-tripped.
-        )
-        # the map children's ledger identity rides map_index — a map over more
-        # than ceiling+1 items would mint an identity past the resolved
-        # five-carrier domain (the whole fork rolled back by the raw bind). The
-        # named refusal, before the tx: the record's identity cannot grow past
-        # the schema's own domain.
-        if len(items) > ceiling + 1:
-            raise MapIndexExhaustedError(
-                f"the map source {row['step_key']!r} returned "
-                f"{len(items)} items — record #{ceiling + 1} is "
-                f"past the map_index identity ceiling "
-                f"({ceiling}); the fork refuses BEFORE the "
-                "finalize tx (split the source's page)"
-            )
-        join_key = f"{row['step_key']}.join"
-        # the map's children share the source's cohort — the source's
-        # resolution is theirs (per-call override > the source node's
-        # declaration > the column default). the map body handle's own LEVEL
-        # (the never-a-silent-drop law, the capacity terms' own passthrough
-        # shape): a map body wired as an ``@app.actor(priority=…)`` handle
-        # carries its declaration as the children's actor level — read here, at
-        # the fork, never folded into the source node (the source's row and the
-        # join are the source's own cohort; the handle's value would
-        # cross-contaminate them).
-        from taskq.workflows.api._app import (
-            WorkflowActor,  # the cycle-break (inner_fn's own pattern)
-        )
-
-        map_body_priority = (
-            node.map_item.priority if isinstance(node.map_item, WorkflowActor) else None
-        )
-        child_priority = _resolve_priority(run_priority, map_body_priority, node.priority)
-        # the JOIN'S LEVEL = the source's resolution (the map body
-        # handle's declaration governs the children only — the join stays
-        # the source's own).
-        source_priority = _resolve_priority(run_priority, node.priority)
-        # the children share the source's cohort — the map body handle's
-        # deadline is the children's actor level (read here, at the fork, never
-        # folded into the source node), then the source node's declaration; the
-        # JOIN stays the source's own resolution.
-        map_body_start_to_close = (
-            node.map_item.start_to_close if isinstance(node.map_item, WorkflowActor) else None
-        )
-        child_start_to_close = _first_declared(map_body_start_to_close, node.start_to_close)
-        source_start_to_close = node.start_to_close
-        bindings = tuple(
-            ConsumerBinding(
-                step_key=downstream,
-                actor=self.compiled.nodes[downstream].actor,
-                queue=self.compiled.nodes[downstream].queue,
-                payload={},
-                # the fork writes the join→consumer edge with it — the
-                # failed-parent propagation reads the policy off the ledger
-                # when the JOIN terminal-fails.
-                failure_policy=self.compiled.nodes[downstream].on_failure,
-                # the downstream node's own resolution rides the binding (the
-                # join row's metadata → the fire's outbox bindings → the
-                # drain's consumer row's column).
-                start_to_close=self.compiled.nodes[downstream].start_to_close,
-                rate_limits=rate_limit_names(
-                    self.compiled.nodes[downstream].rate_limits,
-                    what=f"consumer {downstream!r}'s rate_limits",
-                ),
-                reservations=reservation_names(
-                    self.compiled.nodes[downstream].reservations,
-                    what=f"consumer {downstream!r}'s reservations",
-                ),
-                priority=self.compiled.nodes[downstream].priority,
-                retry=_node_retry_spec(self.compiled.nodes[downstream]),
-            )
-            for downstream in sorted(self.compiled.nodes)
-            if join_key in self.compiled.nodes[downstream].parents
-            # a map on this join: its join is the nested fork's own row
-            and not self.compiled.nodes[downstream].is_fork_spawned_join
-        )
-        return ForkSpec(
-            children=tuple(
-                ChildSpec(
-                    step_key=f"{row['step_key']}.item",
-                    actor=node.actor,
-                    queue=node.map_queue,
-                    payload={ITEM_KEY: encode_data_arg(item)},
-                    map_index=i,
-                    # the map's declared buckets' names on every child row —
-                    # the claim path's read. A keyed ref resolves its concrete
-                    # name per child from the child's own item payload (the
-                    # fan-out is the keyed shape's home — each tenant's items
-                    # stamp their own bucket name).
-                    rate_limits=(
-                        rate_limit_names(node.map_rate_limits, what="map_source's rate_limits")
-                        + keyed_rate_limit_names(
-                            node.map_rate_limits,
-                            (item,),
-                            what=f"map {row['step_key']!r}'s child {i}",
-                        )
-                    ),
-                    # the map's children share the source node's cohort — the
-                    # source row's already-resolved reservation names (its own
-                    # metadata's stamp: the static insert resolved them from
-                    # the run's input and the declared args, keyed refs
-                    # included) ride the children's rows verbatim. never a
-                    # per-item re-derivation: the reservation is the run's own
-                    # cohort, not each item's bucket.
-                    reservations=self._source_row_reservations(
-                        row, what=f"map {row['step_key']!r}"
-                    ),
-                    # the source's resolution (above) rides every child row.
-                    priority=child_priority,
-                    # the source's resolution (above) rides every child row.
-                    start_to_close=child_start_to_close,
-                )
-                for i, item in enumerate(items)
-            ),
-            join=JoinSpec(
-                step_key=join_key,
-                actor=node.actor,
-                queue=node.map_queue,
-                consumers=bindings,
-                # the join row's metadata carries them — a nested fan-out over
-                # this join reads the stamp and the depth-2 children inherit
-                # the run's cap (depth-N, not depth-1).
-                reservations=self._source_row_reservations(row, what=f"map {row['step_key']!r}"),
-                failure_policy=node.map_on_failure,  # type: ignore[arg-type]  # Why: the policy vocabulary is the compile's own — validated by the engine's validators.
-                # the map_source's child_driven= — past the bound the fire
-                # counts its terminal children FROM the edge ledger (the choice
-                # recorded on the joined node), never the counter cache.
-                child_driven=node.map_child_driven,
-            ),
-            max_attempts=node.map_max_attempts,
-            # the join is the source's own cohort — the map body handle's
-            # declaration governs the children only.
-            priority=source_priority,
-            # the JOIN'S deadline = the source's resolution (the wf
-            # start_to_close fix — the map body handle's declaration
-            # governs the children only).
-            start_to_close=source_start_to_close,
+        return build_map_fork(
+            self.compiled,
+            row,
+            node,
+            result,
+            run_priority=run_priority,
+            map_index_ceiling=map_index_ceiling,
         )
 
     def _route_fork(
@@ -4116,261 +3900,13 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         *,
         run_priority: int | None = None,
     ) -> ForkSpec:
-        """the TYPED ROUTE'S FORK (the map fork's arm-dispatch
-        sibling): the source's body returned the elements' LIST; each
-        element's RUNTIME type tag picks its arm and the fork stamps the
-        child's own derived step key (``<source>.item:<type-tag>`` — the
-        row NAMES its arm), the arm's placement (the per-arm
-        actor/queue), and the element's jsonb under the item key (the
-        arm body's declared param type is the decode's target).
-
-        The join's consumers are the wiring's downstream nodes (the outbox
-        carries the consumer bindings — the cascade fix), EXCEPT a nested
-        map's join, which its own fork writes: naming it here would
-        put a binding for the nested join on the outer join's fire, and the
-        drain would mint a second row for one step key. ``_map_fork``'s
-        comprehension carries the same exclusion — change both or neither.
-
-        Fail-closed totality (never silently skip): a body return
-        that is NOT a list, or an element whose type has no arm, raises
-        :class:`RouterNotTotal` before any row is written — the
-        deterministic ladder terminal-fails the source on attempt 1 with
-        ``error_class='RouterNotTotal'`` (the chain face's exact shape;
-        nothing routes, the run fails). A source annotated
-        ``-> list[...]`` returning ``None`` (the forgotten ``return``) or
-        a bare model is an authoring defect, not an empty corpus.
-
-        An EMPTY LIST is the empty-join precedent: the empty list IS the
-        typed sum's honest value, so the fork fires its join with zero
-        children — the join is born ``deps_pending=0``, fires
-        immediately, and ``result() == []`` (the run terminal, SUCCESS
-        truthful — a night with no documents chunked zero documents, and
-        that is correct). The pre-fix ``None``-on-empty wedged the run
-        (the join row never existed, the consumers' reserved deps never
-        released — stuck ``running`` with zero error rows) or
-        terminalized succeeded with the lying ``result() is None``.
-
-        ``run_priority`` is the RUN's per-call override (the wf-priority
-        fix): each ARM's children resolve the law's levels — the
-        override > the ARM's own ``priority=`` (the down-override) > the
-        arm body HANDLE's declaration (the actor level, read per arm
-        and never folded into the source node) > the
-        source node's declaration > the column default; the JOIN (the
-        source's own cohort — the arm overrides never retouch it) lands
-        at the SOURCE's resolution.
-
-        An oversized route is NOT an identity refusal: ``validate_fork``'s
-        join-count bound refuses more than ``SMALLINT_MAX`` children with
-        ``FanInBoundExceededError`` at this call site — the body path, inside
-        the execution ladder's try — so the exceed is the immediate named
-        terminal, never the mid-finalize raise the reclaim re-crashed. The
-        route fork therefore performs no catalog read on the body path."""
-        from taskq.workflows._types import ConsumerBinding
-        from taskq.workflows.chain import type_tag
-
-        if not isinstance(outcome_value, list):
-            # The type and remedy precede the unbounded step key: terminal
-            # messages truncate at 500 chars, and the key must not erase them.
-            raise _EngineRouterNotTotal(
-                f"route source returned {type(outcome_value).__name__!r}; the route "
-                "is a MAP face and requires the declared ``list[...]`` shape "
-                "(``[]`` for an empty corpus). "
-                f"Step {row['step_key']!r} lied about its return; NOTHING routes: "
-                "the run fails loudly (the skip-silent shape is dead)."
-            )
-        items: list[object] = cast(
-            "list[object]", outcome_value
-        )  # Why: the isinstance narrowed the object-typed body return to list[Unknown] — the cast is the declared laundering (the element walk below re-narrows per element; the codec's own seam shape).
-        # The routed arms share the map's fork identity, but a route's binding
-        # limit is jobs.deps_pending's join counter, not the record identity:
-        # validate_fork (called on this body path, below) refuses more than
-        # SMALLINT_MAX children with FanInBoundExceededError. Reading the
-        # identity domain here would put a DB statement inside the BODY failure
-        # boundary, where a transport fault would be mis-recorded as a body
-        # failure.
-        # the JOIN's level — the arm overrides apply to the arm children, never
-        # the join (the join is the source's own cohort, the placement fields'
-        # law).
-        source_priority = _resolve_priority(run_priority, node.priority)
-        # an arm body wired as an ``@app.actor(priority=…)`` handle carries its
-        # declaration as that arm's actor level — read per arm here, at the
-        # fork, never folded into the source node (the other arms and the join
-        # would cross-contaminate).
-        from taskq.workflows.api._app import (
-            WorkflowActor,  # the cycle-break (inner_fn's own pattern)
+        return build_route_fork(
+            self.compiled,
+            row,
+            node,
+            outcome_value,
+            run_priority=run_priority,
         )
-
-        arms_typed = cast(
-            "dict[str, Any]", node.map_arms or {}
-        )  # Why: the compiled NodeDecl is Any-typed here — the cast names the arms' dict shape the walk reads.
-        arm_handle_priorities: dict[str, int | None] = {
-            arm_tag: arm.body.priority if isinstance(arm.body, WorkflowActor) else None
-            for arm_tag, arm in arms_typed.items()
-        }
-        # an arm body wired as an ``@app.actor(start_to_close=…)`` handle
-        # carries its declaration as that arm's actor level, read per arm here,
-        # never folded into the source node.
-        arm_handle_deadlines: dict[str, timedelta | None] = {
-            arm_tag: arm.body.start_to_close if isinstance(arm.body, WorkflowActor) else None
-            for arm_tag, arm in arms_typed.items()
-        }
-        join_key = f"{row['step_key']}.join"
-        bindings = tuple(
-            ConsumerBinding(
-                step_key=downstream,
-                actor=self.compiled.nodes[downstream].actor,
-                queue=self.compiled.nodes[downstream].queue,
-                payload={},
-                # the fork writes the join→consumer edge with it — the
-                # failed-parent propagation reads the policy off the ledger
-                # when the JOIN terminal-fails.
-                failure_policy=self.compiled.nodes[downstream].on_failure,
-                # the downstream node's own resolution rides the binding (the
-                # join row's metadata → the fire's outbox bindings → the
-                # drain's consumer row's column).
-                start_to_close=self.compiled.nodes[downstream].start_to_close,
-                rate_limits=rate_limit_names(
-                    self.compiled.nodes[downstream].rate_limits,
-                    what=f"consumer {downstream!r}'s rate_limits",
-                ),
-                reservations=reservation_names(
-                    self.compiled.nodes[downstream].reservations,
-                    what=f"consumer {downstream!r}'s reservations",
-                ),
-                priority=self.compiled.nodes[downstream].priority,
-                retry=_node_retry_spec(self.compiled.nodes[downstream]),
-            )
-            for downstream in sorted(self.compiled.nodes)
-            if join_key in self.compiled.nodes[downstream].parents
-            # a map on this join: its join is the nested fork's own row
-            and not self.compiled.nodes[downstream].is_fork_spawned_join
-        )
-        children: list[ChildSpec] = []
-        for i, element in enumerate(items):
-            tag = type_tag(type(element))
-            arm = node.map_arms.get(tag) if node.map_arms is not None else None
-            if arm is None:
-                # The dispatch tag and the remedy precede the unbounded step
-                # key: terminal messages truncate at 500 chars, and the key must
-                # not erase them. The tag — the arms' own key vocabulary — names
-                # the class the arms did not match; a bare ``__name__`` is
-                # indistinguishable from a declared member of the same name.
-                raise _EngineRouterNotTotal(
-                    f"element #{i} is {tag!r} — no route arm "
-                    "for it (the route is total over the source's declared "
-                    "union members): this is a defect, not a dead end — the body "
-                    "lied about its union, or the union drifted from the "
-                    "route. NOTHING routes: the run fails loudly (the "
-                    f"skip-silent shape is dead). Step {row['step_key']!r}."
-                )
-            children.append(
-                ChildSpec(
-                    step_key=route_child_key(str(row["step_key"]), tag),
-                    actor=arm.actor or node.actor,
-                    queue=arm.queue or node.map_queue,
-                    payload={ITEM_KEY: encode_data_arg(element)},
-                    map_index=i,
-                    # the arm's own buckets' names on its children's rows — and
-                    # the bare arm (no own rate_limits, no actor override)
-                    # inherits the source's rate_limits (the symmetrization:
-                    # the reservations' own ride-the-cohort law, the same stamp
-                    # the source's rows carry). An arm declaring its own keeps
-                    # its own — never a silent merge. A keyed ref resolves its
-                    # concrete name per child from the child's own element
-                    # payload.
-                    rate_limits=(
-                        (
-                            rate_limit_names(arm.rate_limits, what="route arm's rate_limits")
-                            + keyed_rate_limit_names(
-                                arm.rate_limits, (element,), what=f"route arm {tag!r}'s child {i}"
-                            )
-                        )
-                        or (
-                            ()
-                            if (arm.actor is not None and arm.actor != node.actor)
-                            else rate_limit_names(
-                                tuple(node.rate_limits), what="the source node's rate_limits"
-                            )
-                            + keyed_rate_limit_names(
-                                tuple(node.rate_limits),
-                                (element,),
-                                what=f"route arm {tag!r}'s child {i}",
-                            )
-                        )
-                    ),
-                    # the arm's own static declaration rides its rows; an arm
-                    # declaring none keeps the source row's stamp (the arm
-                    # rides the source's cohort — the already-resolved names
-                    # the source row's metadata carries) and an arm overriding
-                    # the actor stamps none (a different cohort — inheriting
-                    # the source's cap onto it would be the silent lie; the
-                    # wiring refused a capped body whose terms that override
-                    # would drop). The keyed face never re-derives here: the
-                    # run's cohort resolved once onto the source row (the arms'
-                    # keyed declarations are refused at the wiring).
-                    reservations=(
-                        reservation_names(tuple(arm.reservations), what="route arm's reservations")
-                        or (
-                            ()
-                            if (arm.actor is not None and arm.actor != node.actor)
-                            else self._source_row_reservations(
-                                row, what=f"route {row['step_key']!r}"
-                            )
-                        )
-                    ),
-                    # the arm's down-override — the override > the arm's own
-                    # declaration > the arm body handle's declaration (the
-                    # actor level) > the source node's declaration > the column
-                    # default. ``None`` on a level means it declares nothing
-                    # (the arm overrides down from the source, never up).
-                    priority=_resolve_priority(
-                        run_priority,
-                        arm.priority,
-                        arm_handle_priorities.get(tag),
-                        node.priority,
-                    ),
-                    # the arm's own declaration > the arm body handle's
-                    # declaration (the actor level — read per arm at the fork)
-                    # > the source node's declaration. ``None`` on a level
-                    # means it declares nothing (the arm overrides down from
-                    # the source, never up).
-                    start_to_close=_first_declared(
-                        arm.start_to_close,
-                        arm_handle_deadlines.get(tag),
-                        node.start_to_close,
-                    ),
-                )
-            )
-        spec = ForkSpec(
-            children=tuple(children),
-            join=JoinSpec(
-                step_key=join_key,
-                actor=node.actor,
-                queue=node.map_queue,
-                consumers=bindings,
-                # the join row's metadata carries them — a nested fan-out over
-                # this join inherits the run's cap (depth-N, not depth-1).
-                reservations=self._source_row_reservations(row, what=f"route {row['step_key']!r}"),
-                failure_policy=node.map_on_failure,  # type: ignore[arg-type]  # Why: the policy vocabulary is the compile's own — validated by the engine's validators (the map fork's own declaration, the same seam).
-                # F6 — the same face the map fork carries. the route's
-                # child_driven= rides its join.
-                child_driven=node.map_child_driven,
-            ),
-            max_attempts=node.map_max_attempts,
-            # the JOIN'S priority = the source's resolution (the
-            # wf-priority fix — the arm overrides never retouch it).
-            priority=source_priority,
-            # the JOIN'S deadline = the source's resolution (the wf
-            # start_to_close fix — the arm overrides never retouch it).
-            start_to_close=node.start_to_close,
-        )
-        # the fork validates here, at the body path — this call site sits
-        # inside the execution ladder's try, so the fan-in bound's exceed is
-        # the deterministic named refusal (FanInBoundExceededError → the
-        # immediate named terminal), never the mid-finalize raise the reclaim
-        # re-crashed forever.
-        validate_fork(spec)
-        return spec
 
     async def _finalize_skipped(
         self,

@@ -130,8 +130,8 @@ type StepTargetLike = str | tuple[str, int] | StepTarget
 class StepOverride:
     """One overridden step result for :meth:`fork_run`.
 
-    ``target`` names a static step row; ``value`` is the replacement result,
-    validated against the step's declared return type before any write.
+    ``target`` names a declared step or derived fan-out join; ``value`` is the
+    replacement result, validated against the node's declared return type before any write.
     """
 
     target: StepTarget

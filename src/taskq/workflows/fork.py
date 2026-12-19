@@ -29,7 +29,7 @@ from taskq._json import loads as _json_loads
 from taskq.actor_config import UNSET
 from taskq.audit import bound_reason, principal_subject, record_admin_action
 from taskq.backend._protocol import ConnLike, JobId
-from taskq.constants import check_priority_domain
+from taskq.constants import SMALLINT_MAX, check_priority_domain
 from taskq.workflows._admission import (
     DEFAULT_MAX_ACTIVE_RUNS_LOCK_TIMEOUT_MS,
     admit_active_run,
@@ -50,6 +50,7 @@ from taskq.workflows._effects import (
     run_terminal_binding_template,
     run_terminal_effect,
 )
+from taskq.workflows._fork import insert_fork
 from taskq.workflows._machinery import (
     machinery_checkout,
     machinery_region,
@@ -58,14 +59,19 @@ from taskq.workflows._machinery import (
 )
 from taskq.workflows._policy import (
     RetrySpec,
-    declared_retry_kind,
     resolve_reservation_names,
     row_retry_curve,
 )
 from taskq.workflows._sql import BLOCKING_REASON_JOIN
 from taskq.workflows._sql_barrier import WF_CHAIN_BARRIER_KEY
 from taskq.workflows._sql_fork import ForkSql, fork_sql
-from taskq.workflows._types import _jsonb, _row_metadata
+from taskq.workflows._types import MAP_INDEX_CEILING, _jsonb, _row_metadata
+from taskq.workflows.api._fork_specs import (
+    build_map_fork,
+    build_route_fork,
+    node_retry_spec,
+    resolve_priority,
+)
 from taskq.workflows.api._graph import (
     NodeDecl,
     keyed_rate_limit_names,
@@ -78,6 +84,7 @@ from taskq.workflows.api._runner_codec import (
     encode_data_arg,
 )
 from taskq.workflows.api._sql_runner import INPUT_KEY, WF_ARGS_KEY
+from taskq.workflows.definitions import MAX_FAN_IN_PER_JOIN
 from taskq.workflows.ledger import (
     RunClaim,
     insert_flow_run,
@@ -282,6 +289,14 @@ class ForkCut:
     pending_steps: tuple[str, ...]
 
 
+def _empty_override_values() -> Mapping[str, object]:
+    return {}
+
+
+def _empty_child_counts() -> Mapping[str, int]:
+    return {}
+
+
 # ``ForkPlan`` is the public-ish name around the cut and validated overrides.
 @dataclass(frozen=True, slots=True)
 class ForkPlan:
@@ -292,6 +307,8 @@ class ForkPlan:
     input_replaced: bool
     request_hash: str
     requested_from_steps: tuple[str, ...] = ()
+    override_values: Mapping[str, object] = field(default_factory=_empty_override_values)
+    spawned_child_counts: Mapping[str, int] = field(default_factory=_empty_child_counts)
 
     @property
     def overridden_steps(self) -> tuple[str, ...]:
@@ -380,12 +397,13 @@ def _validate_target(
     *,
     chain_step_keys: frozenset[str],
     what: str,
+    allow_dynamic_override: bool,
 ) -> NodeDecl:
-    """Validate one fork target against the static-DAG slice."""
+    """Validate one fork target against the supported topology scope."""
     if target.map_index is not None or target.iteration is not None:
         raise UnsupportedForkTargetError(
             target,
-            "per-item map/iteration targets are not supported by the static fork engine",
+            "per-item map/iteration targets are not supported by the fork engine",
         )
     key = target.step_key
     if key.endswith(_DERIVED_ITEM_MARKER) or f"{_DERIVED_ITEM_MARKER}:" in key:
@@ -410,14 +428,28 @@ def _validate_target(
             "streaming chain_source and chain_barrier nodes are not supported",
         )
     if node.is_fork_spawned_join:
-        raise UnsupportedForkTargetError(
-            target,
-            "derived <source>.join nodes are not supported by this fork slice",
+        source_key = node.parents[0] if node.parents else None
+        source_node = compiled.nodes.get(source_key) if source_key is not None else None
+        valid_derived_join = (
+            source_node is not None
+            and source_node.is_fan_out_source
+            and key == f"{source_key}.join"
         )
-    if node.map_item is not None or node.map_arms is not None:
+        if not allow_dynamic_override:
+            raise UnsupportedForkTargetError(
+                target,
+                "derived <source>.join rows cannot be named in from_steps; override the join directly",
+            )
+        if not valid_derived_join:
+            raise ForkOverrideValidationError(
+                f"{what} target {key!r} is not a derived fan-out join of workflow {compiled.name!r}",
+                step_key=key,
+            )
+        return node
+    if node.is_fan_out_source and not allow_dynamic_override:
         raise UnsupportedForkTargetError(
             target,
-            "map_source and route source overrides are not supported by this fork slice",
+            "map_source and route source nodes cannot be re-run via from_steps; override the source with a new list or restart a downstream step",
         )
     return node
 
@@ -465,6 +497,7 @@ def _normalize_overrides(
             target,
             chain_step_keys=chain_step_keys,
             what="override",
+            allow_dynamic_override=True,
         )
         parsed[target] = value
     return parsed
@@ -491,6 +524,7 @@ def _normalize_from_steps(
             target,
             chain_step_keys=chain_step_keys,
             what="from_steps",
+            allow_dynamic_override=False,
         )
         keys.add(node.key)
     return tuple(sorted(keys))
@@ -516,13 +550,100 @@ def _contains_exit_value(value: object, *, depth: int = 0) -> bool:
     return False
 
 
+def _validate_fan_in_ceiling(
+    key: str,
+    node: NodeDecl,
+    count: int,
+    *,
+    what: str,
+) -> None:
+    if count > SMALLINT_MAX:
+        raise ForkOverrideValidationError(
+            f"{what} for step {key!r} fans in {count} children, above "
+            f"jobs.deps_pending's smallint domain ({SMALLINT_MAX})",
+            step_key=key,
+        )
+    if count > MAX_FAN_IN_PER_JOIN and not node.map_child_driven:
+        raise ForkOverrideValidationError(
+            f"{what} for step {key!r} fans in {count} children, above the "
+            f"declared maximum fan-in per join ({MAX_FAN_IN_PER_JOIN}); declare "
+            "child_driven or partition the source",
+            step_key=key,
+        )
+
+
+def _validate_dynamic_override_counts(key: str, node: NodeDecl, count: int) -> None:
+    if node.map_arms is not None:
+        _validate_fan_in_ceiling(key, node, count, what="route source override")
+        return
+    if node.map_item is not None:
+        if count > MAP_INDEX_CEILING + 1:
+            raise ForkOverrideValidationError(
+                f"map_source override for step {key!r} carries {count} "
+                f"items, past the map_index identity ceiling ({MAP_INDEX_CEILING})",
+                step_key=key,
+            )
+        _validate_fan_in_ceiling(key, node, count, what="map_source override")
+
+
+def _validate_route_override_elements(
+    key: str,
+    node: NodeDecl,
+    validated: list[object],
+) -> None:
+    if node.map_arms is None:
+        return
+    from taskq.workflows.chain import type_tag
+
+    for index, element in enumerate(validated):
+        tag = type_tag(type(element))
+        if tag not in node.map_arms:
+            raise ForkOverrideValidationError(
+                f"route source override for step {key!r} element #{index} "
+                f"has type tag {tag!r} with no declared route arm",
+                step_key=key,
+            )
+
+
+def _validate_dynamic_override_combination(
+    compiled: CompiledWorkflow,
+    overrides: Mapping[StepTarget, object],
+) -> None:
+    override_keys = {target.step_key for target in overrides}
+    for key in sorted(override_keys):
+        node = compiled.nodes[key]
+        if not node.is_fan_out_source:
+            continue
+        join_key = f"{key}.join"
+        if join_key in override_keys:
+            raise ForkOverrideValidationError(
+                f"cannot override both fan-out source {key!r} and its derived join "
+                f"{join_key}: an overridden source materializes its own children and join",
+                step_key=join_key,
+            )
+        join_node = compiled.nodes.get(join_key)
+        nested_join_key = f"{join_key}.join"
+        if (
+            join_node is not None
+            and join_node.is_fan_out_source
+            and nested_join_key in override_keys
+        ):
+            raise ForkOverrideValidationError(
+                f"cannot override fan-out source {key!r} and nested derived join "
+                f"{nested_join_key}: the live intermediate join is itself a fan-out "
+                "source and would spawn that nested join",
+                step_key=nested_join_key,
+            )
+
+
 def _validate_override_values(
     compiled: CompiledWorkflow,
     overrides: Mapping[StepTarget, object],
-) -> dict[str, str]:
+) -> tuple[dict[str, str], dict[str, object]]:
     from taskq.workflows.api._runner_codec import type_adapter_for
 
     results: dict[str, str] = {}
+    values: dict[str, object] = {}
     for target in sorted(overrides, key=lambda item: item.step_key):
         key = target.step_key
         node = compiled.nodes[key]
@@ -533,19 +654,44 @@ def _validate_override_values(
                 "supply the plain result value",
                 step_key=key,
             )
+        dynamic_target = node.is_fan_out_source or node.is_fork_spawned_join
+        if dynamic_target:
+            if not isinstance(value, list):
+                label = (
+                    "route source"
+                    if node.map_arms is not None
+                    else "map_source"
+                    if node.map_item is not None
+                    else "derived join"
+                )
+                raise ForkOverrideValidationError(
+                    f"{label} override for step {key!r} must be a list, got {type(value).__name__}",
+                    step_key=key,
+                )
+            _validate_dynamic_override_counts(key, node, len(cast("list[object]", value)))
         result_type = node.result_type if node.result_type is not None else object
-        validated = value
+        validated: object = cast("object", value)
         if result_type is not object and result_type is not Any:
             try:
-                validated = type_adapter_for(result_type).validate_python(value)
+                validated = cast("object", type_adapter_for(result_type).validate_python(value))
             except (ValidationError, ValueError, TypeError) as exc:
                 raise ForkOverrideValidationError(
                     f"override value for step {key!r} does not satisfy its declared "
                     f"return type {result_type!r}: {exc}",
                     step_key=key,
                 ) from exc
+        validated_object: object = validated
+        if dynamic_target:
+            if not isinstance(validated, list):
+                raise ForkOverrideValidationError(
+                    f"override value for step {key!r} must validate to a list",
+                    step_key=key,
+                )
+            validated_list = cast("list[object]", validated)
+            _validate_route_override_elements(key, node, validated_list)
+            validated_object = validated_list
         try:
-            envelope = {"value": encode_data_arg(validated)}
+            envelope = {"value": encode_data_arg(validated_object)}
             result_json = dumps_jsonb_str(envelope)
         except (TypeError, ValueError) as exc:
             raise ForkOverrideValidationError(
@@ -553,7 +699,8 @@ def _validate_override_values(
                 step_key=key,
             ) from exc
         results[key] = result_json
-    return results
+        values[key] = validated_object
+    return results, values
 
 
 def _children_map(compiled: CompiledWorkflow) -> dict[str, set[str]]:
@@ -623,12 +770,24 @@ def compute_fork_cut(
                 key, "a live fork closure cannot include streaming chain nodes"
             )
         if node.is_fork_spawned_join:
-            raise UnsupportedForkTargetError(
-                key, "a live fork closure cannot include a derived join row"
-            )
+            source_key = node.parents[0] if node.parents else None
+            source_node = nodes.get(source_key) if source_key is not None else None
+            if (
+                source_key is None
+                or source_node is None
+                or not source_node.is_fan_out_source
+                or key != f"{source_key}.join"
+                or source_key not in overridden
+            ):
+                raise UnsupportedForkTargetError(
+                    key,
+                    "a live fork closure cannot include a derived join row without overriding its fan-out source",
+                )
+            continue
         if node.map_item is not None or node.map_arms is not None:
             raise UnsupportedForkTargetError(
-                key, "a live fork closure cannot include a dynamic fan-out source"
+                key,
+                "a live fork closure cannot include a dynamic fan-out source unless it is overridden",
             )
 
     copied = set(nodes) - overridden - pending
@@ -752,6 +911,8 @@ def _preserve_copied_exit_skips(
         input_replaced=plan.input_replaced,
         request_hash=plan.request_hash,
         requested_from_steps=plan.requested_from_steps,
+        override_values=plan.override_values,
+        spawned_child_counts=plan.spawned_child_counts,
     )
 
 
@@ -800,7 +961,14 @@ def fork_plan_sizes(
     rows: Mapping[str, ForkSourceRow],
 ) -> tuple[int, int]:
     """Return ``(materialized row count, seeded result bytes)`` for *plan*."""
-    row_count = 1 + len(plan.overridden_steps) + len(plan.copied_steps) + len(plan.pending_steps)
+    spawned_children = sum(plan.spawned_child_counts.values())
+    row_count = (
+        1
+        + len(plan.overridden_steps)
+        + len(plan.copied_steps)
+        + len(plan.pending_steps)
+        + spawned_children
+    )
     override_bytes = sum(len(value.encode("utf-8")) for value in plan.override_results.values())
     copied_bytes = 0
     for key in plan.copied_steps:
@@ -845,6 +1013,7 @@ def _request_hash(
     *,
     source_run_id: JobId,
     override_results: Mapping[str, str],
+    route_override_type_tags: Mapping[str, Sequence[str]],
     from_steps: Sequence[str],
     input_replaced: bool,
     encoded_input: object,
@@ -862,6 +1031,10 @@ def _request_hash(
         "bypass_cache": bypass_cache,
         "priority": priority,
     }
+    if route_override_type_tags:
+        document["route_override_type_tags"] = {
+            key: list(tags) for key, tags in sorted(route_override_type_tags.items())
+        }
     canonical = dumps_str(document, sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
@@ -895,13 +1068,29 @@ def plan_fork(
     input_replaced = input is not UNSET
     if not normalized_overrides and not normalized_from and not input_replaced:
         raise ValueError("fork_run requires at least one of overrides, from_steps, or input")
-    override_results = _validate_override_values(compiled, normalized_overrides)
+    _validate_dynamic_override_combination(compiled, normalized_overrides)
+    override_results, override_values = _validate_override_values(compiled, normalized_overrides)
     cut = compute_fork_cut(
         compiled,
         overridden_steps=tuple(item.step_key for item in normalized_overrides),
         from_steps=normalized_from,
         input_replaced=input_replaced,
     )
+    spawned_child_counts: dict[str, int] = {}
+    route_override_type_tags: dict[str, list[str]] = {}
+    for target in normalized_overrides:
+        node = compiled.nodes[target.step_key]
+        if node.is_fan_out_source:
+            validated = override_values[target.step_key]
+            spawned_child_counts[target.step_key] = (
+                len(cast("list[object]", validated)) if isinstance(validated, list) else 0
+            )
+            if node.map_arms is not None and isinstance(validated, list):
+                from taskq.workflows.chain import type_tag
+
+                route_override_type_tags[target.step_key] = [
+                    type_tag(type(element)) for element in cast("list[object]", validated)
+                ]
     encoded_input: object = None
     if input_replaced:
         try:
@@ -914,6 +1103,7 @@ def plan_fork(
     digest = _request_hash(
         source_run_id=source_run_id,
         override_results=override_results,
+        route_override_type_tags=route_override_type_tags,
         from_steps=normalized_from,
         input_replaced=input_replaced,
         encoded_input=encoded_input,
@@ -926,6 +1116,8 @@ def plan_fork(
         input_replaced=input_replaced,
         request_hash=digest,
         requested_from_steps=normalized_from,
+        override_values=override_values,
+        spawned_child_counts=spawned_child_counts,
     )
 
 
@@ -982,25 +1174,6 @@ def _root_fingerprint(root: _SourceRoot) -> tuple[object, ...]:
 
 
 # ── row builders ─────────────────────────────────────────────────────────
-
-
-def _resolve_priority(*levels: int | None) -> int:
-    for value in levels:
-        if value is not None:
-            return value
-    return 0
-
-
-def _node_retry_spec(node: NodeDecl) -> RetrySpec | None:
-    resolved = getattr(node, "execution_policy", None)
-    if resolved is not None and resolved.retry is not None:
-        return resolved.retry
-    kind = declared_retry_kind(node.retry_kind or "transient")
-    if node.max_attempts == 3 and kind == "transient":
-        return None
-    from taskq.retry import RetryPolicy
-
-    return RetrySpec(policy=RetryPolicy(max_attempts=node.max_attempts, kind=kind))
 
 
 def _static_payload(node: NodeDecl, new_input: object) -> dict[str, object]:
@@ -1436,14 +1609,25 @@ async def execute_fork(
             return _fork_result(claim, source_run_id, plan)
 
         new_flow_id = claim.flow_id
+        dynamic_source_keys = tuple(
+            key for key in plan.overridden_steps if compiled.nodes[key].is_fan_out_source
+        )
+        dynamic_join_keys = {f"{key}.join" for key in dynamic_source_keys}
         materialized = set(plan.overridden_steps) | set(plan.copied_steps) | set(plan.pending_steps)
-        node_ids = {key: new_uuid() for key in sorted(materialized)}
+        static_materialized = materialized - dynamic_join_keys
+        static_pending_keys = tuple(
+            key for key in plan.pending_steps if key not in dynamic_join_keys
+        )
         pending_set = set(plan.pending_steps)
+        node_ids = {key: new_uuid() for key in sorted(static_materialized)}
 
         # Seeded rows (overridden + copied prefix).
-        seeded_keys = sorted(set(plan.overridden_steps) | set(plan.copied_steps))
+        seeded_keys = sorted(
+            (set(plan.overridden_steps) | set(plan.copied_steps)) - dynamic_join_keys
+        )
+        seeded_metadata: dict[str, dict[str, object]] = {}
         if seeded_keys:
-            seeded_arrays = _seeded_insert_arrays(
+            seeded_arrays, seeded_metadata = _seeded_insert_arrays(
                 compiled=compiled,
                 seeded_keys=seeded_keys,
                 plan=plan,
@@ -1460,11 +1644,13 @@ async def execute_fork(
                 operation="fork seeded nodes insert",
             )
 
-        # Fresh pending rows for the live downstream closure.
-        if plan.pending_steps:
+        # Fresh pending rows for the live downstream closure. A live derived
+        # join's row is materialized by insert_fork below, not by this static
+        # pending insert; its consumer still counts it as a pending parent.
+        if static_pending_keys:
             pending_arrays = _pending_insert_arrays(
                 compiled=compiled,
-                pending_keys=plan.pending_steps,
+                pending_keys=static_pending_keys,
                 pending_set=pending_set,
                 node_ids=node_ids,
                 materialized=materialized,
@@ -1480,16 +1666,17 @@ async def execute_fork(
                 operation="fork pending nodes insert",
             )
 
-        # Edges between every materialized node (copied/overridden parents feed
-        # pending children's argument resolution; pending parents carry the
-        # dependency counter).
+        # Edges between static materialized nodes (copied/overridden parents
+        # feed pending children's argument resolution; pending parents carry
+        # the dependency counter). A live derived join's edges are written by
+        # insert_fork below.
         child_ids: list[Any] = []
         parent_ids: list[Any] = []
         policies: list[str] = []
-        for key in sorted(materialized):
+        for key in sorted(static_materialized):
             node = compiled.nodes[key]
             for parent in dict.fromkeys(node.parents):
-                if parent in materialized:
+                if parent in static_materialized:
                     child_ids.append(node_ids[key])
                     parent_ids.append(node_ids[parent])
                     policies.append(node.on_failure)
@@ -1503,6 +1690,51 @@ async def execute_fork(
                     policies,
                 ),
                 operation="fork edges insert",
+            )
+
+        # Overridden fan-out sources spawn their children and join inside this
+        # same transaction. Empty lists still materialize the join row and fire
+        # it born-zero; override direct joins were already seeded above.
+        for key in sorted(dynamic_source_keys):
+            node = compiled.nodes[key]
+            override_value = plan.override_values[key]
+            source_row: dict[str, Any] = {
+                "id": node_ids[key],
+                "step_key": key,
+                "metadata": seeded_metadata[key],
+            }
+            if node.map_item is not None:
+                dynamic_fork = build_map_fork(
+                    compiled,
+                    source_row,
+                    node,
+                    {"value": override_value},
+                    run_priority=priority,
+                )
+            else:
+                dynamic_fork = build_route_fork(
+                    compiled,
+                    source_row,
+                    node,
+                    override_value,
+                    run_priority=priority,
+                )
+            await machinery_statement(
+                insert_fork(
+                    conn,
+                    effective_wsql,
+                    flow_id=new_flow_id,
+                    parent_id=JobId(node_ids[key]),
+                    parent_step_key=key,
+                    fork=dynamic_fork,
+                    bypass_cache=bypass_cache,
+                    join_source_job_id=(
+                        source_join.job_id
+                        if (source_join := rows.get(f"{key}.join")) is not None
+                        else None
+                    ),
+                ),
+                operation="fork dynamic fan-out insert",
             )
         await machinery_statement(
             conn.execute(sql.root_start, new_flow_id),
@@ -1597,7 +1829,8 @@ def _seeded_insert_arrays(
     effective_input: object,
     priority: int | None,
     required_schema: int | None,
-) -> tuple[object, ...]:
+) -> tuple[tuple[object, ...], dict[str, dict[str, object]]]:
+    seeded_metadata: dict[str, dict[str, object]] = {}
     ids: list[Any] = []
     actors: list[str] = []
     queues: list[str] = []
@@ -1622,7 +1855,7 @@ def _seeded_insert_arrays(
 
     for key in seeded_keys:
         node = compiled.nodes[key]
-        retry_spec = _node_retry_spec(node)
+        retry_spec = node_retry_spec(node)
         curve = row_retry_curve(retry_spec.policy if retry_spec is not None else None)
         source_row = rows.get(key)
         if key in plan.override_results:
@@ -1666,6 +1899,7 @@ def _seeded_insert_arrays(
             retry_spec=retry_spec,
             result_json=result_json,
         )
+        seeded_metadata[key] = metadata
         ids.append(node_ids[key])
         actors.append(node.actor)
         queues.append(node.queue)
@@ -1676,7 +1910,7 @@ def _seeded_insert_arrays(
         metadatas.append(_jsonb(metadata))
         scopes.append(step_idempotency_scope(new_flow_id))
         idem_keys.append(step_idempotency_key(key))
-        priorities.append(_resolve_priority(priority, node.priority))
+        priorities.append(resolve_priority(priority, node.priority))
         deadlines.append(node.start_to_close)
         fairness.append(str(new_flow_id))
         required_schemas.append(required_schema)
@@ -1687,7 +1921,7 @@ def _seeded_insert_arrays(
         results.append(result_json)
         result_sizes.append(result_size)
         parent_ids.append(node_ids[node.parents[0]] if node.is_fork_spawned_join else None)
-    return (
+    arrays = (
         ids,
         actors,
         queues,
@@ -1710,6 +1944,7 @@ def _seeded_insert_arrays(
         result_sizes,
         parent_ids,
     )
+    return arrays, seeded_metadata
 
 
 def _pending_insert_arrays(
@@ -1748,7 +1983,7 @@ def _pending_insert_arrays(
 
     for key in pending_keys:
         node = compiled.nodes[key]
-        retry_spec = _node_retry_spec(node)
+        retry_spec = node_retry_spec(node)
         curve = row_retry_curve(retry_spec.policy if retry_spec is not None else None)
         materialized_parents = [
             parent for parent in dict.fromkeys(node.parents) if parent in materialized
@@ -1775,7 +2010,7 @@ def _pending_insert_arrays(
         metadatas.append(_jsonb(metadata))
         scopes.append(step_idempotency_scope(new_flow_id))
         idem_keys.append(step_idempotency_key(key))
-        priorities.append(_resolve_priority(priority, node.priority))
+        priorities.append(resolve_priority(priority, node.priority))
         deadlines.append(node.start_to_close)
         fairness.append(str(new_flow_id))
         required_schemas.append(required_schema)

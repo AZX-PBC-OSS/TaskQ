@@ -198,13 +198,13 @@ The call accepts at least one of `overrides`, `from_steps`, or a replaced
 
 | Argument | Contract |
 |---|---|
-| `overrides` | Mapping from `StepTargetLike` (`str`, `(step_key, map_index)`, or `StepTarget`) or a sequence of `StepOverride(target, value)`. Values are validated before any write against the step's compile-time `NodeDecl.result_type`; `Exit(...)` sentinels are refused. |
-| `from_steps` | Collection of static targets to re-run along with their transitive downstream closure. |
-| `input` | Replacement run input. `UNSET` (the default, imported from `taskq.actor_config`) inherits the source input; any other value, including `None`, replaces it and re-runs parentless and `ctx.input`-reading nodes. |
+| `overrides` | Mapping from `StepTargetLike` (`str`, `(step_key, map_index)`, or `StepTarget`) or a sequence of `StepOverride(target, value)`. Values are validated before any write against the node's compile-time `NodeDecl.result_type`; `Exit(...)` sentinels are refused. `map_source` and `route()` sources take a replacement item list, and a derived `<source>.join` takes a replacement result list. |
+| `from_steps` | Collection of static targets to re-run along with their transitive downstream closure. Fan-out sources and derived `<source>.join` rows are refused here; override them directly instead. |
+| `input` | Replacement run input. `UNSET` (the default, imported from `taskq.actor_config`) inherits the source input; any other value, including `None`, replaces it and re-runs parentless and `ctx.input`-reading nodes. If this taints a fan-out source, that source must also receive a replacement item-list override; otherwise the fork is refused. |
 | `key` / `run_key` | Run-key aliases. Supplying disagreeing values raises `ValueError`. Reusing a run key with the same canonical request hash returns the existing fork; a different request raises `ForkRequestConflictError`. |
 | `priority` | Per-call priority override for every row the fork materializes. |
 | `max_active_runs` | Per-call cap that may only tighten the workflow's declared active-run cap. |
-| `bypass_cache` | Defaults to `True`. Fresh downstream rows carry `metadata.wf_bypass_cache = true` and skip warm `wf_step_cache` entries; `False` allows cache hits. |
+| `bypass_cache` | Defaults to `True`. Fresh downstream rows and spawned map/route children carry `metadata.wf_bypass_cache = true` and skip warm `wf_step_cache` entries; `False` allows cache hits. |
 | `principal` / `reason` | Optional operator attribution. A supplied principal writes one `admin_audit` row with action `workflow.fork`. |
 
 Node partition and row invariants:
@@ -219,7 +219,11 @@ Node partition and row invariants:
 - The tainted downstream closure is written as fresh `pending` rows with
   `deps_pending` equal to the number of pending parents, ready for ordinary
   `FlowRunner` workers. Edges from copied or overridden parents remain in the
-  new run so argument resolution reads the seeded results.
+  new run so argument resolution reads the seeded results. A `map_source` or
+  `route()` override spawns its item children and derived join inside the same
+  fork transaction; an empty list materializes a born-zero join that fires
+  immediately. A direct `<source>.join` override is seeded as a static row and
+  its consumer edges are written immediately without spawning item children.
 - The source root is locked `FOR SHARE`, its terminal status and pre-validated
   fingerprint are re-checked inside the single write transaction, and no
   source row is modified.
@@ -238,22 +242,29 @@ Typed errors exported from `taskq.workflows`:
 | `ForkWorkflowMismatchError` | The source run belongs to another workflow, or its workflow cannot be resolved through `workflow_app`. |
 | `ForkOverrideValidationError` | An override target or value failed validation, including `Exit(...)` values and invalid payloads. |
 | `ForkSourceStateError` | Required copied prerequisites are missing, non-succeeded, or result-expired; `issues` lists every `(step_key, status)`. |
-| `UnsupportedForkTargetError` | The target or live closure uses a topology outside the current static fork scope. |
+| `UnsupportedForkTargetError` | The target or live closure uses a topology outside the supported fork scope. |
 | `ForkPlanTooLargeError` | The materialized row count or aggregate seeded result bytes exceed the configured plan budget. |
 | `ForkRequestConflictError` | A run key was already used for a fork with a different canonical request hash. |
 
 Current topology scope: static DAG nodes, `gather` joins, parallel static
 joins, `skip=` predicates, whole-node `loop` overrides (validated against the
-`Done` payload type), `Exit` recovery (descendants of an overridden or re-run
-exit-producing step become clean pending rows without skip envelopes), and
-`input=` replacement. Per-item `map_index` and `iteration` targets, derived
-`<source>.item` and `<source>.item:<tag>` keys, `map_source` and `route()`
-source overrides, direct `<source>.join` overrides, streaming `Chain` steps,
-`chain_source`, and `chain_barrier` nodes are refused with
-`UnsupportedForkTargetError`; copying a truncated `<source>.join` result also
-fails closed with that error. For a non-truncated copied map join,
-`read_map_aggregate` reads the seeded full result when the fork has no item
-rows.
+`Done` payload type), `map_source` source overrides and typed `route()` source
+overrides (including empty-list born-zero joins and arm-typed children),
+direct `<source>.join` overrides, `Exit` recovery (descendants of an overridden
+or re-run exit-producing step become clean pending rows without skip
+envelopes), and `input=` replacement. Route override elements are validated
+against the declared arms, and fan-in and map-index ceilings are checked
+before the write transaction. Overriding a fan-out source together with its
+own derived join is refused with `ForkOverrideValidationError`. The same
+applies to a nested derived join whose live intermediate join is itself a
+fan-out source, because that intermediate would spawn the nested join.
+Per-item `map_index` and `iteration` targets,
+derived `<source>.item` and `<source>.item:<tag>` keys, streaming `Chain`
+steps, `chain_source`, and `chain_barrier` nodes, and `<source>.join` targets
+in `from_steps` are refused with `UnsupportedForkTargetError`; copying a
+truncated `<source>.join` result also fails closed with that error. For a
+non-truncated copied map join, `read_map_aggregate` reads the seeded full
+result when the fork has no item rows.
 
 ### Choosing a step target
 
