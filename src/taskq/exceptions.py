@@ -27,6 +27,7 @@ __all__ = [
     "ActorNotFoundError",
     "ActorQueueAssignmentDriftError",
     "ActorQueueCoverageError",
+    "ActorQueueResolutionUnavailableError",
     "BackpressureError",
     "BatchAbortedError",
     "BatchIdExistsError",
@@ -1861,6 +1862,25 @@ class BatchIdExistsError(TaskQError):
                 f"batch_id {batch_id} already exists; use a different batch_id "
                 f"or omit it to auto-generate one"
             )
+
+
+class ActorQueueResolutionUnavailableError(TaskQError):
+    """Strict stored-queue resolution could not confirm an actor's queue.
+
+    Raised by :meth:`~taskq.client.JobsClient.resolve_actor_queue` and
+    :meth:`~taskq.client.TaskQ.resolve_actor_queue` when the latest
+    ``actor_config`` queue snapshot refresh failed, no successful snapshot
+    exists, or the backend provides neither ``get_actor_snapshots`` nor
+    ``get_actor_queues``. Callers must not fall back to the actor's declared
+    queue on this error: during a database outage a stale snapshot could route
+    work to a queue the actor was moved off. The refresh failure, when one
+    occurred, rides ``__cause__``.
+    """
+
+    def __init__(self, *, actor: str, reason: str) -> None:
+        self.actor = actor
+        self.reason = reason
+        super().__init__(f"cannot resolve stored queue for actor {actor!r}: {reason}")
 
 
 class UnknownQueueError(TaskQError):

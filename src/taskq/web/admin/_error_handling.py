@@ -27,6 +27,7 @@ from jinja2 import Environment
 from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from taskq.web._pg_errors import PG_UNAVAILABLE_EXCEPTIONS
 from taskq.web._readiness import AdminPoolUnavailableError
 from taskq.web._routing import HeadForGetRoute
 from taskq.web.admin._auth_redirect import (
@@ -177,21 +178,10 @@ def apply_dynamic_cache_control(response: Response) -> None:
     response.headers["Cache-Control"] = "no-cache"
 
 
-# The Postgres-unavailable family: connection, capacity (TooManyConnectionsError),
-# and timeout/cancellation (QueryCanceledError, TimeoutError) exception classes
-# that map to 503 on admin routes (split below between postgres_unavailable and
-# postgres_timeout) and degrade SSE streams cleanly. Ordinary SQL errors (such as
-# missing tables or syntax errors) are not here and remain 500.
-PG_UNAVAILABLE_FAMILY: tuple[type[BaseException], ...] = (
-    asyncpg.exceptions.PostgresConnectionError,
-    asyncpg.exceptions.CannotConnectNowError,
-    asyncpg.exceptions.TooManyConnectionsError,
-    asyncpg.exceptions.QueryCanceledError,
-    asyncpg.exceptions.InterfaceError,
-    ConnectionError,
-    OSError,
-    TimeoutError,
-)
+# Re-exported alias for the canonical PostgreSQL outage tuple shared with
+# the progress and enqueue routers. Ordinary SQL errors (such as missing tables
+# or syntax errors) are excluded and remain 500.
+PG_UNAVAILABLE_FAMILY: tuple[type[BaseException], ...] = PG_UNAVAILABLE_EXCEPTIONS
 
 _PG_TIMEOUT_FAMILY: tuple[type[BaseException], ...] = (
     asyncpg.exceptions.QueryCanceledError,

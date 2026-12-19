@@ -40,6 +40,7 @@ from taskq.client._capacity import ActorCapacityCache
 from taskq.client._enqueuer import SubJobEnqueuer
 from taskq.client._jobs import JobsClient
 from taskq.exceptions import (
+    ActorQueueResolutionUnavailableError,
     BatchMaxPendingExceededError,
     MaxPendingExceededError,
     PartialBatchError,
@@ -71,6 +72,13 @@ def _uncapped(name: str) -> ActorRef[_Payload, None]:
 
 def _literal_capped(name: str, max_pending: int) -> ActorRef[_Payload, None]:
     @actor(name=name, max_pending=max_pending)
+    async def _a(payload: _Payload) -> None: ...
+
+    return _a
+
+
+def _queued(name: str, queue: str) -> ActorRef[_Payload, None]:
+    @actor(name=name, queue=queue)
     async def _a(payload: _Payload) -> None: ...
 
     return _a
@@ -678,6 +686,196 @@ async def test_refresh_failure_is_retried_no_more_often_than_ttl() -> None:
     for i in range(5):
         await client.enqueue(ref, _Payload(value=i))
     assert calls == 1
+
+
+# ── Strict stored-queue resolution ─────────────────────────────────────
+
+
+async def test_resolve_actor_queue_returns_stored_and_declared_fallback() -> None:
+    """A stored row wins; an actor with no stored row falls back to its
+    declared queue only because the latest queue snapshot succeeded."""
+    backend = _make_backend()
+    backend.register_actor_config(actor="resolve_stored", queue="email")
+    client = JobsClient(backend)
+
+    stored_ref = _queued("resolve_stored", "declared")
+    assert await client.resolve_actor_queue(stored_ref) == "email"
+
+    missing_ref = _queued("resolve_missing", "declared-missing")
+    assert await client.resolve_actor_queue(missing_ref) == "declared-missing"
+
+
+async def test_taskq_facade_resolves_actor_queue_through_its_client() -> None:
+    """``TaskQ.resolve_actor_queue`` delegates to the open client's resolver."""
+    from taskq.client._taskq import TaskQ
+
+    backend = _make_backend()
+    backend.register_actor_config(actor="resolve_facade", queue="stored_via_facade")
+    tq = TaskQ.__new__(TaskQ)  # Why: facade-only wiring; no pool is opened or used.
+    tq._client = JobsClient(backend)  # pyright: ignore[reportPrivateUsage]  # Why: inject the real JobsClient so the genuine facade path runs.
+
+    assert await tq.resolve_actor_queue(_queued("resolve_facade", "declared")) == (
+        "stored_via_facade"
+    )
+
+
+async def test_resolve_actor_queue_follows_move_queue_within_ttl() -> None:
+    """The stored assignment is bounded by the cache TTL and converges after
+    an explicit invalidation; a zero TTL refreshes on every resolve."""
+    backend = _make_backend()
+    backend.register_actor_config(actor="resolve_move", queue="old_queue")
+    ref = _queued("resolve_move", "declared")
+    client = JobsClient(backend)
+
+    assert await client.resolve_actor_queue(ref) == "old_queue"
+    backend.register_actor_config(actor="resolve_move", queue="new_queue")
+    assert await client.resolve_actor_queue(ref) == "old_queue"
+    client.invalidate_actor_capacity_cache()
+    assert await client.resolve_actor_queue(ref) == "new_queue"
+
+    backend.register_actor_config(actor="resolve_move", queue="third_queue")
+    zero_ttl_client = JobsClient(backend, capacity_cache_ttl=0.0)
+    assert await zero_ttl_client.resolve_actor_queue(ref) == "third_queue"
+
+
+async def test_resolve_actor_queue_legacy_fallback_uses_get_actor_queues() -> None:
+    """When the folded snapshot read is absent, the optional legacy queue
+    read answers strict resolution inside the same single-flight refresh."""
+
+    class _LegacyBackend:
+        def __init__(self) -> None:
+            self.max_reads = 0
+            self.queue_reads = 0
+
+        async def get_actor_max_pending(self) -> dict[str, int | None]:
+            self.max_reads += 1
+            return {}
+
+        async def get_actor_queues(self) -> dict[str, str]:
+            self.queue_reads += 1
+            return {"legacy_resolve": "events"}
+
+    backend = _LegacyBackend()
+    client = JobsClient(cast("Backend", backend))
+
+    assert await client.resolve_actor_queue(_queued("legacy_resolve", "declared")) == "events"
+    assert await client.resolve_actor_queue(_queued("legacy_missing", "declared")) == "declared"
+    assert (backend.max_reads, backend.queue_reads) == (1, 1)
+
+
+async def test_resolve_actor_queue_legacy_queue_read_survives_capacity_failure() -> None:
+    """Queue resolution depends only on the queue capability: an absent or
+    failing legacy capacity read must not hide a healthy get_actor_queues."""
+
+    class _QueueOnlyBackend:
+        async def get_actor_queues(self) -> dict[str, str]:
+            return {"queue_only_actor": "events"}
+
+    client = JobsClient(cast("Backend", _QueueOnlyBackend()))
+
+    assert await client.resolve_actor_queue(_queued("queue_only_actor", "declared")) == "events"
+    assert await client.resolve_actor_queue(_queued("missing_actor", "declared")) == "declared"
+
+
+async def test_resolve_actor_queue_legacy_stale_failure_raises_with_cause() -> None:
+    """A failed latest legacy queue read fails closed even after a good read."""
+    failure = OSError("database unavailable")
+
+    class _LegacyBackend:
+        def __init__(self) -> None:
+            self.queue_reads = 0
+
+        async def get_actor_max_pending(self) -> dict[str, int | None]:
+            return {}
+
+        async def get_actor_queues(self) -> dict[str, str]:
+            self.queue_reads += 1
+            if self.queue_reads > 1:
+                raise failure
+            return {"legacy_stale": "events"}
+
+    client = JobsClient(cast("Backend", _LegacyBackend()), capacity_cache_ttl=0.0)
+    ref = _queued("legacy_stale", "declared")
+    assert await client.resolve_actor_queue(ref) == "events"
+
+    with pytest.raises(ActorQueueResolutionUnavailableError) as exc_info:
+        await client.resolve_actor_queue(ref)
+    assert exc_info.value.__cause__ is failure
+
+
+async def test_resolve_actor_queue_cold_refresh_failure_raises_with_cause() -> None:
+    """A cold queue refresh failure fails closed and preserves the cause."""
+    failure = OSError("database unavailable")
+
+    class _Unreadable(InMemoryBackend):
+        async def get_actor_snapshots(self) -> dict[str, ActorSnapshot]:
+            raise failure
+
+    client = JobsClient(_Unreadable(clock=FakeClock(_START)))
+
+    with pytest.raises(ActorQueueResolutionUnavailableError, match="resolve_down") as exc_info:
+        await client.resolve_actor_queue(_queued("resolve_down", "declared"))
+    assert exc_info.value.__cause__ is failure
+
+
+async def test_resolve_actor_queue_stale_failed_refresh_raises_while_enqueue_fails_open() -> None:
+    """After a successful snapshot, a failed latest refresh raises the strict
+    error even though capacity resolution keeps its fail-open contract."""
+    backend = _make_backend()
+    backend.register_actor_config(actor="resolve_stale", queue="email")
+    client = JobsClient(backend, capacity_cache_ttl=0.0)
+    ref = _queued("resolve_stale", "declared")
+
+    assert await client.resolve_actor_queue(ref) == "email"
+    failure = OSError("database unavailable")
+
+    async def fails() -> dict[str, ActorSnapshot]:
+        raise failure
+
+    object.__setattr__(backend, "get_actor_snapshots", fails)
+
+    with pytest.raises(ActorQueueResolutionUnavailableError) as exc_info:
+        await client.resolve_actor_queue(ref)
+    assert exc_info.value.__cause__ is failure
+
+    handle = await client.enqueue(ref, _Payload(value=1))
+    assert handle.row.actor == ref.name
+
+
+async def test_resolve_actor_queue_capability_less_backend_raises() -> None:
+    """A backend exposing neither get_actor_snapshots nor get_actor_queues
+    cannot confirm a queue, so strict resolution fails closed."""
+
+    class _CapabilityLessBackend:
+        async def get_actor_max_pending(self) -> dict[str, int | None]:
+            return {}
+
+    client = JobsClient(cast("Backend", _CapabilityLessBackend()))
+
+    with pytest.raises(
+        ActorQueueResolutionUnavailableError, match="capability_less_actor"
+    ) as exc_info:
+        await client.resolve_actor_queue(_queued("capability_less_actor", "declared"))
+    assert exc_info.value.__cause__ is None
+
+
+async def test_resolve_actor_queue_is_independent_of_actor_defaults_mode() -> None:
+    """``TASKQ_ACTOR_DEFAULTS=stored`` governs priority and tags only; queue
+    resolution reads the same stored assignment as literal mode."""
+    from tests._actor_defaults import stored_defaults_client
+
+    backend = _make_backend()
+    backend.register_actor_config(
+        actor="resolve_stored_mode",
+        queue="stored_queue",
+        default_priority=5,
+        actor_tags=("ci",),
+    )
+    client = stored_defaults_client(backend, FakeClock(_START))
+
+    assert await client.resolve_actor_queue(_queued("resolve_stored_mode", "declared")) == (
+        "stored_queue"
+    )
 
 
 # ── Batch path ──────────────────────────────────────────────────────────

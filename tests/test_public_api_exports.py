@@ -33,6 +33,7 @@ _NEW_EXPORTS = [
     "ActorFirePolicyLike",
     "ActorQueueAssignmentDriftError",
     "ActorQueueCoverageError",
+    "ActorQueueResolutionUnavailableError",
     "Backend",
     "Clock",
     "CronDefinitionOwner",
@@ -662,6 +663,7 @@ _TASKQ_CLIENT_SURFACE = frozenset(
         "redis_configured",
         "redrive_dead_letter",
         "redrive_dead_letters",
+        "resolve_actor_queue",
         "update_schedule",
     }
 )
@@ -869,6 +871,25 @@ def test_testing_template_export_is_declared_and_resolvable(name: str) -> None:
         assert isinstance(symbol, str) and symbol, "the prefix must be a non-empty string"
     else:
         assert callable(symbol)
+
+
+def test_actor_queue_resolution_unavailable_error_is_public_and_taskq_error() -> None:
+    """``ActorQueueResolutionUnavailableError`` is the public fail-closed
+    signal for strict stored-queue resolution, exported from both
+    ``taskq.exceptions`` and the top-level package as the same class."""
+    import taskq.exceptions as exc_mod
+
+    assert "ActorQueueResolutionUnavailableError" in exc_mod.__all__
+    assert "ActorQueueResolutionUnavailableError" in taskq.__all__
+    assert (
+        taskq.ActorQueueResolutionUnavailableError is exc_mod.ActorQueueResolutionUnavailableError
+    )
+    assert issubclass(taskq.ActorQueueResolutionUnavailableError, taskq.TaskQError)
+    error = taskq.ActorQueueResolutionUnavailableError(
+        actor="billing_actor", reason="queue snapshot unavailable"
+    )
+    assert error.actor == "billing_actor"
+    assert "billing_actor" in str(error)
 
 
 def test_client_not_open_error_is_public_in_exceptions_module() -> None:

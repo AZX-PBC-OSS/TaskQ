@@ -625,7 +625,9 @@ class _PostgresMutationOps:
     async def get(self, pool: CheckoutPool, job_id: JobId) -> JobRow | None:
         return await _get(pool, self._resolve_sql(), job_id)
 
-    async def enqueue(self, pool: CheckoutPool, args: EnqueueArgs) -> JobRow:
+    async def enqueue(
+        self, pool: CheckoutPool, args: EnqueueArgs, *, acquire_timeout: float | None = None
+    ) -> JobRow:
         max_pending_ms, unique_for_ms, idempotency_ms = self._enqueue_lock_budgets()
         return await _enqueue(
             pool,
@@ -636,6 +638,7 @@ class _PostgresMutationOps:
             max_pending_lock_timeout_ms=max_pending_ms,
             unique_for_lock_timeout_ms=unique_for_ms,
             idempotency_lock_timeout_ms=idempotency_ms,
+            acquire_timeout=acquire_timeout,
         )
 
     async def write_cancel_request(
@@ -861,8 +864,8 @@ class PostgresMutationView:
     async def get(self, job_id: JobId) -> JobRow | None:
         return await self._ops.get(self._pool(), job_id)
 
-    async def enqueue(self, args: EnqueueArgs) -> JobRow:
-        return await self._ops.enqueue(self._pool(), args)
+    async def enqueue(self, args: EnqueueArgs, *, acquire_timeout: float | None = None) -> JobRow:
+        return await self._ops.enqueue(self._pool(), args, acquire_timeout=acquire_timeout)
 
     async def write_cancel_request(
         self,
@@ -1289,8 +1292,10 @@ class PostgresBackend:
             idempotency_lock_timeout_ms=idempotency_ms,
         )
 
-    async def enqueue(self, args: EnqueueArgs) -> JobRow:
-        return await self._mutation_ops.enqueue(self._worker_pool, args)
+    async def enqueue(self, args: EnqueueArgs, *, acquire_timeout: float | None = None) -> JobRow:
+        return await self._mutation_ops.enqueue(
+            self._worker_pool, args, acquire_timeout=acquire_timeout
+        )
 
     async def enqueue_batch(
         self,

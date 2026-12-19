@@ -115,8 +115,13 @@ class TaskQClient(Protocol):
         metadata: dict[str, object] | None = None,
         tags: builtins.list[str] | None = None,
         connection: ConnLike | None = None,
+        acquire_timeout: float | None = None,
     ) -> JobHandle[R]:
         """Enqueue one job and return a typed handle for its result."""
+        ...
+
+    async def resolve_actor_queue(self, ref: ActorRef[Any, Any]) -> str:
+        """Resolve *ref*'s stored queue strictly, failing closed when unavailable."""
         ...
 
     async def enqueue_batch[R: BaseModel | None](

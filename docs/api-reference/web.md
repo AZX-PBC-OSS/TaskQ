@@ -1,11 +1,32 @@
 # Web
 
-The admin UI router, the progress streaming router, and the health router.
+The admin UI router, the enqueue router, the progress streaming router, and
+the health router.
 
 `taskq.web` is an empty module with a docstring, so it renders no members. The
 directives below target the concrete submodules. The [Admin UI
-guide](../guides/admin-ui.md) and the [Progress and streaming
-guide](../guides/progress.md) are the task-oriented walkthroughs.
+guide](../guides/admin-ui.md), the [Progress and streaming
+guide](../guides/progress.md), and the [language-neutral enqueue
+guide](../guides/enqueue-contract.md) are the task-oriented walkthroughs.
+
+## Enqueue router
+
+::: taskq.web.enqueue
+    options:
+      members:
+        - create_router
+        - EnqueueRequest
+        - EnqueueResponse
+        - EnqueueErrorResponse
+        - EnqueueValidationError
+        - ActorSchemaResponse
+
+The [language-neutral enqueue guide](../guides/enqueue-contract.md) is the
+producer-facing walkthrough: mounting conventions, bearer auth, the request
+and response fields, the router status and error matrix (including `http_error`
+when a host `auth_dependency` raises a non-401 `HTTPException`), actor schema
+codegen, and the packaged raw SQL contract with its zero-row disambiguation
+algorithm.
 
 ## Progress SSE router
 

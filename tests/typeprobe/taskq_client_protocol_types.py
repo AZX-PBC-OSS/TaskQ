@@ -341,6 +341,17 @@ async def dead_letter_and_operational_reads_preserve_their_types(
     return entry, page, outcome, redriven, discarded, queues, workers, dead_letters
 
 
+async def queue_resolution_and_acquire_timeout_preserve_their_types(
+    client: TaskQClient,
+) -> None:
+    """The optional checkout bound preserves the handle type and strict queue
+    resolution returns the stored queue name as ``str``."""
+    handle = await client.enqueue(produce, Payload(), acquire_timeout=1.5)
+    assert_type(handle, JobHandle[Result])
+    queue = await client.resolve_actor_queue(produce)
+    assert_type(queue, str)
+
+
 async def redis_readiness_operations_preserve_their_types(client: TaskQClient) -> tuple[bool, bool]:
     """Green face: Redis readiness keeps its boolean contract."""
     configured = client.redis_configured
@@ -390,6 +401,7 @@ class SurfaceWithoutScheduleRecovery:
     list_workers: Any = None
     dead_letter_summary: Any = None
     ping_redis: Any = None
+    resolve_actor_queue: Any = None
 
 
 class CompleteSurface(SurfaceWithoutScheduleRecovery):

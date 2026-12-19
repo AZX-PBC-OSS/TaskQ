@@ -49,6 +49,7 @@ pytestmark = [pytest.mark.fastapi]
 _KNOWN_FACTORIES: dict[str, str] = {
     "taskq.web.progress.create_router": "tests/web_progress/test_auth_gate.py",
     "taskq.web.admin._factory.create_router": "tests/web_admin/test_factory.py",
+    "taskq.web.enqueue.create_router": "tests/test_web_enqueue.py",
 }
 
 #: Stub arguments for required factory parameters, by parameter name. A
@@ -64,6 +65,8 @@ class _StubPool:
 
 _STUB_ARGS["pg_pool"] = _StubPool()
 _STUB_ARGS["redis_client"] = None
+_STUB_ARGS["client"] = object()
+_STUB_ARGS["actors"] = ()
 
 
 def _discover_router_factories() -> tuple[dict[str, Callable[..., Any]], list[str]]:
@@ -130,6 +133,7 @@ def test_every_router_factory_fails_closed_without_auth_outside_dev(
     naming auth when called with auth_dependency=None under a non-dev
     environment - the gate itself, not the registration."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "production")
+    monkeypatch.delenv("TASKQ_ENQUEUE_TOKEN", raising=False)
     discovered, _ = _discover_router_factories()
     for qualname in _KNOWN_FACTORIES:
         factory = discovered[qualname]

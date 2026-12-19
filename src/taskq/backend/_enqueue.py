@@ -56,6 +56,7 @@ from taskq.connections import (
 )
 from taskq.constants import (
     require_schema,
+    validate_acquire_timeout,
     wake_channel,
 )
 from taskq.exceptions import (
@@ -1546,7 +1547,10 @@ async def _enqueue(
     max_pending_lock_timeout_ms: float = DEFAULT_MAX_PENDING_LOCK_TIMEOUT_MS,
     unique_for_lock_timeout_ms: float = DEFAULT_UNIQUE_FOR_LOCK_TIMEOUT_MS,
     idempotency_lock_timeout_ms: float = DEFAULT_IDEMPOTENCY_LOCK_TIMEOUT_MS,
+    acquire_timeout: float | None = None,
 ) -> JobRow:
+    if acquire_timeout is not None:
+        validate_acquire_timeout(acquire_timeout)
     # No transaction of its own: the plain arm is one atomic INSERT, and
     # _enqueue_on_conn opens a scope exactly where one is needed, the
     # capped / single-flight preflights, the singleton savepoint, the
@@ -1624,7 +1628,12 @@ async def _enqueue(
             zombie_possible["armed"] = True
             raise
 
-    return await _with_fresh_connection_retry(pool, _zombie_watching_attempt, operation="enqueue")
+    return await _with_fresh_connection_retry(
+        pool,
+        _zombie_watching_attempt,
+        operation="enqueue",
+        acquire_timeout=acquire_timeout,
+    )
 
 
 def _membership_batch_ids(args_list: list[EnqueueArgs]) -> list[UUID]:

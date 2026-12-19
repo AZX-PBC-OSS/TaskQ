@@ -29,7 +29,11 @@ from taskq.backend._protocol import (
     SnoozeOutcome,
     WorkerFleetSummary,
 )
-from taskq.constants import DEAD_LETTER_DEPTH_SAMPLE_CAP, DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE
+from taskq.constants import (
+    DEAD_LETTER_DEPTH_SAMPLE_CAP,
+    DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
+    validate_acquire_timeout,
+)
 from taskq.dlq import DeadLetterSummary
 from taskq.retry import OnCancel, OnRetryExhausted, OnSuccess, RetryClassifierHook, RetryPolicy
 
@@ -170,7 +174,9 @@ class FakeBackend:
         self._terminal_outcomes[job_id] = outcome
         return True
 
-    async def enqueue(self, args: EnqueueArgs) -> JobRow:
+    async def enqueue(self, args: EnqueueArgs, *, acquire_timeout: float | None = None) -> JobRow:
+        if acquire_timeout is not None:
+            validate_acquire_timeout(acquire_timeout)
         raise NotImplementedError
 
     async def enqueue_with_conn(self, conn: object, args: EnqueueArgs) -> JobRow:

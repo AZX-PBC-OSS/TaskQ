@@ -157,6 +157,7 @@ from taskq.web._client_wiring import (
     reject_client_resource_conflicts,
     resolve_client_schema,
 )
+from taskq.web._pg_errors import PG_UNAVAILABLE_EXCEPTIONS
 from taskq.web._pool import BoundedPool
 from taskq.web._readiness import AdminPoolUnavailableError
 from taskq.web._routing import HeadForGetRoute
@@ -295,21 +296,6 @@ _STREAM_PG_READ_TIMEOUT_SECS: Final[float] = 5.0
 # jobs the stream says so and closes, never silently truncating its dedup state.
 _TREE_TOO_LARGE_DATA: Final[str] = _json.dumps_str(
     {"error": "tree_too_large", "limit": MAX_TRACKED_TREE_JOBS}
-)
-
-# What a bounded PostgreSQL read raises when the database cannot answer: asyncpg's
-# connection classes, the socket layer, a timeout, and TaskQ's own
-# ``statement_timeout`` firing. A general ``PostgresError`` is deliberately
-# absent - a SQL error is this code's bug and must propagate rather than
-# masquerade as an outage.
-_PG_OUTAGE_EXCEPTIONS: Final[tuple[type[BaseException], ...]] = (
-    asyncpg.exceptions.PostgresConnectionError,
-    asyncpg.exceptions.CannotConnectNowError,
-    asyncpg.exceptions.TooManyConnectionsError,
-    asyncpg.exceptions.QueryCanceledError,
-    asyncpg.exceptions.InterfaceError,
-    OSError,
-    TimeoutError,
 )
 
 
@@ -858,10 +844,10 @@ async def _read_live_pg[T](
     resolution and the read itself run under
     ``_STREAM_PG_READ_TIMEOUT_SECS + BROKER_READ_GRACE_SECS``, which also covers
     a wedged socket the statement's own server-side bound cannot reach.
-    Failures are classified by :data:`_PG_OUTAGE_EXCEPTIONS` plus
-    ``BoundedPool``'s checkout ``HTTPException(503)``; a general ``PostgresError``
-    is deliberately absent, because a SQL error is this code's bug and must
-    propagate rather than masquerade as an outage.
+    Failures are classified by :data:`~taskq.web._pg_errors.PG_UNAVAILABLE_EXCEPTIONS`
+    plus ``BoundedPool``'s checkout ``HTTPException(503)``; a general
+    ``PostgresError`` is deliberately absent, because a SQL error is this
+    code's bug and must propagate rather than masquerade as an outage.
 
     An unavailable answer is fail-closed rather than a pass: a stream that
     cannot prove a job's state cannot be trusted to end normally, so every
@@ -885,7 +871,7 @@ async def _read_live_pg[T](
         # BoundedPool's checkout timeout is already the postgres outage shape.
         logger.warning(unavailable_event, **log_fields, error_type=type(exc).__name__)
         return _Unavailable()
-    except _PG_OUTAGE_EXCEPTIONS as exc:
+    except PG_UNAVAILABLE_EXCEPTIONS as exc:
         logger.warning(unavailable_event, **log_fields, error_type=type(exc).__name__)
         return _Unavailable()
 

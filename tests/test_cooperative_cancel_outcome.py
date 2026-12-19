@@ -74,7 +74,7 @@ class _TransactionalBackend(FakeBackend):
             tuple[UUID, dict[str, object] | None, bytes | None]
         ] = []
 
-    async def enqueue(self, args: EnqueueArgs) -> JobRow:
+    async def enqueue(self, args: EnqueueArgs, *, acquire_timeout: float | None = None) -> JobRow:
         return make_job_row()
 
     async def enqueue_with_conn(self, conn: object, args: EnqueueArgs) -> JobRow:

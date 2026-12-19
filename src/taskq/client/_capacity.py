@@ -37,10 +37,15 @@ Consequences, all by design:
   runs under the single-flight lock, every other enqueue in the process
   behind it, indefinitely. A timeout becomes an ordinary refresh
   failure and takes the fail-open path below.
-* **Fail-open to the code literal.** A failed refresh logs a warning
-  and the resolver falls back to the last good snapshot (or the
-  ``@actor`` literal if none), retrying no sooner than ``ttl``, a sick
-  database never turns into a per-enqueue failing query storm.
+* **Fail-open to the code literal (capacity and defaults); fail-closed for
+  strict queue resolution.** A failed refresh logs a warning and capacity or
+  defaults lookups fall back to the last good snapshot (or the ``@actor``
+  literal if none), retrying no sooner than ``ttl`` so a sick database never
+  turns into a per-enqueue failing query storm. Strict omitted-queue resolution
+  (:meth:`~ActorCapacityCache.resolve_actor_queue`) deliberately fails closed
+  with :class:`~taskq.exceptions.ActorQueueResolutionUnavailableError` when the
+  latest queue snapshot refresh failed or is unavailable, rather than routing
+  onto a potentially retired declared queue.
 * **Explicit invalidation.** :meth:`invalidate` drops the snapshot so
   the next read refreshes immediately (tests, and operator tooling that
   knows it just changed the table). An epoch counter makes this safe
@@ -97,7 +102,7 @@ from taskq.backend._protocol import (
     _validate_queue_name,  # pyright: ignore[reportPrivateUsage]  # Why: folded snapshots must satisfy the same queue contract as actor declarations and enqueue args.
 )
 from taskq.constants import check_priority_domain
-from taskq.exceptions import UnknownQueueError
+from taskq.exceptions import ActorQueueResolutionUnavailableError, UnknownQueueError
 from taskq.obs import record_capacity_refresh_failure
 from taskq.settings import ActorDefaultsMode, validate_actor_defaults_mode
 
@@ -239,12 +244,13 @@ DEFAULT_CAPACITY_CACHE_TTL: float = 5.0
 """Seconds a snapshot is reused before the next read refreshes it."""
 
 DEFAULT_CAPACITY_READ_TIMEOUT: float = 2.0
-"""Seconds a single refresh read may take before it fails open.
+"""Seconds a single refresh read may take before its outcome is recorded.
 
 Aligned with the 2s ``command_timeout`` the worker uses for heartbeat
 writes (``taskq/worker/deps.py``): long enough for a healthy small
-whole-table read, short enough that an exhausted pool fails open before
-enqueue latency becomes an outage.
+whole-table read, short enough that an exhausted pool cannot hold the
+single-flight lock indefinitely. Capacity reads then fail open; strict
+queue resolution fails closed.
 """
 
 
@@ -318,6 +324,12 @@ class ActorCapacityCache:
         # of row count, because a successful read of an empty
         # actor_config table is still a snapshot (see _refresh).
         self._has_snapshot = False
+        # Latest queue-snapshot refresh outcome, separate from the fail-open
+        # capacity data: strict stored-queue resolution must fail closed when
+        # the latest refresh failed instead of serving a possibly retired
+        # queue. _last_queue_refresh_error preserves the failure cause.
+        self._last_queue_refresh_ok = False
+        self._last_queue_refresh_error: BaseException | None = None
         self._epoch = 0
         self._lock = asyncio.Lock()
         self._backend_checked = False
@@ -341,13 +353,14 @@ class ActorCapacityCache:
             snapshots: dict[str, ActorSnapshot] = {}
             queues: dict[str, str] = {}
             via_snapshots = False
+            snapshot_reader = getattr(self._backend, "get_actor_snapshots", None)
+            has_snapshot_reader = callable(snapshot_reader)
             try:
                 # wait_for bounds the whole read, pool acquisition
                 # included. Without it an exhausted pool blocks here
                 # (asyncpg acquire has no default timeout) while the lock
                 # is held, stacking up every enqueue in the process.
-                snapshot_reader = getattr(self._backend, "get_actor_snapshots", None)
-                if callable(snapshot_reader):
+                if has_snapshot_reader:
                     reader = cast("_ActorSnapshotReader", snapshot_reader)
                     value = await asyncio.wait_for(reader(), timeout=self._read_timeout)
                     snapshots = _validated_actor_snapshots(value)
@@ -376,6 +389,14 @@ class ActorCapacityCache:
                 # row count because a successful read of an empty
                 # actor_config table is a snapshot too: failing that reads
                 # as stale-serving, not as degraded-to-literal.
+                if epoch == self._epoch:
+                    self._last_queue_refresh_ok = False
+                    self._last_queue_refresh_error = exc
+                if not has_snapshot_reader and epoch == self._epoch:
+                    # The legacy queue read is independent of the optional
+                    # capacity read: strict queue resolution can still be
+                    # answered when only get_actor_max_pending failed.
+                    await self._refresh_queues(epoch)
                 has_snapshot = self._has_snapshot
                 record_capacity_refresh_failure(has_snapshot=has_snapshot)
                 logger.warning(
@@ -405,6 +426,8 @@ class ActorCapacityCache:
                     if via_snapshots:
                         self._snapshots = snapshots
                         self._queues = queues
+                        self._last_queue_refresh_ok = True
+                        self._last_queue_refresh_error = None
                     else:
                         # Actor defaults are never consulted from the legacy
                         # snapshot in literal mode.
@@ -417,21 +440,23 @@ class ActorCapacityCache:
             self._refreshed_at = time.monotonic()
 
     async def _refresh_queues(self, epoch: int) -> None:
-        """Refresh the served-queue snapshot for the legacy fallback path,
-        best-effort, fail-open.
+        """Refresh the legacy queue snapshot and record its latest outcome.
 
         ``get_actor_queues`` is an OPTIONAL backend capability: a backend
         built against an older protocol (or a test double) simply does not
         carry the method, and the unserved-queue note stays off for that
         backend (silent by design, the same staged-protocol shape
         ``get_actor_max_pending`` itself had before version 3 pinned it).
-        A backend that HAS the method but whose read fails degrades the
-        same way every other cache read does: keep serving, warn once per
-        TTL, never turn the enqueue path into a failing-query storm.
+        A backend that HAS the method but whose read fails keeps capacity
+        and advisory reads on their last good data and warns once per TTL.
+        Strict queue resolution instead refuses using the recorded failure.
         """
         reader = cast("_ActorQueueReader | None", getattr(self._backend, "get_actor_queues", None))
         if reader is None:
             self._queues = None
+            if epoch == self._epoch:
+                self._last_queue_refresh_ok = False
+                self._last_queue_refresh_error = None
             return
         try:
             raw_queues = await asyncio.wait_for(reader(), timeout=self._read_timeout)
@@ -440,6 +465,9 @@ class ActorCapacityCache:
             queues = _validated_actor_queues(raw_queues)
         except Exception as exc:
             self._queues = None
+            if epoch == self._epoch:
+                self._last_queue_refresh_ok = False
+                self._last_queue_refresh_error = exc
             logger.warning(
                 "actor-queue-snapshot-refresh-failed",
                 error_class=type(exc).__name__,
@@ -449,6 +477,8 @@ class ActorCapacityCache:
             return
         if epoch == self._epoch:
             self._queues = queues
+            self._last_queue_refresh_ok = True
+            self._last_queue_refresh_error = None
 
     def maybe_warn_unserved_queue(
         self, queue: str, *, actor: str, allow_unregistered: bool = False
@@ -586,6 +616,35 @@ class ActorCapacityCache:
         absent.
         """
         await self._refresh()
+
+    async def resolve_actor_queue(self, actor: str, literal_queue: str) -> str:
+        """Resolve *actor*'s stored queue, failing closed when unavailable.
+
+        Returns the stored ``actor_config.queue`` when present. Returns
+        *literal_queue* only when the latest queue snapshot refresh succeeded
+        and the actor has no stored row yet (a rolling deploy where workers
+        have not registered, or the in-memory backend). Raises
+        :class:`~taskq.exceptions.ActorQueueResolutionUnavailableError` when
+        the latest refresh failed, no successful queue snapshot exists, or the
+        backend exposes neither ``get_actor_snapshots`` nor
+        ``get_actor_queues``. A failed refresh's cause rides ``__cause__``.
+        """
+        await self._refresh()
+        if not self._last_queue_refresh_ok:
+            cause = self._last_queue_refresh_error
+            reason = (
+                "the latest actor_config queue snapshot refresh failed"
+                if cause is not None
+                else "no successful actor_config queue snapshot is available"
+            )
+            error = ActorQueueResolutionUnavailableError(actor=actor, reason=reason)
+            if cause is not None:
+                raise error from cause
+            raise error
+        queues = self._queues
+        if queues is not None and actor in queues:
+            return queues[actor]
+        return literal_queue
 
     def snapshot_age(self) -> float | None:
         """How old the CURRENT snapshot's DATA is, in seconds, zero I/O, never raises.
@@ -810,4 +869,6 @@ class ActorCapacityCache:
         # registered the actor calls this to make the note go quiet now).
         self._queues = None
         self._snapshots = {}
+        self._last_queue_refresh_ok = False
+        self._last_queue_refresh_error = None
         self._unserved_warned_at.clear()

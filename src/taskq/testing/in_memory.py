@@ -132,6 +132,7 @@ from taskq.constants import (
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     MAX_IDEMPOTENCY_KEY_BYTES,
     MAX_RESULT_BYTES,
+    validate_acquire_timeout,
     validate_positive,
 )
 from taskq.cron import compute_next_fire_after
@@ -760,7 +761,9 @@ class InMemoryBackend:
     def _singleton_preflight_row(self, args: EnqueueArgs) -> JobRow | None:
         return _scan_singleton_preflight(self, args)
 
-    async def enqueue(self, args: EnqueueArgs) -> JobRow:
+    async def enqueue(self, args: EnqueueArgs, *, acquire_timeout: float | None = None) -> JobRow:
+        if acquire_timeout is not None:
+            validate_acquire_timeout(acquire_timeout)
         return await _enqueue(self, args)
 
     async def enqueue_with_conn(

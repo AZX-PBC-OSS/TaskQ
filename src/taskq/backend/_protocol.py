@@ -2930,7 +2930,9 @@ class Backend(Protocol):
     """
 
     # ── Enqueue ────────────────────────────────────────────────────────
-    async def enqueue(self, args: EnqueueArgs) -> JobRow: ...
+    async def enqueue(self, args: EnqueueArgs, *, acquire_timeout: float | None = None) -> JobRow:
+        """Insert one job, optionally bounding the pool checkout by *acquire_timeout*."""
+        ...
 
     async def enqueue_batch(
         self,

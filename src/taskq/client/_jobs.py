@@ -87,6 +87,7 @@ from taskq.constants import (
     DEFAULT_CHUNK_SIZE,
     DEFAULT_SCHEDULE_DRAIN_BATCH_SIZE,
     MAX_IDEMPOTENCY_KEY_BYTES,
+    validate_acquire_timeout,
 )
 from taskq.cron import (
     CronScheduleSpec,
@@ -608,6 +609,7 @@ class JobsClient:
         metadata: dict[str, object] | None = None,
         tags: builtins.list[str] | None = None,
         connection: "ConnLike | None" = None,
+        acquire_timeout: float | None = None,
     ) -> JobHandle[R]:
         """Enqueue a job for the given actor and return a typed handle.
 
@@ -814,7 +816,21 @@ class JobsClient:
           ``connection`` through ``enqueue_with_conn`` with full dedup,
           singleton, and mismatch parity (without simulating SQL
           transaction rollback).
+
+        **acquire_timeout:**
+
+        - Bounds the backend pool checkouts for this enqueue, including a cold or
+          stale actor-config refresh (finite positive seconds, non-``bool``). Mutually
+          exclusive with ``connection=``. Omitted, the backend keeps its existing
+          unbounded acquire.
         """
+        if connection is not None and acquire_timeout is not None:
+            raise ValueError(
+                "connection and acquire_timeout are mutually exclusive; "
+                "pass one or the other, not both"
+            )
+        if acquire_timeout is not None:
+            validate_acquire_timeout(acquire_timeout)
         resolved_queue = queue if queue is not None else ref.queue
         identity_key_str = str(identity_key) if identity_key is not None else ""
 
@@ -823,9 +839,18 @@ class JobsClient:
             extracted_trace_id,
             extracted_span_id,
         ):
-            effective_max_pending = await self._capacity_cache.effective_max_pending(
-                ref.name, ref.max_pending
-            )
+            if acquire_timeout is None:
+                effective_max_pending = await self._capacity_cache.effective_max_pending(
+                    ref.name, ref.max_pending
+                )
+            else:
+                # The capacity read uses the same pool before the insert checkout.
+                # Bound it too, or a cold cache waits out the cache's independent
+                # read timeout instead of the caller's explicit checkout bound.
+                async with asyncio.timeout(acquire_timeout):
+                    effective_max_pending = await self._capacity_cache.effective_max_pending(
+                        ref.name, ref.max_pending
+                    )
             # The actor's effective priority and tag defaults from the same
             # snapshot the cap resolution just warmed (zero extra I/O): the
             # stored columns under TASKQ_ACTOR_DEFAULTS=stored, else the
@@ -892,6 +917,8 @@ class JobsClient:
                 with self._translate_schema_errors():
                     if connection is not None:
                         row = await self._backend.enqueue_with_conn(connection, args)
+                    elif acquire_timeout is not None:
+                        row = await self._backend.enqueue(args, acquire_timeout=acquire_timeout)
                     else:
                         row = await self._backend.enqueue(args)
 
@@ -911,6 +938,19 @@ class JobsClient:
             was_existing=(row.id != args.id),
             _settings=self._settings,
         )
+
+    async def resolve_actor_queue(self, ref: ActorRef[Any, Any]) -> str:
+        """Resolve *ref*'s stored queue strictly from the capacity snapshot.
+
+        Returns the stored ``actor_config.queue`` when the actor has a row,
+        and *ref*'s declared queue only when the latest snapshot refresh
+        succeeded and no stored row exists yet. Raises
+        :class:`~taskq.exceptions.ActorQueueResolutionUnavailableError` when
+        the snapshot cannot be confirmed (failed refresh or a backend lacking
+        the queue snapshot capabilities), never falling back to a possibly
+        retired declared queue during a database outage.
+        """
+        return await self._capacity_cache.resolve_actor_queue(ref.name, ref.queue)
 
     async def enqueue_batch[R: BaseModel | None](
         self,

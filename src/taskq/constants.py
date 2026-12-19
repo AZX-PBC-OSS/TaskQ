@@ -7,6 +7,7 @@ PostgresBackend enqueue path.
 """
 
 import hashlib
+import math
 import re
 from datetime import timedelta
 from typing import Final
@@ -111,6 +112,7 @@ __all__ = [
     "require_schema",
     "resolve_priority_stamp",
     "schema_lock_name",
+    "validate_acquire_timeout",
     "validate_positive",
     "wake_channel",
     "wf_emit_capacity_channel",
@@ -1311,6 +1313,24 @@ def require_schema(schema: str) -> str:
     if not _IDENT_RE.match(schema):
         raise ValueError(f"invalid schema identifier: {schema!r}")
     return schema
+
+
+def validate_acquire_timeout(acquire_timeout: float) -> None:
+    """Reject a timeout that cannot bound a pool checkout.
+
+    ``acquire_timeout`` is forwarded to asyncpg's pool acquire and to
+    schedule-write checkout bounds; ``bool``, non-finite values, and
+    non-positive numbers would disable or invert that bound, so all raise
+    ``ValueError`` before any pool or SQL work begins.
+    """
+    if (
+        isinstance(acquire_timeout, bool)
+        or not math.isfinite(acquire_timeout)
+        or acquire_timeout <= 0
+    ):
+        raise ValueError(
+            f"acquire_timeout must be a positive finite number, got {acquire_timeout!r}"
+        )
 
 
 def validate_positive(name: str, value: int) -> None:

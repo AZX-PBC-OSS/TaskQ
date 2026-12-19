@@ -349,7 +349,7 @@ The admin UI has its own bind address, action switches, and safety gates.
 | `TASKQ_ADMIN_PORT` | `admin_port` | int | `8080` | `1` to `65535` | Bind port for `taskq ui serve`. |
 | `TASKQ_ADMIN_URL` | `admin_url` | str | `http://localhost:8080` | | Public base URL of the admin UI as a browser sees it. The example trigger app uses it to build redirect URLs. |
 | `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `admin_max_sse_connections` | int | `50` | `>= 1` | Concurrent SSE connections the admin UI will serve. |
-| `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `admin_acquire_timeout` | float | `5.0` | `> 0`, seconds | Bounds every wait an admin, progress, or SAML callback request makes for a pool connection or a Redis read before its own query runs, and the pool checkouts of `taskq flows cancel` and `taskq flows retry`. |
+| `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `admin_acquire_timeout` | float | `5.0` | `> 0`, seconds | Shared across mounted web routers: bounds every wait an admin, progress, HTTP enqueue, or SAML callback request makes for a pool connection, strict queue resolution, or a Redis read before its own query runs, plus the pool checkouts of `taskq flows cancel` and `taskq flows retry`. |
 | `TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS` | `admin_ui_polling_interval_seconds` | float | `2.0` | `>= 0.1`, seconds | How often polling admin pages refresh. Dead-letter pages do not poll. |
 | `TASKQ_ADMIN_WORKER_LIVENESS_SECONDS` | `admin_worker_liveness_seconds` | int | `30` | `>= 1`, seconds | How recent a worker's `last_seen_at` must be for the worker to count as alive. It drives the admin orphan banner, the live worker gauge, and the leader's watchdog verdict. |
 | `TASKQ_ADMIN_ACTIONS_ENABLED` | `admin_actions_enabled` | bool | `false` | | Allows state-changing actions in the admin UI: run a schedule now, enable, disable, or skip a schedule, retry a job, cancel a job, pause or resume a queue, and set a queue's `max_concurrent` cap. |
@@ -376,6 +376,19 @@ is refused rather than truncated.
 | `TASKQ_PROGRESS_DATA_MAX_BYTES` | `progress_data_max_bytes` | int | `16384` | `1024` to `1048576`, bytes | Largest serialized progress payload. A larger one raises `ProgressTooLarge`. |
 | `TASKQ_PROGRESS_PUBLISH_GLOBAL` | `progress_publish_global` | bool | `true` | | Also publishes progress events to the schema-wide global channel, not only the per-job channel. Postgres writes are unaffected. |
 | `TASKQ_RESULT_MAX_BYTES` | `result_max_bytes` | int | `65536` | `1024` to `1048576`, bytes | Largest serialized job result. A larger one raises `ResultTooLarge`, which is not retryable because a re-run would return the same value. |
+
+## HTTP Enqueue
+
+Settings for `taskq.web.enqueue.create_router`. Strict omitted-queue resolution
+and storage checkout timeouts on this router are bounded by the shared
+`TASKQ_ADMIN_ACQUIRE_TIMEOUT` setting (default `5.0` seconds), which also
+governs the admin UI, progress, and SAML callback routers in the same process.
+
+| Environment Variable | Field | Type | Default | Bounds / Notes | Description |
+|---|---|---|---|---|---|
+| `TASKQ_ENQUEUE_REQUIRE_AUTH` | `enqueue_require_auth` | bool | `true` | | Fails closed when the enqueue router is mounted without an auth dependency or `TASKQ_ENQUEUE_TOKEN` outside a development environment. |
+| `TASKQ_ENQUEUE_TOKEN` | `enqueue_token` | secret | unset | empty loads as unset; otherwise printable ASCII with no spaces/tabs/control characters | Bearer token for the enqueue router when no explicit `auth_dependency` is passed. Distinct from the admin and health credentials. |
+| `TASKQ_ENQUEUE_MAX_BODY_BYTES` | `enqueue_max_body_bytes` | int | `1048576` | `64` to `104857600`, bytes | Largest HTTP enqueue request body accepted. Declared lengths above the bound fail before the body is read; chunked or understated bodies are cut off during the read. |
 
 ## OIDC and SAML SSO
 
