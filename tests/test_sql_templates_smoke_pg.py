@@ -531,6 +531,33 @@ _COVERED_BY: Final[dict[str, tuple[tuple[str, ...], str | None, str]]] = {
         "prepared inventory, the arbiters are built inside render()) carry "
         "and validate its text",
     ),
+    "taskq.backend._retention_floor:_DECISION_CHUNK_COVERAGE_SELECT": (
+        ("taskq.backend._retention_floor:_DECISION_RETENTION_PROBE_SQL",),
+        None,
+        "TimescaleDB chunk-coverage SELECT fragment, never a standalone "
+        "statement; interpolated verbatim into _DECISION_RETENTION_PROBE_SQL, "
+        "which carries and validates its text",
+    ),
+    "taskq.backend._retention_floor:_RETENTION_PROBE_FROM": (
+        (
+            "taskq.backend._retention_floor:_RETENTION_POLICY_FLOOR_PROBE_SQL",
+            "taskq.backend._retention_floor:_DECISION_RETENTION_PROBE_SQL",
+        ),
+        None,
+        "shared TimescaleDB retention-probe FROM/WHERE fragment, never a "
+        "standalone statement; interpolated verbatim into both retention probe "
+        "queries, which carry and validate its text",
+    ),
+    "taskq.backend._retention_floor:_RETENTION_PROBE_SELECT": (
+        (
+            "taskq.backend._retention_floor:_RETENTION_POLICY_FLOOR_PROBE_SQL",
+            "taskq.backend._retention_floor:_DECISION_RETENTION_PROBE_SQL",
+        ),
+        None,
+        "shared TimescaleDB retention-probe SELECT-list fragment without FROM, "
+        "never a standalone statement; interpolated verbatim into both "
+        "retention probe queries, which carry and validate its text",
+    ),
 }
 
 # Prefix constants completed at their sole call site: qualified name ->
