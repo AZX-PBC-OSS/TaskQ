@@ -75,6 +75,7 @@ from taskq.testing.health import unique_health_sock_path
 from taskq.testing.otel import counter_value, setup_meter
 from taskq.worker._leader_shared import prune_terminal_jobs
 from taskq.worker.run import _main
+from tests._redis_pubsub import await_subscribed
 
 pytestmark = [pytest.mark.integration]
 
@@ -1031,6 +1032,7 @@ async def test_paused_redis_during_progress_fanout_poll_backfills(
             handle = await client.enqueue(consv_progress, ConsvPayload(), tags=[tag])
             job_id = handle.job_id
             await psub.subscribe(progress_channel(schema, job_id))
+            await await_subscribed(psub)
             await admin.execute_command("CLIENT", "PAUSE", "15000", "ALL")
 
             # The job's whole fanout (6 progress calls at 0.2s + the
@@ -1092,6 +1094,7 @@ async def test_paused_redis_during_progress_fanout_poll_backfills(
             handle_b = await client2.enqueue(consv_progress, ConsvPayload(), tags=[tag])
             job_b = handle_b.job_id
             await psub.subscribe(progress_channel(schema, job_b))
+            await await_subscribed(psub)
             deadline = time.monotonic() + 30.0
             got_b = 0
             row_b: asyncpg.Record | None = None

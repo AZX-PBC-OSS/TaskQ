@@ -144,17 +144,13 @@ from taskq.web.admin.ops import (  # pyright: ignore[reportPrivateUsage]  # Why:
     _SCHEDULE_RUN_COOLDOWN_SECONDS,  # pyright: ignore[reportPrivateUsage]
 )
 from tests._sse_asgi import settle_sse_library_watcher
-from tests.web_admin._fixtures import admin_app
+from tests.web_admin._fixtures import admin_app, compose_redis_image
 
 pytestmark = pytest.mark.integration
 
 _TIMESCALE_IMAGE = (
     os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or "timescale/timescaledb:2.32.1-pg18"
 )
-# The progress SSE bridge needs a real broker. redis:8.10.3 is the same
-# current pin the compose stacks use; the pubsub contract it serves is the
-# same one Dragonfly (the suite's shared broker) implements.
-_REDIS_IMAGE = "redis:8.10.3"
 
 # Every seeded timestamp derives from this one instant, computed once at
 # module import: the differential requires both engines to seed
@@ -525,7 +521,7 @@ def redis_broker() -> Iterator[Any]:
     from testcontainers.community.redis import RedisContainer
 
     with with_ephemeral_data(
-        RedisContainer(image=_REDIS_IMAGE).with_kwargs(labels=creator_labels())
+        RedisContainer(image=compose_redis_image()).with_kwargs(labels=creator_labels())
     ) as container:
         yield container
 

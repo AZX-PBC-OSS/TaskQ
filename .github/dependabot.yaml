@@ -41,12 +41,39 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # Runtime python:3.13-slim-trixie must match the builder stage's
+      # ghcr.io/astral-sh/uv:*-python3.13-trixie-slim ABI; bump both stages together.
+      # Scoped via version-update:* so Dependabot security updates remain active.
+      - dependency-name: "python"
+        update-types:
+          - "version-update:semver-minor"
+          - "version-update:semver-major"
+      # uv is pinned across eight coordinated locations (root Dockerfile, root
+      # docker-compose.yml, setup-uv-env action, mise.toml, examples/Dockerfile,
+      # benchmarks/example_image_spec.py, and two docs snippets), six outside
+      # Dependabot's reach; bump all of them together manually.
+      # Scoped via version-update:* so Dependabot security updates remain active.
+      - dependency-name: "astral-sh/uv"
+        update-types:
+          - "version-update:semver-patch"
+          - "version-update:semver-minor"
+          - "version-update:semver-major"
 
   - package-ecosystem: docker-compose
     directory: /
     schedule:
       interval: weekly
     open-pull-requests-limit: 5
+    ignore:
+      # Same coordinated uv pin as the root Dockerfile above; bump all eight
+      # locations together manually so the compose admin image cannot drift ahead.
+      # Scoped via version-update:* so Dependabot security updates remain active.
+      - dependency-name: "astral-sh/uv"
+        update-types:
+          - "version-update:semver-patch"
+          - "version-update:semver-minor"
+          - "version-update:semver-major"
 
   - package-ecosystem: docker
     directory: /examples

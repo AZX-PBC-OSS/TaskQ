@@ -56,6 +56,7 @@ from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.otel import counter_data_points, setup_meter
 from taskq.worker._consumer import consume_one_job
 from taskq.worker.deps import WorkerDeps, open_worker_deps
+from tests._redis_pubsub import await_subscribed
 
 pytestmark = [pytest.mark.integration, pytest.mark.redis]
 
@@ -289,8 +290,7 @@ async def test_ti2_hundred_progress_events(
         try:
             pubsub = redis_client.pubsub()
             await pubsub.subscribe(channel)
-            # Brief pause to let the subscribe ack arrive
-            await asyncio.sleep(0.05)
+            await await_subscribed(pubsub)
 
             async def _collect_while_consuming() -> None:
                 async for msg in pubsub.listen():
@@ -377,6 +377,7 @@ async def test_ti3_event_ordering_progress_then_succeeded(
         try:
             pubsub = redis_client.pubsub()
             await pubsub.subscribe(channel)
+            await await_subscribed(pubsub)
 
             # Hold the actor open until the subscriber observes the live
             # progress event: ctx.progress() schedules its Redis publish on a
@@ -487,7 +488,7 @@ async def test_ti3b_first_message_is_state_change_running(
         try:
             pubsub = redis_client.pubsub()
             await pubsub.subscribe(channel)
-            await asyncio.sleep(0.05)
+            await await_subscribed(pubsub)
 
             async def _get_first_message() -> None:
                 async for msg in pubsub.listen():
@@ -653,10 +654,11 @@ async def test_descendant_events_reach_the_root_tree_channel(
         tree_events: list[dict[str, object]] = []
         try:
             pubsub = redis_client.pubsub()
-            # ``subscribe()`` awaits the server's confirmation, and messages that
-            # land before the collector's first read stay in the connection's
-            # buffer, so no settling delay is needed before consuming.
+            # ``subscribe()`` sends SUBSCRIBE without reading the server reply;
+            # drain the confirmation frame so publishes cannot race ahead of it.
+            # Messages arriving after confirmation stay buffered for listen().
             await pubsub.subscribe(tree_channel)
+            await await_subscribed(pubsub)
 
             async def _collect_until_progress_and_terminal() -> None:
                 async for msg in pubsub.listen():

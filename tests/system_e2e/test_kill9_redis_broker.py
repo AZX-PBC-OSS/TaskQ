@@ -57,6 +57,7 @@ from taskq.testing._shared_containers import (
     skip_test_without_docker,
     with_ephemeral_data,
 )
+from tests._redis_pubsub import await_subscribed
 from tests.conftest import free_host_port
 from tests.system_e2e._harness import WorkerProc, reap, spawn_worker, wait_worker_ready
 from tests.system_e2e._invariants import assert_balanced, delete_tagged
@@ -290,6 +291,7 @@ async def test_sigkill_broker_mid_progress_stream_loses_only_the_fanout(
 
         handle = await sys_client.enqueue(kill9_progress, Kill9Payload(beats=_BEATS), tags=[_TAG])
         await psub.subscribe(progress_channel(schema, handle.job_id))
+        await await_subscribed(psub)
 
         # Observed readiness: the kill lands once the fanout is proven
         # alive (>= 1 message received), never on a guessed delay.
@@ -358,6 +360,7 @@ async def test_sigkill_broker_mid_progress_stream_loses_only_the_fanout(
 
         handle_b = await sys_client.enqueue(kill9_progress, Kill9Payload(beats=4), tags=[_TAG])
         await psub.subscribe(progress_channel(schema, handle_b.job_id))
+        await await_subscribed(psub)
         deadline = time.monotonic() + 60.0
         got_after = 0
         row_b: asyncpg.Record | None = None

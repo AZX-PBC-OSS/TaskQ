@@ -172,7 +172,7 @@ extend a locally built image:
 ```dockerfile
 FROM taskq-worker
 USER root
-COPY --from=ghcr.io/astral-sh/uv:0.13.10 /uv /usr/local/bin/uv
+COPY --from=ghcr.io/astral-sh/uv:0.13.17 /uv /usr/local/bin/uv
 RUN UV_CACHE_DIR=/tmp/uv-cache uv pip install --python /app/.venv/bin/python "taskq-py[saml]"
 USER taskq
 COPY myapp/ myapp/

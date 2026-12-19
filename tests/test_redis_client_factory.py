@@ -46,6 +46,7 @@ from taskq._redis_client import (
     is_redis_connection_error,
     validate_redis_protocol,
 )
+from tests._redis_pubsub import await_subscribed
 
 # ── the shared driver-error classifier ───────────────────────────
 
@@ -360,6 +361,7 @@ async def test_build_redis_client_resp2_live_operations(clean_redis_url: str) ->
         pubsub = client.pubsub()
         try:
             await pubsub.subscribe(channel)
+            await await_subscribed(pubsub)
             receivers = await client.publish(channel, b"resp2-payload")
             assert receivers >= 1
             received: dict[str, Any] | None = None

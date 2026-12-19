@@ -82,6 +82,7 @@ from taskq.worker.shutdown import (
     drain_local_queue_to_pending,
     orchestrate_shutdown,
 )
+from tests._redis_pubsub import await_subscribed
 
 if TYPE_CHECKING:
     from taskq.worker.deps import WorkerDeps
@@ -721,6 +722,7 @@ async def test_shutdown_seam_releases_the_never_started_claim_whole(
     # so the `scheduled` state-change is captured, not joined in flight.
     pubsub = clean_redis_client.pubsub()
     await pubsub.subscribe(progress_channel(schema, job_id))
+    await await_subscribed(pubsub)
     try:
         # The shutdown stamp: the orchestrator's entry stamps
         # shutdown_started_at in the same synchronous block that raises
