@@ -36,6 +36,7 @@ import pytest
 import redis.asyncio as redis_async
 
 from taskq.constants import progress_channel
+from tests._redis_pubsub import await_subscribed
 from tests.system_e2e._harness import WorkerProc, reap, spawn_worker, wait_worker_ready
 from tests.system_e2e._invariants import assert_balanced, assert_effects_balance, delete_tagged
 from tests.system_e2e._toxiproxy import dsn_host_port, proxied_dsn
@@ -163,6 +164,7 @@ async def test_weather_then_recovery_converges_without_restart(
         )
         psub = subscriber.pubsub()
         await psub.subscribe(progress_channel(schema, fanout_handle.job_id))
+        await await_subscribed(psub)
         saw_frame = False
         deadline = time.monotonic() + 30.0
         while time.monotonic() < deadline and not saw_frame:

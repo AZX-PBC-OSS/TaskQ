@@ -112,6 +112,15 @@ def test_included_file_change_invalidates_hash_and_tag(tmp_path: Path, relative_
     assert after.tag(IMAGE_REPOSITORY) != before.tag(IMAGE_REPOSITORY)
 
 
+def test_dockerfile_rendering_pins_the_uv_installer(tmp_path: Path) -> None:
+    """The rendered example Dockerfile pins the uv installer to the expected release."""
+    repo = _write_repo(tmp_path / "repo", ignored_artifact="unused")
+
+    dockerfile = example_image_spec(repo).to_dockerfile(buildkit=False)
+
+    assert 'RUN ["pip", "install", "--no-cache-dir", "uv==0.13.17"]' in dockerfile
+
+
 @pytest.mark.parametrize("buildkit", [True, False], ids=["buildkit", "classic"])
 def test_dockerfile_rendering_hardens_user_and_retains_uv_cache_cleanup(
     tmp_path: Path, buildkit: bool

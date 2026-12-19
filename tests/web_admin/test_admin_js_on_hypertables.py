@@ -95,6 +95,7 @@ from taskq.testing.fixtures import TEST_REDIS_CONNECT_TIMEOUT_SECS
 from taskq.timescale import enable_hypertables
 from taskq.web.admin import create_router, setup_admin_state
 from tests._sse_asgi import settle_sse_library_watcher
+from tests.web_admin._fixtures import compose_redis_image
 
 from .test_admin_on_hypertables import _VOLATILE_PROSE_PATTERN, _drain_stream_tail
 
@@ -108,8 +109,6 @@ REALTIME_JS = (
 _TIMESCALE_IMAGE = (
     os.environ.get("TASKQ_TEST_TIMESCALEDB_IMAGE") or "timescale/timescaledb:2.32.1-pg18"
 )
-# Same pin as test_admin_on_hypertables.py: the current compose-stack Redis.
-_REDIS_IMAGE = "redis:8.10.3"
 
 # Every seeded timestamp derives from this one instant, computed once at
 # module import (the differential requires both engines to seed byte-identical
@@ -350,7 +349,7 @@ def redis_broker() -> Iterator[Any]:
     from testcontainers.community.redis import RedisContainer
 
     with with_ephemeral_data(
-        RedisContainer(image=_REDIS_IMAGE).with_kwargs(labels=creator_labels())
+        RedisContainer(image=compose_redis_image()).with_kwargs(labels=creator_labels())
     ) as container:
         yield container
 

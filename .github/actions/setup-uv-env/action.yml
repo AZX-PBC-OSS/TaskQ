@@ -33,11 +33,14 @@ runs:
       with:
         # Pinned to the same release the production image's builder, the compose
         # admin service, examples/Dockerfile, benchmarks/example_image_spec.py,
-        # and mise.toml run. A floating uv means the release path resolves with
-        # one client and the shipped image builds with another, and only one of
-        # them is what the lockfile was reviewed against. Bump CI, mise.toml,
-        # and every image/compose/spec pin together.
-        version: "0.13.10"
+        # mise.toml, and the docs/guides/deployment.md and docs/guides/sso.md
+        # extension snippets run. A floating uv means the release path resolves
+        # with one client and the shipped image builds with another, and only
+        # one of them is what the lockfile was reviewed against. Bump CI,
+        # mise.toml, and every image/compose/spec/doc pin together.
+        # Audit all nine pin occurrences across the eight files:
+        # git grep -nE 'astral-sh/uv:[0-9]|uv==[0-9]|^uv = "[0-9]|^[[:space:]]*version: "[0-9]' -- .github/actions/setup-uv-env/action.yml Dockerfile docker-compose.yml mise.toml examples/Dockerfile benchmarks/example_image_spec.py docs/guides/deployment.md docs/guides/sso.md
+        version: "0.13.17"
         enable-cache: true
         cache-dependency-glob: uv.lock
 

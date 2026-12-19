@@ -28,6 +28,7 @@ import pytest
 import redis.asyncio as redis_async
 
 from taskq.constants import progress_channel
+from tests._redis_pubsub import await_subscribed
 from tests.system_e2e._harness import WorkerProc, reap, spawn_worker, wait_worker_ready
 from tests.system_e2e._invariants import assert_balanced, assert_effects_balance, delete_tagged
 from tests.system_e2e.actors import SysPayload, sys_fast, sys_progress
@@ -77,7 +78,7 @@ async def test_paused_broker_spans_enqueue_dispatch_progress_and_conserves(
         handle = await sys_client.enqueue(sys_progress, SysPayload(beats=_BEATS), tags=[_TAG])
         job_x = handle.job_id
         await psub.subscribe(progress_channel(schema, job_x))
-        await asyncio.sleep(0.5)
+        await await_subscribed(psub)
 
         # The outage: every command from every client in the window
         # stalls past its timeout and drops - enqueued publishes,
@@ -139,6 +140,7 @@ async def test_paused_broker_spans_enqueue_dispatch_progress_and_conserves(
         )
         handle_b = await sys_client.enqueue(sys_progress, SysPayload(beats=_BEATS), tags=[_TAG])
         await psub.subscribe(progress_channel(schema, handle_b.job_id))
+        await await_subscribed(psub)
         deadline = time.monotonic() + 30.0
         got_after = 0
         row_b: asyncpg.Record | None = None

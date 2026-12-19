@@ -35,13 +35,14 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn
+from typing import TYPE_CHECKING, Any, NoReturn, cast
 from uuid import UUID
 
 import httpx
 import pytest
 import structlog
 import structlog.types
+import yaml
 
 if TYPE_CHECKING:
     import asyncpg
@@ -57,6 +58,32 @@ from . import StubPool as _StubPool
 from . import StubRecord as _StubRecord
 
 _WEB_ADMIN_DIR = Path(__file__).resolve().parent
+_REPO_ROOT = _WEB_ADMIN_DIR.parents[1]
+
+
+@cache
+def compose_redis_image() -> str:
+    """Return the root ``docker-compose.yml`` Redis service image.
+
+    Deriving the tag from the compose file keeps the hypertables admin suites'
+    broker aligned with the compose stack across automated image bumps instead
+    of duplicating literals that drift silently.
+    """
+    compose_path = _REPO_ROOT / "docker-compose.yml"
+    document: object = yaml.safe_load(compose_path.read_text(encoding="utf-8"))
+    if not isinstance(document, dict):
+        raise ValueError(f"{compose_path}: top-level document is not a mapping")
+    services: object = cast("dict[str, object]", document).get("services")
+    if not isinstance(services, dict):
+        raise ValueError(f"{compose_path}: `services` is not a mapping")
+    redis_service: object = cast("dict[str, object]", services).get("redis")
+    if not isinstance(redis_service, dict):
+        raise ValueError(f"{compose_path}: service 'redis' is missing or not a mapping")
+    image: object = cast("dict[str, object]", redis_service).get("image")
+    if not isinstance(image, str) or not image.strip():
+        raise ValueError(f"{compose_path}: service 'redis' has a missing or non-string image")
+    return image
+
 
 # ── Autouse fixtures ──────────────────────────────────────────────────────
 
@@ -925,7 +952,6 @@ def assert_branded_minimal_chrome(html: str, *, base_path: str = "") -> None:
 # ── The workflow run page's script, driven under Node ────────────────────
 
 _WORKFLOWS_PAGE_RUNTIME = _WEB_ADMIN_DIR / "workflows_page_runtime.js"
-_REPO_ROOT = _WEB_ADMIN_DIR.parents[1]
 _WORKFLOWS_RUNTIME_RUN_ID = "018f1c7e-5a2b-7c3d-8e4f-9a0b1c2d3e4f"
 _WORKFLOWS_RUNTIME_BASE_PATH = "/mnt/app"
 # A row key carrying a quote, closing bracket, and space: unescaped inside an

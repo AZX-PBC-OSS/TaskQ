@@ -50,7 +50,7 @@ def example_image_spec(repo_root: Path = _REPO_ROOT) -> ImageSpec:
     Mirrors ``examples/Dockerfile``: ``python:3.14-slim-trixie`` base,
     ``UV_PYTHON_PREFERENCE=only-system`` + ``UV_PYTHON=3.14`` system-interpreter
     binding (independent of the repository's ``.python-version``), pinned
-    ``uv==0.13.10``, locked ``--no-dev`` sync with the ``fastapi`` and ``redis``
+    ``uv==0.13.17``, locked ``--no-dev`` sync with the ``fastapi`` and ``redis``
     extras, uv cache and ``pip`` removal, and a hardened non-root ``taskq``
     runtime user (no home directory created, ``/app`` recorded as its home,
     ``/usr/sbin/nologin`` login shell).
@@ -70,7 +70,7 @@ def example_image_spec(repo_root: Path = _REPO_ROOT) -> ImageSpec:
     return (
         ImageSpec.from_registry("python:3.14-slim-trixie", pin_digest=False)  # noqa: S604  # Why: ``shell=`` in user() below is a login-shell path, not a subprocess shell.
         .env({"UV_PYTHON_PREFERENCE": "only-system", "UV_PYTHON": "3.14"})
-        .pip_install("uv==0.13.10")
+        .pip_install("uv==0.13.17")
         .workdir("/app")
         .copy(
             str(repo_root),

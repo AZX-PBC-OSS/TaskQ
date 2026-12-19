@@ -47,6 +47,7 @@ from taskq.testing.fixtures import ModulePgSchema, redis_url_for
 from taskq.testing.pg import truncate_schema
 from taskq.worker._consumer import consume_one_job
 from taskq.worker.deps import WorkerDeps, open_worker_deps
+from tests._redis_pubsub import await_subscribed
 
 pytestmark = pytest.mark.integration
 
@@ -377,7 +378,7 @@ async def test_redis_subscriber_receives_progress_events(
         try:
             pubsub = redis_client.pubsub()
             await pubsub.subscribe(channel)
-            await asyncio.sleep(0.05)
+            await await_subscribed(pubsub)
 
             consume_task = asyncio.create_task(
                 _consume(
@@ -572,7 +573,7 @@ async def test_subscriber_filters_per_job_channel_no_cross_talk(
         try:
             pubsub_a = redis_client.pubsub()
             await pubsub_a.subscribe(channel_a)
-            await asyncio.sleep(0.05)
+            await await_subscribed(pubsub_a)
 
             # Dispatch wid_a first → gets job A (oldest)
             job_row_a = await _dispatch_one(backend, deps, wid_a)
@@ -691,7 +692,7 @@ async def test_redis_reconnection_subscriber_recovers(
         try:
             pubsub1 = client1.pubsub()
             await pubsub1.subscribe(channel1)
-            await asyncio.sleep(0.05)
+            await await_subscribed(pubsub1)
 
             consume_task1 = asyncio.create_task(
                 _consume(deps, backend, job_row1, _sub_wake_single_actor.fn, wid1)
@@ -734,7 +735,7 @@ async def test_redis_reconnection_subscriber_recovers(
         try:
             pubsub2 = client2.pubsub()
             await pubsub2.subscribe(channel2)
-            await asyncio.sleep(0.05)
+            await await_subscribed(pubsub2)
 
             consume_task2 = asyncio.create_task(
                 _consume(deps, backend, job_row2, _sub_wake_single_actor.fn, wid2)
