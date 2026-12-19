@@ -5,6 +5,13 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.2](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.5.1...v0.5.2) (2026-12-19)
+
+
+### Bug Fixes
+
+* **timescale:** make hypertable disable DDL deadlock-safe and atomic ([#1107](https://github.com/AZX-PBC-OSS/TaskQ/issues/1107)) ([cb95d2b](https://github.com/AZX-PBC-OSS/TaskQ/commit/cb95d2b2e6ad7573bf8aa2ee9c2d1ecd47dd2ec4))
+
 ## [0.5.1](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.5.0...v0.5.1) (2026-12-18)
 
 
