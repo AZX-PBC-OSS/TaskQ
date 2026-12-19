@@ -1174,6 +1174,41 @@ def test_wf_review_surfaces_are_public_on_workflows_only() -> None:
     assert hasattr(workflows_mod.StepTarget, "__slots__")
 
 
+def test_wf_fork_surfaces_are_public_on_workflows_only() -> None:
+    """Fork targets, result carriers, and typed errors live on
+    ``taskq.workflows`` and stay off the top-level package so ``import taskq``
+    remains free of ``taskq.workflows``."""
+    import taskq.workflows as workflows_mod
+    import taskq.workflows.fork as fork_mod
+    import taskq.workflows.targets as targets_mod
+
+    target_exports = ("StepOverride", "StepTarget", "StepTargetLike")
+    fork_errors = (
+        "ForkOverrideValidationError",
+        "ForkPlanTooLargeError",
+        "ForkRequestConflictError",
+        "ForkSourceNotFoundError",
+        "ForkSourceNotTerminalError",
+        "ForkSourceStateError",
+        "ForkWorkflowMismatchError",
+        "UnsupportedForkTargetError",
+    )
+    for name in (*target_exports, *fork_errors, "ForkRunResult", "WorkflowForkError"):
+        assert name in workflows_mod.__all__, f"taskq.workflows.{name} missing from __all__"
+        assert not hasattr(taskq, name), f"taskq.{name} must stay workflows-scoped"
+        assert name not in taskq.__all__
+    for name in target_exports:
+        assert getattr(workflows_mod, name) is getattr(targets_mod, name)
+    for name in (*fork_errors, "ForkRunResult", "WorkflowForkError"):
+        assert getattr(workflows_mod, name) is getattr(fork_mod, name)
+    for name in fork_errors:
+        assert issubclass(getattr(fork_mod, name), fork_mod.WorkflowForkError)
+    assert dataclasses.is_dataclass(workflows_mod.StepOverride)
+    assert dataclasses.is_dataclass(workflows_mod.ForkRunResult)
+    assert callable(workflows_mod.FlowRunner.fork_run)
+    assert callable(workflows_mod.RunReviewer.fork_run)
+
+
 def test_migration_start_callback_error_is_public_on_the_migrate_module_only() -> None:
     """The ``on_migration_start`` failure type is part of the public
     ``taskq.migrate`` surface, matching every sibling migrate exception, and is

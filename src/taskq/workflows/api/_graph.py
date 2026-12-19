@@ -187,8 +187,10 @@ def _keyed_key_fn_arg(
     through the ref's ``payload_type`` — the registry's own conversion
     law (a same-type model instance passes through by identity, a
     different model re-validates through its dump, a raw dict validates
-    directly); the first value the type validates provides the key. No
-    value validates → :class:`WorkflowBuildError` naming *what* (the
+    directly); the first value the type validates provides the key. A
+    persisted raw dict accepts both declared field names and aliases so
+    inherited run input round-trips after ``encode_data_arg``. No value
+    validates -> :class:`WorkflowBuildError` naming *what* (the
     step/child) — the fork's loud death, the row never lands
     half-stamped."""
     from pydantic import ValidationError
@@ -201,7 +203,9 @@ def _keyed_key_fn_arg(
         try:
             if isinstance(payload, BaseModel):
                 return ref.payload_type.model_validate(payload.model_dump(by_alias=True))
-            return ref.payload_type.model_validate(payload)  # type: ignore[invalid-argument-type]  # Why: the raw-dict/raw-JSON arm — model_validate rejects non-dict shapes itself, the same boundary the registry's conversion runs.
+            return ref.payload_type.model_validate(  # type: ignore[invalid-argument-type]  # Why: the raw-dict/raw-JSON arm — model_validate rejects non-dict shapes itself, the same boundary the registry's conversion runs.
+                payload, by_name=True, by_alias=True
+            )
         except ValidationError as exc:
             last = exc
     received = ", ".join(type(p).__name__ for p in payloads) or "no values"
@@ -829,6 +833,11 @@ class NodeDecl:
     # wiring face refuses a TTL without the opt-in and a non-positive TTL.
     cache: bool = False
     cache_ttl: float | None = None
+    #: The compile-time result type resolved from the declaration's return
+    #: annotation (a step's body, a loop's ``Done`` payload, or a join's
+    #: element list). Fork override validation reads it to validate a
+    #: replacement value before any write transaction opens.
+    result_type: object = None
 
     @property
     def waits_on(self) -> tuple[str, ...]:
@@ -1064,6 +1073,89 @@ def declared_exit_return(body: object) -> bool:
         if origin is Union or origin is UnionType or origin is list:
             stack.extend(get_args(ann))
     return False
+
+
+def union_types(types: Sequence[object]) -> object:
+    """Combine resolved annotation members into one annotation, deduplicated."""
+    unique: list[object] = []
+    for item in types:
+        if item not in unique:
+            unique.append(item)
+    if not unique:
+        return object
+    combined: Any = unique[0]
+    for member in unique[1:]:
+        try:
+            combined = combined | member
+        except TypeError:
+            return object
+    return cast("object", combined)
+
+
+def _unwrap_exit_annotation(annotation: object) -> object:
+    """The data result type behind a declared return annotation.
+
+    An ``Exit[T]`` body's persisted result is the payload ``T``, so an
+    override of that step validates against ``T``. Unions of data and
+    ``Exit[data]`` collapse to the data union.
+    """
+    from types import UnionType
+    from typing import Union
+
+    if annotation is Exit or get_origin(annotation) is Exit:
+        args = get_args(annotation)
+        return args[0] if args else object
+    origin = get_origin(annotation)
+    if origin is Union or origin is UnionType:
+        return union_types([_unwrap_exit_annotation(member) for member in get_args(annotation)])
+    if origin is list:
+        args = get_args(annotation)
+        if args:
+            return list[_unwrap_exit_annotation(args[0])]
+    return annotation
+
+
+def result_type_from_body(body: object) -> object:
+    """Resolve one body's compile-time result type (``object`` when unknown)."""
+    if body is None:
+        return object
+    try:
+        inner = inner_fn(body)
+        hints = body_hints(cast("Callable[..., object]", inner))
+    except Exception:
+        return object
+    if "return" not in hints:
+        return object
+    return _unwrap_exit_annotation(hints["return"])
+
+
+def _list_result_type(element: object) -> object:
+    return list[element]
+
+
+def _json_array_element_type(annotation: object) -> tuple[object, bool] | None:
+    """Element type and certainty for an annotation that may persist as an array."""
+    from types import UnionType
+    from typing import Union
+
+    origin = get_origin(annotation)
+    if origin is Union or origin is UnionType:
+        members = get_args(annotation)
+        array_members = [_json_array_element_type(member) for member in members]
+        present = [item for item in array_members if item is not None]
+        if not present:
+            return None
+        element = union_types([item[0] for item in present])
+        definite = len(present) == len(members) and all(item[1] for item in present)
+        return element, definite
+    container = origin or annotation
+    if container not in (list, tuple, Sequence):
+        return None
+    args = get_args(annotation)
+    if container is tuple and len(args) > 1 and args[-1] is not Ellipsis:
+        return union_types(args), True
+    # A Sequence may be an array-backed list/tuple or a scalar such as bytes.
+    return (args[0] if args else object), container in (list, tuple)
 
 
 def step[R](
@@ -1415,6 +1507,7 @@ def step[R](
             cache=cache,
             cache_ttl=duration_seconds(cache_ttl),
             kind="gather" if len(keys) > 1 else "step",
+            result_type=result_type_from_body(body),
         )
     )
     return cast(
@@ -1585,6 +1678,7 @@ def map_source[S, R](
             parents=(source.key,),
             on_failure=on_failure,
             kind="map_join",
+            result_type=_list_result_type(result_type_from_body(body)),
         )
     )
     item_type = getattr(body, "__annotations__", {}).get("return", object)
@@ -1961,6 +2055,9 @@ def _attach_route[S](
             parents=(source.key,),
             on_failure=on_failure,
             kind="map_join",
+            result_type=_list_result_type(
+                union_types([result_type_from_body(arm.body) for arm in normalized.values()])
+            ),
         )
     )
     return cast(
@@ -2082,6 +2179,25 @@ def gather[R](
     for p in promises:
         if p.graph is not recorder:
             graph.record_smuggle(node_key, p.key)
+    element_types: list[object] = []
+    for promise in promises:
+        parent_node = promise.graph.nodes.get(promise.key)
+        if parent_node is not None and parent_node.result_type is not None:
+            element_types.append(parent_node.result_type)
+        else:
+            element_types.append(getattr(promise, "data_type", object))
+    result_type = _list_result_type(union_types(element_types))
+    array_element_types = [_json_array_element_type(item) for item in element_types]
+    if array_element_types and all(item is not None for item in array_element_types):
+        arrays = cast("list[tuple[object, bool]]", array_element_types)
+        # JSONB persists tuples as arrays too. When every parent produces an
+        # array the gather flattens one level. Optional arrays permit both the
+        # flattened shape and the ordinary parent list.
+        flat_result_type = _list_result_type(union_types([item[0] for item in arrays]))
+        if all(item[1] for item in arrays):
+            result_type = flat_result_type
+        else:
+            result_type = union_types([result_type, flat_result_type])
     graph.add(
         NodeDecl(
             key=node_key,
@@ -2091,6 +2207,7 @@ def gather[R](
             parents=tuple(p.key for p in promises),
             on_failure=on_failure,
             kind="gather",
+            result_type=result_type,
         )
     )
     return cast(
@@ -2184,6 +2301,7 @@ def chain_source(
             kind="chain_source",
             chain=chain,
             execution_policy=resolved,
+            result_type=result_type_from_body(source_body),
         )
     )
     return Promise(node_key, None, graph)
@@ -2271,6 +2389,7 @@ def chain_barrier(
         barrier_start = source_node.chain.start
     from taskq.workflows._barrier import chain_barrier_body
 
+    barrier_body = chain_barrier_body(source.key, barrier_start, barrier_steps)
     graph.add(
         NodeDecl(
             key=node_key,
@@ -2285,9 +2404,10 @@ def chain_barrier(
             # declaration (a smuggled source, whose graph E7 refuses) reaches
             # the body with no chain, and the body fails loudly rather than
             # reporting an empty account.
-            body=chain_barrier_body(source.key, barrier_start, barrier_steps),
+            body=barrier_body,
             kind="chain_barrier",
             barrier_source=source.key,
+            result_type=result_type_from_body(barrier_body),
         )
     )
     return Promise(node_key, ChainBarrierSummary, graph)

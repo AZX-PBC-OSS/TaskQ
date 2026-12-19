@@ -219,13 +219,14 @@ def encode_result(value: object) -> dict[str, object] | None:
 
 
 #: The runner's envelope key set (the bounded-collect reconciliation): the
-#: non-truncated envelope is one key (``{"value": …}``); the
-#: ``_bounded_collect``'s truncated envelope adds exactly the two honest
+#: non-truncated envelope is one key (``{"value": …}``); an early-exit row
+#: adds the ``exit`` marker beside its payload (``{"value": … , "exit": true}``);
+#: the ``_bounded_collect``'s truncated envelope adds the two honest
 #: markers (the ``__truncated__`` count + the ``detail_home`` pointer).
-#: A body's bare dict return never collides with either shape —
+#: A body's bare dict return never collides with any of those shapes —
 #: ``encode_result`` wraps it, so the decode sees the body's dict inside
 #: the envelope's ``value``, never at the envelope's own key set.
-_RESULT_ENVELOPE_KEYS: frozenset[str] = frozenset({"value", "__truncated__", "detail_home"})
+_RESULT_ENVELOPE_KEYS: frozenset[str] = frozenset({"value", "exit", "__truncated__", "detail_home"})
 
 
 def decode_result(
@@ -237,7 +238,8 @@ def decode_result(
     """jsonb decoded once: asyncpg returns ``str`` on un-coded
     connections — parse through the estate's seam, never per call site.
     The runner's own envelope unwraps BY ITS KNOWN KEY SET — ``value``
-    alone (the pre-fix envelope) or ``value`` + the truncation markers
+    alone (the pre-fix envelope), ``value`` + the exit marker (the early
+    exit's typed payload envelope), or ``value`` + the truncation markers
     (``__truncated__``, ``detail_home``; the bounded collect's shape) —
     not by ``len(decoded) == 1``: the truncated envelope is THREE keys,
     and the consumer's typed decode must see the declared ``list[...]``

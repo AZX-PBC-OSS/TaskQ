@@ -22,7 +22,7 @@ processing or cancellation never holds a transaction or a pooled connection.
 
 from __future__ import annotations
 
-from collections.abc import AsyncGenerator, AsyncIterator, Callable, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Collection, Mapping, Sequence
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -35,6 +35,7 @@ from taskq._io_redact import BoundedValueView, WalkBudget, bounded_value_view
 from taskq._json import dumps_jsonb_str
 from taskq._json import loads as _json_loads
 from taskq._query import InvalidQueryError
+from taskq.actor_config import UNSET
 from taskq.backend._protocol import (
     EVENT_KIND_DECISION,
     JOB_STATUS_VALUES,
@@ -58,6 +59,7 @@ from taskq.inspection import (
     validate_timeout,
 )
 from taskq.workflows._cache import result_hash_metadata
+from taskq.workflows._sql_fork import fork_sql
 from taskq.workflows._sql_review import ReviewSql, review_sql
 from taskq.workflows._status import (
     WorkflowStatus,
@@ -67,7 +69,14 @@ from taskq.workflows._status import (
 from taskq.workflows.api._runner_codec import decode_flow_input, decode_result
 from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
 from taskq.workflows.api._sql_runner import INPUT_KEY, ITEM_KEY, WF_ARGS_KEY
-from taskq.workflows.targets import StepTarget
+from taskq.workflows.fork import (
+    ForkRunResult,
+    ForkSourceNotFoundError,
+    ForkWorkflowMismatchError,
+    execute_fork,
+    normalize_run_key_argument,
+)
+from taskq.workflows.targets import StepOverride, StepTarget, StepTargetLike
 
 if TYPE_CHECKING:
     import asyncpg
@@ -626,6 +635,76 @@ class RunReviewer:
         )
         self._statement_timeout_ms = statement_timeout_ms(DEFAULT_STATEMENT_TIMEOUT_S)
         self._redact_hooks: dict[str, Callable[[str], str]] = {}
+
+    async def fork_run(
+        self,
+        source_run_id: JobId,
+        *,
+        overrides: Mapping[StepTargetLike, object] | Sequence[StepOverride] | None = None,
+        from_steps: Collection[StepTargetLike] = (),
+        input: object = UNSET,
+        key: str | None = None,
+        run_key: str | None = None,
+        priority: int | None = None,
+        max_active_runs: int | None = None,
+        bypass_cache: bool = True,
+        principal: object = None,
+        reason: str | None = None,
+    ) -> ForkRunResult:
+        """Fork a terminal run, resolving its workflow through ``workflow_app``.
+
+        The source root's declared workflow name is resolved against the
+        reviewer's ``workflow_app`` before any write transaction opens; an
+        absent app or unknown workflow raises
+        :class:`~taskq.workflows.ForkWorkflowMismatchError`.
+        """
+        from taskq.workflows._sql import WorkflowSql
+
+        run = coerce_job_id(source_run_id, what="source_run_id")
+        normalize_run_key_argument(key, run_key)
+        sql = fork_sql(self._schema)
+        async with self._read_session() as conn:
+            root = await conn.fetchrow(sql.source_root, run)
+        if root is None:
+            raise ForkSourceNotFoundError(run)
+        raw_metadata: object = root["metadata"]
+        decoded: object = (
+            _json_loads(raw_metadata) if isinstance(raw_metadata, str) else raw_metadata
+        )
+        metadata: dict[str, object] = (
+            cast("dict[str, object]", decoded) if isinstance(decoded, dict) else {}
+        )
+        workflow = metadata.get("workflow")
+        workflow_name = workflow if isinstance(workflow, str) else None
+        if (
+            self._workflow_app is None
+            or workflow_name is None
+            or not self._workflow_app.has(workflow_name)
+        ):
+            raise ForkWorkflowMismatchError(
+                run,
+                expected_workflow=None,
+                source_workflow=workflow_name,
+            )
+        compiled = self._workflow_app.get(workflow_name)
+        return await execute_fork(
+            compiled,
+            self._pool,
+            self._schema,
+            source_run_id=run,
+            overrides=overrides,
+            from_steps=from_steps,
+            input=input,
+            key=key,
+            run_key=run_key,
+            priority=priority,
+            max_active_runs=max_active_runs,
+            bypass_cache=bypass_cache,
+            principal=principal,
+            reason=reason,
+            acquire_timeout=self._acquire_timeout,
+            wsql=WorkflowSql.build(self._schema),
+        )
 
     @asynccontextmanager
     async def _read_session(self) -> AsyncGenerator[asyncpg.pool.PoolConnectionProxy]:

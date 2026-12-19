@@ -45,7 +45,7 @@ split readable without creating a second execution semantics.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncGenerator, Callable, Mapping
+from collections.abc import AsyncGenerator, Callable, Collection, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -61,6 +61,7 @@ from pydantic import BaseModel
 from taskq._ids import new_uuid
 from taskq._json import dumps_jsonb_str
 from taskq._json import loads as _json_loads
+from taskq.actor_config import UNSET
 from taskq.backend._protocol import ConnLike, JobId, JobStatus
 from taskq.constants import DEFAULT_DISPATCHER_COMMAND_TIMEOUT
 from taskq.exceptions import RetryAfter, Snooze
@@ -234,6 +235,7 @@ from taskq.workflows.chain import (
 )
 from taskq.workflows.definitions import FanInBoundExceededError, validate_fork
 from taskq.workflows.engine import finalize_node
+from taskq.workflows.fork import ForkRunResult, execute_fork
 from taskq.workflows.ledger import (
     LedgerClaim,
     RunClaim,
@@ -242,6 +244,7 @@ from taskq.workflows.ledger import (
     step_idempotency_key,
     step_idempotency_scope,
 )
+from taskq.workflows.targets import StepOverride, StepTargetLike
 
 __all__ = ["FlowRunner", "StepContext", "VanishedNodeError", "WorkflowRunError"]
 
@@ -1230,6 +1233,48 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
 
             raise SchemaNotMigratedError(self.schema) from exc
         return claim
+
+    async def fork_run(
+        self,
+        source_run_id: JobId,
+        *,
+        overrides: Mapping[StepTargetLike, object] | Sequence[StepOverride] | None = None,
+        from_steps: Collection[StepTargetLike] = (),
+        input: object = UNSET,
+        key: str | None = None,
+        run_key: str | None = None,
+        priority: int | None = None,
+        max_active_runs: int | None = None,
+        bypass_cache: bool = True,
+        principal: object = None,
+        reason: str | None = None,
+    ) -> ForkRunResult:
+        """Create an immutable forked run from a terminal source run.
+
+        ``overrides`` replaces named static step results; ``from_steps`` re-runs
+        the named nodes and their downstream closure; ``input`` replaces the
+        run input without reusing ``None`` as the omission sentinel. The
+        source run is never mutated. See :mod:`taskq.workflows.fork` for the
+        acceptance rules and typed refusals.
+        """
+        return await execute_fork(
+            self.compiled,
+            self.pool,
+            self.schema,
+            source_run_id=source_run_id,
+            overrides=overrides,
+            from_steps=from_steps,
+            input=input,
+            key=key,
+            run_key=run_key,
+            priority=priority,
+            max_active_runs=max_active_runs,
+            bypass_cache=bypass_cache,
+            principal=principal,
+            reason=reason,
+            acquire_timeout=self._acquire_timeout,
+            wsql=self.wsql,
+        )
 
     @staticmethod
     def _refuse_claim_capability_drift(
@@ -2747,6 +2792,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
                             self.pool,
                             self.wsql,
                             address=cache_address,
+                            metadata=row.get("metadata"),
                             acquire_timeout=self._acquire_timeout,
                         )
                         if hit is not None:

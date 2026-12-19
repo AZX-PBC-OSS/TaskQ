@@ -772,6 +772,15 @@ def _build_inventory(schema: str) -> dict[str, list[str]]:
     # placeholder (they bind the schema as a parameter), and the package is
     # outside the walk's roots, so they are registered here explicitly — the
     # same guard, one level of pointer away.
+    # Workflow fork statements live under taskq.workflows, which is outside
+    # the walk roots, so their rendered bundle is registered explicitly.
+    from taskq.workflows._sql_fork import ForkSql, fork_sql
+
+    fork_bundle = fork_sql(schema)
+    for field in fields(ForkSql):
+        value: object = getattr(fork_bundle, field.name)
+        if isinstance(value, str):
+            add(f"taskq.workflows._sql_fork:ForkSql.{field.name}", value)
     for name, body in (
         ("taskq.doctor.fetchers:_ENGINE_SETTINGS_SQL", doctor_fetchers._ENGINE_SETTINGS_SQL),  # pyright: ignore[reportPrivateUsage]  # Why: the production text the doctor runs, never a restated copy.
         (

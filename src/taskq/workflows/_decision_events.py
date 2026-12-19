@@ -47,6 +47,7 @@ __all__ = [
     "emit_exit_selected",
     "emit_loop_completed",
     "emit_route_decisions",
+    "emit_run_forked",
     "emit_step_skipped",
     "emit_step_skipped_batch",
     "exit_metadata",
@@ -64,6 +65,7 @@ EXIT_SELECTED_DECISION = "exit.selected"
 STEP_SKIPPED_DECISION = "step.skipped"
 LOOP_COMPLETED_DECISION = "loop.completed"
 CACHE_HIT_DECISION = "cache.hit"
+RUN_FORKED_DECISION = "run.forked"
 
 #: Why a node row was marked skipped. ``"route"`` is reserved for a route that
 #: materialises skipped arm rows; typed route forks only create chosen rows.
@@ -473,5 +475,37 @@ async def emit_cache_hit(
         map_index=map_index,
         attempt=attempt,
         claim_epoch=claim_epoch,
+        acquire_timeout=acquire_timeout,
+    )
+
+
+async def emit_run_forked(
+    pool: asyncpg.Pool,
+    wsql: WorkflowSql,
+    *,
+    job_id: JobId,
+    source_run_id: JobId,
+    overridden_steps: Sequence[str],
+    from_steps: Sequence[str],
+    seeded_steps: Sequence[str],
+    pending_steps: Sequence[str],
+    input_replaced: bool,
+    acquire_timeout: float | None = None,
+) -> None:
+    """Emit the post-commit ``run.forked`` decision on the forked run root."""
+    await _record_engine_decision(
+        pool,
+        wsql,
+        job_id=job_id,
+        name=RUN_FORKED_DECISION,
+        outcome="forked",
+        data={
+            "source_run_id": str(source_run_id),
+            "overridden_steps": list(overridden_steps),
+            "from_steps": list(from_steps),
+            "seeded_steps": list(seeded_steps),
+            "pending_steps": list(pending_steps),
+            "input_replaced": input_replaced,
+        },
         acquire_timeout=acquire_timeout,
     )

@@ -61,7 +61,9 @@ from taskq.workflows.api._graph import (
     Promise,
     WorkflowBuildError,
     active_graph,
+    union_types,
 )
+from taskq.workflows.api._hints import body_hints, inner_fn
 
 __all__ = [
     "Done",
@@ -233,6 +235,41 @@ def escalation_bindings(
     )
 
 
+def _loop_result_type(body: BodyFn) -> object:
+    """The loop's result type: the payload type of its ``Done[...]`` return.
+
+    A loop body returns ``Done[Payload] | Refine[Carry]``; the loop node's
+    persisted result is the ``Done`` payload, so a whole-node fork override
+    validates against that payload type.
+    """
+    from types import UnionType
+    from typing import Union, get_args, get_origin
+
+    try:
+        inner = inner_fn(body)
+        if not callable(inner):
+            return object
+        hints = body_hints(inner)
+    except Exception:
+        return object
+    if "return" not in hints:
+        return object
+    done_types: list[object] = []
+    stack: list[object] = [hints["return"]]
+    while stack:
+        annotation = stack.pop()
+        if annotation is None:
+            continue
+        if annotation is Done or get_origin(annotation) is Done:
+            args = get_args(annotation)
+            done_types.append(args[0] if args else object)
+            continue
+        origin = get_origin(annotation)
+        if origin is Union or origin is UnionType or origin is list:
+            stack.extend(get_args(annotation))
+    return union_types(done_types)
+
+
 def loop(
     name: str,
     body: BodyFn,
@@ -340,6 +377,7 @@ def loop(
         loop_spec=spec,
         loop_body=body,
         loop_until=until,
+        result_type=_loop_result_type(body),
     )
     graph.add(node)
     return Promise(name, object, graph)

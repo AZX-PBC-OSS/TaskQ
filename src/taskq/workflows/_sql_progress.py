@@ -174,10 +174,10 @@ WHERE (j.metadata->>'flow_id')::uuid = $1::uuid
 # 10. the user's ``aggregate=`` fn input (decision c): the children's
 # result rows — a read; the fn runs over these at read time. Ordered by
 # ``id`` to match the join's ordered parent read and use the ``(parent_id, id)``
-# index. No join node exists for this (the dataflow-only fence: the join is for
-# dataflow, progress aggregation is observability).
+# index. Metadata lets a seeded fork's auto-join supply the same full collect
+# when the fork has no item rows.
 PROGRESS_CHILD_RESULTS_SQL = """\
-SELECT id, step_key, status::text AS status, result
+SELECT id, step_key, status::text AS status, result, metadata
 FROM {schema}.jobs
 WHERE parent_id = $1::uuid AND status = 'succeeded' AND result IS NOT NULL
 ORDER BY id

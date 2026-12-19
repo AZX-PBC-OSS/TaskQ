@@ -139,6 +139,18 @@ from taskq.workflows.chain import (
     chain_start,
 )
 from taskq.workflows.definitions import FanInBoundExceededError
+from taskq.workflows.fork import (
+    ForkOverrideValidationError,
+    ForkPlanTooLargeError,
+    ForkRequestConflictError,
+    ForkRunResult,
+    ForkSourceNotFoundError,
+    ForkSourceNotTerminalError,
+    ForkSourceStateError,
+    ForkWorkflowMismatchError,
+    UnsupportedForkTargetError,
+    WorkflowForkError,
+)
 from taskq.workflows.ledger import RunClaim
 from taskq.workflows.review import (
     HoldSummary,
@@ -155,7 +167,7 @@ from taskq.workflows.review import (
     TracePage,
     UpstreamInput,
 )
-from taskq.workflows.targets import StepTarget
+from taskq.workflows.targets import StepOverride, StepTarget, StepTargetLike
 
 __all__ = [
     "CLEAR_POLICY",
@@ -193,6 +205,14 @@ __all__ = [
     "FanInBoundExceededError",
     "FiniteReservationCohort",
     "FlowRunner",
+    "ForkOverrideValidationError",
+    "ForkPlanTooLargeError",
+    "ForkRequestConflictError",
+    "ForkRunResult",
+    "ForkSourceNotFoundError",
+    "ForkSourceNotTerminalError",
+    "ForkSourceStateError",
+    "ForkWorkflowMismatchError",
     "GateDecl",
     "HitlClient",
     "HitlListener",
@@ -233,16 +253,20 @@ __all__ = [
     "Step",
     "StepContext",
     "StepIOView",
+    "StepOverride",
     "StepSummary",
     "StepTarget",
+    "StepTargetLike",
     "TerminalEffect",
     "TimerWake",
     "TraceEvent",
     "TraceKind",
     "TracePage",
+    "UnsupportedForkTargetError",
     "UpstreamInput",
     "WorkflowApp",
     "WorkflowBuildError",
+    "WorkflowForkError",
     "WorkflowPolicyError",
     "WorkflowRetryOverride",
     "WorkflowRunCancelledError",

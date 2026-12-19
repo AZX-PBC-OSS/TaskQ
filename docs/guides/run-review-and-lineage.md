@@ -13,10 +13,15 @@ run roots, node jobs, dependency edges, step ledger rows, hold signals, and
 - `taskq.web.runs.create_router` for a standalone, fail-closed JSON HTTP router
   over `RunReviewer` and `JobInspector`.
 - The Admin UI pages that consume the same services.
+- `FlowRunner.fork_run` and `RunReviewer.fork_run` for creating immutable,
+  lineage-linked forked runs.
 
-The Python services are read-only and return trusted data or presentation
-views. The HTTP router and Admin UI only expose presentation views, so redaction
-and display bounds happen before a response leaves the process.
+Read methods return trusted data or presentation views. Writes happen only
+through explicit verbs such as `RunReviewer.fork_run` and
+`FlowRunner.fork_run`, which create a new forked run in one atomic transaction
+and never mutate the source run's rows. The HTTP router and Admin UI only
+expose presentation views, so redaction and display bounds happen before a
+response leaves the process.
 
 ## Recording decisions
 
@@ -94,7 +99,8 @@ The workflow engine records two durability classes of metadata on `jobs.metadata
 that survive event retention:
 
 - **Transition-atomic metadata** written inside the transition's own transaction:
-  `wf_route`, `wf_skip`, `wf_exit`, `wf_loop_outcome`, and `wf_result_hash`.
+  `wf_route`, `wf_skip`, `wf_exit`, `wf_loop_outcome`, `wf_result_hash`, and the
+  fork's `wf_fork`, `wf_fork_seed`, and `wf_bypass_cache`.
 - **Best-effort post-commit receipts** written after finalize so a receipt write
   failure never fails a committed step: `wf_cache_hit` (logs
   `step-cache-receipt-lost` if lost) and `wf_collect_truncated` (logs
@@ -102,8 +108,8 @@ that survive event retention:
 
 Engine decision events in `job_events` are emitted best-effort after commit for
 structural transitions (`route.selected`, `route.rejected`, `exit.selected`,
-`step.skipped`, `loop.completed`, and `cache.hit`), not for per-item fan-out
-churn; check `taskq.decision.persist_failures` for sink errors and use the
+`step.skipped`, `loop.completed`, `cache.hit`, and `run.forked`), not for
+per-item fan-out churn; check `taskq.decision.persist_failures` for sink errors and use the
 transition-atomic `jobs.metadata` fields as the authoritative record of
 committed transitions.
 
@@ -128,7 +134,7 @@ Constructor parameters:
 
 | Parameter | Purpose |
 |---|---|
-| `pool` | PostgreSQL connection pool used for bounded read-only checkouts. |
+| `pool` | PostgreSQL connection pool used for bounded checkouts and the fork creation transaction. |
 | `schema` | Migrated schema name. |
 | `workflow_app` | Optional `WorkflowApp` whose declared `redact=` hooks apply to presentation views. |
 | `acquire_timeout` | Bound on each pool checkout wait, in seconds. |
@@ -148,6 +154,7 @@ Methods:
 | `get_step_io_view(run_id, target, *, include_upstream=True, max_parents=50, max_parent_bytes=512 * 1024, max_total_bytes=None, budget=WalkBudget())` | Always-redacted, walk-budgeted `StepIOView | None`. |
 | `iter_step_inputs(run_id, target, *, batch_size=16)` | Async iterator of raw `ResolvedInput` values streamed in bounded batches. |
 | `list_decisions(run_id, *, target=None, cursor=None, limit=100)` | `DecisionPage` plus `decisions_possibly_pruned`. |
+| `fork_run(source_run_id, *, overrides=None, from_steps=(), input=UNSET, key=None, run_key=None, priority=None, max_active_runs=None, bypass_cache=True, principal=None, reason=None)` | `ForkRunResult` for a new or idempotently adopted forked run; resolves the source workflow through `workflow_app`. |
 | `cursor_for_run(summary)` | Opaque cursor anchored on one run summary. |
 
 Paged methods use forward-only live keyset pagination. A row committed behind
@@ -160,6 +167,93 @@ are each bounded at 100 rows. `RunReview.holds_truncated` and
 `RunReview.child_flow_ids_truncated` report when those projections were
 capped. The derived status reads the canonical in-row hold fence on every node
 (`metadata ? 'hold'`), so a truncated hold summary never changes the verdict.
+
+### Forking a workflow run
+
+`FlowRunner.fork_run` and `RunReviewer.fork_run` create a new run that copies
+and overrides a source run's node rows without touching the source run. The
+source must be terminal (`succeeded`, `failed`, or `cancelled`). Forking is
+best-effort replay: TaskQ copies recorded results and runs new downstream work
+but does not sandbox clocks, network calls, or external side effects.
+
+```python no-exec - needs a terminal run id, a live PostgreSQL pool, and a compiled workflow or workflow_app
+from taskq.actor_config import UNSET
+from taskq.workflows import ForkRunResult, StepTarget
+
+result: ForkRunResult = await runner.fork_run(
+    source_run_id,
+    overrides={StepTarget.parse("score"): {"n": 42}},
+    from_steps=(),
+    input=UNSET,
+    run_key="retry-score",
+    priority=5,
+    bypass_cache=True,
+    principal=principal,
+    reason="corrected upstream score",
+)
+```
+
+The call accepts at least one of `overrides`, `from_steps`, or a replaced
+`input`:
+
+| Argument | Contract |
+|---|---|
+| `overrides` | Mapping from `StepTargetLike` (`str`, `(step_key, map_index)`, or `StepTarget`) or a sequence of `StepOverride(target, value)`. Values are validated before any write against the step's compile-time `NodeDecl.result_type`; `Exit(...)` sentinels are refused. |
+| `from_steps` | Collection of static targets to re-run along with their transitive downstream closure. |
+| `input` | Replacement run input. `UNSET` (the default, imported from `taskq.actor_config`) inherits the source input; any other value, including `None`, replaces it and re-runs parentless and `ctx.input`-reading nodes. |
+| `key` / `run_key` | Run-key aliases. Supplying disagreeing values raises `ValueError`. Reusing a run key with the same canonical request hash returns the existing fork; a different request raises `ForkRequestConflictError`. |
+| `priority` | Per-call priority override for every row the fork materializes. |
+| `max_active_runs` | Per-call cap that may only tighten the workflow's declared active-run cap. |
+| `bypass_cache` | Defaults to `True`. Fresh downstream rows carry `metadata.wf_bypass_cache = true` and skip warm `wf_step_cache` entries; `False` allows cache hits. |
+| `principal` / `reason` | Optional operator attribution. A supplied principal writes one `admin_audit` row with action `workflow.fork`. |
+
+Node partition and row invariants:
+
+- Upstream overridden and copied nodes are written as seeded `succeeded` rows
+  (`attempt = 0`, `started_at = NULL`, `deps_pending = 0`, explicit
+  `metadata.wf_fork_seed.mode` of `overridden` or `copied`, recomputed
+  `wf_result_hash`, and recomputed `result_expires_at`). Seeded rows have zero
+  `wf_step_ledger`, `job_attempts`, and `wf_join_fire` rows, never copy a
+  source `wf_cache_hit`, and overridden values are never stored in
+  `wf_step_cache`.
+- The tainted downstream closure is written as fresh `pending` rows with
+  `deps_pending` equal to the number of pending parents, ready for ordinary
+  `FlowRunner` workers. Edges from copied or overridden parents remain in the
+  new run so argument resolution reads the seeded results.
+- The source root is locked `FOR SHARE`, its terminal status and pre-validated
+  fingerprint are re-checked inside the single write transaction, and no
+  source row is modified.
+- The new root carries `metadata.wf_fork` with `forked_from_run_id`,
+  `overridden_steps`, `from_steps`, `input_replaced`, and the canonical
+  `request_hash`. A best-effort post-commit `run.forked` decision event is
+  written to the new run's event log.
+
+Typed errors exported from `taskq.workflows`:
+
+| Error | Meaning |
+|---|---|
+| `WorkflowForkError` | Base class for every fork refusal. |
+| `ForkSourceNotFoundError` | The source run id does not name a workflow root. |
+| `ForkSourceNotTerminalError` | The source run has not reached a terminal status. |
+| `ForkWorkflowMismatchError` | The source run belongs to another workflow, or its workflow cannot be resolved through `workflow_app`. |
+| `ForkOverrideValidationError` | An override target or value failed validation, including `Exit(...)` values and invalid payloads. |
+| `ForkSourceStateError` | Required copied prerequisites are missing, non-succeeded, or result-expired; `issues` lists every `(step_key, status)`. |
+| `UnsupportedForkTargetError` | The target or live closure uses a topology outside the current static fork scope. |
+| `ForkPlanTooLargeError` | The materialized row count or aggregate seeded result bytes exceed the configured plan budget. |
+| `ForkRequestConflictError` | A run key was already used for a fork with a different canonical request hash. |
+
+Current topology scope: static DAG nodes, `gather` joins, parallel static
+joins, `skip=` predicates, whole-node `loop` overrides (validated against the
+`Done` payload type), `Exit` recovery (descendants of an overridden or re-run
+exit-producing step become clean pending rows without skip envelopes), and
+`input=` replacement. Per-item `map_index` and `iteration` targets, derived
+`<source>.item` and `<source>.item:<tag>` keys, `map_source` and `route()`
+source overrides, direct `<source>.join` overrides, streaming `Chain` steps,
+`chain_source`, and `chain_barrier` nodes are refused with
+`UnsupportedForkTargetError`; copying a truncated `<source>.join` result also
+fails closed with that error. For a non-truncated copied map join,
+`read_map_aggregate` reads the seeded full result when the fork has no item
+rows.
 
 ### Choosing a step target
 
@@ -458,9 +552,10 @@ Both surfaces are described in
 
 ## Operational notes
 
-- All `RunReviewer` and `JobInspector` PostgreSQL reads run in bounded
-  checkouts and `REPEATABLE READ READ ONLY` transactions with a server-side
-  `statement_timeout`.
+- `RunReviewer` inspection reads and all `JobInspector` PostgreSQL reads run
+  in bounded checkouts and `REPEATABLE READ READ ONLY` transactions with a
+  server-side `statement_timeout`. Fork creation uses the separate validation
+  and single write-transaction path described above.
 - `taskq.web.runs` imports `taskq.workflows` lazily inside request handlers, so
   importing `taskq`, `taskq.web.admin`, or `taskq.web.runs` does not load the
   workflow engine at module scope.

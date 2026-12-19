@@ -35,7 +35,7 @@ import asyncio
 import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import asyncpg
 import structlog
@@ -299,9 +299,11 @@ async def read_map_aggregate(
 
     Reads succeeded child rows for *parent_id* (the map or route source row's
     id) without writing any workflow state. Child results are ordered
-    deterministically by ``id`` (matching the map join's ordered collect),
-    excluding the map's own auto-join row, and decoded through the canonical
-    result-envelope decoder.
+    deterministically by ``id`` (matching the map join's ordered collect) and
+    decoded through the canonical result-envelope decoder. When a fork
+    materializes only the seeded auto-join, its full collected result supplies
+    the same input; a truncated seeded join fails closed because its detail
+    rows are absent.
 
     Whole-list memory contract: this function fetches and decodes all
     succeeded child results into a single Python list in memory before calling
@@ -318,7 +320,8 @@ async def read_map_aggregate(
     ``read_ms`` measures the elapsed database fetch, row filtering, and
     envelope decoding; ``fn_ms`` measures the synchronous *fn* call alone.
     """
-    from taskq.workflows.api._runner_codec import decode_result
+    from taskq.workflows.api._runner_codec import decode_result, truncation_marker
+    from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
 
     t_read = time.perf_counter()
     async with pool.acquire() as conn:
@@ -326,17 +329,53 @@ async def read_map_aggregate(
         if fn is None:
             fn = await _resolve_declared_aggregate(conn, wsql, flow_id, parent_id)
 
-    # Exclude the map's auto-join row (<parent>.join), which rides the same
-    # parent_id and holds the collected list. Keep all item rows (including
-    # route arms <parent>.item:<type-tag>, even if a route type is named join).
+    # Keep all item rows (including route arms <parent>.item:<type-tag>, even
+    # if a route type is named join). A fork may instead materialize only the
+    # seeded auto-join; its full result is the same aggregate input.
+    join_rows = [
+        r
+        for r in rows
+        if ".item:" not in str(r["step_key"]) and str(r["step_key"]).endswith(".join")
+    ]
     rows = [
         r
         for r in rows
         if ".item:" in str(r["step_key"]) or not str(r["step_key"]).endswith(".join")
     ]
-    results: list[Any] = [
-        decode_result(r["result"], node_id=r.get("id"), step_key=str(r["step_key"])) for r in rows
-    ]
+    results: list[Any] = []
+    if not rows and len(join_rows) == 1:
+        join_row = join_rows[0]
+        raw_metadata = join_row["metadata"]
+        metadata: object = _loads(raw_metadata) if isinstance(raw_metadata, str) else raw_metadata
+        seed: object = None
+        if isinstance(metadata, dict):
+            seed = cast("dict[str, object]", metadata).get("wf_fork_seed")
+        if isinstance(seed, dict):
+            raw_result = join_row["result"]
+            carries_marker, _marker = truncation_marker(raw_result)
+            if carries_marker:
+                raise WorkflowResultDetailUnavailableError(
+                    node_id=join_row["id"],
+                    step_key=str(join_row["step_key"]),
+                    reason="the seeded map join is truncated and its item detail rows are absent",
+                )
+            joined: object = decode_result(
+                raw_result,
+                node_id=join_row["id"],
+                step_key=str(join_row["step_key"]),
+            )
+            if not isinstance(joined, list):
+                raise WorkflowResultDetailUnavailableError(
+                    node_id=join_row["id"],
+                    step_key=str(join_row["step_key"]),
+                    reason="the seeded map join's result is not a list",
+                )
+            results = list(cast("list[Any]", joined))
+    else:
+        results = [
+            decode_result(r["result"], node_id=r.get("id"), step_key=str(r["step_key"]))
+            for r in rows
+        ]
     read_ms = (time.perf_counter() - t_read) * 1000
     value: object = results
     fn_ms = 0.0
