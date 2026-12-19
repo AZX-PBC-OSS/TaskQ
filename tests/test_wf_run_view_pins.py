@@ -906,6 +906,11 @@ def test_positive_ctx_probe_errors_fail_the_type_gate(
             return {1: {"reportGeneralTypeIssues"}}
         return {1: {"rule"}}
 
+    monkeypatch.setattr(
+        _gate,
+        "_verify_checker_versions",
+        lambda: (_gate.PYRIGHT_VERSION, _gate.TY_VERSION),
+    )
     monkeypatch.setattr(_gate, "_pyright_errors", checker_errors)
     monkeypatch.setattr(_gate, "_ty_errors", lambda _probe: {1: {"rule"}})
 

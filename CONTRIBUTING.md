@@ -44,9 +44,10 @@ Every command target above takes an `env` prerequisite that verifies the environ
 
 #### The `tors` dependency and the local `tors` checkout
 
-`tors` (`tors>=0.25.0`) is a core dependency, like `dotenvmodel`: it is
-published by the same org (AZX PBC) as TaskQ. It accelerates the
-escape-parity NUL scan that guards `MAX_RESULT_BYTES` and provides the
+`tors` (declared in `pyproject.toml`, currently `tors>=0.28.0`) is a core
+dependency, like `dotenvmodel`: it is published by the same org (AZX PBC) as
+TaskQ. It accelerates the escape-parity NUL scan that guards
+`MAX_RESULT_BYTES` and provides the
 Rust redaction primitives behind exception-text scrubbing
 (`tests/test_json_deserialization.py` pins the scan against an independent
 oracle). `make install` covers it: the requirement resolves `tors` from

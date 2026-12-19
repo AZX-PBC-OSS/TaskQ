@@ -3,7 +3,7 @@ returns the TYPED UNION (the declared decision models joined with the
 house ``Expired`` member), so the CHECKER forces the fail-close arm.
 
 Each ``MUST_ERROR(rules...)`` marker names a wrong-shape body that must
-RED on both pinned checkers (pyright 1.1.414, ty 0.0.85) with a rule-id
+RED on both pinned checkers (``[dependency-groups].typeprobe``) with a rule-id
 from the marker's DECLARED set.
 
 The bare-unwrap marker ran

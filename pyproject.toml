@@ -34,8 +34,10 @@ dependencies = [
     # testing variables. >=1.11.0 keeps a declarative DSN subclass on the
     # built-in validation path, so `LibpqPostgresDsn`'s refusal of a `+driver`
     # scheme carries the library's fixed, credential-free scheme diagnostic
-    # instead of a generic "invalid value" one.
-    "dotenvmodel>=1.11.0",
+    # instead of a generic "invalid value" one. >=1.12.0 is the current
+    # same-org sister release; the flat DotEnvConfig subclasses in
+    # settings.py stay compatible with no refactor.
+    "dotenvmodel>=1.12.0",
     # Trail of Bits drop-in fork of orjson carrying fixes for PYSEC-2026-4403
     # through PYSEC-2026-4406 (no upstream orjson fixed release exists; Alpha
     # classifier, maintenance committed through 2027-05-31 — migrate before EOL).
@@ -75,12 +77,24 @@ dependencies = [
     # workflow capture cap uses) and `Rule.kv`'s `split_camel_case` and
     # `separator_equivalence` options, which let one rule mask
     # `aws_secret_access_key` and `secret_access_key` across camelCase,
-    # PascalCase, hyphen, and dotted spellings. Resolves from PyPI or
+    # PascalCase, hyphen, and dotted spellings. >=0.26.0 introduces the strict
+    # auth and API-key header log rules (`auth_headers_strict`,
+    # `api_key_headers`, `bare_bearer_strict`) and `AUTH_HEADER_SCHEMES`
+    # (along with bare ported-origin preservation and `scrub_secrets`
+    # correlation-token preservation). >=0.27.0 adds `Hawk` to
+    # `AUTH_HEADER_SCHEMES`, RFC 9110 single-credential boundary handling for
+    # known schemes, and comma-OWS multi-value list hardening in
+    # `api_key_headers`. >=0.28.0 makes `auth_headers_strict` fail closed on
+    # unknown-scheme and schemeless Authorization values (and padded `name=`
+    # tails), preserves valid PEM private-key and owner-valid anchors inside
+    # auth and API-key headers, and recognizes punctuation delimiters after
+    # `bare_bearer` / `bare_bearer_strict` credentials.
+    # Resolves from PyPI or
     # the operator's index; do NOT point this requirement at a local path. `tors`
     # owns its Rust benchmarks and complexity/scaling suite (`tors/benches/`,
     # `test_scaling_pins.py`, `test_gil_release.py`); TaskQ owns behavioral and
     # correctness parity only.
-    "tors>=0.25.0",
+    "tors>=0.28.0",
     "typer>=0.27.0",
     "uuid-utils>=1.0.0",
 ]
@@ -228,9 +242,9 @@ exclude-newer = "24 hours"
 # via the dev group's docs toolchain) pinned exactly by the lockfile and
 # audited on every bump, so the cooldown adds no protection while delaying
 # same-day security releases.
-# ty is the second probe checker, pinned EXACTLY (0.0.112) by the typeprobe group —
-# the probe gate's reds are asserted against that release, so the quarantine
-# cutoff is waived for it the same way: the pin IS the review.
+# ty is the second probe checker, pinned EXACTLY by the typeprobe group
+# below; the probe gate's reds are asserted against that release, so the
+# quarantine cutoff is waived for it the same way: the pin IS the review.
 exclude-newer-package = { dotenvmodel = "0d", tors = "0d", containerspec = "0d", markupsafe = false, ty = "0d" }
 # Prevent accidental transitive re-introduction of unpatched orjson
 # (PYSEC-2026-4403..4406) via any future dependency or compatibility extra.
@@ -1166,7 +1180,9 @@ dev = [
     "pytest-timeout>=2.4.0",
     "pytest-xdist>=3.9.0",
     "python-multipart>=0.0.32",
-    "pyyaml>=6.0.3",
+    # >=6.0.5: security floor for CVE-2026-142207 (base-60 integer CPU DoS
+    # affecting PyYAML through 6.0.4).
+    "pyyaml>=6.0.5",
     "respx>=0.23.1",
     "ruff>=0.16.5",
     "testcontainers[postgres,redis]>=4.14.2",
@@ -1181,12 +1197,12 @@ dev = [
 # gate exists to keep pinned).
 typeprobe = [
     "pyright==1.1.414",
-    "ty==0.0.112",
+    "ty==1.5.0",
 ]
 # Containerized e2e tier (tests/e2e): container image builds for worker
 # containers. Kept out of the default dev group so plain `uv sync` and
 # non-e2e CI legs don't pull the docker SDK; collection of the tier is
 # gated separately via pytest --e2e (root conftest.py).
 e2e = [
-    "containerspec[build]>=0.6.0",
+    "containerspec[build]>=0.9.0",
 ]

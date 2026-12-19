@@ -882,7 +882,7 @@ class Promise[T_co]:
     runtime cast.
 
     the COVARIANCE (the type-mechanism probes' load-bearing half — proven
-    on pyright 1.1.414 + ty 0.0.85): the type parameter appears in no
+    on the checkers pinned in ``[dependency-groups].typeprobe``): the type parameter appears in no
     method signature — a promise is only ever READ through (its result
     flows downstream), never written — so the checkers infer COVARIANCE:
     ``Promise[Report]`` is a ``Promise[object]``, and a consumer that

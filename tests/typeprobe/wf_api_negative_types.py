@@ -1,5 +1,5 @@
-"""NEGATIVE TYPE PROBES — the flow API's wiring (pyright 1.1.414 +
-ty 0.0.85).
+"""NEGATIVE TYPE PROBES: the flow API's wiring (checkers pinned in
+``[dependency-groups].typeprobe``).
 
 Run:  uv run --no-sync python tests/typeprobe/_gate.py
       (the CI `type-probes` job's single step; the corpus is checked under

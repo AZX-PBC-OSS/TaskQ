@@ -1357,19 +1357,21 @@ def test_bare_scheme_words_in_prose_bind_verbatim(prose: str) -> None:
     [
         "Bearer TokenExpired",
         "Bearer OAuth2",
+        "Bearer credentials missing",
     ],
-    ids=["expired", "scheme-name"],
+    ids=["expired", "scheme-name", "missing-credentials"],
 )
 def test_omitted_bare_bearer_rule_keeps_the_diagnostics_it_would_mangle(
     diagnostic: str,
 ) -> None:
-    """``bare_bearer`` is deliberately left out of the selected rules.
+    """``bare_bearer`` and ``bare_bearer_strict`` are deliberately left out
+    of the selected rules.
 
-    It rewrites scheme-shaped diagnostic phrases such as ``Bearer
-    TokenExpired`` into ``Bearer ***``, which is the operator's answer to
-    "why did this request fail". The second half of this pin is that
-    omission: the diagnosis survives verbatim AND a token behind a token name
-    is still masked."""
+    Both rewrite scheme-shaped diagnostic phrases such as ``Bearer
+    TokenExpired`` and ``Bearer credentials missing`` into ``Bearer ***``,
+    which is the operator's answer to "why did this request fail". The
+    second half of this pin is that omission: the diagnosis survives verbatim
+    AND a token behind a token name is still masked."""
     from taskq.obs._redact_exc import mask_credentials
 
     assert mask_credentials(diagnostic) == diagnostic
@@ -1394,6 +1396,126 @@ def test_rfc6750_challenge_survives_credential_masking() -> None:
     challenge = 'WWW-Authenticate: Bearer realm="admin"'
 
     assert mask_credentials(challenge) == challenge
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            'Authorization: Digest username="u", realm="r", nonce="n", response="abcdef0123"',
+            "Authorization: Digest ***",
+        ),
+        ('Authorization: Hawk id="abc", ts="123", mac="deadbeef"', "Authorization: Hawk ***"),
+        # Real-shaped AWS access keys (AKIA + 16 chars) are correlated by
+        # scrub_secrets first; auth_headers_strict then replaces the whole
+        # structured payload, trading the ~<12-hex> correlation token for
+        # fail-closed masking.
+        ('Authorization: ApiKey key="AKIAIOSFODNN7EXAMPLE"', "Authorization: ApiKey ***"),
+        (
+            "Authorization: AWS4-HMAC-SHA256 "
+            "Credential=AKIAIOSFODNN7EXAMPLE/20261219/us-east-1/s3/aws4_request, "
+            "SignedHeaders=host, Signature=abcdef0123456789",
+            "Authorization: AWS4-HMAC-SHA256 ***",
+        ),
+        ("Authorization: CustomScheme k1, k2", "Authorization: ***"),
+        ("Authorization: opaque_tok status=500", "Authorization: ***"),
+        ("Authorization: granted", "Authorization: ***"),
+        ('Authorization: "Bearer\\"unclosed', 'Authorization: "***'),
+        ('Authorization: "Digest username=\\"u\\"', 'Authorization: "Digest ***'),
+        ("Authorization: opaque_tok, next=2", "Authorization: ***, next=2"),
+    ],
+    ids=[
+        "digest",
+        "hawk",
+        "api-key",
+        "aws4",
+        "unknown-scheme",
+        "schemeless",
+        "single-opaque",
+        "malformed-bearer-quote",
+        "malformed-digest-quote",
+        "boundary-tail",
+    ],
+)
+def test_strict_auth_header_rule_masks_opaque_authorization_values(raw: str, expected: str) -> None:
+    """``auth_headers_strict`` closes the non-Bearer/Token/Basic Authorization
+    schemes and fails closed on opaque, schemeless, and malformed-quote
+    values, while keeping boundary-shaped tails such as ``next=2``."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    out = _scrub_text(raw)
+
+    assert out == expected
+    assert _scrub_text(out) == out
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            '{"Authorization": "Digest username=\\"u\\", response=\\"abcdef0123\\""}',
+            '{"Authorization": "Digest ***"}',
+        ),
+        (
+            "{'Authorization': 'Digest username=\"u\", response=\"abcdef0123\"'}",
+            "{'Authorization': 'Digest ***'}",
+        ),
+        (
+            '{\\"Authorization\\": \\"Digest username=\\\\\\"u\\\\\\", response=\\\\\\"abcdef0123\\\\\\"\\"}',
+            '{\\"Authorization\\": \\"Digest ***\\"}',
+        ),
+    ],
+    ids=["json", "python-repr", "escaped-json"],
+)
+def test_strict_auth_header_rule_masks_digest_in_serialized_frames(raw: str, expected: str) -> None:
+    """SDK errors render headers as JSON, Python reprs, and escaped JSON."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    out = _scrub_text(raw)
+
+    assert "abcdef0123" not in out
+    assert out == expected
+
+
+def test_strict_auth_header_fail_closed_trade_pins_glued_tail_consumption() -> None:
+    """``auth_headers_strict`` can consume a glued tail after a masked
+    credential (``:: 401`` becomes ``***``) while preserving boundary-shaped
+    logfmt tails such as ``status=500``. The trade is deliberate: failing
+    closed beats leaving a credential glued to the next token."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    glued = _scrub_text(f"Authorization: Bearer {_ACCESS_TOKEN} :: 401")
+    assert _ACCESS_TOKEN not in glued
+    assert re.fullmatch(r"Authorization: Bearer~[0-9a-f]{12} \*\*\*", glued), glued
+
+    boundary = _scrub_text(f"Authorization: Bearer {_ACCESS_TOKEN} status=500")
+    assert _ACCESS_TOKEN not in boundary
+    assert re.fullmatch(r"Authorization: Bearer~[0-9a-f]{12} status=500", boundary), boundary
+
+
+def test_nested_pem_block_keeps_its_correlation_token_in_an_auth_header() -> None:
+    """A private-key PEM block survives as its ``PEM~<12-hex>`` correlation
+    token inside an ``Authorization:`` header too, and a certificate block
+    (not a secret family) stays untouched outside auth headers."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    pem = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----"
+    out = _scrub_text(f"Authorization: {pem}")
+    assert "MIIEvQ" not in out
+    assert re.fullmatch(r"Authorization: PEM~[0-9a-f]{12}", out), out
+
+    cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----"
+    assert _scrub_text(f"x: {cert}") == f"x: {cert}"
+
+
+def test_bearer_correlation_token_survives_the_strict_auth_header_rule() -> None:
+    """The ``Bearer~<12-hex>`` token ``scrub_secrets`` writes is a fixed point
+    of the strict auth-header rule, with or without a boundary-shaped tail."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    token = "Authorization: Bearer~72035ff4e252"
+    assert _scrub_text(token) == token
+    assert _scrub_text(f"{token} status=500") == f"{token} status=500"
 
 
 def test_bare_scheme_digitless_long_value_rides_documented() -> None:
@@ -2407,6 +2529,7 @@ _OMITTED_LOG_RULES = frozenset(
         "uri_userinfo_full",
         "uri_userinfo_passwordless",
         "bare_bearer",
+        "bare_bearer_strict",
         "auth_headers_extended",
     }
 )
@@ -2430,12 +2553,17 @@ def test_log_rules_cover_the_tors_log_catalogue() -> None:
         "a tors log rule was neither selected nor documented as omitted"
     )
     # The adoption this pin makes visible: cookie values are a credential
-    # carrier TaskQ's own admin surfaces produce.
+    # carrier TaskQ's own admin surfaces produce, and the strict auth/API-key
+    # rules compose with auth_headers without replacing it.
     assert "cookie_headers" in _TORS_LOG_RULES_WITH_DETAIL
+    assert {"auth_headers", "auth_headers_strict", "api_key_headers"} <= set(
+        _TORS_LOG_RULES_WITH_DETAIL
+    )
     assert {
         "uri_userinfo_full",
         "uri_userinfo_passwordless",
         "bare_bearer",
+        "bare_bearer_strict",
         "auth_headers_extended",
         "uri_query_creds_bare",
     } <= _OMITTED_LOG_RULES
@@ -2485,10 +2613,6 @@ _QUERY_OPAQUE = "Zq7_wJ8mP2xLk9ZhR4tN"
     [
         (f"GET /v1/hook?token={_QUERY_OPAQUE} rejected", "GET /v1/hook?token=*** rejected"),
         (
-            f"GET /v1/hook?api_key={_QUERY_OPAQUE} rejected",
-            "GET /v1/hook?api_key=*** rejected",
-        ),
-        (
             f"GET /v1/hook?apikey={_QUERY_OPAQUE} rejected",
             "GET /v1/hook?apikey=*** rejected",
         ),
@@ -2506,7 +2630,7 @@ _QUERY_OPAQUE = "Zq7_wJ8mP2xLk9ZhR4tN"
             "callback failed: &auth=*** rejected",
         ),
     ],
-    ids=["token", "api-key", "apikey", "access-key", "key", "secret", "auth"],
+    ids=["token", "apikey", "access-key", "key", "secret", "auth"],
 )
 def test_query_credential_parameters_are_masked(raw: str, expected: str) -> None:
     """A credential-NAMED query/form parameter is masked while its neighbours
@@ -2520,6 +2644,123 @@ def test_query_credential_parameters_are_masked(raw: str, expected: str) -> None
 
     assert _QUERY_OPAQUE not in out
     assert out == expected
+
+
+def test_api_key_query_parameter_consumes_its_trailing_text() -> None:
+    """``api_key_headers`` owns ``?api_key=`` and fails closed by consuming
+    text after the value (``rejected`` disappears), unlike the six other
+    query credential rows above whose trailing diagnostics survive. A
+    delimiter-led neighbour parameter still rides."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    raw = f"GET /v1/hook?api_key={_QUERY_OPAQUE} rejected"
+    out = _scrub_text(raw)
+
+    assert _QUERY_OPAQUE not in out
+    assert out == "GET /v1/hook?api_key=***"
+    assert (
+        _scrub_text(f"GET /v1/hook?api_key={_QUERY_OPAQUE}&email=a@b.com")
+        == "GET /v1/hook?api_key=***&email=a@b.com"
+    )
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (f"X-API-Key: {_QUERY_OPAQUE}", "X-API-Key: ***"),
+        (f"x-goog-api-key: {_QUERY_OPAQUE}", "x-goog-api-key: ***"),
+        (f'{{"X-API-Key": "{_QUERY_OPAQUE}"}}', '{"X-API-Key": "***"}'),
+        (f"{{'X-API-Key': '{_QUERY_OPAQUE}'}}", "{'X-API-Key': '***'}"),
+        (
+            f'{{\\"X-API-Key\\": \\"{_QUERY_OPAQUE}\\"}}',
+            '{\\"X-API-Key\\": \\"***\\"}',
+        ),
+        (f"X-API-Key: {_QUERY_OPAQUE} status=200", "X-API-Key: *** status=200"),
+        (f"X-API-Key: {_QUERY_OPAQUE}; next=1", "X-API-Key: ***; next=1"),
+        (f"X-API-Key: {_QUERY_OPAQUE}, X-Other: y", "X-API-Key: ***"),
+        (f"X-API-Key: {_QUERY_OPAQUE} (status 401)", "X-API-Key: ***)"),
+    ],
+    ids=[
+        "x-api-key",
+        "x-goog-api-key",
+        "json-header",
+        "python-repr-header",
+        "escaped-json-header",
+        "logfmt-tail",
+        "semicolon-boundary",
+        "comma-tail-consumed",
+        "parenthesized-tail-consumed",
+    ],
+)
+def test_api_key_headers_mask_header_values_and_keep_logfmt_tails(raw: str, expected: str) -> None:
+    """``api_key_headers`` masks the API-key header family in header, JSON,
+    and logfmt frames, preserving explicit boundaries (such as logfmt fields
+    and ``;``) while failing closed over trailing comma- or space-separated
+    text."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    out = _scrub_text(raw)
+
+    assert _QUERY_OPAQUE not in out
+    assert out == expected
+    assert _scrub_text(out) == out
+
+
+@pytest.mark.parametrize(
+    ("secret", "head"),
+    [
+        ("AKIAIOSFODNN7EXAMPLE", "AKIA~"),
+        ("ghp_" + "a" * 36, "ghp_~"),
+        ("sk_live_" + "a" * 24, "sk_live_~"),
+        ("AIza" + "a" * 35, "AIza~"),
+    ],
+    ids=["aws-access-key", "github-token", "stripe-secret", "google-api-key"],
+)
+def test_api_key_headers_preserve_secret_correlation_tokens(secret: str, head: str) -> None:
+    """The correlation token ``scrub_secrets`` writes stays readable when
+    the vendor secret rides an API-key header; ``api_key_headers`` must not
+    collapse it to a bare ``***``."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    out = _scrub_text(f"X-API-Key: {secret}")
+
+    assert secret not in out
+    assert re.fullmatch(rf"X-API-Key: {re.escape(head)}[0-9a-f]{{12}}", out), out
+
+
+@pytest.mark.parametrize(
+    ("raw", "expected"),
+    [
+        (
+            f"host.example:8443/path?api_key={_QUERY_OPAQUE}",
+            "host.example:8443/path?api_key=***",
+        ),
+        (
+            f"host.example:8443/path?token={_QUERY_OPAQUE}&email=a@b.com",
+            "host.example:8443/path?token=***&email=a@b.com",
+        ),
+    ],
+    ids=["api-key", "token-with-email"],
+)
+def test_bare_ported_origin_with_query_secret_is_masked(raw: str, expected: str) -> None:
+    """A bare ``host:port/path?secret=`` origin has no ``://`` scheme, yet the
+    query credential must still be masked while the host, port, path, and
+    neighbouring fields survive."""
+    from taskq.obs._redact_exc import _scrub_text
+
+    assert _scrub_text(raw) == expected
+
+
+def test_raw_base64_presigned_security_token_is_a_documented_limit() -> None:
+    """``X-Amz-Security-Token`` carries a raw base64 session token that no
+    selected tors rule covers (``presigned_url_sigs`` owns
+    ``X-Amz-Signature=``). Pinned as a known fail-open limit, not an
+    accidental omission."""
+    from taskq.obs._redact_exc import mask_credentials
+
+    raw = "X-Amz-Security-Token: FQoGZXIvYXdzEBYaDEXAMPLETOKENFQoGZXIvYXdzEBY"
+
+    assert mask_credentials(raw) == raw
 
 
 @pytest.mark.parametrize("field", ["client_secret", "aws_secret_access_key"])

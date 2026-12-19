@@ -1,4 +1,5 @@
-"""Negative type probes for the workflows public API (pyright 1.1.414 + ty 0.0.112).
+"""Negative type probes for the workflows public API (checkers pinned in
+``[dependency-groups].typeprobe``).
 
 Run:  uv run --no-sync python tests/typeprobe/_gate.py
       (the CI `type-probes` job's single step; the corpus is checked under
