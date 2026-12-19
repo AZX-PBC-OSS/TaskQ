@@ -270,14 +270,21 @@ async def test_sibling_failure_does_not_roll_back_a_committed_slot(
         await loop_conn.close()
 
 
+@pytest.mark.parametrize(
+    "warn_on_autonomous_fallback",
+    [True, False],
+    ids=["default_warning", "warning_suppressed"],
+)
 async def test_sibling_failure_does_not_discard_pending_sub_jobs(
     pg_dsn: str,
+    warn_on_autonomous_fallback: bool,
 ) -> None:
     """A failing slot calls ``discard_buffer()`` on the loop-shared
     ``SubJobEnqueuer``; a sibling slot's buffered-but-not-yet-flushed
     sub-jobs must survive. Uses InMemoryBackend (whose sub-enqueue path
     buffers for transactional simulation) with a real LOOP-scope connection
-    so the transactional consume path is taken."""
+    so the transactional consume path is taken. The per-job enqueuer inherits
+    the loop-level warning setting in both modes."""
     backend = InMemoryBackend(clock=FakeClock(_NOW))
     # The dispatch parity gate: candidates are built from the actor_config
     # registry - zero registered actors means zero candidates (the sibling
@@ -293,12 +300,14 @@ async def test_sibling_failure_does_not_discard_pending_sub_jobs(
 
         sub_ref = _make_actor_ref(_sub_actor, name="sub_actor", payload_type=_SubPayload)
         buffered_sub_jobs: list[Any] = []
+        observed_warn_settings: list[bool] = []
 
         async def slot_actor(
             payload: _SlotPayload, ctx: JobContext[_SlotPayload]
         ) -> dict[str, object]:
             if payload.role == "fail":
                 raise RuntimeError("slot A actor raised")
+            observed_warn_settings.append(ctx.jobs.warn_on_autonomous_fallback)
             handle = await ctx.jobs.enqueue(sub_ref, _SubPayload())
             buffered_sub_jobs.append(handle.job_id)
             sibling_buffered.set()
@@ -341,6 +350,7 @@ async def test_sibling_failure_does_not_discard_pending_sub_jobs(
                 loop_scope_resolved=scopes.loop_scope.resolved_cache(),
                 worker_pool=None,
                 backend=backend,
+                warn_on_autonomous_fallback=warn_on_autonomous_fallback,
             )
 
             for role in ("ok", "fail"):
@@ -401,6 +411,7 @@ async def test_sibling_failure_does_not_discard_pending_sub_jobs(
             assert outcome_b == "succeeded"
 
             assert len(buffered_sub_jobs) == 1
+            assert observed_warn_settings == [warn_on_autonomous_fallback]
             sub_row = await backend.get(buffered_sub_jobs[0])
             assert sub_row is not None, (
                 "slot A's discard_buffer() cleared the shared enqueuer buffer, "

@@ -60,7 +60,7 @@ from taskq.worker._cancel_delivery import deliver_first_cancel
 if TYPE_CHECKING:
     # taskq.actor stays TYPE_CHECKING here: a runtime import would pull
     # asyncpg into the driver-free testing boundary (pinned by
-    # test_testing_no_transitive_asyncpg). Runtime discrimination uses
+    # test_testing_surface_imports_without_heavy_dependencies). Runtime discrimination uses
     # isinstance(str) instead, see register_stub.
     from taskq.actor import ActorRef
     from taskq.client._enqueuer import SubJobEnqueuer
@@ -362,12 +362,14 @@ def _make_in_memory_enqueuer(backend: "InMemoryBackend") -> "SubJobEnqueuer":
 
     The in-memory twin has no asyncpg pool, so the enqueuer is built with
     ``worker_pool=None`` and ``allow_autonomous=True``: the autonomous arm
-    writes through the backend and never checks out a pool.
+    writes through the backend and never checks out a pool. The fallback
+    warning is disabled because autonomy is the harness's design, not a
+    deployment misconfiguration.
     """
     # Why a function-level import: taskq.client pulls the wider client
     # package; keeping it out of this module's import graph preserves the
     # driver-free taskq.testing import boundary (pinned by
-    # test_testing_no_transitive_asyncpg).
+    # test_testing_surface_imports_without_heavy_dependencies).
     from taskq.client._enqueuer import SubJobEnqueuer
 
     return SubJobEnqueuer(
@@ -375,6 +377,7 @@ def _make_in_memory_enqueuer(backend: "InMemoryBackend") -> "SubJobEnqueuer":
         worker_pool=None,
         backend=backend,
         allow_autonomous=True,
+        warn_on_autonomous_fallback=False,
         idempotency_max_bytes=backend._idempotency_max_bytes,  # pyright: ignore[reportPrivateUsage]  # Why: co-located test runner forwards the backend's configured idempotency bound to in-actor enqueues.
     )
 
@@ -404,7 +407,7 @@ def _build_run_actor(
     # Why a function-level import: taskq.client pulls the wider client
     # package; keeping it out of this module's import graph preserves the
     # driver-free taskq.testing import boundary (pinned by
-    # test_testing_no_transitive_asyncpg).
+    # test_testing_surface_imports_without_heavy_dependencies).
     from taskq.client._enqueuer import resolve_job_lineage
 
     sub_job_enqueuer = _make_in_memory_enqueuer(backend)

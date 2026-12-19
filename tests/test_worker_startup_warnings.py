@@ -9,9 +9,9 @@ and the open-failure refusal are all decidable without Postgres).
 
 These tests assert on *which signal path is taken* (autonomous-fallback,
 dsn-mismatch, the per-slot mode announcement, or none; dsn-mismatch and
-the mode announcement can fire together) via the event name only -
-never on log message format or field names, which are implementation
-details that change independently of behaviour.
+the mode announcement can fire together) via event names and levels, plus
+the structured fields that define the opt-in confirmation - never on log
+message formatting, which changes independently of behaviour.
 
 The exception is the ``note=`` remediation text of the two signals that
 tell an operator what each connection configuration means:
@@ -29,6 +29,7 @@ from typing import Any
 
 import asyncpg
 import pytest
+import structlog
 from pydantic import BaseModel, TypeAdapter
 
 from taskq._di.scopes import LoopScope
@@ -58,6 +59,7 @@ def _make_settings(
     pg_dsn_direct: str | None = None,
     max_concurrency: int | None = None,
     reload_factory_timeout: float | None = None,
+    allow_autonomous_sub_enqueues: bool | None = None,
 ) -> WorkerSettings:
     base: dict[str, str] = {
         "TASKQ_PG_DSN": "postgresql://taskq:taskq@localhost:5432/taskq",
@@ -70,6 +72,8 @@ def _make_settings(
         base["TASKQ_MAX_CONCURRENCY"] = str(max_concurrency)
     if reload_factory_timeout is not None:
         base["TASKQ_RELOAD_FACTORY_TIMEOUT"] = str(reload_factory_timeout)
+    if allow_autonomous_sub_enqueues is not None:
+        base["TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES"] = str(allow_autonomous_sub_enqueues).lower()
     return WorkerSettings.load_from_dict(base)
 
 
@@ -313,6 +317,89 @@ async def test_empty_actor_registry_still_emits_autonomous_fallback_warning() ->
     _emit_sub_enqueue_startup_warnings(loop_scope, settings, actor_registry, spy)
 
     assert spy.warning_count == 1
+
+
+@pytest.mark.parametrize(
+    "with_mismatched_dsns", [False, True], ids=["matching_dsns", "mismatched_dsns"]
+)
+async def test_no_loop_conn_with_opt_in_emits_info_instead_of_fallback_warning(
+    with_mismatched_dsns: bool,
+) -> None:
+    """With the opt-in on and no LOOP-scope connection, one INFO event replaces
+    the fallback warning; the mutual exclusion still holds even when the split
+    DSNs differ."""
+    loop_scope = await _make_loop_scope()
+    settings = _make_settings(
+        allow_autonomous_sub_enqueues=True,
+        pg_dsn_pooled=(
+            "postgresql://user:pass@pgbouncer:6432/taskq" if with_mismatched_dsns else None
+        ),
+        pg_dsn_direct=(
+            "postgresql://user:pass@pg-primary:5432/taskq" if with_mismatched_dsns else None
+        ),
+    )
+    actor_registry = {
+        "beta": _make_actor_ref(name="beta"),
+        "alpha": _make_actor_ref(name="alpha"),
+    }
+    with structlog.testing.capture_logs() as logs:
+        _emit_sub_enqueue_startup_warnings(
+            loop_scope,
+            settings,
+            actor_registry,
+            structlog.get_logger("test.worker.startup"),
+        )
+
+    assert len(logs) == 1
+    entry = logs[0]
+    assert entry["event"] == "sub_enqueue_autonomous_enabled"
+    assert entry["log_level"] == "info"
+    assert entry["actors"] == ["alpha", "beta"]
+    assert entry["setting"] == "TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES"
+    note = entry["note"]
+    assert isinstance(note, str)
+    assert "worker_pool" in note
+
+
+async def test_loop_conn_with_opt_in_keeps_transactional_consume_unaffected() -> None:
+    """A registered LOOP-scope connection still opens the per-slot pool and
+    announces per-slot transactional consume; the opt-in emits nothing."""
+    loop_scope = await _make_loop_scope(resolved={asyncpg.Connection: _StubConn()})
+    settings = _make_settings(max_concurrency=4, allow_autonomous_sub_enqueues=True)
+
+    opened, slot_spy, deps = await _maybe_open(loop_scope, settings)
+
+    assert opened is True
+    assert deps.slot_pool is not None
+    assert "transactional_consume_per_slot" in slot_spy.events
+    startup_spy = _EventSpy()
+    _emit_sub_enqueue_startup_warnings(
+        loop_scope, settings, {"alpha": _make_actor_ref(name="alpha")}, startup_spy
+    )
+    assert startup_spy.events == []
+
+
+async def test_loop_conn_with_opt_in_still_emits_dsn_mismatch_warning() -> None:
+    """The opt-in silences only the autonomous-fallback signal; a registered
+    LOOP-scope connection with mismatched DSNs still warns."""
+    loop_scope = await _make_loop_scope(resolved={asyncpg.Connection: _StubConn()})
+    settings = _make_settings(
+        allow_autonomous_sub_enqueues=True,
+        pg_dsn_pooled="postgresql://user:pass@pgbouncer:6432/taskq",
+        pg_dsn_direct="postgresql://user:pass@pg-primary:5432/taskq",
+        max_concurrency=1,
+    )
+    with structlog.testing.capture_logs() as logs:
+        _emit_sub_enqueue_startup_warnings(
+            loop_scope,
+            settings,
+            {"alpha": _make_actor_ref(name="alpha")},
+            structlog.get_logger("test.worker.startup"),
+        )
+
+    assert [(entry["event"], entry["log_level"]) for entry in logs] == [
+        ("loop_scope_conn_dsn_mismatch", "warning")
+    ]
 
 
 async def test_loop_conn_max_concurrency_one_does_not_activate_slot_pool() -> None:
@@ -606,6 +693,11 @@ async def test_autonomous_fallback_note_states_pool_registration_disables_transa
         "the remediation must state that the pool shape's consequence is a "
         "silent disable, not a loud failure"
     )
+    assert "TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES=true" in note, (
+        "the remediation must name the opt-in setting for deployments where "
+        "autonomous sub-enqueues are intentional"
+    )
+    assert "sub_enqueue_autonomous_enabled" not in spy.events
 
 
 async def test_per_slot_note_states_actors_transact_on_their_own_slot_connection() -> None:

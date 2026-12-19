@@ -1096,12 +1096,12 @@ async def process_batch(payload: BatchPayload, ctx: JobContext[BatchPayload]) ->
 
 ### Transaction semantics
 
-Sub-job enqueues join the parent's transaction by default. On a
-`TASKQ_MAX_CONCURRENCY=1` worker that transaction runs on the registered
-LOOP-scope `asyncpg.Connection`. At higher concurrency the worker opens a
-per-slot transaction pool, and each job transacts on its own slot connection,
-which the actor also receives by injection, so the actor's own writes join the
-same transaction. Either way:
+Sub-job enqueues join the parent's transaction when the worker has a LOOP-scope
+`asyncpg.Connection` registered in DI. On a `TASKQ_MAX_CONCURRENCY=1` worker
+that transaction runs on the registered connection. At higher concurrency the
+worker opens a per-slot transaction pool, and each job transacts on its own slot
+connection, which the actor also receives by injection, so the actor's own writes
+join the same transaction. Either way:
 
 - **Parent succeeds:** the transaction commits and the sub-jobs become visible.
 - **Parent raises an ordinary exception:** the transaction rolls back and the
@@ -1122,11 +1122,18 @@ cancellable by `cancel_where`. Explicit `tags=[...]` merge with the inherited
 ones. See [Jobs and Clients: Tags](jobs-clients.md#tags).
 
 **Autonomous fallback.** With no LOOP-scope `asyncpg.Connection` registered,
-`ctx.jobs.enqueue()` falls back to the worker pool and commits each INSERT
-independently, so sub-jobs persist even if the parent later raises. The worker
-logs `sub_enqueue_autonomous_fallback` every 100 such enqueues. Registering an
+`ctx.jobs.enqueue()` and `ctx.jobs.enqueue_batch()` fall back to the worker pool
+and commit sub-jobs independently of the parent transaction, so sub-jobs persist
+even if the parent later raises. The worker logs `sub_enqueue_autonomous_fallback`
+once at startup and again whenever autonomous sub-enqueues cross a 100-job
+boundary. Registering an
 `asyncpg.Pool` at `Scope.LOOP` does not enable the transactional path; the path
-keys on `Connection`.
+keys on `Connection`. Set `TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES=true` when
+autonomous sub-enqueues are intentional: the startup warning is replaced by one
+`sub_enqueue_autonomous_enabled` INFO event and the per-100 warning is
+suppressed. This changes warnings only: commit atomicity is unchanged, and a
+worker with a registered LOOP-scope `Connection` (including
+`loop_scope_conn_dsn_mismatch` and per-slot transactional consume) is unaffected.
 
 **Handle limitations.** Handles returned by `ctx.jobs.enqueue()` and
 `ctx.jobs.enqueue_batch()` have no client bound to them. Calling `.status()`,

@@ -11,7 +11,7 @@ non-consuming deferral floor. The pre-rendered statement bundle
 The module is deliberately import-only: no backend implementation, no
 driver, no runtime dependencies beyond ``taskq.constants``. The testing
 package's driver-free surface (pinned by
-``tests/test_memory_jobs_fixture.py::test_testing_no_transitive_asyncpg``)
+``tests/test_memory_jobs_fixture.py::test_testing_surface_imports_without_heavy_dependencies``)
 imports these constants at module level, so nothing here may reach
 ``asyncpg`` or any other database package, even transitively.
 """

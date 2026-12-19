@@ -1710,6 +1710,43 @@ async def test_main_wires_actor_defaults_into_worker_enqueuer() -> None:
     assert enqueuer.actor_defaults == "stored"
 
 
+@pytest.mark.parametrize(
+    ("env_value", "expected_warn"),
+    [(None, True), ("true", False)],
+    ids=["default_warns", "opt_in_suppresses_warning"],
+)
+async def test_main_wires_allow_autonomous_sub_enqueues_into_worker_enqueuer(
+    env_value: str | None, expected_warn: bool
+) -> None:
+    """The real bootstrap gives its consumer enqueuer the configured
+    autonomous-fallback warning mode: default on, opt-in silences it."""
+    from pydantic import BaseModel
+
+    from taskq import actor
+
+    class _SamplePayload(BaseModel):
+        value: str = "ok"
+
+    @actor(name="bootstrap_autonomous_sub_enqueue_child")
+    async def _child(payload: _SamplePayload) -> None:
+        del payload
+
+    raw = {
+        "TASKQ_PG_DSN": "postgresql://x:x@localhost/x",
+        "TASKQ_HEALTH_SOCKET_PATH": unique_health_sock_path(
+            f"autonomous_sub_enqueues_{env_value or 'default'}"
+        ),
+        "TASKQ_MAX_CONCURRENCY": "1",
+    }
+    if env_value is not None:
+        raw["TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES"] = env_value
+    configured_settings = WorkerSettings.load_from_dict(raw)
+
+    enqueuer = await _capture_bootstrapped_enqueuer(configured_settings, _child)
+
+    assert enqueuer.warn_on_autonomous_fallback is expected_warn
+
+
 # ── Watchdog disarm ordering ────────────────────────────────────────
 
 

@@ -1,4 +1,4 @@
-"""Unit tests for SubJobEnqueuer and EnqueueItem (through).
+"""Unit tests for SubJobEnqueuer and EnqueueItem.
 
 Pure-Python tests against the in-memory backend. No PG required.
 """
@@ -130,6 +130,7 @@ def _make_enqueuer(
     loop_scope_resolved: dict[type, object] | None = None,
     worker_pool: object | None = None,
     allow_autonomous: bool = False,
+    warn_on_autonomous_fallback: bool = True,
     backend: InMemoryBackend | None = None,
     clock: FakeClock | None = None,
 ) -> SubJobEnqueuer:
@@ -143,6 +144,7 @@ def _make_enqueuer(
         backend=backend,
         clock=clock,
         allow_autonomous=allow_autonomous,
+        warn_on_autonomous_fallback=warn_on_autonomous_fallback,
     )
 
 
@@ -262,6 +264,137 @@ async def test_one_hundred_autonomous_enqueues_all_land() -> None:
     assert fallback_warnings[0]["autonomous_enqueue_count"] == 100
 
 
+async def test_per_100_autonomous_warning_fires_at_each_hundred_boundary() -> None:
+    """With warnings left on, the recurring warning fires at 100 and 200."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(worker_pool=_SENTINEL_POOL, backend=backend)
+    ref = _make_actor_ref()
+
+    with structlog.testing.capture_logs() as logs:
+        for _ in range(200):
+            await enqueuer.enqueue(ref, _Payload())
+
+    warning_boundaries = [
+        (entry["autonomous_enqueue_count"], entry["log_level"])
+        for entry in logs
+        if entry["event"] == "sub_enqueue_autonomous_fallback"
+    ]
+    assert warning_boundaries == [(100, "warning"), (200, "warning")]
+
+
+async def test_warning_suppressed_still_lands_writes_and_counts() -> None:
+    """``warn_on_autonomous_fallback=False`` silences every per-100 warning
+    while all writes land and the autonomous counter keeps accounting."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        worker_pool=_SENTINEL_POOL,
+        backend=backend,
+        warn_on_autonomous_fallback=False,
+    )
+    ref = _make_actor_ref()
+    assert enqueuer.warn_on_autonomous_fallback is False
+
+    with structlog.testing.capture_logs() as logs:
+        for _ in range(205):
+            await enqueuer.enqueue(ref, _Payload())
+
+    assert len(backend._jobs) == 205
+    assert enqueuer._autonomous_enqueue_count == 205
+    assert [entry for entry in logs if entry["event"] == "sub_enqueue_autonomous_fallback"] == []
+
+
+async def test_warning_suppressed_plain_batch_writes_all_and_counts_them() -> None:
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        worker_pool=_SENTINEL_POOL,
+        backend=backend,
+        warn_on_autonomous_fallback=False,
+    )
+    ref = _make_actor_ref()
+
+    with structlog.testing.capture_logs() as logs:
+        batch = await enqueuer.enqueue_batch([_item(ref, str(index)) for index in range(100)])
+
+    assert len(batch.item_handles) == 100
+    assert len(backend._jobs) == 100
+    assert enqueuer._autonomous_enqueue_count == 100
+    assert [entry for entry in logs if entry["event"] == "sub_enqueue_autonomous_fallback"] == []
+
+
+async def test_warning_suppressed_plain_batch_counts_only_admitted_members_on_failure() -> None:
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        worker_pool=_SENTINEL_POOL,
+        backend=backend,
+        warn_on_autonomous_fallback=False,
+    )
+    ref = _make_actor_ref()
+    original_enqueue = backend.enqueue
+    call_count = 0
+
+    async def _failing_enqueue(args: object) -> object:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 50:
+            raise RuntimeError("synthetic item failure")
+        return await original_enqueue(args)
+
+    backend.enqueue = _failing_enqueue  # type: ignore[assignment] # Why: test injects a failing enqueue to exercise the partial-failure arm.
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(PartialBatchError) as exc_info:
+        await enqueuer.enqueue_batch([_item(ref, str(index)) for index in range(100)])
+
+    assert exc_info.value.succeeded_count == 99
+    assert len(backend._jobs) == 99
+    assert enqueuer._autonomous_enqueue_count == 99
+    assert [entry for entry in logs if entry["event"] == "sub_enqueue_autonomous_fallback"] == []
+
+
+async def test_warning_suppressed_managed_batch_still_writes_and_counts() -> None:
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        worker_pool=_SENTINEL_POOL,
+        backend=backend,
+        warn_on_autonomous_fallback=False,
+    )
+    ref = _make_actor_ref()
+
+    with structlog.testing.capture_logs() as logs:
+        batch = await enqueuer.enqueue_batch(
+            [_item(ref, str(index)) for index in range(99)],
+            failure_policy=AbortBatchAfter(2),
+            finalizer=_finalizer_item(),
+        )
+
+    assert len(batch.job_handles) == 100
+    assert enqueuer._autonomous_enqueue_count == 100
+    assert await backend.get_batch(batch.batch_id) is not None
+    for handle in batch.job_handles:
+        assert await backend.get(handle.job_id) is not None
+    assert [entry for entry in logs if entry["event"] == "sub_enqueue_autonomous_fallback"] == []
+
+
+async def test_warning_suppressed_loop_conn_still_uses_transactional_path() -> None:
+    """Suppressing the warning never changes connection resolution: a
+    LOOP-scope connection still buffers transactionally instead of writing
+    through the autonomous arm."""
+    backend = _make_backend()
+    enqueuer = _make_enqueuer(
+        loop_scope_resolved={asyncpg.Connection: _StubConn()},
+        backend=backend,
+        warn_on_autonomous_fallback=False,
+    )
+    ref = _make_actor_ref()
+
+    handle = await enqueuer.enqueue(ref, _Payload())
+
+    assert enqueuer.pending_count == 1
+    assert handle.job_id not in backend._jobs
+    assert enqueuer._autonomous_enqueue_count == 0
+    await enqueuer.flush_buffer()
+    assert await backend.get(handle.job_id) is not None
+
+
 # ── Parent succeeds → buffer flushed; rows visible ──────────────
 
 
@@ -379,14 +512,19 @@ async def test_idempotency_key_dedup_during_flush() -> None:
 # ── enqueue() outside actor body raises RuntimeError ─────────────
 
 
-async def test_outside_actor_body_raises() -> None:
-    """enqueue with worker_pool=None and no LOOP-scope conn raises RuntimeError."""
+@pytest.mark.parametrize(
+    "warn_on_autonomous_fallback", [True, False], ids=["warning_enabled", "warning_disabled"]
+)
+async def test_outside_actor_body_raises(warn_on_autonomous_fallback: bool) -> None:
+    """enqueue with worker_pool=None and no LOOP-scope conn raises RuntimeError,
+    independently of the warning setting."""
     backend = _make_backend()
     clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
     enqueuer = _make_enqueuer(
         worker_pool=None,
         backend=backend,
         clock=clock,
+        warn_on_autonomous_fallback=warn_on_autonomous_fallback,
     )
     ref = _make_actor_ref()
 

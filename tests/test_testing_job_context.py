@@ -120,6 +120,24 @@ async def test_the_default_sub_job_enqueuer_writes_through_an_in_memory_backend(
     assert handle.row.created_at == datetime(2025, 1, 1, tzinfo=UTC)
 
 
+async def test_the_default_enqueuer_suppresses_fallback_warnings_over_a_hundred_writes(
+    memory_jobs: InMemoryBackend,
+) -> None:
+    """The harness enqueuer is autonomous by design, so a 100-write fan-out
+    lands every child without emitting a production misconfiguration warning."""
+    ctx = make_job_context(Payload(), backend=memory_jobs)
+
+    with structlog.testing.capture_logs() as logs:
+        handles = [
+            await ctx.jobs.enqueue(child_actor, ChildPayload(value=index)) for index in range(100)
+        ]
+
+    assert len(handles) == 100
+    for handle in handles:
+        assert await memory_jobs.get(handle.job_id) is not None
+    assert [entry for entry in logs if entry["event"] == "sub_enqueue_autonomous_fallback"] == []
+
+
 # ── Supplied jobs enqueuer ─────────────────────────────────────────────
 
 

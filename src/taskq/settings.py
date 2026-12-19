@@ -2987,6 +2987,19 @@ class WorkerSettings(TaskQSettings):
         "exporter is touched. See docs/guides/dependency-injection.md.",
     )
 
+    allow_autonomous_sub_enqueues: bool = Field(
+        default=False,
+        description="TASKQ_ALLOW_AUTONOMOUS_SUB_ENQUEUES. When True, a worker "
+        "without a LOOP-scope asyncpg.Connection provider treats autonomous "
+        "sub-enqueue commits through worker_pool as intentional: the startup "
+        "sub_enqueue_autonomous_fallback warning is replaced by one "
+        "sub_enqueue_autonomous_enabled INFO event and the recurring per-100 "
+        "warning is suppressed. Changes warnings only: sub-job commit atomicity "
+        "is unchanged, transactional consume is not enabled, and a worker with "
+        "a registered LOOP-scope connection (including per-slot transactional "
+        "consume and loop_scope_conn_dsn_mismatch) is unaffected.",
+    )
+
     # -- Queue selection --------------------------------------------------
     queues: list[str] = Field(
         default_factory=lambda: ["default"],

@@ -292,7 +292,7 @@ from taskq.types import ArchiveExpiryResult, PruneResult
 if TYPE_CHECKING:
     # TYPE_CHECKING-only: a runtime taskq.actor import would pull asyncpg
     # into the driver-free testing boundary (pinned by
-    # test_testing_no_transitive_asyncpg).
+    # test_testing_surface_imports_without_heavy_dependencies).
     from taskq.actor import ActorRef
 
 __all__ = [
