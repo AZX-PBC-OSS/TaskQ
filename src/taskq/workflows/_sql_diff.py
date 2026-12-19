@@ -6,11 +6,10 @@ serve them from ``jobs_metadata_gin_idx``; run-diff reads project no
 ``payload`` or ``result`` values (result presence arrives as a boolean null
 check, which never detoasts) and use the workflow-node and flow-edge
 indexes, while the optional value comparison runs ``result = result`` inside
-PostgreSQL and returns only boolean outcomes. Legacy rows whose
-``result_size_bytes`` is NULL get their exact size resolved by the targeted
-size statement — the same effective-size fragment the fork preflight uses —
-so the comparison budget is charged honestly without transferring result
-bytes.
+PostgreSQL and returns only boolean outcomes. Legacy rows whose ``result_size_bytes`` is NULL get their exact size resolved
+by the targeted size statement (splicing ``RESULT_SIZE_BYTES_SQL`` for the
+explicit target IDs) so the comparison budget is charged honestly without
+transferring result bytes.
 """
 
 from __future__ import annotations

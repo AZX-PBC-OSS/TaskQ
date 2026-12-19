@@ -20,7 +20,7 @@ import pytest
 from pydantic import BaseModel
 
 from taskq import BoundedValueView, Page, WalkBudget
-from taskq._ids import new_job_id, new_uuid
+from taskq._ids import new_job_id
 from taskq._io_redact import bounded_value_view
 from taskq._json import dumps_jsonb_str
 from taskq._query import InvalidQueryError
@@ -53,15 +53,13 @@ from taskq.workflows.diff import (
     plan_value_comparisons,
 )
 from tests._dispatch_explain import plan_tree
-from tests._wf_fixtures import StatementRecordingPool
+from tests._wf_fixtures import StatementRecordingPool, unique_wf_suffix
 
 _HASH_ALGORITHM = "tors-content-hash-v1"
 _CANARY_SECRET = "sk-diffcanary12345"
 _CUSTOM_TOKEN = "DIFF_CUSTOM_TOKEN"
 
-
-def _suffix() -> str:
-    return new_uuid().hex[-12:]
+_suffix = unique_wf_suffix
 
 
 def _row(
@@ -597,6 +595,55 @@ def test_build_step_diff_ops_propagates_value_walk_truncation() -> None:
     ops, truncated = build_step_diff_ops(left, right, max_diff_ops=256)
     assert ops == ()
     assert truncated is True
+
+
+def test_has_truncated_value_and_detailed_diff_cover_collect_truncation_and_op_limit() -> None:
+    from typing import get_args
+
+    from taskq.workflows.diff import (
+        STRUCTURAL_STATUS_ORDER,
+        VALUE_STATUS_ORDER,
+        StructuralStatus,
+        ValueStatus,
+        build_step_diff_ops_detailed,
+        has_truncated_value,
+    )
+
+    assert set(STRUCTURAL_STATUS_ORDER) == set(get_args(StructuralStatus.__value__))
+    assert set(VALUE_STATUS_ORDER) == set(get_args(ValueStatus.__value__))
+
+    collect_cut = StepIOView(
+        job_id=new_job_id(),
+        step_key="fan.join",
+        status="succeeded",
+        wf_collect_truncated={"count": 3},
+        result=BoundedValueView(value=["a", "b"], truncated=False),
+    )
+    assert has_truncated_value(collect_cut) is True
+
+    # Value truncation with zero differing ops sets truncated=True while
+    # keeping ops_truncated=False so callers can distinguish the two caps.
+    ops, ops_truncated, truncated = build_step_diff_ops_detailed(
+        collect_cut, collect_cut, max_diff_ops=256
+    )
+    assert ops == ()
+    assert ops_truncated is False
+    assert truncated is True
+
+    # When both value truncation and max_diff_ops fire, both flags are true.
+    other_cut = StepIOView(
+        job_id=new_job_id(),
+        step_key="fan.join",
+        status="succeeded",
+        wf_collect_truncated={"count": 3},
+        result=BoundedValueView(value=["x", "y", "z"], truncated=False),
+    )
+    limited_ops, limited_ops_truncated, limited_truncated = build_step_diff_ops_detailed(
+        collect_cut, other_cut, max_diff_ops=1
+    )
+    assert len(limited_ops) == 1
+    assert limited_ops_truncated is True
+    assert limited_truncated is True
 
 
 def test_build_step_diff_ops_treats_upstream_budget_and_limit_omissions_as_truncated() -> None:

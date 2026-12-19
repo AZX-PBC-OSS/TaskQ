@@ -871,14 +871,15 @@ _workflow_fork_timeouts = _module_counter(
     "taskq.workflow.fork.timeouts",
     attr="_workflow_fork_timeouts",
     description=(
-        "Fork phases that exceeded a bound, by which limit fired: "
+        "Fork phases that exceeded a bound, labeled by reason: "
         "reason=statement_timeout is the per-statement ceiling "
         "(server-side GUC or a pool's client command_timeout); "
         "reason=lock_timeout is the bounded wait for a locked row losing its "
-        "race; reason=deadline is the phase's outer deadline. phase=write "
-        "rolled the transaction back; phase=preflight refused before any "
-        "write. All are typed, retryable refusals (the HTTP surfaces answer "
-        "504), never a generic database outage."
+        "race; reason=deadline is the phase's outer deadline. Covers both "
+        "pre-write validation reads and the write transaction; the "
+        "accompanying warning log carries the phase. All are typed, retryable "
+        "refusals (the HTTP surfaces answer 504), never a generic database "
+        "outage."
     ),
     unit="1",
 )

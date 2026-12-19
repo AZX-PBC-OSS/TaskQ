@@ -1062,8 +1062,9 @@ class InTransactionPausePool:
     ``pauses`` maps one statement's SQL to the seconds its real server-side
     ``pg_sleep`` should last (``0`` observes the armed GUCs without
     sleeping). The recorded ``observed_gucs`` pairs are the transaction-local
-    ``(statement_timeout, lock_timeout)`` the fork actually set — the
-    evidence for which ceiling fired a refusal under test.
+    ``(statement_timeout, lock_timeout)`` the fork actually set, and
+    ``observed_read_only`` records ``SHOW transaction_read_only`` for each
+    paused statement.
     """
 
     def __init__(self, pool: asyncpg.Pool, *, pauses: Mapping[str, float]) -> None:
@@ -1071,6 +1072,7 @@ class InTransactionPausePool:
         self._pauses = dict(pauses)
         self.observed: list[str] = []
         self.observed_gucs: list[tuple[str, str]] = []
+        self.observed_read_only: list[str] = []
 
     def record(self, sql: str) -> None:
         self.observed.append(sql)
@@ -1084,6 +1086,7 @@ class InTransactionPausePool:
                 str(await conn.fetchval("SHOW lock_timeout")),
             )
         )
+        self.observed_read_only.append(str(await conn.fetchval("SHOW transaction_read_only")))
         seconds = self._pauses[sql]
         if seconds > 0:
             await conn.execute("SELECT pg_sleep($1)", seconds)
@@ -1127,3 +1130,57 @@ async def expire_holds(
             flow_id,
         )
     )
+
+
+def unique_wf_suffix() -> str:
+    """Return a short unique suffix for workflow names (avoids global registry collisions)."""
+    return new_uuid().hex[-12:]
+
+
+def decode_json_metadata(raw: object) -> dict[str, Any]:
+    """Decode one asyncpg jsonb metadata column (string or dict) into a dict."""
+    decoded = json.loads(raw) if isinstance(raw, str) else raw
+    assert isinstance(decoded, dict)
+    return cast("dict[str, Any]", decoded)
+
+
+async def snapshot_workflow_run(
+    conn: asyncpg.Connection, schema: str, flow_id: JobId
+) -> list[tuple[object, ...]]:
+    """Return a deterministic row snapshot of every job row belonging to *flow_id*."""
+    columns = (
+        "id",
+        "step_key",
+        "map_index",
+        "status_text",
+        "attempt",
+        "started_at",
+        "finished_at",
+        "result_text",
+        "metadata_text",
+        "error_class",
+    )
+    rows = await conn.fetch(  # Why: schema is a fixture identifier; flow_id is $1-bound.
+        f"SELECT id, step_key, map_index, status::text AS status_text, attempt, "
+        f"started_at, finished_at, result::text AS result_text, "
+        f"metadata::text AS metadata_text, error_class "
+        f'FROM "{schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 ORDER BY id",
+        flow_id,
+    )
+    return [tuple(row[column] for column in columns) for row in rows]
+
+
+async def workflow_rows_by_step(
+    conn: asyncpg.Connection, schema: str, flow_id: JobId
+) -> dict[str, asyncpg.Record]:
+    """Return static (non-root, non-map-child) step rows keyed by ``step_key``."""
+    rows = await conn.fetch(  # Why: schema is a fixture identifier; flow_id is $1-bound.
+        f"SELECT id, parent_id, step_key, status::text AS status, attempt, started_at, "
+        f"finished_at, result, metadata, result_expires_at, priority, deps_pending "
+        f'FROM "{schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key <> '__flow__' "
+        "AND map_index IS NULL ORDER BY step_key",
+        flow_id,
+    )
+    return {str(row["step_key"]): row for row in rows}

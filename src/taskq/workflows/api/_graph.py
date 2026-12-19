@@ -41,7 +41,13 @@ from taskq.workflows._policy import (
     resolve_source_execution_policy,
 )
 from taskq.workflows._types import EdgeFailurePolicy, FiniteRetryKind, duration_seconds
-from taskq.workflows.api._hints import body_hints, ctx_input_reads, inner_fn, own_source
+from taskq.workflows.api._hints import (
+    body_hint_namespaces,
+    body_hints,
+    ctx_input_reads,
+    inner_fn,
+    own_source,
+)
 from taskq.workflows.chain import Chain, ChainBarrierSummary
 
 if TYPE_CHECKING:
@@ -1070,7 +1076,7 @@ def declared_exit_return(body: object) -> bool:
         # The visited guard sits on the RAW node: a recursive alias's
         # members re-reach the alias itself, and unwrapping it again
         # would re-push the same members forever.
-        key = _alias_visit_key(raw)
+        key = alias_visit_key(raw)
         if key is not None:
             if key in visited:
                 continue
@@ -1110,7 +1116,7 @@ def union_types(types: Sequence[object]) -> object:
 _ALIAS_WALK_DEPTH_CAP: Final[int] = 96
 
 
-def _alias_visit_key(annotation: object) -> tuple[object, ...] | None:
+def alias_visit_key(annotation: object) -> tuple[object, ...] | None:
     """A stable identity key for one alias-shaped annotation node, else ``None``.
 
     A bare alias keys on the alias object. A parameterized alias keys on
@@ -1127,13 +1133,47 @@ def _alias_visit_key(annotation: object) -> tuple[object, ...] | None:
     origin = get_origin(annotation)
     if isinstance(origin, TypeAliasType):
         args = get_args(annotation)
+        key: tuple[object, ...] = ("alias", id(origin), args)
         try:
-            return ("alias", id(origin), args)
+            hash(key)
         except TypeError:
-            # Unhashable arguments (an exotic parameter value): degrade to
-            # the origin identity, which still cuts plain recursive cycles.
+            # Unhashable arguments (such as unhashable Annotated metadata):
+            # degrade to the origin identity, which still cuts recursive cycles.
             return ("alias", id(origin))
+        return key
     return None
+
+
+def _resolve_alias_value(
+    alias: Any,
+    *,
+    globalns: Mapping[str, object] | None = None,
+    localns: Mapping[str, object] | None = None,
+) -> object:
+    """Evaluate a PEP 695 alias's value and resolve any quoted forward refs."""
+    import sys
+    import typing
+
+    value = alias.__value__
+    module_name = getattr(alias, "__module__", None)
+    module = sys.modules.get(module_name) if isinstance(module_name, str) else None
+    merged_globals: dict[str, object] = {}
+    if globalns:
+        merged_globals.update(globalns)
+    if module is not None:
+        merged_globals.update(vars(module))
+
+    class _AliasValueHolder:
+        pass
+
+    _AliasValueHolder.__annotations__ = {"value": value}
+    resolved = typing.get_type_hints(
+        _AliasValueHolder,
+        globalns=merged_globals or None,
+        localns=dict(localns) if localns else None,
+        include_extras=True,
+    )
+    return cast("object", resolved["value"])
 
 
 def _specialize_type_alias(value: object, mapping: Mapping[object, object]) -> object:
@@ -1171,6 +1211,8 @@ def _walk_type_aliases(
     unwrap_annotated: bool,
     seen: frozenset[tuple[object, ...]] = frozenset(),
     depth: int = 0,
+    globalns: Mapping[str, object] | None = None,
+    localns: Mapping[str, object] | None = None,
 ) -> tuple[object, frozenset[tuple[object, ...]]]:
     """The shared PEP 695 alias walk both unwrappers delegate to.
 
@@ -1179,8 +1221,8 @@ def _walk_type_aliases(
     bound the walk — passed by the recursive type inspectors so a
     recursive alias cannot loop — and the depth cap bounds any walk a key
     cannot see. Returns ``(resolved, updated_ancestors)``; an alias whose
-    value cannot evaluate (a ``TYPE_CHECKING``-only forward name raises on
-    the lazily-evaluated ``__value__`` access) degrades to ``object``.
+    value or nested quoted forward reference cannot evaluate (such as a
+    ``TYPE_CHECKING``-only name) degrades to ``object``.
     """
     from typing import Annotated, TypeAliasType, get_args, get_origin
 
@@ -1189,14 +1231,14 @@ def _walk_type_aliases(
         if depth >= _ALIAS_WALK_DEPTH_CAP:
             return object, seen
         depth += 1
-        key = _alias_visit_key(current)
+        key = alias_visit_key(current)
         if key is not None:
             if key in seen:
                 return current, seen
             seen = seen | {key}
         if isinstance(current, TypeAliasType):
             try:
-                current = current.__value__
+                current = _resolve_alias_value(current, globalns=globalns, localns=localns)
             except Exception:
                 return object, seen
             continue
@@ -1205,7 +1247,7 @@ def _walk_type_aliases(
             args = get_args(current)
             params = getattr(origin, "__type_params__", ())
             try:
-                value = origin.__value__
+                value = _resolve_alias_value(origin, globalns=globalns, localns=localns)
             except Exception:
                 return object, seen
             if args and len(args) == len(params):
@@ -1222,7 +1264,12 @@ def _walk_type_aliases(
         return current, seen
 
 
-def unwrap_type_alias(annotation: object) -> object:
+def unwrap_type_alias(
+    annotation: object,
+    *,
+    globalns: Mapping[str, object] | None = None,
+    localns: Mapping[str, object] | None = None,
+) -> object:
     """Resolve PEP 695 ``TypeAliasType`` wrappers to the underlying annotation.
 
     ``typing.get_origin`` and ``typing.get_args`` cannot see through a PEP
@@ -1233,10 +1280,17 @@ def unwrap_type_alias(annotation: object) -> object:
     from :func:`resolve_type_alias` instead, or the declaration's validation
     metadata is lost.
     """
-    return _walk_type_aliases(annotation, unwrap_annotated=True)[0]
+    return _walk_type_aliases(
+        annotation, unwrap_annotated=True, globalns=globalns, localns=localns
+    )[0]
 
 
-def resolve_type_alias(annotation: object) -> object:
+def resolve_type_alias(
+    annotation: object,
+    *,
+    globalns: Mapping[str, object] | None = None,
+    localns: Mapping[str, object] | None = None,
+) -> object:
     """Resolve PEP 695 ``TypeAliasType`` wrappers, keeping ``Annotated`` shells.
 
     The VALIDATION-FACING counterpart to :func:`unwrap_type_alias`: Pydantic
@@ -1245,12 +1299,17 @@ def resolve_type_alias(annotation: object) -> object:
     its metadata intact. The walk stops at an ``Annotated`` shell; the
     consumer resolves the wrapped type through its own recursion.
     """
-    return _walk_type_aliases(annotation, unwrap_annotated=False)[0]
+    return _walk_type_aliases(
+        annotation, unwrap_annotated=False, globalns=globalns, localns=localns
+    )[0]
 
 
 def _unwrap_exit_annotation(
     annotation: object,
     seen: frozenset[tuple[object, ...]] = frozenset(),
+    *,
+    globalns: Mapping[str, object] | None = None,
+    localns: Mapping[str, object] | None = None,
 ) -> object:
     """The data result type behind a declared return annotation.
 
@@ -1265,12 +1324,12 @@ def _unwrap_exit_annotation(
     from types import UnionType
     from typing import Annotated, Union
 
-    key = _alias_visit_key(annotation)
+    key = alias_visit_key(annotation)
     if key is not None:
         if key in seen:
             return annotation
         seen = seen | {key}
-    resolved = resolve_type_alias(annotation)
+    resolved = resolve_type_alias(annotation, globalns=globalns, localns=localns)
     origin = get_origin(resolved)
     if resolved is Exit or origin is Exit:
         args = get_args(resolved)
@@ -1279,13 +1338,21 @@ def _unwrap_exit_annotation(
         args = get_args(resolved)
         if not args:
             return resolved
-        return Annotated[_unwrap_exit_annotation(args[0], seen), *args[1:]]
+        return Annotated[
+            _unwrap_exit_annotation(args[0], seen, globalns=globalns, localns=localns),
+            *args[1:],
+        ]
     if origin is Union or origin is UnionType:
-        return union_types([_unwrap_exit_annotation(member, seen) for member in get_args(resolved)])
+        return union_types(
+            [
+                _unwrap_exit_annotation(member, seen, globalns=globalns, localns=localns)
+                for member in get_args(resolved)
+            ]
+        )
     if origin is list:
         args = get_args(resolved)
         if args:
-            return list[_unwrap_exit_annotation(args[0], seen)]
+            return list[_unwrap_exit_annotation(args[0], seen, globalns=globalns, localns=localns)]
     return resolved
 
 
@@ -1295,13 +1362,15 @@ def result_type_from_body(body: object) -> object:
         return object
     try:
         inner = inner_fn(body)
+        typed_inner = cast("Callable[..., object]", inner)
         # The lossless projection: Annotated validation metadata (Field
         # constraints, discriminators) must survive to the TypeAdapter that
         # validates fork overrides against this type.
-        hints = body_hints(cast("Callable[..., object]", inner), include_extras=True)
+        hints = body_hints(typed_inner, include_extras=True)
         if "return" not in hints:
             return object
-        return _unwrap_exit_annotation(hints["return"])
+        globalns, localns = body_hint_namespaces(typed_inner)
+        return _unwrap_exit_annotation(hints["return"], globalns=globalns, localns=localns)
     except Exception:
         # An unexpected alias-resolution failure degrades to the documented
         # unknown type; compilation never crashes on an annotation.
@@ -1324,7 +1393,7 @@ def _json_array_element_type(
     from types import UnionType
     from typing import Union
 
-    key = _alias_visit_key(annotation)
+    key = alias_visit_key(annotation)
     if key is not None:
         if key in seen:
             return None

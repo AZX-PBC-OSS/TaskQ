@@ -83,6 +83,7 @@ from taskq.obs import get_logger
 from taskq.settings import TaskQSettings
 from taskq.web._body import (
     bounded_body_request,
+    single_idempotency_key_header,
     validate_json_post_headers,
 )
 from taskq.web._pg_errors import PG_UNAVAILABLE_EXCEPTIONS
@@ -516,14 +517,7 @@ def _resolve_idempotency_key(
     *,
     header_key: str | None = None,
 ) -> str | None:
-    header_values = request.headers.getlist("idempotency-key")
-    if len(header_values) > 1:
-        raise _http_error(
-            400,
-            "conflicting_idempotency_key",
-            "multiple Idempotency-Key headers were supplied",
-        )
-    resolved_header = header_values[0] if header_values else header_key
+    resolved_header = single_idempotency_key_header(request, fallback=header_key)
     if resolved_header is None:
         return body_key
     if body_key is not None and body_key != resolved_header:

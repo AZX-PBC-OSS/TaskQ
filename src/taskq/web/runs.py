@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING, Any, Final, Literal, assert_never, cast
 from uuid import UUID
 
 import asyncpg
-from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, params
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, params
 from fastapi.encoders import jsonable_encoder
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
@@ -65,6 +65,7 @@ from taskq.web._authorization import (
 )
 from taskq.web._body import (
     bounded_body_request,
+    single_idempotency_key_header,
     validate_idempotency_key,
     validate_json_post_headers,
 )
@@ -923,19 +924,11 @@ async def _require_authorization(
             assert_never(outcome)
 
 
-async def _authorized_flags(
+async def _evaluate_checks(
     checks: Sequence[tuple[UUID, Callable[[], Awaitable[bool]]]],
     *,
-    operation: str,
     deadline: float,
-) -> list[bool]:
-    """Evaluate per-item authorization hooks under *deadline*.
-
-    Checks share the caller's request deadline and run at most eight at a time.
-    A 403 or 404 ``HTTPException`` and any non-``True`` return mark that item
-    denied; a timeout aborts the whole request with 503, an unexpected failure
-    with 500, and any other host ``HTTPException`` propagates unchanged.
-    """
+) -> list[AuthOutcome]:
     if not checks:
         return []
     loop = asyncio.get_running_loop()
@@ -950,7 +943,23 @@ async def _authorized_flags(
 
     async with asyncio.TaskGroup() as task_group:
         tasks = [task_group.create_task(_evaluate_one(check)) for _, check in checks]
-    outcomes = [task.result() for task in tasks]
+    return [task.result() for task in tasks]
+
+
+async def _authorized_flags(
+    checks: Sequence[tuple[UUID, Callable[[], Awaitable[bool]]]],
+    *,
+    operation: str,
+    deadline: float,
+) -> list[bool]:
+    """Evaluate per-item authorization hooks under *deadline*.
+
+    Checks share the caller's request deadline and run at most eight at a time.
+    A 403 or 404 ``HTTPException`` and any non-``True`` return mark that item
+    denied; a timeout aborts the whole request with 503, an unexpected failure
+    with 500, and any other host ``HTTPException`` propagates unchanged.
+    """
+    outcomes = await _evaluate_checks(checks, deadline=deadline)
     flags: list[bool] = []
     for (resource_id, _), outcome in zip(checks, outcomes, strict=True):
         match outcome:
@@ -976,6 +985,45 @@ async def _authorized_flags(
             case _:
                 assert_never(outcome)
     return flags
+
+
+async def _require_all_authorizations(
+    checks: Sequence[tuple[UUID, Callable[[], Awaitable[bool]]]],
+    *,
+    operation: str,
+    deadline: float,
+) -> None:
+    """Enforce direct-resource authorization across multiple checks under *deadline*.
+
+    Any host ``HTTPException`` (including 404 to hide existence) propagates
+    unchanged, matching :func:`_require_authorization`. Timeouts abort with
+    503, unexpected hook failures with 500, and any ``AuthDenied`` result
+    aborts with 403 once higher-priority outcomes have been checked.
+    """
+    outcomes = await _evaluate_checks(checks, deadline=deadline)
+    denied = False
+    for (resource_id, _), outcome in zip(checks, outcomes, strict=True):
+        match outcome:
+            case AuthAllowed():
+                continue
+            case AuthDenied():
+                denied = True
+            case AuthHttpError(exc=exc):
+                raise exc
+            case AuthTimedOut(timeout_seconds=timeout_seconds):
+                _record_authorization_timeout(operation, resource_id, timeout_seconds)
+                raise HTTPException(
+                    status_code=503,
+                    detail="authorization unavailable",
+                    headers=_RETRY_AFTER_HEADERS,
+                )
+            case AuthFailed(exc=exc):
+                _record_authorization_failure(operation, resource_id, exc)
+                raise HTTPException(status_code=500, detail="authorization failed") from exc
+            case _:
+                assert_never(outcome)
+    if denied:
+        raise HTTPException(status_code=403, detail="not authorized")
 
 
 def _cache_source_run_id(value: object, field: str) -> UUID | None:
@@ -1438,9 +1486,7 @@ def create_router(
             for run_id in unique_ids
             for action in actions
         ]
-        flags = await _authorized_flags(checks, operation="run_diff", deadline=deadline)
-        if not all(flags):
-            raise HTTPException(status_code=403, detail="not authorized")
+        await _require_all_authorizations(checks, operation="run_diff", deadline=deadline)
 
     async def _related_run_authorization(
         request: Request, run_ids: Sequence[UUID], *, operation: str, deadline: float
@@ -1889,21 +1935,37 @@ def create_router(
         },
         include_in_schema=include_in_schema and forks_enabled,
         dependencies=[Depends(_require_forks_enabled), *fork_mutation_dependencies],
-        # The body is read manually inside the handler (after auth, the fork
-        # gate, run authorization, and the principal gate), so FastAPI must
-        # not register a body_field that would parse it first; the OpenAPI
-        # contract stays documented through this explicit requestBody.
+        # The header and body are read manually inside the handler (after auth,
+        # the fork gate, run authorization, and the principal gate) so missing
+        # or duplicate headers return 400 and unauthenticated callers never
+        # buffer body bytes. The OpenAPI contract declares both explicitly.
         openapi_extra={
+            "parameters": [
+                {
+                    "name": "Idempotency-Key",
+                    "in": "header",
+                    "required": True,
+                    "description": (
+                        "Caller-supplied idempotency key "
+                        "(1 to 128 visible ASCII characters, no control characters)."
+                    ),
+                    "schema": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 128,
+                        "pattern": r"^[\x21-\x7e]{1,128}$",
+                    },
+                }
+            ],
             "requestBody": {
                 "required": True,
                 "content": {"application/json": {"schema": ForkRunRequest.model_json_schema()}},
-            }
+            },
         },
     )
     async def create_fork(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
         run_id: UUID,
         request: Request,
-        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
         pool: asyncpg.Pool = Depends(_get_pool),
     ) -> JSONResponse:
         """Create or idempotently adopt a forked run from a terminal source run."""
@@ -1924,7 +1986,11 @@ def create_router(
                 status_code=403,
                 detail="fork mutations require auth_dependency to return a principal identity",
             )
-        validated_key = _validate_idempotency_key(idempotency_key)
+        try:
+            raw_idempotency_key = single_idempotency_key_header(request)
+        except HTTPException as exc:
+            raise _flatten_body_error_detail(exc) from exc
+        validated_key = _validate_idempotency_key(raw_idempotency_key)
 
         # Bounded body read, strictly after the auth/disabled/authorization/
         # principal gates: an unauthenticated, disabled, unauthorized, or

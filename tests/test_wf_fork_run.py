@@ -81,7 +81,6 @@ from taskq.workflows.api._app import CompiledWorkflow
 from taskq.workflows.api._graph import BodyFn, NodeDecl, result_type_from_body
 from taskq.workflows.fork import (
     ForkCut,
-    ForkPlanLimits,
     ForkSourceRow,
     _preserve_copied_exit_skips,
     compute_fork_cut,
@@ -96,13 +95,13 @@ from tests._wf_fixtures import (
     SingleCheckoutTimeoutPool,
     StatementFaultPool,
     StatementRecordingPool,
+    decode_json_metadata,
+    snapshot_workflow_run,
+    unique_wf_suffix,
+    workflow_rows_by_step,
 )
 
-
-def _suffix() -> str:
-    # UUIDv7's leading hex digits are the millisecond timestamp; take the
-    # trailing random tail so workflows built in one millisecond stay distinct.
-    return new_uuid().hex[-12:]
+_suffix = unique_wf_suffix
 
 
 def _controlled_ids(prefix: str, start: int, step: int) -> Any:
@@ -118,10 +117,7 @@ def _controlled_ids(prefix: str, start: int, step: int) -> Any:
 
 
 def _meta(row: asyncpg.Record) -> dict[str, Any]:
-    raw = row["metadata"]
-    decoded: Any = _json_loads(raw) if isinstance(raw, str) else raw
-    assert isinstance(decoded, dict)
-    return decoded
+    return decode_json_metadata(row["metadata"])
 
 
 # ── Module-level bodies and models (their annotations must resolve) ─────
@@ -188,6 +184,29 @@ class _OpaqueUnvalidatedType:
 
 if TYPE_CHECKING:  # pragma: no cover - intentionally absent at runtime
     from decimal import Decimal as _ForwardOnlyDecimal
+
+
+type _QuotedForwardListAlias = list["_QuotedForwardFinding"]
+type _QuotedForwardBareAlias = "_QuotedForwardFinding"
+type _QuotedForwardAnnotatedAlias = Annotated[list["_QuotedForwardFinding"], Field(min_length=1)]
+
+
+class _QuotedForwardFinding(BaseModel):
+    n: int
+
+
+async def _u_quoted_forward_list_step(ctx: StepContext, factor: int) -> _QuotedForwardListAlias:
+    return [_QuotedForwardFinding(n=factor)]
+
+
+async def _u_quoted_forward_bare_step(ctx: StepContext, factor: int) -> _QuotedForwardBareAlias:
+    return _QuotedForwardFinding(n=factor)
+
+
+async def _u_quoted_forward_annotated_step(
+    ctx: StepContext, factor: int
+) -> _QuotedForwardAnnotatedAlias:
+    return [_QuotedForwardFinding(n=factor)]
 
 
 type _AliasedLoopReturn = Done[ForkLoopOutcome] | Refine[ForkLoopCarry]
@@ -688,7 +707,6 @@ def _source_row(
         step_key=step_key,
         status=status,
         attempt=1,
-        max_attempts=3,
         result_size_bytes=None if result is None else len(result.encode("utf-8")),
         result_expires_at=None,
         result_missing=result_missing,
@@ -1766,9 +1784,91 @@ def test_fork_plan_budget_guard_reports_row_and_byte_limits() -> None:
     row_count, byte_count = fork_plan_sizes(plan, rows)
     assert row_count > 1 and byte_count > 100
     with pytest.raises(ForkPlanTooLargeError, match="row budget"):
-        enforce_fork_plan_budget(plan, rows, ForkPlanLimits(max_rows=1))
+        enforce_fork_plan_budget(plan, rows, max_rows=1)
     with pytest.raises(ForkPlanTooLargeError, match="byte budget"):
-        enforce_fork_plan_budget(plan, rows, ForkPlanLimits(max_bytes=10))
+        enforce_fork_plan_budget(plan, rows, max_bytes=10)
+
+
+def test_fork_plan_budget_charges_copied_payload_bytes() -> None:
+    app, name = _static_workflow()
+    compiled = app.get(name)
+    plan = plan_fork(
+        compiled,
+        source_run_id=JobId(new_uuid()),
+        overrides={"left": ForkReport(n=1)},
+    )
+    rows = {
+        "base": replace(
+            _source_row("base", result='{"value": 1}'),
+            payload_size_bytes=4096,
+        ),
+        "right": _source_row("right", result='{"value": 2}'),
+    }
+
+    _, byte_count = fork_plan_sizes(plan, rows)
+    assert byte_count >= 4096
+    with pytest.raises(ForkPlanTooLargeError, match="byte budget"):
+        enforce_fork_plan_budget(plan, rows, max_bytes=2048)
+
+
+def test_pep695_aliases_with_quoted_forward_refs_validate_overrides() -> None:
+    app = WorkflowApp()
+    name = f"wf_quoted_forward_alias_{_suffix()}"
+
+    @app.workflow(name)
+    def _flow() -> Promise[Any]:
+        a = step(_u_quoted_forward_list_step, 1, key="listed")
+        b = step(_u_quoted_forward_bare_step, 1, key="bare")
+        c = step(_u_quoted_forward_annotated_step, 1, key="annotated")
+        return build(gather([a, b, c]))
+
+    compiled = app.get(name)
+    plan = plan_fork(
+        compiled,
+        source_run_id=JobId(new_uuid()),
+        overrides={
+            "listed": [{"n": 3}],
+            "bare": {"n": 4},
+            "annotated": [{"n": 5}],
+        },
+    )
+    assert plan.overridden_steps == ("annotated", "bare", "listed")
+
+    with pytest.raises(ForkOverrideValidationError, match="validation failed"):
+        plan_fork(
+            compiled,
+            source_run_id=JobId(new_uuid()),
+            overrides={"annotated": []},
+        )
+    with pytest.raises(ForkOverrideValidationError, match="validation failed"):
+        plan_fork(
+            compiled,
+            source_run_id=JobId(new_uuid()),
+            overrides={"listed": [{"n": "not-an-int"}]},
+        )
+
+
+def test_fork_timeout_counter_description_does_not_advertise_phase_label(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from taskq.obs._otel import record_workflow_fork_timeout
+
+    reader = setup_meter(monkeypatch)
+    record_workflow_fork_timeout(reason="deadline")
+    data = reader.get_metrics_data()
+    assert data is not None
+    descriptions = [
+        metric.description
+        for rm in data.resource_metrics
+        for sm in rm.scope_metrics
+        for metric in sm.metrics
+        if metric.name == "taskq.workflow.fork.timeouts"
+    ]
+    assert len(descriptions) == 1
+    description = descriptions[0]
+    assert description is not None
+    assert "reason=" in description
+    assert "phase=" not in description
 
 
 def test_fork_plan_budget_counts_decoded_results_without_a_recorded_size() -> None:
@@ -1796,45 +1896,8 @@ def test_fork_plan_budget_counts_decoded_results_without_a_recorded_size() -> No
 
 # ── Integration helpers ─────────────────────────────────────────────────
 
-
-async def _snapshot_run(
-    conn: asyncpg.Connection, schema: str, flow_id: JobId
-) -> list[tuple[object, ...]]:
-    columns = (
-        "id",
-        "step_key",
-        "map_index",
-        "status_text",
-        "attempt",
-        "started_at",
-        "finished_at",
-        "result_text",
-        "metadata_text",
-        "error_class",
-    )
-    rows = await conn.fetch(
-        f"SELECT id, step_key, map_index, status::text AS status_text, attempt, "
-        f"started_at, finished_at, result::text AS result_text, "
-        f"metadata::text AS metadata_text, error_class "
-        f'FROM "{schema}".jobs '
-        "WHERE (metadata->>'flow_id')::uuid = $1 ORDER BY id",
-        flow_id,
-    )
-    return [tuple(row[column] for column in columns) for row in rows]
-
-
-async def _rows_by_step(
-    conn: asyncpg.Connection, schema: str, flow_id: JobId
-) -> dict[str, asyncpg.Record]:
-    rows = await conn.fetch(
-        f"SELECT id, parent_id, step_key, status::text AS status, attempt, started_at, finished_at, "
-        f"result, metadata, result_expires_at, priority "
-        f'FROM "{schema}".jobs '
-        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key <> '__flow__' "
-        "AND map_index IS NULL ORDER BY step_key",
-        flow_id,
-    )
-    return {str(row["step_key"]): row for row in rows}
+_snapshot_run = snapshot_workflow_run
+_rows_by_step = workflow_rows_by_step
 
 
 async def _count(
@@ -3572,6 +3635,7 @@ async def test_fork_pre_write_read_is_bounded_on_a_plain_pool(
     # The preflight's own ceilings were armed inside its READ ONLY
     # transaction, independently of the write phase.
     assert pause_pool.observed_gucs == [("200ms", "160ms")]
+    assert pause_pool.observed_read_only == ["on"]
 
 
 async def test_fork_validation_refusal_records_duration_telemetry(
@@ -3735,3 +3799,255 @@ async def test_fork_seeded_rows_match_freshly_created_rows_on_shared_columns(
             "reservations",
         ):
             assert row[column] == twin[column], (row["step_key"], column)
+
+
+@pytest.mark.integration
+async def test_fork_write_phase_runs_read_write_while_preflight_is_read_only(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    sql = fork_sql(wf_schema)
+    pause_pool = InTransactionPausePool(
+        wf_pool,
+        pauses={sql.source_root: 0.0, sql.source_root_lock: 0.0},
+    )
+    runner = FlowRunner(app.get(name), pause_pool, wf_schema)
+
+    forked = await runner.fork_run(source_id, overrides={"left": ForkReport(n=4)})
+    assert forked.claim.created
+    assert pause_pool.observed_read_only == ["on", "off"]
+
+
+@pytest.mark.integration
+async def test_fork_inherited_input_validates_keyed_admission_before_write_lock(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    from taskq.ratelimit.refs import KeyedRateLimitRef
+
+    class _OriginalInput(BaseModel):
+        doc_id: str
+
+    class _RenamedInput(BaseModel):
+        tenant_id: str
+
+    async def _seed_body(ctx: StepContext) -> ForkReport:
+        _ = ctx
+        return ForkReport(n=1)
+
+    async def _tail_body(ctx: StepContext, upstream: ForkReport) -> ForkReport:
+        _ = ctx
+        return ForkReport(n=upstream.n + 1)
+
+    suffix = _suffix()
+    name = f"wf_fork_inherited_keyed_{suffix}"
+    v1_app = WorkflowApp()
+
+    @v1_app.workflow(name)
+    def _v1_flow() -> Promise[ForkReport]:
+        first = step(_seed_body, key="first")
+        return build(step(_tail_body, first, key="tail"))
+
+    source_id = await _run_source(
+        v1_app, name, wf_pool, wf_schema, flow_input=_OriginalInput(doc_id="d1")
+    )
+
+    # Definition evolved to require a keyed rate limit on tenant_id; the
+    # source run's stored input lacks tenant_id. Forking with inherited input
+    # must fail closed with ForkOverrideValidationError BEFORE locking the root.
+    step_rl = KeyedRateLimitRef.typed(
+        _RenamedInput,
+        base_name=f"tenant-rl-{suffix}",
+        key_fn=lambda item: item.tenant_id,
+        capacity=10,
+        refill_per_second=10.0,
+    )
+    v2_app = WorkflowApp()
+
+    @v2_app.workflow(name)
+    def _v2_flow() -> Promise[ForkReport]:
+        first = step(_seed_body, key="first", rate_limits=(step_rl,))
+        return build(step(_tail_body, first, key="tail"))
+
+    recording_pool = StatementRecordingPool(wf_pool)
+    runner = FlowRunner(v2_app.get(name), recording_pool, wf_schema)
+    sql = fork_sql(wf_schema)
+
+    with pytest.raises(ForkOverrideValidationError) as exc_info:
+        await runner.fork_run(source_id, overrides={"tail": ForkReport(n=99)})
+
+    assert exc_info.value.step_key == "first"
+    assert "inherited input" in str(exc_info.value)
+    assert "supplied payload" not in str(exc_info.value)
+    assert sql.source_root_lock not in recording_pool.observed
+
+
+@pytest.mark.integration
+async def test_fork_preflight_refuses_oversized_copied_payload_before_write_lock(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    app, name = _static_workflow()
+    big_doc_id = "p" * 4096
+    source_id = await _run_source(
+        app,
+        name,
+        wf_pool,
+        wf_schema,
+        flow_input=ForkEntry(doc_id=big_doc_id, factor=2),
+    )
+    # Tight enough that base's ~4 KiB copied payload exceeds the budget even
+    # though base's result is tiny (~30 bytes).
+    monkeypatch.setattr(fork_module, "FORK_PLAN_MAX_BYTES", 2048)
+    recording_pool = StatementRecordingPool(wf_pool)
+    runner = FlowRunner(app.get(name), recording_pool, wf_schema)
+    sql = fork_sql(wf_schema)
+
+    with pytest.raises(ForkPlanTooLargeError, match="byte budget"):
+        await runner.fork_run(source_id, overrides={"left": ForkReport(n=5)})
+
+    assert sql.source_root_lock not in recording_pool.observed
+
+
+@pytest.mark.integration
+async def test_reviewer_resolution_lock_timeout_reports_measured_wait_and_no_fake_workflow(
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    import structlog
+
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+    sql = fork_sql(wf_schema)
+    fault_pool = StatementFaultPool(
+        wf_pool,
+        fault_statement=sql.source_root,
+        fault=asyncpg.exceptions.LockNotAvailableError("canceling due to lock timeout"),
+    )
+    reviewer = RunReviewer(fault_pool, wf_schema, workflow_app=app)
+
+    with structlog.testing.capture_logs() as logs, pytest.raises(ForkTimeoutError) as exc_info:
+        await reviewer.fork_run(
+            source_id,
+            overrides={"left": ForkReport(n=4)},
+            write_timeout=30.0,
+        )
+
+    assert exc_info.value.reason == "lock_timeout"
+    assert exc_info.value.phase == "preflight"
+    # bounded_read_session arms no lock_timeout, so the refusal reports the
+    # measured wait rather than fabricating the 30s write_timeout.
+    assert exc_info.value.timeout_s < 5.0
+    timeout_logs = [entry for entry in logs if entry.get("event") == "workflow-fork-timeout"]
+    assert len(timeout_logs) == 1
+    assert timeout_logs[0]["workflow"] is None
+    assert timeout_logs[0]["timeout_s"] < 5.0
+
+
+@pytest.mark.integration
+async def test_fork_commit_boundary_does_not_cancel_commit_and_reports_commit_ambiguity(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    from contextlib import asynccontextmanager
+
+    app, name = _static_workflow()
+    source_id = await _run_source(app, name, wf_pool, wf_schema, flow_input=ForkEntry())
+
+    class _CommitBoundaryTx:
+        def __init__(
+            self, conn: asyncpg.Connection, inner: Any, *, mode: str, delay_s: float = 0.0
+        ) -> None:
+            self._conn = conn
+            self._inner = inner
+            self._mode = mode
+            self._delay_s = delay_s
+
+        async def __aenter__(self) -> Any:
+            return await self._inner.__aenter__()
+
+        async def __aexit__(self, exc_type: Any, exc: Any, tb: Any) -> Any:
+            if exc_type is None:
+                if self._mode == "slow_commit":
+                    gate = asyncio.Event()
+                    asyncio.get_running_loop().call_later(self._delay_s, gate.set)
+                    await gate.wait()
+                    return await self._inner.__aexit__(None, None, None)
+                if self._mode == "timeout_after_commit":
+                    await self._inner.__aexit__(None, None, None)
+                    raise TimeoutError("client command_timeout while awaiting COMMIT")
+            return await self._inner.__aexit__(exc_type, exc, tb)
+
+    class _CommitBoundaryConn:
+        def __init__(self, inner: asyncpg.Connection, *, mode: str, delay_s: float = 0.0) -> None:
+            self._inner = inner
+            self._mode = mode
+            self._delay_s = delay_s
+
+        def transaction(self, *args: object, **kwargs: object) -> Any:
+            raw_tx = self._inner.transaction(*args, **kwargs)  # type: ignore[arg-type]
+            if kwargs.get("readonly"):
+                return raw_tx
+            return _CommitBoundaryTx(self._inner, raw_tx, mode=self._mode, delay_s=self._delay_s)
+
+        def __getattr__(self, attr: str) -> object:
+            return getattr(self._inner, attr)
+
+    class _CommitBoundaryPool:
+        def __init__(self, pool: asyncpg.Pool, *, mode: str, delay_s: float = 0.0) -> None:
+            self._pool = pool
+            self._mode = mode
+            self._delay_s = delay_s
+
+        @asynccontextmanager
+        async def acquire(self, **kwargs: object) -> AsyncGenerator[Any]:
+            async with self._pool.acquire(**kwargs) as conn:  # type: ignore[arg-type]
+                yield _CommitBoundaryConn(conn, mode=self._mode, delay_s=self._delay_s)
+
+    # 1. Once the transaction body finishes within write_deadline, COMMIT runs
+    # outside write_deadline and completes cleanly instead of cancelling mid-commit.
+    slow_commit_pool = _CommitBoundaryPool(wf_pool, mode="slow_commit", delay_s=0.35)
+    runner_slow = FlowRunner(app.get(name), slow_commit_pool, wf_schema)
+    committed = await runner_slow.fork_run(
+        source_id,
+        overrides={"left": ForkReport(n=11)},
+        write_timeout=0.25,
+    )
+    assert committed.claim.created
+
+    # 2. If COMMIT itself times out (for example via client command_timeout
+    # after PostgreSQL already committed), ForkTimeoutError reports
+    # commit_ambiguous=True and never claims the fork was rolled back.
+    ambiguous_pool = _CommitBoundaryPool(wf_pool, mode="timeout_after_commit")
+    runner_ambiguous = FlowRunner(app.get(name), ambiguous_pool, wf_schema)
+    retry_key = f"commit-ambiguous-{_suffix()}"
+    with pytest.raises(ForkTimeoutError) as exc_info:
+        await runner_ambiguous.fork_run(
+            source_id,
+            overrides={"left": ForkReport(n=12)},
+            run_key=retry_key,
+        )
+    assert exc_info.value.phase == "write"
+    assert exc_info.value.commit_ambiguous is True
+    assert "rolled back" not in str(exc_info.value)
+    assert "may have committed" in str(exc_info.value)
+
+    # Retrying with the same run_key adopts the fork that actually committed.
+    runner_real = FlowRunner(app.get(name), wf_pool, wf_schema)
+    adopted = await runner_real.fork_run(
+        source_id,
+        overrides={"left": ForkReport(n=12)},
+        run_key=retry_key,
+    )
+    assert adopted.claim.created is False
+    assert adopted.claim.dedup_reason == "run_key"
+    roots = await wf_conn.fetchval(
+        f'SELECT count(*) FROM "{wf_schema}".jobs '
+        "WHERE step_key = '__flow__' AND idempotency_key = $1",
+        retry_key,
+    )
+    assert int(roots) == 1

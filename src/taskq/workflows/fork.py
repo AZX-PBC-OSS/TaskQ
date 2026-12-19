@@ -120,7 +120,6 @@ __all__ = [
     "FORK_WRITE_TIMEOUT_SECONDS",
     "ForkOverrideValidationError",
     "ForkPlan",
-    "ForkPlanLimits",
     "ForkPlanTooLargeError",
     "ForkRequestConflictError",
     "ForkRunResult",
@@ -134,9 +133,8 @@ __all__ = [
     "WorkflowForkError",
 ]
 
-#: Default aggregate bounds for one fork plan: rows materialized (root plus
-#: node rows) and seeded result bytes. Configurable through :class:`ForkPlanLimits`
-#: or by overriding these module defaults.
+#: Fixed aggregate bounds for one fork plan: rows materialized (root plus
+#: node rows) and seeded payload/result bytes.
 FORK_PLAN_MAX_ROWS: Final[int] = 65_536
 FORK_PLAN_MAX_BYTES: Final[int] = 256 * 1024 * 1024
 
@@ -257,7 +255,7 @@ class UnsupportedForkTargetError(WorkflowForkError):
 
 
 class ForkPlanTooLargeError(WorkflowForkError):
-    """The fork plan exceeds the configured row or byte budget."""
+    """The fork plan exceeds the fork row or byte budget."""
 
     def __init__(self, *, rows: int, max_rows: int, bytes_: int, max_bytes: int) -> None:
         self.rows = rows
@@ -268,7 +266,7 @@ class ForkPlanTooLargeError(WorkflowForkError):
         if rows > max_rows:
             reasons.append(f"{rows} rows exceeds the {max_rows}-row budget")
         if bytes_ > max_bytes:
-            reasons.append(f"{bytes_} result bytes exceeds the {max_bytes}-byte budget")
+            reasons.append(f"{bytes_} bytes exceeds the {max_bytes}-byte budget")
         super().__init__("fork plan too large: " + "; ".join(reasons))
 
 
@@ -297,11 +295,13 @@ class ForkRequestConflictError(WorkflowForkError):
 class ForkTimeoutError(WorkflowForkError):
     """A fork phase exceeded a bound and was refused (or rolled back).
 
-    ``reason`` names which bound fired — ``statement_timeout`` (per-statement
+    ``reason`` names which bound fired: ``statement_timeout`` (per-statement
     ceiling, server- or client-side), ``lock_timeout`` (a bounded wait for a
-    locked row lost its race), or ``deadline`` (the phase's outer deadline) —
-    and ``phase`` names where: ``preflight`` failures never wrote anything,
-    ``write`` failures rolled the whole transaction back.
+    locked row lost its race), or ``deadline`` (the phase's outer deadline).
+    ``phase`` names where: ``preflight`` failures never wrote anything, and
+    ``write`` failures rolled the transaction back unless ``commit_ambiguous``
+    is true (the timeout fired while awaiting ``COMMIT``, so the fork may have
+    committed on PostgreSQL).
 
     Deliberately a plain :class:`WorkflowForkError` subclass and not a
     ``TimeoutError``/``OSError`` subclass: the web outage handlers classify
@@ -316,32 +316,32 @@ class ForkTimeoutError(WorkflowForkError):
         reason: Literal["statement_timeout", "lock_timeout", "deadline"],
         timeout_s: float,
         phase: Literal["preflight", "write"] = "write",
+        commit_ambiguous: bool = False,
     ) -> None:
         self.source_run_id = source_run_id
         self.reason = reason
         self.timeout_s = timeout_s
         self.phase = phase
+        self.commit_ambiguous = commit_ambiguous
         if reason == "lock_timeout":
             bound = "lock timeout"
         elif reason == "statement_timeout":
             bound = "statement timeout"
         else:
             bound = "write deadline" if phase == "write" else "preflight deadline"
-        disposition = (
-            "and was rolled back" if phase == "write" else "and was refused before any write"
-        )
+        if commit_ambiguous:
+            disposition = "during commit (the fork may have committed)"
+            advice = "retry with the same run key or inspect existing forks before retrying"
+        elif phase == "write":
+            disposition = "and was rolled back"
+            advice = "retry the fork"
+        else:
+            disposition = "and was refused before any write"
+            advice = "retry the fork"
         super().__init__(
             f"fork of run {source_run_id} exceeded its {bound} of {timeout_s:g}s "
-            f"{disposition}; retry the fork"
+            f"{disposition}; {advice}"
         )
-
-
-@dataclass(frozen=True, slots=True)
-class ForkPlanLimits:
-    """Configurable row and aggregate result-byte bounds for one fork plan."""
-
-    max_rows: int = field(default_factory=lambda: FORK_PLAN_MAX_ROWS)
-    max_bytes: int = field(default_factory=lambda: FORK_PLAN_MAX_BYTES)
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,7 +430,6 @@ class ForkSourceRow:
     step_key: str
     status: str
     attempt: int
-    max_attempts: int
     result_size_bytes: int | None
     result_expires_at: object
     result_missing: bool
@@ -453,12 +452,16 @@ class ForkSourceRow:
     #: direct source-vs-copy pair compares code identity exactly instead of
     #: hash-vs-NULL.
     code_version: str | None = None
+    #: Exact uncompressed byte length of ``payload`` for rows eligible to be
+    #: copied, computed in PostgreSQL so preflight enforces the byte budget on
+    #: copied payloads before ``copy_payload`` is transferred under ``FOR SHARE``.
+    payload_size_bytes: int | None = None
 
     def fingerprint(self) -> tuple[object, ...]:
         # The md5 receipts the two passes share: metadata_md5 carries
-        # wf_result_hash, and result_missing/result_size_bytes/status/attempt
-        # catch concurrent state, retry, expiry, or hash changes without
-        # detoasting or hashing every node's result and payload.
+        # wf_result_hash, and result_missing/result_size_bytes/
+        # payload_size_bytes/status/attempt catch concurrent state, retry,
+        # expiry, or hash changes without detoasting non-copied rows.
         return (
             self.step_key,
             str(self.job_id),
@@ -466,6 +469,7 @@ class ForkSourceRow:
             self.attempt,
             self.result_missing,
             self.result_size_bytes,
+            self.payload_size_bytes,
             self.result_expires_at,
             self.metadata_md5,
             self.code_version,
@@ -809,6 +813,45 @@ def _validate_override_values(
     return results, values
 
 
+def _validate_input_keyed_admission_terms(
+    compiled: CompiledWorkflow,
+    input_value: object,
+    *,
+    inherited: bool,
+) -> None:
+    """Resolve run-reservation and parentless-node keyed admission names for *input_value*."""
+    current_step_key: str | None = None
+    try:
+        if compiled.run_reservations:
+            resolve_reservation_names(
+                cast("Sequence[PolicyReservation]", compiled.run_reservations),
+                (input_value,),
+                what=f"workflow {compiled.name!r}'s run_reservations",
+            )
+        for key in sorted(compiled.nodes):
+            node = compiled.nodes[key]
+            if not node.parents:
+                current_step_key = key
+                static_admission_terms(node, input_value)
+    except (WorkflowBuildError, WorkflowPolicyError) as exc:
+        # Sanitized: names the workflow and refusal class, never the rejected
+        # payload or a key_fn return value.
+        if inherited:
+            detail = (
+                f"workflow {compiled.name!r}'s keyed admission names could not be "
+                f"resolved from the source run's inherited input ({type(exc).__name__}); "
+                "supply an updated input= that satisfies the current keyed rate-limit "
+                "and reservation refs"
+            )
+        else:
+            detail = (
+                f"workflow {compiled.name!r}'s keyed admission names could not be "
+                f"resolved from the supplied payload ({type(exc).__name__}); supply "
+                "a payload the keyed rate-limit and reservation refs validate"
+            )
+        raise ForkOverrideValidationError(detail, step_key=current_step_key) from exc
+
+
 def _validate_keyed_admission_terms(
     compiled: CompiledWorkflow,
     *,
@@ -820,29 +863,21 @@ def _validate_keyed_admission_terms(
     """Resolve every keyed admission name before any DB work opens.
 
     Keyed refs resolve their concrete bucket names from operator-supplied
-    payloads — the replaced run input for parentless nodes and run
-    reservations, the per-item payloads for an overridden fan-out source.
-    All five resolution sites inside the write transaction share these
-    declarations, so resolving them here turns an invalid payload into a
-    pre-transaction 422 refusal instead of a ``WorkflowBuildError`` (an
-    untyped 500) after the transaction has opened.
+    payloads (the replaced run input for parentless nodes and run
+    reservations, and per-item payloads for an overridden fan-out source).
+    Inherited source inputs are validated through the same helper between
+    preflight and the write transaction so a changed workflow definition
+    also returns a typed 422 refusal before opening any write lock.
     """
+    if input_replaced:
+        _validate_input_keyed_admission_terms(compiled, input, inherited=False)
+    current_step_key: str | None = None
     try:
-        if input_replaced:
-            if compiled.run_reservations:
-                resolve_reservation_names(
-                    cast("Sequence[PolicyReservation]", compiled.run_reservations),
-                    (input,),
-                    what=f"workflow {compiled.name!r}'s run_reservations",
-                )
-            for key in sorted(compiled.nodes):
-                node = compiled.nodes[key]
-                if not node.parents:
-                    static_admission_terms(node, input)
         for target in sorted(overrides, key=lambda item: item.step_key):
             node = compiled.nodes[target.step_key]
             if not node.is_fan_out_source:
                 continue
+            current_step_key = target.step_key
             validated = override_values[target.step_key]
             if not isinstance(validated, list):
                 continue
@@ -883,7 +918,7 @@ def _validate_keyed_admission_terms(
             f"workflow {compiled.name!r}'s keyed admission names could not be "
             f"resolved from the supplied payload ({type(exc).__name__}); supply "
             "a payload the keyed rate-limit and reservation refs validate",
-            step_key=getattr(exc, "step_key", None),
+            step_key=current_step_key,
         ) from exc
 
 
@@ -1207,7 +1242,7 @@ def fork_plan_sizes(
     plan: ForkPlan,
     rows: Mapping[str, ForkSourceRow],
 ) -> tuple[int, int]:
-    """Return ``(materialized row count, seeded result bytes)`` for *plan*."""
+    """Return ``(materialized row count, seeded payload and result bytes)`` for *plan*."""
     spawned_children = sum(plan.spawned_child_counts.values())
     row_count = (
         1
@@ -1220,39 +1255,47 @@ def fork_plan_sizes(
     copied_bytes = 0
     for key in plan.copied_steps:
         row = rows.get(key)
-        if row is None or row.result_missing:
+        if row is None:
             continue
-        if row.result_size_bytes is not None:
-            copied_bytes += row.result_size_bytes
-        elif row.copy_result is not None:
-            encoded = (
-                row.copy_result
-                if isinstance(row.copy_result, str)
-                else dumps_jsonb_str(row.copy_result)
+        if not row.result_missing:
+            if row.result_size_bytes is not None:
+                copied_bytes += row.result_size_bytes
+            elif row.copy_result is not None:
+                encoded = (
+                    row.copy_result
+                    if isinstance(row.copy_result, str)
+                    else dumps_jsonb_str(row.copy_result)
+                )
+                copied_bytes += len(encoded.encode("utf-8"))
+        if row.payload_size_bytes is not None:
+            copied_bytes += row.payload_size_bytes
+        elif row.copy_payload is not None:
+            encoded_payload = (
+                row.copy_payload
+                if isinstance(row.copy_payload, str)
+                else dumps_jsonb_str(row.copy_payload)
             )
-            copied_bytes += len(encoded.encode("utf-8"))
+            copied_bytes += len(encoded_payload.encode("utf-8"))
     return row_count, override_bytes + copied_bytes
 
 
 def enforce_fork_plan_budget(
     plan: ForkPlan,
     rows: Mapping[str, ForkSourceRow],
-    limits: ForkPlanLimits | None = None,
+    *,
+    max_rows: int | None = None,
+    max_bytes: int | None = None,
 ) -> None:
-    """Raise :class:`ForkPlanTooLargeError` when the plan exceeds its bounds."""
-    effective = limits
-    if effective is None:
-        effective = ForkPlanLimits(
-            max_rows=FORK_PLAN_MAX_ROWS,
-            max_bytes=FORK_PLAN_MAX_BYTES,
-        )
+    """Raise :class:`ForkPlanTooLargeError` when the plan exceeds the fork bounds."""
+    effective_max_rows = FORK_PLAN_MAX_ROWS if max_rows is None else max_rows
+    effective_max_bytes = FORK_PLAN_MAX_BYTES if max_bytes is None else max_bytes
     rows_used, bytes_used = fork_plan_sizes(plan, rows)
-    if rows_used > effective.max_rows or bytes_used > effective.max_bytes:
+    if rows_used > effective_max_rows or bytes_used > effective_max_bytes:
         raise ForkPlanTooLargeError(
             rows=rows_used,
-            max_rows=effective.max_rows,
+            max_rows=effective_max_rows,
             bytes_=bytes_used,
-            max_bytes=effective.max_bytes,
+            max_bytes=effective_max_bytes,
         )
 
 
@@ -1405,7 +1448,6 @@ def _preflight_row_from_record(rec: Any) -> ForkSourceRow:
         step_key=str(rec["step_key"]),
         status=str(rec["status"]),
         attempt=int(rec["attempt"] or 0),
-        max_attempts=int(rec["max_attempts"] or 1),
         result_size_bytes=rec["result_size_bytes"],
         result_expires_at=rec["result_expires_at"],
         result_missing=bool(rec["result_missing"]),
@@ -1417,6 +1459,7 @@ def _preflight_row_from_record(rec: Any) -> ForkSourceRow:
         metadata=_decode_object(rec["metadata"]),
         result_truncated=bool(rec["result_truncated"]),
         code_version=rec["code_version"],
+        payload_size_bytes=rec["payload_size_bytes"],
     )
 
 
@@ -1427,7 +1470,6 @@ def _snapshot_row_from_record(rec: Any) -> ForkSourceRow:
         step_key=str(rec["step_key"]),
         status=str(rec["status"]),
         attempt=int(rec["attempt"] or 0),
-        max_attempts=int(rec["max_attempts"] or 1),
         result_size_bytes=rec["result_size_bytes"],
         result_expires_at=rec["result_expires_at"],
         result_missing=bool(rec["result_missing"]),
@@ -1439,6 +1481,7 @@ def _snapshot_row_from_record(rec: Any) -> ForkSourceRow:
         metadata=_decode_object(rec["metadata"]),
         result_truncated=bool(rec["result_truncated"]),
         code_version=rec["code_version"],
+        payload_size_bytes=rec["payload_size_bytes"],
     )
 
 
@@ -1619,11 +1662,12 @@ async def _read_existing_fork_hash(
 def _fork_timeout_refusal(
     source_run_id: JobId,
     *,
-    workflow: str,
+    workflow: str | None,
     reason: Literal["statement_timeout", "lock_timeout", "deadline"],
     timeout_s: float,
     statement_timeout_ms: int,
     phase: Literal["preflight", "write"] = "write",
+    commit_ambiguous: bool = False,
 ) -> ForkTimeoutError:
     """Count, log, and build the typed refusal for one exceeded fork bound."""
     record_workflow_fork_timeout(reason=reason)
@@ -1635,8 +1679,82 @@ def _fork_timeout_refusal(
         phase=phase,
         timeout_s=timeout_s,
         statement_timeout_ms=statement_timeout_ms,
+        commit_ambiguous=commit_ambiguous,
     )
-    return ForkTimeoutError(source_run_id, reason=reason, timeout_s=timeout_s, phase=phase)
+    return ForkTimeoutError(
+        source_run_id,
+        reason=reason,
+        timeout_s=timeout_s,
+        phase=phase,
+        commit_ambiguous=commit_ambiguous,
+    )
+
+
+def classify_fork_phase_timeout(
+    exc: (
+        asyncpg.exceptions.QueryCanceledError
+        | asyncpg.exceptions.LockNotAvailableError
+        | TimeoutError
+    ),
+    *,
+    source_run_id: JobId,
+    workflow: str | None,
+    phase: Literal["preflight", "write"],
+    phase_started: float,
+    deadline: asyncio.Timeout,
+    deadline_s: float,
+    statement_timeout_ms: int,
+    lock_timeout_ms: int | None,
+    commit_ambiguous: bool = False,
+) -> ForkTimeoutError:
+    """Classify one fork-phase timeout against only the bounds that phase armed."""
+    waited = min(max(time.perf_counter() - phase_started, 0.0), deadline_s)
+    if isinstance(exc, asyncpg.exceptions.QueryCanceledError):
+        return _fork_timeout_refusal(
+            source_run_id,
+            workflow=workflow,
+            reason="statement_timeout",
+            timeout_s=statement_timeout_ms / 1000,
+            statement_timeout_ms=statement_timeout_ms,
+            phase=phase,
+            commit_ambiguous=commit_ambiguous,
+        )
+    if isinstance(exc, asyncpg.exceptions.LockNotAvailableError):
+        # Report the armed lock_timeout when the phase set one; otherwise
+        # (such as a read session with only statement_timeout armed) report
+        # the measured elapsed wait rather than an unarmed bound.
+        lock_s = waited if lock_timeout_ms is None else lock_timeout_ms / 1000
+        return _fork_timeout_refusal(
+            source_run_id,
+            workflow=workflow,
+            reason="lock_timeout",
+            timeout_s=lock_s,
+            statement_timeout_ms=statement_timeout_ms,
+            phase=phase,
+            commit_ambiguous=commit_ambiguous,
+        )
+    if deadline.expired():
+        return _fork_timeout_refusal(
+            source_run_id,
+            workflow=workflow,
+            reason="deadline",
+            timeout_s=deadline_s,
+            statement_timeout_ms=statement_timeout_ms,
+            phase=phase,
+            commit_ambiguous=commit_ambiguous,
+        )
+    # The outer deadline did not expire, so an inner per-statement client
+    # command_timeout (a pool bound tighter than the server-side ceiling)
+    # fired first; report the measured wait, never an unreached deadline.
+    return _fork_timeout_refusal(
+        source_run_id,
+        workflow=workflow,
+        reason="statement_timeout",
+        timeout_s=waited,
+        statement_timeout_ms=statement_timeout_ms,
+        phase=phase,
+        commit_ambiguous=commit_ambiguous,
+    )
 
 
 async def execute_fork(
@@ -1775,8 +1893,8 @@ async def execute_fork(
             preflight_deadline = asyncio.timeout(effective_write_timeout)
             try:
                 async with (
-                    preflight_deadline,
                     machinery_transaction(read_conn, operation="fork validation", readonly=True),
+                    preflight_deadline,
                 ):
                     # String-encoded: asyncpg would infer an int
                     # parameter and fail set_config's (text, text, bool)
@@ -1873,51 +1991,22 @@ async def execute_fork(
                         str(rec["step_key"]): _preflight_row_from_record(rec)
                         for rec in preflight_recs
                     }
-            except asyncpg.exceptions.QueryCanceledError as exc:
+            except (
+                asyncpg.exceptions.QueryCanceledError,
+                asyncpg.exceptions.LockNotAvailableError,
+                TimeoutError,
+            ) as exc:
                 fork_outcome = "timeout"
-                raise _fork_timeout_refusal(
-                    source_run_id,
+                raise classify_fork_phase_timeout(
+                    exc,
+                    source_run_id=source_run_id,
                     workflow=compiled.name,
-                    reason="statement_timeout",
-                    timeout_s=effective_statement_timeout_ms / 1000,
-                    statement_timeout_ms=effective_statement_timeout_ms,
                     phase="preflight",
-                ) from exc
-            except asyncpg.exceptions.LockNotAvailableError as exc:
-                fork_outcome = "timeout"
-                raise _fork_timeout_refusal(
-                    source_run_id,
-                    workflow=compiled.name,
-                    reason="lock_timeout",
-                    timeout_s=effective_lock_timeout_ms / 1000,
+                    phase_started=preflight_started,
+                    deadline=preflight_deadline,
+                    deadline_s=effective_write_timeout,
                     statement_timeout_ms=effective_statement_timeout_ms,
-                    phase="preflight",
-                ) from exc
-            except TimeoutError as exc:
-                fork_outcome = "timeout"
-                if preflight_deadline.expired():
-                    raise _fork_timeout_refusal(
-                        source_run_id,
-                        workflow=compiled.name,
-                        reason="deadline",
-                        timeout_s=effective_write_timeout,
-                        statement_timeout_ms=effective_statement_timeout_ms,
-                        phase="preflight",
-                    ) from exc
-                # The deadline did not expire, so an inner per-statement
-                # client command_timeout (a pool bound tighter than the
-                # server-side ceiling) fired first; report the measured
-                # wait, never the unreached deadline.
-                waited = min(
-                    max(time.perf_counter() - preflight_started, 0.0), effective_write_timeout
-                )
-                raise _fork_timeout_refusal(
-                    source_run_id,
-                    workflow=compiled.name,
-                    reason="statement_timeout",
-                    timeout_s=waited,
-                    statement_timeout_ms=effective_statement_timeout_ms,
-                    phase="preflight",
+                    lock_timeout_ms=effective_lock_timeout_ms,
                 ) from exc
 
         # Between the phases: pure-Python validation on the metadata-only
@@ -1926,6 +2015,9 @@ async def execute_fork(
         copied_keys = plan.copied_steps
         validate_fork_source_rows(compiled, plan.cut, preflight_rows)
         enforce_fork_plan_budget(plan, preflight_rows)
+        if not plan.input_replaced:
+            inherited_input = decode_flow_input(source_root.payload_raw)
+            _validate_input_keyed_admission_terms(compiled, inherited_input, inherited=True)
 
         pre_root_fp = _root_fingerprint(source_root)
         pre_rows_fp = _source_rows_fingerprint(preflight_rows)
@@ -1934,16 +2026,23 @@ async def execute_fork(
         # The fork write transaction holds FOR SHARE on the source root and
         # any admission advisory lock for its whole body, so the body runs
         # inside an outer deadline with a per-statement ceiling armed on the
-        # connection. A pool checkout stall stays outside the deadline: it
-        # is an infrastructure outage (the outage handlers' 503), not a
-        # fork refusal.
+        # connection. The deadline wraps the body inside the transaction so
+        # it never cancels an in-flight COMMIT or ROLLBACK; if COMMIT itself
+        # still times out (for example under a pool command_timeout),
+        # commit_ambiguous stays truthful instead of claiming a rollback.
+        # A pool checkout stall stays outside the deadline: it is an
+        # infrastructure outage (the outage handlers' 503), not a fork refusal.
         async with machinery_checkout(
             pool, timeout=acquire_timeout, operation="fork create"
         ) as conn:
             write_started = time.perf_counter()
             write_deadline = asyncio.timeout(effective_write_timeout)
+            committing = False
             try:
-                async with write_deadline, machinery_transaction(conn, operation="fork create"):
+                async with (
+                    machinery_transaction(conn, operation="fork create"),
+                    write_deadline,
+                ):
                     await machinery_statement(
                         conn.execute(
                             "SELECT set_config('lock_timeout', $1, true)",
@@ -2236,56 +2335,24 @@ async def execute_fork(
                                 "input_replaced": plan.input_replaced,
                             },
                         )
-            except asyncpg.exceptions.QueryCanceledError as exc:
+                    committing = True
+            except (
+                asyncpg.exceptions.QueryCanceledError,
+                asyncpg.exceptions.LockNotAvailableError,
+                TimeoutError,
+            ) as exc:
                 fork_outcome = "timeout"
-                raise _fork_timeout_refusal(
-                    source_run_id,
+                raise classify_fork_phase_timeout(
+                    exc,
+                    source_run_id=source_run_id,
                     workflow=compiled.name,
-                    reason="statement_timeout",
-                    timeout_s=effective_statement_timeout_ms / 1000,
-                    statement_timeout_ms=effective_statement_timeout_ms,
                     phase="write",
-                ) from exc
-            except asyncpg.exceptions.LockNotAvailableError as exc:
-                # PostgreSQL's lock_timeout (55P03): the bounded wait for a
-                # locked row lost its race — routine contention, classified
-                # here rather than escaping as a database-wide outage.
-                fork_outcome = "timeout"
-                raise _fork_timeout_refusal(
-                    source_run_id,
-                    workflow=compiled.name,
-                    reason="lock_timeout",
-                    timeout_s=effective_lock_timeout_ms / 1000,
+                    phase_started=write_started,
+                    deadline=write_deadline,
+                    deadline_s=effective_write_timeout,
                     statement_timeout_ms=effective_statement_timeout_ms,
-                    phase="write",
-                ) from exc
-            except TimeoutError as exc:
-                # MachineryTimeoutError (a TimeoutError subclass) marks a
-                # machinery statement that ran out of its bound; the asyncio
-                # deadline surfaces here as a bare TimeoutError.
-                fork_outcome = "timeout"
-                if write_deadline.expired():
-                    raise _fork_timeout_refusal(
-                        source_run_id,
-                        workflow=compiled.name,
-                        reason="deadline",
-                        timeout_s=effective_write_timeout,
-                        statement_timeout_ms=effective_statement_timeout_ms,
-                        phase="write",
-                    ) from exc
-                # The deadline did not expire, so an inner per-statement
-                # client command_timeout (a pool bound tighter than the
-                # server-side ceiling, such as the shipped 5 s UI pool)
-                # fired first; report the measured wait, never a false
-                # write-deadline figure.
-                waited = min(max(time.perf_counter() - write_started, 0.0), effective_write_timeout)
-                raise _fork_timeout_refusal(
-                    source_run_id,
-                    workflow=compiled.name,
-                    reason="statement_timeout",
-                    timeout_s=waited,
-                    statement_timeout_ms=effective_statement_timeout_ms,
-                    phase="write",
+                    lock_timeout_ms=effective_lock_timeout_ms,
+                    commit_ambiguous=committing,
                 ) from exc
         fork_outcome = "created"
     finally:

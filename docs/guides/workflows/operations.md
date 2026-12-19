@@ -255,9 +255,8 @@ detail rows, credentials in URIs and headers, tokens, and signed URLs never
 reach the exporter.
 
 With `TASKQ_OTEL_ENABLED=false` no span is created and no attribute document is
-built, so a run under tracing and a run without it write the same rows. Workflow
-metrics are the leader's fleet gauge `taskq.wf_progress_nodes_total` plus the
-fork write-transaction duration and timeout instruments documented in
+built, so a run under tracing and a run without it write the same rows. Workflow metrics are the leader's fleet gauge `taskq.wf_progress_nodes_total` plus
+the fork lifecycle duration and timeout instruments documented in
 [Observability](../observability.md); per-node truth lives in the rows.
 
 ## The admin run explorer
@@ -380,16 +379,20 @@ Operational properties:
   `409` Problem Details when the key is reused with a different canonical
   request. The fork POST body is read only after the auth, fork, and
   authorization gates, inside `max_fork_body_bytes` (default 1 MiB;
-  `415`/`400`/`413` refusals otherwise), and a fork write transaction that
-  exceeds its statement timeout or outer deadline rolls back and answers
-  `504` with `Retry-After: 2`. Authorization checks `fork` on the source,
+  `415`/`400`/`413` refusals otherwise). A fork phase that exceeds its
+  statement timeout, its bounded lock wait (`lock_timeout`, PostgreSQL
+  `55P03`), or its outer deadline refuses before any write (preflight) or rolls
+  back (write, unless the timeout occurred while awaiting `COMMIT`, where the
+  response notes that the fork may have committed) and answers `504` with
+  `Retry-After: 2`. Authorization checks `fork` on the source,
   `diff` on both runs for the metadata diff, and both `diff` and `read_io` on
   both runs for the step diff; denied requests fail closed with `403`.
 - Compare two runs with `RunReviewer.diff_runs`, `RunReviewer.diff_step`,
   `GET /runs/{run_a}/diff/{run_b}`,
   `GET /runs/{run_a}/diff/{run_b}/steps/{step_key}`, or
   `GET /admin/workflows/{run_a}/diff/{run_b}`. The default diff reads step
-  metadata and result hashes without selecting `payload` or `result`; deep
+  metadata and result hashes without detoasting or transferring `payload` or
+  `result` values; deep
   step diff always loads redacted, walk-budgeted presentation views.
 
 See [Run review, decisions, and actor lineage](../run-review-and-lineage.md) for

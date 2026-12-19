@@ -72,7 +72,7 @@ from taskq.workflows._status import (
     WorkflowStatusFacts,
     derive_workflow_status_from_facts,
 )
-from taskq.workflows.api._runner_codec import decode_flow_input, decode_result
+from taskq.workflows.api._runner_codec import decode_flow_input, decode_result, truncation_marker
 from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
 from taskq.workflows.api._sql_runner import INPUT_KEY, ITEM_KEY, WF_ARGS_KEY
 from taskq.workflows.diff import (
@@ -83,7 +83,7 @@ from taskq.workflows.diff import (
     StepDiff,
     StepDiffOp,
     StepDiffView,
-    build_step_diff_ops,
+    build_step_diff_ops_detailed,
     classify_step_pair,
     parse_value_targets,
     plan_value_comparisons,
@@ -94,7 +94,7 @@ from taskq.workflows.fork import (
     ForkRunResult,
     ForkSourceNotFoundError,
     ForkWorkflowMismatchError,
-    _fork_timeout_refusal,  # pyright: ignore[reportPrivateUsage]  # Why: the sibling fork engine owns the timeout's telemetry and typed-refusal shape; the reviewer's resolution read is the same preflight phase.
+    classify_fork_phase_timeout,
     execute_fork,
     normalize_run_key_argument,
 )
@@ -369,6 +369,28 @@ class _RawStepIO:
     capture_suppressed: bool
     capture_pruned: bool
     upstream: tuple[ResolvedInput, ...]
+    result_collect_truncated: bool = False
+    upstream_collect_truncated: frozenset[JobId] = frozenset()
+
+
+_COLLECT_TRUNCATED_NOTE: Final[str] = (
+    "stored collect was truncated at the persistence cap; remaining items stay in detail rows"
+)
+
+
+def _mark_collect_truncated(
+    view: BoundedValueView | None,
+    *,
+    truncated: bool,
+) -> BoundedValueView | None:
+    if view is None or not truncated:
+        return view
+    note = (
+        f"{view.note}; {_COLLECT_TRUNCATED_NOTE}"
+        if view.note is not None
+        else _COLLECT_TRUNCATED_NOTE
+    )
+    return replace(view, truncated=True, note=note)
 
 
 def _row_job_id(value: object) -> JobId:
@@ -697,8 +719,7 @@ def _plan_parent_hydration(
         if size is None:
             # An unknown size cannot be charged honestly against a byte
             # budget, so a bounded plan fails closed rather than treating
-            # it as free. (The SQL manifest fills the size in except for a
-            # NULL result, which the result_missing arm already named.)
+            # it as free.
             if max_parent_bytes is not None or max_total_bytes is not None:
                 plan.append((row, "budget_exceeded"))
                 continue
@@ -796,7 +817,7 @@ class RunReviewer:
         outcome = "error"
         try:
             run = coerce_job_id(source_run_id, what="source_run_id")
-            normalize_run_key_argument(key, run_key)
+            normalized_run_key = normalize_run_key_argument(key, run_key)
             effective_write_timeout = validate_timeout(
                 FORK_WRITE_TIMEOUT_SECONDS if write_timeout is None else write_timeout,
                 what="write_timeout",
@@ -804,49 +825,26 @@ class RunReviewer:
             resolution_deadline = asyncio.timeout(effective_write_timeout)
             sql = fork_sql(self._schema)
             async with self._read_session() as conn:
+                resolution_started = time.perf_counter()
                 try:
                     async with resolution_deadline:
                         root = await conn.fetchrow(sql.source_root, run)
-                except asyncpg.exceptions.QueryCanceledError as exc:
+                except (
+                    asyncpg.exceptions.QueryCanceledError,
+                    asyncpg.exceptions.LockNotAvailableError,
+                    TimeoutError,
+                ) as exc:
                     outcome = "timeout"
-                    raise _fork_timeout_refusal(
-                        run,
-                        workflow="workflow resolution",
-                        reason="statement_timeout",
-                        timeout_s=self._statement_timeout_ms / 1000,
-                        statement_timeout_ms=self._statement_timeout_ms,
+                    raise classify_fork_phase_timeout(
+                        exc,
+                        source_run_id=run,
+                        workflow=None,
                         phase="preflight",
-                    ) from exc
-                except asyncpg.exceptions.LockNotAvailableError as exc:
-                    outcome = "timeout"
-                    raise _fork_timeout_refusal(
-                        run,
-                        workflow="workflow resolution",
-                        reason="lock_timeout",
-                        timeout_s=effective_write_timeout,
+                        phase_started=resolution_started,
+                        deadline=resolution_deadline,
+                        deadline_s=effective_write_timeout,
                         statement_timeout_ms=self._statement_timeout_ms,
-                        phase="preflight",
-                    ) from exc
-                except TimeoutError as exc:
-                    outcome = "timeout"
-                    timeout_reason: Literal["statement_timeout", "deadline"] = (
-                        "deadline" if resolution_deadline.expired() else "statement_timeout"
-                    )
-                    timeout_s = (
-                        effective_write_timeout
-                        if resolution_deadline.expired()
-                        else min(
-                            max(time.perf_counter() - fork_started, 0.0),
-                            effective_write_timeout,
-                        )
-                    )
-                    raise _fork_timeout_refusal(
-                        run,
-                        workflow="workflow resolution",
-                        reason=timeout_reason,
-                        timeout_s=timeout_s,
-                        statement_timeout_ms=self._statement_timeout_ms,
-                        phase="preflight",
+                        lock_timeout_ms=None,
                     ) from exc
             if root is None:
                 raise ForkSourceNotFoundError(run)
@@ -887,8 +885,8 @@ class RunReviewer:
             overrides=overrides,
             from_steps=from_steps,
             input=input,
-            key=key,
-            run_key=run_key,
+            key=None,
+            run_key=normalized_run_key,
             priority=priority,
             max_active_runs=max_active_runs,
             bypass_cache=bypass_cache,
@@ -1207,7 +1205,9 @@ class RunReviewer:
         right = await self.get_step_io_view(
             run_b_id, parsed_target, budget=validated_budget, max_total_bytes=validated_max_total
         )
-        ops, truncated = build_step_diff_ops(left, right, max_diff_ops=validated_max_ops)
+        ops, ops_truncated, truncated = build_step_diff_ops_detailed(
+            left, right, max_diff_ops=validated_max_ops
+        )
         return StepDiffView(
             run_a=run_a_id,
             run_b=run_b_id,
@@ -1216,6 +1216,7 @@ class RunReviewer:
             b=right,
             ops=ops,
             truncated=truncated,
+            ops_truncated=ops_truncated,
         )
 
     async def run_exists(self, run_id: JobId | UUID | str) -> bool:
@@ -1579,7 +1580,10 @@ class RunReviewer:
                         status=item.status,
                         map_index=item.map_index,
                         result_size_bytes=item.result_size_bytes,
-                        value=bounded_value_view(item.value, budget=validated_budget, redact=hook),
+                        value=_mark_collect_truncated(
+                            bounded_value_view(item.value, budget=validated_budget, redact=hook),
+                            truncated=item.parent_id in raw.upstream_collect_truncated,
+                        ),
                         omitted_reason=None,
                     )
                 )
@@ -1618,7 +1622,10 @@ class RunReviewer:
             result_size_bytes=summary.result_size_bytes,
             has_result=summary.has_result,
             input=_view(raw.input),
-            result=_view(raw.result, present=summary.has_result),
+            result=_mark_collect_truncated(
+                _view(raw.result, present=summary.has_result),
+                truncated=raw.result_collect_truncated,
+            ),
             capture=capture_view,
             capture_attempt=raw.capture_attempt,
             capture_status=raw.capture_status,
@@ -1859,15 +1866,59 @@ class RunReviewer:
                 }
                 if wired:
                     raw_input = wired
+            result_collect_truncated = (
+                target_result is not None and truncation_marker(target_result)[0]
+            ) or (summary.wf_collect_truncated is not None)
             raw_result = (
                 None
                 if target_result is None
                 else _decode_result_value(target_result, node_id=job_id, step_key=target.step_key)
             )
             upstream: tuple[ResolvedInput, ...] = ()
+            upstream_collect_truncated: set[JobId] = set()
             if include_upstream:
                 manifest_rows = await conn.fetch(self._sql.parent_manifest, job_id)
                 manifest = tuple(_parent_manifest_row_from_record(row) for row in manifest_rows)
+                # The parent manifest stays zero-TOAST. When a byte budget
+                # applies and legacy NULL-size rows appear within the bounded
+                # hydration window, resolve only that bounded window's sizes
+                # in PostgreSQL; any legacy row beyond the window stays NULL
+                # and fails closed in _plan_parent_hydration.
+                if max_parent_bytes is not None or max_total_bytes is not None:
+                    size_window = (
+                        _INLINE_PARENT_BATCH_SIZE
+                        if max_parents is None
+                        else min(max_parents, _INLINE_PARENT_BATCH_SIZE)
+                    )
+                    legacy_candidate_ids: list[JobId] = []
+                    eligible_seen = 0
+                    for row in manifest:
+                        if row.status != "succeeded" or row.result_missing:
+                            continue
+                        if eligible_seen >= size_window:
+                            break
+                        eligible_seen += 1
+                        if row.result_size_bytes is None:
+                            legacy_candidate_ids.append(row.parent_id)
+                    if legacy_candidate_ids:
+                        size_rows = await conn.fetch(
+                            self._diff_sql.result_sizes, legacy_candidate_ids
+                        )
+                        resolved_sizes = {
+                            JobId(size_row["id"]): int(size_row["result_size_bytes"])
+                            for size_row in size_rows
+                            if size_row["result_size_bytes"] is not None
+                        }
+                        if resolved_sizes:
+                            manifest = tuple(
+                                replace(
+                                    row,
+                                    result_size_bytes=resolved_sizes.get(
+                                        row.parent_id, row.result_size_bytes
+                                    ),
+                                )
+                                for row in manifest
+                            )
                 plan, selected = _plan_parent_hydration(
                     manifest,
                     max_parents=max_parents,
@@ -1910,6 +1961,8 @@ class RunReviewer:
                             )
                         )
                         continue
+                    if truncation_marker(raw_parent)[0]:
+                        upstream_collect_truncated.add(row.parent_id)
                     resolved.append(
                         ResolvedInput(
                             parent_id=row.parent_id,
@@ -1937,4 +1990,6 @@ class RunReviewer:
             capture_suppressed=capture_suppressed,
             capture_pruned=capture_pruned,
             upstream=upstream,
+            result_collect_truncated=result_collect_truncated,
+            upstream_collect_truncated=frozenset(upstream_collect_truncated),
         )

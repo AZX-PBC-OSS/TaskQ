@@ -910,7 +910,7 @@ filter with `workflow` as one metadata containment filter served by
   cursor that anchors the next fork page on one `ForkLink`.
 - `RunReviewer.diff_runs(run_a, run_b, *, value_targets=(),
   max_value_bytes=8 * 1024 * 1024, max_steps=2000) -> RunDiff` compares two
-  runs by metadata without projecting `payload` or `result`. `RunDiff` carries
+  runs by metadata without detoasting or transferring `payload` or `result` values. `RunDiff` carries
   `run_a`, `run_b`, `steps`, `total_steps`, and `truncated`; compared steps
   are capped at `max_steps` while `total_steps` reports the exact compared-step
   total and `truncated` is true when `steps` holds only the first `max_steps`

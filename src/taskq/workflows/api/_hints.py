@@ -21,7 +21,7 @@ from typing import cast, overload
 
 from taskq.workflows.api._reflect import CallableMemo
 
-__all__ = ["body_hints", "ctx_input_reads", "inner_fn", "own_source"]
+__all__ = ["body_hint_namespaces", "body_hints", "ctx_input_reads", "inner_fn", "own_source"]
 
 #: The two reflection reads the claim path repeats per step: the body's own
 #: source and its resolved hints, computed once per function object (the
@@ -173,6 +173,26 @@ def body_hints(body: Callable[..., object], *, include_extras: bool = False) -> 
     return dict(memo.get(body, lambda: _read_body_hints(body, include_extras=include_extras)))
 
 
+def body_hint_namespaces(
+    body: Callable[..., object],
+) -> tuple[dict[str, object], dict[str, object]]:
+    """Return ``(globalns, localns)`` for resolving forward references in *body*."""
+    raw_globals: object = getattr(body, "__globals__", None)
+    globalns: dict[str, object] = (
+        dict(cast("dict[str, object]", raw_globals)) if isinstance(raw_globals, dict) else {}
+    )
+    localns: dict[str, object] = {}
+    for cell in getattr(body, "__closure__", None) or ():
+        try:
+            value = cell.cell_contents
+        except ValueError:  # pragma: no cover - an emptied cell
+            continue
+        name = getattr(value, "__name__", None)
+        if isinstance(name, str):
+            localns[name] = value
+    return globalns, localns
+
+
 def _read_body_hints(
     body: Callable[..., object], *, include_extras: bool = False
 ) -> dict[str, object]:
@@ -180,15 +200,7 @@ def _read_body_hints(
     try:
         return dict(typing.get_type_hints(body, include_extras=include_extras))
     except NameError:
-        localns: dict[str, object] = {}
-        for cell in getattr(body, "__closure__", None) or ():
-            try:
-                value = cell.cell_contents
-            except ValueError:  # pragma: no cover - an emptied cell
-                continue
-            name = getattr(value, "__name__", None)
-            if isinstance(name, str):
-                localns[name] = value
+        _, localns = body_hint_namespaces(body)
         if not localns:
             return {}
         try:

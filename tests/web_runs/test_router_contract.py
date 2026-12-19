@@ -327,8 +327,19 @@ def test_openapi_exposes_post_fork_only_when_enabled() -> None:
 
     assert "post" in operations
     assert {"200", "201", "504"} <= set(operations["post"]["responses"])
-    # The body is read manually inside the handler (after the auth and fork
-    # gates), so its OpenAPI contract comes from the explicit requestBody.
+    # The header and body are read manually inside the handler (after the auth
+    # and fork gates), so their OpenAPI contract comes from openapi_extra.
+    params = {
+        (param["name"], param["in"]): param for param in operations["post"].get("parameters", [])
+    }
+    assert ("run_id", "path") in params
+    assert params[("run_id", "path")]["required"] is True
+    assert ("Idempotency-Key", "header") in params
+    idempotency_param = params[("Idempotency-Key", "header")]
+    assert idempotency_param["required"] is True
+    assert idempotency_param["schema"]["minLength"] == 1
+    assert idempotency_param["schema"]["maxLength"] == 128
+    assert idempotency_param["schema"]["pattern"] == r"^[\x21-\x7e]{1,128}$"
     request_body = operations["post"]["requestBody"]
     assert request_body["required"] is True
     body_schema = request_body["content"]["application/json"]["schema"]
@@ -733,9 +744,7 @@ async def test_diff_routes_authorize_both_runs_with_diff_action_and_hide_denial(
     async def _authorize_run(request: Request, run_id: UUID, action: str) -> object:
         _ = request
         calls.append((run_id, action))
-        if run_id == denied_id:
-            raise HTTPException(status_code=404, detail="hidden")
-        return True
+        return run_id != denied_id
 
     router = _router(authorize_run=_authorize_run)
     async with _client(router) as client:
@@ -746,6 +755,40 @@ async def test_diff_routes_authorize_both_runs_with_diff_action_and_hide_denial(
     assert response.headers["cache-control"] == "no-store"
     # The step-diff route serves the same redacted I/O views as the step
     # I/O route, so it authorizes "read_io" alongside "diff" on both runs.
+    expected_actions = {"diff", "read_io"} if path.endswith("/steps/step") else {"diff"}
+    assert set(calls) == {
+        (run_id, action) for run_id in (_RUN_ID, _JOB_ID) for action in expected_actions
+    }
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param(f"/runs/{_RUN_ID}/diff/{_JOB_ID}", id="run-diff"),
+        pytest.param(f"/runs/{_RUN_ID}/diff/{_JOB_ID}/steps/step", id="step-diff"),
+    ],
+)
+@pytest.mark.parametrize("denied_side", ["a", "b"])
+async def test_diff_routes_propagate_host_404_authorization_exception(
+    path: str, denied_side: str
+) -> None:
+    denied_id = _RUN_ID if denied_side == "a" else _JOB_ID
+    calls: list[tuple[UUID, str]] = []
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> object:
+        _ = request
+        calls.append((run_id, action))
+        if run_id == denied_id:
+            raise HTTPException(status_code=404, detail="hidden")
+        return True
+
+    router = _router(authorize_run=_authorize_run)
+    async with _client(router) as client:
+        response = await client.get(path)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "hidden"}
+    assert response.headers["cache-control"] == "no-store"
     expected_actions = {"diff", "read_io"} if path.endswith("/steps/step") else {"diff"}
     assert set(calls) == {
         (run_id, action) for run_id in (_RUN_ID, _JOB_ID) for action in expected_actions
@@ -943,6 +986,99 @@ async def test_fork_validation_error_does_not_echo_rejected_override_input() -> 
     assert isinstance(detail, list)
     assert detail[0]["loc"][-1] == "overrides"
     assert response.headers["cache-control"] == "no-store"
+
+
+async def test_fork_post_rejects_duplicate_idempotency_key_headers_before_db() -> None:
+    class _NoQueryPool:
+        def acquire(self, *args: object, **kwargs: object) -> Any:
+            _ = (args, kwargs)
+            raise AssertionError("duplicate Idempotency-Key reached PostgreSQL")
+
+    async def _principal() -> str:
+        return "alice"
+
+    router = create_router(
+        _NoQueryPool(),  # type: ignore[arg-type]  # Why: stub proves no DB work runs on duplicate headers.
+        schema="taskq",
+        workflow_app=object(),
+        allow_forks=True,
+        auth_dependency=_principal,
+    )
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers=[
+                ("Idempotency-Key", "first-key"),
+                ("Idempotency-Key", "second-key"),
+                ("Content-Type", "application/json"),
+            ],
+            content=b'{"input": 1}',
+        )
+
+    assert response.status_code == 400, response.text
+    assert response.json() == {"detail": "multiple Idempotency-Key headers were supplied"}
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("reader_position", ["mutation_dependency", "auth_dependency"])
+async def test_fork_post_with_body_reading_dependency_reuses_cached_body_and_enforces_cap(
+    reader_position: str,
+) -> None:
+    from fastapi import Depends
+
+    observed_bodies: list[object] = []
+
+    async def _read_body_guard(request: Request) -> None:
+        observed_bodies.append(await request.json())
+
+    async def _auth_plain() -> str:
+        return "alice"
+
+    async def _auth_body_reader(request: Request) -> str:
+        observed_bodies.append(await request.json())
+        return "alice"
+
+    router = _router(
+        allow_forks=True,
+        workflow_app=object(),
+        auth_dependency=_auth_body_reader if reader_position == "auth_dependency" else _auth_plain,
+        mutation_dependencies=(
+            [Depends(_read_body_guard)] if reader_position == "mutation_dependency" else None
+        ),
+        max_fork_body_bytes=64,
+    )
+    async with _client(router) as client:
+        # Invalid schema field proves the handler actually parsed the replayed
+        # body without hanging on an already-drained ASGI receive channel.
+        invalid_resp = await asyncio.wait_for(
+            client.post(
+                f"/runs/{_RUN_ID}/forks",
+                headers={"Idempotency-Key": "guard-key", "Content-Type": "application/json"},
+                content=b'{"unknown_field": 1}',
+            ),
+            timeout=3.0,
+        )
+        # An oversized already-buffered body still trips the 413 cap (sent as
+        # a chunked stream without Content-Length so the cap check runs on the
+        # cached buffer rather than the Content-Length header).
+        oversized_payload = b'{"input": "' + (b"x" * 100) + b'"}'
+
+        async def _chunks() -> Any:
+            yield oversized_payload
+
+        oversized_resp = await asyncio.wait_for(
+            client.post(
+                f"/runs/{_RUN_ID}/forks",
+                headers={"Idempotency-Key": "guard-key-2", "Content-Type": "application/json"},
+                content=_chunks(),
+            ),
+            timeout=3.0,
+        )
+
+    assert invalid_resp.status_code == 422, invalid_resp.text
+    assert observed_bodies[0] == {"unknown_field": 1}
+    assert oversized_resp.status_code == 413, oversized_resp.text
+    assert oversized_resp.json() == {"detail": "request body exceeds the configured limit"}
 
 
 async def test_postgres_outage_returns_503_and_logs_classified_warning() -> None:

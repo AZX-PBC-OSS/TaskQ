@@ -48,17 +48,18 @@ from taskq.workflows.fork import (
     plan_fork,
     validate_fork_source_rows,
 )
+from tests._wf_fixtures import (
+    decode_json_metadata,
+    snapshot_workflow_run,
+    unique_wf_suffix,
+    workflow_rows_by_step,
+)
 
-
-def _suffix() -> str:
-    return new_uuid().hex[-12:]
+_suffix = unique_wf_suffix
 
 
 def _meta(row: asyncpg.Record) -> dict[str, Any]:
-    raw = row["metadata"]
-    decoded: Any = _json_loads(raw) if isinstance(raw, str) else raw
-    assert isinstance(decoded, dict)
-    return decoded
+    return decode_json_metadata(row["metadata"])
 
 
 class DynamicEntry(BaseModel):
@@ -238,7 +239,6 @@ def _source_row(step_key: str, *, result: str | None) -> ForkSourceRow:
         step_key=step_key,
         status="succeeded",
         attempt=1,
-        max_attempts=3,
         result_size_bytes=None if result is None else len(result.encode("utf-8")),
         result_expires_at=None,
         result_missing=result is None,
@@ -481,45 +481,8 @@ def test_truncated_copied_join_in_required_set_is_refused() -> None:
 
 # ── Integration: real PostgreSQL and worker execution ───────────────────
 
-
-async def _snapshot_run(
-    conn: asyncpg.Connection, schema: str, flow_id: JobId
-) -> list[tuple[object, ...]]:
-    columns = (
-        "id",
-        "step_key",
-        "map_index",
-        "status_text",
-        "attempt",
-        "started_at",
-        "finished_at",
-        "result_text",
-        "metadata_text",
-        "error_class",
-    )
-    rows = await conn.fetch(
-        f"SELECT id, step_key, map_index, status::text AS status_text, attempt, "
-        f"started_at, finished_at, result::text AS result_text, "
-        f"metadata::text AS metadata_text, error_class "
-        f'FROM "{schema}".jobs '
-        "WHERE (metadata->>'flow_id')::uuid = $1 ORDER BY id",
-        flow_id,
-    )
-    return [tuple(row[column] for column in columns) for row in rows]
-
-
-async def _rows_by_step(
-    conn: asyncpg.Connection, schema: str, flow_id: JobId
-) -> dict[str, asyncpg.Record]:
-    rows = await conn.fetch(
-        f"SELECT id, parent_id, step_key, status::text AS status, attempt, started_at, "
-        f"finished_at, result, metadata, result_expires_at, deps_pending "
-        f'FROM "{schema}".jobs '
-        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key <> '__flow__' "
-        "AND map_index IS NULL ORDER BY step_key",
-        flow_id,
-    )
-    return {str(row["step_key"]): row for row in rows}
+_snapshot_run = snapshot_workflow_run
+_rows_by_step = workflow_rows_by_step
 
 
 async def _child_rows(

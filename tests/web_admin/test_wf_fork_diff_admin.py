@@ -609,6 +609,74 @@ def test_workflow_diff_template_renders_operation_limit_notice_without_value_tru
     assert "walk budget" not in html
 
 
+def test_workflow_diff_template_renders_both_truncation_notices_independently() -> None:
+    env = _template_env("/admin")
+    ops = [
+        {
+            "path": "$.result[0]",
+            "kind": "changed",
+            "a_text": '"a"',
+            "b_text": '"b"',
+        }
+    ]
+    html = _render_diff_page(
+        env,
+        diff_truncated=False,
+        diff_steps_truncated=False,
+        selected_diff=_selected_diff_context(truncated=True, value_truncated=True, ops=ops),
+    )
+    assert 'data-wf="step-diff-truncated"' in html
+    assert 'data-wf="step-diff-ops-truncated"' in html
+    assert "cut by the walk budget, or an upstream parent was omitted" in html
+    assert "The structural diff stopped at the operation limit; more changes exist." in html
+
+
+def test_selected_step_context_separates_ops_truncated_from_value_truncated() -> None:
+    from taskq._ids import new_job_id
+    from taskq._io_redact import BoundedValueView
+    from taskq.web.admin._wf_diff import (  # pyright: ignore[reportPrivateUsage]  # Why: the unit seam under test is the admin module's own projection helper.
+        _selected_step_context,
+    )
+    from taskq.workflows import StepDiffView, StepIOView, StepTarget
+
+    # When only value truncation fired (StepDiffView.truncated=True, ops_truncated=False),
+    # the Admin context must NOT claim the operation limit fired.
+    value_only = StepDiffView(
+        run_a=new_job_id(),
+        run_b=new_job_id(),
+        target=StepTarget.parse("fan.join"),
+        a=StepIOView(
+            job_id=new_job_id(),
+            step_key="fan.join",
+            status="succeeded",
+            wf_collect_truncated={"count": 3},
+            result=BoundedValueView(value=["a"], truncated=False),
+        ),
+        b=None,
+        ops=(),
+        truncated=True,
+        ops_truncated=False,
+    )
+    value_only_ctx = _selected_step_context(value_only)
+    assert value_only_ctx["value_truncated"] is True
+    assert value_only_ctx["truncated"] is False
+
+    # When both fired, both flags are true.
+    both = StepDiffView(
+        run_a=new_job_id(),
+        run_b=new_job_id(),
+        target=StepTarget.parse("fan.join"),
+        a=value_only.a,
+        b=None,
+        ops=(),
+        truncated=True,
+        ops_truncated=True,
+    )
+    both_ctx = _selected_step_context(both)
+    assert both_ctx["value_truncated"] is True
+    assert both_ctx["truncated"] is True
+
+
 def test_selected_step_context_maps_omitted_upstream_to_value_truncated() -> None:
     from taskq._ids import new_job_id
     from taskq.web.admin._wf_diff import (  # pyright: ignore[reportPrivateUsage]  # Why: the unit seam under test is the admin module's own projection helper.
@@ -1078,183 +1146,90 @@ async def test_admin_fork_source_lock_timeout_is_a_retryable_audited_refusal(
 
 
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("workflow_name", "node_key", "override_doc", "reason", "expected_phrase"),
+    [
+        pytest.param(
+            "fork_admin_flow",
+            "src",
+            {"note": "tenant-acme", "n": []},
+            "bad shape",
+            None,
+            id="schema-validation",
+        ),
+        pytest.param(
+            "fork_admin_validated_flow",
+            "validated",
+            {"note": "tenant-acme"},
+            "custom validator refusal",
+            "validation failed",
+            id="custom-validator-message",
+        ),
+        pytest.param(
+            "fork_admin_type_error_validated_flow",
+            "validated",
+            {"note": "tenant-acme"},
+            "unwrapped validator refusal",
+            "TypeError",
+            id="unwrapped-validator-error",
+        ),
+        pytest.param(
+            "fork_admin_serializer_error_flow",
+            "validated",
+            {"note": "tenant-acme"},
+            "serializer refusal",
+            "serialization raised PydanticSerializationError",
+            id="serializer-error",
+        ),
+        pytest.param(
+            "fork_admin_custom_error_flow",
+            "validated",
+            {"note": "tenant-acme"},
+            "custom error type refusal",
+            None,
+            id="custom-error-type",
+        ),
+        pytest.param(
+            "fork_admin_validated_union_flow",
+            "pet",
+            {"kind": "tenant-acme", "value": "not-an-int"},
+            "invalid tagged union value",
+            "validation failed",
+            id="union-validation-location",
+        ),
+    ],
+)
 async def test_admin_fork_validation_refusal_does_not_persist_override_input(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,
     clean_pg_conn: asyncpg.Connection,
     fork_app_module: Any,
+    workflow_name: str,
+    node_key: str,
+    override_doc: dict[str, object],
+    reason: str,
+    expected_phrase: str | None,
 ) -> None:
     schema = module_pg_schema.schema_name
     app_obj = fork_app_module.app
-    source_id = await _seed_run(module_pg_pool, schema, app_obj, name="fork_admin_flow")
+    source_id = await _seed_run(module_pg_pool, schema, app_obj, name=workflow_name)
     app = admin_app(module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth())
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         await client.get("/queues")
         response = await client.post(
-            f"/api/runs/{source_id}/nodes/src/fork",
+            f"/api/runs/{source_id}/nodes/{node_key}/fork",
             data={
                 "csrf_token": _csrf_of(client),
-                "override": json.dumps({"note": "tenant-acme", "n": []}),
-                "reason": "bad shape",
+                "override": json.dumps(override_doc),
+                "reason": reason,
             },
         )
 
     assert response.status_code == 422, response.text
-    assert "tenant-acme" not in response.text
-    audit = await clean_pg_conn.fetchrow(
-        f'SELECT detail FROM "{schema}".admin_audit '
-        "WHERE action = 'workflow.fork' AND target_id = $1 "
-        "AND detail->>'refused' IS NOT NULL ORDER BY id DESC LIMIT 1",
-        source_id,
-    )
-    assert audit is not None
-    assert "tenant-acme" not in json.dumps(_decode_detail(audit["detail"]))
-
-
-@pytest.mark.integration
-async def test_admin_fork_custom_validation_message_does_not_persist_override_input(
-    module_pg_pool: asyncpg.Pool,
-    module_pg_schema: ModulePgSchema,
-    clean_pg_conn: asyncpg.Connection,
-    fork_app_module: Any,
-) -> None:
-    schema = module_pg_schema.schema_name
-    app_obj = fork_app_module.app
-    source_id = await _seed_run(module_pg_pool, schema, app_obj, name="fork_admin_validated_flow")
-    app = admin_app(module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth())
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        await client.get("/queues")
-        response = await client.post(
-            f"/api/runs/{source_id}/nodes/validated/fork",
-            data={
-                "csrf_token": _csrf_of(client),
-                "override": json.dumps({"note": "tenant-acme"}),
-                "reason": "custom validator refusal",
-            },
-        )
-
-    assert response.status_code == 422, response.text
-    assert "tenant-acme" not in response.text
-    assert "validation failed" in response.text
-    audit = await clean_pg_conn.fetchrow(
-        f'SELECT detail FROM "{schema}".admin_audit '
-        "WHERE action = 'workflow.fork' AND target_id = $1 "
-        "AND detail->>'refused' IS NOT NULL ORDER BY id DESC LIMIT 1",
-        source_id,
-    )
-    assert audit is not None
-    assert "tenant-acme" not in json.dumps(_decode_detail(audit["detail"]))
-
-
-@pytest.mark.integration
-async def test_admin_fork_unwrapped_validator_error_does_not_persist_override_input(
-    module_pg_pool: asyncpg.Pool,
-    module_pg_schema: ModulePgSchema,
-    clean_pg_conn: asyncpg.Connection,
-    fork_app_module: Any,
-) -> None:
-    schema = module_pg_schema.schema_name
-    app_obj = fork_app_module.app
-    source_id = await _seed_run(
-        module_pg_pool, schema, app_obj, name="fork_admin_type_error_validated_flow"
-    )
-    app = admin_app(module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth())
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        await client.get("/queues")
-        response = await client.post(
-            f"/api/runs/{source_id}/nodes/validated/fork",
-            data={
-                "csrf_token": _csrf_of(client),
-                "override": json.dumps({"note": "tenant-acme"}),
-                "reason": "unwrapped validator refusal",
-            },
-        )
-
-    assert response.status_code == 422, response.text
-    assert "tenant-acme" not in response.text
-    assert "TypeError" in response.text
-    audit = await clean_pg_conn.fetchrow(
-        f'SELECT detail FROM "{schema}".admin_audit '
-        "WHERE action = 'workflow.fork' AND target_id = $1 "
-        "AND detail->>'refused' IS NOT NULL ORDER BY id DESC LIMIT 1",
-        source_id,
-    )
-    assert audit is not None
-    assert "tenant-acme" not in json.dumps(_decode_detail(audit["detail"]))
-
-
-@pytest.mark.integration
-async def test_admin_fork_serializer_error_does_not_persist_override_input(
-    module_pg_pool: asyncpg.Pool,
-    module_pg_schema: ModulePgSchema,
-    clean_pg_conn: asyncpg.Connection,
-    fork_app_module: Any,
-) -> None:
-    schema = module_pg_schema.schema_name
-    app_obj = fork_app_module.app
-    source_id = await _seed_run(
-        module_pg_pool, schema, app_obj, name="fork_admin_serializer_error_flow"
-    )
-    app = admin_app(module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth())
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        await client.get("/queues")
-        response = await client.post(
-            f"/api/runs/{source_id}/nodes/validated/fork",
-            data={
-                "csrf_token": _csrf_of(client),
-                "override": json.dumps({"note": "tenant-acme"}),
-                "reason": "serializer refusal",
-            },
-        )
-
-    assert response.status_code == 422, response.text
-    assert "tenant-acme" not in response.text
-    assert "serialization raised PydanticSerializationError" in response.text
-    audit = await clean_pg_conn.fetchrow(
-        f'SELECT detail FROM "{schema}".admin_audit '
-        "WHERE action = 'workflow.fork' AND target_id = $1 "
-        "AND detail->>'refused' IS NOT NULL ORDER BY id DESC LIMIT 1",
-        source_id,
-    )
-    assert audit is not None
-    assert "tenant-acme" not in json.dumps(_decode_detail(audit["detail"]))
-
-
-@pytest.mark.integration
-async def test_admin_fork_custom_error_type_does_not_persist_override_input(
-    module_pg_pool: asyncpg.Pool,
-    module_pg_schema: ModulePgSchema,
-    clean_pg_conn: asyncpg.Connection,
-    fork_app_module: Any,
-) -> None:
-    schema = module_pg_schema.schema_name
-    app_obj = fork_app_module.app
-    source_id = await _seed_run(
-        module_pg_pool, schema, app_obj, name="fork_admin_custom_error_flow"
-    )
-    app = admin_app(module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth())
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        await client.get("/queues")
-        response = await client.post(
-            f"/api/runs/{source_id}/nodes/validated/fork",
-            data={
-                "csrf_token": _csrf_of(client),
-                "override": json.dumps({"note": "tenant-acme"}),
-                "reason": "custom error type refusal",
-            },
-        )
-
-    assert response.status_code == 422, response.text
+    if expected_phrase is not None:
+        assert expected_phrase in response.text
     audit = await clean_pg_conn.fetchrow(
         f'SELECT detail FROM "{schema}".admin_audit '
         "WHERE action = 'workflow.fork' AND target_id = $1 "
@@ -1264,45 +1239,6 @@ async def test_admin_fork_custom_error_type_does_not_persist_override_input(
     assert audit is not None
     exposed = response.text + json.dumps(_decode_detail(audit["detail"]))
     assert "tenant-acme" not in exposed
-
-
-@pytest.mark.integration
-async def test_admin_fork_union_validation_location_does_not_persist_tag_input(
-    module_pg_pool: asyncpg.Pool,
-    module_pg_schema: ModulePgSchema,
-    clean_pg_conn: asyncpg.Connection,
-    fork_app_module: Any,
-) -> None:
-    schema = module_pg_schema.schema_name
-    app_obj = fork_app_module.app
-    source_id = await _seed_run(
-        module_pg_pool, schema, app_obj, name="fork_admin_validated_union_flow"
-    )
-    app = admin_app(module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth())
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=app), base_url="http://test"
-    ) as client:
-        await client.get("/queues")
-        response = await client.post(
-            f"/api/runs/{source_id}/nodes/pet/fork",
-            data={
-                "csrf_token": _csrf_of(client),
-                "override": json.dumps({"kind": "tenant-acme", "value": "not-an-int"}),
-                "reason": "invalid tagged union value",
-            },
-        )
-
-    assert response.status_code == 422, response.text
-    assert "tenant-acme" not in response.text
-    assert "validation failed" in response.text
-    audit = await clean_pg_conn.fetchrow(
-        f'SELECT detail FROM "{schema}".admin_audit '
-        "WHERE action = 'workflow.fork' AND target_id = $1 "
-        "AND detail->>'refused' IS NOT NULL ORDER BY id DESC LIMIT 1",
-        source_id,
-    )
-    assert audit is not None
-    assert "tenant-acme" not in json.dumps(_decode_detail(audit["detail"]))
 
 
 @pytest.mark.integration
@@ -1616,7 +1552,11 @@ def test_node_panel_result_face_carries_walk_truncation_and_redaction_flags() ->
         _panel_io_from_step_io,
     )
 
-    def _face(result: BoundedValueView) -> dict[str, object]:
+    def _face(
+        result: BoundedValueView,
+        *,
+        wf_collect_truncated: dict[str, object] | None = None,
+    ) -> dict[str, object]:
         return _panel_io_from_step_io(
             SimpleNamespace(
                 input=None,
@@ -1624,6 +1564,7 @@ def test_node_panel_result_face_carries_walk_truncation_and_redaction_flags() ->
                 capture=None,
                 capture_suppressed=False,
                 capture_pruned=False,
+                wf_collect_truncated=wf_collect_truncated,
                 status="succeeded",
             )
         )
@@ -1636,12 +1577,52 @@ def test_node_panel_result_face_carries_walk_truncation_and_redaction_flags() ->
         "a walk-truncated result is short of the full value even when it fits the panel cap"
     )
 
+    collect_cut = _face(
+        BoundedValueView(value=["a", "b"], truncated=False, redacted=False),
+        wf_collect_truncated={"count": 3},
+    )
+    assert collect_cut["result"] == {"text": '["a","b"]', "truncated": True, "redacted": False}, (
+        "a persistence-truncated bounded collect must never pre-fill as a complete override"
+    )
+
     masked = _face(BoundedValueView(value={"token": "***"}, truncated=False, redacted=True))
     assert masked["result"] == {
         "text": '{"token":"***"}',
         "truncated": False,
         "redacted": True,
     }, "the JS refuses to pre-fill mask text exactly when this flag is set"
+
+
+@pytest.mark.integration
+async def test_admin_node_panel_marks_persistence_truncated_collect_without_receipt(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    fork_app_module: Any,
+) -> None:
+    schema = module_pg_schema.schema_name
+    app_obj = fork_app_module.app
+    source_id = await _seed_run(module_pg_pool, schema, app_obj, name="fork_admin_flow")
+    # Replace src's result with a bounded-collect envelope whose prefix fits the
+    # display walk budget and whose metadata has no wf_collect_truncated receipt.
+    await clean_pg_conn.execute(
+        f'UPDATE "{schema}".jobs '
+        "SET result = $1::jsonb, metadata = metadata - 'wf_collect_truncated' "
+        "WHERE (metadata->>'flow_id')::uuid = $2 AND step_key = 'src'",
+        json.dumps({"value": ["prefix-item"], "__truncated__": 5, "detail_home": "children"}),
+        source_id,
+    )
+
+    app = admin_app(module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(f"/api/runs/{source_id}/nodes/src")
+
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload["io"]["result"]["truncated"] is True
+    assert "persistence cap" in payload["io"]["result"]["walk_note"]
 
 
 @pytest.mark.integration

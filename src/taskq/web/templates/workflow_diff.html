@@ -123,9 +123,10 @@
         <a class="text-xs text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500" href="{{ base_path }}/workflows/{{ run_a }}/diff/{{ run_b }}#diff-steps" data-wf="step-diff-clear">Clear step selection</a>
     </div>
     {% if selected_diff.value_truncated %}
-    <div class="mb-2 rounded border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 p-2 text-xs text-amber-700 dark:text-amber-300" role="status" data-wf="step-diff-truncated">One or more inspected values were cut by the walk budget, or an upstream parent was omitted by the byte budget or parent-count limit; uninspected values may still differ, so this is not a finding of equality.</div>
-    {% elif selected_diff.truncated %}
-    <div class="mb-2 rounded border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 p-2 text-xs text-amber-700 dark:text-amber-300" role="status" data-wf="step-diff-truncated">The structural diff stopped at the operation limit; more changes exist.</div>
+    <div class="mb-2 rounded border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 p-2 text-xs text-amber-700 dark:text-amber-300" role="status" data-wf="step-diff-truncated">One or more inspected values were truncated at persistence or cut by the walk budget, or an upstream parent was omitted by the byte budget or parent-count limit; uninspected values may still differ, so this is not a finding of equality.</div>
+    {% endif %}
+    {% if selected_diff.truncated %}
+    <div class="mb-2 rounded border border-amber-200 dark:border-amber-800 bg-amber-50 dark:bg-amber-900/20 p-2 text-xs text-amber-700 dark:text-amber-300" role="status" data-wf="step-diff-ops-truncated">The structural diff stopped at the operation limit; more changes exist.</div>
     {% endif %}
     <div class="grid grid-cols-1 md:grid-cols-2 gap-4 mb-4">
         {{ side_view('Run A', selected_diff.a, 'a') }}

@@ -46,7 +46,7 @@ pay law — the guide carries the pattern + the negative example).
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Final, Literal
@@ -60,12 +60,12 @@ from taskq.workflows.api._graph import (
     GateDecl,
     Promise,
     WorkflowBuildError,
-    _alias_visit_key,  # pyright: ignore[reportPrivateUsage]  # Why: the sibling compile module owns the alias-cycle identity key the loop's payload walk must share.
     active_graph,
+    alias_visit_key,
     resolve_type_alias,
     union_types,
 )
-from taskq.workflows.api._hints import body_hints, inner_fn
+from taskq.workflows.api._hints import body_hint_namespaces, body_hints, inner_fn
 
 __all__ = [
     "Done",
@@ -240,6 +240,9 @@ def escalation_bindings(
 def _loop_done_types(
     annotation: object,
     seen: frozenset[tuple[object, ...]] = frozenset(),
+    *,
+    globalns: Mapping[str, object] | None = None,
+    localns: Mapping[str, object] | None = None,
 ) -> list[object]:
     """Collect ``Done`` payload types from a loop body's return annotation.
 
@@ -253,12 +256,12 @@ def _loop_done_types(
     from types import UnionType
     from typing import Annotated, Union, get_args, get_origin
 
-    key = _alias_visit_key(annotation)
+    key = alias_visit_key(annotation)
     if key is not None:
         if key in seen:
             return []
         seen = seen | {key}
-    resolved = resolve_type_alias(annotation)
+    resolved = resolve_type_alias(annotation, globalns=globalns, localns=localns)
     origin = get_origin(resolved)
     if resolved is Done or origin is Done:
         args = get_args(resolved)
@@ -267,11 +270,14 @@ def _loop_done_types(
         args = get_args(resolved)
         if not args:
             return [resolved]
-        return [Annotated[payload, *args[1:]] for payload in _loop_done_types(args[0], seen)]
+        return [
+            Annotated[payload, *args[1:]]
+            for payload in _loop_done_types(args[0], seen, globalns=globalns, localns=localns)
+        ]
     if origin is Union or origin is UnionType or origin is list:
         collected: list[object] = []
         for member in get_args(resolved):
-            collected.extend(_loop_done_types(member, seen))
+            collected.extend(_loop_done_types(member, seen, globalns=globalns, localns=localns))
         return collected
     return []
 
@@ -292,7 +298,8 @@ def _loop_result_type(body: BodyFn) -> object:
         hints = body_hints(inner, include_extras=True)
         if "return" not in hints:
             return object
-        return union_types(_loop_done_types(hints["return"]))
+        globalns, localns = body_hint_namespaces(inner)
+        return union_types(_loop_done_types(hints["return"], globalns=globalns, localns=localns))
     except Exception:
         # An unexpected alias-resolution failure degrades to the documented
         # unknown type; compilation never crashes on an annotation.

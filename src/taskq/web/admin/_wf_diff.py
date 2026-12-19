@@ -38,26 +38,6 @@ _DIFF_STEP_PAGE_SIZE: Final[int] = 200
 #: Aggregate upstream-hydration budget for one inspected step (matches the
 #: standalone HTTP step-diff route and the node panel's bound).
 _DIFF_UPSTREAM_TOTAL_BYTES: Final[int] = 2 * 1024 * 1024
-_STRUCTURAL_STATUS_ORDER: Final[tuple[str, ...]] = (
-    "added",
-    "removed",
-    "unchanged_seeded",
-    "overridden",
-    "status_changed",
-    "error_changed",
-    "route_changed",
-    "code_changed",
-    "metadata_changed",
-    "unchanged",
-)
-_VALUE_STATUS_ORDER: Final[tuple[str, ...]] = (
-    "seeded_identical",
-    "equal",
-    "different",
-    "unknown",
-    "unavailable",
-    "too_large",
-)
 
 
 def _bounded_json_text(value: object) -> str:
@@ -112,14 +92,20 @@ def _selected_step_context(view: Any) -> dict[str, Any]:
         a_text = "absent" if op.kind == "added" else _bounded_json_text(op.a_value)
         b_text = "absent" if op.kind == "removed" else _bounded_json_text(op.b_value)
         ops.append({"path": op.path, "kind": op.kind, "a_text": a_text, "b_text": b_text})
+    value_truncated = has_truncated_value(view.a) or has_truncated_value(view.b)
+    ops_truncated = (
+        bool(view.ops_truncated)
+        if getattr(view, "ops_truncated", False)
+        else (bool(view.truncated) and not value_truncated)
+    )
     return {
         "step_key": target.step_key,
         "map_index": target.map_index,
-        # Two honest truncation signals: the operation limit, and the value
-        # walk budget cutting one or more inspected values (identical bounded
-        # prefixes do not mean the full values are equal).
-        "truncated": bool(view.truncated),
-        "value_truncated": has_truncated_value(view.a) or has_truncated_value(view.b),
+        # Two independent truncation signals: the operation limit, and the
+        # value walk/persistence budget cutting one or more inspected values
+        # (identical bounded prefixes do not mean the full values are equal).
+        "truncated": ops_truncated,
+        "value_truncated": value_truncated,
         "ops": ops,
         "a": _step_side_context(view.a),
         "b": _step_side_context(view.b),
@@ -174,6 +160,7 @@ def register_diff_page(router: APIRouter) -> None:
                 raise HTTPException(status_code=400, detail=str(exc)) from None
 
         from taskq.workflows import RunReviewer
+        from taskq.workflows.diff import STRUCTURAL_STATUS_ORDER, VALUE_STATUS_ORDER
 
         reviewer = RunReviewer(
             pool,
@@ -244,8 +231,8 @@ def register_diff_page(router: APIRouter) -> None:
             compared_steps=len(diff.steps),
             diff_truncated=diff.truncated,
             diff_steps_truncated=len(steps) < len(diff.steps),
-            structural_summary=_status_summary(structural_counts, _STRUCTURAL_STATUS_ORDER),
-            value_summary=_status_summary(value_counts, _VALUE_STATUS_ORDER),
+            structural_summary=_status_summary(structural_counts, STRUCTURAL_STATUS_ORDER),
+            value_summary=_status_summary(value_counts, VALUE_STATUS_ORDER),
             selected_diff=selected_diff,
             realtime_mode=realtime_mode,
             mode_label=mode_label,

@@ -15,7 +15,7 @@ import re
 from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
-from typing import TYPE_CHECKING, Final, Literal, cast
+from typing import TYPE_CHECKING, Final, Literal, cast, get_args
 
 from taskq._json import dumps_str
 from taskq.backend._protocol import JobId, JobStatus
@@ -26,6 +26,8 @@ if TYPE_CHECKING:
     from taskq.workflows.review import StepIOView
 
 __all__ = [
+    "STRUCTURAL_STATUS_ORDER",
+    "VALUE_STATUS_ORDER",
     "ForkLink",
     "RunDiff",
     "StepDiff",
@@ -57,6 +59,14 @@ type ValueStatus = Literal[
     "unavailable",
     "too_large",
 ]
+STRUCTURAL_STATUS_ORDER: Final[tuple[StructuralStatus, ...]] = cast(
+    "tuple[StructuralStatus, ...]",
+    get_args(StructuralStatus.__value__),
+)
+VALUE_STATUS_ORDER: Final[tuple[ValueStatus, ...]] = cast(
+    "tuple[ValueStatus, ...]",
+    get_args(ValueStatus.__value__),
+)
 type StepDiffOpKind = Literal["added", "removed", "changed"]
 type ClassifiedStep = tuple[DiffRow | None, DiffRow | None, StructuralStatus, ValueStatus]
 type _DiffLeaf = str | int | float | bool | None
@@ -145,6 +155,7 @@ class StepDiffView:
     b: StepIOView | None
     ops: tuple[StepDiffOp, ...] = ()
     truncated: bool = False
+    ops_truncated: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -471,16 +482,19 @@ def _bounded_value(view: BoundedValueView | None) -> object | None:
 def has_truncated_value(view: StepIOView | None) -> bool:
     """Whether any inspected value on one step view was cut or left uninspected.
 
-    Covers the step's own input, result, and capture plus every hydrated
-    upstream value, so a deep step diff can report that differences beyond
-    the inspected prefix may exist. An upstream parent omitted for
-    ``budget_exceeded`` or ``parent_limit`` counts as cut: its uninspected
-    value may differ even when both sides omit it identically. A parent
-    omitted for ``not_succeeded`` or ``result_expired`` has no value to
-    inspect on either side, so it is not truncation.
+    Covers the step's own input, result, and capture (including persistence
+    truncation on bounded collects) plus every hydrated upstream value, so a
+    deep step diff can report that differences beyond the inspected prefix may
+    exist. An upstream parent omitted for ``budget_exceeded`` or
+    ``parent_limit`` counts as cut: its uninspected value may differ even when
+    both sides omit it identically. A parent omitted for ``not_succeeded`` or
+    ``result_expired`` has no value to inspect on either side, so it is not
+    truncation.
     """
     if view is None:
         return False
+    if view.wf_collect_truncated is not None:
+        return True
     if view.input is not None and view.input.truncated:
         return True
     if view.result is not None and view.result.truncated:
@@ -532,22 +546,22 @@ def _diff_document(view: StepIOView) -> dict[str, object]:
     }
 
 
-def build_step_diff_ops(
+def build_step_diff_ops_detailed(
     a: StepIOView | None,
     b: StepIOView | None,
     *,
     max_diff_ops: int,
-) -> tuple[tuple[StepDiffOp, ...], bool]:
-    """Compute a deterministic path diff bounded at *max_diff_ops* operations."""
+) -> tuple[tuple[StepDiffOp, ...], bool, bool]:
+    """Compute a bounded path diff, returning ``(ops, ops_truncated, truncated)``."""
     if type(max_diff_ops) is not int:
         raise TypeError(f"max_diff_ops must be an int, got {type(max_diff_ops).__name__}")
     if max_diff_ops < 0:
         raise ValueError(f"max_diff_ops must be non-negative, got {max_diff_ops}")
     if a is None and b is None:
-        return (), False
+        return (), False, False
 
     ops: list[StepDiffOp] = []
-    truncated = False
+    ops_truncated = False
 
     def emit(
         kind: StepDiffOpKind,
@@ -555,9 +569,9 @@ def build_step_diff_ops(
         a_value: object | None,
         b_value: object | None,
     ) -> None:
-        nonlocal truncated
+        nonlocal ops_truncated
         if len(ops) >= max_diff_ops:
-            truncated = True
+            ops_truncated = True
             raise _DiffLimitReachedError
         ops.append(StepDiffOp(path=path, kind=kind, a_value=a_value, b_value=b_value))
 
@@ -571,7 +585,19 @@ def build_step_diff_ops(
             _diff_node("$", _diff_document(a), _diff_document(b), emit)
     except _DiffLimitReachedError:
         pass
-    # Value-walk truncation is part of the same honesty contract as the
-    # operation limit: identical bounded prefixes do not mean the full
-    # values are equal.
-    return tuple(ops), truncated or has_truncated_value(a) or has_truncated_value(b)
+    # Value-walk and persistence truncation are part of the same honesty
+    # contract as the operation limit: identical bounded prefixes do not mean
+    # the full values are equal.
+    truncated = ops_truncated or has_truncated_value(a) or has_truncated_value(b)
+    return tuple(ops), ops_truncated, truncated
+
+
+def build_step_diff_ops(
+    a: StepIOView | None,
+    b: StepIOView | None,
+    *,
+    max_diff_ops: int,
+) -> tuple[tuple[StepDiffOp, ...], bool]:
+    """Compute a deterministic path diff bounded at *max_diff_ops* operations."""
+    ops, _, truncated = build_step_diff_ops_detailed(a, b, max_diff_ops=max_diff_ops)
+    return ops, truncated

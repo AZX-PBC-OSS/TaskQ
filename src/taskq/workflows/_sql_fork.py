@@ -53,16 +53,30 @@ CASE WHEN j.result_size_bytes IS NOT NULL THEN j.result_size_bytes
           THEN octet_length(j.result::text)
      ELSE NULL END AS result_size_bytes"""
 
-#: One shared fragment (spliced by the renderer) keeping the preflight and
-#: locked fingerprint byte-identical for the run-diff's targeted reads.
+# Exact uncompressed payload size for rows in the copied prefix (and exit-skip
+# rows whose skip source is copied), matching the copied-prefix gate above so
+# the preflight enforces the byte budget on copied payloads before the write
+# transaction detoasts or transfers copy_payload under FOR SHARE.
+_FORK_PAYLOAD_SIZE_BYTES_SQL: Final[str] = """\
+CASE WHEN j.payload IS NULL THEN NULL
+     WHEN j.step_key = ANY($2::text[])
+          OR (j.metadata->'wf_skip'->>'cause' = 'exit'
+              AND j.metadata->'wf_skip'->>'source' = ANY($2::text[]))
+          THEN octet_length(j.payload::text)
+     ELSE NULL END AS payload_size_bytes"""
+
+#: Ungated effective result-size fragment shared by targeted run-diff and
+#: step-I/O legacy-size reads (unlike ``_FORK_RESULT_SIZE_BYTES_SQL``, it
+#: resolves every row named in the caller's targeted ID list).
 RESULT_SIZE_BYTES_SQL: Final[str] = """\
 CASE WHEN j.result_size_bytes IS NOT NULL THEN j.result_size_bytes
      WHEN j.result IS NULL THEN NULL
      ELSE octet_length(j.result::text) END AS result_size_bytes"""
 
 _SOURCE_NODE_PREFLIGHT_TEMPLATE: Final[str] = """\
-SELECT j.id, j.step_key, j.status::text AS status, j.attempt, j.max_attempts,
+SELECT j.id, j.step_key, j.status::text AS status, j.attempt,
        __result_size_bytes__,
+       __payload_size_bytes__,
        j.result_expires_at,
        (j.result IS NULL) AS result_missing,
        (j.result_expires_at IS NOT NULL AND j.result_expires_at <= clock_timestamp())
@@ -82,15 +96,16 @@ ORDER BY j.step_key
 # The locked snapshot runs once inside the write transaction, after preflight
 # validation has passed and the finalized copied prefix is known ($2, which
 # includes every preserved exit-skip row). It projects the same metadata,
-# result_size_bytes expression, and truncation flag as the preflight so the
-# two fingerprints always agree, and reads the full payload/result only for
-# the copied prefix. Truncation folds two signals into one boolean: the
-# best-effort wf_collect_truncated receipt (modern rows), and a JSONB
-# top-level key probe for legacy rows whose receipt was lost — no copied
-# result is ever JSON-decoded in Python inside the FOR SHARE lock.
+# result_size_bytes/payload_size_bytes expressions, and truncation flag as the
+# preflight so the two fingerprints always agree, and reads the full
+# payload/result only for the copied prefix. Truncation folds two signals into
+# one boolean: the best-effort wf_collect_truncated receipt (modern rows), and
+# a JSONB top-level key probe for legacy rows whose receipt was lost, so no
+# copied result is ever JSON-decoded in Python inside the FOR SHARE lock.
 _SOURCE_NODE_SNAPSHOT_TEMPLATE: Final[str] = """\
-SELECT j.id, j.step_key, j.status::text AS status, j.attempt, j.max_attempts,
+SELECT j.id, j.step_key, j.status::text AS status, j.attempt,
        __result_size_bytes__,
+       __payload_size_bytes__,
        j.result_expires_at,
        (j.result IS NULL) AS result_missing,
        (j.result_expires_at IS NOT NULL AND j.result_expires_at <= clock_timestamp())
@@ -198,6 +213,7 @@ class ForkSql:
 
 _RESULT_SIZE_SUBS: Final[tuple[tuple[str, str], ...]] = (
     ("__result_size_bytes__", _FORK_RESULT_SIZE_BYTES_SQL),
+    ("__payload_size_bytes__", _FORK_PAYLOAD_SIZE_BYTES_SQL),
 )
 
 

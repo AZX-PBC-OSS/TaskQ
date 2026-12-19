@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -20,7 +19,7 @@ import asyncpg
 from fastapi import Request
 from pydantic import BaseModel
 
-from taskq._ids import new_job_id, new_uuid
+from taskq._ids import new_job_id
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.runs import create_router
 from taskq.workflows import (
@@ -33,8 +32,9 @@ from taskq.workflows import (
     step,
 )
 from taskq.workflows import fork as fork_module
-from tests._wf_fixtures import StatementFaultPool
+from tests._wf_fixtures import StatementFaultPool, decode_json_metadata, unique_wf_suffix
 from tests.web_runs._fixtures import asgi_client as _client
+from tests.web_runs._fixtures import run_workflow_to_terminal as _run_terminal
 from tests.web_runs._fixtures import seed_job
 
 pytestmark = [pytest.mark.fastapi, pytest.mark.integration]
@@ -50,14 +50,8 @@ class _Principal:
     subject: str
 
 
-def _suffix() -> str:
-    return new_uuid().hex[-12:]
-
-
-def _metadata_of(raw: object) -> dict[str, Any]:
-    decoded: object = json.loads(raw) if isinstance(raw, str) else raw
-    assert isinstance(decoded, dict)
-    return decoded
+_suffix = unique_wf_suffix
+_metadata_of = decode_json_metadata
 
 
 async def _entry(ctx: StepContext) -> ForkStage:
@@ -119,21 +113,6 @@ def _map_app() -> tuple[WorkflowApp, str]:
         return build(step(_media_total, mapped, key="total"))
 
     return app, name
-
-
-async def _run_terminal(
-    app: WorkflowApp,
-    name: str,
-    pool: asyncpg.Pool,
-    schema: str,
-    *,
-    flow_input: object,
-) -> UUID:
-    runner = FlowRunner(app.get(name), pool, schema)
-    claim = await runner.create_flow(input=flow_input)
-    assert claim.created
-    assert await runner.drive(claim.flow_id) == "terminal"
-    return claim.flow_id
 
 
 def _principal_auth():

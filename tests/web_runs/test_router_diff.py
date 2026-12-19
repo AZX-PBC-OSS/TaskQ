@@ -13,7 +13,7 @@ import asyncpg
 from fastapi import Request
 from pydantic import BaseModel
 
-from taskq._ids import new_job_id, new_uuid
+from taskq._ids import new_job_id
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.web.runs import create_router
 from taskq.workflows import (
@@ -26,7 +26,9 @@ from taskq.workflows import (
     map_source,
     step,
 )
+from tests._wf_fixtures import unique_wf_suffix
 from tests.web_runs._fixtures import asgi_client as _client
+from tests.web_runs._fixtures import run_workflow_to_terminal as _run_terminal
 from tests.web_runs._fixtures import seed_job
 
 pytestmark = [pytest.mark.fastapi, pytest.mark.integration]
@@ -40,8 +42,7 @@ class DiffStage(BaseModel):
     note: str = ""
 
 
-def _suffix() -> str:
-    return new_uuid().hex[-12:]
+_suffix = unique_wf_suffix
 
 
 def _mask_custom(text: str) -> str:
@@ -105,21 +106,6 @@ def _diff_app() -> tuple[WorkflowApp, str, str]:
         return build(step(_map_total, mapped, key="total"))
 
     return app, pipeline_name, map_name
-
-
-async def _run_terminal(
-    app: WorkflowApp,
-    name: str,
-    pool: asyncpg.Pool,
-    schema: str,
-    *,
-    flow_input: object,
-) -> UUID:
-    runner = FlowRunner(app.get(name), pool, schema)
-    claim = await runner.create_flow(input=flow_input)
-    assert claim.created
-    assert await runner.drive(claim.flow_id) == "terminal"
-    return claim.flow_id
 
 
 async def test_diff_runs_and_step_diff_are_redacted_and_authorized(

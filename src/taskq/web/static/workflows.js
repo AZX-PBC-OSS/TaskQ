@@ -851,8 +851,8 @@
                   ? body.reason
                   : "HTTP " + res.status;
             statusNote.textContent = "";
-            errorNote.textContent = "Fork refused: " + detail;
             errorNote.classList.remove("hidden");
+            errorNote.textContent = "Fork refused: " + detail;
             announcePanelStatus("Fork refused.");
             if (button.focus) button.focus();
             return;
@@ -878,8 +878,8 @@
         .catch(function (err) {
           button.disabled = false;
           statusNote.textContent = "";
-          errorNote.textContent = "The fork failed: " + err.message;
           errorNote.classList.remove("hidden");
+          errorNote.textContent = "The fork failed: " + err.message;
           announcePanelStatus("Fork failed.");
         });
     });

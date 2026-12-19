@@ -252,9 +252,9 @@ Typed errors exported from `taskq.workflows`:
 | `ForkOverrideValidationError` | An override target or value failed validation, including `Exit(...)` values, payloads a declared return type rejects, and types Pydantic cannot build a schema for. |
 | `ForkSourceStateError` | Required copied prerequisites are missing, non-succeeded, or result-expired, a live-consumed parent holds an exit-skip envelope, or the compiled graph drifted from the source run's rows; `issues` lists every `(step_key, status)`. |
 | `UnsupportedForkTargetError` | The target or live closure uses a topology outside the supported fork scope. |
-| `ForkPlanTooLargeError` | The materialized row count or aggregate seeded result bytes exceed the configured plan budget. |
+| `ForkPlanTooLargeError` | The materialized row count or aggregate seeded payload and result bytes exceed the fork plan budget (65,536 rows or 256 MiB). |
 | `ForkRequestConflictError` | A run key was already used for a fork with a different canonical request hash. |
-| `ForkTimeoutError` | A fork phase exceeded a bound and was refused (or rolled back): `reason` names which bound fired (`statement_timeout`, `lock_timeout`, or `deadline`) and `phase` names where (`preflight` never wrote; `write` rolled back). Deliberately not a `TimeoutError` subclass, so web outage handlers report it as a typed, retryable refusal (HTTP 504), never a generic database outage — including the PostgreSQL `lock_timeout` (55P03) a contended source row fires, which the engine classifies itself. |
+| `ForkTimeoutError` | A fork phase exceeded a bound and was refused (or rolled back): `reason` names which bound fired (`statement_timeout`, `lock_timeout`, or `deadline`), `phase` names where (`preflight` never wrote; `write` rolled back unless `commit_ambiguous` is true because the timeout fired while awaiting `COMMIT`). Deliberately not a `TimeoutError` subclass, so web outage handlers report it as a typed, retryable refusal (HTTP 504), never a generic database outage, including the PostgreSQL `lock_timeout` (55P03) a contended source row fires, which the engine classifies itself. |
 
 Current topology scope: static DAG nodes, `gather` joins, parallel static
 joins, `skip=` predicates, whole-node `loop` overrides (validated against the
@@ -670,9 +670,10 @@ Both surfaces are described in
   index `jobs_wf_root_retention_idx` (`WHERE step_key = '__flow__'`, covering
   `id`) so non-root jobs are never scanned, then top-N sort by `id DESC` and
   fetch only the winning page rows by primary key under the 5s
-  `statement_timeout`. Workflow-filtered listings use `jobs_metadata_gin_idx`
-  (`metadata @> '{"workflow": ...}'::jsonb`). The `status=` filter matches
-  `root_status`.
+  `statement_timeout`. Workflow-filtered and fork-lineage-filtered listings use
+  `jobs_metadata_gin_idx` (`metadata @> '{"workflow": ...}'::jsonb` and
+  `metadata @> '{"wf_fork": {"forked_from_run_id": ...}}'::jsonb`). The
+  `status=` filter matches `root_status`.
 - Map-target step I/O lookups resolve engine-created map, emit, and sweep
   children in O(1) through the existing `jobs_idempotency_scope_key_uniq` and
   `wf_step_ledger_claim_uniq` unique indexes, falling back to

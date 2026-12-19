@@ -476,12 +476,16 @@ def _panel_io_from_step_io(io: Any) -> dict[str, object]:
         panel_io["input"] = io.input.value
     if io.result is not None and io.status == "succeeded":
         text = _json_dumps_str(io.result.value)
+        collect_truncated = getattr(io, "wf_collect_truncated", None) is not None
         face: dict[str, object] = {
             "text": _bound_for_panel(text),
-            # A walk-truncated result is always short of the full value even
-            # when it fits the panel cap, and a redacted one contains mask
-            # text the operator must never commit back as an override.
-            "truncated": bool(io.result.truncated or len(text) > _PANEL_FIELD_CAP_CHARS),
+            # A walk-truncated or persistence-truncated collect result is
+            # always short of the full value even when it fits the panel cap,
+            # and a redacted one contains mask text the operator must never
+            # commit back as an override.
+            "truncated": bool(
+                io.result.truncated or collect_truncated or len(text) > _PANEL_FIELD_CAP_CHARS
+            ),
             "redacted": bool(io.result.redacted),
         }
         if io.result.note is not None:
