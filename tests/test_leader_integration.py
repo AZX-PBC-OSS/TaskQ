@@ -13,6 +13,7 @@ import logging
 from contextlib import AsyncExitStack, suppress
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from uuid import UUID
 
 import asyncpg
@@ -45,11 +46,28 @@ _LOCK_LEASE = 750.0
 # rows are stamped with explicit expiry timestamps.
 
 
+def _scoped_application_dsn(pg_dsn: str, app_name: str) -> str:
+    """Tag *pg_dsn* with a unique ``application_name`` for ``pg_stat_activity`` isolation.
+
+    The shared session PostgreSQL container hosts concurrent pytest-xdist workers
+    on the same database, so unscoped ``pg_stat_activity`` counts drift whenever
+    sibling workers open or close connections. Tagging the DSN scopes session
+    accounting strictly to this test's pools and dedicated connections.
+    """
+    parts = urlsplit(pg_dsn)
+    params = [
+        (k, v) for k, v in parse_qsl(parts.query, keep_blank_values=True) if k != "application_name"
+    ]
+    params.append(("application_name", app_name))
+    return urlunsplit(parts._replace(query=urlencode(params)))
+
+
 def _build_short_settings(pg_dsn: str, schema: str) -> WorkerSettings:
+    schema_lower = schema.lower()
     return WorkerSettings.load_from_dict(
         {
-            "TASKQ_PG_DSN": pg_dsn,
-            "TASKQ_SCHEMA_NAME": schema.lower(),
+            "TASKQ_PG_DSN": _scoped_application_dsn(pg_dsn, schema_lower),
+            "TASKQ_SCHEMA_NAME": schema_lower,
             "TASKQ_HEARTBEAT_INTERVAL": str(_HEARTBEAT_INTERVAL),
             "TASKQ_LOCK_LEASE": str(_LOCK_LEASE),
             "TASKQ_WATCHDOG_LOOP_LAG_BUDGET": "1.2",
@@ -2042,9 +2060,27 @@ async def _session_count(deps: WorkerDeps) -> int:
         return int(
             await conn.fetchval(
                 "SELECT count(*) FROM pg_stat_activity "
-                "WHERE datname = current_database() AND backend_type = 'client backend'"
+                "WHERE datname = current_database() "
+                "AND backend_type = 'client backend' "
+                "AND application_name = $1",
+                deps.settings.schema_name,
             )
         )
+
+
+def _expected_session_count(deps: WorkerDeps, *, leader_sessions: int = 3) -> int:
+    """Expected live PostgreSQL backends owned by *deps* while elected leader.
+
+    Accounts for lazy growth in asyncpg pools (which do not shrink idle
+    connections before close) while catching any leaked leader connection.
+    """
+    pool_sessions = (
+        deps.dispatcher_pool.get_size()
+        + deps.heartbeat_pool.get_size()
+        + deps.worker_pool.get_size()
+    )
+    notify_sessions = 1 if deps.notify_conn is not None else 0
+    return pool_sessions + notify_sessions + leader_sessions
 
 
 async def _metric_values(reader: object, name: str) -> list[float]:
@@ -2107,10 +2143,9 @@ async def test_leader_reload_rotates_all_leader_connections_in_place(
             assert deps.leader_term is not None
             elected = deps.leader_term.elected_at
             demotion_count = deps.is_leader.demotion_count
-            baseline_sessions = await _session_count(deps)
 
             async def _sessions_at_baseline() -> bool:
-                return await _session_count(deps) == baseline_sessions
+                return await _session_count(deps) == _expected_session_count(deps)
 
             _drain_stale_parent_fork_stamp()
             _route_logs_to_stdlib()
@@ -2518,15 +2553,14 @@ async def _leader_reelected_on_fresh_connections(
     return all(before != after for before, after in zip(old_pids, current, strict=True))
 
 
-async def _session_count_is(deps: WorkerDeps, expected: int) -> bool:
-    return await _session_count(deps) == expected
+async def _session_count_matches_expected(deps: WorkerDeps) -> bool:
+    return await _session_count(deps) == _expected_session_count(deps)
 
 
 async def _assert_reelected_and_sessions_restored(
     deps: WorkerDeps,
     leader: MaintenanceLeader,
     old_pids: tuple[int, int, int],
-    baseline_sessions: int,
 ) -> None:
     await wait_for_condition(
         lambda: _leader_reelected_on_fresh_connections(deps, leader, old_pids),
@@ -2540,8 +2574,8 @@ async def _assert_reelected_and_sessions_restored(
         timeout=8.0,
     )
     await wait_for_condition(
-        lambda: _session_count_is(deps, baseline_sessions),
-        description="session count restored to baseline",
+        lambda: _session_count_matches_expected(deps),
+        description="session count restored to expected",
         poll_interval=0.05,
         timeout=8.0,
     )
@@ -2624,7 +2658,6 @@ async def test_watchdog_command_deadline_retires_monitor_without_protocol_errors
                     description="leader elected on real connections",
                     timeout=5 * _HEARTBEAT_INTERVAL + 3,
                 )
-                baseline_sessions = await _session_count(deps)
                 old_pids = await _leader_pids(deps, leader)
                 initial_demotions = deps.is_leader.demotion_count
                 await _wait_for_backend_active(deps, old_pids[1], "pg_sleep")
@@ -2643,9 +2676,7 @@ async def test_watchdog_command_deadline_retires_monitor_without_protocol_errors
                     description="watchdog reported its failed health check",
                     timeout=2.0,
                 )
-                await _assert_reelected_and_sessions_restored(
-                    deps, leader, old_pids, baseline_sessions
-                )
+                await _assert_reelected_and_sessions_restored(deps, leader, old_pids)
                 _assert_clean_loop_observability(caplog, harness, unexpected_error_reader)
             finally:
                 await _stop_leader_task(task, shutdown)
@@ -2690,7 +2721,6 @@ async def test_watchdog_wedged_probe_raced_by_step_down_retires_and_reelects(
                     description="leader elected on real connections",
                     timeout=5 * _HEARTBEAT_INTERVAL + 3,
                 )
-                baseline_sessions = await _session_count(deps)
                 old_pids = await _leader_pids(deps, leader)
                 await _wait_for_backend_active(deps, old_pids[1], "pg_sleep")
 
@@ -2717,9 +2747,7 @@ async def test_watchdog_wedged_probe_raced_by_step_down_retires_and_reelects(
                     f"must raise ConnectionDoesNotExistError, got {harness.exceptions!r}"
                 )
 
-                await _assert_reelected_and_sessions_restored(
-                    deps, leader, old_pids, baseline_sessions
-                )
+                await _assert_reelected_and_sessions_restored(deps, leader, old_pids)
                 await wait_for_condition(
                     lambda: any(pid not in old_pids for pid in harness.watchdog_probe_pids),
                     description="fresh monitor connection answered a watchdog probe",
@@ -2766,7 +2794,6 @@ async def test_watchdog_short_probe_raced_by_step_down_drains_and_reelects(
                     description="leader elected on real connections",
                     timeout=5 * _HEARTBEAT_INTERVAL + 3,
                 )
-                baseline_sessions = await _session_count(deps)
                 old_pids = await _leader_pids(deps, leader)
                 await _wait_for_backend_active(deps, old_pids[1], "pg_sleep")
                 assert old_pids[1] not in harness.watchdog_probe_pids, (
@@ -2787,9 +2814,7 @@ async def test_watchdog_short_probe_raced_by_step_down_drains_and_reelects(
                     "a graceful drain must not raise at the delegated real connection "
                     f"boundary, got {harness.exceptions!r}"
                 )
-                await _assert_reelected_and_sessions_restored(
-                    deps, leader, old_pids, baseline_sessions
-                )
+                await _assert_reelected_and_sessions_restored(deps, leader, old_pids)
                 await wait_for_condition(
                     lambda: any(pid not in old_pids for pid in harness.watchdog_probe_pids),
                     description="fresh monitor connection answered a watchdog probe",
@@ -2858,7 +2883,6 @@ async def test_cron_tick_raced_by_step_down_retires_and_reelects(
                     description="leader elected on real connections",
                     timeout=5 * _HEARTBEAT_INTERVAL + 3,
                 )
-                baseline_sessions = await _session_count(deps)
                 old_pids = await _leader_pids(deps, leader)
                 await _wait_for_backend_active(deps, old_pids[2], "pg_sleep")
                 assert old_pids[2] not in harness.cron_lock_pids, (
@@ -2888,9 +2912,7 @@ async def test_cron_tick_raced_by_step_down_retires_and_reelects(
                     "the active cron tick must commit its planned fire before retirement "
                     f"completes, got {fired}"
                 )
-                await _assert_reelected_and_sessions_restored(
-                    deps, leader, old_pids, baseline_sessions
-                )
+                await _assert_reelected_and_sessions_restored(deps, leader, old_pids)
                 await wait_for_condition(
                     lambda: any(pid not in old_pids for pid in harness.cron_lock_pids),
                     description="fresh cron connection executed a real tick",
