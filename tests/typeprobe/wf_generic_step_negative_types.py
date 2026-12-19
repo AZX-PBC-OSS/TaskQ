@@ -1,5 +1,5 @@
-"""negative type probes — the generic wiring mechanism (pyright 1.1.414 +
-ty 0.0.85).
+"""negative type probes: the generic wiring mechanism (checkers pinned in
+``[dependency-groups].typeprobe``).
 
 Run:  uv run --no-sync python tests/typeprobe/_gate.py
       (the CI `type-probes` job's single step; the corpus is checked under

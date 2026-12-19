@@ -1,4 +1,5 @@
-"""negative type probes — the batch result typing (pyright 1.1.414 + ty 0.0.112).
+"""negative type probes: the batch result typing (checkers pinned in
+``[dependency-groups].typeprobe``).
 
 Run:  uv run --no-sync python tests/typeprobe/_gate.py
 

@@ -260,6 +260,16 @@ def test_uri_credentials_are_masked_even_when_redaction_is_disabled(
             "Set-Cookie: taskq_session=018e1234.sig7QwErTyUiOpAsDfGhJkLzXcVbNm; HttpOnly",
             "018e1234.sig7QwErTyUiOpAsDfGhJkLzXcVbNm",
         ),
+        (
+            "strict-auth-header",
+            'Authorization: Digest username="u", response="deadbeefcafebabe"',
+            "deadbeefcafebabe",
+        ),
+        (
+            "api-key-header",
+            "X-API-Key: Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0a",
+            "Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0a",
+        ),
     ],
     ids=[
         "bearer",
@@ -274,6 +284,8 @@ def test_uri_credentials_are_masked_even_when_redaction_is_disabled(
         "unanchored-aws-secret",
         "cookie",
         "set-cookie",
+        "strict-auth-header",
+        "api-key-header",
     ],
 )
 def test_credential_masks_survive_the_toggle(
@@ -283,7 +295,8 @@ def test_credential_masks_survive_the_toggle(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Disabling the DETAIL drop must not lift a single credential rule on
-    the real span-export path."""
+    the real span-export path, including the strict auth-header and API-key
+    header rules in ``_TORS_LOG_RULES_CREDS_ONLY``."""
     redact_mod.set_exception_redaction_enabled(False)
     exported = _export_exception(RuntimeError(f"{DIAGNOSTIC}: {payload}"), monkeypatch)
     assert leaked not in exported, f"{label} credential reached the exporter:\n{exported}"
@@ -301,10 +314,14 @@ def test_log_credential_masks_survive_the_toggle(
     bearer = "smQ7_wJ8mP2xLk9ZhR4tNvBc3dF6gH1jY0pQ5sV2eT8o"
     vendor = "AKIAIOSFODNN7EXAMPLE"
     cookie = "018e1234.sig7QwErTyUiOpAsDfGhJkLzXcVbNm"
+    digest_secret = "deadbeefcafebabe"
+    api_key = "Zx9QpW3mK7rT2vY8bN5cD1fG4hJ6lS0a"
     payload = (
         f"{DIAGNOSTIC}\nDETAIL: {CANARY}\n"
         f"Authorization: Bearer {bearer}; body {jwt}; vendor {vendor}; "
         f'{{"access_token": "{oauth}"}}; '
+        f'Authorization: Digest username="u", response="{digest_secret}"; '
+        f"X-API-Key: {api_key}; "
         f"POST /admin failed with Cookie: taskq_session={cookie}; "
         f"GET https://bucket.example/obj?X-Amz-Signature={signature}"
     )
@@ -313,10 +330,12 @@ def test_log_credential_masks_survive_the_toggle(
     foreign, own = _log_exception(RuntimeError(payload), capsys)
 
     assert CANARY in own, "the probe did not exercise the disabled DETAIL drop"
-    for secret in (bearer, jwt, oauth, signature, vendor, cookie):
+    for secret in (bearer, jwt, oauth, digest_secret, api_key, signature, vendor, cookie):
         assert secret not in own, f"credential reached TaskQ's JSON log: {secret[:16]}"
         assert secret not in foreign, f"credential reached the foreign handler: {secret[:16]}"
     assert "AKIA~" in own, "the vendor secret lost its correlation token"
+    assert "Authorization: Digest ***" in own, "the strict auth-header rule was lifted"
+    assert "X-API-Key: ***" in own, "the API-key header rule was lifted"
 
 
 # ── the setting and its startup warning ──────────────────────────────────

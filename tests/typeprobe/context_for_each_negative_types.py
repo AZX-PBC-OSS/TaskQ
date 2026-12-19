@@ -1,4 +1,5 @@
-"""Static type checks for ``JobContext.for_each`` and ``ItemOutcomes[T]`` (pyright 1.1.414 + ty 0.0.112).
+"""Static type checks for ``JobContext.for_each`` and ``ItemOutcomes[T]`` (checkers pinned in
+``[dependency-groups].typeprobe``).
 
 Run:  uv run --isolated --locked --group typeprobe python tests/typeprobe/_gate.py
 

@@ -1,7 +1,7 @@
 """ATTACK2's negative type probes for the PHASE-2 public surfaces (failed-parent propagation/
 the fan-in bound/the typed node view/the retention coupling). Every ``MUST_ERROR(rules...)`` marker line must produce at
-least one ERROR diagnostic from EACH checker (pyright 1.1.414 + ty
-0.0.85) whose rule-id is in the marker's DECLARED set — the gate
+least one ERROR diagnostic from EACH checker (checkers pinned in
+``[dependency-groups].typeprobe``) whose rule-id is in the marker's DECLARED set; the gate
 (``_gate.py``, this corpus wired in) fails on a marker that reds under
 the WRONG rule or on any error outside the markers. Runs under
 tests/typeprobe's own pyrightconfig.json (reportArgumentType ON, never

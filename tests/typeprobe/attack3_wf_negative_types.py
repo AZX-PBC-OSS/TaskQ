@@ -1,7 +1,7 @@
 """The phase-3 public surface's negative type probes.
 
 Each ``MUST_ERROR(rules...)`` marker names a wrong-shape call that must
-RED on both pinned checkers (pyright 1.1.414, ty 0.0.85) with a rule-id
+RED on both pinned checkers (``[dependency-groups].typeprobe``) with a rule-id
 from the marker's DECLARED set — the typed-doors law (BUILD-PROTOCOL
 §7b). the EVIDENCE-INTEGRITY ROUND'S WIRING: this file ran DIRECTLY
 under its own invocation and ROTTED off the gate (the markers

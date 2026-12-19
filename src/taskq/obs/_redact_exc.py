@@ -148,11 +148,21 @@ _TORS_SECRET_RULES: Final[tuple[SecretRuleName, ...]] = (
 )
 
 #: Rules handed to ``tors.scrub_log_text`` for Postgres DETAIL lines and
-#: the credential grammars it owns (one GIL-detached Rust pass), listed in
-#: upstream's canonical order for readability (``tors.scrub_log_text`` itself
-#: enforces canonical rule order -- ``uri_userinfo`` before
-#: ``pg_detail_lines`` -- and bounded fixed-point iteration regardless of
-#: caller tuple order). Eight of ``tors.LOG_RULES_ALL``'s names are
+#: the credential grammars it owns (one GIL-detached Rust pass), grouped by
+#: related rule for readability (``tors.scrub_log_text`` itself enforces
+#: canonical execution order, such as ``uri_userinfo`` before
+#: ``pg_detail_lines``, and bounded fixed-point iteration regardless of
+#: caller tuple order). ``auth_headers_strict`` and ``api_key_headers``
+#: are selected alongside ``auth_headers``: the strict rule closes Digest,
+#: Hawk, ApiKey, AWS4-HMAC-SHA256, unknown-scheme, schemeless, and
+#: malformed-quote ``Authorization:`` leaks, while ``auth_headers`` keeps
+#: bare ``Bearer``/``Token``/``Basic`` values scrubbed when no header name
+#: is present. For structured AWS4, ApiKey, Digest, and Hawk headers,
+#: ``auth_headers_strict`` replaces the whole credential payload after
+#: ``scrub_secrets`` has run, dropping any ``~<12-hex>`` correlation token
+#: and non-secret identity or scope fields (such as ``Credential``,
+#: ``SignedHeaders``, ``username=``, and ``realm=``) in favor of
+#: fail-closed masking. The remaining ``tors.LOG_RULES_ALL`` names are
 #: deliberately left out, each for its own reason:
 #:
 #: * ``secret_tokens`` -- redundant: ``scrub_secrets`` already ran and wrote
@@ -182,10 +192,22 @@ _TORS_SECRET_RULES: Final[tuple[SecretRuleName, ...]] = (
 #:   ``access_token=`` anchor from ``oauth_tokens`` and no longer rewrites RFC
 #:   6750 ``WWW-Authenticate: Bearer realm="admin"`` -- ``tors 0.25.0`` fixed
 #:   both -- but the diagnostic rewrite alone is still too expensive.
+#: * ``bare_bearer_strict`` -- the same trade: it still rewrites benign
+#:   error prose such as ``Bearer TokenExpired`` and ``Bearer credentials
+#:   missing`` into ``Bearer ***``, hiding the condition an operator needs.
 #: * ``auth_headers_extended`` -- its opaque-token branch rewrites the
 #:   ``<head>~<12-hex>`` correlation token ``scrub_secrets`` writes
 #:   (``Authorization: Bearer~72035ff4e252`` becomes ``Authorization: ***``),
 #:   so the token an operator greps across log lines is destroyed.
+#:
+#: Fail-closed limits of the adopted strict rules: ``auth_headers_strict``
+#: masks opaque or non-credential ``Authorization:`` values whole and can
+#: consume a glued tail after a correlation token (while keeping boundary
+#: tails such as ``status=500``). ``api_key_headers`` consumes trailing
+#: text after both header values and ``?api_key=`` query values unless an
+#: explicit boundary follows, such as a logfmt ``key=value`` field, ``;``,
+#: ``&``, quotes, a closing ``)``, or a newline (header-tail and query-tail
+#: behavior tracked in ``AZX-PBC-OSS/tors#540`` and ``#541``).
 #:
 #: The tuple stays explicit rather than derived from ``LOG_RULES_ALL`` so a
 #: rule a future ``tors`` adds cannot silently widen over-redaction of
@@ -195,7 +217,9 @@ _TORS_LOG_RULES_WITH_DETAIL: Final[tuple[LogRuleName, ...]] = (
     "uri_userinfo",
     "pg_detail_lines",
     "auth_headers",
+    "auth_headers_strict",
     "cookie_headers",
+    "api_key_headers",
     "oauth_tokens",
     "jwt_tokens",
     "presigned_url_sigs",
@@ -305,9 +329,10 @@ def _scrub_text(text: str) -> str:
        :data:`_AWS_SECRET_ACCESS_KEY_REDACTOR`.
     4. The canonical ``tors.scrub_log_text`` chain drops Postgres DETAIL lines
        -- the ``_redaction_enabled`` toggle's only effect -- and masks
-       URI userinfo and libpq credentials, authorization scheme values,
-       ``Cookie:``/``Set-Cookie:`` header values, OAuth token fields
-       (backslash-escaped values included), ``eyJ``-led JWTs and
+       URI userinfo and libpq credentials, authorization scheme values
+       (including strict fail-closed Digest, Hawk, ApiKey, and AWS4 headers),
+       ``Cookie:``/``Set-Cookie:`` and API-key header values, OAuth token
+       fields (backslash-escaped values included), ``eyJ``-led JWTs and
        presigned-URL signatures. It runs ``uri_userinfo`` before
        ``pg_detail_lines`` and then to its own bounded fixed point, so the
        value returned is fully redacted and needs no reapplication.
@@ -343,10 +368,12 @@ def mask_credentials(text: str) -> str:
 
     Runs surrogate sanitization, vendor-secret scrubbing (``tors.scrub_secrets``),
     and ``tors.scrub_log_text`` (URI userinfo, extended URI query credentials,
-    libpq conninfo passwords, authorization scheme values, ``Cookie:`` and
-    ``Set-Cookie:`` header values, OAuth token fields, JWTs, presigned-URL
-    signatures), plus the unanchored ``aws_secret_access_key`` name upstream
-    leaves to its ``=``-delimited rules.
+    libpq conninfo passwords, authorization scheme values including strict
+    fail-closed Digest, Hawk, ApiKey, and AWS4 header masking, ``Cookie:`` and
+    ``Set-Cookie:`` header values, ``X-API-Key``/``x-goog-api-key`` style
+    API-key headers, OAuth token fields, JWTs, presigned-URL signatures),
+    plus the unanchored ``aws_secret_access_key`` name upstream leaves to
+    its ``=``-delimited rules.
     Note: lone UTF-16 surrogates are backslash-escaped before crossing into
     Rust, so callers checking ``masked != raw`` must treat that as "modified by
     sanitization or credential masking".
