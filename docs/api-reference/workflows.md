@@ -895,6 +895,8 @@ filter with `workflow` as one metadata containment filter served by
   cursor. `ForkLink` carries `run_id`, `forked_from_run_id`, `workflow`,
   `status`, `created_at`, `finished_at`, `overridden_steps`, `from_steps`,
   `input_replaced`, and `reason`, with no payload or result reads.
+- `RunReviewer.cursor_for_fork(link)` returns the opaque `(created_at, id)`
+  cursor that anchors the next fork page on one `ForkLink`.
 - `RunReviewer.diff_runs(run_a, run_b, *, value_targets=(),
   max_value_bytes=8 * 1024 * 1024) -> RunDiff` compares two runs by metadata
   without projecting `payload` or `result`. `RunDiff` carries `run_a`, `run_b`,

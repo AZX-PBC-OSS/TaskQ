@@ -403,11 +403,13 @@ Factory parameters:
 | `settings` | `None` | Loaded `TaskQSettings`, mapping, or environment cascade. Drives the auth gate, schema default, and checkout timeout. |
 | `client` | `None` | A `TaskQ` client to serve from. Supplies the live pool and schema; cannot be combined with `pg_pool` or `resolve_pg_pool`. A closed client answers `503`. |
 | `resolve_pg_pool` | `None` | Optional per-request live pool resolver. |
-| `workflow_app` | `None` | Optional `WorkflowApp` whose `redact=` hooks apply to run input and step I/O views. |
-| `auth_dependency` | `None` | FastAPI dependency applied to every route. |
-| `authorize_run` | `None` | Optional async per-run hook `(request, run_id, action) -> bool`, with `action` in `read` or `read_io`. |
+| `workflow_app` | `None` | Optional `WorkflowApp` whose `redact=` hooks apply to run input and step I/O views and whose compiled workflows back fork creation. |
+| `auth_dependency` | `None` | FastAPI dependency applied to every route. Its return value is the authenticated principal used for fork idempotency and audit attribution. |
+| `authorize_run` | `None` | Optional async per-run hook `(request, run_id, action) -> bool`, with `action` in `read`, `read_io`, `diff`, or `fork`. |
 | `authorize_list_runs` | `None` | Optional async collection hook `(request) -> bool`. |
 | `authorize_job` | `None` | Optional async per-job hook `(request, job_id, action) -> bool`, with `action="read"`. |
+| `allow_forks` | `False` | Opt-in switch for `POST /runs/{run_id}/forks`. The mutation also requires `workflow_app`; otherwise it answers `403`. |
+| `mutation_dependencies` | `None` | Optional sequence of `fastapi.Depends(...)` or `fastapi.Security(...)` entries attached only to the fork mutation, after authentication. |
 | `include_in_schema` | `True` | Whether the routes appear in the host OpenAPI schema. |
 | `route_class` | `APIRoute` | Route class the router wraps for error translation and `Cache-Control: no-store`. |
 
@@ -447,6 +449,10 @@ Route contracts:
 | `GET /runs/{run_id}/input` | `authorize_run(request, run_id, "read_io")`. |
 | `GET /runs/{run_id}/steps` | `authorize_run(request, run_id, "read")`. |
 | `GET /runs/{run_id}/trace` | `authorize_run(request, run_id, "read")`. |
+| `GET /runs/{run_id}/forks` | `authorize_run(request, run_id, "read")` on the source and each returned child. |
+| `POST /runs/{run_id}/forks` | `authorize_run(request, run_id, "fork")` on the source before any write. |
+| `GET /runs/{run_a}/diff/{run_b}` | `authorize_run(..., "diff")` on both runs before reading diff data. |
+| `GET /runs/{run_a}/diff/{run_b}/steps/{step_key}` | `authorize_run(..., "diff")` on both runs before reading diff data. |
 | `GET /runs/{run_id}/steps/{step_key}/io` | `authorize_run(request, run_id, "read_io")`. |
 | `GET /runs/{run_id}/decisions` | `authorize_run(request, run_id, "read")`. |
 | `GET /jobs/{job_id}/tree` | `authorize_job(request, job_id, "read")` on the URL job and every other node in the tree. |
@@ -477,8 +483,11 @@ per-tenant schemas.
 When neither hook is configured, `auth_dependency` gates the collection.
 
 Related family links are also authorized with `authorize_run(..., "read")`.
-A denied parent or child flow link is withheld and `family_links_incomplete`
-is set to true. When a child run's cascaded-cancel `error_message` names a
+A denied parent, child flow, or fork-source link is withheld and
+`family_links_incomplete` is set to true. `GET /runs/{run_id}/forks` and
+`GET /runs?forked_from_run_id=...` omit denied child runs from bodies and
+cursors using the same bounded-window rules as the run collection. When a
+child run's cascaded-cancel `error_message` names a
 denied ancestor run, the router replaces it with
 `"cancelled by ancestor workflow"` (scrubbing both the ancestor UUID and the
 operator note) and sets `family_links_incomplete=true`; when a child-join hold
@@ -517,8 +526,12 @@ entire bounded window is denied while more rows exist, the response has
 
 | Route | Query parameters | Response |
 |---|---|---|
-| `GET /runs` | `workflow`, `status`, `cursor`, `limit` (1 to 100, default 50) | `items`, `next_cursor`, `truncated` |
+| `GET /runs` | `workflow`, `status`, `forked_from_run_id`, `cursor`, `limit` (1 to 100, default 50) | `items`, `next_cursor`, `truncated` |
 | `GET /runs/{run_id}` | none | Run summary, derived status, timestamps, bounded family links, step counts, bounded holds with truncation markers |
+| `GET /runs/{run_id}/forks` | `cursor`, `limit` (1 to 100, default 50) | Child `ForkLink` items, `next_cursor`, `truncated` |
+| `POST /runs/{run_id}/forks` | Required `Idempotency-Key` header; JSON `overrides`, `from_steps`, `input`, `bypass_cache`, `priority`, `max_active_runs`, `reason` | `201` plus `Location` on creation, `200` on identical replay, `409` Problem Details on key reuse with a different request |
+| `GET /runs/{run_a}/diff/{run_b}` | Repeated `value_target` (maximum 16) | Two-axis run diff over step metadata and result hashes |
+| `GET /runs/{run_a}/diff/{run_b}/steps/{step_key}` | Optional `map_index` | Redacted, walk-budgeted step views and bounded structural operations |
 | `GET /runs/{run_id}/input` | none | `BoundedValueView` for the run input |
 | `GET /runs/{run_id}/steps` | `cursor`, `limit` (1 to 200, default 200) | `items`, `next_cursor` |
 | `GET /runs/{run_id}/trace` | `cursor`, `limit` (1 to 200, default 200) | `items`, `next_cursor`, `decisions_possibly_pruned` |
@@ -528,12 +541,15 @@ entire bounded window is denied while more rows exist, the response has
 | `GET /jobs/{job_id}/children` | `cursor`, `limit` (1 to 100, default 50) | `items` (each carrying `is_workflow_node`), `next_cursor`, `truncated` |
 | `GET /jobs/{job_id}/decisions` | `cursor`, `limit` (1 to 100, default 100) | `items`, `next_cursor`, `decisions_possibly_pruned` |
 
-Error responses use a consistent `{"detail": ...}` envelope. Invalid cursors,
-NUL-bearing text filters, invalid step targets, or `map_index` without
-`step_key` answer `400`. Invalid query parameter shapes (including unknown
-`status` enum values) and out-of-range limits answer `422`. Unknown runs and
-unknown, archived, or internal workflow jobs on `/jobs/{job_id}/tree` answer
-`404`. A closed client, an unavailable pool, a database outage, or an
+Most error responses use a consistent `{"detail": ...}` envelope. Fork `409`
+conflicts and `429` active-run backpressure instead use RFC 9457 Problem
+Details with `application/problem+json`; backpressure also carries
+`Retry-After: 2`. A missing or invalid `Idempotency-Key` answers `400`.
+Invalid cursors, NUL-bearing text filters, invalid step targets, or `map_index`
+without `step_key` answer `400`. Invalid query parameter shapes (including
+unknown `status` enum values) and out-of-range limits answer `422`. Unknown
+runs and unknown, archived, or internal workflow jobs on `/jobs/{job_id}/tree`
+answer `404`. A closed client, an unavailable pool, a database outage, or an
 authorization timeout answers `503` with `Retry-After: 2`. Unexpected server
 failures answer `500` without internal detail.
 

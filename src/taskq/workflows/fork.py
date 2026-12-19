@@ -1019,6 +1019,8 @@ def _request_hash(
     encoded_input: object,
     bypass_cache: bool,
     priority: int | None,
+    max_active_runs: int | None,
+    reason: str | None,
 ) -> str:
     document: dict[str, object] = {
         "source_run_id": str(source_run_id),
@@ -1030,6 +1032,8 @@ def _request_hash(
         "input": encoded_input if input_replaced else None,
         "bypass_cache": bypass_cache,
         "priority": priority,
+        "max_active_runs": max_active_runs,
+        "reason": reason,
     }
     if route_override_type_tags:
         document["route_override_type_tags"] = {
@@ -1060,6 +1064,8 @@ def plan_fork(
     input: object = UNSET,
     bypass_cache: bool = True,
     priority: int | None = None,
+    max_active_runs: int | None = None,
+    reason: str | None = None,
 ) -> ForkPlan:
     """Validate targets/overrides and compute the fork cut before any DB read."""
     chain_keys = _chain_step_keys(compiled)
@@ -1109,6 +1115,8 @@ def plan_fork(
         encoded_input=encoded_input,
         bypass_cache=bypass_cache,
         priority=priority,
+        max_active_runs=max_active_runs,
+        reason=reason,
     )
     return ForkPlan(
         cut=cut,
@@ -1405,6 +1413,8 @@ async def execute_fork(
         input=input,
         bypass_cache=bypass_cache,
         priority=priority,
+        max_active_runs=max_active_runs,
+        reason=reason,
     )
     effective_wsql = wsql if wsql is not None else WorkflowSql.build(schema)
     sql = fork_sql(schema)

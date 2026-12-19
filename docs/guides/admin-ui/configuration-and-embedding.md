@@ -6,7 +6,7 @@ under a path or sub-application, content security, and programmatic settings.
 
 For the quick start, the views, and authentication, see
 [Admin UI](../admin-ui.md). For run review, decisions, actor lineage, and the
-standalone read-only JSON API, see
+standalone JSON API, see
 [Run review, decisions, and actor lineage](../run-review-and-lineage.md).
 
 ## Enabling write actions
@@ -205,11 +205,13 @@ produce duplicate `operationId` values.
 ### Run review JSON router beside the Admin UI
 
 The Admin UI's workflow and job pages consume `RunReviewer` and `JobInspector`.
-An embedding application that also wants the read-only JSON API can mount
+An embedding application that also wants the JSON API can mount
 `taskq.web.runs.create_router` beside the Admin UI. The runs router has its own
 fail-closed auth gate (`TASKQ_RUNS_REQUIRE_AUTH`), per-resource authorization
 hooks, and always-redacted responses, and every response carries
-`Cache-Control: no-store`.
+`Cache-Control: no-store`. Fork creation is disabled by default and requires
+both `allow_forks=True` and `workflow_app`; fork lineage and run diff reads use
+the same authentication and authorization hooks as the other run routes.
 
 ```python no-exec - needs a host pool, auth dependency, and authorization hooks
 from fastapi import FastAPI

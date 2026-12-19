@@ -31,7 +31,7 @@ from uuid import UUID
 
 from taskq._decisions import DecisionPage, DecisionRecord, Page
 from taskq._ids import canonical_job_id
-from taskq._io_redact import BoundedValueView, WalkBudget, bounded_value_view
+from taskq._io_redact import BoundedValueView, WalkBudget, bounded_value_view, redact_text
 from taskq._json import dumps_jsonb_str
 from taskq._json import loads as _json_loads
 from taskq._query import InvalidQueryError
@@ -835,6 +835,11 @@ class RunReviewer:
         """Return the opaque keyset cursor that anchors the next run page on *summary*."""
         return str(summary.run_id)
 
+    @staticmethod
+    def cursor_for_fork(link: ForkLink) -> str:
+        """Return the opaque keyset cursor that anchors the next fork page on *link*."""
+        return _encode_fork_cursor(link.created_at, link.run_id)
+
     async def list_runs(
         self,
         *,
@@ -1448,6 +1453,9 @@ class RunReviewer:
             else bounded_value_view(raw.capture, budget=validated_budget)
         )
         summary = raw.summary
+        error_message = (
+            None if summary.error_message is None else redact_text(summary.error_message)
+        )
         return StepIOView(
             job_id=summary.job_id,
             step_key=summary.step_key,
@@ -1460,7 +1468,7 @@ class RunReviewer:
             started_at=summary.started_at,
             finished_at=summary.finished_at,
             error_class=summary.error_class,
-            error_message=summary.error_message,
+            error_message=error_message,
             blocking_reason=summary.blocking_reason,
             wf_route=summary.wf_route,
             wf_skip=summary.wf_skip,
