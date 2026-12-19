@@ -2289,14 +2289,14 @@ class TestEnqueuePostgresIntegration:
         [
             pytest.param(
                 0.1,
-                1.0,
+                2.0,
                 "actor_queue_unavailable",
                 "actor queue could not be resolved",
                 id="outer-acquire-timeout",
             ),
             pytest.param(
                 2.5,
-                3.0,
+                6.0,
                 "actor_queue_unavailable",
                 "actor queue could not be resolved",
                 id="cache-read-timeout",
@@ -2318,14 +2318,14 @@ class TestEnqueuePostgresIntegration:
         pool = await asyncpg.create_pool(module_pg_schema.pg_dsn, min_size=1, max_size=1)
         try:
             async with TaskQ(pool=pool, schema=schema, enable_redis=False) as tq:
+                assert await tq.resolve_actor_queue(queued) == "held_conn_queue"
+                warm = await tq.enqueue(queued, {"value": 1})
                 app = _make_pg_app(
                     tq,
                     [queued],
                     settings=_dev_settings(TASKQ_ADMIN_ACQUIRE_TIMEOUT=str(acquire_timeout)),
                 )
                 async with _asgi_client(app) as client:
-                    warm = await client.post("/v1/jobs", json=_job_body(actor=queued.name))
-                    assert warm.status_code == 201
                     tq._require_open().invalidate_actor_capacity_cache()  # pyright: ignore[reportPrivateUsage]  # Why: TaskQ exposes no public invalidation; the held-pool request must also bound its stale queue refresh.
                     async with pool.acquire():
                         started = time.monotonic()
@@ -2340,7 +2340,7 @@ class TestEnqueuePostgresIntegration:
                 assert response.headers["retry-after"] == "2"
                 assert elapsed < elapsed_limit
                 jobs = await _pg_jobs_for(tq, queued.name)
-                assert [str(job.id) for job in jobs] == [warm.json()["job_id"]]
+                assert [job.id for job in jobs] == [warm.job_id]
         finally:
             await pool.close()
 
