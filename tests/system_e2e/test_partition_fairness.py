@@ -87,6 +87,20 @@ async def _running_tenants(
     return sorted(str(row["fairness_key"]) for row in rows)
 
 
+async def _running_started_job_ids(
+    conn: asyncpg.Connection, schema: str, job_ids: list[Any]
+) -> set[Any]:
+    """IDs from *job_ids* that are currently running inside their actor body."""
+    rows = await conn.fetch(
+        f'SELECT j.id FROM "{schema}".jobs j '
+        "WHERE j.id = ANY($1::uuid[]) AND j.status = 'running' "
+        f'AND EXISTS (SELECT 1 FROM "{schema}".sys_effects e '
+        "WHERE e.job_id = j.id AND e.attempt = j.attempt AND e.kind = 'start')",
+        job_ids,
+    )
+    return {row["id"] for row in rows}
+
+
 async def _assert_partition_agreement(
     conn: asyncpg.Connection,
     schema: str,
@@ -169,19 +183,23 @@ async def test_round_robin_three_tenants_live_cap_raise_and_partition_agreement(
             workers.append(worker)
 
         async with TaskQ(dsn=pg_dsn, schema=schema, enable_redis=False) as client:
+            alpha_job_ids: list[Any] = []
             for tenant in _TENANTS:
-                await client.enqueue(
+                handle = await client.enqueue(
                     partition_fair_job,
                     PartitionJobPayload(gate="fair"),
                     fairness_key=tenant,
                     tags=[_FAIR_TAG],
                 )
+                if tenant == "tenant-alpha":
+                    alpha_job_ids.append(handle.job_id)
             second_alpha = await client.enqueue(
                 partition_fair_job,
                 PartitionJobPayload(gate="fair"),
                 fairness_key="tenant-alpha",
                 tags=[_FAIR_TAG],
             )
+            alpha_job_ids.append(second_alpha.job_id)
 
             await wait_for_running_actor_starts(
                 conn,
@@ -204,13 +222,23 @@ async def test_round_robin_three_tenants_live_cap_raise_and_partition_agreement(
                 "three jobs cannot fit on one two-slot worker; both real workers "
                 "must participate in partition admission"
             )
-            alpha_second_starts = await conn.fetchval(
-                f'SELECT count(*)::int FROM "{schema}".sys_effects '
-                "WHERE job_id = $1 AND kind = 'start'",
-                second_alpha.job_id,
+            # Concurrent workers polling with SKIP LOCKED can claim both alpha
+            # jobs before admission; either one may win the single cap-1 slot,
+            # while the other must remain unstarted until the cap increases.
+            started_alpha_rows = await conn.fetch(
+                f'SELECT DISTINCT job_id FROM "{schema}".sys_effects '
+                "WHERE job_id = ANY($1::uuid[]) AND kind = 'start'",
+                alpha_job_ids,
             )
-            assert alpha_second_starts == 0, (
-                "the second alpha job must wait while tenant-alpha's cap is one"
+            started_alpha_ids = {row["job_id"] for row in started_alpha_rows}
+            assert len(started_alpha_ids) == 1, (
+                "exactly one tenant-alpha job must enter its body while cap is one; "
+                f"started={started_alpha_ids!r}"
+            )
+            running_alpha_ids = await _running_started_job_ids(conn, schema, alpha_job_ids)
+            assert running_alpha_ids == started_alpha_ids, (
+                "only the single admitted tenant-alpha job may be running under cap one; "
+                f"running={running_alpha_ids!r} started={started_alpha_ids!r}"
             )
 
             await _assert_partition_agreement(
@@ -230,7 +258,7 @@ async def test_round_robin_three_tenants_live_cap_raise_and_partition_agreement(
                 _FAIR_TAG,
                 want=4,
                 description=(
-                    "the live cap raise to two must admit tenant-alpha's second job "
+                    "the live cap raise to two must admit the waiting tenant-alpha job "
                     "while the first three tenants stay held"
                 ),
                 cap_secs=120.0,
@@ -238,6 +266,11 @@ async def test_round_robin_three_tenants_live_cap_raise_and_partition_agreement(
             )
             running = await _running_tenants(conn, schema, PARTITION_QUEUE, _FAIR_TAG)
             assert running.count("tenant-alpha") == 2 and len(running) == 4, running
+            running_alpha_after = await _running_started_job_ids(conn, schema, alpha_job_ids)
+            assert running_alpha_after == set(alpha_job_ids), (
+                "both tenant-alpha jobs must be running after the cap raise; "
+                f"running={running_alpha_after!r} expected={set(alpha_job_ids)!r}"
+            )
 
             await _assert_partition_agreement(
                 conn,
