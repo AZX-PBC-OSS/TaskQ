@@ -214,8 +214,8 @@ async def _forge_old_binding(
     """Stamp the nested map's join onto the outer join's consumers — the
     binding a fork that ran before #745 wrote."""
     from taskq.workflows._types import ConsumerBinding, _consumer_binding_doc
+    from taskq.workflows.api._fork_specs import node_retry_spec as _node_retry_spec
     from taskq.workflows.api._graph import rate_limit_names, reservation_names
-    from taskq.workflows.api._runner import _node_retry_spec
 
     decl = runner.compiled.nodes["seeds.join.join"]
     old_binding = _consumer_binding_doc(

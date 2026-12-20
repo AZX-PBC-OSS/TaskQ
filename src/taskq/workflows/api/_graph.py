@@ -20,11 +20,11 @@ concurrently without seeing each other's wiring.
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Mapping, MutableSequence, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Concatenate, cast, get_args, get_origin, overload
+from typing import TYPE_CHECKING, Any, Concatenate, Final, cast, get_args, get_origin, overload
 
 from pydantic import BaseModel
 
@@ -41,7 +41,13 @@ from taskq.workflows._policy import (
     resolve_source_execution_policy,
 )
 from taskq.workflows._types import EdgeFailurePolicy, FiniteRetryKind, duration_seconds
-from taskq.workflows.api._hints import body_hints, ctx_input_reads, inner_fn, own_source
+from taskq.workflows.api._hints import (
+    body_hint_namespaces,
+    body_hints,
+    ctx_input_reads,
+    inner_fn,
+    own_source,
+)
 from taskq.workflows.chain import Chain, ChainBarrierSummary
 
 if TYPE_CHECKING:
@@ -79,6 +85,7 @@ __all__ = [
     "route_child_key",
     "sink",
     "step",
+    "unwrap_type_alias",
 ]
 
 #: A step body: the coroutine the runner executes for one node —
@@ -187,8 +194,10 @@ def _keyed_key_fn_arg(
     through the ref's ``payload_type`` — the registry's own conversion
     law (a same-type model instance passes through by identity, a
     different model re-validates through its dump, a raw dict validates
-    directly); the first value the type validates provides the key. No
-    value validates → :class:`WorkflowBuildError` naming *what* (the
+    directly); the first value the type validates provides the key. A
+    persisted raw dict accepts both declared field names and aliases so
+    inherited run input round-trips after ``encode_data_arg``. No value
+    validates -> :class:`WorkflowBuildError` naming *what* (the
     step/child) — the fork's loud death, the row never lands
     half-stamped."""
     from pydantic import ValidationError
@@ -201,7 +210,9 @@ def _keyed_key_fn_arg(
         try:
             if isinstance(payload, BaseModel):
                 return ref.payload_type.model_validate(payload.model_dump(by_alias=True))
-            return ref.payload_type.model_validate(payload)  # type: ignore[invalid-argument-type]  # Why: the raw-dict/raw-JSON arm — model_validate rejects non-dict shapes itself, the same boundary the registry's conversion runs.
+            return ref.payload_type.model_validate(  # type: ignore[invalid-argument-type]  # Why: the raw-dict/raw-JSON arm; model_validate rejects non-dict shapes itself, the same boundary the registry's conversion runs.
+                payload, by_name=True, by_alias=True
+            )
         except ValidationError as exc:
             last = exc
     received = ", ".join(type(p).__name__ for p in payloads) or "no values"
@@ -829,6 +840,11 @@ class NodeDecl:
     # wiring face refuses a TTL without the opt-in and a non-positive TTL.
     cache: bool = False
     cache_ttl: float | None = None
+    #: The compile-time result type resolved from the declaration's return
+    #: annotation (a step's body, a loop's ``Done`` payload, or a join's
+    #: element list). Fork override validation reads it to validate a
+    #: replacement value before any write transaction opens.
+    result_type: object = None
 
     @property
     def waits_on(self) -> tuple[str, ...]:
@@ -1054,8 +1070,18 @@ def declared_exit_return(body: object) -> bool:
 
     returned = body_hints(cast("Callable[..., object]", body)).get("return")
     stack: list[object] = [returned]
+    visited: set[tuple[object, ...]] = set()
     while stack:
-        ann = stack.pop()
+        raw = stack.pop()
+        # The visited guard sits on the RAW node: a recursive alias's
+        # members re-reach the alias itself, and unwrapping it again
+        # would re-push the same members forever.
+        key = alias_visit_key(raw)
+        if key is not None:
+            if key in visited:
+                continue
+            visited.add(key)
+        ann = unwrap_type_alias(raw)
         if ann is None:
             continue
         if ann is Exit or get_origin(ann) is Exit:
@@ -1064,6 +1090,334 @@ def declared_exit_return(body: object) -> bool:
         if origin is Union or origin is UnionType or origin is list:
             stack.extend(get_args(ann))
     return False
+
+
+def union_types(types: Sequence[object]) -> object:
+    """Combine resolved annotation members into one annotation, deduplicated."""
+    unique: list[object] = []
+    for item in types:
+        if item not in unique:
+            unique.append(item)
+    if not unique:
+        return object
+    combined: Any = unique[0]
+    for member in unique[1:]:
+        try:
+            combined = combined | member
+        except TypeError:
+            return object
+    return cast("object", combined)
+
+
+#: Bound on any one alias walk. Ancestor keys terminate every cycle a
+#: key can see; the cap terminates walks whose shape no key names (a
+#: pathological alias nest), degrading to ``object`` instead of a
+#: compile-time crash.
+_ALIAS_WALK_DEPTH_CAP: Final[int] = 96
+
+
+def alias_visit_key(annotation: object) -> tuple[object, ...] | None:
+    """A stable identity key for one alias-shaped annotation node, else ``None``.
+
+    A bare alias keys on the alias object. A parameterized alias keys on
+    the underlying :class:`TypeAliasType` plus its arguments, so two fresh
+    ``Alias[int]`` instances (each subscript mints one) are the same node
+    while ``Alias[int]`` and ``Alias[str]`` stay distinct, which is the identity a
+    recursive walk needs to cut polymorphic cycles such as
+    ``type Rec[T] = T | list[Rec[T]]``.
+    """
+    from typing import TypeAliasType, get_args, get_origin
+
+    if isinstance(annotation, TypeAliasType):
+        return ("alias", id(annotation))
+    origin = get_origin(annotation)
+    if isinstance(origin, TypeAliasType):
+        args = get_args(annotation)
+        key: tuple[object, ...] = ("alias", id(origin), args)
+        try:
+            hash(key)
+        except TypeError:
+            # Unhashable arguments (such as unhashable Annotated metadata):
+            # degrade to the origin identity, which still cuts recursive cycles.
+            return ("alias", id(origin))
+        return key
+    return None
+
+
+def _resolve_alias_value(
+    alias: Any,
+    *,
+    globalns: Mapping[str, object] | None = None,
+    localns: Mapping[str, object] | None = None,
+) -> object:
+    """Evaluate a PEP 695 alias's value and resolve any quoted forward refs."""
+    import sys
+    import typing
+
+    value = alias.__value__
+    module_name = getattr(alias, "__module__", None)
+    module = sys.modules.get(module_name) if isinstance(module_name, str) else None
+    merged_globals: dict[str, object] = {}
+    if globalns:
+        merged_globals.update(globalns)
+    if module is not None:
+        merged_globals.update(vars(module))
+
+    class _AliasValueHolder:
+        pass
+
+    _AliasValueHolder.__annotations__ = {"value": value}
+    resolved = typing.get_type_hints(
+        _AliasValueHolder,
+        globalns=merged_globals or None,
+        localns=dict(localns) if localns else None,
+        include_extras=True,
+    )
+    return cast("object", resolved["value"])
+
+
+def _specialize_type_alias(value: object, mapping: Mapping[object, object]) -> object:
+    """Substitute one alias value's own type parameters through *mapping*.
+
+    Parameter substitution goes by parameter identity, never by position:
+    ``Identity[T] = T`` resolves to the argument itself, ``Const[T] = int``
+    ignores the parameter, and ``Reorder[A, B] = dict[B, A]`` substitutes
+    each parameter where it actually appears so a reordered value cannot
+    silently swap arguments.
+    """
+    from typing import TypeVar
+
+    if isinstance(value, TypeVar):
+        return mapping.get(value, value)
+    value_params = getattr(value, "__parameters__", ())
+    if not value_params:
+        return value
+    substituted = tuple(mapping.get(param, param) for param in value_params)
+    try:
+        # Generic aliases expose no common subscript protocol across
+        # typing/builtins forms; the cast is this walk's contained dynamic
+        # boundary; its result leaves as the annotated object.
+        return cast("Any", value)[substituted]
+    except TypeError:
+        # The value declares parameters but rejects the substituted set
+        # (an unparameterizable carrier); keep it unspecialized rather
+        # than failing the compile.
+        return value
+
+
+def _walk_type_aliases(
+    annotation: object,
+    *,
+    unwrap_annotated: bool,
+    seen: frozenset[tuple[object, ...]] = frozenset(),
+    depth: int = 0,
+    globalns: Mapping[str, object] | None = None,
+    localns: Mapping[str, object] | None = None,
+) -> tuple[object, frozenset[tuple[object, ...]]]:
+    """The shared PEP 695 alias walk both unwrappers delegate to.
+
+    A parameterized alias specializes its value's own type parameters
+    (``Alias[int]`` becomes the value with ``T := int``). Ancestor keys
+    bound the walk (passed by the recursive type inspectors so a
+    recursive alias cannot loop), and the depth cap bounds any walk a key
+    cannot see. Returns ``(resolved, updated_ancestors)``; an alias whose
+    value or nested quoted forward reference cannot evaluate (such as a
+    ``TYPE_CHECKING``-only name) degrades to ``object``.
+    """
+    from typing import Annotated, TypeAliasType, get_args, get_origin
+
+    current = annotation
+    while True:
+        if depth >= _ALIAS_WALK_DEPTH_CAP:
+            return object, seen
+        depth += 1
+        key = alias_visit_key(current)
+        if key is not None:
+            if key in seen:
+                return current, seen
+            seen = seen | {key}
+        if isinstance(current, TypeAliasType):
+            try:
+                current = _resolve_alias_value(current, globalns=globalns, localns=localns)
+            except Exception:
+                return object, seen
+            continue
+        origin = get_origin(current)
+        if isinstance(origin, TypeAliasType):
+            args = get_args(current)
+            params = getattr(origin, "__type_params__", ())
+            try:
+                value = _resolve_alias_value(origin, globalns=globalns, localns=localns)
+            except Exception:
+                return object, seen
+            if args and len(args) == len(params):
+                current = _specialize_type_alias(value, dict(zip(params, args, strict=True)))
+            else:
+                current = value
+            continue
+        if unwrap_annotated and origin is Annotated:
+            args = get_args(current)
+            if not args:
+                return current, seen
+            current = args[0]
+            continue
+        return current, seen
+
+
+def unwrap_type_alias(
+    annotation: object,
+    *,
+    globalns: Mapping[str, object] | None = None,
+    localns: Mapping[str, object] | None = None,
+) -> object:
+    """Resolve PEP 695 ``TypeAliasType`` wrappers to the underlying annotation.
+
+    ``typing.get_origin`` and ``typing.get_args`` cannot see through a PEP
+    695 alias, so every recursive type inspection resolves aliases first,
+    and an ``Annotated`` shell unwraps to the wrapped annotation so origin
+    checks see the structural type. This is the INSPECTION primitive, the
+    metadata-free view. The annotation handed to a ``TypeAdapter`` must come
+    from :func:`resolve_type_alias` instead, or the declaration's validation
+    metadata is lost.
+    """
+    return _walk_type_aliases(
+        annotation, unwrap_annotated=True, globalns=globalns, localns=localns
+    )[0]
+
+
+def resolve_type_alias(
+    annotation: object,
+    *,
+    globalns: Mapping[str, object] | None = None,
+    localns: Mapping[str, object] | None = None,
+) -> object:
+    """Resolve PEP 695 ``TypeAliasType`` wrappers, keeping ``Annotated`` shells.
+
+    The VALIDATION-FACING counterpart to :func:`unwrap_type_alias`: Pydantic
+    reads Field constraints and union discriminators from ``Annotated``
+    metadata, so a declared result type must reach the ``TypeAdapter`` with
+    its metadata intact. The walk stops at an ``Annotated`` shell; the
+    consumer resolves the wrapped type through its own recursion.
+    """
+    return _walk_type_aliases(
+        annotation, unwrap_annotated=False, globalns=globalns, localns=localns
+    )[0]
+
+
+def _unwrap_exit_annotation(
+    annotation: object,
+    seen: frozenset[tuple[object, ...]] = frozenset(),
+    *,
+    globalns: Mapping[str, object] | None = None,
+    localns: Mapping[str, object] | None = None,
+) -> object:
+    """The data result type behind a declared return annotation.
+
+    An ``Exit[T]`` body's persisted result is the payload ``T``, so an
+    override of that step validates against ``T``. Unions of data and
+    ``Exit[data]`` collapse to the data union. ``Annotated`` validation
+    metadata (Field constraints, discriminators) survives every shell this
+    walk unwraps, so the type handed to override validation enforces what
+    the declaration declared. A recursive alias reference is kept as the
+    reference itself (Pydantic validates recursive aliases), never looped.
+    """
+    from types import UnionType
+    from typing import Annotated, Union
+
+    key = alias_visit_key(annotation)
+    if key is not None:
+        if key in seen:
+            return annotation
+        seen = seen | {key}
+    resolved = resolve_type_alias(annotation, globalns=globalns, localns=localns)
+    origin = get_origin(resolved)
+    if resolved is Exit or origin is Exit:
+        args = get_args(resolved)
+        return args[0] if args else object
+    if origin is Annotated:
+        args = get_args(resolved)
+        if not args:
+            return resolved
+        return Annotated[
+            _unwrap_exit_annotation(args[0], seen, globalns=globalns, localns=localns),
+            *args[1:],
+        ]
+    if origin is Union or origin is UnionType:
+        return union_types(
+            [
+                _unwrap_exit_annotation(member, seen, globalns=globalns, localns=localns)
+                for member in get_args(resolved)
+            ]
+        )
+    if origin is list:
+        args = get_args(resolved)
+        if args:
+            return list[_unwrap_exit_annotation(args[0], seen, globalns=globalns, localns=localns)]
+    return resolved
+
+
+def result_type_from_body(body: object) -> object:
+    """Resolve one body's compile-time result type (``object`` when unknown)."""
+    if body is None:
+        return object
+    try:
+        inner = inner_fn(body)
+        typed_inner = cast("Callable[..., object]", inner)
+        # The lossless projection: Annotated validation metadata (Field
+        # constraints, discriminators) must survive to the TypeAdapter that
+        # validates fork overrides against this type.
+        hints = body_hints(typed_inner, include_extras=True)
+        if "return" not in hints:
+            return object
+        globalns, localns = body_hint_namespaces(typed_inner)
+        return _unwrap_exit_annotation(hints["return"], globalns=globalns, localns=localns)
+    except Exception:
+        # An unexpected alias-resolution failure degrades to the documented
+        # unknown type; compilation never crashes on an annotation.
+        return object
+
+
+def _list_result_type(element: object) -> object:
+    return list[element]
+
+
+def _json_array_element_type(
+    annotation: object,
+    seen: frozenset[tuple[object, ...]] = frozenset(),
+) -> tuple[object, bool] | None:
+    """Element type and certainty for an annotation that may persist as an array.
+
+    A recursive alias reference contributes no array member: the union walk
+    stays terminating and the certainty flag degrades rather than looping.
+    """
+    from types import UnionType
+    from typing import Union
+
+    key = alias_visit_key(annotation)
+    if key is not None:
+        if key in seen:
+            return None
+        seen = seen | {key}
+    annotation = unwrap_type_alias(annotation)
+    origin = get_origin(annotation)
+    if origin is Union or origin is UnionType:
+        members = get_args(annotation)
+        array_members = [_json_array_element_type(member, seen) for member in members]
+        present = [item for item in array_members if item is not None]
+        if not present:
+            return None
+        element = union_types([item[0] for item in present])
+        definite = len(present) == len(members) and all(item[1] for item in present)
+        return element, definite
+    container = origin or annotation
+    # A Sequence or MutableSequence may be an array-backed list/tuple or a
+    # scalar such as bytes or str; list and tuple are definite arrays.
+    if container not in (list, tuple, Sequence, MutableSequence):
+        return None
+    args = get_args(annotation)
+    if container is tuple and len(args) > 1 and args[-1] is not Ellipsis:
+        return union_types(args), True
+    return (args[0] if args else object), container in (list, tuple)
 
 
 def step[R](
@@ -1415,6 +1769,7 @@ def step[R](
             cache=cache,
             cache_ttl=duration_seconds(cache_ttl),
             kind="gather" if len(keys) > 1 else "step",
+            result_type=result_type_from_body(body),
         )
     )
     return cast(
@@ -1585,6 +1940,7 @@ def map_source[S, R](
             parents=(source.key,),
             on_failure=on_failure,
             kind="map_join",
+            result_type=_list_result_type(result_type_from_body(body)),
         )
     )
     item_type = getattr(body, "__annotations__", {}).get("return", object)
@@ -1961,6 +2317,9 @@ def _attach_route[S](
             parents=(source.key,),
             on_failure=on_failure,
             kind="map_join",
+            result_type=_list_result_type(
+                union_types([result_type_from_body(arm.body) for arm in normalized.values()])
+            ),
         )
     )
     return cast(
@@ -2082,6 +2441,25 @@ def gather[R](
     for p in promises:
         if p.graph is not recorder:
             graph.record_smuggle(node_key, p.key)
+    element_types: list[object] = []
+    for promise in promises:
+        parent_node = promise.graph.nodes.get(promise.key)
+        if parent_node is not None and parent_node.result_type is not None:
+            element_types.append(parent_node.result_type)
+        else:
+            element_types.append(getattr(promise, "data_type", object))
+    result_type = _list_result_type(union_types(element_types))
+    array_element_types = [_json_array_element_type(item) for item in element_types]
+    if array_element_types and all(item is not None for item in array_element_types):
+        arrays = cast("list[tuple[object, bool]]", array_element_types)
+        # JSONB persists tuples as arrays too. When every parent produces an
+        # array the gather flattens one level. Optional arrays permit both the
+        # flattened shape and the ordinary parent list.
+        flat_result_type = _list_result_type(union_types([item[0] for item in arrays]))
+        if all(item[1] for item in arrays):
+            result_type = flat_result_type
+        else:
+            result_type = union_types([result_type, flat_result_type])
     graph.add(
         NodeDecl(
             key=node_key,
@@ -2091,6 +2469,7 @@ def gather[R](
             parents=tuple(p.key for p in promises),
             on_failure=on_failure,
             kind="gather",
+            result_type=result_type,
         )
     )
     return cast(
@@ -2184,6 +2563,7 @@ def chain_source(
             kind="chain_source",
             chain=chain,
             execution_policy=resolved,
+            result_type=result_type_from_body(source_body),
         )
     )
     return Promise(node_key, None, graph)
@@ -2271,6 +2651,7 @@ def chain_barrier(
         barrier_start = source_node.chain.start
     from taskq.workflows._barrier import chain_barrier_body
 
+    barrier_body = chain_barrier_body(source.key, barrier_start, barrier_steps)
     graph.add(
         NodeDecl(
             key=node_key,
@@ -2285,9 +2666,10 @@ def chain_barrier(
             # declaration (a smuggled source, whose graph E7 refuses) reaches
             # the body with no chain, and the body fails loudly rather than
             # reporting an empty account.
-            body=chain_barrier_body(source.key, barrier_start, barrier_steps),
+            body=barrier_body,
             kind="chain_barrier",
             barrier_source=source.key,
+            result_type=result_type_from_body(barrier_body),
         )
     )
     return Promise(node_key, ChainBarrierSummary, graph)

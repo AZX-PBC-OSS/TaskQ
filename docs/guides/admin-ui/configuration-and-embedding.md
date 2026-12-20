@@ -6,7 +6,7 @@ under a path or sub-application, content security, and programmatic settings.
 
 For the quick start, the views, and authentication, see
 [Admin UI](../admin-ui.md). For run review, decisions, actor lineage, and the
-standalone read-only JSON API, see
+standalone JSON API, see
 [Run review, decisions, and actor lineage](../run-review-and-lineage.md).
 
 ## Enabling write actions
@@ -24,6 +24,11 @@ switch:
 The checks run before CSRF, so a deployment that never opted in answers `403`
 naming the setting rather than a token error. Buttons are not rendered when the
 deployment cannot serve them.
+
+The workflow run page's manual JSON override and Fork action requires both
+`TASKQ_ADMIN_ACTIONS_ENABLED` and a mounted `workflow_app`. With actions
+disabled the route answers `403`; with actions enabled but no `workflow_app` it
+answers `501`, and the node panel hides the control in either case.
 
 The standalone `taskq ui serve` command builds one `PostgresBackend` over its
 admin pool when actions are enabled, so all backend-mediated routes work there.
@@ -190,7 +195,7 @@ The parameters that matter most:
 | `session_verifier` | `None` | async re-check for long-lived SSE streams |
 | `stream_pool` | `None` | dedicated pool for `LISTEN` connections |
 | `enable_workflows` | settings value | workflow surface switch |
-| `workflow_app` | `None` | mounted `WorkflowApp` for typed resolve and deliver actions |
+| `workflow_app` | `None` | mounted `WorkflowApp` for typed resolve and deliver actions, the audited step-override fork action, and workflow `redact=` hooks |
 | `settings` | `None` | loaded `TaskQSettings` or a field mapping |
 | `include_in_schema` | `False` | whether admin routes appear in `/openapi.json` |
 | `redirect_bare_prefix` | `False` | redirect `{base_path}` to `{base_path}/` for SPA catch-alls |
@@ -205,11 +210,13 @@ produce duplicate `operationId` values.
 ### Run review JSON router beside the Admin UI
 
 The Admin UI's workflow and job pages consume `RunReviewer` and `JobInspector`.
-An embedding application that also wants the read-only JSON API can mount
+An embedding application that also wants the JSON API can mount
 `taskq.web.runs.create_router` beside the Admin UI. The runs router has its own
 fail-closed auth gate (`TASKQ_RUNS_REQUIRE_AUTH`), per-resource authorization
 hooks, and always-redacted responses, and every response carries
-`Cache-Control: no-store`.
+`Cache-Control: no-store`. Fork creation is disabled by default and requires
+both `allow_forks=True` and `workflow_app`; fork lineage and run diff reads use
+the same authentication and authorization hooks as the other run routes.
 
 ```python no-exec - needs a host pool, auth dependency, and authorization hooks
 from fastapi import FastAPI

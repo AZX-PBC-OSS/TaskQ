@@ -812,6 +812,190 @@ Boundaries:
   rows are not held, so if retention archives them first the event's node-key
   fields can be `None`.
 
+## Forking a run (`fork_run`)
+
+`FlowRunner.fork_run(source_run_id, *, overrides=None, from_steps=(), input=UNSET,
+key=None, run_key=None, priority=None, max_active_runs=None,
+bypass_cache=True, principal=None, reason=None, write_timeout=None)` and
+`RunReviewer.fork_run(...)` create one immutable, lineage-linked forked run in
+a single PostgreSQL transaction and return `ForkRunResult`:
+
+- `claim`: the `RunClaim` for the new or idempotently adopted run.
+- `source_run_id`: the source run the fork derives from.
+- `seeded_steps`: every seeded node (copied and overridden).
+- `overridden_steps`: the overridden node keys.
+- `pending_steps`: the fresh downstream node keys ready for workers.
+
+`FlowRunner.fork_run` uses the runner's compiled workflow;
+`RunReviewer.fork_run` resolves the source root's declared workflow through
+its `workflow_app` and raises `ForkWorkflowMismatchError` when it cannot.
+Forking requires a terminal source (`succeeded`, `failed`, or `cancelled`;
+the engine deliberately accepts failed runs so a failed run is recoverable
+by overriding the failed step with a corrected value or re-running from it)
+and at least one of `overrides`, `from_steps`, or an explicit `input` (with `UNSET`
+as the omission sentinel). `key` and `run_key` are aliases; a disagreement
+raises `ValueError`. Reusing a run key with the same canonical request hash
+adopts the existing fork; a different request raises
+`ForkRequestConflictError`.
+
+Override targets come from `StepTarget`/`StepTargetLike`, and values may be
+given as a mapping or a sequence of `StepOverride(target, value)`. Override
+values are validated against the compile-time `NodeDecl.result_type` before any
+write transaction opens, including `Done` payload types inferred for whole-node
+`loop` overrides; `Exit(...)` sentinels are refused. `input=` replacement
+re-runs parentless and `ctx.input`-reading nodes with the new input.
+`bypass_cache=True` stamps fresh downstream rows with
+`metadata.wf_bypass_cache = true` so they skip warm `wf_step_cache` entries;
+`bypass_cache=False` allows cache hits.
+
+The source root is locked `FOR SHARE`, its status and pre-validated fingerprint
+are re-checked inside the write transaction, and no source row is mutated.
+Overridden and copied prefix nodes are seeded as `succeeded` rows with
+`attempt = 0`, zero `wf_step_ledger`/`job_attempts`/`wf_join_fire` rows,
+`metadata.wf_fork_seed.mode` of `"overridden"` or `"copied"`, recomputed
+`wf_result_hash`, and recomputed `result_expires_at`; they never copy
+`wf_cache_hit`. The new root carries `metadata.wf_fork` with the source id,
+override/from lists, `input_replaced`, and `request_hash`. A supplied principal
+writes one `admin_audit` row (`workflow.fork`), and a best-effort post-commit
+`run.forked` decision event lands on the new run.
+
+Public types and errors exported from `taskq.workflows` (and never from the
+top-level `taskq` package): `StepTargetLike`, `StepOverride`, `ForkRunResult`,
+`WorkflowForkError`, `ForkSourceNotFoundError`, `ForkSourceNotTerminalError`,
+`ForkWorkflowMismatchError`, `ForkOverrideValidationError`,
+`ForkSourceStateError`, `UnsupportedForkTargetError`, `ForkPlanTooLargeError`,
+`ForkRequestConflictError`, and `ForkTimeoutError`.
+
+Topology scope: static DAGs, `gather` joins, parallel static joins, `skip=`
+predicates, whole-node `loop` overrides, `map_source` and typed `route()`
+source overrides (including empty-list born-zero joins and arm-typed
+children), direct `<source>.join` overrides, `Exit` recovery, and `input=`
+replacement are supported. Override values are validated against the step's
+declared result type: PEP 695 type aliases resolve to their underlying
+type while `Annotated` validation metadata (Field constraints, union
+discriminators) survives the resolution, so a constrained or discriminated
+declaration refuses values its own type rejects. Route override elements are
+validated against the declared arms, and fan-in and map-index ceilings are
+checked before the write transaction. Overriding a fan-out source together
+with its own derived join is
+refused with `ForkOverrideValidationError`, as is a nested derived join whose
+live intermediate join is itself a fan-out source. Per-item
+`map_index`/`iteration` targets, derived `<source>.item`/`<source>.item:<tag>`
+keys, streaming `Chain`/`chain_source`/`chain_barrier` targets or closures,
+`<source>.join` targets in `from_steps`, and truncated copied `<source>.join`
+results fail closed with `UnsupportedForkTargetError`. A non-truncated copied
+map join supplies `read_map_aggregate` from its seeded full result when no
+item rows were materialized. Forking is best-effort replay and does not
+sandbox clocks, network calls, or external side effects. The task-oriented
+walkthrough, row invariants, and operational guidance live in the
+[Run review, decisions, and actor lineage guide](../guides/run-review-and-lineage.md)
+and [Running workflows in production](../guides/workflows/operations.md).
+
+## Fork lineage and run diff (`list_forks`, `diff_runs`, `diff_step`)
+
+`RunReviewer` exposes fork lineage and run comparison without schema
+migrations. `RunSummary` and `RunReview` project
+`forked_from_run_id: JobId | None` from the root row's already-fetched
+`metadata.wf_fork`, and `list_runs(..., forked_from_run_id=...)` combines that
+filter with `workflow` as one metadata containment filter served by
+`jobs_metadata_gin_idx`.
+
+- `RunReviewer.list_forks(run_id, *, cursor=None, limit=50) -> Page[ForkLink]`
+  returns child forks ordered newest first with a `(created_at, id)` keyset
+  cursor. `ForkLink` carries `run_id`, `forked_from_run_id`, `workflow`,
+  `status`, `created_at`, `finished_at`, `overridden_steps`, `from_steps`,
+  `input_replaced`, and `reason` (redacted at the library boundary, like
+  every sibling presentation DTO), with no payload or result reads.
+- `RunReviewer.cursor_for_fork(link)` returns the opaque `(created_at, id)`
+  cursor that anchors the next fork page on one `ForkLink`.
+- `RunReviewer.diff_runs(run_a, run_b, *, value_targets=(),
+  max_value_bytes=8 * 1024 * 1024, max_steps=2000) -> RunDiff` compares two
+  runs by metadata without detoasting or transferring `payload` or `result` values. `RunDiff` carries
+  `run_a`, `run_b`, `steps`, `total_steps`, and `truncated`; compared steps
+  are capped at `max_steps` while `total_steps` reports the exact compared-step
+  total and `truncated` is true when `steps` holds only the first `max_steps`
+  of them. Each `StepDiff` carries `step_key`, `map_index`, optional
+  `a_job_id`/`b_job_id` and `a_status`/`b_status`, plus a
+  `structural_status` (`"added"`, `"removed"`,
+  `"unchanged_seeded"`, `"overridden"`, `"status_changed"`, `"error_changed"`,
+  `"route_changed"`, `"code_changed"`, `"metadata_changed"`, or
+  `"unchanged"`) and a `value_status` (`"seeded_identical"`, `"equal"`,
+  `"different"`, `"unknown"`, `"unavailable"`, or `"too_large"`).
+  Classification is symmetric across `(a, b)` and `(b, a)`, paired status,
+  error, route, code, and structural-metadata differences are never masked by
+  fork provenance, and `"unchanged_seeded"` requires linked copy provenance
+  (a direct copy, a sibling copy of the same source row, or a fork-of-a-fork
+  copying an overridden source). Error text is compared as an md5 receipt, so
+  raw error messages never cross the wire. `value_status` uses
+  `wf_result_hash` only when both rows carry the same
+  algorithm version. Direct or shared copied-value provenance can establish
+  `"seeded_identical"` even for a legacy source, but differing comparable
+  hashes still report `"different"` when a source was replayed after forking;
+  other legacy pre-hash rows
+  remain `"unknown"` (a legacy row with no stored `result_size_bytes` still
+  holds a comparable result, while `"unavailable"` marks a side with no
+  persisted result at all), and matching `result_size_bytes` alone never
+  establishes equality. Supplying up to 16 `value_targets` resolves
+  `"unknown"` targets through one batched in-PostgreSQL `a.result = b.result`
+  comparison within `max_value_bytes`; legacy rows without a stored size get
+  their exact size computed inside PostgreSQL before the budget is charged,
+  overflow targets report `"too_large"`, and result bytes never cross the
+  wire.
+- `RunReviewer.diff_step(run_a, run_b, target, *, budget=WalkBudget(),
+  max_diff_ops=256, max_total_bytes=2 * 1024 * 1024) -> StepDiffView` loads
+  both step views exclusively through
+  `get_step_io_view` (built-in redaction, the workflow's `redact=` hook, and
+  walk budgeting) and emits a deterministic list of `StepDiffOp` path
+  operations (`path`, `kind`, `a_value`, `b_value`) capped at `max_diff_ops`,
+  with `StepDiffView.truncated` set when the operation limit stopped the
+  structural diff, the value walk budget cut one or more inspected values
+  (input, result, capture, or any hydrated upstream), or an upstream parent
+  was omitted by the byte budget or the parent-count limit
+  (`omitted_reason="budget_exceeded"` / `"parent_limit"`), so identical
+  bounded prefixes are never reported as full equality. Parents omitted
+  because they never succeeded or their result expired carry no comparable
+  value and do not mark the diff truncated. `max_total_bytes` bounds
+  aggregate upstream hydration per side; parents over the bound appear with
+  `omitted_reason="budget_exceeded"` and remain represented in the path
+  diff, which also compares `has_result` so a persisted JSON `null` and an
+  absent result are never equated. The view carries `run_a`, `run_b`,
+  `target`, both redacted views `a` and `b`, `ops`, and `truncated`.
+
+Both fork phases are bounded: `execute_fork` (and both `fork_run` faces)
+accept positive finite `write_timeout` seconds (default `FORK_WRITE_TIMEOUT_SECONDS`,
+30 s). The pre-write read pass runs in one `READ ONLY` transaction and the
+write transaction holds `FOR SHARE` on the source root, each with a
+transaction-local `statement_timeout` clamped below the deadline
+(`FORK_STATEMENT_TIMEOUT_MS`, 15 s) and a `lock_timeout` derived inside both
+the statement ceiling and TaskQ's shipped UI/CLI pool bound. At those
+defaults, 4 s lock wait < 5 s pool bound < 15 s statement
+ceiling < 30 s deadline. A custom pool with a tighter `command_timeout`
+can pre-empt the lock wait and report `statement_timeout` instead. Exceeding
+any bound raises `ForkTimeoutError`, a
+plain `WorkflowForkError` subclass carrying `source_run_id`, `reason`
+(`"statement_timeout"`, `"lock_timeout"`, or `"deadline"`), `phase`
+(`"preflight"` refused before any write; `"write"` rolled the transaction
+back), and `timeout_s`, deliberately not a `TimeoutError`/`OSError` subclass
+so the web surfaces answer it as a typed, retryable refusal (HTTP 504 with
+`Retry-After: 2`) rather than a generic database outage. The effective
+per-statement ceiling a statement actually faces is
+`min(FORK_STATEMENT_TIMEOUT_MS, write_timeout, the pool's command_timeout)`;
+a tighter pool `command_timeout` firing first reports
+`reason="statement_timeout"` with the measured wait. The
+`workflow-fork-timeout` warning, the `taskq.workflow.fork.timeouts` counter,
+and the `taskq.workflow.fork.duration_seconds` histogram (recorded from one
+`finally` around the whole lifecycle, covering pre-write reads, adoptions,
+validation refusals, and the write, under `outcome`) make the failure and
+replay paths visible.
+
+The public lineage and diff types exported from `taskq.workflows` (and never
+from the top-level `taskq` package) are `ForkLink`, `RunDiff`, `StepDiff`,
+`StepDiffOp`, `StepDiffOpKind`, `StepDiffView`, `StructuralStatus`,
+`ValueStatus`, and the `has_truncated_value` predicate. See [Run review, decisions, and actor lineage](../guides/run-review-and-lineage.md)
+for the rendered views and the HTTP and Admin UI consumers, and
+[Observability](../guides/observability.md) for the `run.forked` decision
+event and classified `runs-*` log events.
+
 ## The runner (create, drive, result)
 
 `FlowRunner(compiled, pool, schema)` is the API's reference worker and the

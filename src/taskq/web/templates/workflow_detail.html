@@ -13,10 +13,55 @@
 {% elif run %}
 {% set trace_events = trace_events | default([]) %}
 {% set trace_truncated = trace_truncated | default(false) %}
+{% set child_forks = child_forks | default([]) %}
+{% set child_forks_truncated = child_forks_truncated | default(false) %}
 {% if refusal_banner %}
 {# the refused-op banner (the defined state the redirect lands on — never a
    400 wall). #}
 <div class="bg-red-50 dark:bg-red-900/20 border border-red-200 dark:border-red-800 rounded-lg p-3 text-sm text-red-700 dark:text-red-300 mb-4" role="alert" data-wf="refusal-banner">{{ refusal_banner }}</div>
+{% endif %}
+
+{% if run.fork_provenance %}
+<div class="bg-sky-50 dark:bg-sky-900/20 border border-sky-200 dark:border-sky-800 rounded-lg p-3 text-sm text-sky-800 dark:text-sky-200 mb-4" role="status" data-wf="fork-provenance">
+    <div class="flex flex-wrap items-center gap-2">
+        <span class="font-medium">Forked from {{ run.fork_provenance.source_run_id }}</span>
+        <a href="{{ base_path }}/workflows/{{ run.fork_provenance.source_run_id }}" class="text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500" data-wf="fork-source-link">Open source run</a>
+        <a href="{{ base_path }}/workflows/{{ run.fork_provenance.source_run_id }}/diff/{{ run.run_id }}" class="text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500" data-wf="fork-source-diff-link">Compare changes</a>
+    </div>
+    {% if run.fork_provenance.reason %}
+    <div class="mt-1 text-xs">reason: {{ run.fork_provenance.reason }}</div>
+    {% endif %}
+    {% if run.fork_provenance.overridden_steps or run.fork_provenance.from_steps or run.fork_provenance.input_replaced %}
+    <div class="mt-1 text-xs">
+        {% if run.fork_provenance.overridden_steps %}overridden steps: <span class="font-mono">{{ run.fork_provenance.overridden_steps | join(', ') }}</span>{% endif %}
+        {% if run.fork_provenance.from_steps %}{% if run.fork_provenance.overridden_steps %} · {% endif %}from steps: <span class="font-mono">{{ run.fork_provenance.from_steps | join(', ') }}</span>{% endif %}
+        {% if run.fork_provenance.input_replaced %}{% if run.fork_provenance.overridden_steps or run.fork_provenance.from_steps %} · {% endif %}input replaced{% endif %}
+    </div>
+    {% endif %}
+</div>
+{% endif %}
+
+{% if child_forks %}
+<div class="bg-white dark:bg-slate-900 shadow rounded-lg p-4 mb-6" data-wf="child-forks">
+    <h3 class="text-sm font-semibold mb-2">Child forks ({{ child_forks | length }})</h3>
+    <ul class="space-y-1">
+        {% for fork in child_forks %}
+        <li class="text-sm flex flex-wrap items-center gap-2" data-wf-child-fork="{{ fork.run_id }}">
+            <a href="{{ base_path }}/workflows/{{ fork.run_id }}" class="font-mono text-xs text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500" data-wf="child-fork-link">{{ fork.run_id }}</a>
+            <span class="inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium bg-slate-100 text-slate-700 dark:bg-slate-800 dark:text-slate-300">{{ fork.status }}</span>
+            <span class="text-xs text-slate-500 dark:text-slate-400">{{ fork.created_at }}</span>
+            {% if fork.reason %}<span class="text-xs text-slate-600 dark:text-slate-300">reason: {{ fork.reason }}</span>{% endif %}
+            {% if fork.overridden_steps %}<span class="text-xs text-slate-600 dark:text-slate-300">overridden: <span class="font-mono">{{ fork.overridden_steps | join(', ') }}</span></span>{% endif %}
+            {% if fork.from_steps %}<span class="text-xs text-slate-600 dark:text-slate-300">from: <span class="font-mono">{{ fork.from_steps | join(', ') }}</span></span>{% endif %}
+            {% if fork.input_replaced %}<span class="text-xs text-slate-600 dark:text-slate-300">input replaced</span>{% endif %}
+            <a href="{{ base_path }}/workflows/{{ run.run_id }}/diff/{{ fork.run_id }}" class="text-xs text-blue-600 dark:text-blue-400 hover:underline rounded focus:outline-none focus-visible:ring-2 focus-visible:ring-blue-500" data-wf="child-fork-diff-link">Compare<span class="sr-only"> run {{ fork.run_id }}</span></a>
+        </li>
+        {% endfor %}
+    </ul>
+    {% if child_forks_truncated %}
+    <p class="mt-2 text-xs text-slate-500 dark:text-slate-400">More child forks exist beyond these first {{ child_forks | length }}.</p>
+    {% endif %}
+</div>
 {% endif %}
 
 <div class="grid grid-cols-1 lg:grid-cols-3 gap-4 mb-6">

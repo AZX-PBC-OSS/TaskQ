@@ -851,6 +851,90 @@ def record_chain_barrier_settled(count: int, *, outcome: str, seat: str) -> None
         )
 
 
+_workflow_fork_duration = _module_histogram(
+    "taskq.workflow.fork.duration_seconds",
+    attr="_workflow_fork_duration",
+    description=(
+        "Duration of the entire fork lifecycle on every exit path: pre-write "
+        "reads, lock-free idempotent adoptions, validation/budget refusals, "
+        "and the write transaction. outcome=created is a fresh fork; "
+        "outcome=replayed is an idempotent adoption; outcome=timeout is a "
+        "preflight refusal or rolled-back write that exceeded a bound; "
+        "outcome=error is any other refusal or failure. A timeout or error "
+        "rate is the fork failure path "
+        "becoming visible, not just the successes."
+    ),
+    unit="s",
+    # Seconds-scaled buckets covering fast adoptions/refusals through the
+    # 15s statement ceiling and 30s default write deadline; without explicit
+    # boundaries the SDK defaults to 0..10000 ms buckets.
+    boundaries=(
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1.0,
+        2.5,
+        5.0,
+        10.0,
+        15.0,
+        30.0,
+    ),
+)
+
+_workflow_fork_timeouts = _module_counter(
+    "taskq.workflow.fork.timeouts",
+    attr="_workflow_fork_timeouts",
+    description=(
+        "Fork phases that exceeded a bound, labeled by reason: "
+        "reason=statement_timeout is the per-statement ceiling "
+        "(server-side GUC or a pool's client command_timeout); "
+        "reason=lock_timeout is the bounded wait for a locked row losing its "
+        "race; reason=deadline is the phase's outer deadline. Covers both "
+        "pre-write validation reads and the write transaction; the "
+        "accompanying warning log carries the phase. All are typed, retryable "
+        "refusals (the HTTP surfaces answer 504), never a generic database "
+        "outage."
+    ),
+    unit="1",
+)
+
+
+def record_workflow_fork_duration(elapsed_s: float, *, outcome: str) -> None:
+    """Record one fork lifecycle exit by outcome.
+
+    Unconditional (not gated by ``_otel_enabled``): the single ``finally``
+    around the whole :func:`~taskq.workflows.fork.execute_fork` lifecycle
+    records on every exit (created, replayed, timeout, and the refusals a
+    rejecting fleet produces) so failure paths stay visible.
+    ``outcome`` is the closed set
+    ``created``/``replayed``/``timeout``/``error``.
+    """
+    try:
+        _workflow_fork_duration.record(elapsed_s, {"outcome": outcome})
+    except Exception:
+        _log.warning(
+            "otel-metric-record-failed", instrument_name="taskq.workflow.fork.duration_seconds"
+        )
+
+
+def record_workflow_fork_timeout(*, reason: str) -> None:
+    """Count one refused or rolled-back fork phase by which bound fired.
+
+    Unconditional: the counter is the failure path's own signal (a metric
+    that only fired on success would be a failure dressed as success).
+    ``reason`` is the closed set
+    ``statement_timeout``/``lock_timeout``/``deadline``.
+    """
+    try:
+        _workflow_fork_timeouts.add(1, {"reason": reason})
+    except Exception:
+        _log.warning("otel-metric-record-failed", instrument_name="taskq.workflow.fork.timeouts")
+
+
 #: Why the ``queue`` label is capped on the job-side instruments
 #: ------------------------------------------------------------
 #: Unlike ``actor`` (bounded by the registered actor set the user ships),

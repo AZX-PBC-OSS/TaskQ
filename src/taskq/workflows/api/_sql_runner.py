@@ -325,7 +325,13 @@ WHERE e.child_id = $1
   -- re-pended parent behind that edge is read (and fails closed on its
   -- NULL result) exactly as the re-pend left it.
   AND NOT (p.status <> 'succeeded' AND e.failure_policy IN ('collect', 'maybe'))
-ORDER BY p.id
+  -- A fork carries each row's source job id so replay preserves the source's
+  -- parent order. Ordinary rows keep their established id order.
+ORDER BY COALESCE(
+    p.metadata->'wf_fork_seed'->>'source_job_id',
+    p.metadata->>'wf_fork_source_job_id',
+    p.id::text
+)::uuid
 """
 
 #: The streaming source's checkpointed cursor read: the key is the

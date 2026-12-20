@@ -122,6 +122,7 @@ async def machinery_transaction(
     conn: ConnLike,
     *,
     operation: str,
+    readonly: bool = False,
 ) -> AsyncGenerator[None, None]:
     """Mark a transaction's control statements, never its enclosed block.
 
@@ -130,9 +131,11 @@ async def machinery_transaction(
     block's original exception is passed into ``__aexit__`` through the
     statement marker: an author ``TimeoutError`` still propagates unchanged,
     while an expiry committing or rolling back the machinery's own transaction
-    is reclaimed.
+    is reclaimed. ``readonly=True`` opens the transaction ``READ ONLY``, the
+    mode a pure read pass uses so its own server-side ceilings and snapshots
+    are transaction-scoped.
     """
-    transaction = conn.transaction()
+    transaction = conn.transaction(readonly=readonly)
     await machinery_statement(transaction.__aenter__(), operation=f"{operation} begin")
     try:
         yield

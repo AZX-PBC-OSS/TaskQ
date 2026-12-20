@@ -619,6 +619,7 @@ def test_snooze_403_writes_nothing(
 # job row it renders beside is a real seeded row.
 
 
+@pytest.mark.integration
 async def test_job_detail_renders_audit_entries(
     clean_pg_conn: asyncpg.Connection,
     module_pg_pool: asyncpg.Pool,
@@ -662,6 +663,7 @@ async def test_job_detail_renders_audit_entries(
     assert "duplicate run" in resp.text
 
 
+@pytest.mark.integration
 async def test_job_detail_without_audit_table_renders_empty_section(
     pg_dsn: str,
     module_pg_pool: asyncpg.Pool,

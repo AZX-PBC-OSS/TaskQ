@@ -277,6 +277,8 @@ In a workgroup, ambient `TASKQ_METRICS_PORT` is ignored on children. Set
 | `taskq_wf_progress_nodes_total` | gauge | workflow node states by declared workflow |
 | `taskq_workflows_chain_barriers_armed` | gauge | chain barriers still waiting on work |
 | `taskq_workflows_oldest_armed_barrier_age_seconds` | gauge | age of the oldest waiting barrier |
+| `taskq_workflow_fork_duration_seconds` | histogram | fork lifecycle duration from one `finally` covering pre-write reads, lock-free idempotent adoptions, validation/budget refusals, and the write transaction (`taskq.workflow.fork.duration_seconds`), labeled by `outcome`: `created`, `replayed`, `timeout`, or `error`, so failure and replay paths are visible, not only fresh creations |
+| `taskq_workflow_fork_timeouts_total` | counter | fork phases that exceeded a bound (`taskq.workflow.fork.timeouts`), labeled by `reason`: `statement_timeout` (per-statement ceiling, server- or client-side), `lock_timeout` (bounded row-lock wait lost its race), or `deadline` (the phase's outer deadline) |
 | `taskq_progress_publish_failures_total` | counter | failed Redis publishes by channel |
 | `taskq_progress_flush_failures_total` | counter | failed progress flushes to Postgres (`taskq.progress.flush_failures`), labeled by `stage` and `error_type`: `stage="per_job"` (one job's flush update failed), `stage="batch"` (one bounded row-batch's statement failed inside a flush tick, losing every job in that batch this tick), `stage="pool"` (no Postgres connection could be obtained outside tick expiry: the pool getter failed, or a checkout failed or timed out before the tick deadline), `stage="tick"` (the whole flush tick exceeded its deadline, cancelling the tick and counting every remaining dirty job not already flushed or recorded under another stage; those buffers wait for the next tick), and `stage="workflow_node"` (a workflow node's `ProgressEmitter` flush or close wait/drain failed, losing that node's buffered progress). Every stage uses one strictly summable unit: one lost job flush attempt, so a failed batch statement, pool checkout, or timed-out tick adds one per affected job with no double-counting across stages. Keeping the stages distinct lets alert rules separate pool-wide outages and stalled ticks from single-job, batch, or workflow-node losses. |
 | `taskq_admin_sse_connections` | gauge | admin SSE connections by topic |
@@ -341,6 +343,25 @@ Every line carries the job and worker context when it applies (`job_id`,
 `actor`, `queue`, `worker_id`, `trace_id`). The `state_change` event carries
 `from_state` and `to_state`.
 
+### Decision events
+
+Workflow steps and actors record durable decision rows in `job_events`
+(`kind='decision'`) rather than log lines. Read them through the event feed,
+`RunReviewer.list_decisions`/`get_trace`, or the run and job pages. The engine
+also records best-effort post-commit transition decisions: `route.selected`,
+`route.rejected`, `exit.selected`, `step.skipped`, `loop.completed`,
+`cache.hit`, and `run.forked`.
+
+`run.forked` lands on the new forked run's root row with `outcome='forked'` and
+data naming `source_run_id`, `overridden_steps`, `from_steps`, `seeded_steps`,
+`pending_steps`, and `input_replaced`. The fork is already durable when this
+write runs; a persistence failure logs the classified warning
+`decision-persist-failed`, increments `taskq_decision_persist_failures_total`,
+and leaves the root's `metadata.wf_fork` (and the `admin_audit` row when a
+principal was supplied) as the authoritative record. The full decision-event
+contract is summarized in the
+[Run review, decisions, and actor lineage guide](run-review-and-lineage.md).
+
 ### Events worth alerting on
 
 | Event | Level | Meaning |
@@ -365,14 +386,16 @@ Every line carries the job and worker context when it applies (`job_id`,
 | `workflow-cancel-terminal-failed` | warning | the engine could not finish a cancelled node |
 | `ratelimit-rollback-failure` | error | a limiter handle could not be released |
 | `ratelimit-cancel-inflight-error` | warning | a cancelled acquire ended with a store error |
-| `decision-persist-failed` | warning | best-effort decision persistence failed; bumped alongside `taskq_decision_persist_failures_total` |
+| `decision-persist-failed` | warning | best-effort decision persistence failed, including engine events such as `run.forked`; bumped alongside `taskq_decision_persist_failures_total` |
 | `decision-attempt-limit-exceeded` | warning | an actor or step attempt hit the 64-decision per-attempt cap (logged once per attempt) |
 | `decision-dropped-no-sink` | debug | `record_decision` ran on a context with no decision sink wired (logged once per attempt) |
-| `runs-router-no-auth` | warning | `taskq.web.runs.create_router` was mounted without `auth_dependency` |
-| `runs-authorization-timeout` | warning | a runs-router authorization hook exceeded its 5s request deadline (answered 503) |
-| `runs-authorization-failed` | error | a runs-router authorization hook raised an unexpected exception (answered 500) |
-| `runs-postgres-unavailable` | warning | a runs-router read hit a PostgreSQL outage, statement timeout, closed client, or unavailable pool (answered 503); carries `reason` (`database_outage`, `client_closed`, or `pool_unavailable`) |
-| `runs-request-failed` | error | a runs-router handler hit an unexpected exception (answered 500) |
+| `runs-router-no-auth` | warning | `taskq.web.runs.create_router` was mounted without `auth_dependency`; covers review, fork, diff, and job lineage routes |
+| `runs-authorization-timeout` | warning | a runs-router authorization hook on a run, fork, diff, or job lineage request exceeded its 5s request deadline (answered 503) |
+| `runs-authorization-failed` | error | a runs-router authorization hook on a run, fork, diff, or job lineage request raised an unexpected exception (answered 500) |
+| `runs-postgres-unavailable` | warning | a runs-router request, including diff reads, hit a PostgreSQL outage, statement timeout, closed client, or unavailable pool (answered 503); carries `reason` (`database_outage`, `client_closed`, or `pool_unavailable`). A fork phase that exceeds its own bound never reaches this path; the engine classifies it as the typed, retryable `workflow-fork-timeout` refusal answered 504 |
+| `runs-request-failed` | error | a runs-router handler, including fork creation and diff routes, hit an unexpected exception (answered 500) |
+| `runs-fork-principal-missing` | warning | a configured `auth_dependency` returned no usable principal identity on a fork mutation, so the request was refused 403 rather than hashed into the anonymous run-key namespace; carries `run_id` and `principal_type` |
+| `workflow-fork-timeout` | warning | a fork phase exceeded its statement timeout, lock wait, or outer deadline; carries `source_run_id`, `workflow`, `reason` (`statement_timeout`, `lock_timeout`, or `deadline`), `phase` (`preflight` refused before any write, or `write` rolled back), `timeout_s`, and `statement_timeout_ms`, and is counted on `taskq_workflow_fork_timeouts_total`. Both HTTP surfaces answer a typed, retryable 504, never a generic outage |
 
 A failed `ErrorReporter` logs a warning and increments
 `taskq_error_reporter_failures_total`.
@@ -446,3 +469,7 @@ structured logs remain the baseline signal.
 - [Operations](ops.md): the metrics to watch day to day.
 - [Deployment](deployment.md): scrape and exporter setup in containers.
 - [Insights](insights.md): SQL answers when metrics are not enough.
+- [Run review, decisions, and actor lineage](run-review-and-lineage.md):
+  decision records, fork provenance, and the runs router.
+- [Running workflows in production](workflows/operations.md): fork replay
+  operations, the admin run explorer, and row-level audit queries.

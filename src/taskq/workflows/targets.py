@@ -11,11 +11,11 @@ addressable.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Final
+from typing import Final, cast
 
 from taskq.constants import BIGINT_MAX
 
-__all__ = ["StepTarget"]
+__all__ = ["StepOverride", "StepTarget", "StepTargetLike"]
 
 _FLOW_ROOT_STEP_KEY: Final[str] = "__flow__"
 _MAX_TARGET_INDEX: Final[int] = BIGINT_MAX
@@ -121,3 +121,24 @@ class StepTarget:
             map_index=map_index,
             iteration=None if iteration is None else _validate_index(iteration, what="iteration"),
         )
+
+
+type StepTargetLike = str | tuple[str, int] | StepTarget
+
+
+@dataclass(frozen=True, slots=True)
+class StepOverride:
+    """One overridden step result for :meth:`fork_run`.
+
+    ``target`` names a declared step or derived fan-out join; ``value`` is the
+    replacement result, validated against the node's declared return type before any write.
+    """
+
+    target: StepTarget
+    value: object
+
+    def __post_init__(self) -> None:
+        raw = cast("object", self.target)
+        if isinstance(raw, StepTarget):
+            return
+        object.__setattr__(self, "target", StepTarget.parse(cast("StepTargetLike", raw)))

@@ -21,7 +21,7 @@ import json
 import os
 import tempfile
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, Mapping
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -885,24 +885,34 @@ class _ObservedConn:
 
     async def execute(self, sql: str, *args: object, **kwargs: object) -> Any:
         self._owner._before_statement(self._scope, sql, args)
-        return await self._conn.execute(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+        result = await self._conn.execute(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+        self._owner._after_statement(sql)
+        return result
 
     async def executemany(self, sql: str, args: Any, **kwargs: object) -> Any:
         batch = tuple(args)
         self._owner._before_statement(self._scope, sql, batch)
-        return await self._conn.executemany(sql, batch, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+        result = await self._conn.executemany(sql, batch, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+        self._owner._after_statement(sql)
+        return result
 
     async def fetch(self, sql: str, *args: object, **kwargs: object) -> Any:
         self._owner._before_statement(self._scope, sql, args)
-        return await self._conn.fetch(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+        result = await self._conn.fetch(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+        self._owner._after_statement(sql)
+        return result
 
     async def fetchrow(self, sql: str, *args: object, **kwargs: object) -> Any:
         self._owner._before_statement(self._scope, sql, args)
-        return await self._conn.fetchrow(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+        result = await self._conn.fetchrow(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+        self._owner._after_statement(sql)
+        return result
 
     async def fetchval(self, sql: str, *args: object, **kwargs: object) -> Any:
         self._owner._before_statement(self._scope, sql, args)
-        return await self._conn.fetchval(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+        result = await self._conn.fetchval(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+        self._owner._after_statement(sql)
+        return result
 
     def transaction(self, *args: object, **kwargs: object) -> Any:
         return self._conn.transaction(*args, **kwargs)  # type: ignore[arg-type]  # Why: asyncpg.Connection.transaction kwargs forwarded verbatim.
@@ -926,6 +936,7 @@ class StatementRecordingPool:
         *,
         fault_statement: str | None = None,
         fault: BaseException | None = None,
+        fault_after: bool = False,
     ) -> None:
         self._pool = pool
         self.scoped_statements: list[tuple[int, str]] = []
@@ -938,6 +949,10 @@ class StatementRecordingPool:
         self.fault: BaseException = fault or asyncpg.InterfaceError(
             "the connection dropped mid-pass"
         )
+        #: True when the fault must fire AFTER the real statement runs (the
+        #: statement executes, then the connection drops) instead of
+        #: preventing it.
+        self.fault_after: bool = fault_after
         #: True once the fault has fired (the pass under test saw it).
         self.faulted = False
 
@@ -945,7 +960,22 @@ class StatementRecordingPool:
         self.scoped_statements.append((scope, sql))
         self.statements.append((sql, args))
         self.observed.append(sql)
-        if self.fault_statement is not None and not self.faulted and sql == self.fault_statement:
+        if (
+            self.fault_statement is not None
+            and not self.fault_after
+            and not self.faulted
+            and sql == self.fault_statement
+        ):
+            self.faulted = True
+            raise self.fault
+
+    def _after_statement(self, sql: str) -> None:
+        if (
+            self.fault_statement is not None
+            and self.fault_after
+            and not self.faulted
+            and sql == self.fault_statement
+        ):
             self.faulted = True
             raise self.fault
 
@@ -964,9 +994,12 @@ class StatementFaultPool(StatementRecordingPool):
 
     The fault fires on the FIRST execution of ``fault_statement`` and never
     again, so a caller's transaction observes a connection failure mid-pass and
-    the retry through the same pool sees the real database. ``observed`` names
-    the statements forwarded before the fault, the evidence that the fault
-    landed after the writes the test expects to be rolled back.
+    the retry through the same pool sees the real database. By default the
+    fault raises BEFORE the statement runs; ``fault_after=True`` lets the real
+    statement execute first and drops the connection right after it, the
+    shape that proves an in-transaction write (an audit row) still rolls back
+    with everything else when the commit path dies. ``observed`` names the
+    statements forwarded, the evidence of where the fault landed.
     """
 
     def __init__(
@@ -975,8 +1008,93 @@ class StatementFaultPool(StatementRecordingPool):
         *,
         fault_statement: str,
         fault: BaseException | None = None,
+        fault_after: bool = False,
     ) -> None:
-        super().__init__(pool, fault_statement=fault_statement, fault=fault)
+        super().__init__(
+            pool, fault_statement=fault_statement, fault=fault, fault_after=fault_after
+        )
+
+
+class _InTransactionPauseConn:
+    """Connection proxy that pauses at its pool's chosen statements.
+
+    Every statement is forwarded to the real connection; a chosen one first
+    observes the transaction-local GUCs the fork armed, then runs one real
+    server-side ``pg_sleep``, so the bound under test fires exactly where
+    production fires it: PostgreSQL's own ``statement_timeout`` /
+    ``lock_timeout`` GUCs, or the pool's client ``command_timeout``.
+    """
+
+    def __init__(self, conn: asyncpg.Connection, pool: InTransactionPausePool) -> None:
+        self._conn = conn
+        self._pool = pool
+
+    async def execute(self, sql: str, *args: object, **kwargs: object) -> Any:
+        self._pool.record(sql)
+        await self._pool.maybe_pause(sql, self._conn)
+        return await self._conn.execute(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+    async def fetch(self, sql: str, *args: object, **kwargs: object) -> Any:
+        self._pool.record(sql)
+        await self._pool.maybe_pause(sql, self._conn)
+        return await self._conn.fetch(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+    async def fetchrow(self, sql: str, *args: object, **kwargs: object) -> Any:
+        self._pool.record(sql)
+        await self._pool.maybe_pause(sql, self._conn)
+        return await self._conn.fetchrow(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+    async def fetchval(self, sql: str, *args: object, **kwargs: object) -> Any:
+        self._pool.record(sql)
+        await self._pool.maybe_pause(sql, self._conn)
+        return await self._conn.fetchval(sql, *args, **kwargs)  # type: ignore[arg-type]  # Why: the forwarded args are the caller's own verbatim.
+
+    def transaction(self, *args: object, **kwargs: object) -> Any:
+        return self._conn.transaction(*args, **kwargs)  # type: ignore[arg-type]  # Why: asyncpg.Connection.transaction kwargs forwarded verbatim.
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._conn, name)
+
+
+class InTransactionPausePool:
+    """Real-pool proxy whose connection pauses at chosen fork statements.
+
+    ``pauses`` maps one statement's SQL to the seconds its real server-side
+    ``pg_sleep`` should last (``0`` observes the armed GUCs without
+    sleeping). The recorded ``observed_gucs`` pairs are the transaction-local
+    ``(statement_timeout, lock_timeout)`` the fork actually set, and
+    ``observed_read_only`` records ``SHOW transaction_read_only`` for each
+    paused statement.
+    """
+
+    def __init__(self, pool: asyncpg.Pool, *, pauses: Mapping[str, float]) -> None:
+        self._pool = pool
+        self._pauses = dict(pauses)
+        self.observed: list[str] = []
+        self.observed_gucs: list[tuple[str, str]] = []
+        self.observed_read_only: list[str] = []
+
+    def record(self, sql: str) -> None:
+        self.observed.append(sql)
+
+    async def maybe_pause(self, sql: str, conn: asyncpg.Connection) -> None:
+        if sql not in self._pauses:
+            return
+        self.observed_gucs.append(
+            (
+                str(await conn.fetchval("SHOW statement_timeout")),
+                str(await conn.fetchval("SHOW lock_timeout")),
+            )
+        )
+        self.observed_read_only.append(str(await conn.fetchval("SHOW transaction_read_only")))
+        seconds = self._pauses[sql]
+        if seconds > 0:
+            await conn.execute("SELECT pg_sleep($1)", seconds)
+
+    @asynccontextmanager
+    async def acquire(self, **kwargs: object) -> AsyncGenerator[Any]:
+        async with self._pool.acquire(**kwargs) as conn:  # type: ignore[arg-type]  # Why: asyncpg.Pool.acquire's kwargs forwarded verbatim.
+            yield _InTransactionPauseConn(conn, self)
 
 
 @asynccontextmanager
@@ -1012,3 +1130,57 @@ async def expire_holds(
             flow_id,
         )
     )
+
+
+def unique_wf_suffix() -> str:
+    """Return a short unique suffix for workflow names (avoids global registry collisions)."""
+    return new_uuid().hex[-12:]
+
+
+def decode_json_metadata(raw: object) -> dict[str, Any]:
+    """Decode one asyncpg jsonb metadata column (string or dict) into a dict."""
+    decoded = json.loads(raw) if isinstance(raw, str) else raw
+    assert isinstance(decoded, dict)
+    return cast("dict[str, Any]", decoded)
+
+
+async def snapshot_workflow_run(
+    conn: asyncpg.Connection, schema: str, flow_id: JobId
+) -> list[tuple[object, ...]]:
+    """Return a deterministic row snapshot of every job row belonging to *flow_id*."""
+    columns = (
+        "id",
+        "step_key",
+        "map_index",
+        "status_text",
+        "attempt",
+        "started_at",
+        "finished_at",
+        "result_text",
+        "metadata_text",
+        "error_class",
+    )
+    rows = await conn.fetch(  # Why: schema is a fixture identifier; flow_id is $1-bound.
+        f"SELECT id, step_key, map_index, status::text AS status_text, attempt, "
+        f"started_at, finished_at, result::text AS result_text, "
+        f"metadata::text AS metadata_text, error_class "
+        f'FROM "{schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 ORDER BY id",
+        flow_id,
+    )
+    return [tuple(row[column] for column in columns) for row in rows]
+
+
+async def workflow_rows_by_step(
+    conn: asyncpg.Connection, schema: str, flow_id: JobId
+) -> dict[str, asyncpg.Record]:
+    """Return static (non-root, non-map-child) step rows keyed by ``step_key``."""
+    rows = await conn.fetch(  # Why: schema is a fixture identifier; flow_id is $1-bound.
+        f"SELECT id, parent_id, step_key, status::text AS status, attempt, started_at, "
+        f"finished_at, result, metadata, result_expires_at, priority, deps_pending "
+        f'FROM "{schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key <> '__flow__' "
+        "AND map_index IS NULL ORDER BY step_key",
+        flow_id,
+    )
+    return {str(row["step_key"]): row for row in rows}

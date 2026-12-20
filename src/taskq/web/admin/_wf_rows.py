@@ -27,6 +27,7 @@ from datetime import datetime, timedelta
 from typing import TYPE_CHECKING, Any, Final, cast
 
 from taskq._humantime import split_seconds
+from taskq._io_redact import redact_text
 from taskq._json import loads as _json_loads
 from taskq._text import truncate_with_dropped_count
 from taskq.backend._protocol import ConnLike
@@ -39,6 +40,7 @@ if TYPE_CHECKING:
 
 __all__ = [
     "NOT_INSTALLED",
+    "ForkProvenance",
     "RunNode",
     "RunView",
     "fetch_run_view",
@@ -70,7 +72,8 @@ NOT_INSTALLED = "workflows not installed; run taskq migrate up to enable"
 _RUN_ROOT_SQL = (
     "SELECT id, actor, status, created_at, finished_at, cancel_requested_at, "
     "error_class, error_message, metadata->>'workflow' AS workflow, "
-    "metadata->>'parent_flow_id' AS parent_flow_id "
+    "metadata->>'parent_flow_id' AS parent_flow_id, "
+    "metadata->'wf_fork' AS wf_fork "
     "FROM \"{schema}\".jobs WHERE id = $1 AND step_key = '__flow__'"
 )
 
@@ -278,6 +281,17 @@ class RunNode:
 
 
 @dataclass(slots=True)
+class ForkProvenance:
+    """The source run a fork was created from, projected from ``metadata.wf_fork``."""
+
+    source_run_id: str
+    overridden_steps: tuple[str, ...] = ()
+    from_steps: tuple[str, ...] = ()
+    input_replaced: bool = False
+    reason: str | None = None
+
+
+@dataclass(slots=True)
 class RunView:
     """One run's assembled rows (the page's and the SSE snapshot's
     shared source — one read, two renderers)."""
@@ -303,6 +317,7 @@ class RunView:
     # are row facts — the identity faces the child line landed, surfaced.
     child_flows: tuple[str, ...] = ()
     parent_flow_id: str | None = None
+    fork_provenance: ForkProvenance | None = None
 
     def derive(self) -> str:
         """the derivation's output, cached onto the view (the report's
@@ -368,6 +383,38 @@ def _format_deadline_bound(seconds: float) -> str:
     if minutes:
         return f"{minutes}m {secs}s" if secs else f"{minutes}m"
     return f"{secs}s"
+
+
+def _string_tuple(raw: object) -> tuple[str, ...]:
+    if not isinstance(raw, list):
+        return ()
+    return tuple(item for item in cast("list[object]", raw) if isinstance(item, str))
+
+
+def _decode_fork_provenance(raw: object) -> ForkProvenance | None:
+    """Project the root row's ``metadata.wf_fork`` into the page's banner data.
+
+    A malformed or absent source id reads as no provenance; the page must not
+    link to an id the row does not actually carry.
+    """
+    doc = _decode_stamp(raw)
+    if doc is None:
+        return None
+    source = doc.get("forked_from_run_id")
+    if not isinstance(source, str):
+        return None
+    try:
+        source_id = str(uuid.UUID(source))
+    except ValueError:
+        return None
+    reason_raw = doc.get("reason")
+    return ForkProvenance(
+        source_run_id=source_id,
+        overridden_steps=_string_tuple(doc.get("overridden_steps")),
+        from_steps=_string_tuple(doc.get("from_steps")),
+        input_replaced=doc.get("input_replaced") is True,
+        reason=redact_text(reason_raw) if isinstance(reason_raw, str) else None,
+    )
 
 
 def _decode_stamp(raw: Any) -> dict[str, Any] | None:
@@ -590,6 +637,7 @@ def _run_view_from_rows(
         holds=holds,
         root_map_done=sum(n.map_done for n in nodes if not n.map_child),
         root_map_children=sum(n.map_children for n in nodes if not n.map_child),
+        fork_provenance=_decode_fork_provenance(root.get("wf_fork")),
     )
 
 

@@ -227,17 +227,81 @@ const PANEL_PAYLOADS = {
                 iteration: 0,
             },
         ],
+        can_fork: true,
         decisions_possibly_pruned: false,
         decisions_truncated: true,
         decisions_next_cursor: "2026-09-27T12:00:00+00:00|1",
         io: io({
-            result: { text: HOSTILE_SCRIPT, truncated: false, walk_note: WALK_NOTE },
+            result: { text: JSON.stringify(HOSTILE_SCRIPT), truncated: false, walk_note: WALK_NOTE },
         }),
         children: [
             { map_index: 0, status: "succeeded", attempt: 1, max_attempts: 1, error_class: null },
             { map_index: 1, status: "succeeded", attempt: 1, max_attempts: 1, error_class: null },
         ],
         children_total: 8,
+    },
+    masked: {
+        key: "masked",
+        job_id: "job-masked",
+        map_index: null,
+        status: "succeeded",
+        attempt: 1,
+        max_attempts: 1,
+        retry_kind: null,
+        trace_id: null,
+        cache_hit: null,
+        error_class: null,
+        error_message: null,
+        parent: null,
+        timeline: [],
+        can_fork: true,
+        io: io({
+            result: { text: '{"token": "***"}', truncated: false, redacted: true },
+        }),
+        children: [],
+        children_total: 0,
+    },
+    cut: {
+        key: "cut",
+        job_id: "job-cut",
+        map_index: null,
+        status: "succeeded",
+        attempt: 1,
+        max_attempts: 1,
+        retry_kind: null,
+        trace_id: null,
+        cache_hit: null,
+        error_class: null,
+        error_message: null,
+        parent: null,
+        timeline: [],
+        can_fork: true,
+        io: io({
+            result: { text: '{"note": "…__WALK_PRUNED__"}', truncated: true, value_truncated: false, redacted: false },
+        }),
+        children: [],
+        children_total: 0,
+    },
+    valueCut: {
+        key: "valueCut",
+        job_id: "job-value-cut",
+        map_index: null,
+        status: "succeeded",
+        attempt: 1,
+        max_attempts: 1,
+        retry_kind: null,
+        trace_id: null,
+        cache_hit: null,
+        error_class: null,
+        error_message: null,
+        parent: null,
+        timeline: [],
+        can_fork: true,
+        io: io({
+            result: { text: '["prefix-only"]', truncated: false, value_truncated: true, redacted: false },
+        }),
+        children: [],
+        children_total: 0,
     },
 };
 
@@ -296,7 +360,7 @@ function panelPayloadFor(url) {
     }
     const mapMatch = url.match(/[?&]map_index=(\d+)/);
     if (mapMatch) {
-        return Object.assign({}, payload, { map_index: Number(mapMatch[1]) });
+        return Object.assign({}, payload, { map_index: Number(mapMatch[1]), can_fork: false });
     }
     return payload;
 }
@@ -475,6 +539,7 @@ async function pageScenario() {
 
         let resolveCount = 0;
         let abandonCount = 0;
+        let forkCount = 0;
         const fetchStub = (url, options) => {
             const request = {
                 url: String(url),
@@ -485,6 +550,9 @@ async function pageScenario() {
             }
             page.requests.push(request);
             let body;
+            let rawText = null;
+            let responseOk = true;
+            let responseStatus = 200;
             if (request.url.endsWith("/resolve")) {
                 body =
                     resolveCount === 0
@@ -501,10 +569,51 @@ async function pageScenario() {
                           ? { status: "no-op", reason: "already abandoned by an earlier submit" }
                           : { status: "refused", reason: "the hold expired before this abandon" };
                 abandonCount += 1;
+            } else if (request.url.endsWith("/fork")) {
+                if (forkCount === 0) {
+                    // The lost response: the fork committed, but the client
+                    // never saw it; the submit must retry with the same
+                    // idempotency key.
+                    forkCount += 1;
+                    return Promise.reject(new Error("the network dropped the response"));
+                }
+                if (forkCount === 1) {
+                    body = {
+                        status: "forked",
+                        run_id: "run-forked-1",
+                        created: true,
+                        url: basePath + "/workflows/run-forked-1",
+                    };
+                } else if (forkCount === 2) {
+                    body = { detail: "override is not valid JSON" };
+                    responseOk = false;
+                    responseStatus = 400;
+                } else if (forkCount === 3) {
+                    body = { detail: "gateway timeout" };
+                    responseOk = false;
+                    responseStatus = 504;
+                } else if (forkCount === 4) {
+                    rawText = '{"status":"forked",';
+                    responseOk = true;
+                    responseStatus = 200;
+                } else {
+                    body = {
+                        status: "forked",
+                        run_id: "run-forked-2",
+                        created: true,
+                        url: basePath + "/workflows/run-forked-2",
+                    };
+                }
+                forkCount += 1;
             } else {
                 body = panelPayloadFor(request.url);
             }
-            const response = { ok: true, status: 200, json: () => Promise.resolve(body) };
+            const response = {
+                ok: responseOk,
+                status: responseStatus,
+                json: () => Promise.resolve(body),
+                text: () => Promise.resolve(rawText !== null ? rawText : JSON.stringify(body)),
+            };
             if (page.deferPanels && request.url.includes("/nodes/")) {
                 return new Promise((resolve) => {
                     page.deferredPanels.push({ url: request.url, resolve: () => resolve(response) });
@@ -628,6 +737,9 @@ async function pageScenario() {
                 snapshotNode(hostileKey, "failed", "KeyError"),
                 snapshotNode("pruned", "failed", "RuntimeError"),
                 snapshotNode("done", "succeeded"),
+                snapshotNode("masked", "succeeded"),
+                snapshotNode("cut", "succeeded"),
+                snapshotNode("valueCut", "succeeded"),
             ],
         });
         await settleAll();
@@ -662,6 +774,7 @@ async function pageScenario() {
             urls: requestsSince(page, before),
         };
         facts.panel = { failed: panelFacts(page) };
+        const failedHasForkForm = !!page.panelBody.querySelector('[data-wf-form="fork-node"]');
 
         before = page.requests.length;
         const space = fireKey(graphNodeFor("done"), " ");
@@ -846,6 +959,124 @@ async function pageScenario() {
             afterLatest: latestPanelKey,
             afterStale: page.panelKey.textContent,
         };
+
+        // ── the manual override + fork affordance on a succeeded node ───
+        const forkForm = mustQuery(page.panelBody, '[data-wf-form="fork-node"]');
+        const forkButton = mustQuery(forkForm, 'button[type="submit"]');
+        const overrideArea = mustQuery(forkForm, 'textarea[name="override"]');
+        const reasonInput = mustQuery(forkForm, 'input[name="reason"]');
+        const forkLabels = Array.from(forkForm.querySelectorAll("label")).map(function (label) {
+            return { htmlFor: label.htmlFor, text: label.textContent };
+        });
+        const describedBy = overrideArea.getAttribute("aria-describedby");
+        const forkErrorRegion = describedBy ? doc.getElementById(describedBy) : null;
+        const forkFeedback = mustQuery(forkForm, '[data-panel-fork-feedback]');
+        const forkFacts = {
+            failedHasForm: failedHasForkForm,
+            action: forkForm.getAttribute("action"),
+            method: forkForm.method,
+            csrf: fieldValue(forkForm, "csrf_token"),
+            overrideValue: overrideArea.value,
+            labels: forkLabels,
+            describedById: describedBy,
+            errorRole: forkErrorRegion ? forkErrorRegion.getAttribute("role") : null,
+            feedbackRole: forkFeedback.getAttribute("role"),
+            feedbackLive: forkFeedback.getAttribute("aria-live"),
+        };
+        overrideArea.value = '{"note":"override"}';
+        reasonInput.value = "operator override";
+        let beforeFork = page.requests.length;
+        dispatchSubmit(domWindow, forkForm);
+        await settleAll();
+        const lostRequest = page.requests[beforeFork];
+        forkFacts.lostErrorText = forkErrorRegion.textContent;
+        forkFacts.lostErrorHidden = forkErrorRegion.classList.contains("hidden");
+        forkFacts.lostButtonEnabled = !forkButton.disabled;
+        // The retry after the dropped response must reuse the same retry
+        // identity so the server adopts the already-committed fork.
+        beforeFork = page.requests.length;
+        dispatchSubmit(domWindow, forkForm);
+        await settleAll();
+        const retriedRequest = page.requests[beforeFork];
+        const resultLink = mustQuery(forkForm, '[data-panel-fork-result-link]');
+        forkFacts.requestUrl = retriedRequest.url;
+        forkFacts.requestMethod = retriedRequest.method;
+        forkFacts.requestFields = retriedRequest.fields;
+        forkFacts.retryReusedKey =
+            !!lostRequest.fields.idempotency_key &&
+            lostRequest.fields.idempotency_key === retriedRequest.fields.idempotency_key;
+        forkFacts.successText = mustQuery(forkForm, '[data-panel-fork-feedback]').textContent;
+        forkFacts.resultHref = resultLink.getAttribute("href");
+        forkFacts.resultLinkText = resultLink.textContent;
+        forkFacts.errorHiddenAfterSuccess = forkErrorRegion.classList.contains("hidden");
+        // A completed attempt resolves the retry identity, and an edit
+        // rotates it too: the next submit carries a fresh key.
+        overrideArea.value = "{not json";
+        dispatchSubmit(domWindow, forkForm);
+        await settleAll();
+        const refusedRequest = page.requests[page.requests.length - 1];
+        forkFacts.rotatedKeyAfterCompletion =
+            !!refusedRequest.fields.idempotency_key &&
+            refusedRequest.fields.idempotency_key !== retriedRequest.fields.idempotency_key;
+        forkFacts.refusedErrorText = forkErrorRegion.textContent;
+        forkFacts.refusedErrorHidden = forkErrorRegion.classList.contains("hidden");
+        forkFacts.refusedErrorRole = forkErrorRegion.getAttribute("role");
+        forkFacts.refusedStatusText = forkFeedback.textContent;
+
+        // Editing the form rotates the retry nonce via the input listener;
+        // an HTTP 504 or an unparseable 200 body must keep the nonce across
+        // retries until a response confirms the fork succeeded.
+        overrideArea.value = '{"note":"retry-after-proxy-error"}';
+        overrideArea.dispatchEvent(new domWindow.Event("input", { bubbles: true }));
+        beforeFork = page.requests.length;
+        dispatchSubmit(domWindow, forkForm);
+        await settleAll();
+        const proxyTimeoutRequest = page.requests[beforeFork];
+        forkFacts.editRotatedKey =
+            !!proxyTimeoutRequest.fields.idempotency_key &&
+            proxyTimeoutRequest.fields.idempotency_key !== refusedRequest.fields.idempotency_key;
+        beforeFork = page.requests.length;
+        dispatchSubmit(domWindow, forkForm);
+        await settleAll();
+        const unparseableResponseRequest = page.requests[beforeFork];
+        forkFacts.retryAfterHttpErrorReusedKey =
+            !!proxyTimeoutRequest.fields.idempotency_key &&
+            proxyTimeoutRequest.fields.idempotency_key ===
+                unparseableResponseRequest.fields.idempotency_key;
+        beforeFork = page.requests.length;
+        dispatchSubmit(domWindow, forkForm);
+        await settleAll();
+        const confirmedRetryRequest = page.requests[beforeFork];
+        forkFacts.retryAfterUnparseableBodyReusedKey =
+            !!unparseableResponseRequest.fields.idempotency_key &&
+            unparseableResponseRequest.fields.idempotency_key ===
+                confirmedRetryRequest.fields.idempotency_key;
+
+        // ── a redacted or truncated result is never pre-filled ─────────
+        const noPrefill = {};
+        for (const nodeKey of ["masked", "cut", "valueCut"]) {
+            const openLink = mustQuery(
+                rowFor(doc, cssEscape, nodeKey),
+                '[data-wf-node-open="' + nodeKey + '"]'
+            );
+            openLink.dispatchEvent(
+                new domWindow.MouseEvent("click", { bubbles: true, cancelable: true })
+            );
+            await settleAll();
+            const form = page.panelBody.querySelector('[data-wf-form="fork-node"]');
+            const area = form ? form.querySelector('textarea[name="override"]') : null;
+            const note = form ? form.querySelector('[data-panel-fork-prefill-note]') : null;
+            const noteId = note ? note.id : null;
+            noPrefill[nodeKey] = {
+                formPresent: !!form,
+                overrideValue: area ? area.value : null,
+                noteText: note ? note.textContent : null,
+                describedBy: area ? area.getAttribute("aria-describedby") : null,
+                noteDescribesArea: !!(area && noteId && (area.getAttribute("aria-describedby") || "").includes(noteId)),
+            };
+        }
+        forkFacts.noPrefill = noPrefill;
+        facts.fork = forkFacts;
 
         // ── one confirm per rerun on the template's own rerun form ──────
         facts.pageFormConfirm = confirmGuard(page, page.rerunForm);

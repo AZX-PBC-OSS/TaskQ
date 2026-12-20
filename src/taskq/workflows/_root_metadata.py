@@ -83,6 +83,11 @@ _RESERVED_KEY_REASONS: Final[dict[str, str]] = {
         "value plants the run in another job's tree, whose descendant progress "
         "readers would then trust the forged lineage"
     ),
+    "wf_fork": (
+        "the fork lineage and request fingerprint owned by fork_run; a "
+        "caller-written value can forge lineage or defeat idempotent request "
+        "conflict detection"
+    ),
 }
 
 #: Every root metadata key a caller may not write through

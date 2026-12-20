@@ -74,6 +74,7 @@ if TYPE_CHECKING:
     from taskq.workflows._sql import WorkflowSql
 
 __all__ = [
+    "BYPASS_CACHE_KEY",
     "STEP_CACHE_TTL_DEFAULT_S",
     "CachedStep",
     "cache_address",
@@ -102,6 +103,12 @@ RECEIPT_KEY: Final[str] = "wf_cache_hit"
 #: The algorithm tag a persisted result hash carries, so readers can reject a
 #: future hash family instead of comparing incomparable digests.
 RESULT_HASH_ALGORITHM: Final[str] = "tors-content-hash-v1"
+
+#: The node metadata key that opts a forked live row out of the cross-run step
+#: cache. Forked downstream rows re-execute against seeded or overridden
+#: upstream results, so a warm cache entry from another input must not serve
+#: them unless the caller explicitly asked to allow cache hits.
+BYPASS_CACHE_KEY: Final[str] = "wf_bypass_cache"
 
 
 def result_hash_metadata(encoded_result: str) -> dict[str, object]:
@@ -160,11 +167,20 @@ class CachedStep:
     stored_at: datetime
 
 
+def cache_bypassed(metadata: object) -> bool:
+    """Whether a node row's metadata opts out of the cross-run step cache."""
+    if metadata is None:
+        return False
+    decoded: object = _json_loads(metadata) if isinstance(metadata, str) else metadata
+    return isinstance(decoded, dict) and decoded.get(BYPASS_CACHE_KEY) is True
+
+
 async def lookup_step_cache(
     pool: asyncpg.Pool,
     wsql: WorkflowSql,
     *,
     address: str,
+    metadata: object = None,
     acquire_timeout: float | None = None,
 ) -> CachedStep | None:
     """The claim path's lookup: the row's freshness leg is
@@ -176,9 +192,17 @@ async def lookup_step_cache(
     ``{"value": …}`` wrapper UNTOUCHED): the hit's finalize writes it
     back byte-equal to what the producing run's body-run wrote. The
     consumers' TYPED decode happens downstream, through the ordinary
-    parents' result path (R3's face) — never here."""
+    parents' result path, never here.
+
+    *metadata* is the node row's own metadata. A row stamped
+    ``metadata.wf_bypass_cache = true`` skips the lookup entirely, so a
+    forked downstream node recomputes instead of reading a warm entry
+    produced under another input or upstream result."""
     from taskq._json import loads as _json_loads
     from taskq.workflows.api._sql_runner import render_sql
+
+    if cache_bypassed(metadata):
+        return None
 
     async with machinery_region(
         pool, timeout=acquire_timeout, operation="step cache lookup"

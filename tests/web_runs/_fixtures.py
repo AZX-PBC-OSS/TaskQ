@@ -85,3 +85,21 @@ async def seed_decision(
         "VALUES ($1, clock_timestamp(), 'decision', $2::jsonb) RETURNING id"
     )
     return int(await conn.fetchval(statement, job_id, dumps_jsonb_str(envelope)))
+
+
+async def run_workflow_to_terminal(
+    app: Any,
+    name: str,
+    pool: Any,
+    schema: str,
+    *,
+    flow_input: object,
+) -> UUID:
+    """Create one workflow run for *name*, drive it to terminal, and return its flow id."""
+    from taskq.workflows import FlowRunner
+
+    runner = FlowRunner(app.get(name), pool, schema)
+    claim = await runner.create_flow(input=flow_input)
+    assert claim.created
+    assert await runner.drive(claim.flow_id) == "terminal"
+    return claim.flow_id

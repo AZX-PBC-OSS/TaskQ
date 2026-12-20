@@ -106,8 +106,8 @@ class ReviewSql:
 
     runs_page: str
     runs_page_after: str
-    runs_page_workflow: str
-    runs_page_workflow_after: str
+    runs_page_metadata: str
+    runs_page_metadata_after: str
     run_root: str
     run_node_summary: str
     run_holds: str
@@ -162,7 +162,8 @@ def _render_review_sql(schema: str) -> ReviewSql:
         "j.id, j.actor, j.queue, j.status, j.created_at, j.started_at, "
         "j.finished_at, j.cancel_requested_at, "
         "j.metadata->>'workflow' AS workflow, "
-        "j.metadata->>'parent_flow_id' AS parent_flow_id_text"
+        "j.metadata->>'parent_flow_id' AS parent_flow_id_text, "
+        "j.metadata->'wf_fork'->>'forked_from_run_id' AS forked_from_run_id_text"
     )
     # Materialize root ids through the root-only partial index
     # (jobs_wf_root_retention_idx, INCLUDE (id)) so unfiltered and
@@ -211,8 +212,8 @@ def _render_review_sql(schema: str) -> ReviewSql:
         "  AND j.metadata @> $1::jsonb\n"
         f'  AND ($2::"{schema}".job_status IS NULL OR j.status = $2::"{schema}".job_status)\n'
     )
-    runs_page_workflow = runs_workflow_select + "ORDER BY j.id DESC\nLIMIT $3"
-    runs_page_workflow_after = (
+    runs_page_metadata = runs_workflow_select + "ORDER BY j.id DESC\nLIMIT $3"
+    runs_page_metadata_after = (
         runs_workflow_select + "  AND j.id < $3::uuid\nORDER BY j.id DESC\nLIMIT $4"
     )
 
@@ -333,7 +334,8 @@ def _render_review_sql(schema: str) -> ReviewSql:
     )
 
     parent_manifest = (
-        "SELECT p.id, p.step_key, p.map_index, p.status, p.result_size_bytes, "
+        "SELECT p.id, p.step_key, p.map_index, p.status, "
+        "p.result_size_bytes, "
         "(p.result IS NULL) AS result_missing\n"
         f'FROM "{schema}".wf_edge e\n'
         f'JOIN "{schema}".jobs p ON p.id = e.parent_id\n'
@@ -442,15 +444,16 @@ LIMIT $4
     return ReviewSql(
         runs_page=runs_page,
         runs_page_after=runs_page_after,
-        runs_page_workflow=runs_page_workflow,
-        runs_page_workflow_after=runs_page_workflow_after,
+        runs_page_metadata=runs_page_metadata,
+        runs_page_metadata_after=runs_page_metadata_after,
         run_root=f"""
 SELECT j.id, j.actor, j.queue, j.status, j.created_at, j.started_at,
        j.finished_at, j.cancel_requested_at, j.error_class, j.error_message,
        j.metadata->>'workflow' AS workflow,
        j.metadata->>'parent_flow_id' AS parent_flow_id_text,
        j.metadata->>'parent_node_id' AS parent_node_id_text,
-       j.metadata->>'parent_step_key' AS parent_step_key
+       j.metadata->>'parent_step_key' AS parent_step_key,
+       j.metadata->'wf_fork'->>'forked_from_run_id' AS forked_from_run_id_text
 FROM "{schema}".jobs j
 WHERE j.id = $1::uuid AND j.step_key = '__flow__'
 """,

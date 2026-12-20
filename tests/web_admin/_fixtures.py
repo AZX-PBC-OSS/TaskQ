@@ -373,6 +373,7 @@ STRICT_CSP_ROUTE_URLS: dict[str, str] = {
     "/batches/{batch_id}": f"/batches/{_CSP_BATCH_ID}",
     "/workflows": "/workflows",
     "/workflows/{run_id}": f"/workflows/{_CSP_JOB_ID}",
+    "/workflows/{run_a}/diff/{run_b}": f"/workflows/{_CSP_JOB_ID}/diff/{_CSP_JOB_ID}",
     "/schedules": "/schedules",
     "/rate-limits": "/rate-limits",
     "/reservations": "/reservations",
@@ -986,7 +987,15 @@ def _render_workflow_detail_html() -> str:
     env.globals["status_text_classes"] = STATUS_TEXT_CLASSES  # pyright: ignore[reportArgumentType]
     env.globals["badge_chip_base"] = BADGE_CHIP_BASE  # pyright: ignore[reportArgumentType]
 
-    node_keys = ["solo", _WORKFLOWS_RUNTIME_HOSTILE_KEY, "pruned", "done"]
+    node_keys = [
+        "solo",
+        _WORKFLOWS_RUNTIME_HOSTILE_KEY,
+        "pruned",
+        "done",
+        "masked",
+        "cut",
+        "valueCut",
+    ]
     nodes = [
         {
             "key": key,

@@ -648,6 +648,40 @@ async def test_run_reviewer_reads_multi_step_workflow(
 
 
 @pytest.mark.integration
+async def test_step_io_view_preserves_a_persisted_json_null_result(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    app = WorkflowApp()
+
+    async def return_nothing(ctx: StepContext) -> None:
+        return None
+
+    @app.workflow("wf_review_json_null_result")
+    def _flow() -> Promise[object]:
+        return build(step(return_nothing, key="empty"))
+
+    runner = FlowRunner(app.get("wf_review_json_null_result"), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+    assert await runner.drive(claim.flow_id) == "terminal"
+    # Legacy or foreign rows can carry JSON null; it is distinct from SQL NULL.
+    await wf_conn.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET result = 'null'::jsonb, result_size_bytes = 4 "
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'empty'",
+        claim.flow_id,
+    )
+    reviewer = RunReviewer(wf_pool, wf_schema, workflow_app=app)
+
+    raw = await reviewer.get_step_io(claim.flow_id, "empty")
+    assert raw is not None and raw.has_result is True and raw.result is None
+    view = await reviewer.get_step_io_view(claim.flow_id, "empty")
+
+    assert view is not None and view.has_result is True
+    assert view.result is not None and view.result.value is None
+
+
+@pytest.mark.integration
 async def test_step_io_view_does_not_reapply_workflow_hook_to_capture(
     wf_schema: str,
     wf_pool: asyncpg.Pool,
@@ -1120,20 +1154,24 @@ VALUES ($1, $2, $3, 'custom.child', 1234, 1, 1, 'succeeded')""",
     )
     await wf_conn.execute(f'ANALYZE "{wf_schema}".jobs')
     await wf_conn.execute(f'ANALYZE "{wf_schema}".wf_step_ledger')
+    from taskq.workflows._sql_diff import (  # pyright: ignore[reportPrivateUsage]  # Why: EXPLAIN must audit the production statements.
+        diff_sql,
+    )
     from taskq.workflows._sql_review import (  # pyright: ignore[reportPrivateUsage]  # Why: EXPLAIN must audit the production statements.
         review_sql,
     )
 
     sql = review_sql(wf_schema)
+    dsql = diff_sql(wf_schema)
     target_wf_json = dumps_jsonb_str({"workflow": "wf_target"})
     checks = (
         ("runs_page", sql.runs_page, (None, 51)),
         ("runs_page_status", sql.runs_page, ("failed", 51)),
         ("runs_page_after", sql.runs_page_after, (None, run_id, 51)),
-        ("runs_page_workflow", sql.runs_page_workflow, (target_wf_json, None, 51)),
+        ("runs_page_metadata", sql.runs_page_metadata, (target_wf_json, None, 51)),
         (
-            "runs_page_workflow_after",
-            sql.runs_page_workflow_after,
+            "runs_page_metadata_after",
+            sql.runs_page_metadata_after,
             (target_wf_json, None, run_id, 51),
         ),
         (
@@ -1155,6 +1193,15 @@ VALUES ($1, $2, $3, 'custom.child', 1234, 1, 1, 'succeeded')""",
         ("run_node_summary", sql.run_node_summary, (run_id,)),
         ("run_holds", sql.run_holds, (run_id, 101)),
         ("run_child_flows", sql.run_child_flows, (run_id, 101)),
+        # The bounded run-diff pairing: both per-run CTEs must serve from the
+        # workflow-node index over this hostile, interleaved jobs table, not
+        # degenerate into sequential scans now that the shape is a CTE pair
+        # with a FULL OUTER JOIN and LIMIT.
+        (
+            "diff_run_steps_bounded",
+            dsql.run_steps,
+            (run_id, map_run_id, 2000),
+        ),
     )
     for name, statement, args in checks:
         async with wf_conn.transaction():
@@ -1295,22 +1342,34 @@ async def test_large_payload_fan_in_zero_toast_bounded_view_and_batched_stream(
 
     captured = list(recording_pool.statements)
     assert len(captured) == 3
-    large_plans: list[tuple[_Statement, int, str]] = []
-    for statement in captured:
-        blocks, plan_dump = await _explain_blocks(statement.sql, statement.args)
-        large_plans.append((statement, blocks, plan_dump))
-    direct_blocks, _ = await _explain_blocks(
-        f'SELECT length(result::text) FROM "{wf_schema}".jobs WHERE id = $1',
-        (big_job["id"],),
-    )
-    assert direct_blocks > 20, "the large result must be stored out of line in TOAST"
 
-    # The same production statements over the same rows with the large result
-    # removed inside a rolled-back transaction: a detoasting query's buffer
-    # count would drop by roughly direct_blocks when the value disappears.
+    # Clear drive-time dead tuples and refresh stats before measuring buffers
+    # so autovacuum cannot prune jobs/job_events between the two passes.
+    await wf_conn.execute(f'VACUUM ANALYZE "{wf_schema}".jobs')
+    await wf_conn.execute(f'VACUUM ANALYZE "{wf_schema}".job_events')
+
+    # Measure both passes inside one rolled-back transaction while holding
+    # SHARE ROW EXCLUSIVE locks on jobs and job_events so autovacuum cannot
+    # interfere mid-comparison, after warming each statement's catalog caches.
     tx = wf_conn.transaction()
     await tx.start()
     try:
+        await wf_conn.execute("SET LOCAL plan_cache_mode = 'force_custom_plan'")
+        await wf_conn.execute(f'LOCK TABLE "{wf_schema}".jobs IN SHARE ROW EXCLUSIVE MODE')
+        await wf_conn.execute(f'LOCK TABLE "{wf_schema}".job_events IN SHARE ROW EXCLUSIVE MODE')
+        for statement in captured:
+            await _explain_blocks(statement.sql, statement.args)
+
+        large_plans: list[tuple[_Statement, int, str]] = []
+        for statement in captured:
+            blocks, plan_dump = await _explain_blocks(statement.sql, statement.args)
+            large_plans.append((statement, blocks, plan_dump))
+        direct_blocks, _ = await _explain_blocks(
+            f'SELECT length(result::text) FROM "{wf_schema}".jobs WHERE id = $1',
+            (big_job["id"],),
+        )
+        assert direct_blocks > 20, "the large result must be stored out of line in TOAST"
+
         await wf_conn.execute(
             f'UPDATE "{wf_schema}".jobs SET result = NULL WHERE id = $1',
             big_job["id"],
@@ -1440,3 +1499,297 @@ async def test_large_payload_fan_in_zero_toast_bounded_view_and_batched_stream(
         for parent_id, item in expired_by_id.items()
         if parent_id != expired_parent_id
     )
+
+
+# ── Unit: redaction tracking and bounded parent hydration ────────────────
+
+
+def test_bounded_value_view_reports_whether_redaction_changed_anything() -> None:
+    from taskq._io_redact import bounded_value_view
+
+    clean = bounded_value_view({"note": "ordinary text"})
+    assert clean.redacted is False
+    assert clean.truncated is False
+
+    masked_value = bounded_value_view({"token": "sk-live-0123456789abcdef"})
+    assert masked_value.redacted is True
+
+    masked_key = bounded_value_view({"sk-live-0123456789abcdef": "value"})
+    assert masked_key.redacted is True
+
+    # Container normalization alone (a tuple becoming its JSON list) is not
+    # redaction and must not set the flag.
+    normalized = bounded_value_view({"items": (1, 2, 3)})
+    assert normalized.redacted is False
+
+
+def test_bounded_value_view_positional_census_fields_keep_their_meaning() -> None:
+    view = BoundedValueView({"note": "cut"}, True, "truncated", 17, 23)
+
+    assert view.nodes_walked == 17
+    assert view.chars_served == 23
+    assert view.redacted is False
+
+
+def test_parent_hydration_fails_closed_on_unknown_result_size_under_a_budget() -> None:
+    from taskq.workflows.review import _ParentManifestRow, _plan_parent_hydration
+
+    known = _ParentManifestRow(
+        parent_id=new_job_id(),
+        step_key="small",
+        map_index=None,
+        status="succeeded",
+        result_size_bytes=10,
+        result_missing=False,
+    )
+    unknown = _ParentManifestRow(
+        parent_id=new_job_id(),
+        step_key="legacy",
+        map_index=None,
+        status="succeeded",
+        result_size_bytes=None,
+        result_missing=False,
+    )
+
+    # A bounded plan refuses an unknown size (it cannot be charged honestly)
+    # instead of treating it as free.
+    plan, selected = _plan_parent_hydration(
+        [known, unknown],
+        max_parents=50,
+        max_parent_bytes=512 * 1024,
+        max_total_bytes=2 * 1024 * 1024,
+    )
+    reasons = {row.step_key: reason for row, reason in plan}
+    assert reasons["small"] is None
+    assert reasons["legacy"] == "budget_exceeded"
+    assert [row.step_key for row in selected] == ["small"]
+
+    # An unbounded plan has no budget to defeat, so the unknown size is
+    # simply hydrated.
+    unbounded_plan, unbounded_selected = _plan_parent_hydration(
+        [known, unknown],
+        max_parents=50,
+        max_parent_bytes=None,
+        max_total_bytes=None,
+    )
+    assert all(reason is None for _row, reason in unbounded_plan)
+    assert [row.step_key for row in unbounded_selected] == ["small", "legacy"]
+
+
+@pytest.mark.integration
+async def test_step_io_view_hydrates_legacy_null_size_parents_within_the_byte_budget(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    class Plain(BaseModel):
+        n: int = 1
+
+    async def _plain_base(ctx: StepContext) -> Plain:
+        return Plain(n=2)
+
+    async def _plain_tail(ctx: StepContext, previous: Plain) -> Plain:
+        return Plain(n=previous.n + 1)
+
+    app = WorkflowApp()
+
+    @app.workflow("wf_review_legacy_sizes")
+    def _flow() -> Promise[object]:
+        base = step(_plain_base, key="base")
+        return build(step(_plain_tail, base, key="tail"))
+
+    runner = FlowRunner(app.get("wf_review_legacy_sizes"), wf_pool, wf_schema)
+    claim = await runner.create_flow()
+    assert await runner.drive(claim.flow_id) == "terminal"
+
+    # Legacy rows predate the size stamp; the manifest must fill the exact
+    # uncompressed length so the byte budget still bounds them.
+    await wf_conn.execute(
+        f'UPDATE "{wf_schema}".jobs SET result_size_bytes = NULL '
+        "WHERE (metadata->>'flow_id')::uuid = $1",
+        claim.flow_id,
+    )
+    reviewer = RunReviewer(wf_pool, wf_schema, workflow_app=app)
+    view = await reviewer.get_step_io_view(
+        claim.flow_id,
+        StepTarget.parse("tail"),
+        max_parent_bytes=512 * 1024,
+        max_total_bytes=2 * 1024 * 1024,
+    )
+    assert view is not None
+    assert [item.step_key for item in view.upstream] == ["base"]
+    assert all(item.omitted_reason is None for item in view.upstream)
+    assert view.upstream[0].value is not None
+
+
+@pytest.mark.integration
+async def test_parent_manifest_does_not_detoast_legacy_null_size_parent_results(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+) -> None:
+    from taskq._ids import new_uuid
+    from taskq.workflows._sql_review import review_sql
+
+    def _incompressible_blob(chars: int) -> str:
+        parts: list[str] = []
+        index = 0
+        while sum(len(part) for part in parts) < chars:
+            parts.append(hashlib.sha256(f"seed-{index}".encode()).hexdigest())
+            index += 1
+        return "".join(parts)[:chars]
+
+    async def _insert_job(
+        *,
+        job_id: JobId,
+        flow_id: UUID,
+        step_key: str,
+        result_json: str | None,
+        size: int | None,
+    ) -> None:
+        await wf_conn.execute(
+            f'INSERT INTO "{wf_schema}".jobs '
+            "(id, actor, queue, payload, max_attempts, retry_kind, status, step_key, "
+            "deps_pending, metadata, fairness_key, result, result_size_bytes) "
+            "VALUES ($1, 'wf', 'default', '{}'::jsonb, 3, 'transient', 'succeeded', $2, 0, "
+            "$3::jsonb, $4, $5::jsonb, $6)",
+            job_id,
+            step_key,
+            dumps_jsonb_str({"flow_id": str(flow_id)}),
+            str(flow_id),
+            result_json,
+            size,
+        )
+
+    flow_id = new_uuid()
+    child_id = new_job_id()
+    await _insert_job(
+        job_id=child_id,
+        flow_id=flow_id,
+        step_key="join",
+        result_json=None,
+        size=0,
+    )
+    blob = _incompressible_blob(256 * 1024)
+    parent_ids: list[JobId] = []
+    for index in range(40):
+        parent_id = new_job_id()
+        parent_ids.append(parent_id)
+        await _insert_job(
+            job_id=parent_id,
+            flow_id=flow_id,
+            step_key=f"item{index}",
+            result_json=dumps_jsonb_str({"value": blob}),
+            size=None,
+        )
+        await wf_conn.execute(
+            f'INSERT INTO "{wf_schema}".wf_edge (child_id, parent_id, flow_id) VALUES ($1, $2, $3)',
+            child_id,
+            parent_id,
+            flow_id,
+        )
+
+    manifest_sql = review_sql(wf_schema).parent_manifest
+
+    async def _explain() -> tuple[int, float]:
+        async with wf_conn.transaction():
+            await wf_conn.execute("SET LOCAL plan_cache_mode = 'force_custom_plan'")
+            row = await wf_conn.fetchrow(
+                f"EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) {manifest_sql}", child_id
+            )
+        assert row is not None
+        raw = row[0]
+        entry = raw[0] if isinstance(raw, list) else json.loads(raw)[0]
+        plan = entry["Plan"]
+        blocks = int(plan["Shared Hit Blocks"]) + int(plan["Shared Read Blocks"])
+        return blocks, float(entry["Execution Time"])
+
+    legacy_blocks, legacy_ms = await _explain()
+
+    tx = wf_conn.transaction()
+    await tx.start()
+    try:
+        await wf_conn.execute(
+            f'UPDATE "{wf_schema}".jobs SET result_size_bytes = octet_length(result::text) '
+            "WHERE id = ANY($1::uuid[]) AND result IS NOT NULL",
+            parent_ids,
+        )
+        sized_blocks, sized_ms = await _explain()
+    finally:
+        await tx.rollback()
+
+    assert legacy_blocks <= sized_blocks + 16, (
+        f"legacy manifest touched {legacy_blocks} blocks ({legacy_ms:.1f} ms) vs "
+        f"{sized_blocks} blocks ({sized_ms:.1f} ms) for sized rows"
+    )
+
+
+@pytest.mark.integration
+async def test_step_io_view_marks_persistence_truncated_collect_even_without_receipt(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+    wf_pool: asyncpg.Pool,
+) -> None:
+    from taskq._ids import new_uuid
+    from taskq.workflows import has_truncated_value
+
+    flow_id = new_uuid()
+    root_id = JobId(flow_id)
+    join_id = new_job_id()
+    child_id = new_job_id()
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, step_key, "
+        "deps_pending, metadata, fairness_key) "
+        "VALUES ($1, 'wf', 'default', '{}'::jsonb, 3, 'transient', 'succeeded', '__flow__', "
+        "0, $2::jsonb, $3)",
+        root_id,
+        dumps_jsonb_str({"flow_id": str(flow_id), "workflow": "wf_truncated_collect"}),
+        str(flow_id),
+    )
+    # Bounded collect row whose kept prefix fits the walk budget cleanly and
+    # whose best-effort wf_collect_truncated metadata receipt is absent.
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, step_key, "
+        "deps_pending, metadata, fairness_key, result, result_size_bytes) "
+        "VALUES ($1, 'wf', 'default', '{}'::jsonb, 3, 'transient', 'succeeded', 'fan.join', "
+        "0, $2::jsonb, $3, $4::jsonb, 64)",
+        join_id,
+        dumps_jsonb_str({"flow_id": str(flow_id)}),
+        str(flow_id),
+        dumps_jsonb_str({"value": ["prefix-only"], "__truncated__": 4, "detail_home": "children"}),
+    )
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, step_key, "
+        "deps_pending, metadata, fairness_key, result, result_size_bytes) "
+        "VALUES ($1, 'wf', 'default', '{}'::jsonb, 3, 'transient', 'succeeded', 'downstream', "
+        "0, $2::jsonb, $3, $4::jsonb, 16)",
+        child_id,
+        dumps_jsonb_str({"flow_id": str(flow_id)}),
+        str(flow_id),
+        dumps_jsonb_str({"value": "ok"}),
+    )
+    await wf_conn.execute(
+        f'INSERT INTO "{wf_schema}".wf_edge (child_id, parent_id, flow_id) VALUES ($1, $2, $3)',
+        child_id,
+        join_id,
+        flow_id,
+    )
+
+    reviewer = RunReviewer(wf_pool, wf_schema)
+    join_view = await reviewer.get_step_io_view(root_id, StepTarget.parse("fan.join"))
+    assert join_view is not None
+    assert join_view.result is not None
+    assert join_view.result.value == ["prefix-only"]
+    assert join_view.result.truncated is True
+    assert join_view.result.note is not None
+    assert "persistence cap" in join_view.result.note
+    assert has_truncated_value(join_view) is True
+
+    child_view = await reviewer.get_step_io_view(root_id, StepTarget.parse("downstream"))
+    assert child_view is not None
+    assert len(child_view.upstream) == 1
+    assert child_view.upstream[0].value is not None
+    assert child_view.upstream[0].value.truncated is True
+    assert has_truncated_value(child_view) is True

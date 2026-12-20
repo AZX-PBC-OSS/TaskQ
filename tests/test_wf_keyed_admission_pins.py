@@ -944,8 +944,8 @@ async def test_an_adopted_join_carries_the_stamp_and_feeds_depth_3(
     drain-first, unclaimed order (adoption of a pending row) only."""
     from taskq.ratelimit.refs import KeyedReservationRef
     from taskq.workflows._types import ConsumerBinding, _consumer_binding_doc
+    from taskq.workflows.api._fork_specs import node_retry_spec as _node_retry_spec
     from taskq.workflows.api._graph import rate_limit_names, reservation_names
-    from taskq.workflows.api._runner import _node_retry_spec
 
     class Nested(BaseModel):
         tenant_id: str

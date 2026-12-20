@@ -52,7 +52,7 @@ from typing import Annotated, Any, Final, cast
 
 import asyncpg
 import structlog
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, params
 from fastapi.responses import RedirectResponse, StreamingResponse
 from tors import truncate_to_bounds
 
@@ -377,7 +377,13 @@ _RUN_EXISTS_SQL = "SELECT 1 FROM \"{schema}\".jobs WHERE id = $1 AND step_key = 
 #: itself.
 _NODE_PANEL_META_SQL = (
     "SELECT id, retry_kind, map_index, trace_id, error_traceback, "
-    "metadata->>'error' AS captured_error "
+    "metadata->>'error' AS captured_error, "
+    # The source root's status in the same statement (one PK lookup): the
+    # fork affordance must match execute_fork's terminal-source gate, so a
+    # succeeded step under a still-running root never advertises a fork the
+    # engine would refuse with 409.
+    '(SELECT status::text FROM "{schema}".jobs WHERE id = $2 '
+    "AND step_key = '__flow__') AS root_status "
     'FROM "{schema}".jobs WHERE step_key = $1 '
     "AND (metadata->>'flow_id')::uuid = $2 AND step_key <> '__flow__' "
     "ORDER BY map_index LIMIT 1"
@@ -385,7 +391,9 @@ _NODE_PANEL_META_SQL = (
 
 _NODE_PANEL_CHILD_META_SQL = (
     "SELECT id, retry_kind, map_index, trace_id, error_traceback, "
-    "metadata->>'error' AS captured_error "
+    "metadata->>'error' AS captured_error, "
+    '(SELECT status::text FROM "{schema}".jobs WHERE id = $2 '
+    "AND step_key = '__flow__') AS root_status "
     'FROM "{schema}".jobs WHERE step_key = $1 '
     "AND (metadata->>'flow_id')::uuid = $2 AND map_index = $3::bigint "
     "AND step_key <> '__flow__'"
@@ -468,9 +476,17 @@ def _panel_io_from_step_io(io: Any) -> dict[str, object]:
         panel_io["input"] = io.input.value
     if io.result is not None and io.status == "succeeded":
         text = _json_dumps_str(io.result.value)
+        display_truncated = len(text) > _PANEL_FIELD_CAP_CHARS
+        collect_truncated = getattr(io, "wf_collect_truncated", None) is not None
         face: dict[str, object] = {
             "text": _bound_for_panel(text),
-            "truncated": len(text) > _PANEL_FIELD_CAP_CHARS,
+            # ``truncated`` measures whether the post-redaction served text
+            # crossed the panel display cap. ``value_truncated`` and
+            # ``redacted`` separately signal walk/persistence truncation and
+            # masking so the fork form never pre-fills incomplete or masked JSON.
+            "truncated": display_truncated,
+            "value_truncated": bool(io.result.truncated or collect_truncated),
+            "redacted": bool(io.result.redacted),
         }
         if io.result.note is not None:
             face["walk_note"] = io.result.note
@@ -896,6 +912,7 @@ def register_actions(router: APIRouter) -> None:
         schema: str = Depends(get_schema),
         map_index: int | None = None,
         wf_app: Any = Depends(get_workflow_app),
+        settings: TaskQSettings = Depends(get_settings),
         decisions_cursor: str | None = None,
         decisions_only: bool = False,
     ) -> dict[str, Any]:
@@ -946,7 +963,7 @@ def register_actions(router: APIRouter) -> None:
 
         # Lazy import: the admin package must not pull taskq.workflows in at
         # module import time.
-        from taskq.workflows import RunReviewer, StepTarget
+        from taskq.workflows import FORK_TERMINAL_STATUSES, RunReviewer, StepTarget
 
         reviewer = RunReviewer(
             pool,
@@ -1067,6 +1084,20 @@ def register_actions(router: APIRouter) -> None:
             ),
             "parent": dict(parent) | {"id": str(parent["id"])} if parent else None,
             "cache_hit": io.wf_cache_hit,
+            # The manual override + fork affordance belongs to whole succeeded
+            # steps of a TERMINAL run only, and only when actions and workflow
+            # definitions are both mounted (the same gates the fork service
+            # enforces: a still-running root would be refused 409 on submit).
+            # Fail closed when a direct Python caller omits settings and leaves
+            # FastAPI's default Depends descriptor in place.
+            "can_fork": bool(
+                not isinstance(settings, params.Depends)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: direct Python callers omit settings and receive FastAPI's default Depends marker.
+                and settings.admin_actions_enabled
+                and wf_app is not None
+                and io.status == "succeeded"
+                and io.map_index is None
+                and node_meta["root_status"] in FORK_TERMINAL_STATUSES
+            ),
             "blocking_reason": io.blocking_reason,
             "wf_route": io.wf_route,
             "wf_skip": io.wf_skip,

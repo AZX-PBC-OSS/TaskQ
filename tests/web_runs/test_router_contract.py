@@ -14,7 +14,7 @@ pytest.importorskip("httpx")
 import asyncpg
 import httpx
 import structlog.testing
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import Depends, FastAPI, HTTPException, Request
 
 import taskq.web.runs as runs_mod
 from taskq._json_response import orjson_response_class
@@ -31,6 +31,9 @@ _EXPECTED_PATHS = {
     "/runs/{run_id}/input",
     "/runs/{run_id}/steps",
     "/runs/{run_id}/trace",
+    "/runs/{run_id}/forks",
+    "/runs/{run_a}/diff/{run_b}",
+    "/runs/{run_a}/diff/{run_b}/steps/{step_key}",
     "/runs/{run_id}/steps/{step_key}/io",
     "/runs/{run_id}/decisions",
     "/jobs/{job_id}/tree",
@@ -129,6 +132,117 @@ def test_resolve_pg_pool_alone_is_accepted() -> None:
     assert router is not None
 
 
+@pytest.mark.parametrize(
+    "bad_dependencies",
+    [
+        pytest.param(object(), id="object"),
+        pytest.param("Depends(auth)", id="string"),
+        pytest.param([object()], id="entry"),
+    ],
+)
+def test_mutation_dependencies_reject_invalid_shapes(bad_dependencies: object) -> None:
+    with pytest.raises(TypeError, match="mutation_dependencies"):
+        create_router(
+            _UnrequestedPool(),
+            mutation_dependencies=bad_dependencies,  # pyright: ignore[reportArgumentType]  # Why: deliberately tests runtime validation of untyped host input.
+        )
+
+
+async def test_mutation_dependencies_attach_only_to_the_fork_mutation() -> None:
+    calls: list[str] = []
+
+    async def _guard() -> None:
+        calls.append("guard")
+        raise HTTPException(status_code=403, detail="mutation blocked")
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = (request, run_id, action)
+        calls.append("authorize_run")
+        return False
+
+    async def _authorize_runner() -> None:
+        calls.append("auth")
+        return None
+
+    router = _router(
+        allow_forks=True,
+        workflow_app=object(),
+        auth_dependency=_authorize_runner,
+        mutation_dependencies=[Depends(_guard)],
+        authorize_run=_authorize_run,
+    )
+    async with _client(router) as client:
+        post = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={"Idempotency-Key": "mutation-key"},
+            json={"overrides": {"step": 1}},
+        )
+        get = await client.get(f"/runs/{_RUN_ID}/forks")
+
+    assert post.status_code == 403
+    assert post.json() == {"detail": "mutation blocked"}
+    assert post.headers["cache-control"] == "no-store"
+    assert get.status_code == 403
+    assert calls == ["auth", "guard", "auth", "authorize_run"]
+
+
+@pytest.mark.parametrize(
+    ("allow_forks", "workflow_app"),
+    [
+        pytest.param(False, None, id="default-disabled"),
+        pytest.param(True, None, id="missing-workflow-app"),
+        pytest.param(False, object(), id="flag-false"),
+    ],
+)
+async def test_fork_mutation_fails_closed_when_disabled(
+    allow_forks: bool, workflow_app: object
+) -> None:
+    router = _router(allow_forks=allow_forks, workflow_app=workflow_app)
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={"Idempotency-Key": "valid-key"},
+            json={"overrides": {"step": 1}},
+        )
+
+    assert response.status_code == 403
+    assert "disabled" in response.json()["detail"]
+    assert response.headers["cache-control"] == "no-store"
+
+
+async def test_fork_post_rejects_unauthenticated_and_disabled_before_parsing_body() -> None:
+    async def _reject_unauthenticated() -> None:
+        raise HTTPException(status_code=401, detail="authentication required")
+
+    unauth_router = _router(
+        allow_forks=True,
+        workflow_app=object(),
+        auth_dependency=_reject_unauthenticated,
+    )
+    async with _client(unauth_router) as client:
+        unauth_resp = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={
+                "Content-Type": "application/json",
+                "Idempotency-Key": "valid-key",
+            },
+            content=b"{malformed-json",
+        )
+    assert unauth_resp.status_code == 401
+
+    disabled_router = _router(allow_forks=False, workflow_app=None)
+    async with _client(disabled_router) as client:
+        disabled_resp = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={
+                "Content-Type": "application/json",
+                "Idempotency-Key": "valid-key",
+            },
+            content=b"{malformed-json",
+        )
+    assert disabled_resp.status_code == 403
+
+
 def test_authorization_hooks_do_not_satisfy_the_auth_gate(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -159,15 +273,30 @@ async def test_pool_resolver_returning_none_is_503() -> None:
     assert response.headers["cache-control"] == "no-store"
 
 
+async def test_disabled_fork_refuses_before_resolving_the_pool() -> None:
+    router = create_router(resolve_pg_pool=lambda: None)
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={"Idempotency-Key": "valid-key"},
+            json={"overrides": {"step": 1}},
+        )
+
+    assert response.status_code == 403
+    assert "disabled" in response.json()["detail"]
+    assert response.headers["cache-control"] == "no-store"
+
+
 # ── OpenAPI ─────────────────────────────────────────────────────────────
 
 
-def test_openapi_exposes_all_ten_routes_with_explicit_response_schemas() -> None:
+def test_openapi_exposes_all_routes_with_explicit_response_schemas() -> None:
     schema = _app_with_router(_router()).openapi()
 
     assert set(schema["paths"]) == _EXPECTED_PATHS
     for path in _EXPECTED_PATHS:
         assert "get" in schema["paths"][path]
+    assert "post" not in schema["paths"]["/runs/{run_id}/forks"]
     components = schema["components"]["schemas"]
     for model_name in (
         "RunPageResponse",
@@ -175,12 +304,160 @@ def test_openapi_exposes_all_ten_routes_with_explicit_response_schemas() -> None
         "BoundedValueResponse",
         "StepSummaryPageResponse",
         "TraceEventPageResponse",
+        "ForkLinkPageResponse",
+        "ForkLinkResponse",
+        "RunDiffResponse",
+        "StepDiffViewResponse",
+        "StepDiffResponse",
+        "StepDiffOpResponse",
+        "StepTargetResponse",
         "StepIOViewResponse",
         "DecisionPageResponse",
         "JobTreeResponse",
         "LineageChildrenPageResponse",
     ):
         assert model_name in components
+
+
+def test_openapi_exposes_post_fork_only_when_enabled() -> None:
+    from taskq.workflows import WorkflowApp
+
+    schema = _app_with_router(_router(allow_forks=True, workflow_app=WorkflowApp())).openapi()
+    operations = schema["paths"]["/runs/{run_id}/forks"]
+
+    assert "post" in operations
+    assert {"200", "201", "504"} <= set(operations["post"]["responses"])
+    # The header and body are read manually inside the handler (after the auth
+    # and fork gates), so their OpenAPI contract comes from openapi_extra.
+    params = {
+        (param["name"], param["in"]): param for param in operations["post"].get("parameters", [])
+    }
+    assert ("run_id", "path") in params
+    assert params[("run_id", "path")]["required"] is True
+    assert ("Idempotency-Key", "header") in params
+    idempotency_param = params[("Idempotency-Key", "header")]
+    assert idempotency_param["required"] is True
+    assert idempotency_param["schema"]["minLength"] == 1
+    assert idempotency_param["schema"]["maxLength"] == 128
+    assert idempotency_param["schema"]["pattern"] == r"^[\x21-\x7e]{1,128}$"
+    request_body = operations["post"]["requestBody"]
+    assert request_body["required"] is True
+    body_schema = request_body["content"]["application/json"]["schema"]
+    assert body_schema["title"] == "ForkRunRequest"
+    assert body_schema["additionalProperties"] is False
+    components = schema["components"]["schemas"]
+    assert "ForkRunResponse" in components
+
+
+def test_fork_post_openapi_declares_error_matrix_and_problem_details_504() -> None:
+    from taskq.workflows import WorkflowApp
+
+    schema = _app_with_router(_router(allow_forks=True, workflow_app=WorkflowApp())).openapi()
+    responses = schema["paths"]["/runs/{run_id}/forks"]["post"]["responses"]
+
+    assert {
+        "200",
+        "201",
+        "400",
+        "403",
+        "404",
+        "409",
+        "413",
+        "415",
+        "422",
+        "429",
+        "504",
+    } <= set(responses)
+    content_504 = responses["504"].get("content", {})
+    assert "application/problem+json" in content_504, responses["504"]
+
+
+async def test_host_raised_http_exception_details_propagate_unchanged() -> None:
+    from fastapi import HTTPException
+
+    # A host dependency speaks its own error envelope; the runs router
+    # passes the detail through verbatim instead of flattening it into the
+    # string-detail shape the shared body-boundary helpers use.
+    async def _auth() -> str:
+        raise HTTPException(
+            status_code=401,
+            detail={"error": "host_token_invalid", "detail": "host auth refused the token"},
+        )
+
+    router = _router(
+        allow_forks=True,
+        workflow_app=object(),
+        auth_dependency=_auth,
+    )
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={"Idempotency-Key": "valid-key"},
+            json={"overrides": {"step": 1}},
+        )
+
+    assert response.status_code == 401
+    assert response.json() == {
+        "detail": {"error": "host_token_invalid", "detail": "host auth refused the token"}
+    }
+    assert response.headers["cache-control"] == "no-store"
+
+
+async def test_fork_post_flattens_shared_body_errors_to_runs_string_detail_envelope() -> None:
+    from taskq.workflows import WorkflowApp
+
+    async def _principal() -> str:
+        return "operator-alice"
+
+    router = _router(
+        allow_forks=True,
+        workflow_app=WorkflowApp(),
+        auth_dependency=_principal,
+    )
+    async with _client(router) as client:
+        unsupported = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={
+                "Content-Type": "text/plain",
+                "Idempotency-Key": "valid-key-415",
+            },
+            content=b"{}",
+        )
+        bad_length = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": "not-a-number",
+                "Idempotency-Key": "valid-key-400",
+            },
+            content=b"{}",
+        )
+        oversized = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": "99999999",
+                "Idempotency-Key": "valid-key-413",
+            },
+            content=b"{}",
+        )
+
+    assert unsupported.status_code == 415
+    assert isinstance(unsupported.json()["detail"], str), unsupported.json()
+    assert bad_length.status_code == 400
+    assert isinstance(bad_length.json()["detail"], str), bad_length.json()
+    assert oversized.status_code == 413
+    assert isinstance(oversized.json()["detail"], str), oversized.json()
+
+
+def test_fork_error_detail_truncation_reports_the_dropped_count() -> None:
+    detail = runs_mod._safe_fork_error_detail(  # pyright: ignore[reportPrivateUsage]  # Why: the runs error envelope's own bound is the contract under test.
+        ValueError("x" * 1_100)
+    )
+
+    assert len(detail) <= 1_024
+    assert "more characters" in detail
+    assert not detail.endswith("xxx")
 
 
 def test_openapi_operation_ids_are_unique() -> None:
@@ -190,7 +467,21 @@ def test_openapi_operation_ids_are_unique() -> None:
         operation["operationId"]
         for path_item in schema["paths"].values()
         for method, operation in path_item.items()
-        if method in {"get", "head"}
+        if method in {"get", "post", "head"}
+    ]
+
+    assert len(operation_ids) == len(set(operation_ids))
+
+
+def test_openapi_operation_ids_are_unique_with_fork_enabled() -> None:
+    from taskq.workflows import WorkflowApp
+
+    schema = _app_with_router(_router(allow_forks=True, workflow_app=WorkflowApp())).openapi()
+    operation_ids = [
+        operation["operationId"]
+        for path_item in schema["paths"].values()
+        for method, operation in path_item.items()
+        if method in {"get", "post", "head"}
     ]
 
     assert len(operation_ids) == len(set(operation_ids))
@@ -281,6 +572,7 @@ async def test_authorize_list_runs_propagates_host_http_exception() -> None:
         pytest.param(f"/runs/{_RUN_ID}/input", "read_io", id="input"),
         pytest.param(f"/runs/{_RUN_ID}/steps", "read", id="steps"),
         pytest.param(f"/runs/{_RUN_ID}/trace", "read", id="trace"),
+        pytest.param(f"/runs/{_RUN_ID}/forks", "read", id="forks"),
         pytest.param(f"/runs/{_RUN_ID}/steps/step/io", "read_io", id="step-io"),
         pytest.param(f"/runs/{_RUN_ID}/decisions", "read", id="decisions"),
     ],
@@ -435,6 +727,176 @@ async def test_authorize_job_unexpected_error_is_generic_500() -> None:
     assert "hunter2" not in response.text
 
 
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param(f"/runs/{_RUN_ID}/diff/{_JOB_ID}", id="run-diff"),
+        pytest.param(f"/runs/{_RUN_ID}/diff/{_JOB_ID}/steps/step", id="step-diff"),
+    ],
+)
+@pytest.mark.parametrize("denied_side", ["a", "b"])
+async def test_diff_routes_authorize_both_runs_with_diff_action_and_hide_denial(
+    path: str, denied_side: str
+) -> None:
+    denied_id = _RUN_ID if denied_side == "a" else _JOB_ID
+    calls: list[tuple[UUID, str]] = []
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> object:
+        _ = request
+        calls.append((run_id, action))
+        return run_id != denied_id
+
+    router = _router(authorize_run=_authorize_run)
+    async with _client(router) as client:
+        response = await client.get(path)
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "not authorized"}
+    assert response.headers["cache-control"] == "no-store"
+    # The step-diff route serves the same redacted I/O views as the step
+    # I/O route, so it authorizes "read_io" alongside "diff" on both runs.
+    expected_actions = {"diff", "read_io"} if path.endswith("/steps/step") else {"diff"}
+    assert set(calls) == {
+        (run_id, action) for run_id in (_RUN_ID, _JOB_ID) for action in expected_actions
+    }
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        pytest.param(f"/runs/{_RUN_ID}/diff/{_JOB_ID}", id="run-diff"),
+        pytest.param(f"/runs/{_RUN_ID}/diff/{_JOB_ID}/steps/step", id="step-diff"),
+    ],
+)
+@pytest.mark.parametrize("denied_side", ["a", "b"])
+async def test_diff_routes_propagate_host_404_authorization_exception(
+    path: str, denied_side: str
+) -> None:
+    denied_id = _RUN_ID if denied_side == "a" else _JOB_ID
+    calls: list[tuple[UUID, str]] = []
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> object:
+        _ = request
+        calls.append((run_id, action))
+        if run_id == denied_id:
+            raise HTTPException(status_code=404, detail="hidden")
+        return True
+
+    router = _router(authorize_run=_authorize_run)
+    async with _client(router) as client:
+        response = await client.get(path)
+
+    assert response.status_code == 404
+    assert response.json() == {"detail": "hidden"}
+    assert response.headers["cache-control"] == "no-store"
+    expected_actions = {"diff", "read_io"} if path.endswith("/steps/step") else {"diff"}
+    assert set(calls) == {
+        (run_id, action) for run_id in (_RUN_ID, _JOB_ID) for action in expected_actions
+    }
+
+
+async def test_fork_mutation_authorizes_action_fork_before_any_write() -> None:
+    calls: list[tuple[UUID, str]] = []
+
+    async def _authorize_run(request: Request, run_id: UUID, action: str) -> bool:
+        _ = request
+        calls.append((run_id, action))
+        return False
+
+    async def _auth() -> str:
+        return "operator-contract"
+
+    router = _router(
+        allow_forks=True,
+        workflow_app=object(),
+        auth_dependency=_auth,
+        authorize_run=_authorize_run,
+    )
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={"Idempotency-Key": "valid-key"},
+            json={"overrides": {"step": 1}},
+        )
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "not authorized"}
+    assert response.headers["cache-control"] == "no-store"
+    assert calls == [(_RUN_ID, "fork")]
+
+
+@pytest.mark.parametrize(
+    "idempotency_key",
+    [
+        pytest.param(None, id="missing"),
+        pytest.param("", id="empty"),
+        pytest.param("k" * 129, id="over-long"),
+        pytest.param("bad key", id="space"),
+        pytest.param("bad\tkey", id="tab"),
+    ],
+)
+async def test_fork_mutation_rejects_invalid_idempotency_key_without_querying(
+    idempotency_key: str | None,
+) -> None:
+    async def _auth() -> str:
+        return "operator-contract"
+
+    router = _router(
+        allow_forks=True,
+        workflow_app=object(),
+        auth_dependency=_auth,
+    )
+    headers = {} if idempotency_key is None else {"Idempotency-Key": idempotency_key}
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers=headers,
+            json={"overrides": {"step": 1}},
+        )
+
+    assert response.status_code == 400
+    assert "Idempotency-Key" in response.json()["detail"]
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize(
+    ("path", "expected_status"),
+    [
+        pytest.param(
+            f"/runs/{_RUN_ID}/diff/{_JOB_ID}?"
+            + "&".join(f"value_target=step-{index}" for index in range(17)),
+            400,
+            id="too-many-value-targets",
+        ),
+        pytest.param(
+            f"/runs/{_RUN_ID}/diff/{_JOB_ID}?value_target=bad/key",
+            400,
+            id="invalid-value-target",
+        ),
+        pytest.param(
+            f"/runs/{_RUN_ID}/diff/{_JOB_ID}/steps/__flow__",
+            400,
+            id="reserved-step-key",
+        ),
+        pytest.param(
+            f"/runs/{_RUN_ID}/diff/{_JOB_ID}/steps/step?map_index=-1",
+            422,
+            id="negative-map-index",
+        ),
+    ],
+)
+async def test_diff_routes_validate_targets_before_querying(
+    path: str, expected_status: int
+) -> None:
+    router = _router()
+    async with _client(router) as client:
+        response = await client.get(path)
+
+    assert response.status_code == expected_status
+    assert "detail" in response.json()
+    assert response.headers["cache-control"] == "no-store"
+
+
 # ── Invalid query and target validation ─────────────────────────────────
 
 
@@ -475,6 +937,27 @@ async def test_invalid_query_or_target_is_rejected_without_querying(
     assert response.headers["cache-control"] == "no-store"
 
 
+async def test_fork_request_rejects_client_supplied_principal() -> None:
+    async def _auth() -> str:
+        return "operator-contract"
+
+    router = _router(
+        allow_forks=True,
+        workflow_app=object(),
+        auth_dependency=_auth,
+    )
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={"Idempotency-Key": "valid-key"},
+            json={"overrides": {"step": 1}, "principal": "client-supplied"},
+        )
+
+    assert response.status_code == 422
+    assert response.headers["cache-control"] == "no-store"
+    assert any(error["loc"][-1] == "principal" for error in response.json()["detail"])
+
+
 async def test_validation_error_preserves_fastapi_422_shape() -> None:
     router = _router()
     async with _client(router) as client:
@@ -485,6 +968,117 @@ async def test_validation_error_preserves_fastapi_422_shape() -> None:
     assert isinstance(detail, list)
     assert detail[0]["loc"][-1] == "limit"
     assert response.headers["cache-control"] == "no-store"
+
+
+async def test_fork_validation_error_does_not_echo_rejected_override_input() -> None:
+    secret = "sk-live-rejected-override-secret"
+    router = _router(allow_forks=True, workflow_app=object())
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers={"Idempotency-Key": "valid-key"},
+            json={"overrides": [{"score": secret}]},
+        )
+
+    assert response.status_code == 422
+    assert secret not in response.text
+    detail = response.json()["detail"]
+    assert isinstance(detail, list)
+    assert detail[0]["loc"][-1] == "overrides"
+    assert response.headers["cache-control"] == "no-store"
+
+
+async def test_fork_post_rejects_duplicate_idempotency_key_headers_before_db() -> None:
+    class _NoQueryPool:
+        def acquire(self, *args: object, **kwargs: object) -> Any:
+            _ = (args, kwargs)
+            raise AssertionError("duplicate Idempotency-Key reached PostgreSQL")
+
+    async def _principal() -> str:
+        return "alice"
+
+    router = create_router(
+        _NoQueryPool(),  # type: ignore[arg-type]  # Why: stub proves no DB work runs on duplicate headers.
+        schema="taskq",
+        workflow_app=object(),
+        allow_forks=True,
+        auth_dependency=_principal,
+    )
+    async with _client(router) as client:
+        response = await client.post(
+            f"/runs/{_RUN_ID}/forks",
+            headers=[
+                ("Idempotency-Key", "first-key"),
+                ("Idempotency-Key", "second-key"),
+                ("Content-Type", "application/json"),
+            ],
+            content=b'{"input": 1}',
+        )
+
+    assert response.status_code == 400, response.text
+    assert response.json() == {"detail": "multiple Idempotency-Key headers were supplied"}
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("reader_position", ["mutation_dependency", "auth_dependency"])
+async def test_fork_post_with_body_reading_dependency_reuses_cached_body_and_enforces_cap(
+    reader_position: str,
+) -> None:
+    from fastapi import Depends
+
+    observed_bodies: list[object] = []
+
+    async def _read_body_guard(request: Request) -> None:
+        observed_bodies.append(await request.json())
+
+    async def _auth_plain() -> str:
+        return "alice"
+
+    async def _auth_body_reader(request: Request) -> str:
+        observed_bodies.append(await request.json())
+        return "alice"
+
+    router = _router(
+        allow_forks=True,
+        workflow_app=object(),
+        auth_dependency=_auth_body_reader if reader_position == "auth_dependency" else _auth_plain,
+        mutation_dependencies=(
+            [Depends(_read_body_guard)] if reader_position == "mutation_dependency" else None
+        ),
+        max_fork_body_bytes=64,
+    )
+    async with _client(router) as client:
+        # Invalid schema field proves the handler actually parsed the replayed
+        # body without hanging on an already-drained ASGI receive channel.
+        invalid_resp = await asyncio.wait_for(
+            client.post(
+                f"/runs/{_RUN_ID}/forks",
+                headers={"Idempotency-Key": "guard-key", "Content-Type": "application/json"},
+                content=b'{"unknown_field": 1}',
+            ),
+            timeout=3.0,
+        )
+        # An oversized already-buffered body still trips the 413 cap (sent as
+        # a chunked stream without Content-Length so the cap check runs on the
+        # cached buffer rather than the Content-Length header).
+        oversized_payload = b'{"input": "' + (b"x" * 100) + b'"}'
+
+        async def _chunks() -> Any:
+            yield oversized_payload
+
+        oversized_resp = await asyncio.wait_for(
+            client.post(
+                f"/runs/{_RUN_ID}/forks",
+                headers={"Idempotency-Key": "guard-key-2", "Content-Type": "application/json"},
+                content=_chunks(),
+            ),
+            timeout=3.0,
+        )
+
+    assert invalid_resp.status_code == 422, invalid_resp.text
+    assert observed_bodies[0] == {"unknown_field": 1}
+    assert oversized_resp.status_code == 413, oversized_resp.text
+    assert oversized_resp.json() == {"detail": "request body exceeds the configured limit"}
 
 
 async def test_postgres_outage_returns_503_and_logs_classified_warning() -> None:

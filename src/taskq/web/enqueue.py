@@ -61,7 +61,6 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationErro
 from pydantic_core import PydanticCustomError
 from pydantic_core.core_schema import ErrorType
 from starlette.exceptions import HTTPException as StarletteHTTPException
-from starlette.types import Message
 
 from taskq import _json
 from taskq._json_response import orjson_response_class
@@ -82,6 +81,11 @@ from taskq.exceptions import (
 )
 from taskq.obs import get_logger
 from taskq.settings import TaskQSettings
+from taskq.web._body import (
+    bounded_body_request,
+    single_idempotency_key_header,
+    validate_json_post_headers,
+)
 from taskq.web._pg_errors import PG_UNAVAILABLE_EXCEPTIONS
 from taskq.web._routing import HeadForGetRoute
 from taskq.web._settings import resolve_router_settings
@@ -338,15 +342,6 @@ def _http_error(
     )
 
 
-def _payload_too_large_response(max_body_bytes: int) -> Response:
-    return _error_response(
-        413,
-        "payload_too_large",
-        "request body exceeds the configured limit",
-        extra={"max_body_bytes": max_body_bytes},
-    )
-
-
 def _sanitized_validation_errors(
     errors: Sequence[Mapping[str, Any]],
     *,
@@ -522,14 +517,7 @@ def _resolve_idempotency_key(
     *,
     header_key: str | None = None,
 ) -> str | None:
-    header_values = request.headers.getlist("idempotency-key")
-    if len(header_values) > 1:
-        raise _http_error(
-            400,
-            "conflicting_idempotency_key",
-            "multiple Idempotency-Key headers were supplied",
-        )
-    resolved_header = header_values[0] if header_values else header_key
+    resolved_header = single_idempotency_key_header(request, fallback=header_key)
     if resolved_header is None:
         return body_key
     if body_key is not None and body_key != resolved_header:
@@ -557,54 +545,6 @@ def _extract_trace_context(request: Request) -> _TraceContext | None:
         trace_id=format(span_context.trace_id, "032x"),
         span_id=format(span_context.span_id, "016x"),
     )
-
-
-def _is_json_media_type(value: str) -> bool:
-    media_type = value.split(";", 1)[0].strip().lower()
-    if media_type == "application/json":
-        return True
-    return (
-        media_type.startswith("application/")
-        and media_type.endswith("+json")
-        and len(media_type) > len("application/+json")
-    )
-
-
-def _validate_post_headers(request: Request, max_body_bytes: int) -> Response | None:
-    content_types = request.headers.getlist("content-type")
-    if len(content_types) != 1 or not _is_json_media_type(content_types[0]):
-        return _error_response(
-            415,
-            "unsupported_media_type",
-            "Content-Type must be application/json",
-        )
-
-    content_lengths = request.headers.getlist("content-length")
-    if content_lengths:
-        if len(content_lengths) != 1:
-            return _error_response(
-                400,
-                "invalid_request",
-                "Content-Length must be a single non-negative integer",
-            )
-        raw_length = content_lengths[0]
-        if not raw_length or not raw_length.isascii() or not raw_length.isdigit():
-            return _error_response(
-                400,
-                "invalid_request",
-                "Content-Length must be a single non-negative integer",
-            )
-        # Compare normalized decimal strings instead of calling int() on a
-        # very large header. Python rejects conversions above its digit
-        # limit, which would otherwise turn a plain oversized declaration into
-        # a 500 instead of the required 413.
-        normalized_length = raw_length.lstrip("0") or "0"
-        max_length = str(max_body_bytes)
-        if len(normalized_length) > len(max_length) or (
-            len(normalized_length) == len(max_length) and normalized_length > max_length
-        ):
-            return _payload_too_large_response(max_body_bytes)
-    return None
 
 
 def create_router(
@@ -751,32 +691,15 @@ def create_router(
             original_handler = super().get_route_handler()
 
             async def handle_enqueue_request(request: Request) -> Response:
-                if request.method == "POST":
-                    header_error = _validate_post_headers(request, effective_max_body_bytes)
-                    if header_error is not None:
-                        return header_error
-                    received_bytes = 0
-                    raw_receive = request.receive
-
-                    async def bounded_receive() -> Message:
-                        nonlocal received_bytes
-                        message = await raw_receive()
-                        if message["type"] == "http.request":
-                            received_bytes += len(message.get("body", b""))
-                            if received_bytes > effective_max_body_bytes:
-                                raise _http_error(
-                                    413,
-                                    "payload_too_large",
-                                    "request body exceeds the configured limit",
-                                    extra={"max_body_bytes": effective_max_body_bytes},
-                                )
-                        return message
-
-                    bounded_request = Request(request.scope, receive=bounded_receive)
-                else:
-                    bounded_request = request
-
                 try:
+                    if request.method == "POST":
+                        # The shared boundary helpers raise typed HTTPExceptions
+                        # with dict details; the handlers below re-emit them in
+                        # this router's error envelope.
+                        validate_json_post_headers(request, effective_max_body_bytes)
+                        bounded_request = bounded_body_request(request, effective_max_body_bytes)
+                    else:
+                        bounded_request = request
                     return await original_handler(bounded_request)
                 except RequestValidationError as exc:
                     return _request_validation_response(exc)

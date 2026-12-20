@@ -46,7 +46,7 @@ pay law — the guide carries the pattern + the negative example).
 
 from __future__ import annotations
 
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import Any, Final, Literal
@@ -61,7 +61,11 @@ from taskq.workflows.api._graph import (
     Promise,
     WorkflowBuildError,
     active_graph,
+    alias_visit_key,
+    resolve_type_alias,
+    union_types,
 )
+from taskq.workflows.api._hints import body_hint_namespaces, body_hints, inner_fn
 
 __all__ = [
     "Done",
@@ -233,6 +237,75 @@ def escalation_bindings(
     )
 
 
+def _loop_done_types(
+    annotation: object,
+    seen: frozenset[tuple[object, ...]] = frozenset(),
+    *,
+    globalns: Mapping[str, object] | None = None,
+    localns: Mapping[str, object] | None = None,
+) -> list[object]:
+    """Collect ``Done`` payload types from a loop body's return annotation.
+
+    Non-``Done`` members (``Refine``, plain data) contribute nothing.
+    ``Annotated`` validation metadata (Field constraints, discriminators)
+    rides on the payloads extracted beneath it, so a constrained payload
+    stays constrained for whole-node override validation. A recursive alias
+    reference contributes nothing on revisit, so the walk terminates instead
+    of overflowing the recursion stack.
+    """
+    from types import UnionType
+    from typing import Annotated, Union, get_args, get_origin
+
+    key = alias_visit_key(annotation)
+    if key is not None:
+        if key in seen:
+            return []
+        seen = seen | {key}
+    resolved = resolve_type_alias(annotation, globalns=globalns, localns=localns)
+    origin = get_origin(resolved)
+    if resolved is Done or origin is Done:
+        args = get_args(resolved)
+        return [args[0] if args else object]
+    if origin is Annotated:
+        args = get_args(resolved)
+        if not args:
+            return [resolved]
+        return [
+            Annotated[payload, *args[1:]]
+            for payload in _loop_done_types(args[0], seen, globalns=globalns, localns=localns)
+        ]
+    if origin is Union or origin is UnionType or origin is list:
+        collected: list[object] = []
+        for member in get_args(resolved):
+            collected.extend(_loop_done_types(member, seen, globalns=globalns, localns=localns))
+        return collected
+    return []
+
+
+def _loop_result_type(body: BodyFn) -> object:
+    """The loop's result type: the payload type of its ``Done[...]`` return.
+
+    A loop body returns ``Done[Payload] | Refine[Carry]``; the loop node's
+    persisted result is the ``Done`` payload, so a whole-node fork override
+    validates against that payload type.
+    """
+    try:
+        inner = inner_fn(body)
+        if not callable(inner):
+            return object
+        # The lossless projection: Annotated validation metadata must
+        # survive to the TypeAdapter that validates whole-node overrides.
+        hints = body_hints(inner, include_extras=True)
+        if "return" not in hints:
+            return object
+        globalns, localns = body_hint_namespaces(inner)
+        return union_types(_loop_done_types(hints["return"], globalns=globalns, localns=localns))
+    except Exception:
+        # An unexpected alias-resolution failure degrades to the documented
+        # unknown type; compilation never crashes on an annotation.
+        return object
+
+
 def loop(
     name: str,
     body: BodyFn,
@@ -340,6 +413,7 @@ def loop(
         loop_spec=spec,
         loop_body=body,
         loop_until=until,
+        result_type=_loop_result_type(body),
     )
     graph.add(node)
     return Promise(name, object, graph)

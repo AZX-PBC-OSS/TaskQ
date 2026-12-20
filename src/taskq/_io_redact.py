@@ -152,28 +152,53 @@ def redact_json_doc(
     (``reason``/``tool``/``args``) in persisted ``wf_signals.payload`` (the
     document ``HitlClient._context`` reads ``payload.get("reason")`` from).
     """
+    return _redact_json_doc_tracked(doc, redact=redact)[0]
+
+
+def _redact_json_doc_tracked(
+    doc: object,
+    *,
+    redact: Callable[[str], str] | None = None,
+) -> tuple[object, bool]:
+    """:func:`redact_json_doc`'s walk, also reporting whether masking changed anything.
+
+    The flag is true when any string value or string object key was modified
+    (including a collision ordinal). Container normalization alone (a tuple
+    becoming the list its JSON encoding produces) is not redaction and does
+    not set it, so a presentation surface can refuse to pre-fill a value as
+    if it were the operator's own text exactly when the served text is masked.
+    """
+    changed = False
 
     def _walk(value: object) -> object:
+        nonlocal changed
         if isinstance(value, str):
-            return redact_text(value, redact=redact)
+            masked = redact_text(value, redact=redact)
+            if masked != value:
+                changed = True
+            return masked
         if isinstance(value, dict):
             # The cast is the jsonb boundary's declared contract (RFC 8259:
             # the wire's object keys are strings), matching the decode's shape.
             walked: dict[object, object] = {}
             for key, item in cast("dict[object, object]", value).items():
                 masked_key = mask_document_string(key) if isinstance(key, str) else key
+                if isinstance(key, str) and masked_key != key:
+                    changed = True
                 unique = masked_key
                 ordinal = 2
                 while unique in walked:
                     unique = f"{masked_key}[{ordinal}]"
                     ordinal += 1
+                if unique != masked_key:
+                    changed = True
                 walked[unique] = _walk(item)
             return walked
         if isinstance(value, list | tuple):
             return [_walk(item) for item in cast("list[object] | tuple[object, ...]", value)]
         return value
 
-    return _walk(doc)
+    return _walk(doc), changed
 
 
 @dataclass(frozen=True, slots=True)
@@ -207,9 +232,12 @@ class BoundedValueView:
     """One display value after the bounded pre-trim and the redaction chain.
 
     ``value`` is the served, redacted document; ``truncated`` is true when
-    either bounded projection cut anything; ``note`` names the cut in plain
-    language (``None`` when the whole document fit). ``nodes_walked`` and
-    ``chars_served`` are the final projection census the note reports.
+    either bounded projection cut anything; ``redacted`` is true when the
+    redaction chain actually modified a string value or object key (a
+    presentation surface must never offer the masked text as if it were the
+    operator's own); ``note`` names the cut in plain language (``None`` when
+    the whole document fit). ``nodes_walked`` and ``chars_served`` are the
+    final projection census the note reports.
     """
 
     value: object
@@ -217,6 +245,7 @@ class BoundedValueView:
     note: str | None = None
     nodes_walked: int = 0
     chars_served: int = 0
+    redacted: bool = False
 
 
 def _walk_note(chars: int, nodes: int, cut_sites: int) -> str:
@@ -367,12 +396,13 @@ def bounded_value_view(
     """
     effective_budget = budget if budget is not None else WalkBudget()
     projected, _, _, _, first_cuts = _project_bounded(doc, effective_budget)
-    redacted = redact_json_doc(projected, redact=redact)
+    redacted, redacted_changed = _redact_json_doc_tracked(projected, redact=redact)
     value, _, nodes, chars, second_cuts = _project_bounded(redacted, effective_budget)
     cut_sites = first_cuts + second_cuts
     return BoundedValueView(
         value=value,
         truncated=cut_sites > 0,
+        redacted=redacted_changed,
         note=_walk_note(chars, nodes, cut_sites) if cut_sites > 0 else None,
         nodes_walked=nodes,
         chars_served=chars,

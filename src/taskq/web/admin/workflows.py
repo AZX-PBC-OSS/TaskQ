@@ -32,6 +32,7 @@ from fastapi import Depends, HTTPException, Request
 from fastapi.responses import HTMLResponse
 from jinja2 import Environment
 
+from taskq._io_redact import redact_text
 from taskq._json import dumps_str as _json_dumps_str
 from taskq._json import loads as _json_loads
 from taskq._query import InvalidQueryError
@@ -56,6 +57,8 @@ from taskq.web.admin._wf_actions import (
     RERUN_REFUSED_BANNER,
     register_actions,
 )
+from taskq.web.admin._wf_diff import register_diff_page
+from taskq.web.admin._wf_fork import register_fork_action
 from taskq.web.admin._wf_rows import (
     NOT_INSTALLED,
     RunView,
@@ -75,6 +78,9 @@ _RUNS_PAGE_SIZE = 200
 #: The workflow detail page's trace render cap and per-event data bound.
 _TRACE_PAGE_SIZE = 200
 _TRACE_DATA_DISPLAY_LIMIT = 2_000
+#: The run page's child-forks list cap (the first page of the indexed lineage
+#: query; the page names when more forks exist beyond the visible rows).
+_CHILD_FORK_PAGE_SIZE = 50
 
 
 def _trace_data_text(data: object) -> str | None:
@@ -263,6 +269,8 @@ def register(router: AdminRouter) -> None:
     if not router.workflows_enabled:
         return
     register_actions(router)
+    register_fork_action(router)
+    register_diff_page(router)
 
     @router.get("/workflows", response_class=HTMLResponse)
     async def workflows_page(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
@@ -409,6 +417,21 @@ def register(router: AdminRouter) -> None:
             )
         except InvalidQueryError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        forks_page = await reviewer.list_forks(run_id, limit=_CHILD_FORK_PAGE_SIZE)
+        child_forks = [
+            {
+                "run_id": str(link.run_id),
+                "workflow": link.workflow,
+                "status": link.status,
+                "created_at": link.created_at.isoformat(),
+                "finished_at": link.finished_at.isoformat() if link.finished_at else None,
+                "overridden_steps": list(link.overridden_steps),
+                "from_steps": list(link.from_steps),
+                "input_replaced": link.input_replaced,
+                "reason": None if link.reason is None else redact_text(link.reason),
+            }
+            for link in forks_page.items
+        ]
         trace_events = [
             {
                 "occurred_at": event.occurred_at.isoformat(),
@@ -513,6 +536,8 @@ def register(router: AdminRouter) -> None:
             # the cancel route's redirect lands here, on the named refusal —
             # never on a 400 wall.
             refusal_banner=_refusal_banner(request),
+            child_forks=child_forks,
+            child_forks_truncated=forks_page.next_cursor is not None,
             events=[
                 dict(e)
                 | {
@@ -521,6 +546,7 @@ def register(router: AdminRouter) -> None:
                     # detail's jsonb (asyncpg hands it as str without a
                     # codec) parses here so the template can render what
                     # was refused, not just that a row exists.
+                    "reason": (redact_text(e["reason"]) if isinstance(e["reason"], str) else None),
                     "detail": (
                         _json_loads(e["detail"]) if isinstance(e["detail"], str) else e["detail"]
                     ),

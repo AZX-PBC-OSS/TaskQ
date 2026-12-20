@@ -150,6 +150,13 @@ class KReport(BaseModel):
     ref: str
 
 
+type AliasedExitReturn = KReport | Exit[KReport]
+
+
+async def _aliased_exit_body(ctx: StepContext, d: KDoc) -> AliasedExitReturn:
+    return Exit(KReport(ref="exit:" + d.doc_id))
+
+
 async def _k_route_source(ctx: StepContext, d: KDoc) -> list[KText | KAudio]:
     CALLS["k_source"] = CALLS.get("k_source", 0) + 1
     return [KText(text="t-" + d.doc_id), KAudio(url="a-" + d.doc_id)]
@@ -432,6 +439,19 @@ def test_k5_cache_on_an_exit_returning_body_refuses() -> None:
     assert "cache" in message and ("Exit" in message or "exit" in message), (
         f"The refusal does not name the Exit+cache combination: {message!r}"
     )
+
+
+def test_cache_on_a_pep695_aliased_exit_return_refuses() -> None:
+    app = WorkflowApp()
+
+    @app.workflow("aliased_exit_cache")
+    def aliased_exit_flow() -> Promise[object]:
+        e = step(_aliased_exit_body, KDoc(doc_id="d1"), key="exit", cache=True)
+        return build(step(_k5_tail, e, key="tail"))
+
+    with pytest.raises((WorkflowBuildError, WorkflowValidationError)) as exc_info:
+        app.get("aliased_exit_cache")
+    assert "cache" in str(exc_info.value) and "exit" in str(exc_info.value).lower()
 
 
 # ── the eviction door (the purge verb) ─────────────────────────────
