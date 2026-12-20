@@ -230,7 +230,7 @@ def _version() -> str:
     """Return the installed ``taskq-py`` version, resolved once per process.
 
     Why cached: ``importlib.metadata.version`` walks the site-packages
-    metadata on every call (~300µs, benchmarks/ab_otel_hotspots.py), and
+    metadata on every call (~300µs), and
     :func:`get_tracer` runs per span and per enqueue -- the lookup alone
     was ~700µs of every job's telemetry tax.  The installed version cannot
     change while the process runs, so a single lookup is exact.

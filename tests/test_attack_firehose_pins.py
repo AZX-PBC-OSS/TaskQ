@@ -1,9 +1,9 @@
-"""Attack-firehose pins: the event pipeline's bounds under a 10k/s flood.
+"""Event pipeline bounds under a 10k events/second flood.
 
-The flood campaign measured five surfaces under a 10k events/second
-retry-storm hypothesis (benchmarks/attack_firehose_*.py, numbers in the
-branch's report). These pins hold the bounds the flood found holding, at
-the flood's own magnitude, so a regression cannot re-open them quietly:
+The flood measurements covered the event pipeline under a 10k
+events/second retry-storm hypothesis. These pins hold the bounds the
+flood found holding, at the flood's own magnitude, so a regression
+cannot re-open them quietly:
 
   1. the coalesced flush's statement bound: 10k dirty buffers coalesce
      into statements of at most ``_FLUSH_BATCH_ROWS`` rows and at most

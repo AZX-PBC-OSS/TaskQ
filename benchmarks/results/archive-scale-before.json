@@ -1,9 +1,9 @@
 {
   "schema": 1,
   "recorded_at": "2026-09-27T16:30:00+00:00",
-  "name": "archive-scale-red-probe",
+  "name": "archive-scale-before",
   "meta": {
-    "purpose": "The 100k-archive red-probe series behind the numbers cited in migration 01.00.21_01, src/taskq/web/admin/jobs.py's UNION-shape comment, and tests/test_scan_budget.py's docstrings. Measured during the scale campaign on PostgreSQL 18.6 (timescale/timescaledb:2.30.1-pg18 image run vanilla), a 100,000-row jobs_archive seeded by the campaign's seed shape, the admin page statement built by taskq.web.admin.jobs._build_paginated_sql verbatim, EXPLAIN (ANALYZE, FORMAT JSON). The 10M-scale series these legs extend is benchmarks/results/archive-scale.json (pagination_pathology).",
+    "purpose": "The 100k-archive before-and-after measurements behind the numbers cited in migration 01.00.21_01, src/taskq/web/admin/jobs.py's UNION-shape comment, and tests/test_scan_budget.py's docstrings. Measured on PostgreSQL 18.6 (timescale/timescaledb:2.30.1-pg18 image run vanilla), a 100,000-row jobs_archive seeded with the scale campaign's seed shape, the admin page statement built by taskq.web.admin.jobs._build_paginated_sql verbatim, EXPLAIN (ANALYZE, FORMAT JSON). The 10M-scale series these legs extend is benchmarks/results/archive-scale.json (pagination_pathology).",
     "page_size": 51,
     "archive_rows": 100000,
     "python": "3.13"

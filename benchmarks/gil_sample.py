@@ -11,7 +11,7 @@ Because the workload is a single CPU-bound Python thread, every sample
 of the worker thread is a GIL-holding sample - the same population
 py-spy ``--gil`` would report.
 
-Outputs (in benchmarks/):
+Outputs (under benchmarks/results/):
   - ``dispatch_gil.raw``    py-spy-style collapsed stacks (``a;b;c count``)
   - ``dispatch_flame.svg``  classic flamegraph rendered from those stacks
   - stdout: top-15 GIL-holding leaf frames by sample count
@@ -31,7 +31,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import stress_dispatch
 
-OUT_DIR = os.path.dirname(os.path.abspath(__file__))
+OUT_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "results")
 RAW_PATH = os.path.join(OUT_DIR, "dispatch_gil.raw")
 SVG_PATH = os.path.join(OUT_DIR, "dispatch_flame.svg")
 
@@ -69,6 +69,7 @@ def _collapse(samples: list[list[str]]) -> dict[tuple[str, ...], int]:
 
 
 def write_raw(collapsed: dict[tuple[str, ...], int]) -> None:
+    os.makedirs(OUT_DIR, exist_ok=True)
     with open(RAW_PATH, "w", encoding="utf-8") as f:
         for stack, count in sorted(collapsed.items(), key=lambda kv: -kv[1]):
             f.write(f"{';'.join(stack)} {count}\n")
@@ -156,6 +157,7 @@ def write_flamegraph(collapsed: dict[tuple[str, ...], int]) -> None:
 
     emit(root, pad, width - 2 * pad, 0)
     out.write("</svg>\n")
+    os.makedirs(OUT_DIR, exist_ok=True)
     with open(SVG_PATH, "w", encoding="utf-8") as f:
         f.write(out.getvalue())
     print(f"flamegraph: {SVG_PATH} ({os.path.getsize(SVG_PATH):,} bytes, depth {max_depth})")

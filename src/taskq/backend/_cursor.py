@@ -256,7 +256,7 @@ class JobOrdering:
         (the or defeats the extraction -- measured, the wrapped shape
         filter-scans from the index start, 58k rows removed per page at a
         100k archive, where the bare compare seeks;
-        benchmarks/results/archive-scale-red-probe.json carries the full
+        benchmarks/results/archive-scale-before.json carries the full
         A/B series). The caller then
         renders the NULL range as its own ordered branch and appends the
         two (the admin page builder's UNION ALL shape); the flag exists

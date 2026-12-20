@@ -36,7 +36,7 @@ Pins, one per hot path:
   cursor predicate defeated index-condition extraction (23.9 ms per
   cursor page, 58k rows removed by filter, at a 100k archive; the bare
   row compare seeks at 0.13 ms —
-  benchmarks/results/archive-scale-red-probe.json, the full A/B
+  benchmarks/results/archive-scale-before.json, the full A/B
   series). The
   behavioral half walks five real pages against a reference ORDER BY and
   asserts row identity, so the two-branch shape cannot quietly drop or

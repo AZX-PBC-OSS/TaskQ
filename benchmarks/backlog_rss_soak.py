@@ -1,35 +1,24 @@
-"""The memory soak, compressed time: a real worker drains ~50k jobs while
-its RSS is sampled; the slope is pinned as a benchmark artifact.
+"""Worker-loop memory soak: measure resident-set growth while draining a backlog.
 
-The ops question: does the dispatch loop's resident set grow with the
-jobs it has processed (a leak — a cache keyed by job id, an accumulation
-in an OTel span buffer, a context registry nothing drains) or does it
-hold flat? At toy scale nothing shows; at 50k jobs a 1 KiB/job leak is
-50 MB of slope. This soak runs the REAL worker (``worker_main_async``:
-real dispatch loop, real LISTEN/NOTIFY, real terminal writes) over 50k
-trivial jobs and samples this process's VmRSS (from ``/proc/self/status``
-— the kernel's own accounting, no sampler overhead on the loop) every
-``SAMPLE_EVERY`` completed jobs. The worker runs on the caller's event
-loop, so the process the soak samples IS the worker's process.
+A real worker (``worker_main_async``: real dispatch loop, real LISTEN/NOTIFY,
+real terminal writes) drains a backlog of trivial jobs while the process
+samples its RSS every ``SAMPLE_EVERY`` completed jobs. The worker runs on
+this process's event loop, so the sampled process is the worker process.
 
-The pinned quantity is the least-squares RSS slope over the samples,
-bytes per job, plus the peak. "Flat-or-sublinear" is the artifact's
-claim to make, with the arithmetic stated: the soak's own threshold is
-``SLOPE_BOUND_BYTES_PER_JOB`` (2 KiB/job — at 50k jobs that is ≤100 MB of
-growth, the envelope a bounded loop may legitimately warm up inside:
-pool growth, caches with real eviction, JIT/code warm); a slope beyond
-the bound means retention proportional to jobs processed. This run's
-verdict is recorded in the artifact; the artifact is the pin (there is
-deliberately no CI test asserting another machine's RSS: the number is
-load- and allocator-sensitive, and the campaign's contract is that the
-MEASURED slope is committed and traceable, per the house rule).
+The recorded quantity is the least-squares RSS slope in bytes per processed
+job plus the peak. The threshold is ``SLOPE_BOUND_BYTES_PER_JOB`` (2 KiB
+per job, at most 100 MB over 50k jobs), the envelope a bounded loop may
+warm up inside; a slope above that indicates retention proportional to
+jobs processed.
 
-Correctness is asserted before the slope is trusted: all 50k jobs must
+Correctness is asserted before the slope is trusted: every seeded job must
 be claimed exactly once and reach succeeded (attempts capped at 1).
 
-Read-only with respect to src/; writes only its own artifact
-``results/backlog-rss-soak.json``. Container labeled with
-``creator_labels()``. SERIAL: load-sensitive.
+Read-only with respect to src/; writes a JSON artifact under
+benchmarks/results/. Use ``--dsn`` to reuse a PostgreSQL instance instead
+of starting a container, ``--smoke`` for a quick end-to-end run, ``--keep``
+to leave the container and schema behind, and ``--out`` to choose the
+artifact path.
 
 Run: .venv/bin/python benchmarks/backlog_rss_soak.py [--jobs 50000]
 """
@@ -38,7 +27,9 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
+import os
 import statistics
 import subprocess
 import sys
@@ -54,6 +45,17 @@ from taskq.actor import actor  # pyright: ignore[reportPrivateUsage]
 
 sys.path.insert(0, str(Path(__file__).parent))
 
+from backlog_support import (  # pyright: ignore[reportMissingImports]  # Why: the sys.path bootstrap above is the benchmarks/ convention.
+    ProvisionedPostgres,
+    artifact_path,
+    drop_schema,
+    environment_metadata,
+    start_postgres_container,
+    stop_postgres_container,
+    unique_schema,
+    wait_ready,
+)
+
 from taskq._ids import new_job_id  # pyright: ignore[reportPrivateUsage]
 from taskq.backend._enqueue import (  # pyright: ignore[reportPrivateUsage]
     _enqueue_batch_fast,  # Why: the private function is the COPY enqueue path; the seed must ride the production hot path.
@@ -62,32 +64,26 @@ from taskq.backend._protocol import EnqueueArgs  # pyright: ignore[reportPrivate
 from taskq.backend._sql_templates import render  # pyright: ignore[reportPrivateUsage]
 from taskq.migrate import apply_pending  # pyright: ignore[reportPrivateUsage]
 from taskq.settings import WorkerSettings  # pyright: ignore[reportPrivateUsage]
-from taskq.testing._shared_containers import creator_labels  # pyright: ignore[reportPrivateUsage]
 from taskq.worker import worker_main_async  # pyright: ignore[reportPrivateUsage]
 
 IMAGE = "postgres:18.6"
-CONTAINER = "tq-rss-soak"
-PORT = 55731
-DSN = f"postgresql://taskq:taskq@localhost:{PORT}/taskq"
-SCHEMA = "tq_rss_soak"
 
 SERVER_FLAGS = ["-c", "max_connections=100", "-c", "shared_buffers=256MB"]
 
 SOAK_JOBS = 50_000
+SMOKE_JOBS = 200
 ENQUEUE_CHUNK = 5_000
 SAMPLE_EVERY = 500
-SLOPE_BOUND_BYTES_PER_JOB = 2 * 1024  # 2 KiB/job: ≤100 MB over the 50k soak
+SLOPE_BOUND_BYTES_PER_JOB = 2 * 1024  # 2 KiB/job: <=100 MB over the 50k soak
 
-ACTOR = "soak_probe"
-QUEUE = "soak_q"
+SOAK_ACTOR = "soak_actor"
+SOAK_QUEUE = "soak_q"
 
 RESULTS_DIR = Path(__file__).parent / "results"
 RESULTS_NAME = "backlog-rss-soak.json"
 
-_KEEP = False
-
 # The soak's samples and counter live at module level: the actor body (a
-# module-level def — get_type_hints cannot resolve function-local classes,
+# module-level def; get_type_hints cannot resolve function-local classes,
 # so the handler and its payload model must be module-scope) writes them
 # and the driver reads them, one event loop, no lock.
 SAMPLES: list[tuple[int, int]] = []  # (jobs succeeded, VmRSS KiB)
@@ -101,7 +97,7 @@ class SoakPayload(BaseModel):
 
 
 @actor
-async def soak_probe(payload: SoakPayload) -> dict[str, Any]:
+async def soak_actor(payload: SoakPayload) -> dict[str, Any]:
     """The soaked body: count, sample the RSS on the cadence, return."""
     _COUNT["done"] += 1
     if _COUNT["done"] % SAMPLE_EVERY == 0:
@@ -109,57 +105,28 @@ async def soak_probe(payload: SoakPayload) -> dict[str, Any]:
     return {"ok": True}
 
 
-def run(cmd: list[str]) -> str:
-    # Why noqa: the benchmark's own fixed docker arguments, never user input.
-    out = subprocess.run(cmd, check=True, capture_output=True, text=True)  # noqa: S603  # Why: benchmark-controlled docker CLI invocation.
-    return out.stdout.strip()
-
-
-def start_container() -> None:
-    run(["docker", "rm", "-f", CONTAINER])
-    label_args: list[str] = []
-    for k, v in creator_labels().items():
-        label_args += ["--label", f"{k}={v}"]
-    run(
-        [
-            "docker",
-            "run",
-            "-d",
-            "--rm",
-            "--name",
-            CONTAINER,
-            *label_args,
-            "-e",
-            "POSTGRES_USER=taskq",
-            "-e",
-            "POSTGRES_PASSWORD=taskq",
-            "-e",
-            "POSTGRES_DB=taskq",
-            "-p",
-            f"{PORT}:5432",
-            IMAGE,
-            "postgres",
-            *SERVER_FLAGS,
-        ]
-    )
-
-
-def stop_container() -> None:
-    subprocess.run(["docker", "rm", "-f", CONTAINER], capture_output=True)  # noqa: S603, S607  # Why: benchmark teardown of its own fixed-name container.
-
-
 def read_rss_kib() -> int:
-    """VmRSS from /proc/self/status — the kernel's own accounting."""
-    with open("/proc/self/status") as f:
-        for line in f:
-            if line.startswith("VmRSS:"):
-                return int(line.split()[1])
-    raise RuntimeError("VmRSS not found in /proc/self/status")
+    """Return current RSS in KiB from /proc on Linux or ps on macOS."""
+    status_path = Path("/proc/self/status")
+    if status_path.is_file():
+        with status_path.open(encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+        raise RuntimeError("VmRSS not found in /proc/self/status")
+    out = subprocess.run(  # noqa: S603  # Why: fixed ps arguments for this process only.
+        ["ps", "-o", "rss=", "-p", str(os.getpid())],  # noqa: S607  # Why: ps is resolved from PATH.
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return int(out.stdout.strip())
 
 
 def slope_per_job(samples: list[tuple[int, int]]) -> float:
-    """Least-squares slope of RSS (KiB) against jobs completed, in
-    bytes per job."""
+    """Least-squares slope of RSS (KiB) against jobs completed, in bytes per job."""
+    if not samples:
+        raise RuntimeError("no RSS samples were collected")
     xs = [x for x, _ in samples]
     ys = [y for _, y in samples]
     mx = statistics.fmean(xs)
@@ -167,160 +134,219 @@ def slope_per_job(samples: list[tuple[int, int]]) -> float:
     sxx = sum((x - mx) ** 2 for x in xs)
     sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True))
     if sxx == 0:
-        return 0.0
-    return (sxy / sxx) * 1024  # KiB/job → bytes/job
+        raise RuntimeError("RSS slope requires at least two distinct job-count samples")
+    return (sxy / sxx) * 1024  # KiB/job to bytes/job
 
 
-async def main() -> None:
-    global _KEEP, SOAK_JOBS
-    ap = argparse.ArgumentParser(description="Worker-loop RSS soak")
-    ap.add_argument("--jobs", type=int, default=SOAK_JOBS)
-    ap.add_argument("--keep", action="store_true")
-    args = ap.parse_args()
-    _KEEP = args.keep
-    SOAK_JOBS = args.jobs
-
+async def run_soak(
+    args: argparse.Namespace,
+    *,
+    dsn: str,
+    schema: str,
+    jobs: int,
+    sample_every: int,
+    provisioned: ProvisionedPostgres | None,
+) -> None:
     t_start = time.perf_counter()
-    start_container()
-    for _ in range(90):
+    if provisioned is not None:
+        await wait_ready(dsn, label="postgres")
+
+    pool = await asyncpg.create_pool(dsn, min_size=1, max_size=2)
+    schema_created = False
+    try:
+        conn = await asyncpg.connect(dsn)
+        schema_created = True
         try:
-            conn = await asyncpg.connect(DSN)
-            await conn.close()
-            break
-        except Exception:  # Why: readiness probe
-            await asyncio.sleep(1)
-    else:
-        raise RuntimeError("postgres never became ready")
-
-    conn = await asyncpg.connect(DSN)
-    try:
-        await conn.execute(f'DROP SCHEMA IF EXISTS "{SCHEMA}" CASCADE')
-        await apply_pending(conn, schema=SCHEMA)
-        await conn.execute(
-            f'INSERT INTO "{SCHEMA}".actor_config (actor, queue) VALUES ($1, $2) '  # noqa: S608  # Why: schema is a benchmark-controlled constant.
-            "ON CONFLICT DO NOTHING",
-            ACTOR,
-            QUEUE,
-        )
-    finally:
-        await conn.close()
-
-    # Enqueue the whole soak corpus up front (COPY hot path), then boot
-    # the real worker with until_idle: it drains and exits on its own.
-    pool = await asyncpg.create_pool(DSN, min_size=1, max_size=2)
-    templates = render(SCHEMA)
-    print(f"seeding {SOAK_JOBS:,} jobs", flush=True)
-    seeded_ids: list[Any] = []
-    done = 0
-    while done < SOAK_JOBS:
-        n = min(ENQUEUE_CHUNK, SOAK_JOBS - done)
-        args_list = [
-            EnqueueArgs(
-                id=new_job_id(),
-                actor=ACTOR,
-                queue=QUEUE,
-                payload={"i": done + k},
-                max_attempts=1,
-                retry_kind="transient",
-                scheduled_at=None,
+            await apply_pending(conn, schema=schema)
+            await conn.execute(
+                f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2) '  # noqa: S608  # Why: schema is a benchmark-controlled identifier.
+                "ON CONFLICT DO NOTHING",
+                SOAK_ACTOR,
+                SOAK_QUEUE,
             )
-            for k in range(n)
-        ]
-        wrote = await _enqueue_batch_fast(pool, templates, SCHEMA, args_list)
-        assert wrote == n
-        seeded_ids.extend(a.id for a in args_list)
-        done += n
+        finally:
+            await conn.close()
+        templates = render(schema)
+        print(f"seeding {jobs:,} jobs into schema {schema}", flush=True)
+        done = 0
+        while done < jobs:
+            n = min(ENQUEUE_CHUNK, jobs - done)
+            args_list = [
+                EnqueueArgs(
+                    id=new_job_id(),
+                    actor=SOAK_ACTOR,
+                    queue=SOAK_QUEUE,
+                    payload={"i": done + k},
+                    max_attempts=1,
+                    retry_kind="transient",
+                    scheduled_at=None,
+                )
+                for k in range(n)
+            ]
+            wrote = await _enqueue_batch_fast(pool, templates, schema, args_list)
+            assert wrote == n
+            done += n
 
-    settings = WorkerSettings.load_from_dict(
-        {
-            "TASKQ_PG_DSN": DSN,
-            "TASKQ_SCHEMA_NAME": SCHEMA,
-            "TASKQ_QUEUES": QUEUE,
-            "TASKQ_MAX_CONCURRENCY": "4",
-            "TASKQ_HEALTH_ENABLED": "false",
-        }
-    )
-
-    samples = SAMPLES
-    _count = _COUNT
-    _baseline = read_rss_kib()
-
-    print(f"worker draining (baseline RSS {_baseline:,} KiB)", flush=True)
-    t0 = time.perf_counter()
-    worker_task = asyncio.create_task(
-        worker_main_async(settings, actor_registry={ACTOR: soak_probe}, until_idle=True),
-        name="rss-soak-worker",
-    )
-    await worker_task
-    wall = time.perf_counter() - t0
-    print(f"drained in {wall:.1f}s", flush=True)
-    await pool.close()
-
-    # Correctness before the slope is trusted: every seeded job reached
-    # succeeded (attempts capped at 1, so exactly-once is enforced).
-    conn = await asyncpg.connect(DSN)
-    try:
-        succeeded = await conn.fetchval(
-            f"SELECT count(*) FROM \"{SCHEMA}\".jobs WHERE status = 'succeeded'"  # noqa: S608  # Why: schema is a benchmark-controlled constant.
+        settings = WorkerSettings.load_from_dict(
+            {
+                "TASKQ_PG_DSN": dsn,
+                "TASKQ_SCHEMA_NAME": schema,
+                "TASKQ_QUEUES": SOAK_QUEUE,
+                "TASKQ_MAX_CONCURRENCY": "4",
+                "TASKQ_HEALTH_ENABLED": "false",
+            }
         )
-        assert succeeded == SOAK_JOBS, (succeeded, SOAK_JOBS)
+
+        SAMPLES.clear()
+        _COUNT["done"] = 0
+        baseline = read_rss_kib()
+        print(f"worker draining (baseline RSS {baseline:,} KiB)", flush=True)
+        t0 = time.perf_counter()
+        worker_task = asyncio.create_task(
+            worker_main_async(settings, actor_registry={SOAK_ACTOR: soak_actor}, until_idle=True),
+            name="rss-soak-worker",
+        )
+        try:
+            await worker_task
+        except BaseException:
+            worker_task.cancel()
+            with contextlib.suppress(BaseException):
+                await worker_task
+            raise
+        wall = time.perf_counter() - t0
+        print(f"drained in {wall:.1f}s", flush=True)
+
+        succeeded = await pool.fetchval(
+            f"SELECT count(*) FROM \"{schema}\".jobs WHERE status = 'succeeded'"  # noqa: S608  # Why: schema is a benchmark-controlled identifier.
+        )
+        assert succeeded == jobs, (succeeded, jobs)
+
+        samples = list(SAMPLES)
+        slope = slope_per_job(samples)
+        peak_kib = max(y for _, y in samples)
+        growth_mb = (peak_kib - baseline) / 1024
+        verdict = (
+            "flat-or-sublinear"
+            if slope <= SLOPE_BOUND_BYTES_PER_JOB
+            else "leak-shaped (over bound)"
+        )
+        print(
+            f"RSS: baseline {baseline:,} KiB -> peak {peak_kib:,} KiB (+{growth_mb:,.1f} MB); "
+            f"slope {slope:,.0f} bytes/job over {len(samples)} samples: {verdict}",
+            flush=True,
+        )
+
+        env = await environment_metadata(
+            dsn,
+            mode="smoke" if args.smoke else "full",
+            flags={
+                "jobs": jobs,
+                "sample_every": sample_every,
+                "keep": args.keep,
+                "dsn_provided": args.dsn is not None,
+                "out": args.out,
+            },
+        )
+        results = {
+            "schema": 1,
+            "recorded_at": datetime.now(UTC).isoformat(),
+            "meta": {
+                "image": provisioned.image if provisioned is not None else None,
+                "container": (
+                    f"{provisioned.container}:{provisioned.port}"
+                    if provisioned is not None
+                    else None
+                ),
+                "schema_name": schema,
+                "jobs": jobs,
+                "concurrency": 4,
+                "sample_every": sample_every,
+                "samples": len(samples),
+                "worker": "worker_main_async(until_idle=True): the real dispatch loop",
+                "rss_source": "/proc/self/status VmRSS on Linux, ps RSS on macOS (the worker process)",
+                "slope_bound_bytes_per_job": SLOPE_BOUND_BYTES_PER_JOB,
+                "bound_arithmetic": (
+                    f"2 KiB/job x {jobs:,} jobs = {2 * jobs / 1024:,.1f} MB growth "
+                    "envelope: pool/cache warm-up for a bounded loop; a slope beyond it is "
+                    "retention proportional to jobs processed"
+                ),
+                "wall_s": time.perf_counter() - t_start,
+            },
+            "environment": env,
+            "drain_wall_s": wall,
+            "rss_baseline_kib": baseline,
+            "rss_peak_kib": peak_kib,
+            "rss_growth_mb": growth_mb,
+            "slope_bytes_per_job": slope,
+            "verdict": verdict,
+            "samples": samples,
+            "all_jobs_succeeded": True,
+        }
+        path = artifact_path(RESULTS_DIR, RESULTS_NAME, smoke=args.smoke, out=args.out)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(results, indent=2, default=str) + "\n")
+        print(f"\nresults -> {path}")
     finally:
-        await conn.close()
+        try:
+            await pool.close()
+        finally:
+            if not args.keep and schema_created:
+                await drop_schema(dsn, schema)
+            elif args.keep:
+                print(f"kept schema {schema}", flush=True)
 
-    slope = slope_per_job(samples)
-    peak_kib = max(y for _, y in samples) if samples else _baseline
-    growth_mb = (peak_kib - _baseline) / 1024
-    verdict = (
-        "flat-or-sublinear" if slope <= SLOPE_BOUND_BYTES_PER_JOB else "LEAK-SHAPED (over bound)"
+
+def main() -> None:
+    global SAMPLE_EVERY
+    ap = argparse.ArgumentParser(description="Worker-loop RSS soak")
+    ap.add_argument(
+        "--dsn", default=None, help="reuse this PostgreSQL DSN instead of starting a container"
     )
-    print(
-        f"RSS: baseline {_baseline:,} KiB → peak {peak_kib:,} KiB (+{growth_mb:,.1f} MB); "
-        f"slope {slope:,.0f} bytes/job over {len(samples)} samples — {verdict}",
-        flush=True,
+    ap.add_argument("--jobs", type=int, default=None)
+    ap.add_argument(
+        "--out", default=None, help="artifact path (defaults to results/backlog-rss-soak.json)"
     )
+    ap.add_argument(
+        "--smoke",
+        action="store_true",
+        help="run a small end-to-end check without overwriting canonical artifacts",
+    )
+    ap.add_argument(
+        "--keep", action="store_true", help="keep the container and schema after the run"
+    )
+    args = ap.parse_args()
 
-    if not _KEEP:
-        stop_container()
+    jobs = args.jobs if args.jobs is not None else (SMOKE_JOBS if args.smoke else SOAK_JOBS)
+    sample_every = max(1, min(25, jobs // 4)) if args.smoke else SAMPLE_EVERY
+    SAMPLE_EVERY = sample_every
+    schema = unique_schema("tq_rss_soak")
 
-    results = {
-        "schema": 1,
-        "recorded_at": datetime.now(UTC).isoformat(),
-        "meta": {
-            "image": IMAGE,
-            "container": f"{CONTAINER}:{PORT}",
-            "jobs": SOAK_JOBS,
-            "concurrency": 4,
-            "sample_every": SAMPLE_EVERY,
-            "samples": len(samples),
-            "worker": "worker_main_async(until_idle=True): the real dispatch loop",
-            "rss_source": "/proc/self/status VmRSS (the worker process)",
-            "slope_bound_bytes_per_job": SLOPE_BOUND_BYTES_PER_JOB,
-            "bound_arithmetic": (
-                f"2 KiB/job x {SOAK_JOBS:,} jobs = {2 * SOAK_JOBS / 1024:,.0f} MB growth "
-                "envelope: pool/cache warm-up for a bounded loop; a slope beyond it is "
-                "retention proportional to jobs processed"
-            ),
-            "python": sys.version.split()[0],
-            "wall_s": time.perf_counter() - t_start,
-        },
-        "drain_wall_s": wall,
-        "rss_baseline_kib": _baseline,
-        "rss_peak_kib": peak_kib,
-        "rss_growth_mb": growth_mb,
-        "slope_bytes_per_job": slope,
-        "verdict": verdict,
-        "samples": samples,
-        "all_jobs_succeeded": True,
-    }
-    RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-    path = RESULTS_DIR / RESULTS_NAME
-    path.write_text(json.dumps(results, indent=2, default=str) + "\n")
-    print(f"\nresults → {path}")
+    provisioned = None
+    if args.dsn is None:
+        provisioned = start_postgres_container(
+            name_prefix="taskq-rss-soak",
+            image=IMAGE,
+            server_flags=SERVER_FLAGS,
+        )
+        dsn = provisioned.dsn
+    else:
+        dsn = args.dsn
+
+    try:
+        asyncio.run(
+            run_soak(
+                args,
+                dsn=dsn,
+                schema=schema,
+                jobs=jobs,
+                sample_every=sample_every,
+                provisioned=provisioned,
+            )
+        )
+    finally:
+        if provisioned is not None and not args.keep:
+            stop_postgres_container(provisioned.container)
 
 
 if __name__ == "__main__":
-    try:
-        asyncio.run(main())
-    finally:
-        if not _KEEP:
-            stop_container()
+    main()

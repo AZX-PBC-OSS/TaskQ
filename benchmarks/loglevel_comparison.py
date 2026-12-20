@@ -1,30 +1,24 @@
-"""Log-level A/B: the ``TASKQ_LOG_EVENTS_LEVEL`` knob's CPU delta, measured.
+"""Log-level comparison: the ``TASKQ_LOG_EVENTS_LEVEL`` knob's CPU delta.
 
-The hot-path audit (benchmarks/results/hotpath-profile.{json,md} on the
-audit-perf branch) attributed ~23% of the worker's on-CPU time to the
-logging pipeline: ~2 ``state-change`` INFO lines per job through
-structlog -> stdlib -> orjson, every line a STREAMING DUPLICATE of a
-``job_events`` row the same transaction just committed. This harness
-measures what the knob's ``warning`` level honestly buys back.
+The worker's logging pipeline emits about two ``state-change`` INFO lines
+per job through structlog, stdlib, and orjson. Each line duplicates a
+``job_events`` row that the same transaction already committed. This
+harness measures the CPU saved when ``TASKQ_LOG_EVENTS_LEVEL=warning``
+drops those happy-path lines before serialization while still emitting
+anomalies and preserving the ``job_events`` ledger.
 
-Shape (the audit harness's, benchmarks/hotpath_load.py): a REAL worker
-subprocess (the production ``worker_main`` bootstrap, 8 actors, one
-queue) draining continuously-enqueued non-batch jobs; a client role
-enqueues via the backend; an orchestrate role owns the schema, runs the
-A/B INTERLEAVED (a b a b a b - the audit's interleaved discipline, so
-drift and thermal effects hit both arms equally), samples the worker's
-CPU from /proc/<pid>/stat (utime+stime) around each drain, and - with
-``--profile`` - runs the worker under cProfile to attribute the
-structlog share directly:
+The harness follows the shape of ``benchmarks/hotpath_load.py``: a real
+worker subprocess (the production ``worker_main`` bootstrap, 8 actors,
+one queue) drains continuously enqueued non-batch jobs. A client role
+enqueues through the backend, and an orchestrate role owns the schema,
+runs the A/B comparison interleaved so drift and thermal effects hit both
+arms equally, samples worker CPU from /proc/<pid>/stat (utime plus
+stime) around each drain, and with ``--profile`` runs the worker under
+cProfile to attribute the structlog share directly:
 
-    python benchmarks/loglevel_ab.py orchestrate --jobs 4000
+    python benchmarks/loglevel_comparison.py orchestrate --jobs 4000
 
-Artifacts: benchmarks/results/loglevel-cpu-delta.{json,md}. The claim
-the numbers serve: at ``warning`` the per-job happy-path lines are gone
-before the serialization cost (one frozenset lookup per event at the
-filter, then the line is dropped), the anomaly stream still emits, and
-the job_events ledger is untouched - the CPU delta is the honest
-reduction of the audit's 23%.
+Artifacts: benchmarks/results/loglevel-cpu-delta.{json,md}.
 """
 
 from __future__ import annotations
@@ -163,9 +157,9 @@ def run_worker(dsn: str, schema: str, events_level: str, profile_out: str | None
 
 
 async def client_enqueue(dsn: str, schema: str, jobs: int) -> dict:
-    """Continuous enqueue at the backend layer (the audit harness's
-    client shape: non-batch enqueue, batches of 100 to keep the client's
-    own overhead off the worker's critical path)."""
+    """Continuous enqueue at the backend layer (non-batch enqueue in
+    batches of 100 so the client's own overhead stays off the worker's
+    critical path)."""
     import asyncpg
 
     from taskq.backend._protocol import EnqueueArgs
@@ -336,9 +330,8 @@ async def orchestrate(args) -> dict:
     await pool.close()
     await _migrate(dsn, schema)
 
-    # Interleaved A/B: i0-info, i0-warning, i1-info, i1-warning, ... - the
-    # audit's interleaved discipline, so drift and thermal effects hit
-    # both arms equally.
+    # Interleaved A/B: i0-info, i0-warning, i1-info, i1-warning, so drift
+    # and thermal effects hit both arms equally.
     interleaved: list[tuple[str, int]] = []
     for i in range(args.runs):
         interleaved.append(("info", i))
@@ -353,8 +346,8 @@ async def orchestrate(args) -> dict:
         return vals[len(vals) // 2]
 
     summary: dict = {
-        "what": "TASKQ_LOG_EVENTS_LEVEL=warning vs info: the worker's CPU per drained job, interleaved A/B (the audit harness's shape: real worker_main subprocess, 8 actors, non-batch enqueue)",
-        "harness": "benchmarks/loglevel_ab.py (roles: worker / client / orchestrate)",
+        "what": "TASKQ_LOG_EVENTS_LEVEL=warning vs info: the worker's CPU per drained job, interleaved A/B (real worker_main subprocess, 8 actors, non-batch enqueue)",
+        "harness": "benchmarks/loglevel_comparison.py (roles: worker / client / orchestrate)",
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "jobs_per_run": jobs,
         "runs_per_level": args.runs,

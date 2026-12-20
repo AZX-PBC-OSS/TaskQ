@@ -7,7 +7,7 @@ Roles (separate processes, orchestrated by ``orchestrate``):
     python benchmarks/hotpath_load.py client --dsn ... --schema ... --jobs 20000
     python benchmarks/hotpath_load.py orchestrate --dsn ... --schema ... --jobs 20000
 
-The worker role is TaskQ's REAL worker bootstrap (``worker_main`` — same
+The worker role is TaskQ's REAL worker bootstrap (``worker_main``, the same
 entry point as ``examples/worker.py``) running N registered actors on one
 queue, optionally wrapped in cProfile (``--profile`` writes a
 ``cProfile`` dump into results/) and with tracemalloc job-count-targeted
@@ -16,7 +16,7 @@ jobs; at K and 2K the process dumps a tracemalloc snapshot so the
 diff / K is the bytes+objects per job).
 
 The client role enqueues continuously (enqueue_batch_fast, batches of
-100) until ``--jobs`` are accepted, then exits — the worker keeps
+100) until ``--jobs`` are accepted, then exits while the worker keeps
 draining.
 
 The orchestrate role owns the schema lifecycle, launches the worker,
