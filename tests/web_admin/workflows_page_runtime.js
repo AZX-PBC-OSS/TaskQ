@@ -277,7 +277,28 @@ const PANEL_PAYLOADS = {
         timeline: [],
         can_fork: true,
         io: io({
-            result: { text: '{"note": "…__WALK_PRUNED__"}', truncated: true, redacted: false },
+            result: { text: '{"note": "…__WALK_PRUNED__"}', truncated: true, value_truncated: false, redacted: false },
+        }),
+        children: [],
+        children_total: 0,
+    },
+    valueCut: {
+        key: "valueCut",
+        job_id: "job-value-cut",
+        map_index: null,
+        status: "succeeded",
+        attempt: 1,
+        max_attempts: 1,
+        retry_kind: null,
+        trace_id: null,
+        cache_hit: null,
+        error_class: null,
+        error_message: null,
+        parent: null,
+        timeline: [],
+        can_fork: true,
+        io: io({
+            result: { text: '["prefix-only"]', truncated: false, value_truncated: true, redacted: false },
         }),
         children: [],
         children_total: 0,
@@ -718,6 +739,7 @@ async function pageScenario() {
                 snapshotNode("done", "succeeded"),
                 snapshotNode("masked", "succeeded"),
                 snapshotNode("cut", "succeeded"),
+                snapshotNode("valueCut", "succeeded"),
             ],
         });
         await settleAll();
@@ -1032,7 +1054,7 @@ async function pageScenario() {
 
         // ── a redacted or truncated result is never pre-filled ─────────
         const noPrefill = {};
-        for (const nodeKey of ["masked", "cut"]) {
+        for (const nodeKey of ["masked", "cut", "valueCut"]) {
             const openLink = mustQuery(
                 rowFor(doc, cssEscape, nodeKey),
                 '[data-wf-node-open="' + nodeKey + '"]'

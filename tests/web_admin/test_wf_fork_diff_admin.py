@@ -16,7 +16,7 @@ import types
 import uuid
 from collections.abc import Iterator
 from types import SimpleNamespace
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, cast
 
 import asyncpg
 import pytest
@@ -345,7 +345,11 @@ def test_the_run_page_script_never_pre_fills_a_redacted_or_truncated_result() ->
     facts = workflows_page_runtime_report()
     no_prefill = facts["fork"]["noPrefill"]
 
-    for node_key, reason in (("masked", "redacted"), ("cut", "truncated")):
+    for node_key, reason in (
+        ("masked", "redacted"),
+        ("cut", "display-truncated"),
+        ("valueCut", "value-truncated"),
+    ):
         case = no_prefill[node_key]
         assert case["formPresent"] is True, (node_key, case)
         assert case["overrideValue"] == "", (
@@ -1549,6 +1553,7 @@ def test_node_panel_result_face_carries_walk_truncation_and_redaction_flags() ->
 
     from taskq._io_redact import BoundedValueView
     from taskq.web.admin._wf_actions import (  # pyright: ignore[reportPrivateUsage]  # Why: the panel's JSON I/O face is this suite's owning contract.
+        _PANEL_FIELD_CAP_CHARS,
         _panel_io_from_step_io,
     )
 
@@ -1570,25 +1575,52 @@ def test_node_panel_result_face_carries_walk_truncation_and_redaction_flags() ->
         )
 
     clean = _face(BoundedValueView(value={"n": 1}, truncated=False, redacted=False))
-    assert clean["result"] == {"text": '{"n":1}', "truncated": False, "redacted": False}
+    assert clean["result"] == {
+        "text": '{"n":1}',
+        "truncated": False,
+        "value_truncated": False,
+        "redacted": False,
+    }
 
     walk_cut = _face(BoundedValueView(value={"n": 1}, truncated=True, redacted=False))
-    assert walk_cut["result"] == {"text": '{"n":1}', "truncated": True, "redacted": False}, (
-        "a walk-truncated result is short of the full value even when it fits the panel cap"
+    assert walk_cut["result"] == {
+        "text": '{"n":1}',
+        "truncated": False,
+        "value_truncated": True,
+        "redacted": False,
+    }, (
+        "a walk-truncated result keeps display truncated false when post-redaction "
+        "text fits the panel cap, and sets value_truncated so fork pre-fill refuses it"
     )
 
     collect_cut = _face(
         BoundedValueView(value=["a", "b"], truncated=False, redacted=False),
         wf_collect_truncated={"count": 3},
     )
-    assert collect_cut["result"] == {"text": '["a","b"]', "truncated": True, "redacted": False}, (
-        "a persistence-truncated bounded collect must never pre-fill as a complete override"
+    assert collect_cut["result"] == {
+        "text": '["a","b"]',
+        "truncated": False,
+        "value_truncated": True,
+        "redacted": False,
+    }, "a persistence-truncated bounded collect must never pre-fill as a complete override"
+
+    display_cut = _face(
+        BoundedValueView(
+            value={"blob": "x" * (_PANEL_FIELD_CAP_CHARS + 50)},
+            truncated=False,
+            redacted=False,
+        )
     )
+    display_result = cast("dict[str, object]", display_cut["result"])
+    assert display_result["truncated"] is True
+    assert display_result["value_truncated"] is False
+    assert display_result["redacted"] is False
 
     masked = _face(BoundedValueView(value={"token": "***"}, truncated=False, redacted=True))
     assert masked["result"] == {
         "text": '{"token":"***"}',
         "truncated": False,
+        "value_truncated": False,
         "redacted": True,
     }, "the JS refuses to pre-fill mask text exactly when this flag is set"
 
@@ -1621,8 +1653,69 @@ async def test_admin_node_panel_marks_persistence_truncated_collect_without_rece
 
     assert response.status_code == 200, response.text
     payload = response.json()
-    assert payload["io"]["result"]["truncated"] is True
+    assert payload["io"]["result"]["truncated"] is False
+    assert payload["io"]["result"]["value_truncated"] is True
     assert "persistence cap" in payload["io"]["result"]["walk_note"]
+
+
+@pytest.mark.integration
+async def test_node_panel_enforces_actions_gate_on_http_and_fails_closed_on_direct_call(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    fork_app_module: Any,
+) -> None:
+    from uuid import UUID
+
+    from fastapi import FastAPI
+
+    from taskq.web.admin import setup_admin_state
+
+    schema = module_pg_schema.schema_name
+    app_obj = fork_app_module.app
+    source_id = await _seed_run(module_pg_pool, schema, app_obj, name="fork_admin_flow")
+
+    enabled_app = admin_app(
+        module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth()
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=enabled_app), base_url="http://test"
+    ) as client:
+        enabled_resp = await client.get(f"/api/runs/{source_id}/nodes/src")
+    assert enabled_resp.status_code == 200, enabled_resp.text
+    assert enabled_resp.json()["can_fork"] is True
+
+    disabled_app = admin_app(
+        module_pg_pool, schema, workflow_app=app_obj, auth_dependency=_fixed_auth()
+    )
+    disabled_app.state.taskq_settings.admin_actions_enabled = False
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=disabled_app), base_url="http://test"
+    ) as client:
+        disabled_resp = await client.get(f"/api/runs/{source_id}/nodes/src")
+    assert disabled_resp.status_code == 200, disabled_resp.text
+    assert disabled_resp.json()["can_fork"] is False
+
+    # Direct endpoint invocation without settings receives FastAPI's Depends
+    # default and must fail closed on can_fork rather than raising AttributeError.
+    bundle = create_router(
+        module_pg_pool,
+        schema=schema,
+        base_path="",
+        workflow_app=app_obj,
+        auth_dependency=_fixed_auth(),
+    )
+    setup_admin_state(FastAPI(), bundle)
+    endpoint = next(
+        route.endpoint  # pyright: ignore[reportAttributeAccessIssue]  # Why: matched route is an APIRoute carrying endpoint.
+        for route in bundle.router.routes
+        if getattr(route, "name", "") == "node_panel"
+    )
+    direct = await endpoint(
+        UUID(source_id), "src", pool=module_pg_pool, schema=schema, wf_app=app_obj
+    )
+    assert direct["key"] == "src"
+    assert direct["can_fork"] is False
 
 
 @pytest.mark.integration

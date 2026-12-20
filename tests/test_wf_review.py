@@ -1342,22 +1342,34 @@ async def test_large_payload_fan_in_zero_toast_bounded_view_and_batched_stream(
 
     captured = list(recording_pool.statements)
     assert len(captured) == 3
-    large_plans: list[tuple[_Statement, int, str]] = []
-    for statement in captured:
-        blocks, plan_dump = await _explain_blocks(statement.sql, statement.args)
-        large_plans.append((statement, blocks, plan_dump))
-    direct_blocks, _ = await _explain_blocks(
-        f'SELECT length(result::text) FROM "{wf_schema}".jobs WHERE id = $1',
-        (big_job["id"],),
-    )
-    assert direct_blocks > 20, "the large result must be stored out of line in TOAST"
 
-    # The same production statements over the same rows with the large result
-    # removed inside a rolled-back transaction: a detoasting query's buffer
-    # count would drop by roughly direct_blocks when the value disappears.
+    # Clear drive-time dead tuples and refresh stats before measuring buffers
+    # so autovacuum cannot prune jobs/job_events between the two passes.
+    await wf_conn.execute(f'VACUUM ANALYZE "{wf_schema}".jobs')
+    await wf_conn.execute(f'VACUUM ANALYZE "{wf_schema}".job_events')
+
+    # Measure both passes inside one rolled-back transaction while holding
+    # SHARE ROW EXCLUSIVE locks on jobs and job_events so autovacuum cannot
+    # interfere mid-comparison, after warming each statement's catalog caches.
     tx = wf_conn.transaction()
     await tx.start()
     try:
+        await wf_conn.execute("SET LOCAL plan_cache_mode = 'force_custom_plan'")
+        await wf_conn.execute(f'LOCK TABLE "{wf_schema}".jobs IN SHARE ROW EXCLUSIVE MODE')
+        await wf_conn.execute(f'LOCK TABLE "{wf_schema}".job_events IN SHARE ROW EXCLUSIVE MODE')
+        for statement in captured:
+            await _explain_blocks(statement.sql, statement.args)
+
+        large_plans: list[tuple[_Statement, int, str]] = []
+        for statement in captured:
+            blocks, plan_dump = await _explain_blocks(statement.sql, statement.args)
+            large_plans.append((statement, blocks, plan_dump))
+        direct_blocks, _ = await _explain_blocks(
+            f'SELECT length(result::text) FROM "{wf_schema}".jobs WHERE id = $1',
+            (big_job["id"],),
+        )
+        assert direct_blocks > 20, "the large result must be stored out of line in TOAST"
+
         await wf_conn.execute(
             f'UPDATE "{wf_schema}".jobs SET result = NULL WHERE id = $1',
             big_job["id"],

@@ -165,6 +165,7 @@ from taskq.workflows.api._fork_specs import (
     build_map_fork,
     build_route_fork,
     build_static_node_base,
+    enforce_map_index_ceiling,
     pack_static_insert_arrays,
 )
 from taskq.workflows.api._graph import (
@@ -3791,6 +3792,11 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         run_priority: int | None = None,
         map_index_ceiling: int | None = None,
     ) -> ForkSpec:
+        enforce_map_index_ceiling(
+            row["step_key"],
+            result,
+            map_index_ceiling=map_index_ceiling,
+        )
         return build_map_fork(
             self.compiled,
             row,

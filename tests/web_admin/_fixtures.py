@@ -987,7 +987,15 @@ def _render_workflow_detail_html() -> str:
     env.globals["status_text_classes"] = STATUS_TEXT_CLASSES  # pyright: ignore[reportArgumentType]
     env.globals["badge_chip_base"] = BADGE_CHIP_BASE  # pyright: ignore[reportArgumentType]
 
-    node_keys = ["solo", _WORKFLOWS_RUNTIME_HOSTILE_KEY, "pruned", "done", "masked", "cut"]
+    node_keys = [
+        "solo",
+        _WORKFLOWS_RUNTIME_HOSTILE_KEY,
+        "pruned",
+        "done",
+        "masked",
+        "cut",
+        "valueCut",
+    ]
     nodes = [
         {
             "key": key,

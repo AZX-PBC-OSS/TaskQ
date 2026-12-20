@@ -52,7 +52,7 @@ from typing import Annotated, Any, Final, cast
 
 import asyncpg
 import structlog
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, params
 from fastapi.responses import RedirectResponse, StreamingResponse
 from tors import truncate_to_bounds
 
@@ -476,16 +476,16 @@ def _panel_io_from_step_io(io: Any) -> dict[str, object]:
         panel_io["input"] = io.input.value
     if io.result is not None and io.status == "succeeded":
         text = _json_dumps_str(io.result.value)
+        display_truncated = len(text) > _PANEL_FIELD_CAP_CHARS
         collect_truncated = getattr(io, "wf_collect_truncated", None) is not None
         face: dict[str, object] = {
             "text": _bound_for_panel(text),
-            # A walk-truncated or persistence-truncated collect result is
-            # always short of the full value even when it fits the panel cap,
-            # and a redacted one contains mask text the operator must never
-            # commit back as an override.
-            "truncated": bool(
-                io.result.truncated or collect_truncated or len(text) > _PANEL_FIELD_CAP_CHARS
-            ),
+            # ``truncated`` measures whether the post-redaction served text
+            # crossed the panel display cap. ``value_truncated`` and
+            # ``redacted`` separately signal walk/persistence truncation and
+            # masking so the fork form never pre-fills incomplete or masked JSON.
+            "truncated": display_truncated,
+            "value_truncated": bool(io.result.truncated or collect_truncated),
             "redacted": bool(io.result.redacted),
         }
         if io.result.note is not None:
@@ -1088,8 +1088,11 @@ def register_actions(router: APIRouter) -> None:
             # steps of a TERMINAL run only, and only when actions and workflow
             # definitions are both mounted (the same gates the fork service
             # enforces: a still-running root would be refused 409 on submit).
+            # Fail closed when a direct Python caller omits settings and leaves
+            # FastAPI's default Depends descriptor in place.
             "can_fork": bool(
-                settings.admin_actions_enabled
+                not isinstance(settings, params.Depends)  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: direct Python callers omit settings and receive FastAPI's default Depends marker.
+                and settings.admin_actions_enabled
                 and wf_app is not None
                 and io.status == "succeeded"
                 and io.map_index is None

@@ -745,6 +745,7 @@
     var prefillable =
       result &&
       !result.truncated &&
+      !result.value_truncated &&
       !result.redacted &&
       typeof result.text === "string" &&
       result.text;

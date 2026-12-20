@@ -58,6 +58,7 @@ __all__ = [
     "build_map_fork",
     "build_route_fork",
     "build_static_node_base",
+    "enforce_map_index_ceiling",
     "node_retry_spec",
     "pack_seeded_insert_arrays",
     "pack_static_insert_arrays",
@@ -315,6 +316,29 @@ def _consumer_bindings(compiled: CompiledWorkflow, join_key: str) -> tuple[Consu
     )
 
 
+def enforce_map_index_ceiling(
+    step_key: str,
+    result: dict[str, object] | None,
+    *,
+    map_index_ceiling: int | None = None,
+) -> None:
+    """Refuse a map source result whose item count exceeds the resolved ceiling."""
+    from taskq.workflows._emit import MapIndexExhaustedError
+
+    ceiling = MAP_INDEX_CEILING if map_index_ceiling is None else map_index_ceiling
+    raw_items = result.get("value") if result is not None else None
+    if isinstance(raw_items, list):
+        item_count = len(cast("list[object]", raw_items))
+        if item_count > ceiling + 1:
+            raise MapIndexExhaustedError(
+                f"the map source {step_key!r} returned "
+                f"{item_count} items; record #{ceiling + 1} is "
+                f"past the map_index identity ceiling "
+                f"({ceiling}); the fork refuses BEFORE the "
+                "finalize tx (split the source's page)"
+            )
+
+
 def build_map_fork(
     compiled: CompiledWorkflow,
     row: dict[str, Any],
@@ -331,22 +355,17 @@ def build_map_fork(
     join share the source's cohort; a map body wired as a ``WorkflowActor``
     handle contributes its own priority/deadline to the children only.
     """
-    from taskq.workflows._emit import MapIndexExhaustedError
     from taskq.workflows.api._app import WorkflowActor
 
-    ceiling = MAP_INDEX_CEILING if map_index_ceiling is None else map_index_ceiling
+    enforce_map_index_ceiling(
+        row["step_key"],
+        result,
+        map_index_ceiling=map_index_ceiling,
+    )
     raw_items = result.get("value") if result is not None else None
     items: list[object] = (
         list(raw_items) if isinstance(raw_items, list) else []  # pyright: ignore[reportUnknownArgumentType]  # Why: the Any-contract walk; the envelope's value is the body's own return, jsonb-round-tripped.
     )
-    if len(items) > ceiling + 1:
-        raise MapIndexExhaustedError(
-            f"the map source {row['step_key']!r} returned "
-            f"{len(items)} items; record #{ceiling + 1} is "
-            f"past the map_index identity ceiling "
-            f"({ceiling}); the fork refuses BEFORE the "
-            "finalize tx (split the source's page)"
-        )
     join_key = f"{row['step_key']}.join"
     map_body_priority = node.map_item.priority if isinstance(node.map_item, WorkflowActor) else None
     child_priority = resolve_priority(run_priority, map_body_priority, node.priority)
