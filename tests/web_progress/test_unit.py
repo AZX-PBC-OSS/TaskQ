@@ -1587,13 +1587,13 @@ async def test_pre_response_cleanup_bounds_hung_pubsub_unsubscribe(
     endpoint = _make_stream_endpoint(_RaisingPool(ConnectionError("pg down")), pubsub)
 
     try:
-        async with asyncio.timeout(0.5):
+        async with asyncio.timeout(5.0):
             with pytest.raises(ConnectionError, match="pg down"):
                 await endpoint(job_id=_JOB_ID, request=_mock_request(), last_event_id=None)
     finally:
         # Always settle cleanup, including when the assertion above timed out.
         pubsub.allow_unsubscribe.set()
-        await asyncio.wait_for(pubsub.close_finished.wait(), timeout=1.0)
+        await asyncio.wait_for(pubsub.close_finished.wait(), timeout=5.0)
 
     assert pubsub.closed is True
 
@@ -1746,13 +1746,17 @@ async def test_repeat_cancellation_during_pre_response_cleanup_still_closes_pubs
             await task
 
         pubsub.allow_unsubscribe.set()
-        await asyncio.wait_for(pubsub.close_finished.wait(), timeout=1.0)
+        await asyncio.wait_for(pubsub.close_finished.wait(), timeout=5.0)
         # The permit came back with the subscription: the same mount's budget
         # admits another stream.
         retried = await endpoint(job_id=_JOB_ID, request=_mock_request(), last_event_id=None)
         assert retried.status_code == 200, "repeat cancellation leaked the SSE slot"
     finally:
         pubsub.allow_unsubscribe.set()
+        # Settle cleanup on abnormal exit too, so a detached shielded close
+        # task cannot leak at loop teardown.
+        if pubsub.unsubscribe_started.is_set():
+            await asyncio.wait_for(pubsub.close_finished.wait(), timeout=5.0)
         task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await task

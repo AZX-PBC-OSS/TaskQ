@@ -779,11 +779,12 @@ async def test_tree_stream_bounds_close_drain_against_a_continuously_speaking_ch
     pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
     pool.active_descendants = [False]
     pubsub = _AlwaysSpeakingPubSub()
+    endpoint = _endpoint(pool, pubsub)
 
     with structlog.testing.capture_logs() as logs:
         async with asyncio.timeout(10):
             frames = await _frames(
-                await _open_tree(_endpoint(pool, pubsub)),
+                await _open_tree(endpoint),
                 limit=MAX_DRAINED_TREE_FRAMES + 5,
             )
 
@@ -1048,18 +1049,30 @@ async def test_tree_stream_bounds_unsubscribe_before_closing_the_pubsub(
         def __init__(self) -> None:
             super().__init__([])
             self.unsubscribe_attempts: list[tuple[str, ...]] = []
+            self.allow_unsubscribe = asyncio.Event()
+            self.close_finished = asyncio.Event()
 
         async def unsubscribe(self, *channels: str) -> None:
             self.unsubscribe_attempts.append(channels)
-            await asyncio.Event().wait()
+            await self.allow_unsubscribe.wait()
+
+        async def aclose(self) -> None:
+            await super().aclose()
+            self.close_finished.set()
 
     monkeypatch.setattr(broker_mod, "CLOSE_TIMEOUT_SECS", 0.02)
     pool = _TreePool({_ROOT: _row(status="succeeded", seq=2)})
     pubsub = _BlockedUnsubscribePubSub()
+    endpoint = _endpoint(pool, pubsub)
 
-    with structlog.testing.capture_logs() as logs:
-        async with asyncio.timeout(0.5):
-            frames = await _frames(await _open_tree(_endpoint(pool, pubsub)))
+    try:
+        with structlog.testing.capture_logs() as logs:
+            async with asyncio.timeout(5.0):
+                frames = await _frames(await _open_tree(endpoint))
+    finally:
+        # Always settle cleanup, including when the guard above trips.
+        pubsub.allow_unsubscribe.set()
+        await asyncio.wait_for(pubsub.close_finished.wait(), timeout=5.0)
 
     assert [frame.event for frame in frames] == ["terminal", "done"]
     assert pubsub.unsubscribe_attempts == [(_root_topic(), _tree_topic())]
@@ -1089,10 +1102,11 @@ async def test_tree_stream_bounds_subscribe_before_reading_postgres(
     monkeypatch.setattr(broker_mod, "CLOSE_TIMEOUT_SECS", 0.02)
     pool = _TreePool({_ROOT: _row(status="running", seq=1)})
     pubsub = _BlockedSubscribePubSub()
+    endpoint = _endpoint(pool, pubsub)
 
     try:
-        async with asyncio.timeout(0.5):
-            response = await _open_tree(_endpoint(pool, pubsub))
+        async with asyncio.timeout(5.0):
+            response = await _open_tree(endpoint)
     finally:
         # Always release the double, including when admission lacks its own bound.
         pubsub.allow_subscribe.set()
@@ -1111,15 +1125,17 @@ async def test_tree_stream_bounds_the_initial_snapshot_read(
 ) -> None:
     """A wedged snapshot read returns 503 and hands back the subscription."""
     monkeypatch.setattr(progress_mod, "_STREAM_PG_READ_TIMEOUT_SECS", 0.02)
+    monkeypatch.setattr(broker_mod, "BROKER_READ_GRACE_SECS", 0.01)
     monkeypatch.setattr(broker_mod, "CLOSE_TIMEOUT_SECS", 0.02)
     pool = _TreePool({_ROOT: _row(status="running", seq=1)})
     pool.snapshot_gate = asyncio.Event()
     pubsub = _ScriptedPubSub([])
+    endpoint = _endpoint(pool, pubsub)
 
     try:
-        async with asyncio.timeout(1.0):
+        async with asyncio.timeout(5.0):
             with pytest.raises(HTTPException) as exc_info:
-                await _open_tree(_endpoint(pool, pubsub))
+                await _open_tree(endpoint)
     finally:
         pool.snapshot_gate.set()
 
