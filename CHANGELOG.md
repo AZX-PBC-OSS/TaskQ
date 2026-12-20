@@ -5,6 +5,20 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.6.0...v0.7.0) (2026-12-20)
+
+
+### Features
+
+* **workflows,web:** add run fork, replay, diff, and lineage ([#1119](https://github.com/AZX-PBC-OSS/TaskQ/issues/1119)) ([7b4a7bc](https://github.com/AZX-PBC-OSS/TaskQ/commit/7b4a7bca758e4660ae0f76ad6b3b5176cb6a902b))
+
+
+### Bug Fixes
+
+* **inspection,workflows:** return 400 for overflowing and NUL-bearing cursors ([#1121](https://github.com/AZX-PBC-OSS/TaskQ/issues/1121)) ([8e09e08](https://github.com/AZX-PBC-OSS/TaskQ/commit/8e09e08c66987442ee3aae75770e485181bac838))
+* **worker,obs:** align archive-expiry drain fence with prune and stop on shutdown start ([#1127](https://github.com/AZX-PBC-OSS/TaskQ/issues/1127)) ([e467a61](https://github.com/AZX-PBC-OSS/TaskQ/commit/e467a6150fc75413bce052db4c2ff72e99646a68))
+* **worker,obs:** park retention sweeps on followers and catch up missed daily fires ([#1125](https://github.com/AZX-PBC-OSS/TaskQ/issues/1125)) ([548a372](https://github.com/AZX-PBC-OSS/TaskQ/commit/548a37209eba09fddff99862f64d5c45ce3db82c))
+
 ## [0.6.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.5.2...v0.6.0) (2026-12-19)
 
 
