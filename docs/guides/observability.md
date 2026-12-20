@@ -380,6 +380,8 @@ contract is summarized in the
 | `queue-cap-refresh-applied` | info | a queue cap change reached the worker |
 | `queue-partition-denied` | info | a tenant partition was at its cap |
 | `prune-failed` / `archive-expiry-failed` | error | a prune-family batch aborted |
+| `prune-drain-cut-shutdown` / `archive-expiry-drain-cut-shutdown` | info | a leader drain stopped on a shutdown signal, either the graceful shutdown start (rolling deploys and self-isolation arm it first) or the final worker-wide shutdown; the cut can land between batches or just after the final batch before the completion fence; the day is left unstamped and no retry is armed |
+| `prune-drain-cut-demotion` / `archive-expiry-drain-cut-demotion` | warning | a leader drain stopped on demotion outside a shutdown; the day is left unstamped and the intra-day retry ladder is armed |
 | `batch-prune-aborted` | warning | the batch cleanup aborted; `rows` and `duration_ms` record its committed partial progress |
 | `batch-prune-failed` | warning | a transient batch-cleanup failure left the day unfinished; bounded retry is armed |
 | `batch-prune-unavailable` | warning | the batch cleanup is not available in this deployment (no batch lane, or the batch tables are not migrated yet); the day's job prune still completed |

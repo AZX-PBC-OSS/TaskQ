@@ -676,6 +676,30 @@ def test_prune_drain_gate_still_stops_on_shutdown() -> None:
     assert gate() is False
 
 
+def test_prune_drain_gate_stops_on_shutdown_start_event() -> None:
+    """The gate honours the early stop signal: ``shutdown_start_event``
+    set while the election loop is still inside the round trip that
+    precedes ``_demote()``, so ``leading()`` is true and the worker-wide
+    ``shutdown`` event is unset. Nothing further may start under a worker
+    that has begun stopping."""
+    from taskq.worker._leader_sweeps import _batch_drain_gate
+
+    is_leader = asyncio.Event()
+    is_leader.set()
+    shutdown = asyncio.Event()
+    ctx = _gate_ctx(is_leader)
+    gate = _batch_drain_gate(
+        cast("object", ctx), shutdown, loop_name="leader.prune", period_secs=1.0
+    )
+    assert gate() is True
+    ctx.deps.shutdown_start_event.set()  # graceful shutdown began, demotion not yet landed
+    assert gate() is False, (
+        "the retention drain kept starting batches after shutdown began: the "
+        "early stop signal must bound the drain even before the election "
+        "loop's demotion clears leading()"
+    )
+
+
 async def test_demoted_leader_stops_pruning_mid_drain(pg_dsn: str) -> None:
     """Through the real prune drain: a demotion between batches leaves the
     remaining prunable rows in place, committed batches stay committed.
@@ -777,20 +801,16 @@ async def test_demoted_leader_stops_pruning_mid_drain(pg_dsn: str) -> None:
             await conn.close()
 
 
-async def test_archive_expiry_loop_demotion_cut_leaves_streak_standing_and_day_unstamped(
+async def test_archive_expiry_loop_demotion_cut_arms_retry_without_resetting_streak(
     monkeypatch: Any,  # type: ignore[reportUnknownParameterType]
 ) -> None:
-    """The archive-expiry twin of the prune-loop demotion-cut pin: a
-    demotion that CUTS the expiry drain mid-way is an unfinished day, not
-    a done one. The date latch stays UNSTAMPED - on the backoff ladder's
-    next wake the attempt re-runs (a second advisory-lock attempt), where
-    a wrongly stamped day would sleep to the far cron fire and never
-    re-attempt - and the cut attempt leaves the reset-on-success streak
-    standing: ``guard.ok()`` belongs to the later fully-drained retry
-    alone, never to the demotion-cut half (the reset-on-success contract,
-    ``worker/_transient.py``). The prune loop's copy of this arm is pinned
-    directly; this pin holds the archive loop's duplicate to the same
-    contract, so an asymmetric edit to either copy cannot drift unnoticed.
+    """A demotion-cut expiry drain retries on the backoff ladder without
+    resetting the backstop's success streak. On this sub-daily fixture the
+    second advisory-lock attempt proves the armed retry, not the daily date
+    latch; daily demote-then-reelect latch coverage lives in
+    ``test_leader_retention_scheduler.py``. ``guard.ok()`` belongs only to
+    the later fully drained retry (the reset-on-success contract in
+    ``worker/_transient.py``).
     """
     import croniter as croniter_mod
 
@@ -800,6 +820,7 @@ async def test_archive_expiry_loop_demotion_cut_leaves_streak_standing_and_day_u
     # The established fake shapes of the prune-loop demotion-cut pin
     # (tests/test_leader.py): redefining them here would drift from the
     # shapes that pin drives.
+    from tests._leader_sweep_fixtures import record_guard_ok_instants
     from tests.test_leader import (
         _FakeConnForPrune,
         _FakeRecord,
@@ -816,24 +837,10 @@ async def test_archive_expiry_loop_demotion_cut_leaves_streak_standing_and_day_u
     # the prune-loop pin patches the module attribute.
     monkeypatch.setattr(croniter_mod, "croniter", _soon_then_far_croniter())
 
-    # The streak seam: record every reset-on-success call so the pin can
+    # The streak seam: the shared reset-on-success spy, so the pin can
     # hold the cut arm to the reset-on-success contract without touching
     # the product.
-    ok_instants: list[float] = []
-    real_guard = _leader_sweeps_mod.UnexpectedLoopErrorGuard
-
-    def _instrumented_guard(loop: str, **kwargs: Any) -> real_guard:  # type: ignore[valid-type]
-        guard = real_guard(loop, **kwargs)
-        original_ok = guard.ok
-
-        def ok() -> None:
-            ok_instants.append(time.monotonic())
-            original_ok()
-
-        guard.ok = ok  # type: ignore[method-assign]
-        return guard
-
-    monkeypatch.setattr(_leader_sweeps_mod, "UnexpectedLoopErrorGuard", _instrumented_guard)
+    ok_instants = record_guard_ok_instants(monkeypatch)
 
     # The demotion seam, the prune-loop pin's shape: the conn is built
     # before the leader (whose deps the drain consults), the first expiry
@@ -881,15 +888,13 @@ async def test_archive_expiry_loop_demotion_cut_leaves_streak_standing_and_day_u
 
     task = asyncio.create_task(leader._archive_expiry_loop(shutdown))
     try:
-        # The day must have stayed unstamped: on the ladder's next wake
-        # the attempt re-runs (a second advisory-lock attempt). With the
-        # date stamped by the cut, the loop would sleep to the far cron
-        # fire and never attempt again.
+        # The far scheduled fire cannot explain a second attempt this soon:
+        # the demotion cut must have armed the backoff ladder.
         await wait_for_condition(
             lambda: _lock_attempts(leader_conn) >= 2,
             description="the demotion-cut archive-expiry drain must arm the "
-            "retry ladder with the day unstamped: the remainder is "
-            "re-attempted within the day, not deferred to the next cron fire",
+            "retry ladder: the remainder is re-attempted on the backoff wake, "
+            "not deferred to the far scheduled fire",
             timeout=3.0,
         )
         # The streak stands through the cut: guard.ok() is the

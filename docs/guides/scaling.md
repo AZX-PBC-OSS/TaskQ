@@ -92,7 +92,15 @@ scheduled fire once no retry debt remains. A failed or demotion-cut attempt
 arms the intra-day backoff ladder (60 s doubling, capped at 30 minutes), a
 follower stay shorter than the longer of the failover window and that cap
 preserves the debt, and the same pod regaining leadership finishes the
-unfinished day at its backoff wake.
+unfinished day at its backoff wake. A drain cut by a shutdown signal,
+either the graceful shutdown start (rolling deploys and self-isolation arm
+it first, and the worker hands over leadership on it before the final
+shutdown event) or the final worker-wide shutdown, leaves the day
+unstamped, arms no retry, and logs `prune-drain-cut-shutdown` or
+`archive-expiry-drain-cut-shutdown` at INFO; a drain cut by demotion
+outside a shutdown leaves the day unstamped and logs
+`prune-drain-cut-demotion` or `archive-expiry-drain-cut-demotion` at
+WARNING.
 
 Failover from a leader that dies without a graceful stop is bounded by
 `TASKQ_LEADER_LEASE + TASKQ_HEARTBEAT_INTERVAL` (40 s + 10 s at the defaults),

@@ -21,6 +21,7 @@ import structlog.testing
 import taskq.worker._leader_shared as leader_shared_mod
 import taskq.worker._leader_sweeps as sweeps_mod
 from taskq._ids import new_uuid
+from taskq.backend.statemachine import TERMINAL_STATUSES
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.clock import FakeClock
@@ -35,11 +36,13 @@ from tests._leader_sweep_fixtures import (
     VirtualUtcClock,
     _FakeConnForPrune,
     _FakeRecord,
+    _HookedRetentionBatchConn,
     _is_prune_candidate_sql,
     _leader_term,
     _lock_attempts,
     _worker_settings,
     install_virtual_retention_clock,
+    record_guard_ok_instants,
 )
 
 _SCHEDULER_KINDS = [
@@ -216,6 +219,78 @@ class _FailOnceAtMidnightConn(_CompletionConn):
             self._failed = True
             self._clock.set(datetime(2026, 1, 3, 0, 0, 10, tzinfo=UTC))
             raise RuntimeError("retry crosses UTC midnight")
+        return await super().fetch(sql, *args)
+
+
+class _DemoteAndReelectInsideDrainConn(_HookedRetentionBatchConn):
+    """A contended catch-up lock, then a demote-then-reelect cut and retry.
+
+    The first lock refusal seeds retry debt. Two full batches follow, then
+    the demote-and-reelect seam fires inside the third awaited batch-fetch
+    whose empty result ends that attempt's drain (the prune drain walks one
+    window per terminal status, so every remaining status's window is
+    scripted empty too). One partial batch lets the next retry complete.
+    """
+
+    def __init__(self, kind: str, *, batch_size: int, demote_reelect: Callable[[], None]) -> None:
+        super().__init__(kind, batch_size=batch_size, on_batch=lambda _n: None)
+        if kind == "archive_expiry":
+            full = _FakeRecord({"status": "succeeded", "cnt": batch_size})
+            partial = _FakeRecord({"status": "succeeded", "cnt": batch_size - 1})
+            batch_rows: list[list[_FakeRecord]] = [[full], [full], [], [partial]]
+        else:
+            full = _FakeRecord({"actor": "a", "status": "succeeded", "cnt": batch_size})
+            partial = _FakeRecord({"actor": "a", "status": "succeeded", "cnt": batch_size - 1})
+            batch_rows = [[full], [full], []]
+            batch_rows += [[] for _ in range(len(TERMINAL_STATUSES) - 1)]
+            batch_rows.append([partial])
+        self._batch_rows = batch_rows
+        self._batch_index = 0
+        self._demote_reelect = demote_reelect
+        self._flipped = False
+        self.batches = 0
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        if "pg_try_advisory_lock" in sql and _lock_attempts(self) == 0:
+            self.fetchval_calls.append((sql, args))
+            return False
+        return await super().fetchval(sql, *args)
+
+    def _next_scripted_batch(self) -> list[_FakeRecord]:
+        self.batches += 1
+        if not self._flipped and self.batches == 3:
+            self._flipped = True
+            self._demote_reelect()
+        # The pops come from the base double's scripted sequence, not the
+        # hook layer's always-full answer.
+        return _FakeConnForPrune._next_scripted_batch(self)
+
+
+class _FailFirstBatchConn(_FakeConnForPrune):
+    """Fails the first sweep batch once, moving the virtual clock past the
+    daily fire so the backoff retry (not tomorrow's cron) governs the next
+    wake; the retry then answers one partial batch and completes the day."""
+
+    def __init__(self, kind: str, clock: VirtualUtcClock, *, past_fire: datetime) -> None:
+        partial = (
+            _FakeRecord({"status": "succeeded", "cnt": 9})
+            if kind == "archive_expiry"
+            else _FakeRecord({"actor": "a", "status": "succeeded", "cnt": 9})
+        )
+        super().__init__(batch_rows=[[partial]], fetchval_result=True, actor_config_rows=[])
+        self._kind = kind
+        self._clock = clock
+        self._past_fire = past_fire
+        self._failed = False
+
+    async def fetch(self, sql: str, *args: object) -> list[Any]:
+        should_fail = (
+            "expired" in sql if self._kind == "archive_expiry" else _is_prune_candidate_sql(sql)
+        )
+        if should_fail and not self._failed:
+            self._failed = True
+            self._clock.set(self._past_fire)
+            raise RuntimeError("sweep batch failed")
         return await super().fetch(sql, *args)
 
 
@@ -1135,3 +1210,395 @@ async def test_virtual_clock_wait_preserves_event_loop_yield_when_event_already_
             peer_task.cancel()
         with contextlib.suppress(asyncio.CancelledError):
             await peer_task
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_orchestrator_shutdown_mid_drain_classifies_as_shutdown_without_retry(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """Under the production orchestrator shutdown ordering, ``shutdown_start_event``
+    fires and the leader demotes mid-drain while the worker-wide ``shutdown`` event
+    stays unset until RELEASING. Both prune and archive-expiry must classify the
+    cut as INFO ``*-drain-cut-shutdown`` with no retry debt, no completion event,
+    and clean liveness and advisory-lock teardown."""
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+    ok_instants = record_guard_ok_instants(monkeypatch)
+    shutdown = asyncio.Event()
+    loop_name = "leader.prune" if kind == "prune" else "leader.archive_expiry"
+    leader_holder: list[tuple[MaintenanceLeader, WorkerDeps]] = []
+
+    def on_batch(batch_number: int) -> None:
+        if batch_number == 2:
+            leader_ref, deps_ref = leader_holder[0]
+            # Production ordering: orchestrate_shutdown sets shutdown_start_event
+            # at Phase 1 entry, then MaintenanceLeader._hand_over_at_stop demotes
+            # while the worker-wide shutdown event remains unset until RELEASING.
+            deps_ref.shutdown_start_event.set()
+            leader_ref._demote()  # pyright: ignore[reportPrivateUsage]  # Why: reproduces _hand_over_at_stop's synchronous demotion on shutdown_start_event.
+
+    conn = _HookedRetentionBatchConn(kind, batch_size=10, on_batch=on_batch)
+    leader, deps, _conn, _pool, worker_id = _scheduler_rig(kind, is_leader=True, conn=conn)
+    deps.settings.prune_batch_size = 10
+    leader_holder.append((leader, deps))
+
+    batch_prune_calls: list[object] = []
+    if kind == "prune":
+
+        async def _record_batch_prune(cutoff: object, **_bounds: object) -> int:
+            batch_prune_calls.append(cutoff)
+            return 0
+
+        monkeypatch.setattr(leader._sweep_ctx.backend, "prune_old_batches", _record_batch_prune)  # pyright: ignore[reportPrivateUsage]
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await observer.wait_park_calls(1)
+            assert not shutdown.is_set()
+            assert not task.done()
+            assert conn.batches == 2
+            assert loop_name not in deps.liveness.ages()
+            assert any("pg_advisory_unlock" in sql for sql, _ in conn.execute_calls)
+            assert any("pg_advisory_unlock" in sql for sql, _ in conn.fetchval_calls)
+            assert batch_prune_calls == []
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    events = [event.get("event") for event in captured]
+    cut_events = [event for event in captured if "drain-cut" in str(event.get("event"))]
+    assert len(cut_events) == 1, f"expected one drain-cut event; got {events!r}"
+    cut_event = cut_events[0]
+    assert cut_event.get("event") == _scheduler_event_name(kind, "drain-cut-shutdown"), (
+        f"orchestrator shutdown mid-drain must classify as shutdown cut; got {cut_event!r}"
+    )
+    assert cut_event.get("log_level") == "info"
+    assert cut_event.get("kind") == kind
+    assert cut_event.get("worker_id") == str(worker_id)
+    assert cut_event.get("deleted_so_far") == 20
+    assert "retry_in_secs" not in cut_event
+    assert "batches_pruned" not in cut_event
+    assert _scheduler_event_name(kind, "drain-cut-demotion") not in events
+    assert _scheduler_event_name(kind, "completed") not in events
+    assert "advisory-unlock-drain-exhausted" not in events
+    assert _lock_attempts(conn) == 1
+    assert ok_instants == [], (
+        "a shutdown-cut attempt is not a completed one; it must not reset "
+        "the backstop's reset-on-success streak"
+    )
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_shutdown_start_event_mid_drain_cuts_and_parks_before_demotion(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """The early stop signal alone must cut the drain and park the loop:
+    ``shutdown_start_event`` lands mid-drain while the election loop is
+    still inside the round trip that precedes ``_demote()``, so
+    ``leading()`` stays true and the worker-wide ``shutdown`` event stays
+    unset. Stopping must not wait for the demotion: the drain stops at the
+    batch boundary, the cut classifies as INFO shutdown with no retry
+    debt, and the loop parks until worker-wide shutdown instead of arming
+    another turn."""
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+    ok_instants = record_guard_ok_instants(monkeypatch)
+    shutdown = asyncio.Event()
+    loop_name = "leader.prune" if kind == "prune" else "leader.archive_expiry"
+    deps_holder: list[WorkerDeps] = []
+
+    def on_batch(batch_number: int) -> None:
+        if batch_number == 2:
+            # Graceful shutdown began; the election loop has not yet run
+            # _demote(), so leading() is still true here.
+            deps_holder[0].shutdown_start_event.set()
+
+    conn = _HookedRetentionBatchConn(kind, batch_size=10, on_batch=on_batch)
+    leader, deps, _conn, _pool, worker_id = _scheduler_rig(kind, is_leader=True, conn=conn)
+    deps.settings.prune_batch_size = 10
+    deps_holder.append(deps)
+
+    batch_prune_calls: list[object] = []
+    if kind == "prune":
+
+        async def _record_batch_prune(cutoff: object, **_bounds: object) -> int:
+            batch_prune_calls.append(cutoff)
+            return 0
+
+        monkeypatch.setattr(leader._sweep_ctx.backend, "prune_old_batches", _record_batch_prune)  # pyright: ignore[reportPrivateUsage]
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await observer.wait_park_calls(1)
+            assert not shutdown.is_set()
+            assert not task.done()
+            # Only the shutdown_start_event clause of the park guard can be
+            # holding the loop here: leadership never moved.
+            assert deps.leading() is True
+            assert conn.batches == 2
+            assert loop_name not in deps.liveness.ages()
+            assert any("pg_advisory_unlock" in sql for sql, _ in conn.execute_calls)
+            assert any("pg_advisory_unlock" in sql for sql, _ in conn.fetchval_calls)
+            assert len(observer.sleep_calls) == 1, (
+                "a loop that is stopping must not arm another scheduled turn"
+            )
+            assert _lock_attempts(conn) == 1
+            assert ok_instants == []
+            if kind == "prune":
+                assert batch_prune_calls == []
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    events = [event.get("event") for event in captured]
+    cut_events = [event for event in captured if "drain-cut" in str(event.get("event"))]
+    assert len(cut_events) == 1, f"expected one drain-cut event; got {events!r}"
+    cut_event = cut_events[0]
+    assert cut_event.get("event") == _scheduler_event_name(kind, "drain-cut-shutdown"), (
+        f"the early stop signal must classify as a shutdown cut; got {cut_event!r}"
+    )
+    assert cut_event.get("log_level") == "info"
+    assert cut_event.get("kind") == kind
+    assert cut_event.get("worker_id") == str(worker_id)
+    assert cut_event.get("deleted_so_far") == 20
+    assert "retry_in_secs" not in cut_event
+    assert "batches_pruned" not in cut_event
+    assert _scheduler_event_name(kind, "drain-cut-demotion") not in events
+    assert _scheduler_event_name(kind, "completed") not in events
+    assert len(observer.sleep_calls) == 1
+    assert _lock_attempts(conn) == 1
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_shutdown_start_event_during_scheduled_sleep_parks_before_demotion(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """An early stop observed as the scheduled sleep ends starts no new attempt.
+
+    The election loop has not demoted yet, so leadership still reads true and
+    only the post-sleep stop fence can prevent the due fire from running.
+    """
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock, virtual_wait=True)
+    observer = RetentionLoopObserver(monkeypatch)
+    conn = _CompletionConn(kind)
+    leader, deps, _conn, _pool, _worker_id = _scheduler_rig(kind, is_leader=True, conn=conn)
+    shutdown = asyncio.Event()
+    completed_event = _scheduler_event_name(kind, "completed")
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await observer.wait_sleep_calls(1)
+            deps.shutdown_start_event.set()
+            clock.set(datetime(2026, 1, 2, 3, 0, 0, tzinfo=UTC))
+            await observer.wait_park_calls(1)
+
+            assert not shutdown.is_set()
+            assert deps.leading() is True
+            assert _lock_attempts(conn) == 0
+            assert not any(event.get("event") == completed_event for event in captured)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    assert _lock_attempts(conn) == 0
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_worker_wide_shutdown_mid_drain_cuts_without_retry(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """The worker-wide ``shutdown`` event set mid-drain cuts the drain at
+    the batch boundary, exits the loop on its own with no cancellation,
+    and records the cut as INFO shutdown with no retry debt, no completion
+    stamp, and clean liveness and advisory-lock teardown."""
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    ok_instants = record_guard_ok_instants(monkeypatch)
+    shutdown = asyncio.Event()
+    loop_name = "leader.prune" if kind == "prune" else "leader.archive_expiry"
+
+    def on_batch(batch_number: int) -> None:
+        if batch_number == 2:
+            shutdown.set()
+
+    conn = _HookedRetentionBatchConn(kind, batch_size=10, on_batch=on_batch)
+    leader, deps, _conn, _pool, worker_id = _scheduler_rig(kind, is_leader=True, conn=conn)
+    deps.settings.prune_batch_size = 10
+
+    batch_prune_calls: list[object] = []
+    if kind == "prune":
+
+        async def _record_batch_prune(cutoff: object, **_bounds: object) -> int:
+            batch_prune_calls.append(cutoff)
+            return 0
+
+        monkeypatch.setattr(leader._sweep_ctx.backend, "prune_old_batches", _record_batch_prune)  # pyright: ignore[reportPrivateUsage]
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        # No cancel, no suppress: a shutdown-responsive drain lets the loop
+        # task complete on its own.
+        await asyncio.wait_for(task, timeout=5.0)
+
+    assert conn.batches == 2, (
+        f"{conn.batches} batches ran after shutdown was set mid-drain; the "
+        "drain must stop between batches"
+    )
+    assert loop_name not in deps.liveness.ages()
+    assert any("pg_advisory_unlock" in sql for sql, _ in conn.execute_calls)
+    assert any("pg_advisory_unlock" in sql for sql, _ in conn.fetchval_calls)
+    if kind == "prune":
+        assert batch_prune_calls == []
+    events = [event.get("event") for event in captured]
+    cut_events = [event for event in captured if "drain-cut" in str(event.get("event"))]
+    assert len(cut_events) == 1, f"expected one drain-cut event; got {events!r}"
+    cut_event = cut_events[0]
+    assert cut_event.get("event") == _scheduler_event_name(kind, "drain-cut-shutdown")
+    assert cut_event.get("log_level") == "info"
+    assert cut_event.get("kind") == kind
+    assert cut_event.get("worker_id") == str(worker_id)
+    assert cut_event.get("deleted_so_far") == 20
+    assert "retry_in_secs" not in cut_event
+    assert "batches_pruned" not in cut_event
+    assert _scheduler_event_name(kind, "drain-cut-demotion") not in events
+    assert _scheduler_event_name(kind, "completed") not in events
+    assert ok_instants == []
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_demote_and_reelect_inside_drain_preserves_ladder_and_finishes_day(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """A demote-and-reelect gap inside the awaited sweep is a cut even
+    though ``leading()`` reads true at the post-drain fence: only the
+    ``demotion_count`` snapshot witnesses the gap. The cut leaves the day
+    unstamped and preserves existing retry debt, so its WARNING and wake
+    carry the next backoff rung rather than restarting the ladder. The cut
+    does not call ``guard.ok()``; the later uninterrupted retry completes
+    the day and clears the debt."""
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_CAP_SECS", 0.2)
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+    ok_instants = record_guard_ok_instants(monkeypatch)
+    shutdown = asyncio.Event()
+    deps_holder: list[WorkerDeps] = []
+
+    def demote_and_reelect() -> None:
+        deps = deps_holder[0]
+        deps.stop_leading()
+        deps.lead(_leader_term())
+        # Past today's fire, so the retry backoff (not tomorrow's cron)
+        # governs the next wake.
+        clock.set(datetime(2026, 1, 2, 3, 0, 30, tzinfo=UTC))
+
+    conn = _DemoteAndReelectInsideDrainConn(kind, batch_size=10, demote_reelect=demote_and_reelect)
+    leader, deps, _conn, _pool, worker_id = _scheduler_rig(kind, is_leader=False, conn=conn)
+    deps.settings.prune_batch_size = 10
+    deps_holder.append(deps)
+    completed_event = _scheduler_event_name(kind, "completed")
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await observer.wait_park_calls(1)
+            clock.set(datetime(2026, 1, 2, 3, 0, 30, tzinfo=UTC))
+            deps.lead(_leader_term())
+
+            # The catch-up lock refusal arms the first rung. The demotion
+            # cut's sleep must advance that debt, not clear and restart it.
+            await observer.wait_sleep_calls(2)
+            assert observer.sleep_calls[0][1] == 0.02
+            assert observer.sleep_calls[1][1] == 0.04, (
+                "the demotion cut must preserve and advance the existing backoff rung"
+            )
+            assert ok_instants == [], (
+                "the demotion-cut attempt must not reset the reset-on-success "
+                "streak; that reset belongs to the completed retry alone"
+            )
+            await wait_for_condition(
+                lambda: any(event.get("event") == completed_event for event in captured),
+                description="the retry after the demotion cut must finish the day",
+                timeout=2.0,
+            )
+            await observer.wait_sleep_calls(3)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    events = [event.get("event") for event in captured]
+    cut_event = next(
+        event
+        for event in captured
+        if event.get("event") == _scheduler_event_name(kind, "drain-cut-demotion")
+    )
+    assert cut_event.get("log_level") == "warning"
+    assert cut_event.get("kind") == kind
+    assert cut_event.get("worker_id") == str(worker_id)
+    assert cut_event.get("deleted_so_far") == 20
+    assert cut_event.get("retry_in_secs") == 0.04
+    assert _scheduler_event_name(kind, "drain-cut-shutdown") not in events
+    completed = [event for event in captured if event.get("event") == completed_event]
+    assert completed and completed[0].get("count") == 9
+    assert _lock_attempts(conn) == 3
+    assert len(ok_instants) == 1, "exactly the completed retry may reset the streak"
+    assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 3, 0, tzinfo=UTC)
+    assert observer.sleep_calls[-1][1] is None, (
+        "a finished day leaves no retry debt; the next wake is tomorrow's fire"
+    )
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_uninterrupted_retry_completes_the_day_and_resets_the_streak(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """A failed attempt arms the retry ladder; the uninterrupted retry
+    then completes the day: the INFO completion event is emitted with the
+    retried batch's count, the backstop's reset-on-success streak is reset
+    exactly once, and the next wake targets tomorrow's fire with no retry
+    debt left."""
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_CAP_SECS", 0.2)
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock)
+    observer = RetentionLoopObserver(monkeypatch)
+    ok_instants = record_guard_ok_instants(monkeypatch)
+    conn = _FailFirstBatchConn(kind, clock, past_fire=datetime(2026, 1, 2, 3, 0, 30, tzinfo=UTC))
+    leader, deps, _conn, _pool, _worker_id = _scheduler_rig(kind, is_leader=True, conn=conn)
+    deps.settings.prune_batch_size = 10
+    shutdown = asyncio.Event()
+    failed_event = _scheduler_event_name(kind, "failed")
+    completed_event = _scheduler_event_name(kind, "completed")
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(event.get("event") == completed_event for event in captured),
+                description="the backoff retry must complete the day",
+                timeout=2.0,
+            )
+            await observer.wait_sleep_calls(3)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    events = [event.get("event") for event in captured]
+    failed = [event for event in captured if event.get("event") == failed_event]
+    assert failed and failed[0].get("log_level") == "error"
+    assert failed[0].get("retry_in_secs") == 0.02
+    completed = [event for event in captured if event.get("event") == completed_event]
+    assert completed and completed[0].get("kind") == kind
+    assert completed[0].get("count") == 9
+    assert not any("drain-cut" in str(event) for event in events)
+    assert _lock_attempts(conn) == 2
+    assert len(ok_instants) == 1
+    assert observer.sleep_calls[1][1] == 0.02, (
+        "the failed attempt's retry debt must govern the second wake"
+    )
+    assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 3, 0, tzinfo=UTC)
+    assert observer.sleep_calls[-1][1] is None, (
+        "a finished day leaves no retry debt; the next wake is tomorrow's fire"
+    )

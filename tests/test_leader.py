@@ -2381,13 +2381,14 @@ async def test_prune_loop_success_stops_retry_for_the_day(monkeypatch: Any) -> N
             await task
 
 
-async def test_prune_loop_demotion_cut_arms_ladder_instead_of_stamping_the_day(
+async def test_prune_loop_demotion_cut_arms_ladder(
     monkeypatch: Any,  # type: ignore[reportUnknownParameterType]
 ) -> None:
-    """A demotion that CUTS the drain mid-way is an unfinished day, not a
-    done one: the date latch stays unstamped and the backoff ladder arms,
-    so the remainder is re-attempted within the day instead of silently
-    waiting for the next cron fire (up to 24h) once the pod leads again."""
+    """A demotion-cut prune drain retries on the backoff ladder once the
+    pod leads again. On this sub-daily fixture the second advisory-lock
+    attempt proves the armed retry, not the daily date latch; daily
+    demote-then-reelect latch coverage lives in
+    ``test_leader_retention_scheduler.py``."""
     import taskq.worker._leader_sweeps as _leader_sweeps_mod
 
     monkeypatch.setattr(_leader_sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
@@ -2436,16 +2437,13 @@ async def test_prune_loop_demotion_cut_arms_ladder_instead_of_stamping_the_day(
 
     task = asyncio.create_task(leader._prune_loop(shutdown))
     try:
-        # The cut attempt ends without raising, so the ladder only proves
-        # itself when the pod leads again: on the ladder's next wake the
-        # attempt re-runs (a second advisory-lock attempt). With the date
-        # wrongly stamped by the cut, the loop would sleep to the far
-        # cron fire and never attempt again.
+        # The far scheduled fire cannot explain a second attempt this soon:
+        # the demotion cut must have armed the backoff ladder.
         await wait_for_condition(
             lambda: _lock_attempts(leader_conn) >= 2,
             description="the demotion-cut drain must arm the retry ladder: "
-            "the remainder is re-attempted within the day, not deferred to "
-            "the next cron fire",
+            "the remainder is re-attempted on the backoff wake, not deferred "
+            "to the far scheduled fire",
             timeout=3.0,
         )
     finally:
