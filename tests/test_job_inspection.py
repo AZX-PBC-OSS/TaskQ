@@ -19,6 +19,7 @@ import pytest
 from taskq._decisions import DecisionPage
 from taskq._ids import new_job_id
 from taskq._json import dumps_jsonb_str
+from taskq._query import InvalidQueryError
 from taskq.backend._protocol import JobId
 from taskq.backend.postgres import PostgresBackend
 from taskq.client._jobs import JobsClient
@@ -418,6 +419,40 @@ async def test_inspection_validates_inputs_before_io() -> None:
         await inspector.list_children(new_job_id(), limit=0)
     with pytest.raises(TypeError, match="job_id"):
         await inspector.get_job_tree(123)  # pyright: ignore[reportArgumentType]  # Why: the validation boundary must reject malformed runtime input.
+
+
+@pytest.mark.parametrize(
+    "overflow_timestamp",
+    ["0001-01-01T00:00:00+05:30", "9999-12-31T23:59:59-05:00"],
+    ids=["utc-underflow", "utc-overflow"],
+)
+async def test_decision_cursor_rejects_offset_whose_utc_conversion_overflows(
+    overflow_timestamp: str,
+) -> None:
+    """An aware decision cursor whose UTC normalization overflows datetime
+    bounds fails as InvalidQueryError before any read rather than reaching
+    asyncpg's timestamptz encoder and raising OverflowError."""
+    inspector = JobInspector.from_backend(_backend())
+    with pytest.raises(InvalidQueryError, match="decision cursor"):
+        await inspector.list_decisions(new_job_id(), cursor=f"{overflow_timestamp}|1")
+
+
+@pytest.mark.parametrize(
+    "boundary_timestamp",
+    ["0001-01-01T05:30:00+05:30", "9999-12-31T18:29:59.999999-05:30"],
+    ids=["utc-minimum", "utc-maximum"],
+)
+async def test_decision_cursor_accepts_offset_normalizing_to_utc_boundary(
+    boundary_timestamp: str,
+) -> None:
+    """Extreme calendar years remain valid when their offsets normalize
+    exactly onto, rather than beyond, Python's UTC datetime bounds."""
+    inspector = JobInspector.from_backend(_backend())
+
+    page = await inspector.list_decisions(new_job_id(), cursor=f"{boundary_timestamp}|1")
+
+    assert page.items == []
+    assert page.next_cursor is None
 
 
 # ── PostgreSQL integration ────────────────────────────────────────────

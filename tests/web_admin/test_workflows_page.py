@@ -1801,6 +1801,44 @@ async def test_node_panel_reports_honest_upstream_omission_reasons(
         assert bad_cursor.status_code == 400
 
 
+@pytest.mark.parametrize(
+    "overflow_timestamp",
+    ["0001-01-01T00:00:00+05:30", "9999-12-31T23:59:59-05:00"],
+    ids=["utc-underflow", "utc-overflow"],
+)
+async def test_node_panel_rejects_decision_cursor_overflowing_utc(
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    overflow_timestamp: str,
+) -> None:
+    """The admin node panel answers 400 for an aware decision cursor whose
+    offset overflows UTC normalization instead of failing in SQL."""
+    schema = module_pg_schema.schema_name
+    flow_id = await seed_flow(clean_pg_conn, schema, status="succeeded")
+    node_id = new_uuid()
+    await clean_pg_conn.execute(
+        f'INSERT INTO "{schema}".jobs (id, actor, queue, payload, max_attempts, '
+        "retry_kind, status, step_key, deps_pending, map_index, metadata, fairness_key) "
+        "VALUES ($1, 'wf', 'default', '{}', 1, 'transient', 'succeeded', 'step', 0, NULL, "
+        "$2::jsonb, $3)",
+        node_id,
+        json.dumps({"flow_id": str(flow_id)}),
+        str(flow_id),
+    )
+    app = _make_admin_app(module_pg_pool, schema)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        for params in (
+            {"decisions_cursor": f"{overflow_timestamp}|1"},
+            {"decisions_cursor": f"{overflow_timestamp}|1", "decisions_only": "1"},
+        ):
+            response = await client.get(f"/api/runs/{flow_id}/nodes/step", params=params)
+            assert response.status_code == 400, (overflow_timestamp, params)
+            assert "decision cursor" in str(response.json()["detail"])
+
+
 async def test_node_panel_caps_upstream_entries_and_workflow_trace_paginates(
     module_pg_pool: asyncpg.Pool,
     module_pg_schema: ModulePgSchema,

@@ -923,6 +923,16 @@ async def test_diff_routes_validate_targets_before_querying(
         pytest.param(
             f"/jobs/{_JOB_ID}/decisions?cursor=not-a-cursor", 400, id="decisions-bad-cursor"
         ),
+        pytest.param(
+            f"/jobs/{_JOB_ID}/decisions?cursor=0001-01-01T00:00:00%2B05:30%7C1",
+            400,
+            id="job-decisions-underflow-cursor",
+        ),
+        pytest.param(
+            f"/jobs/{_JOB_ID}/decisions?cursor=9999-12-31T23:59:59-05:00%7C1",
+            400,
+            id="job-decisions-overflow-cursor",
+        ),
     ],
 )
 async def test_invalid_query_or_target_is_rejected_without_querying(

@@ -59,6 +59,7 @@ def _settings(redis_url: str) -> WorkerSettings:
 # ── acceptance definition - 100 burst + 10 denied + 10 after refill ──
 
 
+@pytest.mark.load_sensitive  # Why: asserts a 10ms mean per-acquire wall-clock smoke gate across 100 Redis round trips; CI runs load_sensitive serially.
 async def test_burst_acceptance(private_redis_url: str) -> None:
     """100 burst all allowed with monotonically decreasing remaining;
     then denied acquires have retry_after≈1s (refill=1 makes this robust
@@ -100,6 +101,10 @@ async def test_burst_acceptance(private_redis_url: str) -> None:
     clock = SystemClock()
 
     try:
+        # Establish the lazy TCP connection and Redis handshake before starting
+        # the burst timer so cold connection setup is not billed to the 100
+        # acquires.
+        await client.ping()  # pyright: ignore[reportGeneralTypeIssues]  # Why: redis-py shares sync/async stubs; ping() is awaitable at runtime on redis.asyncio.Redis.
         prev_remaining: float = float("inf")
         start = time.perf_counter()
 

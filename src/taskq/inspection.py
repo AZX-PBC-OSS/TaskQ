@@ -25,6 +25,7 @@ from uuid import UUID
 from taskq._decisions import DecisionPage, DecisionRecord, Page
 from taskq._ids import canonical_job_id
 from taskq._query import InvalidQueryError
+from taskq._timestamps import parse_iso_utc
 from taskq.backend._protocol import EVENT_KIND_DECISION, EventRow, JobId, JobStatus
 from taskq.backend._records import jsonb_to_dict
 from taskq.backend._retention_floor import (
@@ -521,13 +522,9 @@ def parse_decision_cursor(cursor: object) -> DecisionCursor | None:
     if event_id > _INT64_MAX:
         raise InvalidQueryError(f"cursor event id must fit in a PostgreSQL bigint, got {cursor!r}")
     try:
-        occurred_at = datetime.fromisoformat(occurred_text)
+        occurred_at = parse_iso_utc(occurred_text, require_offset=True)
     except ValueError as exc:
-        raise InvalidQueryError(
-            f"cursor must be a canonical decision cursor, got {cursor!r}"
-        ) from exc
-    if occurred_at.tzinfo is None or occurred_at.utcoffset() is None:
-        raise InvalidQueryError(f"cursor timestamp must be timezone-aware, got {cursor!r}")
+        raise InvalidQueryError(f"decision cursor is invalid: {exc}") from exc
     return DecisionCursor(occurred_at=occurred_at, event_id=event_id)
 
 

@@ -22,6 +22,7 @@ nothing from a paused queue and leaves every row pending.
 """
 
 import json
+import re
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -92,6 +93,31 @@ _ALL_CLAIM_VARIANTS = (
 #: step emits one row, and ``1 + 10 * 20`` once a step's two ``UNION ALL``
 #: branches are priced as two.
 _RR_TAIL_ESTIMATED_ROWS = 1 + 10 * 10
+
+_PAUSED_AT_COLUMN_RE = re.compile(r"\bpaused_at\b")
+_PAUSE_PREDICATE_KEYS: tuple[str, ...] = (
+    "Filter",
+    "Recheck Cond",
+    "Index Cond",
+    "Join Filter",
+    "One-Time Filter",
+)
+
+
+def _pause_filter_nodes(plan: dict[str, Any]) -> list[dict[str, Any]]:
+    """Return plan nodes whose filter or index predicates reference ``paused_at``.
+
+    Uses a whole-identifier match rather than substring containment: the
+    module fixture names its throwaway schema ``dispatch_paused_<base62>``,
+    and whenever the random suffix begins with ``at`` every schema-qualified
+    enum cast in a ``jobs`` scan's ``Filter`` contains the literal substring
+    ``paused_at``.
+    """
+    return [
+        node
+        for node in plan_tree(plan)
+        if any(_PAUSED_AT_COLUMN_RE.search(str(node.get(key, ""))) for key in _PAUSE_PREDICATE_KEYS)
+    ]
 
 
 @pytest.fixture(scope="module")
@@ -736,12 +762,7 @@ async def test_dispatch_claim_evaluates_queue_pause_filter_once(
             claim_cursor=UUID(int=0) if uses_cursor else None,
         )
         queues_scans = [node for node in plan_nodes(plan) if node.relation == "queues"]
-        pause_filters = [
-            node
-            for node in plan_tree(plan)
-            if "paused_at" in str(node.get("Filter", ""))
-            or "paused_at" in str(node.get("Recheck Cond", ""))
-        ]
+        pause_filters = _pause_filter_nodes(plan)
         assert len(pause_filters) == 1, (
             f"{variant}: dispatch claim plan evaluates the pause filter "
             f"{len(pause_filters)} times ({[n.get('Node Type') for n in pause_filters]}); "
@@ -774,6 +795,41 @@ async def test_dispatch_claim_evaluates_queue_pause_filter_once(
         assert paused_pending == 1, f"{variant}: paused queue row was claimed"
     finally:
         await conn.close()
+
+
+def test_pause_filter_matcher_ignores_schema_cast_collisions() -> None:
+    """Schema-qualified enum casts whose schema embeds ``paused_at`` do not
+    count as pause filters, while real column predicates are still detected.
+    """
+    single_filter_plan: dict[str, Any] = {
+        "Node Type": "ModifyTable",
+        "Plans": [
+            {
+                "Node Type": "Index Scan",
+                "Relation Name": "queues",
+                "Filter": "(paused_at IS NOT NULL)",
+            },
+            {
+                "Node Type": "Seq Scan",
+                "Relation Name": "jobs",
+                "Filter": "(status = 'pending'::dispatch_paused_atypzp3a.job_status)",
+            },
+        ],
+    }
+    assert len(_pause_filter_nodes(single_filter_plan)) == 1
+
+    duplicate_filter_plan: dict[str, Any] = {
+        "Node Type": "ModifyTable",
+        "Plans": [
+            *single_filter_plan["Plans"],
+            {
+                "Node Type": "Seq Scan",
+                "Relation Name": "queues",
+                "Filter": "(pz.paused_at IS NOT NULL)",
+            },
+        ],
+    }
+    assert len(_pause_filter_nodes(duplicate_filter_plan)) == 2
 
 
 @pytest.mark.parametrize(

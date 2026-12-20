@@ -39,6 +39,7 @@ from taskq._io_redact import BoundedValueView, WalkBudget, bounded_value_view, r
 from taskq._json import dumps_jsonb_str
 from taskq._json import loads as _json_loads
 from taskq._query import InvalidQueryError
+from taskq._timestamps import parse_iso_utc
 from taskq.actor_config import UNSET
 from taskq.backend._protocol import (
     EVENT_KIND_DECISION,
@@ -491,12 +492,12 @@ def _parse_trace_cursor(cursor: object) -> tuple[datetime, str] | None:
     occurred_text, separator, sort_key = cursor.rpartition("|")
     if not separator or not sort_key:
         raise InvalidQueryError(f"cursor must be a canonical trace cursor, got {cursor!r}")
+    if "\x00" in sort_key:
+        raise InvalidQueryError("trace cursor must not contain NUL bytes")
     try:
-        occurred_at = datetime.fromisoformat(occurred_text)
+        occurred_at = parse_iso_utc(occurred_text, require_offset=True)
     except ValueError as exc:
-        raise InvalidQueryError(f"cursor must be a canonical trace cursor, got {cursor!r}") from exc
-    if occurred_at.tzinfo is None or occurred_at.utcoffset() is None:
-        raise InvalidQueryError(f"cursor timestamp must be timezone-aware, got {cursor!r}")
+        raise InvalidQueryError(f"trace cursor is invalid: {exc}") from exc
     return occurred_at, sort_key
 
 
@@ -512,11 +513,9 @@ def _parse_fork_cursor(cursor: object) -> tuple[datetime, JobId] | None:
     if run_id is None:
         raise InvalidQueryError(f"cursor must be a canonical fork cursor, got {cursor!r}")
     try:
-        created_at = datetime.fromisoformat(created_text)
+        created_at = parse_iso_utc(created_text, require_offset=True)
     except ValueError as exc:
-        raise InvalidQueryError(f"cursor must be a canonical fork cursor, got {cursor!r}") from exc
-    if created_at.tzinfo is None or created_at.utcoffset() is None:
-        raise InvalidQueryError(f"cursor timestamp must be timezone-aware, got {cursor!r}")
+        raise InvalidQueryError(f"fork cursor is invalid: {exc}") from exc
     return created_at, run_id
 
 
