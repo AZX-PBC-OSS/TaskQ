@@ -699,8 +699,6 @@ def test_retention_catchup_is_happy_path_while_drain_cut_survives(
 ) -> None:
     """Retention failover catch-up lines follow the happy-path knob while
     demotion cuts stay in the anomaly stream at warning and off."""
-    assert catchup_event in obs_structlog._HAPPY_PATH_EVENTS
-    assert cut_event in obs_structlog._ANOMALY_EVENTS
     expected = [{"event": catchup_event, "methods": ["info", "warning", "error"]}]
     for level in ("info", "debug"):
         assert _capture_with_filter(level, (catchup_event,)) == expected

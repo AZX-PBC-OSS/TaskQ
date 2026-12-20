@@ -42,6 +42,7 @@ from taskq.worker.deps import WorkerDeps
 from tests._leader_sweep_fixtures import (
     FakeConn,
     FakePool,
+    RetentionLoopObserver,
     _make_deps,
     _make_leader,
     _mem_backend,
@@ -755,7 +756,9 @@ async def test_archive_expiry_loop_skips_when_lock_not_acquired(
     assert not any("expired" in sql for sql in fetch_calls), "sweep must not run without lock"
 
 
-async def test_archive_expiry_loop_parks_silently_when_not_leader(monkeypatch: Any) -> None:
+async def test_archive_expiry_loop_parks_silently_when_not_leader(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A non-leader parks without acquiring the advisory lock or logging a
     missed-fire warning."""
     import structlog.testing
@@ -763,19 +766,7 @@ async def test_archive_expiry_loop_parks_silently_when_not_leader(monkeypatch: A
     import taskq.worker._leader_sweeps as sweeps_mod
 
     monkeypatch.setattr(sweeps_mod.cr, "croniter", _InstantCroniter)
-    parked = asyncio.Event()
-    real_park = sweeps_mod._park_while_not_leading
-
-    async def announce_park(
-        deps: WorkerDeps,
-        shutdown: asyncio.Event,
-        *,
-        liveness_name: str | None = None,
-    ) -> None:
-        parked.set()
-        await real_park(deps, shutdown, liveness_name=liveness_name)
-
-    monkeypatch.setattr(sweeps_mod, "_park_while_not_leading", announce_park)
+    observer = RetentionLoopObserver(monkeypatch)
 
     conn = FakeConn(fetchval_result=True)
     pool = FakePool(conn=conn)
@@ -787,7 +778,7 @@ async def test_archive_expiry_loop_parks_silently_when_not_leader(monkeypatch: A
     with structlog.testing.capture_logs() as captured:
         task = asyncio.create_task(leader._archive_expiry_loop(shutdown))
         try:
-            await asyncio.wait_for(parked.wait(), timeout=2.0)
+            await observer.wait_park_calls(1)
         finally:
             await _stop_loop(task, shutdown, delay=0.0)
 

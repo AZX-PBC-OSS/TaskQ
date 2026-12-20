@@ -28,13 +28,17 @@ from typing import Any
 import pytest
 import structlog
 
-import taskq.worker._leader_sweeps as sweeps
 from taskq._ids import new_base62, new_uuid
 from taskq.backend.clock import SystemClock
 from taskq.constants import schema_lock_name
 from taskq.testing.assertions import wait_for_condition
 from taskq.worker.leader import MaintenanceLeader
 from tests._fleet import Fleet, Pod, open_fleet
+from tests._leader_sweep_fixtures import (
+    RetentionLoopObserver,
+    VirtualUtcClock,
+    install_virtual_retention_clock,
+)
 from tests._wf_fixtures import StatementRecordingPool
 
 # Election turnover is paced by the heartbeat and the sweep loop, so
@@ -59,8 +63,8 @@ _LEADER_SETTINGS = {"heartbeat_interval": "0.5", "lock_lease": "4.0"}
 # to turn, rather than asserting on a shorter wait and hoping.
 _SWEEPING_LEADER_SETTINGS = {**_LEADER_SETTINGS, "sweep_interval": "1.0"}
 
-# The failover window is pinned to 2.0 + 0.5 + 5.0 + 30.0 = 37.5s: the
-# 03:00:30 failover is inside it, while the 14:00 handover is far outside.
+# The failover window is pinned to 2.0 + 0.5 + 2*5.0 + 2*max(30.0, 10.0) = 72.5 s:
+# the 03:00:30 failover is inside it, while the 14:00 handover is far outside.
 _DAILY_RETENTION_SETTINGS = {
     **_LEADER_SETTINGS,
     "leader_lease": "2.0",
@@ -89,90 +93,6 @@ def _start_leader(pod: Pod) -> tuple[asyncio.Event, asyncio.Task[None]]:
     """
     _leader, stop, task = _start_leader_with_handle(pod)
     return stop, task
-
-
-class _VirtualUtcClock:
-    """A settable UTC clock that wakes virtual-time waiters on advance."""
-
-    def __init__(self, now: datetime) -> None:
-        self.now = now
-        self._changed = asyncio.Event()
-
-    def __call__(self) -> datetime:
-        return self.now
-
-    @property
-    def changed(self) -> asyncio.Event:
-        return self._changed
-
-    def advance_to(self, target: datetime) -> None:
-        assert target >= self.now, f"clock cannot move backwards: {self.now} -> {target}"
-        self.now = target
-        changed = self._changed
-        self._changed = asyncio.Event()
-        changed.set()
-
-
-class _RetentionSleepObserver:
-    """Delegates to the production sleep while recording armed fire times."""
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.next_fires: list[datetime] = []
-        real_sleep = sweeps._sleep_until_next_attempt  # pyright: ignore[reportPrivateUsage]  # Why: observing the loop's wait entry without replacing production semantics.
-
-        async def observe_sleep(
-            shutdown: asyncio.Event,
-            next_fire: datetime,
-            retry_backoff: float | None,
-            *,
-            tick_period_secs: float | None = None,
-            demoted: asyncio.Event | None = None,
-        ) -> bool:
-            self.next_fires.append(next_fire)
-            return await real_sleep(
-                shutdown,
-                next_fire,
-                retry_backoff,
-                tick_period_secs=tick_period_secs,
-                demoted=demoted,
-            )
-
-        monkeypatch.setattr(sweeps, "_sleep_until_next_attempt", observe_sleep)
-
-    def count_for(self, next_fire: datetime) -> int:
-        return sum(1 for armed in self.next_fires if armed == next_fire)
-
-
-def _install_virtual_retention_clock(
-    monkeypatch: pytest.MonkeyPatch, clock: _VirtualUtcClock
-) -> None:
-    """Drive retention timers on *clock* rather than wall time.
-
-    The real scheduler computes every next fire from ``_utc_now``; only the
-    bounded wait's timeout clock is translated to virtual time, while shutdown
-    and demotion events still wake the production waiter immediately.
-    """
-    real_wait_for_any = sweeps._wait_for_any  # pyright: ignore[reportPrivateUsage]  # Why: wrapping the shared waiter to advance on virtual time instead of wall time.
-
-    async def wait_until_clock(
-        *events: asyncio.Event,
-        timeout: float | None = None,  # noqa: ASYNC109  # Why: mirrors the production waiter's timeout signature.
-    ) -> None:
-        if any(event.is_set() for event in events):
-            return
-        if timeout is None:
-            await real_wait_for_any(*events)
-            return
-        if timeout <= 0.0:
-            return
-        deadline = clock() + timedelta(seconds=timeout)
-        while not any(event.is_set() for event in events):
-            if clock() >= deadline:
-                return
-            await real_wait_for_any(*events, clock.changed)
-
-    monkeypatch.setattr(sweeps, "_utc_now", clock)
-    monkeypatch.setattr(sweeps, "_wait_for_any", wait_until_clock)
 
 
 def _wrap_pod_pools(fleet: Fleet) -> dict[str, StatementRecordingPool]:
@@ -545,9 +465,9 @@ async def test_three_leader_daily_retention_parks_followers_and_bounds_failover_
     day2_after_0400 = datetime(2026, 1, 3, 4, 0, 10, tzinfo=UTC)
     day3_0300 = datetime(2026, 1, 4, 3, 0, 0, tzinfo=UTC)
     day3_0400 = datetime(2026, 1, 4, 4, 0, 0, tzinfo=UTC)
-    clock = _VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 0, tzinfo=UTC))
-    _install_virtual_retention_clock(monkeypatch, clock)
-    observer = _RetentionSleepObserver(monkeypatch)
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 0, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock, virtual_wait=True)
+    observer = RetentionLoopObserver(monkeypatch)
     lock_prune = schema_lock_name("prune", schema)
     lock_archive = schema_lock_name("archive_expiry", schema)
     missed_events = {

@@ -411,9 +411,11 @@ on `is_leader` whenever they hold no role, so a follower runs neither those
 timers nor that subscription and logs no missed-fire warnings. A leader waiting
 between scheduled retention fires wakes immediately on demotion and parks. A
 daily prune or archive-expiry fire missed inside the derived leader failover
-window (resolved leader lease plus heartbeat interval plus dispatcher command
-timeout plus reload factory timeout) is caught up by the next leader and
-logged at INFO as `prune-fire-catchup` or `archive-expiry-fire-catchup`.
+window (resolved leader lease plus heartbeat interval plus twice the
+dispatcher command timeout plus twice the larger of reload factory timeout
+and Postgres connect timeout; 120 s at the defaults) is caught up by the next
+leader and logged at INFO as `prune-fire-catchup` or
+`archive-expiry-fire-catchup`.
 
 The schema-qualified advisory lock, `taskq:maintenance_leader:<schema>`, is still
 taken after winning. It keeps a pod from a release that knows only the lock from

@@ -20,11 +20,12 @@ sleeping between scheduled fires now wakes immediately when leadership is lost
 and parks.
 
 When a daily prune or archive-expiry fire falls inside the leader failover
-window (resolved leader lease plus `TASKQ_HEARTBEAT_INTERVAL` plus
-`TASKQ_DISPATCHER_COMMAND_TIMEOUT` plus `TASKQ_RELOAD_FACTORY_TIMEOUT`), the
-next leader runs it immediately and emits INFO `prune-fire-catchup` or
-`archive-expiry-fire-catchup` with `kind`, `worker_id`, `scheduled_fire`, and
-`delay_secs`. Both events are classified as happy path for
+window (resolved leader lease plus `TASKQ_HEARTBEAT_INTERVAL` plus twice
+`TASKQ_DISPATCHER_COMMAND_TIMEOUT` plus twice the larger of
+`TASKQ_RELOAD_FACTORY_TIMEOUT` and `TASKQ_PG_CONNECT_TIMEOUT`; 120 s at the
+defaults), the next leader runs it immediately and emits INFO
+`prune-fire-catchup` or `archive-expiry-fire-catchup` with `kind`,
+`worker_id`, `scheduled_fire`, and `delay_secs`. Both events are classified as happy path for
 `TASKQ_LOG_EVENTS_LEVEL`: they appear at `info` and `debug` and are suppressed
 at `warning` and `off`. If the most recent daily fire is older than that window,
 whether because of a longer leaderless outage or a routine daytime rolling
