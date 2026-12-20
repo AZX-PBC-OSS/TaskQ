@@ -56,10 +56,12 @@ def get_tq(request: Request) -> TaskQClient:
 
 @router.get("/")
 async def index() -> dict[str, str]:
-    """A landing page naming the three surfaces this app serves."""
+    """A landing page naming the surfaces this app serves."""
     return {
         "service": "taskq-fastapi-example",
         "jobs": "/jobs",
+        "api": "/v1",
+        "runs": "/v1/runs",
         "progress": "/progress/api/job/{job_id}/state",
         "admin": "/admin",
     }

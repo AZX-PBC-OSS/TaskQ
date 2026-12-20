@@ -5,29 +5,34 @@ Two tiers, because the app has two:
 * **Hermetic** - the production app factory, with the application's client
   swapped through ``get_tq`` for a ``JobsClient`` over ``InMemoryBackend`` and
   ``FakeClock``. No Docker, no PostgreSQL, no sleeps: the fake clock advances
-  the scheduled job into the queue.
+  the scheduled job into the queue. The AAD scaffold's enqueue route and shared
+  reload schedule wiring are covered here without Azure.
 * **Integration** - the real lifespan over a template-cloned database: settings
-  load, ``TaskQ`` opens, the dedicated LISTEN pool and the admin/progress mounts
+  load, ``TaskQ`` opens, the dedicated LISTEN pool and every producer surface
   bind, and a live worker runs an HTTP-enqueued job. The admin's bearer auth
-  and CSRF gate and the progress bridge's per-job authorization are asserted
-  through the mounted surfaces.
+  and CSRF gate, the progress bridge's per-job authorization, the per-surface
+  bearer tokens, the runs router's fork path, and the worker-attached health
+  and metrics mounts are asserted through the real app.
 
 The module is guarded with ``importorskip`` so CI legs without ``fastapi`` and
 minimal environments without ``httpx`` still collect it cleanly. The
-integration tests are also marked ``redis``: the ``fastapi`` extra-leg installs
-no ``redis`` package, so its selection (``fastapi and not redis``) runs the
-hermetic test only and the integration tier runs in the redis leg, which
-installs both extras.
+``redis``-marked integration tier runs in legs that install both extras; the
+worker-attached health and metrics cases are marked ``prometheus`` without
+``redis`` and use a PostgreSQL-only fixture so they run in the prometheus leg
+without Redis.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
+import sys
+import types
 from collections.abc import AsyncGenerator, AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any, Literal
+from uuid import UUID
 
 import asyncpg
 import pytest
@@ -37,15 +42,26 @@ pytest.importorskip("httpx")
 
 import examples.fastapi_app.main as fastapi_app_main
 import httpx
-from examples.fastapi_app.access import DEMO_AUTH_ENV, DEMO_TENANT, build_auth_dependency
-from examples.fastapi_app.actors import ItemPayload, process_item
+from examples._demo_runtime import DemoEnvironment, running_worker, wait_until
+from examples.fastapi_app import aad
+from examples.fastapi_app.access import (
+    DEMO_AUTH_ENV,
+    DEMO_TENANT,
+    ENQUEUE_AUTH_ENV,
+    HEALTH_AUTH_ENV,
+    RUNS_AUTH_ENV,
+    build_surface_auth,
+)
+from examples.fastapi_app.actors import ItemPayload, ProcessResult, process_item
 from examples.fastapi_app.main import create_app
 from examples.fastapi_app.routes import get_tq
+from examples.fastapi_app.workflows import WORKFLOW_NAME, workflow_app
 from fastapi import Depends, FastAPI
 
-from taskq import FakeClock, TaskQ
+from taskq import FakeClock, TaskQ, WorkerConnections
 from taskq._ids import new_base62
 from taskq._reaper import reap_cancelled_child
+from taskq.auth import reload_schedule_of
 from taskq.client import JobsClient
 from taskq.settings import TaskQSettings, WorkerSettings
 from taskq.testing.assertions import wait_for_condition
@@ -55,15 +71,20 @@ from taskq.web.admin import AdminBundle
 from taskq.web.admin._state import (  # pyright: ignore[reportPrivateUsage]  # Why: the key inventory is what the teardown contract sweeps.
     _ADMIN_STATE_ATTRS,
 )
+from taskq.worker.deps import WorkerDeps, open_worker_deps
 from taskq.worker.run import worker_main_async
+from taskq.workflows import FlowRunner, RunReview, RunReviewer
 from tests._sse_asgi import settled_sse_shutdown_watcher
 from tests._template_db_fixtures import _TemplateHarness
 from tests.web_admin._fixtures import live_lifespan, set_admin_test_env
 
 pytestmark = pytest.mark.fastapi
 
-#: The bearer token this suite configures for the admin and progress mounts.
-AUTH_TOKEN = "example-operator-token"
+#: Distinct bearer tokens this suite configures for every web surface.
+ADMIN_TOKEN = "example-operator-token"
+ENQUEUE_TOKEN = "example-enqueue-token"
+RUNS_TOKEN = "example-runs-token"
+HEALTH_TOKEN = "example-health-token"
 
 #: A UUID that names no job in either tier.
 _MISSING_JOB_ID = "00000000-0000-0000-0000-000000000000"
@@ -147,6 +168,7 @@ async def test_dotenv_configured_token_reaches_the_auth_gate(
 ) -> None:
     """A token in ``.env`` reaches the bearer gate via TaskQ's dotenv cascade."""
     monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     monkeypatch.delenv(DEMO_AUTH_ENV, raising=False)
     monkeypatch.delenv("TASKQ_PG_DSN", raising=False)
     (tmp_path / ".env").write_text(
@@ -155,8 +177,9 @@ async def test_dotenv_configured_token_reaches_the_auth_gate(
         encoding="utf-8",
     )
 
-    assert "dotenv-host:5432" in str(TaskQSettings.load().pg_dsn)
-    dep = build_auth_dependency()
+    settings = TaskQSettings.load()
+    assert "dotenv-host:5432" in str(settings.pg_dsn)
+    dep = build_surface_auth(settings, health_mounted=False).admin
     assert dep is not None
 
     gated_app = FastAPI()
@@ -178,25 +201,234 @@ async def test_dotenv_configured_token_reaches_the_auth_gate(
         assert missing.status_code == 401
 
 
+def test_surface_auth_rejects_a_shared_token(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """One bearer credential cannot open two surfaces."""
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "production")
+    monkeypatch.setenv(DEMO_AUTH_ENV, ADMIN_TOKEN)
+    monkeypatch.setenv(ENQUEUE_AUTH_ENV, ENQUEUE_TOKEN)
+    monkeypatch.setenv(RUNS_AUTH_ENV, RUNS_TOKEN)
+    monkeypatch.setenv(HEALTH_AUTH_ENV, ENQUEUE_TOKEN)
+
+    settings = TaskQSettings.load()
+
+    with pytest.raises(RuntimeError, match="distinct") as exc_info:
+        build_surface_auth(settings)
+
+    message = str(exc_info.value)
+    assert ENQUEUE_AUTH_ENV in message
+    assert HEALTH_AUTH_ENV in message
+    assert ENQUEUE_TOKEN not in message
+
+
+@pytest.mark.parametrize(
+    "missing_env",
+    [DEMO_AUTH_ENV, ENQUEUE_AUTH_ENV, RUNS_AUTH_ENV, HEALTH_AUTH_ENV],
+    ids=["admin", "enqueue", "runs", "health"],
+)
+def test_surface_auth_fails_closed_outside_dev_when_a_token_is_missing(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, missing_env: str
+) -> None:
+    """Every surface fails closed outside dev when its bearer token is missing."""
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "production")
+    tokens = {
+        DEMO_AUTH_ENV: ADMIN_TOKEN,
+        ENQUEUE_AUTH_ENV: ENQUEUE_TOKEN,
+        RUNS_AUTH_ENV: RUNS_TOKEN,
+        HEALTH_AUTH_ENV: HEALTH_TOKEN,
+    }
+    for env_name, token in tokens.items():
+        if env_name == missing_env:
+            monkeypatch.delenv(env_name, raising=False)
+        else:
+            monkeypatch.setenv(env_name, token)
+
+    settings = TaskQSettings.load()
+
+    with pytest.raises(RuntimeError, match=missing_env):
+        build_surface_auth(settings)
+
+
+def test_surface_auth_allows_missing_tokens_in_dev(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """Development mode starts without tokens; the routers warn instead."""
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    for env_name in (DEMO_AUTH_ENV, ENQUEUE_AUTH_ENV, RUNS_AUTH_ENV, HEALTH_AUTH_ENV):
+        monkeypatch.delenv(env_name, raising=False)
+
+    auth = build_surface_auth(TaskQSettings.load())
+
+    assert auth.admin is None
+    assert auth.runs is None
+    assert auth.health is None
+
+
+async def test_aad_enqueue_route_requires_auth_and_creates_a_process_item_job() -> None:
+    """The AAD web scaffold fails unauthenticated writes and enqueues the real actor."""
+    clock = FakeClock(start=datetime(2025, 1, 1, tzinfo=UTC))
+    backend = InMemoryBackend(clock=clock)
+    client = JobsClient(backend)
+    settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://u:p@localhost/db",
+            "TASKQ_ENVIRONMENT": "production",
+            "TASKQ_ENQUEUE_TOKEN": ENQUEUE_TOKEN,
+        }
+    )
+    app = aad._build_app(client, settings=settings)
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as http:
+        body = {"name": "aad-widget", "steps": 2}
+        assert (await http.post("/enqueue", json=body)).status_code == 401
+        assert (
+            await http.post("/enqueue", json=body, headers={"Authorization": "Bearer wrong"})
+        ).status_code == 401
+        created = await http.post(
+            "/enqueue",
+            json=body,
+            headers={"Authorization": f"Bearer {ENQUEUE_TOKEN}"},
+        )
+
+    assert created.status_code == 201, created.text
+    job_id = created.json()["job_id"]
+    row = await client.get_row(UUID(job_id))
+    assert row is not None
+    assert row.actor == "process_item"
+    assert row.queue == "examples"
+    assert row.payload == {"name": "aad-widget", "steps": 2}
+
+
+def test_aad_enqueue_route_fails_closed_without_a_token_outside_dev() -> None:
+    """The AAD write surface refuses production startup without its bearer token."""
+    settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://u:p@localhost/db",
+            "TASKQ_ENVIRONMENT": "production",
+        }
+    )
+    client = JobsClient(InMemoryBackend(clock=FakeClock(start=datetime(2025, 1, 1, tzinfo=UTC))))
+
+    with pytest.raises(RuntimeError, match="TASKQ_ENQUEUE_TOKEN"):
+        aad._build_app(client, settings=settings)
+
+
+def test_aad_worker_mode_wires_process_item_and_a_shared_reload_schedule(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The AAD worker mode registers the actor and one capped ReloadSchedule."""
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://u:p@localhost/db",
+            "TASKQ_SCHEMA_NAME": "public",
+            "TASKQ_RELOAD_INTERVAL": "60",
+        }
+    )
+    captured: dict[str, Any] = {}
+
+    class _StubCredential:
+        pass
+
+    azure_aio = types.ModuleType("azure.identity.aio")
+    azure_aio.DefaultAzureCredential = _StubCredential  # type: ignore[attr-defined]  # Why: the stub module stands in for the optional azure package.
+    azure_pkg = types.ModuleType("azure")
+    azure_identity = types.ModuleType("azure.identity")
+    monkeypatch.setitem(sys.modules, "azure", azure_pkg)
+    monkeypatch.setitem(sys.modules, "azure.identity", azure_identity)
+    monkeypatch.setitem(sys.modules, "azure.identity.aio", azure_aio)
+
+    def _fake_worker_main(*args: Any, **kwargs: Any) -> int:
+        captured["args"] = args
+        captured.update(kwargs)
+        return 0
+
+    monkeypatch.setattr(aad, "WorkerSettings", types.SimpleNamespace(load=lambda: settings))
+    monkeypatch.setattr(aad, "worker_main", _fake_worker_main)
+    monkeypatch.setattr(sys, "argv", ["aad.py", "worker"])
+
+    with pytest.raises(SystemExit) as exited:
+        aad.main()
+
+    assert exited.value.code == 0
+    assert captured["actor_registry"] == {"process_item": process_item}
+    connections = captured["connections"]
+    assert isinstance(connections, WorkerConnections)
+    factories = [
+        connections.dispatcher_pool_factory,
+        connections.heartbeat_pool_factory,
+        connections.worker_pool_factory,
+        connections.notify_conn_factory,
+        connections.leader_conn_factory,
+    ]
+    schedules = [reload_schedule_of(factory) for factory in factories if factory is not None]
+    assert len(schedules) == 5
+    schedule = schedules[0]
+    assert schedule is not None
+    assert all(item is schedule for item in schedules)
+    assert schedule.configured == 60.0
+    assert schedule.cap_by_lease is True
+
+
 # ── Integration fixtures: one template-cloned database per test ───────────
 
 
 @pytest.fixture
-def auth_headers() -> dict[str, str]:
-    return {"Authorization": f"Bearer {AUTH_TOKEN}"}
+def admin_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {ADMIN_TOKEN}"}
+
+
+@pytest.fixture
+def enqueue_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {ENQUEUE_TOKEN}"}
+
+
+@pytest.fixture
+def runs_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {RUNS_TOKEN}"}
+
+
+@pytest.fixture
+def health_headers() -> dict[str, str]:
+    return {"Authorization": f"Bearer {HEALTH_TOKEN}"}
+
+
+def _configure_example_env(
+    monkeypatch: pytest.MonkeyPatch, *, dsn: str, redis_url: str | None
+) -> None:
+    set_admin_test_env(monkeypatch)
+    monkeypatch.setenv("TASKQ_PG_DSN", dsn)
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", "taskq")
+    if redis_url is not None:
+        monkeypatch.setenv("TASKQ_REDIS_URL", redis_url)
+    else:
+        monkeypatch.delenv("TASKQ_REDIS_URL", raising=False)
+    monkeypatch.setenv(DEMO_AUTH_ENV, ADMIN_TOKEN)
+    monkeypatch.setenv(ENQUEUE_AUTH_ENV, ENQUEUE_TOKEN)
+    monkeypatch.setenv(RUNS_AUTH_ENV, RUNS_TOKEN)
+    monkeypatch.setenv(HEALTH_AUTH_ENV, HEALTH_TOKEN)
 
 
 @pytest.fixture
 async def example_db(
     templates: _TemplateHarness, monkeypatch: pytest.MonkeyPatch, redis_url: str
 ) -> str:
-    """A migrated database clone and the environment the example reads."""
+    """A migrated database clone with Redis and every surface token configured."""
     dsn = await templates.clone(f"tq_fastapi_{new_base62().lower()}")
-    set_admin_test_env(monkeypatch)
-    monkeypatch.setenv("TASKQ_PG_DSN", dsn)
-    monkeypatch.setenv("TASKQ_SCHEMA_NAME", "taskq")
-    monkeypatch.setenv("TASKQ_REDIS_URL", redis_url)
-    monkeypatch.setenv("TASKQ_DEMO_AUTH_TOKEN", AUTH_TOKEN)
+    _configure_example_env(monkeypatch, dsn=dsn, redis_url=redis_url)
+    return dsn
+
+
+@pytest.fixture
+async def postgres_only_db(templates: _TemplateHarness, monkeypatch: pytest.MonkeyPatch) -> str:
+    """A migrated database clone configured without Redis for metrics/health legs."""
+    dsn = await templates.clone(f"tq_fastapi_pg_{new_base62().lower()}")
+    _configure_example_env(monkeypatch, dsn=dsn, redis_url=None)
     return dsn
 
 
@@ -247,6 +479,21 @@ async def _running_worker(example_db: str, redis_url: str) -> AsyncGenerator[asy
         if not worker.done():
             worker.cancel()
             await reap_cancelled_child(worker)
+
+
+@contextlib.asynccontextmanager
+async def _worker_deps(dsn: str) -> AsyncGenerator[WorkerDeps]:
+    """Real WorkerDeps on the test database, with no Redis configured."""
+    settings = WorkerSettings.load_from_dict(
+        {
+            "pg_dsn": dsn,
+            "schema_name": "taskq",
+            "health_pg_ping_timeout": "2.0",
+            "health_socket_path": unique_health_sock_path("fastapi_example_health"),
+        }
+    )
+    async with open_worker_deps(settings) as deps:
+        yield deps
 
 
 # ── Integration: the lifespan, the live worker, and the mounted surfaces ──
@@ -357,9 +604,11 @@ async def test_partial_startup_failure_closes_opened_resources_and_clears_admin_
 @pytest.mark.redis
 async def test_restarted_lifespan_serves_admin_and_progress_from_its_fresh_client(
     example_db: str,
-    auth_headers: dict[str, str],
+    admin_headers: dict[str, str],
+    enqueue_headers: dict[str, str],
+    runs_headers: dict[str, str],
 ) -> None:
-    """A second lifespan must serve both admin and progress from its fresh client."""
+    """A second lifespan serves admin, progress, enqueue, and runs from its fresh client."""
     app = create_app()
     async with live_lifespan(app):
         owned = await app.state.tq.enqueue(
@@ -369,17 +618,263 @@ async def test_restarted_lifespan_serves_admin_and_progress_from_its_fresh_clien
     async with live_lifespan(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
-            admin_page = await http.get("/admin/jobs", headers=auth_headers)
+            admin_page = await http.get("/admin/jobs", headers=admin_headers)
             progress = await http.get(
-                f"/progress/api/job/{owned.job_id}/state", headers=auth_headers
+                f"/progress/api/job/{owned.job_id}/state", headers=admin_headers
+            )
+            enqueued = await http.post(
+                "/v1/jobs",
+                json={"actor": "process_item", "payload": {"name": "after-restart", "steps": 1}},
+                headers=enqueue_headers,
+            )
+            runs = await http.get("/v1/runs", headers=runs_headers)
+
+        assert enqueued.status_code == 201, enqueued.text
+        fresh_row = await app.state.tq.get_row(UUID(enqueued.json()["job_id"]))
+        assert fresh_row is not None
+        assert fresh_row.actor == "process_item"
+
+    assert admin_page.status_code == 200
+    assert admin_page.cookies.get("taskq_csrf_token"), (
+        "admin page after restart must render normally and mint a CSRF cookie"
+    )
+    assert progress.status_code == 200
+    assert progress.json()["status"] == "pending"
+    assert runs.status_code == 200
+
+
+@pytest.mark.integration
+@pytest.mark.redis
+async def test_producer_only_lifespan_mounts_enqueue_and_runs_without_health_routes(
+    example_db: str,
+    admin_headers: dict[str, str],
+    enqueue_headers: dict[str, str],
+    runs_headers: dict[str, str],
+    health_headers: dict[str, str],
+) -> None:
+    """Producer-only mode mounts /v1 enqueue and runs, with no health or metrics routes."""
+    app = create_app()
+    async with live_lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            for path in ("/jobs/health/live", "/jobs/health/ready", "/jobs/health/metrics"):
+                absent = await http.get(path, headers=health_headers)
+                assert absent.status_code == 404, f"{path} must not mount without worker_deps"
+
+            body = {"actor": "process_item", "payload": {"name": "via-v1", "steps": 1}}
+            assert (await http.post("/v1/jobs", json=body)).status_code == 401
+            for wrong_headers in (admin_headers, runs_headers, health_headers):
+                denied = await http.post("/v1/jobs", json=body, headers=wrong_headers)
+                assert denied.status_code == 401
+
+            created = await http.post("/v1/jobs", json=body, headers=enqueue_headers)
+            assert created.status_code == 201, created.text
+            created_body = created.json()
+            assert created_body["actor"] == "process_item"
+            assert created_body["queue"] == "examples"
+            assert created_body["status"] == "pending"
+            job_id = created_body["job_id"]
+
+            row = await app.state.tq.get_row(UUID(job_id))
+            assert row is not None
+            assert row.actor == "process_item"
+            assert row.queue == "examples"
+            assert row.payload == {"name": "via-v1", "steps": 1}
+
+            read = await http.get(f"/jobs/{job_id}")
+            assert read.status_code == 200
+            assert read.json()["status"] == "pending"
+
+            assert (await http.get("/v1/runs")).status_code == 401
+            for wrong_headers in (admin_headers, enqueue_headers, health_headers):
+                denied = await http.get("/v1/runs", headers=wrong_headers)
+                assert denied.status_code == 401
+
+            listed = await http.get("/v1/runs", headers=runs_headers)
+            assert listed.status_code == 200, listed.text
+            assert listed.json()["items"] == []
+
+
+@pytest.mark.integration
+@pytest.mark.redis
+async def test_runs_router_forks_a_terminal_run_with_the_runs_token(
+    example_db: str,
+    admin_headers: dict[str, str],
+    runs_headers: dict[str, str],
+) -> None:
+    """The runs mount enforces its own token, lists runs, and forks a terminal run."""
+    app = create_app()
+    async with live_lifespan(app):
+        runner = FlowRunner(workflow_app.get(WORKFLOW_NAME), app.state.tq.pg_pool, "taskq")
+        claim = await runner.create_flow(input={"name": "widget", "steps": 2})
+        assert claim.created
+        assert await runner.drive(claim.flow_id) == "terminal"
+        source_id = claim.flow_id
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            assert (await http.get(f"/v1/runs/{source_id}")).status_code == 401
+            wrong = await http.get(f"/v1/runs/{source_id}", headers=admin_headers)
+            assert wrong.status_code == 401
+
+            detail = await http.get(f"/v1/runs/{source_id}", headers=runs_headers)
+            assert detail.status_code == 200, detail.text
+            detail_body = detail.json()
+            assert detail_body["run_id"] == str(source_id)
+            assert detail_body["workflow"] == WORKFLOW_NAME
+
+            missing = await http.get(f"/v1/runs/{_MISSING_JOB_ID}", headers=runs_headers)
+            assert missing.status_code == 403
+
+            listed = await http.get("/v1/runs", headers=runs_headers)
+            assert listed.status_code == 200, listed.text
+            assert [item["run_id"] for item in listed.json()["items"]] == [str(source_id)]
+
+            fork_body = {"overrides": {"draft": {"name": "forked", "steps": 5}}}
+            denied_fork = await http.post(
+                f"/v1/runs/{source_id}/forks",
+                headers={**admin_headers, "Idempotency-Key": "fork-1"},
+                json=fork_body,
+            )
+            assert denied_fork.status_code == 401
+
+            created = await http.post(
+                f"/v1/runs/{source_id}/forks",
+                headers={**runs_headers, "Idempotency-Key": "fork-1"},
+                json=fork_body,
+            )
+            assert created.status_code == 201, created.text
+            created_body = created.json()
+            assert created_body["source_run_id"] == str(source_id)
+            assert created_body["overridden_steps"] == ["draft"]
+            assert created_body["pending_steps"] == ["finish"]
+            fork_id = created_body["run_id"]
+            assert fork_id != str(source_id)
+
+            fork_detail = await http.get(f"/v1/runs/{fork_id}", headers=runs_headers)
+            assert fork_detail.status_code == 200, fork_detail.text
+            assert fork_detail.json()["forked_from_run_id"] == str(source_id)
+
+
+@pytest.mark.integration
+async def test_producer_only_lifespan_does_not_require_a_health_token(
+    postgres_only_db: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unmounted health surface imposes no credential on producer-only mode."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "production")
+    monkeypatch.delenv(HEALTH_AUTH_ENV)
+    app = create_app()
+
+    async with live_lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            assert (await http.get("/jobs/health/live")).status_code == 404
+            assert (await http.get("/jobs/health/metrics")).status_code == 404
+
+
+@pytest.mark.integration
+@pytest.mark.redis
+async def test_documented_worker_executes_fastapi_workflow_runs(
+    example_db: str,
+    redis_url: str,
+    tmp_path: Path,
+) -> None:
+    """The documented worker registers and executes the mounted run workflow."""
+    app = create_app()
+    async with live_lifespan(app):
+        runner = FlowRunner(workflow_app.get(WORKFLOW_NAME), app.state.tq.pg_pool, "taskq")
+        claim = await runner.create_flow(input={"name": "worker-widget", "steps": 2})
+        reviewer = RunReviewer(app.state.tq.pg_pool, "taskq", workflow_app=workflow_app)
+        environment = DemoEnvironment(dsn=example_db, schema="taskq")
+
+        async with running_worker(
+            environment,
+            worker_module="examples.worker",
+            worker_label_prefix="fastapi-example",
+            scenario="workflow",
+            queues=["examples"],
+            workflows_enabled=True,
+            log_path=tmp_path / "worker.log",
+            extra_env={"TASKQ_REDIS_URL": redis_url},
+        ) as worker:
+
+            async def _terminal_run() -> RunReview | None:
+                run = await reviewer.get_run(claim.flow_id)
+                if run is None or run.root_status not in {
+                    "succeeded",
+                    "failed",
+                    "cancelled",
+                    "crashed",
+                    "abandoned",
+                }:
+                    return None
+                return run
+
+            completed = await wait_until(
+                "the FastAPI example workflow to reach a terminal state",
+                _terminal_run,
+                budget_seconds=15.0,
+                worker=worker,
             )
 
-        assert admin_page.status_code == 200
-        assert admin_page.cookies.get("taskq_csrf_token"), (
-            "admin page after restart must render normally and mint a CSRF cookie"
-        )
-        assert progress.status_code == 200
-        assert progress.json()["status"] == "pending"
+        assert completed.root_status == "succeeded", completed.error_message
+        result = ProcessResult.model_validate(await runner.result(claim.flow_id))
+        assert result == ProcessResult(name="worker-widget", steps_completed=2)
+
+
+@pytest.mark.integration
+@pytest.mark.prometheus
+async def test_worker_deps_mode_mounts_authenticated_health_routes(
+    postgres_only_db: str,
+    admin_headers: dict[str, str],
+    enqueue_headers: dict[str, str],
+    runs_headers: dict[str, str],
+    health_headers: dict[str, str],
+) -> None:
+    """Real WorkerDeps mounts authenticated health routes with no Redis client."""
+    async with _worker_deps(postgres_only_db) as deps:
+        app = create_app(worker_deps=deps)
+        async with live_lifespan(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+                assert (await http.get("/jobs/health/live")).status_code == 401
+                for wrong_headers in (admin_headers, enqueue_headers, runs_headers):
+                    denied = await http.get("/jobs/health/live", headers=wrong_headers)
+                    assert denied.status_code == 401
+
+                live = await http.get("/jobs/health/live", headers=health_headers)
+                assert live.status_code == 200, live.text
+                assert live.json() == {"status": "ok"}
+
+                ready = await http.get("/jobs/health/ready", headers=health_headers)
+                assert ready.status_code == 200, ready.text
+                ready_body = ready.json()
+                assert ready_body["ready"] is True
+                assert ready_body["redis_configured"] is False
+
+
+@pytest.mark.integration
+@pytest.mark.prometheus
+async def test_worker_deps_mode_mounts_authenticated_metrics_route(
+    postgres_only_db: str,
+    admin_headers: dict[str, str],
+    health_headers: dict[str, str],
+) -> None:
+    """Real WorkerDeps mounts the lazily imported Prometheus metrics route."""
+    async with _worker_deps(postgres_only_db) as deps:
+        app = create_app(worker_deps=deps)
+        async with live_lifespan(app):
+            transport = httpx.ASGITransport(app=app)
+            async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+                assert (await http.get("/jobs/health/metrics")).status_code == 401
+                denied = await http.get("/jobs/health/metrics", headers=admin_headers)
+                assert denied.status_code == 401
+
+                metrics = await http.get("/jobs/health/metrics", headers=health_headers)
+                assert metrics.status_code == 200, metrics.text
+                assert metrics.headers["content-type"].startswith("text/plain")
+                assert "# HELP" in metrics.text
 
 
 @pytest.mark.integration
@@ -388,7 +883,7 @@ async def test_http_enqueue_runs_on_a_live_worker_and_the_terminal_stream_closes
     example_app: FastAPI,
     example_db: str,
     redis_url: str,
-    auth_headers: dict[str, str],
+    admin_headers: dict[str, str],
 ) -> None:
     """An HTTP enqueue executes on a real worker and reads back its result.
 
@@ -423,7 +918,7 @@ async def test_http_enqueue_runs_on_a_live_worker_and_the_terminal_stream_closes
 
             async with settled_sse_shutdown_watcher():
                 stream = await http.get(
-                    f"/progress/api/job/{job_id}/progress/stream", headers=auth_headers
+                    f"/progress/api/job/{job_id}/progress/stream", headers=admin_headers
                 )
             assert stream.status_code == 200
             assert "event: terminal" in stream.text
@@ -434,7 +929,7 @@ async def test_http_enqueue_runs_on_a_live_worker_and_the_terminal_stream_closes
 @pytest.mark.redis
 async def test_admin_requires_bearer_auth_and_a_csrf_token_for_mutations(
     example_app: FastAPI,
-    auth_headers: dict[str, str],
+    admin_headers: dict[str, str],
 ) -> None:
     """A real admin mutation is refused without CSRF material and applied with it."""
     transport = httpx.ASGITransport(app=example_app)
@@ -450,17 +945,17 @@ async def test_admin_requires_bearer_auth_and_a_csrf_token_for_mutations(
         assert refused.status_code == 302
         assert refused.headers["location"] == "/login?next=%2Fadmin%2Fjobs"
 
-        page = await http.get("/admin/jobs", headers=auth_headers)
+        page = await http.get("/admin/jobs", headers=admin_headers)
         assert page.status_code == 200
         csrf_token = page.cookies.get("taskq_csrf_token")
         assert csrf_token, "an authenticated admin page must mint the CSRF cookie"
 
-        without_token = await http.post(cancel_url, headers=auth_headers)
+        without_token = await http.post(cancel_url, headers=admin_headers)
         assert without_token.status_code == 403
         assert "CSRF token missing from form" in without_token.text
 
         cancelled = await http.post(
-            cancel_url, headers=auth_headers, data={"csrf_token": csrf_token}
+            cancel_url, headers=admin_headers, data={"csrf_token": csrf_token}
         )
         assert cancelled.status_code == 303
         assert cancelled.headers["location"] == f"/admin/jobs/{job_id}"
@@ -494,7 +989,7 @@ async def test_the_admin_mounts_login_and_home_targets_resolve(example_app: Fast
 @pytest.mark.redis
 async def test_progress_authorize_job_denies_a_job_from_another_tenant(
     example_app: FastAPI,
-    auth_headers: dict[str, str],
+    admin_headers: dict[str, str],
 ) -> None:
     """``authorize_job`` allows this tenant's job and refuses foreign and missing jobs alike."""
     tq: TaskQ = example_app.state.tq
@@ -507,16 +1002,20 @@ async def test_progress_authorize_job_denies_a_job_from_another_tenant(
 
     transport = httpx.ASGITransport(app=example_app)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
-        authorized = await http.get(f"/progress/api/job/{owned.job_id}/state", headers=auth_headers)
+        authorized = await http.get(
+            f"/progress/api/job/{owned.job_id}/state", headers=admin_headers
+        )
         assert authorized.status_code == 200
         assert set(authorized.json()) == {"status", "progress_state", "progress_seq"}
         assert authorized.json()["status"] == "pending"
 
-        denied = await http.get(f"/progress/api/job/{foreign.job_id}/state", headers=auth_headers)
+        denied = await http.get(f"/progress/api/job/{foreign.job_id}/state", headers=admin_headers)
         assert denied.status_code == 403
         assert denied.json() == {"detail": "job not authorized"}
 
-        missing = await http.get(f"/progress/api/job/{_MISSING_JOB_ID}/state", headers=auth_headers)
+        missing = await http.get(
+            f"/progress/api/job/{_MISSING_JOB_ID}/state", headers=admin_headers
+        )
         assert missing.status_code == 403
         assert missing.json() == {"detail": "job not authorized"}
 

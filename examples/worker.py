@@ -14,10 +14,11 @@ import asyncio
 import sys
 from typing import Any
 
-# Importing examples.workflows registers the WorkflowApp (for the boot
-# projection's cohort read) and populates the definition registry the
-# fleet-claimed execution door resolves step bodies from. Without it, a
-# queue-routed claim of a workflow node is a foreign step key.
+# Importing the workflow modules registers their WorkflowApps for the boot
+# projection and populates the definition registry the fleet-claimed execution
+# door resolves step bodies from. Without either module, a queue-routed claim
+# of that app's workflow node is a foreign step key.
+import examples.fastapi_app.workflows  # pyright: ignore[reportUnusedImport]  # Why: the import registers the FastAPI example's workflow definitions and cohort projections; queue-routed claims resolve their step bodies from this registry.
 import examples.workflows  # noqa: F401  # pyright: ignore[reportUnusedImport]  # Why: the import registers workflow definitions and cohort projections; nothing here calls it directly, yet queue-routed claims must resolve step bodies.
 from examples.actors import (
     batch_counter,
