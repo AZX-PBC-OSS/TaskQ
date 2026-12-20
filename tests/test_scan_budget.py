@@ -45,6 +45,39 @@ Pins, one per hot path:
 
 The dispatch EXPLAIN ANALYZE legs execute the claim UPDATE — each re-seeds
 its own backlog first, exactly like the sibling depth-bound pin.
+
+Already-owned plan pins are cross-referenced here rather than duplicated:
+
+* Partition batch walk and slot summary:
+  tests/test_queue_partition_assembled_acceptance.py::test_the_batch_walk_is_index_served_and_the_slot_summary_is_index_eligible.
+* DLQ open page, summary, prune, and redrive source: tests/test_dlq_redrive_pg.py,
+  tests/test_dead_letter_summary_pg.py, tests/test_dlq_leader_observability.py,
+  tests/test_index_audit.py.
+* Workflow admission count and windowed dedupe preflight:
+  tests/test_wf_producer_indexes.py.
+* Emit-capacity waiter probe: tests/test_wf_emit_wake_recovery.py::test_waiter_probe_populated_cap_uses_partial_index.
+* Emit-capacity observation: tests/test_wf_park_envelope_control.py::test_hoisted_observation_at_the_control2_shape.
+* Terminal-hook backstop batch: tests/test_wf_on_terminal_hook.py::test_the_backstop_batch_is_bounded_and_index_served.
+* Sweep flow-fenced arm: tests/test_wf_sweep_pins.py::test_the_flow_fenced_arm_is_index_served_on_a_fleet_shape.
+* Status rollup, per-node read, maintenance leg, and progress sampler:
+  tests/test_wf_status_pins.py::test_rollup_cost_gate_index_driven.
+* RunReviewer.list_forks metadata GIN page:
+  tests/test_wf_diff.py::test_list_forks_uses_metadata_gin_index_without_jobs_scan.
+* Default RunReviewer.diff_runs zero-result selection and bounded diff_run_steps_bounded:
+  tests/test_wf_diff.py::test_diff_runs_classifies_real_fork_without_reading_results and
+  tests/test_wf_review.py.
+* RunReviewer parent manifest detoast buffer budget and flow-scoped wf_edge_flow_idx:
+  tests/test_wf_review.py::test_parent_manifest_does_not_detoast_legacy_null_size_parent_results,
+  tests/test_pg18_uuidv7_and_max_uuid.py, and tests/test_wf_retention_migration_pins.py.
+* JobInspector.get_job_tree lineage queries:
+  tests/test_job_inspection.py::test_postgres_lineage_queries_have_no_sequential_scan_on_jobs.
+* The 500-row watch_events page-shape pins: tests/test_events_poll_parity_pg.py.
+
+Pins added here are the genuinely uncovered plan and scale families: watch_events
+keyset pages and the retention watermark at 100k events, all six chain_barrier
+hot statements, emit pending-intent rotation and marker recovery,
+RunReviewer.list_steps on jobs_wf_flow_nodes_idx, and the RunReviewer parent
+manifest on wf_edge_pkey and jobs_pkey.
 """
 
 # ruff: noqa: S608  # Why: every f-string SQL below interpolates only this module's own throwaway schema identifier (built from new_base62, validated by the migration runner's _IDENT_RE) or renders a module SQL constant; all values are $n-bound.
@@ -52,6 +85,9 @@ its own backlog first, exactly like the sibling depth-bound pin.
 from __future__ import annotations
 
 import json
+from collections.abc import AsyncGenerator, AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any
 from uuid import UUID
@@ -72,6 +108,7 @@ from taskq.backend._dispatch_sql import (
     DISPATCH_ROUND_ROBIN_SQL,
     DISPATCH_STRICT_FIFO_SQL,
 )
+from taskq.backend._sql_templates import render as sql_render
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: after importorskip.
 )
@@ -89,6 +126,10 @@ from taskq.web.admin.jobs import (  # pyright: ignore[reportPrivateUsage]  # Why
     _TOTAL_COUNT_LIMIT,
     _build_paginated_sql,
     _build_where,
+)
+from taskq.workflows._sql import WorkflowSql
+from taskq.workflows._sql_review import (  # pyright: ignore[reportPrivateUsage]  # Why: EXPLAIN pins must audit the production run-review statements directly.
+    review_sql,
 )
 
 pytestmark = [pytest.mark.integration, pytest.mark.load_sensitive]
@@ -125,24 +166,35 @@ _NULL_FINISHED_MOD = 50
 # ── module fixture ───────────────────────────────────────────────────────
 
 
-@pytest.fixture(scope="module")
-async def scan_schema(pg_dsn: str) -> Any:
-    """Throwaway schema, migrations applied, one registered actor."""
-    schema = f"scan_budget_{new_base62()}".lower()
+@asynccontextmanager
+async def _migrated_schema(pg_dsn: str, prefix: str) -> AsyncGenerator[str]:
+    """Throwaway migrated schema, dropped on every exit path."""
+    schema = f"{prefix}_{new_base62()}".lower()
     assert _IDENT_RE.match(schema)
     conn = await asyncpg.connect(pg_dsn)
     try:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await migrate_mod.apply_pending(conn, schema=schema)
-        await conn.execute(
-            f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',
-            _ACTOR,
-            _QUEUE,
-        )
         yield schema
     finally:
         await conn.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         await conn.close()
+
+
+@pytest.fixture(scope="module")
+async def scan_schema(pg_dsn: str) -> AsyncIterator[str]:
+    """Throwaway schema, migrations applied, one registered actor."""
+    async with _migrated_schema(pg_dsn, "scan_budget") as schema:
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            await conn.execute(
+                f'INSERT INTO "{schema}".actor_config (actor, queue) VALUES ($1, $2)',
+                _ACTOR,
+                _QUEUE,
+            )
+        finally:
+            await conn.close()
+        yield schema
 
 
 async def _seed_pending_backlog(conn: asyncpg.Connection, schema: str, depth: int) -> None:
@@ -334,6 +386,44 @@ def _assert_no_scan_on(plan: dict[str, Any], relation: str) -> None:
                 f"plan Seq Scans {relation} — a hot path regressed to a scan at depth: "
                 f"nodes={[(n['Node Type'], n.get('Relation Name')) for n in _walk(plan)]}"
             )
+
+
+def _index_names(plan: dict[str, Any]) -> set[str]:
+    return {str(node["Index Name"]) for node in _walk(plan) if node.get("Index Name")}
+
+
+def _assert_index_used(plan: dict[str, Any], index_name: str, *, label: str) -> None:
+    """The executed plan must have probed *index_name* at least once."""
+    nodes = [
+        node
+        for node in _walk(plan)
+        if node.get("Index Name") == index_name and int(node.get("Actual Loops", 1) or 0) > 0
+    ]
+    assert nodes, (
+        f"{label}: the plan did not execute {index_name}: "
+        f"{[(n['Node Type'], n.get('Relation Name'), n.get('Index Name')) for n in _walk(plan)]}"
+    )
+
+
+def _assert_bounded_row_work(plan: dict[str, Any], label: str, bound: int) -> None:
+    widest, widest_label = _widest_row_touches(plan)
+    assert widest <= bound, (
+        f"{label}: the widest node ({widest_label}) touched {widest:.0f} rows, past the "
+        f"{bound}-row bound: work grew with table depth instead of the bounded request. "
+        f"Nodes: {[(n['Node Type'], n.get('Relation Name')) for n in _walk(plan)]}"
+    )
+
+
+async def _explain_rolled_back(
+    conn: asyncpg.Connection, sql: str, *params: object
+) -> dict[str, Any]:
+    """EXPLAIN ANALYZE a mutating statement without keeping its writes."""
+    transaction = conn.transaction()
+    await transaction.start()
+    try:
+        return await _explain(conn, sql, *params)
+    finally:
+        await transaction.rollback()
 
 
 # ── claim pins ───────────────────────────────────────────────────────────
@@ -797,5 +887,826 @@ async def test_capped_jobs_count_stops_at_cap_on_archive_depth(
         )
         count = int(await conn.fetchval(sql, *params))
         assert count == _TOTAL_COUNT_LIMIT
+    finally:
+        await conn.close()
+
+
+# ── watch_events pages and retention watermark at 100k events ────────────
+
+
+_EVENT_DEPTH = 100_000
+_EVENT_PAGE = 200
+_EVENT_CURSOR = 50_000
+_EVENT_RECENT_TAIL = 25
+_EVENT_FILLER_JOBS = 20_000
+_EVENT_ACTOR = "events_scan_actor"
+_EVENT_OTHER_ACTOR = "events_scan_other_actor"
+_EVENT_QUEUE = "events_scan_queue"
+_EVENT_OTHER_QUEUE = "events_scan_other_queue"
+_EVENT_FILLER_ACTOR = "events_scan_filler"
+_EVENT_FILLER_QUEUE = "events_scan_filler_queue"
+# Wide enough that the seeded recent tail stays inside the visibility margin
+# regardless of test order within the module; the visible log is two hours old.
+_EVENT_VISIBILITY_DELAY = timedelta(hours=1)
+# A page scan reads the bounded raw window (and its CTE re-read on the
+# join side); a page is 200 rows, so 1,600 rows leaves room for the CTE
+# reference count while staying far below the 100k log.
+_EVENT_ROW_BOUND = 8 * _EVENT_PAGE
+# The watermark walks the recent tail held back by the visibility margin plus
+# the first visible row before it; the bound is tail scale, never log scale.
+_EVENT_WATERMARK_ROW_BOUND = 4 * _EVENT_RECENT_TAIL + 100
+
+
+@dataclass(frozen=True, slots=True)
+class _WatchEventsSeed:
+    schema: str
+    newest_visible_id: int
+    oldest_held_id: int
+
+
+async def _seed_watch_events(conn: asyncpg.Connection, schema: str) -> _WatchEventsSeed:
+    await conn.execute("SET synchronous_commit = on")
+    job_ids = [new_uuid() for _ in range(4)]
+    actors = (_EVENT_ACTOR, _EVENT_OTHER_ACTOR, _EVENT_ACTOR, _EVENT_OTHER_ACTOR)
+    queues = (_EVENT_QUEUE, _EVENT_QUEUE, _EVENT_OTHER_QUEUE, _EVENT_OTHER_QUEUE)
+    await conn.executemany(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status) "
+        "VALUES ($1, $2, $3, '{}'::jsonb, 3, 'transient', 'succeeded')",
+        list(zip(job_ids, actors, queues, strict=True)),
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status) "
+        "SELECT gen_random_uuid(), $1, $2, '{}'::jsonb, 3, 'transient', 'succeeded' "
+        "FROM generate_series(1, $3::int) AS g",
+        _EVENT_FILLER_ACTOR,
+        _EVENT_FILLER_QUEUE,
+        _EVENT_FILLER_JOBS,
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+        "SELECT CASE g % 4 WHEN 0 THEN $1::uuid WHEN 1 THEN $2::uuid "
+        "WHEN 2 THEN $3::uuid ELSE $4::uuid END, "
+        "clock_timestamp() - interval '2 hours' - make_interval(secs => g % 600), "
+        "CASE WHEN g % 3 = 0 THEN 'progress' ELSE 'state_change' END, "
+        "'{}'::jsonb FROM generate_series(1, $5::int) AS g",
+        job_ids[0],
+        job_ids[1],
+        job_ids[2],
+        job_ids[3],
+        _EVENT_DEPTH,
+    )
+    newest_visible = int(await conn.fetchval(f'SELECT max(id) FROM "{schema}".job_events'))
+    await conn.execute(
+        f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+        "SELECT $1, clock_timestamp(), 'state_change', '{}'::jsonb "
+        "FROM generate_series(1, $2::int) AS g",
+        job_ids[0],
+        _EVENT_RECENT_TAIL,
+    )
+    oldest_held = int(
+        await conn.fetchval(
+            f'SELECT min(id) FROM "{schema}".job_events WHERE id > $1',
+            newest_visible,
+        )
+    )
+    assert oldest_held == newest_visible + 1, (
+        "the recent tail must follow the visible log without an id gap"
+    )
+    await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+    await conn.execute(f'VACUUM (ANALYZE) "{schema}".job_events')
+    return _WatchEventsSeed(
+        schema=schema,
+        newest_visible_id=newest_visible,
+        oldest_held_id=oldest_held,
+    )
+
+
+@pytest.fixture(scope="module")
+async def watch_events_seed(pg_dsn: str) -> AsyncIterator[_WatchEventsSeed]:
+    async with _migrated_schema(pg_dsn, "scan_events") as schema:
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            seed = await _seed_watch_events(conn, schema)
+        finally:
+            await conn.close()
+        yield seed
+
+
+@pytest.mark.parametrize(
+    ("variant", "resolve_actor_queue"),
+    (
+        pytest.param("unfiltered", False, id="unfiltered"),
+        pytest.param("actor_queue_filtered", True, id="actor-queue-filtered"),
+    ),
+)
+async def test_watch_events_page_is_index_served_at_event_depth(
+    pg_dsn: str,
+    watch_events_seed: _WatchEventsSeed,
+    variant: str,
+    resolve_actor_queue: bool,
+) -> None:
+    """At 100k events, both page renders seek job_events_pkey from a deep
+    cursor inside a bounded work envelope, and the generic-plan shape keeps
+    the same index path. tests/test_events_poll_parity_pg.py owns the
+    small-table page-shape contract; this pin is the 100k-row scale proof."""
+    statements = sql_render(watch_events_seed.schema)
+    statement = (
+        statements.poll_job_events_with_actor_queue_filter
+        if resolve_actor_queue
+        else statements.poll_job_events
+    )
+    params: list[object] = [_EVENT_CURSOR, _EVENT_PAGE, _EVENT_VISIBILITY_DELAY, None, None]
+    if resolve_actor_queue:
+        params.extend([[_EVENT_ACTOR], [_EVENT_QUEUE]])
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        rows = await conn.fetch(statement, *params)
+        assert rows, f"{variant}: the deep-cursor page returned no rows"
+        assert all(
+            row["event_id"] is not None and int(row["event_id"]) > _EVENT_CURSOR for row in rows
+        ), f"{variant}: the page returned an event outside the cursor range"
+        assert int(rows[0]["next_cursor"]) > _EVENT_CURSOR, (
+            f"{variant}: the page did not advance the keyset cursor past the scanned window"
+        )
+
+        plan = await _explain(conn, statement, *params)
+        _assert_no_scan_on(plan, "job_events")
+        _assert_no_scan_on(plan, "jobs")
+        _assert_index_used(plan, "job_events_pkey", label=f"{variant} page")
+        _assert_bounded_row_work(plan, f"{variant} page", _EVENT_ROW_BOUND)
+
+        generic = await _generic_plan(conn, statement, *params)
+        _assert_no_scan_on(generic, "job_events")
+        _assert_no_scan_on(generic, "jobs")
+        assert "job_events_pkey" in _index_names(generic), (
+            f"{variant}: the generic plan lost the primary-key page seek: "
+            f"{[(n['Node Type'], n.get('Relation Name'), n.get('Index Name')) for n in _walk(generic)]}"
+        )
+    finally:
+        await conn.close()
+
+
+async def test_latest_event_id_watermark_is_index_served_at_event_depth(
+    pg_dsn: str, watch_events_seed: _WatchEventsSeed
+) -> None:
+    """The startup retention watermark at 100k events holds back the recent
+    tail and returns the newest visible event without walking the log."""
+    statements = sql_render(watch_events_seed.schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        watermark = await conn.fetchval(statements.latest_event_id, _EVENT_VISIBILITY_DELAY)
+        assert int(watermark) == watch_events_seed.newest_visible_id, (
+            f"latest_event_id returned {watermark}, not the newest visible event "
+            f"{watch_events_seed.newest_visible_id} before the held-back tail at "
+            f"{watch_events_seed.oldest_held_id}"
+        )
+
+        plan = await _explain(conn, statements.latest_event_id, _EVENT_VISIBILITY_DELAY)
+        _assert_no_scan_on(plan, "job_events")
+        assert _index_names(plan) & {"job_events_occurred_at_idx", "job_events_pkey"}, (
+            f"latest_event_id did not seek a job_events index: {sorted(_index_names(plan))}"
+        )
+        _assert_bounded_row_work(plan, "latest_event_id watermark", _EVENT_WATERMARK_ROW_BOUND)
+    finally:
+        await conn.close()
+
+
+# ── chain_barrier settle probe, healer walk, and summary ─────────────────
+
+
+_BARRIER_FILLER_JOBS = 30_000
+_BARRIER_RUNS = 40
+_BARRIER_CHAIN_CHILDREN = 40
+_BARRIER_DONE_NODES = 50
+_BARRIER_SWEEP_BATCH = 25
+_BARRIER_SOURCE_KEY = "src"
+_BARRIER_CHAIN_STEP_KEY = "leaf"
+# One run's rows are root + source + barrier + 40 chain children + 50 done
+# nodes; the lateral probes touch at most that run's static rows plus the
+# armed barrier, never the fleet.
+_BARRIER_ROW_BOUND = 600
+
+
+@dataclass(frozen=True, slots=True)
+class _ChainBarrierFleet:
+    schema: str
+    flow_id: UUID
+    barrier_id: UUID
+
+
+async def _seed_chain_barrier_fleet(conn: asyncpg.Connection, schema: str) -> _ChainBarrierFleet:
+    await conn.execute("SET synchronous_commit = on")
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status) "
+        "SELECT gen_random_uuid(), 'vanilla', 'default', '{}'::jsonb, 3, 'transient', "
+        "'succeeded' FROM generate_series(1, $1::int) AS g",
+        _BARRIER_FILLER_JOBS,
+    )
+    flow_ids = [new_uuid() for _ in range(_BARRIER_RUNS)]
+    barrier_ids = [new_uuid() for _ in range(_BARRIER_RUNS)]
+    measured_flow = flow_ids[0]
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, step_key, "
+        "deps_pending, metadata, fairness_key) "
+        "SELECT f, 'wf', 'default', '{}'::jsonb, 3, 'transient', 'running', "
+        "'__flow__', 0, jsonb_build_object('flow_id', f::text), f::text "
+        "FROM unnest($1::uuid[]) AS t(f)",
+        flow_ids,
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, step_key, "
+        "metadata, fairness_key) "
+        "SELECT gen_random_uuid(), 'wf', 'default', '{}'::jsonb, 3, 'transient', "
+        "'succeeded', $1, jsonb_build_object('flow_id', f::text), f::text "
+        "FROM unnest($2::uuid[]) AS t(f)",
+        _BARRIER_SOURCE_KEY,
+        flow_ids,
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, step_key, "
+        "deps_pending, metadata, fairness_key) "
+        "SELECT b, 'wf', 'default', '{}'::jsonb, 3, 'transient', 'pending', "
+        "'src.barrier', 1, jsonb_build_object("
+        "'flow_id', f::text, 'blocking_reason', 'chain_barrier', "
+        "'wf_barrier_source', $3::text, 'wf_barrier_steps', jsonb_build_array($4::text)), f::text "
+        "FROM unnest($1::uuid[], $2::uuid[]) AS t(f, b)",
+        flow_ids,
+        barrier_ids,
+        _BARRIER_SOURCE_KEY,
+        _BARRIER_CHAIN_STEP_KEY,
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, step_key, "
+        "map_index, metadata, fairness_key) "
+        "SELECT gen_random_uuid(), 'wf', 'default', '{}'::jsonb, 3, 'transient', "
+        "'succeeded', $1, g, jsonb_build_object('flow_id', f::text), f::text "
+        "FROM unnest($2::uuid[]) AS t(f) CROSS JOIN generate_series(1, $3::int) AS g",
+        _BARRIER_CHAIN_STEP_KEY,
+        flow_ids,
+        _BARRIER_CHAIN_CHILDREN,
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, step_key, "
+        "metadata, fairness_key) "
+        "SELECT gen_random_uuid(), 'wf', 'default', '{}'::jsonb, 3, 'transient', "
+        "'succeeded', 'done', jsonb_build_object('flow_id', f::text), f::text "
+        "FROM unnest($1::uuid[]) AS t(f) CROSS JOIN generate_series(1, $2::int) AS g",
+        flow_ids,
+        _BARRIER_DONE_NODES,
+    )
+    await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+    return _ChainBarrierFleet(
+        schema=schema,
+        flow_id=measured_flow,
+        barrier_id=barrier_ids[0],
+    )
+
+
+@pytest.fixture(scope="module")
+async def chain_barrier_fleet(pg_dsn: str) -> AsyncIterator[_ChainBarrierFleet]:
+    async with _migrated_schema(pg_dsn, "scan_barrier") as schema:
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            fleet = await _seed_chain_barrier_fleet(conn, schema)
+        finally:
+            await conn.close()
+        yield fleet
+
+
+async def test_chain_barrier_reactive_settlement_is_index_served_on_a_fleet(
+    pg_dsn: str, chain_barrier_fleet: _ChainBarrierFleet
+) -> None:
+    """The reactive settle probe on a populated fleet finds the run's armed
+    barrier through jobs_wf_chain_barrier_idx and confines its lateral
+    disposition probes to that run's rows."""
+    wsql = WorkflowSql.build(chain_barrier_fleet.schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        found = await conn.fetch(wsql.chain_barrier_settle_probe, chain_barrier_fleet.flow_id)
+        assert [row["id"] for row in found] == [chain_barrier_fleet.barrier_id], (
+            "the settle probe did not return the run's decidable armed barrier"
+        )
+
+        plan = await _explain(conn, wsql.chain_barrier_settle_probe, chain_barrier_fleet.flow_id)
+        _assert_no_scan_on(plan, "jobs")
+        _assert_index_used(plan, "jobs_wf_chain_barrier_idx", label="chain_barrier settle probe")
+        _assert_bounded_row_work(plan, "chain_barrier settle probe", _BARRIER_ROW_BOUND)
+    finally:
+        await conn.close()
+
+
+async def test_chain_barrier_candidate_lock_uses_job_keys(
+    pg_dsn: str, chain_barrier_fleet: _ChainBarrierFleet
+) -> None:
+    """The lock before settlement seeks only the selected armed barrier."""
+    wsql = WorkflowSql.build(chain_barrier_fleet.schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        plan = await _explain_rolled_back(
+            conn,
+            wsql.chain_barrier_lock_candidates,
+            [chain_barrier_fleet.barrier_id],
+        )
+        _assert_no_scan_on(plan, "jobs")
+        assert _index_names(plan) & {"jobs_pkey", "jobs_wf_chain_barrier_walk_idx"}, (
+            "chain_barrier candidate lock did not use an id-ordered armed-row index: "
+            f"{sorted(_index_names(plan))}"
+        )
+        _assert_bounded_row_work(plan, "chain_barrier candidate lock", 64)
+    finally:
+        await conn.close()
+
+
+async def test_chain_barrier_atomic_settlement_is_bounded_on_a_fleet(
+    pg_dsn: str, chain_barrier_fleet: _ChainBarrierFleet
+) -> None:
+    """Atomic settlement confines its disposition reads to the selected run."""
+    wsql = WorkflowSql.build(chain_barrier_fleet.schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        plan = await _explain_rolled_back(
+            conn,
+            wsql.chain_barrier_settle,
+            [chain_barrier_fleet.barrier_id],
+        )
+        _assert_no_scan_on(plan, "jobs")
+        assert _index_names(plan) & {"jobs_pkey", "jobs_wf_chain_barrier_walk_idx"}, (
+            "chain_barrier atomic settlement did not use an id-ordered armed-row index: "
+            f"{sorted(_index_names(plan))}"
+        )
+        _assert_bounded_row_work(
+            plan,
+            "chain_barrier atomic settlement",
+            _BARRIER_ROW_BOUND,
+        )
+    finally:
+        await conn.close()
+
+
+async def test_chain_barrier_sweep_candidates_walk_is_bounded_and_index_served(
+    pg_dsn: str, chain_barrier_fleet: _ChainBarrierFleet
+) -> None:
+    """The healer's armed-barrier walk rides jobs_wf_chain_barrier_walk_idx and
+    reads only its batch window plus the cycle ceiling probe."""
+    wsql = WorkflowSql.build(chain_barrier_fleet.schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        plan = await _explain_rolled_back(
+            conn, wsql.chain_barrier_sweep_candidates, _BARRIER_SWEEP_BATCH
+        )
+        _assert_no_scan_on(plan, "jobs")
+        _assert_index_used(plan, "jobs_wf_chain_barrier_walk_idx", label="chain_barrier sweep walk")
+        _assert_bounded_row_work(
+            plan,
+            "chain_barrier sweep walk",
+            4 * _BARRIER_SWEEP_BATCH + 64,
+        )
+    finally:
+        await conn.close()
+
+
+async def test_chain_barrier_summary_is_index_served_on_one_run(
+    pg_dsn: str, chain_barrier_fleet: _ChainBarrierFleet
+) -> None:
+    """The barrier body's conservation summary reads one run's chain rows
+    through jobs_wf_flow_nodes_idx, never the surrounding fleet."""
+    wsql = WorkflowSql.build(chain_barrier_fleet.schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        args = (
+            chain_barrier_fleet.flow_id,
+            _BARRIER_SOURCE_KEY,
+            _BARRIER_CHAIN_STEP_KEY,
+            [_BARRIER_CHAIN_STEP_KEY],
+        )
+        summary = await conn.fetchrow(wsql.chain_barrier_summary, *args)
+        assert summary is not None
+        assert int(summary["emitted_records"]) == _BARRIER_CHAIN_CHILDREN
+        assert int(summary["record_groups"]) == _BARRIER_CHAIN_CHILDREN
+        assert int(summary["succeeded_records"]) == _BARRIER_CHAIN_CHILDREN
+
+        plan = await _explain(conn, wsql.chain_barrier_summary, *args)
+        _assert_no_scan_on(plan, "jobs")
+        _assert_index_used(plan, "jobs_wf_flow_nodes_idx", label="chain_barrier summary")
+        _assert_bounded_row_work(
+            plan,
+            "chain_barrier summary",
+            4 * _BARRIER_CHAIN_CHILDREN + 64,
+        )
+    finally:
+        await conn.close()
+
+
+async def test_chain_barrier_failed_source_fencing_is_index_served(
+    pg_dsn: str, chain_barrier_fleet: _ChainBarrierFleet
+) -> None:
+    """Failed-source fencing finds the armed barrier without walking the fleet."""
+    wsql = WorkflowSql.build(chain_barrier_fleet.schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        source_id = await conn.fetchval(
+            f'SELECT id FROM "{chain_barrier_fleet.schema}".jobs '
+            "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = $2",
+            chain_barrier_fleet.flow_id,
+            _BARRIER_SOURCE_KEY,
+        )
+        assert source_id is not None
+        transaction = conn.transaction()
+        await transaction.start()
+        try:
+            await conn.execute(
+                f"UPDATE \"{chain_barrier_fleet.schema}\".jobs SET status = 'failed' WHERE id = $1",
+                source_id,
+            )
+            plan = await _explain(
+                conn,
+                wsql.chain_barrier_failed_stamp,
+                chain_barrier_fleet.flow_id,
+                _BARRIER_SOURCE_KEY,
+                source_id,
+            )
+        finally:
+            await transaction.rollback()
+        _assert_no_scan_on(plan, "jobs")
+        _assert_index_used(plan, "jobs_pkey", label="chain_barrier failed-source read")
+        _assert_index_used(
+            plan,
+            "jobs_wf_chain_barrier_idx",
+            label="chain_barrier failed-source fencing",
+        )
+        _assert_bounded_row_work(
+            plan,
+            "chain_barrier failed-source fencing",
+            _BARRIER_ROW_BOUND,
+        )
+    finally:
+        await conn.close()
+
+
+# ── emit pending-intent rotation and marker recovery ─────────────────────
+
+
+_EMIT_HISTORY = 20_000
+_EMIT_FLOWS = 250
+_EMIT_BATCH = 100
+_EMIT_ROW_BOUND = 4 * _EMIT_BATCH
+
+
+@dataclass(frozen=True, slots=True)
+class _EmitFleet:
+    schema: str
+    intent_cursor: UUID
+    intent_page: tuple[UUID, ...]
+    marker_cursor: UUID
+    marker_page: tuple[UUID, ...]
+
+
+async def _seed_emit_fleet(conn: asyncpg.Connection, schema: str) -> _EmitFleet:
+    await conn.execute("SET synchronous_commit = on")
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status) "
+        "SELECT gen_random_uuid(), 'vanilla', 'default', '{}'::jsonb, 3, 'transient', "
+        "'succeeded' FROM generate_series(1, $1::int) AS g",
+        _EMIT_HISTORY,
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".wf_emit_capacity '
+        "(flow_id, bound, wake_generation, handled_generation) "
+        "SELECT gen_random_uuid(), 100, 0, 0 FROM generate_series(1, $1::int) AS g",
+        _EMIT_HISTORY,
+    )
+
+    intent_ids = sorted(new_uuid() for _ in range(_EMIT_FLOWS))
+    await conn.execute(
+        f'INSERT INTO "{schema}".wf_emit_capacity '
+        "(flow_id, bound, wake_generation, handled_generation) "
+        "SELECT id, 100, 1, 0 FROM unnest($1::uuid[]) AS t(id)",
+        intent_ids,
+    )
+
+    parked_ids = sorted(new_uuid() for _ in range(_EMIT_FLOWS))
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, step_key, "
+        "metadata, fairness_key) "
+        "SELECT gen_random_uuid(), 'wf', 'default', '{}'::jsonb, 3, 'transient', "
+        "'scheduled', 'source', jsonb_build_object("
+        "'flow_id', f::text, 'blocking_reason', 'backpressure', "
+        "'wf_deferral', jsonb_build_object("
+        "'signal', 'EmitBackpressure', 'consume_budget', false, 'attempt', 0), "
+        "'wf_emit_backpressure', jsonb_build_object('version', 1)), f::text "
+        "FROM unnest($1::uuid[]) AS t(f)",
+        parked_ids,
+    )
+    # Pending intents before the measured marker cursor must be anti-joined;
+    # handled intents before it remain eligible. The final 100 parked flows
+    # have no capacity row and form the exact expected keyset page.
+    await conn.execute(
+        f'INSERT INTO "{schema}".wf_emit_capacity '
+        "(flow_id, bound, wake_generation, handled_generation) "
+        "SELECT id, 100, 1, 0 FROM unnest($1::uuid[]) AS t(id)",
+        parked_ids[:50],
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".wf_emit_capacity '
+        "(flow_id, bound, wake_generation, handled_generation) "
+        "SELECT id, 100, 0, 0 FROM unnest($1::uuid[]) AS t(id)",
+        parked_ids[50:100],
+    )
+    await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+    await conn.execute(f'VACUUM (ANALYZE) "{schema}".wf_emit_capacity')
+    return _EmitFleet(
+        schema=schema,
+        intent_cursor=intent_ids[-_EMIT_BATCH - 1],
+        intent_page=tuple(intent_ids[-_EMIT_BATCH:]),
+        marker_cursor=parked_ids[-_EMIT_BATCH - 1],
+        marker_page=tuple(parked_ids[-_EMIT_BATCH:]),
+    )
+
+
+@pytest.fixture(scope="module")
+async def emit_fleet(pg_dsn: str) -> AsyncIterator[_EmitFleet]:
+    async with _migrated_schema(pg_dsn, "scan_emit") as schema:
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            fleet = await _seed_emit_fleet(conn, schema)
+        finally:
+            await conn.close()
+        yield fleet
+
+
+async def test_emit_pending_intents_keyset_is_index_served_at_fleet_depth(
+    pg_dsn: str, emit_fleet: _EmitFleet
+) -> None:
+    """The leader's pending-intent rotation seeks its partial index and
+    reads one bounded page beside substantial handled history."""
+    wsql = WorkflowSql.build(emit_fleet.schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        rows = await conn.fetch(wsql.emit_pending_intents, emit_fleet.intent_cursor)
+        assert [row["flow_id"] for row in rows] == list(emit_fleet.intent_page)
+
+        plan = await _explain(conn, wsql.emit_pending_intents, emit_fleet.intent_cursor)
+        _assert_no_scan_on(plan, "wf_emit_capacity")
+        _assert_index_used(plan, "wf_emit_capacity_pending_idx", label="pending emit intents")
+        _assert_bounded_row_work(plan, "pending emit intents", _EMIT_ROW_BOUND)
+
+        generic = await _generic_plan(conn, wsql.emit_pending_intents, emit_fleet.intent_cursor)
+        _assert_no_scan_on(generic, "wf_emit_capacity")
+        assert "wf_emit_capacity_pending_idx" in _index_names(generic), (
+            "pending emit intents lost their partial-index path in the generic plan"
+        )
+    finally:
+        await conn.close()
+
+
+async def test_emit_marker_sweep_keyset_is_index_served_at_fleet_depth(
+    pg_dsn: str, emit_fleet: _EmitFleet
+) -> None:
+    """The marker recovery walk seeks the parked-flow index and probes
+    capacity by key rather than scanning ordinary jobs or capacity history."""
+    wsql = WorkflowSql.build(emit_fleet.schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        rows = await conn.fetch(wsql.emit_marker_sweep, emit_fleet.marker_cursor)
+        assert [row["flow_id"] for row in rows] == list(emit_fleet.marker_page)
+
+        plan = await _explain(conn, wsql.emit_marker_sweep, emit_fleet.marker_cursor)
+        _assert_no_scan_on(plan, "jobs")
+        _assert_no_scan_on(plan, "wf_emit_capacity")
+        _assert_index_used(plan, "jobs_wf_emit_park_idx", label="emit marker sweep")
+        capacity_nodes = [
+            node
+            for node in _walk(plan)
+            if node.get("Relation Name") == "wf_emit_capacity"
+            and int(node.get("Actual Loops", 0) or 0) > 0
+        ]
+        assert capacity_nodes and all(
+            node.get("Index Name") in {"wf_emit_capacity_pkey", "wf_emit_capacity_pending_idx"}
+            for node in capacity_nodes
+        ), "emit marker sweep did not probe wf_emit_capacity by an eligible key"
+        _assert_bounded_row_work(plan, "emit marker sweep", 2 * _EMIT_BATCH)
+
+        generic = await _generic_plan(conn, wsql.emit_marker_sweep, emit_fleet.marker_cursor)
+        _assert_no_scan_on(generic, "jobs")
+        _assert_no_scan_on(generic, "wf_emit_capacity")
+        assert "jobs_wf_emit_park_idx" in _index_names(generic), (
+            "emit marker sweep lost its parked-flow index path in the generic plan"
+        )
+    finally:
+        await conn.close()
+
+
+# ── RunReviewer list_steps and parent manifest ───────────────────────────
+
+
+_REVIEW_FILLER_JOBS = 24_000
+_REVIEW_OTHER_RUNS = 23
+_REVIEW_OTHER_RUN_NODES = 160
+_REVIEW_MEASURED_STEPS = 260
+_REVIEW_PAGE_LIMIT = 50
+_REVIEW_FETCH_LIMIT = _REVIEW_PAGE_LIMIT + 1
+_REVIEW_CURSOR_INDEX = 120
+_REVIEW_MANIFEST_PARENTS = 24
+_REVIEW_STEP_ROW_BOUND = 4 * _REVIEW_MEASURED_STEPS
+_REVIEW_MANIFEST_ROW_BOUND = 8 * _REVIEW_MANIFEST_PARENTS
+
+
+@dataclass(frozen=True, slots=True)
+class _ReviewFleet:
+    schema: str
+    run_id: UUID
+    cursor_step_id: UUID
+    manifest_child_id: UUID
+    parent_ids: tuple[UUID, ...]
+
+
+async def _seed_review_fleet(conn: asyncpg.Connection, schema: str) -> _ReviewFleet:
+    await conn.execute("SET synchronous_commit = on")
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status) "
+        "SELECT gen_random_uuid(), 'vanilla', 'default', '{}'::jsonb, 3, 'transient', "
+        "'succeeded' FROM generate_series(1, $1::int) AS g",
+        _REVIEW_FILLER_JOBS,
+    )
+    run_ids = [new_uuid() for _ in range(1 + _REVIEW_OTHER_RUNS)]
+    measured_run = run_ids[0]
+    other_runs = run_ids[1:]
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, step_key, "
+        "metadata, fairness_key) "
+        "SELECT r, 'wf', 'default', '{}'::jsonb, 3, 'transient', 'succeeded', "
+        "'__flow__', jsonb_build_object('flow_id', r::text), r::text "
+        "FROM unnest($1::uuid[]) AS t(r)",
+        run_ids,
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, step_key, "
+        "metadata, fairness_key) "
+        "SELECT gen_random_uuid(), 'wf', 'default', '{}'::jsonb, 3, 'transient', "
+        "CASE WHEN g % 10 = 0 THEN 'failed' ELSE 'succeeded' END::"
+        f'"{schema}".job_status, '
+        "'step', jsonb_build_object('flow_id', $1::text), $1::text "
+        "FROM generate_series(1, $2::int) AS g",
+        str(measured_run),
+        _REVIEW_MEASURED_STEPS,
+    )
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, step_key, "
+        "metadata, fairness_key) "
+        "SELECT gen_random_uuid(), 'wf', 'default', '{}'::jsonb, 3, 'transient', "
+        "'succeeded', 'step', jsonb_build_object('flow_id', f::text), f::text "
+        "FROM unnest($1::uuid[]) AS t(f) CROSS JOIN generate_series(1, $2::int) AS g",
+        other_runs,
+        _REVIEW_OTHER_RUN_NODES,
+    )
+    manifest_child = new_uuid()
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, step_key, "
+        "metadata, fairness_key) "
+        "VALUES ($1, 'wf', 'default', '{}'::jsonb, 3, 'transient', 'succeeded', 'join', "
+        "jsonb_build_object('flow_id', $2::text), $2::text)",
+        manifest_child,
+        str(measured_run),
+    )
+    measured_step_ids = [
+        row["id"]
+        for row in await conn.fetch(
+            f'SELECT id FROM "{schema}".jobs '
+            "WHERE step_key = 'step' AND (metadata->>'flow_id')::uuid = $1 "
+            "ORDER BY id LIMIT $2",
+            measured_run,
+            _REVIEW_MEASURED_STEPS,
+        )
+    ]
+    assert len(measured_step_ids) == _REVIEW_MEASURED_STEPS
+    parent_ids = tuple(measured_step_ids[:_REVIEW_MANIFEST_PARENTS])
+    await conn.execute(
+        f'INSERT INTO "{schema}".wf_edge (child_id, parent_id, flow_id) '
+        "SELECT $1, p, $2 FROM unnest($3::uuid[]) AS t(p)",
+        manifest_child,
+        measured_run,
+        list(parent_ids),
+    )
+    # Chain edges across the other runs give wf_edge multi-run depth; the
+    # measured run's edges stay the fan-in above so its parent count is exact.
+    await conn.execute(
+        f'INSERT INTO "{schema}".wf_edge (child_id, parent_id, flow_id) '
+        "SELECT c.id, p.id, (p.flow_key)::uuid "
+        "FROM (SELECT id, metadata->>'flow_id' AS flow_key, "
+        "row_number() OVER (PARTITION BY metadata->>'flow_id' ORDER BY id) AS rn "
+        f"FROM \"{schema}\".jobs WHERE step_key = 'step' "
+        "AND (metadata->>'flow_id')::uuid = ANY($1::uuid[])) p "
+        "JOIN (SELECT id, metadata->>'flow_id' AS flow_key, "
+        "row_number() OVER (PARTITION BY metadata->>'flow_id' ORDER BY id) AS rn "
+        f"FROM \"{schema}\".jobs WHERE step_key = 'step' "
+        "AND (metadata->>'flow_id')::uuid = ANY($1::uuid[])) c "
+        "ON c.flow_key = p.flow_key AND c.rn = p.rn + 1",
+        other_runs,
+    )
+    await conn.execute(f'VACUUM (ANALYZE) "{schema}".jobs')
+    await conn.execute(f'VACUUM (ANALYZE) "{schema}".wf_edge')
+    return _ReviewFleet(
+        schema=schema,
+        run_id=measured_run,
+        cursor_step_id=measured_step_ids[_REVIEW_CURSOR_INDEX],
+        manifest_child_id=manifest_child,
+        parent_ids=parent_ids,
+    )
+
+
+@pytest.fixture(scope="module")
+async def review_fleet(pg_dsn: str) -> AsyncIterator[_ReviewFleet]:
+    async with _migrated_schema(pg_dsn, "scan_review") as schema:
+        conn = await asyncpg.connect(pg_dsn)
+        try:
+            fleet = await _seed_review_fleet(conn, schema)
+        finally:
+            await conn.close()
+        yield fleet
+
+
+async def test_run_review_list_steps_pages_are_index_served_on_a_multi_run_table(
+    pg_dsn: str, review_fleet: _ReviewFleet
+) -> None:
+    """Both list_steps page statements ride jobs_wf_flow_nodes_idx on a table
+    holding many runs plus vanilla jobs, with row work bounded by the run's
+    own step count."""
+    sql = review_sql(review_fleet.schema)
+    checks = (
+        (
+            "steps_page",
+            sql.steps_page,
+            (review_fleet.run_id, _REVIEW_FETCH_LIMIT),
+        ),
+        (
+            "steps_page_after",
+            sql.steps_page_after,
+            (review_fleet.run_id, review_fleet.cursor_step_id, _REVIEW_FETCH_LIMIT),
+        ),
+    )
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        for name, statement, args in checks:
+            async with conn.transaction():
+                await conn.execute("SET LOCAL plan_cache_mode = 'force_custom_plan'")
+                plan = await _explain(conn, statement, *args)
+            _assert_no_scan_on(plan, "jobs")
+            _assert_index_used(plan, "jobs_wf_flow_nodes_idx", label=name)
+            _assert_bounded_row_work(plan, name, _REVIEW_STEP_ROW_BOUND)
+
+            rows = await conn.fetch(statement, *args)
+            assert len(rows) == _REVIEW_FETCH_LIMIT, (
+                f"{name}: expected {_REVIEW_FETCH_LIMIT} rows on the measured run, got {len(rows)}"
+            )
+            ids = [row["id"] for row in rows]
+            assert ids == sorted(ids), f"{name}: the page is not creation-ordered"
+            if name == "steps_page_after":
+                assert all(row_id > review_fleet.cursor_step_id for row_id in ids), (
+                    f"{name}: the keyset page returned a row at or before its cursor"
+                )
+    finally:
+        await conn.close()
+
+
+async def test_run_review_parent_manifest_seeks_edge_and_job_keys(
+    pg_dsn: str, review_fleet: _ReviewFleet
+) -> None:
+    """parent_manifest on a populated multi-run wf_edge/jobs table seeks the
+    child's edges through wf_edge_pkey and each parent through jobs_pkey,
+    with row work bounded by the child's fan-in. The detoast buffer budget
+    lives in tests/test_wf_review.py::test_parent_manifest_does_not_detoast_legacy_null_size_parent_results;
+    the flow-scoped wf_edge_flow_idx pins live in tests/test_pg18_uuidv7_and_max_uuid.py
+    and tests/test_wf_retention_migration_pins.py."""
+    sql = review_sql(review_fleet.schema)
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        async with conn.transaction():
+            await conn.execute("SET LOCAL plan_cache_mode = 'force_custom_plan'")
+            plan = await _explain(conn, sql.parent_manifest, review_fleet.manifest_child_id)
+        _assert_no_scan_on(plan, "wf_edge")
+        _assert_no_scan_on(plan, "jobs")
+        _assert_index_used(plan, "wf_edge_pkey", label="parent_manifest edge seek")
+        _assert_index_used(plan, "jobs_pkey", label="parent_manifest job seek")
+        _assert_bounded_row_work(plan, "parent_manifest", _REVIEW_MANIFEST_ROW_BOUND)
+
+        rows = await conn.fetch(sql.parent_manifest, review_fleet.manifest_child_id)
+        assert [row["id"] for row in rows] == sorted(review_fleet.parent_ids), (
+            "parent_manifest did not return exactly the child's parent rows in id order"
+        )
     finally:
         await conn.close()
