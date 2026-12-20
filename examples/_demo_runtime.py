@@ -304,8 +304,13 @@ async def running_worker(
     workflows_enabled: bool = False,
     max_concurrency: int = 4,
     extra_env: Mapping[str, str] | None = None,
+    allow_nonzero_exit: bool = False,
 ) -> AsyncGenerator[WorkerProcess, None]:
-    """Run one real worker subprocess for the duration of the block."""
+    """Run one real worker subprocess for the duration of the block.
+
+    ``allow_nonzero_exit`` lets a deliberate crash drill observe the worker's
+    nonzero exit status instead of treating shutdown as a test failure.
+    """
     worker = await _start_worker(
         environment,
         worker_module=worker_module,
@@ -324,7 +329,7 @@ async def running_worker(
         raise
     else:
         returncode = await worker.stop()
-        if returncode != 0:
+        if returncode != 0 and not allow_nonzero_exit:
             raise RuntimeError(
                 f"worker pid {worker.pid} exited {returncode} during shutdown; log tail:\n"
                 f"{worker.log_tail()}"

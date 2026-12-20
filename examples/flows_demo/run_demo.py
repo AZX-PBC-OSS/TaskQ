@@ -1,329 +1,435 @@
-"""The flows demo's orchestrator: one command, the whole story, in-process.
+"""Command-line entry point for the flows demo.
 
-Run from the repo root (a reachable Postgres 18 is the only service —
-see README.md for the two-minute ``docker run``):
+Runs the static DAG and streaming chain happy paths on real TaskQ worker
+processes against a migrated PostgreSQL schema:
 
-    TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \
-    TASKQ_ENVIRONMENT=dev \
-        uv run python -m examples.flows_demo.run_demo
+    TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \\
+    TASKQ_ENVIRONMENT=dev \\
+        uv run python -m examples.flows_demo.run_demo --scenario all
 
-The script migrates a fresh schema, arms the retention settings (the
-demo's launch surface — five ``TASKQ_WORKFLOW_*_RETENTION_PERIOD``
-vars, default off), seeds the ``actor_config`` rows (the capacity
-terms' projection), then drives one run of the demo graph IN-PROCESS
-(the dev door — ``FlowRunner``/``drive``; the rows are the same rows a
-worker process would drive):
+The static scenario creates a windowed ``unique_for`` run, resolves the
+review hold through ``HitlClient``, waits for the child flow, durable timer,
+and terminal hook, and prints the typed digest. The streaming scenario pages
+records through the caller-owned transaction path with the declared
+``max_in_flight`` bound and prints the barrier's conservation report.
 
-  1. create → the source fans the map out (one item doomed);
-  2. drive to the HOLD — the review step waits on a typed ``Approval``;
-  3. resolve the hold (``HitlClient.resolve`` — the same rows the
-     admin's Resolve form writes);
-  4. drive to TERMINAL — the timer fires from the sweep arm, the capped
-     publish lands, the report is read back off the run;
-  5. print WHAT TO OBSERVE: the node table, the collected failure's
-     typed envelope, the actor_config rows, the reservation's slot row.
-
-Nothing here talks to anything but Postgres on localhost. The schema is
-left in place so the admin webapp (``README.md``'s second command) can
-serve the run for inspection.
+Two explicit drill flags exercise failure paths without slowing ordinary
+runs: ``--drill crash`` kills the worker after one committed page so a
+replacement worker resumes from the cursor, and ``--drill branch-failure``
+fails one chain branch so the barrier's fail-closed posture is visible. Both
+drills apply to the streaming scenario only.
 """
 
 from __future__ import annotations
 
+import argparse
 import asyncio
-import json
-import os
-import sys
+import tempfile
+from collections.abc import Sequence
+from dataclasses import dataclass
+from pathlib import Path
 
 import asyncpg
 
-#: The retention arms the demo's launch arms (the zero-means-off
-#: convention: a missing or zero value keeps the arm off). The leader's
-#: sweep loop reads these settings every pass; the demo's act 6 fires
-#: the same arms directly so the effect is observable in one command.
-RETENTION_ENV: dict[str, str] = {
-    "TASKQ_WORKFLOW_EDGE_RETENTION_PERIOD": "7d",
-    "TASKQ_WORKFLOW_STEP_LEDGER_RETENTION_PERIOD": "7d",
-    "TASKQ_WORKFLOW_JOIN_FIRE_RETENTION_PERIOD": "7d",
-    "TASKQ_WORKFLOW_SIGNALS_RETENTION_PERIOD": "7d",
-    "TASKQ_WORKFLOW_NODE_PROGRESS_RETENTION_PERIOD": "7d",
+from examples._demo_runtime import DemoEnvironment, WorkerProcess, emit_evidence
+from examples.flows_demo.runtime import (
+    create_static_run,
+    describe_failed_steps,
+    open_pool,
+    prepare_environment,
+    resolve_environment,
+    running_flows_worker,
+    wait_for_static_completion,
+    wait_for_terminal_run,
+    wait_for_worker_exit,
+)
+from taskq import new_uuid
+from taskq.workflows import FlowRunner, RunReviewer
+
+SCENARIO_ORDER: tuple[str, ...] = ("static", "streaming")
+CRASH_DRILL_ENV: dict[str, str] = {
+    "TASKQ_LOCK_LEASE": "5.0",
+    "TASKQ_LEADER_LEASE": "4.0",
+    "TASKQ_HEARTBEAT_INTERVAL": "0.5",
+    "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.5",
+    "TASKQ_SWEEP_INTERVAL": "1.0",
 }
 
-#: The queues the demo's cohorts ride — declared so the graph's
-#: ``validate()`` stays at zero findings (W2-unknown-queue).
-DEMO_QUEUES = "flows-src,flows-review,flows-timer,flows-pub"
 
-BANNER = f"\n{'═' * 72}\n"
+@dataclass(frozen=True, slots=True)
+class StaticEvidence:
+    """Observed static DAG completion and its public review facts."""
 
-
-def _arm_env() -> None:
-    """The demo's launch surface: the retention arms + the queue
-    declaration. ``setdefault`` — an operator's explicit env wins."""
-    os.environ.setdefault("TASKQ_QUEUES", DEMO_QUEUES)
-    for name, value in RETENTION_ENV.items():
-        os.environ.setdefault(name, value)
-
-
-def _die(message: str) -> None:
-    """The named-error door (the docs fence's own shape): the operator
-    gets the fix, never a bare traceback."""
-    print(f"error: {message}", file=sys.stderr)
-    raise SystemExit(2)
+    run_id: str
+    status: str
+    identity_key: str
+    dedup_reason: str | None
+    dedup_flow_id: str
+    published: list[str]
+    routed_channels: list[str]
+    review_note: str
+    cooldown: str
+    child_summary: str
+    child_flow_ids: list[str]
+    terminal_outcome: str
+    decision_names: list[str]
 
 
-async def _seed_actor_config_rows(pool: asyncpg.Pool, schema: str) -> None:
-    """Seed ``actor_config`` rows via the workflow boot projection.
+@dataclass(frozen=True, slots=True)
+class StreamingEvidence:
+    """Observed streaming chain completion and its barrier report."""
 
-    Computes the workflow cohorts and their declared capacity terms, then
-    writes them with the same two-phase upsert used at worker startup."""
-    from examples.flows_demo.app import flows_app
-    from taskq.worker.startup import sync_actor_config
-    from taskq.workflows._worker_execution import (
-        project_workflow_actor_configs,
-        register_app,
+    run_id: str
+    status: str
+    source_key: str
+    emitted_records: int
+    succeeded_records: int
+    failed_records: int
+    cancelled_records: int
+    cursor: dict[str, object]
+    processed_records: int
+    stage_records: int
+
+
+@dataclass(frozen=True, slots=True)
+class CrashDrillEvidence:
+    """Observed crash recovery: one committed page, then cursor resume."""
+
+    run_id: str
+    status: str
+    crash_exit_code: int
+    committed_pages_before_resume: list[int]
+    emitted_records: int
+    succeeded_records: int
+    failed_records: int
+    cancelled_records: int
+    cursor: dict[str, object]
+    processed_records: int
+    stage_records: int
+
+
+@dataclass(frozen=True, slots=True)
+class BranchFailureEvidence:
+    """Observed branch failure: the barrier refuses to report a partial run."""
+
+    run_id: str
+    status: str
+    failed_steps: list[str]
+    failed_error_classes: list[str]
+
+
+async def _run_static(
+    environment: DemoEnvironment,
+    pool: asyncpg.Pool,
+    worker: WorkerProcess,
+) -> StaticEvidence:
+    from examples.flows_demo.app import WORKFLOW_NAME, Digest, flows_app
+
+    schema = environment.schema
+    identity_key = f"flows-demo-{new_uuid().hex[:8]}"
+    claim = await create_static_run(pool, schema, identity_key=identity_key)
+    duplicate = await create_static_run(pool, schema, identity_key=identity_key)
+    if (
+        duplicate.created
+        or duplicate.dedup_reason != "unique_for"
+        or duplicate.flow_id != claim.flow_id
+    ):
+        raise RuntimeError(
+            "the windowed unique_for identity did not deduplicate the second create: "
+            f"created={duplicate.created}, reason={duplicate.dedup_reason!r}"
+        )
+
+    flow_id = str(claim.flow_id)
+    review = await wait_for_static_completion(pool, schema, flow_id, worker)
+    if review.root_status != "succeeded":
+        details = await describe_failed_steps(pool, schema, flow_id)
+        raise RuntimeError(
+            f"the static workflow ended {review.root_status!r}, not succeeded: {details}"
+        )
+
+    runner = FlowRunner(flows_app.get(WORKFLOW_NAME), pool, schema)
+    digest = Digest.model_validate(await runner.result(claim.flow_id))
+    reviewer = RunReviewer(pool, schema, workflow_app=flows_app)
+    decisions = (await reviewer.list_decisions(str(claim.flow_id))).items
+    terminal = next((decision for decision in decisions if decision.name == "run.terminal"), None)
+    if terminal is None:
+        raise RuntimeError("the run's on_terminal hook recorded no run.terminal decision")
+    return StaticEvidence(
+        run_id=str(claim.flow_id),
+        status=review.root_status,
+        identity_key=identity_key,
+        dedup_reason=duplicate.dedup_reason,
+        dedup_flow_id=str(duplicate.flow_id),
+        published=digest.published,
+        routed_channels=digest.routed_channels,
+        review_note=digest.review_note,
+        cooldown=digest.cooldown,
+        child_summary=digest.child_summary,
+        child_flow_ids=[str(child_id) for child_id in review.child_flow_ids],
+        terminal_outcome=terminal.outcome,
+        decision_names=[decision.name for decision in decisions],
     )
 
-    register_app(flows_app)  # the isolation law: register, then project
-    configs = list(project_workflow_actor_configs())
 
-    # sync_actor_config takes a connection (its own transactions), never a pool.
+async def run_static_scenario(environment: DemoEnvironment) -> StaticEvidence:
+    """Run the static DAG happy path on a real worker."""
+    await prepare_environment(environment, streaming=False)
+    with tempfile.TemporaryDirectory(prefix="flows-static-") as tmp:
+        async with (
+            running_flows_worker(
+                environment,
+                scenario="static",
+                max_concurrency=4,
+                log_path=Path(tmp) / "worker.log",
+            ) as worker,
+            open_pool(environment) as pool,
+        ):
+            return await _run_static(environment, pool, worker)
+
+
+async def _run_streaming_happy(
+    environment: DemoEnvironment,
+    pool: asyncpg.Pool,
+    worker: WorkerProcess,
+) -> StreamingEvidence:
+    from examples.flows_demo.streaming import (
+        STREAMING_WORKFLOW_NAME,
+        StreamingReport,
+        StreamingSpec,
+        streaming_app,
+    )
+
+    schema = environment.schema
+    runner = FlowRunner(streaming_app.get(STREAMING_WORKFLOW_NAME), pool, schema)
+    claim = await runner.create_flow(input=StreamingSpec())
+    flow_id = str(claim.flow_id)
+    review = await wait_for_terminal_run(pool, schema, flow_id, worker)
+    if review.root_status != "succeeded":
+        details = await describe_failed_steps(pool, schema, flow_id)
+        raise RuntimeError(
+            f"the streaming workflow ended {review.root_status!r}, not succeeded: {details}"
+        )
+    report = StreamingReport.model_validate(await runner.result(claim.flow_id))
+    return StreamingEvidence(
+        run_id=str(claim.flow_id),
+        status=review.root_status,
+        source_key=report.source_key,
+        emitted_records=report.emitted_records,
+        succeeded_records=report.succeeded_records,
+        failed_records=report.failed_records,
+        cancelled_records=report.cancelled_records,
+        cursor=report.cursor,
+        processed_records=report.processed_records,
+        stage_records=report.stage_records,
+    )
+
+
+async def run_streaming_scenario(environment: DemoEnvironment) -> StreamingEvidence:
+    """Run the streaming chain happy path on a real worker."""
+    await prepare_environment(environment, streaming=True)
+    with tempfile.TemporaryDirectory(prefix="flows-streaming-") as tmp:
+        async with (
+            running_flows_worker(
+                environment,
+                scenario="streaming",
+                max_concurrency=1,
+                log_path=Path(tmp) / "worker.log",
+            ) as worker,
+            open_pool(environment) as pool,
+        ):
+            return await _run_streaming_happy(environment, pool, worker)
+
+
+async def _committed_pages(pool: asyncpg.Pool, schema: str, flow_id: str) -> list[int]:
+    from examples.flows_demo.streaming import STAGE_TABLE
+
     async with pool.acquire() as conn:
-        await sync_actor_config(conn, configs, schema=schema)
+        rows = await conn.fetch(
+            f'SELECT DISTINCT page FROM "{schema}".{STAGE_TABLE} '  # noqa: S608  # Why: schema is settings-validated; values are bound.
+            "WHERE run_id = $1 ORDER BY page",
+            flow_id,
+        )
+    return [int(row["page"]) for row in rows]
 
-    rows = await pool.fetch(
-        f"SELECT actor, queue, max_concurrent, max_pending, result_ttl "  # noqa: S608  # Why: the schema is the demo's settings-validated identifier; every value is a bound parameter.
-        f'FROM "{schema}".actor_config ORDER BY actor'
+
+async def run_crash_drill(environment: DemoEnvironment) -> CrashDrillEvidence:
+    """Crash the worker after the first committed page, then resume."""
+    from examples.flows_demo.streaming import (
+        CRASH_EXIT_CODE,
+        STAGE_TABLE,
+        STREAMING_WORKFLOW_NAME,
+        StreamingReport,
+        StreamingSpec,
+        streaming_app,
     )
-    print("actor_config rows (the capacity terms' landing):")
-    for row in rows:
-        print(
-            f"  {row['actor']:<15} queue={row['queue']:<13} "
-            f"max_concurrent={row['max_concurrent']} max_pending={row['max_pending']} "
-            f"result_ttl={row['result_ttl']}"
-        )
+
+    await prepare_environment(environment, streaming=True)
+    schema = environment.schema
+    with tempfile.TemporaryDirectory(prefix="flows-crash-") as tmp:
+        log_path = Path(tmp) / "worker.log"
+        async with open_pool(environment) as pool:
+            runner = FlowRunner(streaming_app.get(STREAMING_WORKFLOW_NAME), pool, schema)
+            claim = await runner.create_flow(input=StreamingSpec(crash_after_page=0))
+            flow_id = str(claim.flow_id)
+            async with running_flows_worker(
+                environment,
+                scenario="streaming",
+                max_concurrency=1,
+                log_path=log_path,
+                extra_env=CRASH_DRILL_ENV,
+                allow_nonzero_exit=True,
+            ) as crashing_worker:
+                exit_code = await wait_for_worker_exit(crashing_worker, timeout_seconds=60.0)
+                if exit_code != CRASH_EXIT_CODE:
+                    raise RuntimeError(
+                        f"the crash worker exited {exit_code}, expected {CRASH_EXIT_CODE}; "
+                        f"log tail:\n{crashing_worker.log_tail()}"
+                    )
+                committed = await _committed_pages(pool, schema, flow_id)
+                if committed != [0]:
+                    raise RuntimeError(
+                        f"the crash drill expected page 0 committed, found {committed}"
+                    )
+            async with running_flows_worker(
+                environment,
+                scenario="streaming",
+                max_concurrency=1,
+                log_path=log_path,
+                extra_env=CRASH_DRILL_ENV,
+            ) as replacement_worker:
+                review = await wait_for_terminal_run(pool, schema, flow_id, replacement_worker)
+                if review.root_status != "succeeded":
+                    raise RuntimeError(
+                        f"the resumed streaming run ended {review.root_status!r}, not succeeded"
+                    )
+                report = StreamingReport.model_validate(await runner.result(claim.flow_id))
+                async with pool.acquire() as conn:
+                    stage_count = int(
+                        await conn.fetchval(
+                            f'SELECT count(*)::bigint FROM "{schema}".{STAGE_TABLE} '  # noqa: S608  # Why: schema is settings-validated; values are bound.
+                            "WHERE run_id = $1",
+                            flow_id,
+                        )
+                    )
+                if stage_count != report.stage_records:
+                    raise RuntimeError(
+                        f"stage rows drifted across resume: {stage_count} vs {report.stage_records}"
+                    )
+                return CrashDrillEvidence(
+                    run_id=flow_id,
+                    status=review.root_status,
+                    crash_exit_code=exit_code,
+                    committed_pages_before_resume=committed,
+                    emitted_records=report.emitted_records,
+                    succeeded_records=report.succeeded_records,
+                    failed_records=report.failed_records,
+                    cancelled_records=report.cancelled_records,
+                    cursor=report.cursor,
+                    processed_records=report.processed_records,
+                    stage_records=report.stage_records,
+                )
 
 
-async def _show_slot_rows(pool: asyncpg.Pool, schema: str, name: str) -> None:
-    """The reservation's slot rows (the ensure-slots pass' landing)."""
-    rows = await pool.fetch(
-        f'SELECT slot_index, job_id FROM "{schema}".reservation_slots '  # noqa: S608  # Why: the schema is the demo's settings-validated identifier; every value is a bound parameter.
-        "WHERE bucket_name = $1 ORDER BY slot_index",
-        name,
+async def run_branch_failure_drill(environment: DemoEnvironment) -> BranchFailureEvidence:
+    """Fail one chain branch and observe the barrier's fail-closed verdict."""
+    from examples.flows_demo.streaming import (
+        STREAMING_WORKFLOW_NAME,
+        StreamingSpec,
+        streaming_app,
     )
-    print(f"reservation slot rows ({name}):")
-    for row in rows:
-        print(f"  slot {row['slot_index']}: holder={row['job_id'] or '—'}")
-    if not rows:
-        print("  (none — the ensure-slots pass did not run)")
 
-
-async def main() -> None:
-    from examples.flows_demo.app import (
-        SERIAL_GUARD,
-        Digest,
-        configure,
-        flows_app,
-    )
-    from taskq.migrate import apply_pending
-    from taskq.workflows import FlowRunner, HitlClient
-
-    dsn = os.environ.get("TASKQ_PG_DSN", "")
-    if not dsn:
-        _die(
-            "TASKQ_PG_DSN is not set — the demo drives a real Postgres "
-            "(README.md's prerequisites block has the two-minute docker run)"
-        )
-    schema = os.environ.get("TASKQ_SCHEMA_NAME", "flows_demo")
-
-    _arm_env()
-
-    print(BANNER)
-    print("flows demo — the workflow feature's end-to-end story\n")
-    print(f"schema: {schema}")
-    print("retention arms armed at launch (the leader's sweep loop reads these every pass):")
-    for name, value in RETENTION_ENV.items():
-        print(f"  {name}={value}")
-
-    conn = await asyncpg.connect(dsn)
-    try:
-        await apply_pending(conn, schema=schema)
-    finally:
-        await conn.close()
-    print("migrations: applied\n")
-
-    # the demo's SCHEMA-BOUND pieces (the reservation's slot rows live here).
-    gadget = configure(schema)
-
-    pool = await asyncpg.create_pool(dsn)
-    try:
-        await gadget.ensure_slots(pool)
-        await _seed_actor_config_rows(pool, schema)
-
-        runner = FlowRunner(flows_app.get("flows_demo"), pool, schema)
-        claim = await runner.create_flow()
-        run_id = claim.flow_id
-        print(f"\nrun created: {claim.kind} — {run_id}")
-
-        # the drive stops at the hold — the review step waits on a typed
-        # Approval (the quiescent stop is 'held').
-        state = await runner.drive(run_id, until="held", max_ticks=500)
-        if state != "held":
-            _die(f"the drive ended {state!r} before the review hold — a wedged run is a defect")
-        print("drive #1: the run is HELD at the review gate")
-
-        client = HitlClient(pool, schema)
-        holds = await client.list(run_id)
-        for hold in holds:
-            print(f"  hold: {hold.hold_id} — {hold.signal_name}")
-        if not holds:
-            _die("the run holds nothing — the HITL gate never minted its hold")
-
-        # the resolve (the admin's Resolve form writes these same rows:
-        # the typed payload validates through the gate's declared model,
-        # the CAS delivers, the audit row lands).
-        (hold,) = holds
-        verdict = await client.resolve(hold.hold_id, {"verdict": "approve", "note": "ship it"})
-        print(f"resolve: {verdict.status}")
-
-        # the timer fires from the sweep's arm, the capped publish lands, the
-        # run terminalizes.
-        state = await runner.drive(run_id, until="terminal", max_ticks=3000)
-        if state != "terminal":
-            _die(f"the resume ended {state!r} — a bounded stop is a defect with a name")
-
-        digest = Digest.model_validate(await runner.result(run_id))
-        print(f"\nthe terminal report: {digest.model_dump()}")
-
-        root = await pool.fetchval(
-            f'SELECT status FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: the schema is the demo's settings-validated identifier; every value is a bound parameter.
-            run_id,
-        )
-        nodes = await pool.fetch(
-            f'SELECT step_key, status, attempt, map_index FROM "{schema}".jobs '  # noqa: S608  # Why: the schema is the demo's settings-validated identifier; every value is a bound parameter.
-            "WHERE (metadata->>'flow_id')::uuid = $1 ORDER BY step_key, map_index NULLS FIRST",
-            run_id,
-        )
-        join_row = await pool.fetchrow(
-            f'SELECT status, metadata FROM "{schema}".jobs '  # noqa: S608  # Why: the schema is the demo's settings-validated identifier; every value is a bound parameter.
-            "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'source.join'",
-            run_id,
-        )
-        assert join_row is not None, "the map join row is missing"
-        join_meta = join_row["metadata"]
-        join_meta = json.loads(join_meta) if isinstance(join_meta, str) else join_meta
-
-        print(BANNER)
-        print("WHAT TO OBSERVE (the run's rows)\n")
-        print(f"root status: {root}")
-        print("nodes:")
-        for row in nodes:
-            index = "-" if row["map_index"] is None else str(row["map_index"])
-            print(
-                f"  {row['step_key']:<15} map_index={index:<3} {row['status']:<10} attempt={row['attempt']}"
-            )
-        print(
-            "\nthe doomed item's COLLECT (the map join row's metadata.failures — the typed FailureInfo envelope):"
-        )
-        for failure in join_meta.get("failures", []):
-            print(f"  {json.dumps(failure)}")
-        print(
-            f"\nthe overlap guard: {SERIAL_GUARD.entries} bodies entered, "
-            f"{len(SERIAL_GUARD.tripped)} overlaps (zero is the cap's law)"
-        )
-        await _show_slot_rows(pool, schema, gadget.name)
-
-        print(BANNER)
-        print("act 6 — the retention arms (one pass of the leader's sweeps)\n")
-
-        # the launch armed the five settings; here the demo fires one pass of
-        # each arm — first with the declared 7-day periods (nothing is aged out
-        # yet: the counts read zero), then with a 1-microsecond period — the
-        # smallest non-off value — against two runs: the terminal one (its flow
-        # history sweeps) and a live one (a second run parked at the review
-        # hold — its rows are untouchable while the flow runs). The
-        # zero-means-off sentinel: timedelta(0) skips the arm; the demo's
-        # second pass deliberately brushes past it.
-        from datetime import timedelta
-
-        from taskq.workflows._sql import WorkflowSql
-        from taskq.workflows._sweep import (
-            prune_wf_edge,
-            prune_wf_join_fire,
-            prune_wf_node_progress,
-            prune_wf_signals,
-            prune_wf_step_ledger,
-        )
-
-        wsql = WorkflowSql.build(schema)
-
-        async def _counts(flow_id: object) -> dict[str, int]:
-            return {
-                "wf_edge": int(
-                    await pool.fetchval(
-                        f'SELECT count(*) FROM "{schema}".wf_edge WHERE flow_id = $1',  # noqa: S608  # Why: the schema is the demo's settings-validated identifier; every value is a bound parameter.
-                        flow_id,
-                    )
-                ),
-                "wf_step_ledger": int(
-                    await pool.fetchval(
-                        f'SELECT count(*) FROM "{schema}".wf_step_ledger WHERE flow_id = $1',  # noqa: S608  # Why: as above — the bound parameter carries the run id.
-                        flow_id,
-                    )
-                ),
-                "wf_signals": int(
-                    await pool.fetchval(
-                        f'SELECT count(*) FROM "{schema}".wf_signals WHERE workflow_id = $1',  # noqa: S608  # Why: as above — the bound parameter carries the run id.
-                        flow_id,
-                    )
-                ),
-            }
-
-        async def _fire(retention: timedelta) -> dict[str, int]:
-            return {
-                "wf_edge": await prune_wf_edge(pool, wsql, retention=retention),
-                "wf_join_fire": await prune_wf_join_fire(pool, wsql, retention=retention),
-                "wf_step_ledger": await prune_wf_step_ledger(pool, wsql, retention=retention),
-                "wf_signals": await prune_wf_signals(pool, wsql, retention=retention),
-                "wf_node_progress": await prune_wf_node_progress(pool, wsql, retention=retention),
-            }
-
-        second = await runner.create_flow()
-        await runner.drive(second.flow_id, until="held", max_ticks=500)
-        print(f"the LIVE run (held at its review gate): {second.flow_id}")
-        live_before = await _counts(second.flow_id)
-
-        declared_pass = await _fire(timedelta(days=7))
-        print(
-            f"one pass at the DECLARED periods (7d): {declared_pass} rows deleted "
-            "— nothing is 7 days old"
-        )
-
-        swept = await _fire(timedelta(microseconds=1))
-        print(f"one pass at 1µs (the smallest non-OFF value): {swept}")
-
-        terminal_counts = await _counts(run_id)
-        live_after = await _counts(second.flow_id)
-        print(f"the TERMINAL run's rows after the sweep:  {terminal_counts}")
-        print(f"the LIVE run's rows after the sweep:      {live_after}")
-        if any(v > 0 for v in terminal_counts.values()):
-            print("  (the terminal run's flow history swept — the arms' flow-scoped deletion)")
-        lost = {
-            k: live_before[k] - live_after[k] for k in live_before if live_before[k] > live_after[k]
-        }
-        if lost:
-            _die(
-                f"the retention arms touched a LIVE run's rows ({lost}) — "
-                "the flow-scoped guard failed"
+    await prepare_environment(environment, streaming=True)
+    schema = environment.schema
+    with tempfile.TemporaryDirectory(prefix="flows-branch-failure-") as tmp:
+        async with (
+            running_flows_worker(
+                environment,
+                scenario="streaming",
+                max_concurrency=1,
+                log_path=Path(tmp) / "worker.log",
+            ) as worker,
+            open_pool(environment) as pool,
+        ):
+            runner = FlowRunner(streaming_app.get(STREAMING_WORKFLOW_NAME), pool, schema)
+            claim = await runner.create_flow(input=StreamingSpec(fail_record_id=0))
+            flow_id = str(claim.flow_id)
+            review = await wait_for_terminal_run(pool, schema, flow_id, worker)
+            if review.root_status != "failed":
+                raise RuntimeError(
+                    f"the branch-failure drill ended {review.root_status!r}, expected failed"
+                )
+            reviewer = RunReviewer(pool, schema)
+            steps = (await reviewer.list_steps(flow_id, limit=200)).items
+            failed = [step_summary for step_summary in steps if step_summary.status == "failed"]
+            return BranchFailureEvidence(
+                run_id=flow_id,
+                status=review.root_status,
+                failed_steps=[
+                    f"{step_summary.step_key}:{step_summary.map_index}" for step_summary in failed
+                ],
+                failed_error_classes=[
+                    step_summary.error_class or "unknown" for step_summary in failed
+                ],
             )
 
-        print(BANNER)
-        print("keep going (README.md's observe list):")
-        print("  uv run uvicorn examples.flows_demo.webapp:app --port 8003   # then open")
-        print(f"  http://localhost:8003/admin/workflows/{run_id}  (this run's page)")
-        print("  http://localhost:8003/admin/actors                       (the rows above)")
-    finally:
-        await pool.close()
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m examples.flows_demo.run_demo",
+        description="Run the flows demo workflows against a real PostgreSQL instance.",
+    )
+    parser.add_argument(
+        "--scenario",
+        default="all",
+        choices=("all", *SCENARIO_ORDER),
+        help="Scenario to run, or 'all' to run both the static and streaming workflows.",
+    )
+    parser.add_argument(
+        "--dsn",
+        default=None,
+        help="PostgreSQL DSN (defaults to TASKQ_PG_DSN or the local compose DSN).",
+    )
+    parser.add_argument(
+        "--schema",
+        default=None,
+        help="Schema to migrate and use (defaults to TASKQ_SCHEMA_NAME or flows_demo).",
+    )
+    parser.add_argument(
+        "--drill",
+        default="none",
+        choices=("none", "crash", "branch-failure"),
+        help="Optional streaming failure drill; the default happy path is unchanged.",
+    )
+    return parser
+
+
+async def _run(namespace: argparse.Namespace) -> None:
+    environment = resolve_environment(dsn=namespace.dsn, schema=namespace.schema)
+    if namespace.scenario == "all":
+        static_evidence = await run_static_scenario(environment)
+        emit_evidence("static", static_evidence)
+        streaming_evidence = await run_streaming_scenario(environment)
+        emit_evidence("streaming", streaming_evidence)
+        return
+    if namespace.scenario == "static":
+        emit_evidence("static", await run_static_scenario(environment))
+        return
+    if namespace.drill == "crash":
+        emit_evidence("streaming", await run_crash_drill(environment))
+    elif namespace.drill == "branch-failure":
+        emit_evidence("streaming", await run_branch_failure_drill(environment))
+    else:
+        emit_evidence("streaming", await run_streaming_scenario(environment))
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = build_parser()
+    namespace = parser.parse_args(list(argv) if argv is not None else None)
+    if namespace.drill != "none" and namespace.scenario != "streaming":
+        parser.error("--drill requires --scenario streaming")
+    asyncio.run(_run(namespace))
+    return 0
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    raise SystemExit(main())

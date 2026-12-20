@@ -1,134 +1,82 @@
-"""The flows demo's workflow definitions — one graph, the whole story.
+"""Static DAG workflow for the flows demo.
 
-The graph (``flows_demo``) demonstrates, on one run:
+The graph exercises the static workflow surface on real TaskQ workers:
 
-1. **The SOURCE fan-out + the failing item's COLLECT** — the source step
-   emits a batch of items; the map fans each item out as its own job;
-   one item is ARMED to fail (every attempt); the map's edges declare
-   ``on_failure="collect"`` so the failure fans in as a typed
-   :class:`~taskq.workflows._types.FailureInfo` on the map join row's
-   ``metadata.failures`` and the FLOW still COMPLETES (the surviving
-   items publish; the failure is REPORTED, never a cascade).
-2. **The HITL gate** — the review step waits on a typed
-   :class:`Approval` payload (``ctx.wait_signal`` + a ``GateDecl``);
-   the node takes the HELD representation and the run pauses until the
-   typed resolve arrives (the admin's Resolve form, or
-   ``HitlClient.resolve`` — the same rows).
-3. **The durable timer** — the cooldown step sleeps on
-   ``ctx.wait_until`` (a hold whose resolver is the CLOCK): the wake
-   fires from the sweep's timer arm, not from a process-local sleep.
-4. **The CAPPED stage** — the publish step declares the capacity
-   surface's terms on the wiring
-   (``max_concurrent=1, reservations=[…], result_ttl=…``)
-   and guards a deliberately not-thread-safe resource: the module-level
-   overlap guard raises if two of its bodies EVER overlap (on a fleet
-   the cap keeps that impossible; in-process it is the tripwire that
-   proves the demo never crossed the line).
-5. **The typed sink** — the terminal report derives from the run's own
-   rows; the narration step rides ``sink()`` (produced, recorded,
-   fire-and-forget).
+* a map fan-out over a batch with one doomed item collected as a typed
+  failure envelope while the flow completes;
+* a typed route that sends each enriched item to a text or media arm;
+* a bounded review loop that holds on a typed ``Approval`` signal;
+* a shared summarization child flow spawned with ``ctx.spawn_flow``;
+* a durable timer hold with ``ctx.wait_until``;
+* a run-level reservation, a windowed ``unique_for`` identity, a run-level
+  ``on_terminal`` hook, and durable ``ctx.record_decision`` entries.
 
-The capacity terms ride the HANDLE face —
-``@flows_app.actor(max_concurrent=1, reservations=[…], result_ttl=…)``
-— and flow from the handle into the
-node at wiring time; the boot projection carries them into
-``actor_config`` (``run_demo`` lands the rows the same way the worker
-boot does and prints them). The reservation's schema binding lands at
-:func:`configure` (the demo's launch seam — the declaration at import
-cannot know the deployment's schema).
-
-Run commands + the WHAT-TO-OBSERVE list: ``README.md``.
+The static graph is deliberately separate from the streaming chain in
+``streaming.py`` because streaming workflows are not fork targets. The graph
+is also the demonstration of run review, fork, and diff through
+``RunReviewer`` and ``JobInspector`` (see ``review_run.py``).
 """
 
 from __future__ import annotations
 
-import asyncio
+from datetime import timedelta
 
 from pydantic import BaseModel
 
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.workflows import (
+    ChildCancelled,
+    ChildFailed,
+    ChildOk,
+    Done,
+    ExecutionPolicy,
     Expired,
+    GateDecl,
     Promise,
+    Refine,
+    RouteArm,
+    RunTerminalEvent,
     StepContext,
+    TerminalEffect,
     WorkflowApp,
     build,
+    loop,
     map_source,
-    sink,
+    route,
     step,
 )
-from taskq.workflows.api import GateDecl
 
-__all__ = [
-    "DEMO_ITEMS",
-    "DOOMED_ITEM",
-    "PDF_RESERVATION",
-    "PDF_RESERVATION_NAME",
-    "SERIAL_GUARD",
-    "Approval",
-    "BatchSpec",
-    "Digest",
-    "ItemOut",
-    "configure",
-    "flows_app",
-]
+WORKFLOW_NAME = "flows_demo"
+SUMMARY_WORKFLOW_NAME = "flows_demo_summary"
 
-#: The demo's batch: several items, one of them armed to fail every
-#: attempt (the collect's demonstration — the surviving four publish,
-#: the failure is reported by the join row).
-DEMO_ITEMS: list[str] = ["item-alpha", "item-beta", "item-gamma", "item-delta"]
-
-#: the doomed item — the batch's one deliberate failure. Its fan-in is the
-#: collect: a typed ``FailureInfo`` envelope on the map join row.
-DOOMED_ITEM = "item-999-doomed"
-
-#: The demo's batch, doomed item included (the wiring's declared
-#: default — the source body reads ``ctx.input`` when a caller passes
-#: one, the wired batch when it does not).
-ITEMS: list[str] = sorted([*DEMO_ITEMS, DOOMED_ITEM])
-
-#: The capped stage's reservation — the strict slot (one slot: the
-#: not-thread-safe resource has exactly one seat). The declaration at
-#: import binds the settings-default schema (no import-time settings —
-#: the admin_app doctrine); :func:`configure` rebinds the handle's
-#: declared reservation to the demo's schema before anything compiles —
-#: the wiring, the projection and the bootstrap's ensure-slots filter
-#: all read the instance's own schema against the deployment's
-#: settings.
-PDF_RESERVATION_NAME = "flows_demo_pdf_gadget"
-
-#: The import-time declaration (the settings-default schema binding —
-#: see the comment above).
-PDF_RESERVATION = ConcurrencyReservation(
-    name=PDF_RESERVATION_NAME,
-    slots=1,
-    lease=60.0,
+STATIC_QUEUES: tuple[str, ...] = (
+    "flows-src",
+    "flows-router",
+    "flows-text",
+    "flows-media",
+    "flows-pub",
+    "flows-timer",
+    "flows-wf",
+    "flows-terminal",
 )
 
-_pdf_gadget: ConcurrencyReservation | None = None
+DEMO_ITEMS: list[str] = ["item-alpha", "item-beta", "item-gamma", "item-delta"]
+DOOMED_ITEM = "item-999-doomed"
+ITEMS: list[str] = sorted([*DEMO_ITEMS, DOOMED_ITEM])
 
+RUN_LOCK = ConcurrencyReservation(
+    name="flows_demo_pipeline",
+    slots=1,
+    lease=timedelta(minutes=10),
+)
 
-def configure(schema: str) -> ConcurrencyReservation:
-    """Bind the demo's schema-dependent pieces (the reservation's slot
-    rows live in the demo's schema). Call before ``flows_app.get(...)``
-    — the wiring compiles fresh on every ``get`` and reads the handle's
-    declared terms at wiring time."""
-    global _pdf_gadget  # Why: the module is the demo's config point; the schema is unknowable at import (no import-time settings — the admin_app doctrine).
-    _pdf_gadget = ConcurrencyReservation(
-        name=PDF_RESERVATION_NAME,
-        slots=1,
-        lease=60.0,
-        schema=schema,
-    )
-    publish_capped.reservations = [_pdf_gadget]
-    return _pdf_gadget
-
-
-# ── the payload contract (the typed doors' shapes) ──────────────────────
+COOLDOWN_SECONDS = 0.2
+APPROVAL_TIMEOUT_S = 300.0
+UNIQUE_FOR_WINDOW = timedelta(minutes=5)
 
 
 class BatchSpec(BaseModel):
-    """The source's declared batch (the wired default input)."""
+    """The source step's batch input."""
 
     items: list[str]
 
@@ -140,154 +88,252 @@ class ItemOut(BaseModel):
     words: int
 
 
-class Approval(BaseModel):
-    """The HITL gate's typed payload — the admin's Resolve form
-    validates against THIS model (the gate's declared door)."""
+class TextDraft(BaseModel):
+    """An enriched item routed to the text arm."""
 
-    verdict: str  # "approve" | "reject"
+    item: str
+    words: int
+
+
+class MediaAsset(BaseModel):
+    """An enriched item routed to the media arm."""
+
+    item: str
+    words: int
+
+
+class RoutedItem(BaseModel):
+    """The typed result shared by both route arms."""
+
+    item: str
+    channel: str
+
+
+class Approval(BaseModel):
+    """The human review gate's typed payload."""
+
+    verdict: str
     note: str = ""
 
 
+class SummaryInput(BaseModel):
+    """The child summary flow's typed input."""
+
+    items: list[str]
+    channels: list[str]
+    review_note: str
+
+
+class SummaryResult(BaseModel):
+    """The child summary flow's typed result."""
+
+    summary: str
+    item_count: int
+
+
 class Digest(BaseModel):
-    """The typed terminal report — DERIVED from the run's own rows
-    (the published items are the map join's surviving collect; the
-    doomed item's story lives on the join row's ``metadata.failures``)."""
+    """The static graph's typed terminal report."""
 
     published: list[str]
+    routed_channels: list[str]
     review_note: str
     cooldown: str
+    child_summary: str
 
 
-#: The review gate's compile declaration (the Mermaid face + the typed
-#: resolve door's registry entry). The runtime deadline is the wait
-#: site's own ``timeout_s`` — keep the two equal on purpose.
 APPROVAL_GATE = GateDecl(
     name="Approval",
     payload_models=(Approval,),
-    timeout_s=300.0,
+    timeout_s=APPROVAL_TIMEOUT_S,
 )
 
 
-# ── the not-thread-safe resource's guard (the cap's tripwire) ───────────
-
-
-class OverlapGuard:
-    """A fake not-thread-safe resource's door: the counter increments on
-    entry, and a SECOND entry while one is in flight raises — the
-    resource's own "two bodies overlapped" scream. A ``max_concurrent=1``
-    stage keeps this at zero by construction; the demo carries it so a
-    regression (the cap dropped from the wiring, the claim arithmetic
-    changed) is a LOUD failure, never a silent admission."""
-
-    def __init__(self) -> None:
-        self.in_flight = 0
-        #: The stages that ever overlapped (empty is the demo's law).
-        self.tripped: list[str] = []
-        #: How many bodies entered (the readme's counter observation).
-        self.entries = 0
-
-    async def enter(self, stage: str) -> None:
-        self.entries += 1
-        self.in_flight += 1
-        try:
-            if self.in_flight > 1:
-                self.tripped.append(stage)
-                raise RuntimeError(
-                    f"the not-thread-safe resource was entered twice ({stage}) — "
-                    "the max_concurrent=1 cap did not hold"
-                )
-            await asyncio.sleep(0.05)
-        finally:
-            self.in_flight -= 1
-
-
-SERIAL_GUARD = OverlapGuard()
-
-
-# ── the bodies ───────────────────────────────────────────────────────────
-
-
 async def fanout_source(ctx: StepContext, params: BatchSpec | None = None) -> list[str]:
-    """The SOURCE: the run's own input is the truth (``ctx.input``
-    carries the caller's batch); the wired batch is the default."""
+    """Return the sorted batch from the run input or the wired default."""
     raw = ctx.input if ctx.input is not None else (params.model_dump() if params else None)
-    return sorted(BatchSpec.model_validate(raw).items) if raw is not None else []
+    items = sorted(BatchSpec.model_validate(raw).items) if raw is not None else []
+    await ctx.record_decision(
+        "batch.received",
+        "accepted",
+        reason="source batch loaded for enrichment",
+        data={"items": items},
+    )
+    return items
 
 
 async def enrich_item(ctx: StepContext, item: str) -> ItemOut:
-    """The map's per-item body — the doomed item fails every attempt
-    (the map declares ``max_attempts=1``); the survivors enrich."""
-    await SERIAL_GUARD.enter(f"enrich:{item}")
+    """Enrich one item; the armed doomed item fails permanently."""
+    _ = ctx
     if item == DOOMED_ITEM:
         raise RuntimeError(f"the demo's armed failure ({item})")
     return ItemOut(item=item, words=len(item.split("-")))
 
 
-async def await_approval(ctx: StepContext, ready: list[ItemOut]) -> str:
-    """The node holds on a typed ``Approval``; the
-    resolve (the admin's form or ``HitlClient.resolve``) delivers the
-    payload and the body resumes with it. The expiry is a value (the
-    fail-close arm finishes with what we have)."""
+async def classify_items(ctx: StepContext, ready: list[ItemOut]) -> list[TextDraft | MediaAsset]:
+    """Split the enriched items into the route's typed union."""
+    _ = ctx
+    classified: list[TextDraft | MediaAsset] = []
+    for item in sorted(ready, key=lambda enriched: enriched.item):
+        if len(item.item) % 2 == 0:
+            classified.append(TextDraft(item=item.item, words=item.words))
+        else:
+            classified.append(MediaAsset(item=item.item, words=item.words))
+    return classified
+
+
+async def route_text(ctx: StepContext, draft: TextDraft) -> RoutedItem:
+    """Route one text draft to the text channel."""
+    await ctx.record_decision(
+        "route.text",
+        "routed",
+        reason=f"text draft {draft.item}",
+        data={"item": draft.item},
+    )
+    return RoutedItem(item=draft.item, channel="text")
+
+
+async def route_media(ctx: StepContext, asset: MediaAsset) -> RoutedItem:
+    """Route one media asset to the media channel."""
+    await ctx.record_decision(
+        "route.media",
+        "routed",
+        reason=f"media asset {asset.item}",
+        data={"item": asset.item},
+    )
+    return RoutedItem(item=asset.item, channel="media")
+
+
+async def review_iteration(ctx: StepContext, carry: int) -> Done[str] | Refine[int]:
+    """Wait for editorial approval; a rejection advances the bounded loop."""
     outcome = await ctx.wait_signal(
-        (Approval,), timeout_s=300.0, reason="editorial review before publish (the demo)"
+        (Approval,),
+        timeout_s=APPROVAL_TIMEOUT_S,
+        reason="editorial review before publish",
     )
     match outcome:
         case Approval() as decision:
-            return f"{decision.verdict}: {decision.note}".strip(": ")
+            if decision.verdict == "approve":
+                note = f"{decision.verdict}: {decision.note}".strip(": ")
+                return Done(note)
+            return Refine(carry + 1)
         case Expired():
-            return "the review expired — shipping with what we have"
+            return Done("review expired; shipping with what we have")
 
 
-async def cooldown_body(ctx: StepContext, note: str) -> str:
-    """The node takes the HELD representation and the
-    SWEEP's timer arm (``fired_by='timer'``) wakes it at the deadline —
-    the clock is the resolver, not a process-local sleep."""
-    wake = await ctx.wait_until(0.5, key="cooldown")
-    return f"{note} (cooldown fired_by={wake.fired_by})"
+async def summarize_child(ctx: StepContext) -> SummaryResult:
+    """Build the child flow's typed summary from the run input."""
+    params = SummaryInput.model_validate(ctx.input)
+    await ctx.record_decision(
+        "summary.produced",
+        "ready",
+        reason="child summary flow produced its report",
+        data={"items": params.items, "channels": params.channels},
+    )
+    channels = ", ".join(params.channels)
+    return SummaryResult(
+        summary=f"{len(params.items)} items across {channels} ({params.review_note})",
+        item_count=len(params.items),
+    )
 
 
-async def audit_note(ctx: StepContext, cooled: str) -> str:
-    """The narration step — declared fire-and-forget (``sink``): its
-    result is recorded and never consumed downstream."""
-    return f"audit: the run reached the publish gate ({cooled})"
+async def summarize_run(
+    ctx: StepContext, routed: list[RoutedItem], review_note: str
+) -> SummaryResult:
+    """Spawn the summary child flow and join on its typed result."""
+    items = sorted(item.item for item in routed)
+    channels = sorted({item.channel for item in routed})
+    await ctx.record_decision(
+        "summary.requested",
+        "spawned",
+        reason="spawning the summary child flow",
+        data={"items": items, "channels": channels},
+    )
+    handle = await ctx.spawn_flow(
+        SUMMARY_WORKFLOW_NAME,
+        input=SummaryInput(items=items, channels=channels, review_note=review_note),
+        result=SummaryResult,
+        key="summary",
+    )
+    outcome = await handle.wait(timeout_s=120.0)
+    match outcome:
+        case ChildOk(result=result):
+            return result
+        case ChildFailed(error_class=error_class, error_message=error_message):
+            raise RuntimeError(f"summary child failed ({error_class}): {error_message}")
+        case ChildCancelled():
+            raise RuntimeError("summary child was cancelled")
+        case Expired():
+            raise RuntimeError("summary child did not finish before the join deadline")
 
 
-# ── the app + the wiring ────────────────────────────────────────────────
+async def cooldown_body(ctx: StepContext, summary: SummaryResult) -> str:
+    """Hold on the durable timer, then report the clock's wake."""
+    wake = await ctx.wait_until(COOLDOWN_SECONDS, key="cooldown")
+    return f"{summary.summary} (cooldown fired_by={wake.fired_by})"
+
+
+async def build_report(
+    ctx: StepContext,
+    cooled: str,
+    summary: SummaryResult,
+    routed: list[RoutedItem],
+    review_note: str,
+) -> Digest:
+    """Derive the terminal report from the routed, reviewed, and spawned results."""
+    published = sorted(item.item for item in routed)
+    channels = sorted({item.channel for item in routed})
+    await ctx.record_decision(
+        "report.built",
+        "ready",
+        reason="terminal digest derived from the run's collected results",
+        data={"published": published, "channels": channels},
+    )
+    return Digest(
+        published=published,
+        routed_channels=channels,
+        review_note=review_note,
+        cooldown=cooled,
+        child_summary=summary.summary,
+    )
+
+
+async def record_terminal(ctx: StepContext, event: RunTerminalEvent) -> dict[str, object]:
+    """Record one durable decision when the run reaches its terminal verdict."""
+    await ctx.record_decision(
+        "run.terminal",
+        event.outcome,
+        reason=f"workflow {event.flow_name} reached {event.outcome}",
+        data={
+            "flow_id": str(event.flow_id),
+            "run_epoch": event.run_epoch,
+            "failed_node_key": event.failed_node_key,
+        },
+    )
+    return {"flow_id": str(event.flow_id), "outcome": event.outcome}
+
 
 flows_app = WorkflowApp()
 
 
-@flows_app.actor(
-    name="publish_capped",
-    queue="flows-pub",
-    # the capped stage guards a not-thread-safe resource — one body at a time
-    # (``max_concurrent=1``), a strict one-seat reservation, and a result that
-    # outlives the run by an hour. The terms flow from the handle into the node
-    # at wiring time; the boot projection carries them into the cohort's
-    # ``actor_config`` row (the seed-only law — the operator owns the row
-    # thereafter). The reservation's SCHEMA binding lands at :func:`configure`
-    # (the deployment's launch seam).
-    max_concurrent=1,
-    reservations=[PDF_RESERVATION],
-    result_ttl=3600.0,
+@flows_app.workflow(SUMMARY_WORKFLOW_NAME, actor="flows-pub", queue="flows-pub")
+def flows_demo_summary() -> Promise[object]:
+    """The child flow spawned by the static graph."""
+    return build(step(summarize_child, key="summarize", actor="flows-pub", queue="flows-pub"))
+
+
+@flows_app.workflow(
+    WORKFLOW_NAME,
+    actor="flows-wf",
+    queue="flows-wf",
+    run_reservations=(RUN_LOCK,),
+    unique_for=UNIQUE_FOR_WINDOW,
+    on_terminal=TerminalEffect(
+        body=record_terminal,
+        policy=ExecutionPolicy(actor="flows-terminal", queue="flows-terminal"),
+    ),
 )
-async def publish_capped(ctx: StepContext, cooled: str, ready: list[ItemOut]) -> Digest:
-    """The not-thread-safe resource's sole gatekeeper
-    (the overlap guard screams if two bodies EVER overlap). The report
-    derives from the wired collect — the survivors, named."""
-    await SERIAL_GUARD.enter("publish")
-    return Digest(
-        published=sorted(it.item for it in ready),
-        review_note=cooled,
-        cooldown=cooled,
-    )
-
-
-@flows_app.workflow("flows_demo")
 def flows_demo() -> Promise[object]:
-    # each item is its own job (per-item ledger identity); the map's edges
-    # declare ``collect`` — the doomed item's failure fans in as the typed
-    # partial result, the flow completes.
+    """Wire the static DAG."""
     source = step(
         fanout_source,
         BatchSpec(items=ITEMS),
@@ -298,44 +344,55 @@ def flows_demo() -> Promise[object]:
     ready = map_source(
         source,
         enrich_item,
-        queue="flows-src",  # the children ride the source's own cohort
+        queue="flows-src",
         on_failure="collect",
         max_attempts=1,
     )
-
-    # the hitl gate + the durable timer + the sunk narration.
-    review = step(
-        await_approval,
+    classified = step(
+        classify_items,
         ready,
-        key="review",
-        actor="flows-review",
-        queue="flows-review",
+        key="classify",
+        actor="flows-router",
+        queue="flows-router",
+    )
+    routed = route(
+        classified,
+        {
+            TextDraft: RouteArm(body=route_text, actor="flows-text", queue="flows-text"),
+            MediaAsset: RouteArm(body=route_media, actor="flows-media", queue="flows-media"),
+        },
+        queue="flows-router",
+    )
+    review = loop(
+        "review",
+        review_iteration,
+        initial=0,
+        max_iterations=3,
+        budget_s=600.0,
+        on_exhausted="escalate",
         gates=(APPROVAL_GATE,),
     )
-    narration = step(
-        audit_note,
+    summary = step(
+        summarize_run,
+        routed,
         review,
-        key="narration",
-        actor="flows-review",
-        queue="flows-review",
+        key="summary",
+        actor="flows-pub",
+        queue="flows-pub",
     )
-    sink(narration)
     cooled = step(
         cooldown_body,
-        review,
+        summary,
         key="cooldown",
         actor="flows-timer",
         queue="flows-timer",
     )
-
-    # the body is the ``@flows_app.actor`` handle — the terms flow from the
-    # handle into the node (the wiring repeats nothing; the explicit step
-    # params would override, never the reverse). The placement stays the
-    # wiring's own decision (the handle's name is not the node's actor).
     report = step(
-        publish_capped,
+        build_report,
         cooled,
-        ready,
+        summary,
+        routed,
+        review,
         key="report",
         actor="flows-pub",
         queue="flows-pub",

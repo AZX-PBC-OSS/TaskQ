@@ -1,180 +1,145 @@
-# The flows demo — the workflow feature, end to end
+# The flows demo
 
-A runnable `WorkflowApp` that exercises, on ONE run, the branch's two
-feature families — **the capacity surface** (`max_concurrent`,
-`reservations`, `result_ttl`) and **the retention arms**
-(the `TASKQ_WORKFLOW_*_RETENTION_PERIOD` settings) — beside the
-workflow engine's own story: a map fan-out with one deliberately
-failing item under the `collect` failure policy, a HITL gate, a durable
-timer, and a typed terminal report.
+This package contains two separate TaskQ workflow graphs on real workers:
 
-The graph (`flows_demo` in `app.py`):
+- `app.py` is the static DAG. It runs a map fan-out with collected failures, a
+  typed route, a bounded review loop with a HITL `Approval` hold, a child flow
+  spawned through `ctx.spawn_flow`, a durable `ctx.wait_until` timer, a
+  run-level reservation, windowed `unique_for` deduplication, an `on_terminal`
+  hook, and durable `ctx.record_decision` entries. It is the graph that
+  `review_run.py` inspects, forks, and diffs.
+- `streaming.py` is the streaming chain. It emits paged records through
+  `chain_source`, uses a caller-owned connection and transaction for each page
+  (`ctx.emit_batch(..., conn=conn)`), declares a `max_in_flight` bound that
+  parks and resumes the source under backpressure, resumes from the durable
+  cursor, and finishes through `chain_barrier` with a conservation report.
 
-```
-source ──▶ map enrich (one item doomed, on_failure="collect")
-              │
-              ▼
-           review ──▶ narration (sink — fire-and-forget)      ← the HITL gate
-              │                                                  (typed Approval hold)
-              ▼
-           cooldown                                           ← the durable timer
-              │                                                  (ctx.wait_until)
-              ▼
-           report  (max_concurrent=1,                         ← the capped stage
-                    reservations=[1 slot], result_ttl=1h)
-```
+## Why two graphs
 
-What each piece demonstrates:
-
-| Piece | The feature | Where to look |
-|---|---|---|
-| `source` + `map enrich` | per-item fork (each item its own job, its own ledger identity) | `map_source(source, enrich_item, ...)` |
-| `on_failure="collect"` | the doomed item's failure fans in as a typed `FailureInfo` envelope on the map join row; **the flow still completes** | the join row's `metadata.failures` |
-| `review` | the HITL gate: the node holds on a typed `Approval`; the resolve delivers the payload and the body resumes | `ctx.wait_signal` + `GateDecl` |
-| `cooldown` | the durable timer: a hold whose resolver is the CLOCK (`fired_by=timer`), not a process-local sleep | `ctx.wait_until` |
-| `report` | the capacity surface declared on the handle: `max_concurrent=1` guards a not-thread-safe resource (the module-level overlap guard raises if two bodies EVER overlap), a `ConcurrencyReservation` slot, a `result_ttl` | the `@flows_app.actor` handle + the `actor_config` row |
-| the launch | the retention arms armed through the settings' env names (default 0 = OFF) | `run_demo._arm_env` |
+Streaming workflows are not fork targets: `RunReviewer.fork_run` and
+`FlowRunner.fork_run` support static DAG nodes, joins, loops, and typed route
+sources, while streaming `Chain` steps, `chain_source`, and `chain_barrier`
+nodes are refused with `UnsupportedForkTargetError`. Keeping the streaming
+chain in its own workflow keeps the forkable static graph honest and lets each
+example stay focused on its own runtime contract.
 
 ## Prerequisites
 
-A reachable Postgres 18 — the only service. The two-minute one:
+A reachable PostgreSQL 18 is the only service:
 
 ```bash
 docker run -d --name taskq-flows-demo -p 5432:5432 \
   -e POSTGRES_USER=taskq -e POSTGRES_PASSWORD=taskq -e POSTGRES_DB=taskq postgres:18.7
 ```
 
-## Run it
+## Run the workflows
 
-The story in-process (the dev door — `FlowRunner`/`drive`; the rows
-are the same rows a worker process would drive):
+Run both happy paths on real worker subprocesses:
 
 ```bash
 TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \
-TASKQ_SCHEMA_NAME=flows_demo \
 TASKQ_ENVIRONMENT=dev \
-  uv run python -m examples.flows_demo.run_demo
+  uv run python -m examples.flows_demo.run_demo --scenario all
 ```
 
-The script migrates the schema (`flows_demo` by default — set
-`TASKQ_SCHEMA_NAME` for your own), seeds the `actor_config` rows,
-creates ONE run, drives it to the HOLD, resolves the hold the way the
-admin's Resolve form does (`HitlClient.resolve`), drives to terminal,
-and prints the run's observations. The schema is left in place so the
-webapp below can serve the run.
+Run one workflow at a time:
 
-The admin UI over the SAME rows (plus a background drive loop so runs
-continue past holds and timers while the UI is open; the webapp defaults
-`TASKQ_ADMIN_UI_SECURE_COOKIES` off for its own process — this demo is
-plain http, where a Secure CSRF cookie is dropped and the Resolve form
-would 403; `TASKQ_ADMIN_ACTIONS_ENABLED` is the Resolve's own opt-in —
-without it the form never renders):
+```bash
+TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \
+TASKQ_ENVIRONMENT=dev \
+  uv run python -m examples.flows_demo.run_demo --scenario static
+
+TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \
+TASKQ_ENVIRONMENT=dev \
+  uv run python -m examples.flows_demo.run_demo --scenario streaming
+```
+
+Each scenario command prints one `EVIDENCE` JSON line describing its run
+(the `all` scenario emits one line per workflow). The static scenario resolves
+the review hold, waits for the child flow, timer, and terminal hook, and
+prints the typed `Digest`. The streaming scenario prints the barrier's
+emitted, succeeded, failed, cancelled, cursor, and processed counts. Each
+command accepts `--dsn` and `--schema` overrides and defaults to `flows_demo`
+for the schema.
+
+### Streaming drills
+
+Two explicit drill flags keep the failure paths runnable without slowing the
+default happy path:
+
+```bash
+# Crash the worker after the first committed page; a replacement worker
+# resumes from the durable cursor and finishes the remaining pages.
+TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \
+TASKQ_ENVIRONMENT=dev \
+  uv run python -m examples.flows_demo.run_demo --scenario streaming --drill crash
+
+# Fail one chain branch; the barrier refuses to report a partial run and the
+# root terminalizes failed.
+TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \
+TASKQ_ENVIRONMENT=dev \
+  uv run python -m examples.flows_demo.run_demo --scenario streaming --drill branch-failure
+```
+
+## Inspect, fork, and diff a static run
+
+`review_run.py` runs the static DAG on a real worker, reads it through
+`RunReviewer` and `JobInspector`, creates a fork through
+`RunReviewer.fork_run` with a replacement `classify` batch, runs the fork to
+completion, and compares both runs with `RunReviewer.diff_runs` and
+`RunReviewer.diff_step`:
+
+```bash
+TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \
+TASKQ_ENVIRONMENT=dev \
+  uv run python -m examples.flows_demo.review_run
+```
+
+## Web sidecar
+
+The web app mounts the admin UI at `/admin` and `taskq.web.runs` at `/v1` over
+the same schema. Runs are driven by real workers, so call `run_demo` or start
+the worker separately before opening the UI:
+
+```bash
+TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \
+TASKQ_ENVIRONMENT=dev \
+  uv run python -m examples.flows_demo.worker static
+```
 
 ```bash
 TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \
 TASKQ_SCHEMA_NAME=flows_demo \
 TASKQ_ENVIRONMENT=dev \
-TASKQ_QUEUES=flows-src,flows-review,flows-timer,flows-pub \
 TASKQ_MIGRATE_ON_START=true \
 TASKQ_ADMIN_ACTIONS_ENABLED=true \
+TASKQ_ADMIN_UI_SECURE_COOKIES=false \
   uv run uvicorn examples.flows_demo.webapp:app --port 8003
 ```
 
-## WHAT TO OBSERVE
+Then open `http://localhost:8003/admin/` or query the JSON router at
+`http://localhost:8003/v1/runs`.
 
-1. **The run page** — <http://localhost:8003/admin/workflows/{run_id}>
-   (`run_demo` prints the URL; the runs list is
-   <http://localhost:8003/admin/workflows>). The graph's nodes with
-   their live statuses: the map collapsed to its join, the doomed
-   item's failure badge, the review node's held-then-resumed history.
-2. **The Resolve flow** — while a run sits at the review gate, the run
-   page's node panel shows the HOLD (the typed gate, the reason, the
-   deadline); the Resolve form validates against the declared
-   `Approval` model — a payload that fits none of the gate's models is
-   the typed refusal (the hold SURVIVES), a fitting one delivers
-   exactly once (the CAS) and the body resumes with it.
-3. **The collected failure** — the `source.join` node's
-   `metadata.failures` is the typed `FailureInfo` envelope:
-   `node_key: "source.item"`, the doomed item's `map_index`,
-   `policy: "collect"`, the error class + the attempt history. The
-   flow's root reads `succeeded` anyway — the collect is the feature:
-   a failing item is REPORTED, never a cascade.
-4. **The actor_config rows** — <http://localhost:8003/admin/actors>
-   (or `run_demo`'s printed table). The `flows-pub` cohort's row
-   carries the declared capacity terms: `max_concurrent=1`,
-   `result_ttl=1h`, the `workflow_actor` metadata stamp. The
-   declaration SEEDS the row; the operator owns it
-   thereafter (`taskq actor-config` / `ActorsClient.set_capacity`) —
-   a later boot never overwrites an operator's values.
-5. **The cap's tripwire** — `run_demo`'s tail prints the overlap
-   guard's counters: every body that entered the capped stage, and the
-   overlaps (always zero in the demo). The one-slot reservation is the
-   strict fleet-wide single-entry guarantee; `max_concurrent=1` is the
-   per-round admission damper, not a hard cap under concurrent
-   dispatchers.
-6. **The reservation's slot rows** — `run_demo` prints the
-   `reservation_slots` rows for the demo's bucket: ONE slot, held by
-   nobody once the run is terminal (the lease's release face).
-7. **The durable timer's receipt** — the terminal report's `cooldown`
-   field reads `fired_by=timer`: the wake came from the sweep's timer
-   arm, against the `wf_signals` hold row under the reserved
-   `__timer__` prefix — the clock resolved it, not a sleeping process.
-8. **The retention arms** — `run_demo`'s act 6 fires ONE pass of each
-   arm (the same sweep functions the leader's sweep loop drives, reading
-   the five settings) against TWO runs:
-   the terminal one and a second run parked LIVE at its review hold.
-   At the declared 7-day periods nothing is aged out; at a 1µs period
-   the TERMINAL run's flow history sweeps (`wf_edge`, `wf_join_fire`,
-   `wf_step_ledger`, `wf_signals`, `wf_node_progress` — the deletion
-   counts print) while the LIVE run's rows are untouched — the
-   flow-terminal-scoped guard, demonstrated. The settings themselves
-   are the zero-means-off convention (the shipped sibling:
-   `TASKQ_WORKFLOW_OUTBOX_RETENTION_PERIOD`): a missing or `0` value
-   skips the arm entirely — no surprise deletes on upgrade.
+## What to observe
 
-## The launch surface: the retention settings
+- **Static digest**: `run_demo` prints the sorted published items (the doomed
+  item is collected as a typed failure on the map join, not published), both
+  routed channels, the approval note, `fired_by=timer` from the durable
+  cooldown, and the child summary.
+- **Decisions and hook**: `RunReviewer.list_decisions` on the static run
+  returns the source, route, summary, report, and `run.terminal` decisions.
+- **Fork and diff**: `review_run.py` prints the overridden and pending fork
+  steps, the child fork link, and the changed step and step-diff operations.
+- **Streaming conservation**: the streaming report conserves
+  `emitted_records == succeeded_records + failed_records + cancelled_records`,
+  matches the staged application row count, and reports the last committed
+  cursor page. The crash drill shows the stage table has only page 0 committed
+  before resume and all pages committed once without duplicate record rows.
+- **Tabular inspection**: in PostgreSQL, the streaming staging table is
+  `<schema>.flows_demo_stream_stage`, keyed by `(run_id, record_id)`.
 
-`run_demo` arms (via `os.environ.setdefault` — an operator's explicit
-env always wins):
-
-| Env var | The demo's value | The arm it feeds |
-|---|---|---|
-| `TASKQ_WORKFLOW_EDGE_RETENTION_PERIOD` | `7d` | `wf_edge` (the join counter's ledger) |
-| `TASKQ_WORKFLOW_STEP_LEDGER_RETENTION_PERIOD` | `7d` | `wf_step_ledger` (the exactly-once attempt record) |
-| `TASKQ_WORKFLOW_JOIN_FIRE_RETENTION_PERIOD` | `7d` | `wf_join_fire` (the exactly-once fire ledger) |
-| `TASKQ_WORKFLOW_SIGNALS_RETENTION_PERIOD` | `7d` | `wf_signals` (the holds + the durable timers) |
-| `TASKQ_WORKFLOW_NODE_PROGRESS_RETENTION_PERIOD` | `7d` | `wf_node_progress` (the state channel) |
-
-The convention is the estate's own
-(`TASKQ_WORKFLOW_OUTBOX_RETENTION_PERIOD` is the shipped sibling):
-non-negative durations, and **`0` means OFF** — no surprise deletes on
-upgrade. The leader's sweep loop reads the settings every pass; the
-demo's act 6 fires the same arms directly so the effect is observable
-in one command.
-
-## The smoke test
+## Tests
 
 ```bash
-uv run --no-sync pytest -m examples -k flows_demo -v
+uv run --no-sync pytest tests/test_wf_flows_demo.py --fail-on-skip -q
 ```
-
-(The `examples` + `integration` markers are the demo tests' convention;
-this demo's cases need testcontainers PG and no Redis.)
-
-## Notes
-
-- The capacity terms are declared on the HANDLE face
-  (`@flows_app.actor(max_concurrent=1, reservations=[…],
-  result_ttl=…)`) and flow from the handle into the
-  node at wiring time — the wiring repeats nothing (an explicit
-  `step(max_concurrent=…)` param would OVERRIDE the handle's term,
-  never the reverse). The reservation's schema binding lands at
-  `configure(schema)` (the demo's launch seam): the declaration at
-  import cannot know the deployment's schema, and the bootstrap's
-  ensure-slots filter reads the instance's own schema against the
-  worker's settings.
-- The demo drives the runs IN-PROCESS (the dev door) — the rows are
-  the same rows a worker process would drive; the capacity ENFORCEMENT
-  (the claim SQL's per-actor arithmetic over `actor_config`) is the
-  fleet door's, exercised by a real `taskq worker` against the same
-  rows.
