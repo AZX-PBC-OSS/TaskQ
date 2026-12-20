@@ -10,7 +10,6 @@ sweep. The old missed-fire warning is gone.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from datetime import UTC, datetime
 from typing import Any, cast
 
@@ -180,8 +179,7 @@ async def test_short_leadership_flap_across_fire_catches_up_immediately(
             )
         finally:
             shutdown.set()
-            with contextlib.suppress(asyncio.CancelledError):
-                await asyncio.wait_for(task, timeout=2.0)
+            await asyncio.wait_for(task, timeout=2.0)
 
     assert fake_deps.dispatcher_pool.conn.lock_attempts > 0, (
         "the catch-up turn must attempt the sweep instead of only logging the miss"

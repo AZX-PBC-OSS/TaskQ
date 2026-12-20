@@ -8758,8 +8758,7 @@ def _retention_loop_for(
 
 async def _stop_retention_tasks(shutdown: asyncio.Event, *tasks: asyncio.Task[None]) -> None:
     shutdown.set()
-    with contextlib.suppress(asyncio.CancelledError):
-        await asyncio.wait_for(asyncio.gather(*tasks), timeout=2.0)
+    await asyncio.wait_for(asyncio.gather(*tasks), timeout=2.0)
 
 
 async def _let_waiters_register() -> None:
