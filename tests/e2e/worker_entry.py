@@ -90,6 +90,24 @@ def _e2e_cron_registry() -> list[CronScheduleSpec] | None:
     ]
 
 
+def _load_flows_app() -> object | None:
+    """Import the workflow E2E app only for the dedicated flows container.
+
+    Importing the module constructs its WorkflowApp, which registers it for
+    the worker boot projection and marks this worker workflow-capable. Gated
+    on TASKQ_E2E_FLOWS so default e2e workers stay vanilla and never load
+    taskq.workflows through this entrypoint.
+    """
+    if os.environ.get("TASKQ_E2E_FLOWS") != "1":
+        return None
+    from e2e import flows_app
+
+    return flows_app
+
+
+FLOWS_APP_MODULE = _load_flows_app()
+
+
 if __name__ == "__main__":
     settings = WorkerSettings.load()
     until_idle = os.environ.get("TASKQ_UNTIL_IDLE") == "true"
