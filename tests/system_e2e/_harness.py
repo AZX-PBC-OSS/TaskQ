@@ -352,8 +352,12 @@ async def spawn_joined_worker(
             # the join (a cancelled caller, a readiness crash, a ledger
             # error) it is reaped before the caller sees the failure.
             reap(worker)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(worker.sock_path)
             raise
         reap(worker)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(worker.sock_path)
     raise AssertionError(f"the replica never joined the fleet in 3 spawns: {last_error}")
 
 
@@ -366,7 +370,7 @@ async def spawn_joined_worker_from_pool(
     entry: str = _WORKER_ENTRY,
     log_sink: str | None = None,
 ) -> WorkerProc:
-    """Acquire a dedicated pooled connection, join one worker, and reap on release failure.
+    """Acquire a pooled connection, join one worker, and clean up on release failure.
 
     Each join reads the workers table on its own pooled connection so it never
     shares a connection with concurrent scenario queries or open control
@@ -390,6 +394,8 @@ async def spawn_joined_worker_from_pool(
     except BaseException:
         if worker is not None:
             reap(worker)
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(worker.sock_path)
         raise
 
 
