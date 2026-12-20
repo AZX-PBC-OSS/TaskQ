@@ -81,6 +81,7 @@ from taskq.backend._protocol import EnqueueArgs  # pyright: ignore[reportPrivate
 from taskq.backend._sql_templates import render  # pyright: ignore[reportPrivateUsage]
 from taskq.backend.clock import SystemClock  # pyright: ignore[reportPrivateUsage]
 from taskq.backend.postgres import PostgresBackend  # pyright: ignore[reportPrivateUsage]
+from taskq.backend.statemachine import TERMINAL_STATUSES  # pyright: ignore[reportPrivateUsage]
 from taskq.migrate import apply_pending  # pyright: ignore[reportPrivateUsage]
 from taskq.settings import WorkerSettings  # pyright: ignore[reportPrivateUsage]
 from taskq.worker import worker_main_async  # pyright: ignore[reportPrivateUsage]
@@ -179,9 +180,9 @@ class _DepsShim:
         self.dispatcher_pool = pool
 
 
-def make_backend(pg_dsn: str, pool: asyncpg.Pool) -> PostgresBackend:
+def make_backend(pg_dsn: str, pool: asyncpg.Pool, *, schema: str = SCHEMA) -> PostgresBackend:
     settings = WorkerSettings.load_from_dict(
-        {"TASKQ_PG_DSN": pg_dsn, "TASKQ_SCHEMA_NAME": SCHEMA}, validate=False
+        {"TASKQ_PG_DSN": pg_dsn, "TASKQ_SCHEMA_NAME": schema}, validate=False
     )
     return PostgresBackend(
         _DepsShim(settings, pool),  # type: ignore[arg-type]  # Why: the same duck-typed deps shape the differential harness uses.
@@ -191,11 +192,11 @@ def make_backend(pg_dsn: str, pool: asyncpg.Pool) -> PostgresBackend:
     )
 
 
-async def ensure_worker_row(pool: asyncpg.Pool, worker_id: Any) -> None:
+async def ensure_worker_row(pool: asyncpg.Pool, worker_id: Any, *, schema: str = SCHEMA) -> None:
     """Register the synthetic bench worker (the workers-table row the
     dispatch/terminal paths assume exists for the driving worker id)."""
     await pool.execute(
-        f'INSERT INTO "{SCHEMA}".workers (id, hostname, pid, queues) '  # noqa: S608  # Why: schema is a benchmark-controlled constant.
+        f'INSERT INTO "{schema}".workers (id, hostname, pid, queues) '  # noqa: S608  # Why: schema is a benchmark-controlled identifier.
         "VALUES ($1, 'backlog-bench', $2, $3) ON CONFLICT (id) DO NOTHING",
         worker_id,
         0,
@@ -206,24 +207,30 @@ async def ensure_worker_row(pool: asyncpg.Pool, worker_id: Any) -> None:
 # ── Stage 1: claim latency vs depth ─────────────────────────────────────
 
 
-async def claim_ladder(pg_dsn: str, checkpoints: list[int]) -> list[dict[str, Any]]:
+async def claim_ladder(
+    pg_dsn: str,
+    checkpoints: list[int],
+    *,
+    schema: str = SCHEMA,
+    claim_rounds: int = CLAIM_ROUNDS,
+) -> list[dict[str, Any]]:
     pool = await asyncpg.create_pool(pg_dsn, min_size=2, max_size=4)
-    backend = make_backend(pg_dsn, pool)
+    backend = make_backend(pg_dsn, pool, schema=schema)
     worker_id = uuid4()
-    await ensure_worker_row(pool, worker_id)
+    await ensure_worker_row(pool, worker_id, schema=schema)
     queues = [DEPTH_QUEUE]
     results: list[dict[str, Any]] = []
     try:
         seeded = 0
         for depth in checkpoints:
-            t_seed = await seed_jobs(pool, SCHEMA, depth - seeded, seeded)
+            t_seed = await seed_jobs(pool, schema, depth - seeded, seeded)
             seeded = depth
-            await pool.execute(f'ANALYZE "{SCHEMA}".jobs')
+            await pool.execute(f'ANALYZE "{schema}".jobs')
 
             checkpoint: dict[str, Any] = {"depth": depth, "seed_s": round(t_seed, 3), "claim": {}}
             for width in CLAIM_WIDTHS:
                 samples: list[float] = []
-                for round_no in range(CLAIM_ROUNDS):
+                for round_no in range(claim_rounds):
                     t0 = time.perf_counter()
                     rows = await backend.dispatch_batch(worker_id, queues, width, LOCK_LEASE)
                     dt = (time.perf_counter() - t0) * 1000
@@ -241,8 +248,8 @@ async def claim_ladder(pg_dsn: str, checkpoints: list[int]) -> list[dict[str, An
                     # claim returned 0 rows at round 16). The claim above
                     # is the measured quantity; the per-job terminal
                     # write is stage 3's business, not this stage's.
-                    await pool.execute(  # Why: schema is a benchmark-controlled constant.
-                        f"UPDATE \"{SCHEMA}\".jobs SET status = 'pending',"  # noqa: S608
+                    await pool.execute(  # Why: schema is a benchmark-controlled identifier.
+                        f"UPDATE \"{schema}\".jobs SET status = 'pending',"  # noqa: S608
                         " started_at = NULL, finished_at = NULL, attempt = 0,"
                         " locked_by_worker = NULL, lock_expires_at = NULL"
                         " WHERE id = ANY($1)",
@@ -257,7 +264,7 @@ async def claim_ladder(pg_dsn: str, checkpoints: list[int]) -> list[dict[str, An
                     flush=True,
                 )
             checkpoint["note"] = (
-                f"depth is the checkpoint's initial pending count; the {CLAIM_ROUNDS} "
+                f"depth is the checkpoint's initial pending count; the {claim_rounds} "
                 f"rounds per width claim at exactly this depth; each round "
                 "resets its claimed rows to pending before the next"
             )
@@ -313,13 +320,14 @@ class _WakeProbe:
     uncontended while the backlog's plan pressure is fully present.
     """
 
-    def __init__(self, pg_dsn: str, *, notify: bool) -> None:
+    def __init__(self, pg_dsn: str, *, notify: bool, schema: str = SCHEMA) -> None:
         self.arm = "notify" if notify else "poll"
+        self.schema = schema
         self.actor_name = f"wake_probe_{self.arm}"
         self.queue = f"wake_q_{self.arm}"
         data: dict[str, str] = {
             "TASKQ_PG_DSN": pg_dsn,
-            "TASKQ_SCHEMA_NAME": SCHEMA,
+            "TASKQ_SCHEMA_NAME": schema,
             # The worker's dispatch claims only its own queue set; without
             # this the worker registers queues=['default'] and never
             # claims the wake probes (measured: the soak's worker sat
@@ -327,12 +335,25 @@ class _WakeProbe:
             "TASKQ_QUEUES": self.queue,
             "TASKQ_MAX_CONCURRENCY": "4",
             "TASKQ_HEALTH_ENABLED": "false",
+            "TASKQ_LOG_LEVEL": "error",
         }
         if not notify:
             data["TASKQ_NOTIFY_ENABLED"] = "false"
         self.settings = WorkerSettings.load_from_dict(data)
         self.task: asyncio.Task[int] | None = None
         self.pool: asyncpg.Pool | None = None
+
+    def _check_worker_alive(self) -> None:
+        """Raise immediately if the background worker task has already exited."""
+        if self.task is None or not self.task.done():
+            return
+        if self.task.cancelled():
+            raise RuntimeError(f"wake worker ({self.arm}) was cancelled before finishing")
+        exc = self.task.exception()
+        if exc is not None:
+            raise RuntimeError(f"wake worker ({self.arm}) exited with error: {exc}") from exc
+        rc = self.task.result()
+        raise RuntimeError(f"wake worker ({self.arm}) exited unexpectedly with code {rc}")
 
     async def start(self) -> None:
         actor = wake_probe_notify if self.arm == "notify" else wake_probe_poll
@@ -343,20 +364,24 @@ class _WakeProbe:
         )
         deadline = time.monotonic() + 60
         while time.monotonic() < deadline:
+            self._check_worker_alive()
             # Match by the arm's queue: the synthetic bench worker's row
             # (seeded by ensure_worker_row) would make a bare count useless.
             n = await self.pool.fetchval(
-                f'SELECT count(*) FROM "{SCHEMA}"."workers" WHERE $1 = ANY(queues)',  # noqa: S608  # Why: the schema name is this file's own constant.
+                f'SELECT count(*) FROM "{self.schema}"."workers" WHERE $1 = ANY(queues)',  # noqa: S608  # Why: schema is a benchmark-controlled identifier.
                 self.queue,
             )
             if n:
                 await asyncio.sleep(0.5)
+                self._check_worker_alive()
                 return
             await asyncio.sleep(0.1)
-        raise TimeoutError("wake worker never registered")
+        self._check_worker_alive()
+        raise TimeoutError(f"wake worker ({self.arm}) never registered")
 
     async def sample(self, pool: asyncpg.Pool, templates: Any) -> tuple[float, Any]:
-        """One enqueue → body-entry sample; returns (ms, job_id)."""
+        """One enqueue -> body-entry sample; returns (ms, job_id)."""
+        self._check_worker_alive()
         job_id = new_job_id()
         args = EnqueueArgs(
             id=job_id,
@@ -369,19 +394,28 @@ class _WakeProbe:
         )
         t0 = time.perf_counter()
         _STARTS.pop(job_id, None)
-        wrote = await _enqueue_batch_fast(pool, templates, SCHEMA, [args])
+        wrote = await _enqueue_batch_fast(pool, templates, self.schema, [args])
         assert wrote == 1
+        status: str | None = None
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             status = await pool.fetchval(
-                f'SELECT status::text FROM "{SCHEMA}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is a benchmark-controlled constant.
+                f'SELECT status::text FROM "{self.schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is a benchmark-controlled identifier.
                 job_id,
             )
             if status == "succeeded":
                 break
+            if status in TERMINAL_STATUSES:
+                raise RuntimeError(
+                    f"probe job {job_id} ({self.arm}) reached terminal status {status!r}"
+                )
+            self._check_worker_alive()
             await asyncio.sleep(0.002)
         else:
-            raise TimeoutError("probe job never succeeded")
+            self._check_worker_alive()
+            raise TimeoutError(
+                f"probe job {job_id} ({self.arm}) never succeeded (last status={status!r})"
+            )
         start = _STARTS.pop(job_id, 0.0)
         assert start > 0, "actor body never stamped its start"
         return (start - t0) * 1000, job_id
@@ -395,9 +429,15 @@ class _WakeProbe:
             await self.pool.close()
 
 
-async def wake_arms(pg_dsn: str, checkpoints: list[int]) -> list[dict[str, Any]]:
+async def wake_arms(
+    pg_dsn: str,
+    checkpoints: list[int],
+    *,
+    schema: str = SCHEMA,
+    wake_samples: int = WAKE_SAMPLES,
+) -> list[dict[str, Any]]:
     """Poll-vs-NOTIFY at each wake checkpoint (the depth backlog in place)."""
-    templates = render(SCHEMA)
+    templates = render(schema)
     seed_pool = await asyncpg.create_pool(pg_dsn, min_size=2, max_size=4)
     results: list[dict[str, Any]] = []
     try:
@@ -405,22 +445,23 @@ async def wake_arms(pg_dsn: str, checkpoints: list[int]) -> list[dict[str, Any]]
             # The claim stage leaves its deepest backlog in place; restart this
             # stage so each recorded depth is the actual pending population.
             await seed_pool.execute(  # Why: schema is a benchmark-controlled identifier.
-                f'DELETE FROM "{SCHEMA}".jobs WHERE queue = $1',  # noqa: S608
+                f'DELETE FROM "{schema}".jobs WHERE queue = $1',  # noqa: S608
                 DEPTH_QUEUE,
             )
         seeded = 0
         for depth in checkpoints:
             t_seed = 0.0
             if seeded < depth:
-                t_seed = await seed_jobs(seed_pool, SCHEMA, depth - seeded, seeded)
+                t_seed = await seed_jobs(seed_pool, schema, depth - seeded, seeded)
                 seeded = depth
-                await seed_pool.execute(f'ANALYZE "{SCHEMA}".jobs')
+                await seed_pool.execute(f'ANALYZE "{schema}".jobs')
 
             # Both arms booted together, samples interleaved arm by arm so
             # machine drift cancels, the A/B harness's own doctrine.
             arms: dict[str, list[float]] = {"notify": [], "poll": []}
             workers = {
-                arm: _WakeProbe(pg_dsn, notify=(arm == "notify")) for arm in ("notify", "poll")
+                arm: _WakeProbe(pg_dsn, notify=(arm == "notify"), schema=schema)
+                for arm in ("notify", "poll")
             }
             probe_ids: dict[str, list[Any]] = {"notify": [], "poll": []}
             probe_pool: asyncpg.Pool | None = None
@@ -428,7 +469,7 @@ async def wake_arms(pg_dsn: str, checkpoints: list[int]) -> list[dict[str, Any]]
                 for arm in ("notify", "poll"):
                     await workers[arm].start()
                 probe_pool = await asyncpg.create_pool(pg_dsn, min_size=1, max_size=2)
-                for _ in range(WAKE_SAMPLES):
+                for _ in range(wake_samples):
                     for arm in ("notify", "poll"):
                         dt, job_id = await workers[arm].sample(probe_pool, templates)
                         probe_ids[arm].append(job_id)
@@ -448,9 +489,9 @@ async def wake_arms(pg_dsn: str, checkpoints: list[int]) -> list[dict[str, Any]]
             conn = await asyncpg.connect(pg_dsn)
             try:
                 this_checkpoint = [j for ids in probe_ids.values() for j in ids]
-                assert len(this_checkpoint) == 2 * WAKE_SAMPLES
+                assert len(this_checkpoint) == 2 * wake_samples
                 ran = await conn.fetchval(
-                    f'SELECT count(*) FROM "{SCHEMA}".jobs '  # noqa: S608  # Why: schema is a benchmark-controlled constant.
+                    f'SELECT count(*) FROM "{schema}".jobs '  # noqa: S608  # Why: schema is a benchmark-controlled identifier.
                     "WHERE id = ANY($1) AND status = 'succeeded'",
                     this_checkpoint,
                 )
@@ -461,7 +502,7 @@ async def wake_arms(pg_dsn: str, checkpoints: list[int]) -> list[dict[str, Any]]
             row = {
                 "depth": depth,
                 "seed_s_for_depth": round(t_seed, 3),
-                "samples": WAKE_SAMPLES,
+                "samples": wake_samples,
                 "notify": ms_distribution(arms["notify"]),
                 "poll": ms_distribution(arms["poll"]),
                 "poll_minus_notify_p50_ms": ms_distribution(arms["poll"])["p50_ms"]
@@ -482,7 +523,12 @@ async def wake_arms(pg_dsn: str, checkpoints: list[int]) -> list[dict[str, Any]]
 # ── Stage 3: dequeue throughput ceiling with N workers ──────────────────
 
 
-async def throughput_ladder(pg_dsn: str, backlog: int) -> list[dict[str, Any]]:
+async def throughput_ladder(
+    pg_dsn: str,
+    backlog: int,
+    *,
+    schema: str = SCHEMA,
+) -> list[dict[str, Any]]:
     pool = await asyncpg.create_pool(pg_dsn, min_size=2, max_size=8)
     results: list[dict[str, Any]] = []
     try:
@@ -490,17 +536,17 @@ async def throughput_ladder(pg_dsn: str, backlog: int) -> list[dict[str, Any]]:
             # Clean slate per rung: drop the queue's prior rows (terminal
             # and pending) so no rung inherits another's backlog, then
             # seed fresh.
-            await pool.execute(  # Why: schema is a benchmark-controlled constant.
-                f'DELETE FROM "{SCHEMA}".jobs WHERE queue = $1',  # noqa: S608
+            await pool.execute(  # Why: schema is a benchmark-controlled identifier.
+                f'DELETE FROM "{schema}".jobs WHERE queue = $1',  # noqa: S608
                 DEPTH_QUEUE,
             )
-            t_seed = await seed_jobs(pool, SCHEMA, backlog, 10_000_000)
-            await pool.execute(f'ANALYZE "{SCHEMA}".jobs')
+            t_seed = await seed_jobs(pool, schema, backlog, 10_000_000)
+            await pool.execute(f'ANALYZE "{schema}".jobs')
 
             async def drain_one() -> int:
-                backend = make_backend(pg_dsn, pool)
+                backend = make_backend(pg_dsn, pool, schema=schema)
                 worker_id = uuid4()
-                await ensure_worker_row(pool, worker_id)
+                await ensure_worker_row(pool, worker_id, schema=schema)
                 drained = 0
                 while True:
                     rows = await backend.dispatch_batch(worker_id, [DEPTH_QUEUE], 50, LOCK_LEASE)
@@ -553,8 +599,6 @@ async def run_campaign(
     throughput_seed: int,
     provisioned: ProvisionedPostgres | None,
 ) -> None:
-    global SCHEMA
-    SCHEMA = schema
     t_start = time.perf_counter()
     if provisioned is not None:
         await wait_ready(dsn, label="postgres")
@@ -596,13 +640,13 @@ async def run_campaign(
             await conn.close()
 
         print("[2/5] claim latency vs depth", flush=True)
-        claim = await claim_ladder(dsn, depths)
+        claim = await claim_ladder(dsn, depths, schema=schema, claim_rounds=claim_rounds)
 
         print("[3/5] wake arms (notify vs poll) at depth", flush=True)
-        wake = await wake_arms(dsn, wake_checkpoints)
+        wake = await wake_arms(dsn, wake_checkpoints, schema=schema, wake_samples=wake_samples)
 
         print("[4/5] dequeue throughput ladder", flush=True)
-        throughput = await throughput_ladder(dsn, throughput_seed)
+        throughput = await throughput_ladder(dsn, throughput_seed, schema=schema)
 
         print("[5/5] results", flush=True)
         env = await environment_metadata(
@@ -659,7 +703,6 @@ async def run_campaign(
 
 
 def main() -> None:
-    global CLAIM_ROUNDS, WAKE_SAMPLES, THROUGHPUT_SEED
     ap = argparse.ArgumentParser(description="Backlog-depth campaign benchmark")
     ap.add_argument(
         "--dsn", default=None, help="reuse this PostgreSQL DSN instead of starting a container"
@@ -700,9 +743,6 @@ def main() -> None:
         )
         wake_checkpoints = [d for d in WAKE_CHECKPOINTS if d in depths]
 
-    CLAIM_ROUNDS = claim_rounds
-    WAKE_SAMPLES = wake_samples
-    THROUGHPUT_SEED = throughput_seed
     schema = unique_schema("tq_backlog")
 
     provisioned = None

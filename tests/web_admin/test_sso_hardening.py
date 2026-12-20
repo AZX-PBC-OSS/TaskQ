@@ -15,8 +15,6 @@ from taskq.web.admin.auth._session import (  # pyright: ignore[reportPrivateUsag
     SessionManager,
 )
 
-pytestmark = [pytest.mark.saml]
-
 _CLAIMS = IdentityClaims(subject="u1", email=None, groups=frozenset(), raw={})
 
 
@@ -27,6 +25,7 @@ def _cookie_line(response: Response, name: str) -> str:
     raise AssertionError(f"no Set-Cookie for {name!r}")
 
 
+@pytest.mark.fastapi
 def test_session_cookie_defaults_to_root_path() -> None:
     manager = SessionManager(secret="s" * 32)
     response = Response()
@@ -34,6 +33,7 @@ def test_session_cookie_defaults_to_root_path() -> None:
     assert "Path=/" in _cookie_line(response, "taskq_session")
 
 
+@pytest.mark.fastapi
 def test_session_cookie_is_scoped_to_the_mount_path() -> None:
     """A cookie sent to every path on the host app is handed to unrelated
     routes that have no business seeing an admin session."""
@@ -43,6 +43,7 @@ def test_session_cookie_is_scoped_to_the_mount_path() -> None:
     assert "Path=/admin" in _cookie_line(response, "taskq_session")
 
 
+@pytest.mark.fastapi
 def test_session_cookie_is_cleared_on_the_same_path() -> None:
     """A delete_cookie on a different path does not clear the cookie at all,
     so logout would leave a live session behind."""
@@ -66,6 +67,7 @@ def _oidc_config(**overrides: Any) -> Any:
     return OIDCAuthConfig(**kwargs)
 
 
+@pytest.mark.oidc
 def test_oidc_warns_when_any_authenticated_tenant_user_gets_admin(
     structlog_capture: list[structlog.types.EventDict],
 ) -> None:
@@ -81,6 +83,7 @@ def test_oidc_warns_when_any_authenticated_tenant_user_gets_admin(
     assert events[0]["log_level"] == "warning"
 
 
+@pytest.mark.oidc
 def test_oidc_does_not_warn_when_an_allowlist_is_configured(
     structlog_capture: list[structlog.types.EventDict],
 ) -> None:
@@ -111,6 +114,7 @@ def _saml_config(**overrides: Any) -> Any:
     return SAMLAuthConfig(**kwargs)
 
 
+@pytest.mark.saml
 def test_saml_warns_when_any_authenticated_tenant_user_gets_admin(
     structlog_capture: list[structlog.types.EventDict],
 ) -> None:
@@ -123,6 +127,7 @@ def test_saml_warns_when_any_authenticated_tenant_user_gets_admin(
     assert events, [e.get("event") for e in structlog_capture]
 
 
+@pytest.mark.oidc
 def test_sso_session_cookie_is_scoped_to_the_admin_mount(
     structlog_capture: list[structlog.types.EventDict],
 ) -> None:
@@ -231,6 +236,7 @@ def _logout_pins_for(
     assert f"path={base_path}" in line, cleared[0]
 
 
+@pytest.mark.oidc
 def test_oidc_logout_is_post_with_a_session_bound_csrf_token() -> None:
     pytest.importorskip("authlib")
     from fastapi import FastAPI
@@ -243,6 +249,7 @@ def test_oidc_logout_is_post_with_a_session_bound_csrf_token() -> None:
     _logout_pins_for(app)
 
 
+@pytest.mark.saml
 def test_saml_logout_is_post_with_a_session_bound_csrf_token() -> None:
     pytest.importorskip("onelogin.saml2")
     from fastapi import FastAPI

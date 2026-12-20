@@ -418,8 +418,8 @@ jobs:
     # stays on a standard runner: GitHub bills per second but rounds up to
     # the minute, and a larger runner would cost more and buy nothing at
     # this duration. The importorskip guards inside these files stay as the
-    # safety net for local runs without selection; under selection they are
-    # dead code by construction.
+    # safety net for local runs without selection; under selection they must
+    # never fire, and --fail-on-skip enforces that.
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -428,7 +428,9 @@ jobs:
           - { extra: aad, sync: "--extra aad" }
           - { extra: saml, sync: "--extra saml --extra fastapi" }
           - { extra: oidc, sync: "--extra oidc --extra fastapi" }
-          - { extra: otel, sync: "--extra otel --extra fastapi" }
+          # The otel leg installs no prometheus exporter, so tests requiring
+          # both otel and prometheus run in the prometheus leg only.
+          - { extra: otel, select: "otel and not prometheus", sync: "--extra otel --extra fastapi" }
           # The prometheus leg needs fastapi too: the metrics-router suites
           # (test_prometheus_metrics, test_prometheus_endpoint_e2e) drive
           # create_metrics_router through FastAPI's TestClient. The extra's
@@ -439,7 +441,9 @@ jobs:
           - { extra: vault, sync: "--extra vault" }
           - { extra: aws, sync: "--extra aws" }
           - { extra: redis, sync: "--extra redis --extra fastapi" }
-          - { extra: fastapi, sync: "--extra fastapi" }
+          # The fastapi leg installs no redis, saml, or oidc extras, so tests
+          # tagged for those extras run in their own legs (which install fastapi).
+          - { extra: fastapi, select: "fastapi and not redis and not saml and not oidc", sync: "--extra fastapi" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-uv-env
@@ -452,9 +456,22 @@ jobs:
       - name: Install the pinned Node dependencies
         run: npm ci
       - name: Run the extra's own tests
-        # The fastapi leg installs no redis, so the tests tagged for both
-        # extras run in the redis leg (which installs fastapi) only.
-        run: uv run --no-sync pytest -n 2 -m "(${{ matrix.extra == 'fastapi' && 'fastapi and not redis' || matrix.extra }}) and not load_sensitive and not timescale"
+        # Scope pytest to modules whose items match this leg's marker
+        # expression before applying --fail-on-skip. Passing no paths would
+        # import every test file during collection and fail on unrelated
+        # extras' module-level importorskip guards before -m runs.
+        env:
+          MARKER_EXPR: "(${{ matrix.select || matrix.extra }}) and not load_sensitive and not timescale"
+        run: |
+          set -euo pipefail
+          files="$(uv run --no-sync python scripts/ci_marked_modules.py -m "$MARKER_EXPR")"
+          if [ -z "$files" ]; then
+            echo "::error::ci_marked_modules.py returned no modules for $MARKER_EXPR"
+            exit 1
+          fi
+          mapfile -t files <<< "$files"
+          echo "selected ${#files[@]} modules for $MARKER_EXPR"
+          uv run --no-sync pytest "${files[@]}" -n 2 -m "$MARKER_EXPR" --fail-on-skip
 
   test-cross:
     # Common extra PAIRS in one process: both families' tests run together
@@ -470,7 +487,7 @@ jobs:
           - { pair: "redis and saml", select: "redis or saml", sync: "--extra redis --extra saml --extra fastapi" }
           - { pair: "saml and oidc", select: "saml or oidc", sync: "--extra saml --extra oidc --extra fastapi" }
           - { pair: "aad and redis", select: "aad or redis", sync: "--extra aad --extra redis --extra fastapi" }
-          - { pair: "otel and fastapi", select: "otel or (fastapi and not redis)", sync: "--extra otel --extra fastapi" }
+          - { pair: "otel and fastapi", select: "(otel and not prometheus) or (fastapi and not redis and not saml and not oidc)", sync: "--extra otel --extra fastapi" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-uv-env
@@ -483,7 +500,22 @@ jobs:
       - name: Install the pinned Node dependencies
         run: npm ci
       - name: Run both families together
-        run: uv run --no-sync pytest -n 2 -m "(${{ matrix.select }}) and not load_sensitive and not timescale"
+        # Same module-scoping rule as test-extras: pass only modules whose
+        # items can match this pair's marker expression so --fail-on-skip
+        # catches skips in selected modules without failing on unrelated
+        # extras during full-tree collection.
+        env:
+          MARKER_EXPR: "(${{ matrix.select }}) and not load_sensitive and not timescale"
+        run: |
+          set -euo pipefail
+          files="$(uv run --no-sync python scripts/ci_marked_modules.py -m "$MARKER_EXPR")"
+          if [ -z "$files" ]; then
+            echo "::error::ci_marked_modules.py returned no modules for $MARKER_EXPR"
+            exit 1
+          fi
+          mapfile -t files <<< "$files"
+          echo "selected ${#files[@]} modules for $MARKER_EXPR"
+          uv run --no-sync pytest "${files[@]}" -n 2 -m "$MARKER_EXPR" --fail-on-skip
 
   test-timescale:
     # The optional-TimescaleDB lane (TASKQ_TIMESCALEDB_HYPERTABLES): the
@@ -1060,17 +1092,16 @@ jobs:
     # evidence's row-truth.
     #
     # THE CHOICE, stated: this is its own lane on EVERY pull_request event
-    # (the maintainers' own shape — the e2e and system-e2e tiers are also
+    # (the maintainers' own shape: the e2e and system-e2e tiers are also
     # dedicated PR lanes precisely because their scenarios are
-    # wall-clock-bound), not a scheduled job: the lane costs ~8 minutes
-    # (cheaper than the e2e lane above), it builds no images and boots no
-    # testcontainers (plain prebuilt service containers), and a
-    # scheduled-only lane would
-    # let the examples rot on main silently between runs — the scenarios'
-    # only failure mode is a src change that broke them, and that change
-    # arrives on a PR. No `paths:` filter (the deploy-check deadlock
-    # lesson: a check that must catch a src change cannot scope itself to
-    # the src paths — every lane here obeys that).
+    # wall-clock-bound), not a scheduled job. The lane costs ~8 minutes
+    # (cheaper than the e2e lane above), builds no images, and boots no
+    # testcontainers (plain prebuilt service containers), and a scheduled-only
+    # lane would let the examples rot on main silently between runs. The
+    # scenarios' only failure mode is a src change that broke them, and that
+    # change arrives on a PR. No `paths:` filter (the deploy-check deadlock
+    # lesson: a check that must catch a src change cannot scope itself to the
+    # src paths, and every lane here obeys that).
     #
     # The scenarios opt in via TASKQ_SCENARIO_GROUNDS=1 (a developer
     # without a local Postgres does not fail collection).

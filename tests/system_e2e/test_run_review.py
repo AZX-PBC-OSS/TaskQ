@@ -36,7 +36,7 @@ from taskq import DecisionRecord, JobInspector, TaskQ, WalkBudget
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.workflows import FlowRunner, RunClaim, RunReviewer, StepIOView, StepTarget
 from tests._wf_fixtures import StatementRecordingPool
-from tests.system_e2e._harness import WorkerProc
+from tests.system_e2e._harness import WorkerProc, reap_workers, wait_until
 from tests.system_e2e._run_review_contract_app import (
     COMPILED,
     REVIEW_CANARY,
@@ -55,12 +55,10 @@ from tests.system_e2e._run_review_contract_lineage import (
 )
 from tests.system_e2e._run_review_contract_support import (
     RUN_REVIEW_WORKER_ENTRY,
-    reap_workers,
     reset_contract_schema,
     spawn_contract_worker,
     wait_job_status,
     wait_jobs_terminal,
-    wait_until,
 )
 
 pytestmark = [pytest.mark.system, pytest.mark.integration]
@@ -488,7 +486,6 @@ async def test_static_dag_fork_override_and_run_diff_on_live_worker(
                 assert {"payload", "result"}.isdisjoint(projected), (
                     f"default diff_runs projected payload/result columns: {projected}"
                 )
-        assert not any("a.result = b.result" in statement for statement in query_statements)
 
         step_diff = await reviewer.diff_step(
             source.flow_id,

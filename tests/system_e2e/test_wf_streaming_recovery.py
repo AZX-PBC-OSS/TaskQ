@@ -38,7 +38,7 @@ import pytest
 import pytest_asyncio
 
 from taskq.testing.fixtures import ModulePgSchema
-from tests.system_e2e._harness import WorkerProc
+from tests.system_e2e._harness import WorkerProc, reap_workers, wait_until
 from tests.system_e2e._wf_recovery_app import (
     BARRIER_KILL_RECORDS,
     COMPILED,
@@ -59,13 +59,11 @@ from tests.system_e2e._wf_recovery_support import (
     flow_root_row,
     json_object,
     kill_worker,
-    reap_workers,
     release_gate,
     reset_scenario_schema,
     spawn_recovery_worker,
     wait_events,
     wait_root_status,
-    wait_until,
 )
 from tests.system_e2e._wf_recovery_support import open_conn as _open_conn
 from tests.system_e2e._wf_recovery_support import wait_leader as _wait_leader
@@ -135,7 +133,7 @@ async def test_caller_owned_transaction_commits_and_rolls_back_atomically(
                 log_sink=tmp_path / "stream-stage.log",
             )
             workers.append(worker)
-        await _wait_leader(conn, schema)
+        await _wait_leader(conn, schema, workers=workers)
 
         committed = await _create_flow(
             module_pg_pool,
@@ -176,8 +174,10 @@ async def test_caller_owned_transaction_commits_and_rolls_back_atomically(
         assert not await events(conn, schema, flow_id=rolled_back.flow_id, event="stage_record")
         assert (await flow_root_row(conn, schema, rolled_back.flow_id))["status"] == "failed"
     finally:
-        reap_workers(workers)
-        await conn.close()
+        try:
+            reap_workers(workers)
+        finally:
+            await conn.close()
 
 
 @pytest.mark.timeout(300)
@@ -203,13 +203,14 @@ async def test_backpressure_parks_without_retry_spend_and_resumes_from_cursor(
                 log_sink=tmp_path / "stream-parking.log",
             )
             workers.append(worker)
-        await _wait_leader(conn, schema)
+        await _wait_leader(conn, schema, workers=workers)
 
         run = await _create_flow(module_pg_pool, schema, COMPILED[STREAM_PARKING_WORKFLOW])
         parked = await wait_until(
             "the saturated chain source parked on max_in_flight",
             lambda: _parked_source(conn, schema, run.flow_id),
             cap_secs=60.0,
+            workers=workers,
         )
         source = parked
         await wait_events(
@@ -257,6 +258,7 @@ async def test_backpressure_parks_without_retry_spend_and_resumes_from_cursor(
         final_source = await wait_until(
             "the resumed source succeeded while its page-one child held the run live",
             lambda: _succeeded_source(conn, schema, run.flow_id),
+            workers=workers,
         )
         await wait_events(
             conn,
@@ -307,8 +309,10 @@ async def test_backpressure_parks_without_retry_spend_and_resumes_from_cursor(
             int(row["map_index"]) for row in observed if row["event"] == "parking_child_done"
         ) == [0, 1, 2, 3]
     finally:
-        reap_workers(workers)
-        await conn.close()
+        try:
+            reap_workers(workers)
+        finally:
+            await conn.close()
 
 
 async def _parked_source(
@@ -367,7 +371,7 @@ async def test_chain_barrier_conserves_records_across_worker_sigkill(
                     log_sink=tmp_path / f"barrier-kill-{index}.log",
                 )
                 workers.append(worker)
-        await _wait_leader(conn, schema)
+        await _wait_leader(conn, schema, workers=workers)
 
         run = await _create_flow(module_pg_pool, schema, COMPILED[STREAM_BARRIER_KILL_WORKFLOW])
         gated = await wait_events(
@@ -385,6 +389,7 @@ async def test_chain_barrier_conserves_records_across_worker_sigkill(
         await wait_until(
             "the ungated chain records settled before the worker kill",
             lambda: _ungated_records_settled(conn, schema, run.flow_id),
+            workers=workers,
         )
         victim_pid = int(gated_entry["detail"]["pid"])
         victim = next(
@@ -463,8 +468,10 @@ async def test_chain_barrier_conserves_records_across_worker_sigkill(
         assert barrier["status"] == "succeeded"
         assert await _join_fire_count(conn, schema, barrier["id"]) == 1
     finally:
-        reap_workers(workers)
-        await conn.close()
+        try:
+            reap_workers(workers)
+        finally:
+            await conn.close()
 
 
 @pytest.mark.timeout(300)
@@ -490,7 +497,7 @@ async def test_chain_barrier_fails_closed_on_branch_failure(
                 log_sink=tmp_path / "barrier-failure.log",
             )
             workers.append(worker)
-        await _wait_leader(conn, schema)
+        await _wait_leader(conn, schema, workers=workers)
 
         run = await _create_flow(module_pg_pool, schema, COMPILED[STREAM_BARRIER_FAILURE_WORKFLOW])
         await wait_root_status(conn, schema, run.flow_id, "failed", workers=workers)
@@ -515,5 +522,7 @@ async def test_chain_barrier_fails_closed_on_branch_failure(
         assert not await events(conn, schema, flow_id=run.flow_id, event="barrier_commit")
         assert (await flow_root_row(conn, schema, run.flow_id))["status"] == "failed"
     finally:
-        reap_workers(workers)
-        await conn.close()
+        try:
+            reap_workers(workers)
+        finally:
+            await conn.close()

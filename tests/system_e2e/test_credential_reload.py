@@ -27,6 +27,7 @@ import asyncio
 import contextlib
 import os
 import signal
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote, urlsplit, urlunsplit
@@ -39,7 +40,6 @@ import redis.asyncio as redis_async
 from taskq import TaskQ
 from taskq.ratelimit import TokenBucket
 from taskq.settings import WorkerSettings
-from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
 from tests.system_e2e._credential_isolation_app import (
     RELOAD_FOLLOWER_QUEUE,
@@ -62,7 +62,6 @@ from tests.system_e2e._credential_isolation_support import (
     rotating_roles,
     spawn_scenario_worker,
     wait_for_job_terminal,
-    wait_until,
     worker_scoped_dsn,
 )
 from tests.system_e2e._harness import (
@@ -70,6 +69,7 @@ from tests.system_e2e._harness import (
     WorkerProc,
     graceful_stop,
     reap,
+    wait_until,
 )
 
 pytestmark = [pytest.mark.system, pytest.mark.integration]
@@ -130,9 +130,10 @@ async def _observe_worker(
     actor_ref: Any,
     *,
     queue: str,
+    workers: Sequence[WorkerProc] | None = None,
 ) -> dict[str, Any]:
     handle = await client.enqueue(actor_ref, WorkerObservationPayload(), queue=queue, tags=[_TAG])
-    row = await wait_for_job_terminal(conn, schema, handle.job_id)
+    row = await wait_for_job_terminal(conn, schema, handle.job_id, workers=workers)
     assert row["status"] == "succeeded", f"worker observation job failed: {dict(row)}"
     return parse_job_result(row)
 
@@ -241,6 +242,7 @@ async def test_sighup_rotates_roles_leader_connections_and_redis_client(
                 "the first worker never became maintenance leader",
                 lambda: _is_leader(conn, schema, leader_id),
                 cap_secs=BOOT_READY_BOUND_S,
+                workers=workers,
             )
             follower, follower_id = await spawn_scenario_worker(
                 conn,
@@ -261,6 +263,7 @@ async def test_sighup_rotates_roles_leader_connections_and_redis_client(
                     schema,
                     credential_reload_leader_observation,
                     queue=RELOAD_LEADER_QUEUE,
+                    workers=workers,
                 )
                 follower_before = await _observe_worker(
                     client,
@@ -268,6 +271,7 @@ async def test_sighup_rotates_roles_leader_connections_and_redis_client(
                     schema,
                     credential_reload_follower_observation,
                     queue=RELOAD_FOLLOWER_QUEUE,
+                    workers=workers,
                 )
                 assert leader_before["is_leader"] is True
                 assert leader_before["demotion_count"] == 0
@@ -322,11 +326,12 @@ async def test_sighup_rotates_roles_leader_connections_and_redis_client(
                 async def _two_started() -> bool:
                     return await _started_count() == 2
 
-                await wait_for_condition(
+                await wait_until(
+                    "two gated keyed-rate-limited jobs must be in flight, one per worker",
                     _two_started,
-                    description="two gated keyed-rate-limited jobs must be in flight, one per worker",
-                    timeout=60.0,
-                    poll_interval=0.1,
+                    cap_secs=60.0,
+                    interval_secs=0.1,
+                    workers=workers,
                 )
                 running_workers = await conn.fetch(
                     f'SELECT DISTINCT locked_by_worker::text AS worker_id FROM "{schema}".jobs '
@@ -346,11 +351,13 @@ async def test_sighup_rotates_roles_leader_connections_and_redis_client(
                     "the leader worker never logged credentials-reloaded",
                     lambda: _events_named(leader_log, "credentials-reloaded") or None,
                     cap_secs=60.0,
+                    workers=workers,
                 )
                 follower_reload_events = await wait_until(
                     "the follower worker never logged credentials-reloaded",
                     lambda: _events_named(follower_log, "credentials-reloaded") or None,
                     cap_secs=60.0,
+                    workers=workers,
                 )
                 # Dispatch resolves its Redis client through the DI cache. Wait until
                 # that cache holds the replacement before admitting the queued jobs;
@@ -359,11 +366,13 @@ async def test_sighup_rotates_roles_leader_connections_and_redis_client(
                     "the leader worker never refreshed its dispatch Redis client",
                     lambda: _events_named(leader_log, "di-redis-client-refreshed") or None,
                     cap_secs=60.0,
+                    workers=workers,
                 )
                 await wait_until(
                     "the follower worker never refreshed its dispatch Redis client",
                     lambda: _events_named(follower_log, "di-redis-client-refreshed") or None,
                     cap_secs=60.0,
+                    workers=workers,
                 )
                 _assert_reload_summary(
                     leader_reload_events,
@@ -397,7 +406,7 @@ async def test_sighup_rotates_roles_leader_connections_and_redis_client(
                     "reload",
                 )
                 for handle in [*leader_jobs, *follower_jobs]:
-                    row = await wait_for_job_terminal(conn, schema, handle.job_id)
+                    row = await wait_for_job_terminal(conn, schema, handle.job_id, workers=workers)
                     assert row["status"] == "succeeded", f"in-flight job failed: {dict(row)}"
 
                 async def _rotated_connections() -> bool:
@@ -405,14 +414,15 @@ async def test_sighup_rotates_roles_leader_connections_and_redis_client(
                     second_count = await _connection_count(conn, schema, roles.second_role)
                     return first_count == 0 and second_count == baseline
 
-                await wait_for_condition(
-                    _rotated_connections,
-                    description=(
+                await wait_until(
+                    (
                         "all worker connections must move to the second role at the "
                         f"baseline count of {baseline}"
                     ),
-                    timeout=60.0,
-                    poll_interval=0.1,
+                    _rotated_connections,
+                    cap_secs=60.0,
+                    interval_secs=0.1,
+                    workers=workers,
                 )
                 assert await _scoped_usernames(conn, schema) == {roles.second_role}
 
@@ -425,6 +435,7 @@ async def test_sighup_rotates_roles_leader_connections_and_redis_client(
                     schema,
                     credential_reload_leader_observation,
                     queue=RELOAD_LEADER_QUEUE,
+                    workers=workers,
                 )
                 follower_after = await _observe_worker(
                     client,
@@ -432,6 +443,7 @@ async def test_sighup_rotates_roles_leader_connections_and_redis_client(
                     schema,
                     credential_reload_follower_observation,
                     queue=RELOAD_FOLLOWER_QUEUE,
+                    workers=workers,
                 )
 
                 assert leader_after["is_leader"] is True

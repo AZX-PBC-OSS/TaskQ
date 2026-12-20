@@ -10,8 +10,9 @@ runs on the pool in autocommit and pays no BEGIN/COMMIT round trips.
 
 import asyncio
 import re
-from collections.abc import AsyncGenerator, Callable, Sequence
+from collections.abc import AsyncGenerator, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from dataclasses import fields
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from typing import Any, cast
@@ -22,8 +23,15 @@ import pytest
 from pydantic import BaseModel
 
 from taskq._ids import new_job_id, new_uuid
+from taskq._sql_render import render as render_wf_sql
 from taskq.backend._dispatch import QueueState, QueueStateCache, _dispatch_batch
-from taskq.backend._dlq import _redrive_dead_letter
+from taskq.backend._dlq import (
+    _clone_sql,
+    _close_redriven_sql,
+    _redrive_dead_letter,
+    _source_sql,
+    _wake_moved_clone_sql,
+)
 from taskq.backend._dlq_read import _dead_letter_summary, _list_dead_letters
 from taskq.backend._enqueue import _enqueue, _enqueue_batch, _enqueue_with_conn
 from taskq.backend._protocol import EnqueueArgs, JobId, JobRow
@@ -36,7 +44,11 @@ from taskq.backend._sql_templates import render as render_sql
 from taskq.backend.clock import SystemClock
 from taskq.backend.postgres import PostgresBackend
 from taskq.client._capacity import ActorCapacityCache
-from taskq.dlq import DeadLetterFilter
+from taskq.dlq import (
+    _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE,
+    DEAD_LETTER_SAMPLE_PLAN_CONTROLS_SQL,
+    DeadLetterFilter,
+)
 from taskq.exceptions import MaxActiveRunsExceededError
 from taskq.testing.clock import FakeClock
 from taskq.workflows import (
@@ -47,26 +59,88 @@ from taskq.workflows import (
     step,
 )
 from taskq.workflows._barrier import settle_flow_chain_barriers
-from taskq.workflows._effects import settle_terminal_hooks
-from taskq.workflows._emit import emit_batch
+from taskq.workflows._effects import (
+    RUN_TERMINAL_HOOK_SETTLE_SQL,
+    RUN_TERMINAL_HOOK_SUBS,
+    RUN_TERMINAL_HOOKS_BATCH_SQL,
+    RUN_TERMINAL_HOOKS_FOR_SQL,
+    settle_terminal_hooks,
+)
+from taskq.workflows._emit import (
+    CALLER_TRANSACTION_PREFLIGHT_SQL,
+    POOL_TARGET_SQL,
+    emit_batch,
+)
 from taskq.workflows._progress_read import read_map_aggregate
 from taskq.workflows._sql import WorkflowSql
+from taskq.workflows._sql_diff import diff_sql
+from taskq.workflows._sql_finalize import STATIC_NODES_INSERT_SQL
+from taskq.workflows._sql_fork import fork_sql
+from taskq.workflows._sql_review import review_sql
 from taskq.workflows._types import EmitChild
 from taskq.workflows.api._ctx import build_step_context
-from taskq.workflows.api._ctx_wait import NodeHeldError
+from taskq.workflows.api._ctx_wait import (
+    _CLAIM_MARKER_READ_SQL,
+    _CLAIM_MARKER_WRITE_SQL,
+    NodeHeldError,
+)
+from taskq.workflows.api._hitl import (
+    _HOLD_AWAITED_LEDGER_SQL,
+    _HOLD_HOLD_NODE_SQL,
+    _HOLD_INSERT_SQL,
+)
 from taskq.workflows.api._runner import FlowRunner
+from taskq.workflows.api._sql_runner import ROOT_START_SQL_TEMPLATE
 from taskq.workflows.engine import finalize_node
 from taskq.workflows.ledger import claim_step_ledger, claim_step_ledger_if_live
 from taskq.workflows.review import RunReviewer
 
 _SCHEMA_LABEL = "taskq"
 _SQL = render_sql(_SCHEMA_LABEL)
+_SCHEDULE_SQL = ScheduleSql.build(_SCHEMA_LABEL)
+_WF_SQL = WorkflowSql.build(_SCHEMA_LABEL)
+_REVIEW_SQL = review_sql(_SCHEMA_LABEL)
+_DIFF_SQL = diff_sql(_SCHEMA_LABEL)
+_FORK_SQL = fork_sql(_SCHEMA_LABEL)
 _NOW = datetime(2025, 1, 1, tzinfo=UTC)
 _QUEUE = "default"
 _LEASE = timedelta(seconds=30)
 
-_CLAIM_MARKER = "WITH RECURSIVE params AS ("
-_PROBE_MARKER = "ac.queue = ANY($1::text[])"
+_DLQ_SUMMARY_SAMPLE_SQL = _QUERY_DEAD_LETTER_SAMPLE_SQL_TEMPLATE.format(schema=_SCHEMA_LABEL)
+_DLQ_SOURCE_JOBS_SQL = _source_sql(_SCHEMA_LABEL, "jobs")
+_DLQ_SOURCE_ARCHIVE_SQL = _source_sql(_SCHEMA_LABEL, "jobs_archive")
+_DLQ_CLONE_JOBS_SQL = _clone_sql(_SCHEMA_LABEL, "jobs")
+_DLQ_CLONE_ARCHIVE_SQL = _clone_sql(_SCHEMA_LABEL, "jobs_archive")
+_DLQ_CLOSE_REDRIVEN_SQL = _close_redriven_sql(_SCHEMA_LABEL)
+_DLQ_WAKE_MOVED_CLONE_SQL = _wake_moved_clone_sql(_SCHEMA_LABEL)
+_STATIC_NODES_INSERT_SQL = render_wf_sql(STATIC_NODES_INSERT_SQL, _SCHEMA_LABEL)
+_RUNNER_ROOT_START_SQL = render_wf_sql(ROOT_START_SQL_TEMPLATE, _SCHEMA_LABEL)
+_TERMINAL_HOOKS_BATCH_SQL = render_wf_sql(
+    RUN_TERMINAL_HOOKS_BATCH_SQL, _SCHEMA_LABEL, subs=RUN_TERMINAL_HOOK_SUBS
+)
+_TERMINAL_HOOKS_FOR_SQL = render_wf_sql(
+    RUN_TERMINAL_HOOKS_FOR_SQL, _SCHEMA_LABEL, subs=RUN_TERMINAL_HOOK_SUBS
+)
+_TERMINAL_HOOK_SETTLE_SQL = render_wf_sql(
+    RUN_TERMINAL_HOOK_SETTLE_SQL, _SCHEMA_LABEL, subs=RUN_TERMINAL_HOOK_SUBS
+)
+_HITL_LEDGER_AWAIT_SQL = render_wf_sql(_HOLD_AWAITED_LEDGER_SQL, _SCHEMA_LABEL)
+_HITL_HOLD_PARK_NODE_SQL = render_wf_sql(_HOLD_HOLD_NODE_SQL, _SCHEMA_LABEL)
+_HITL_HOLD_INSERT_SQL = render_wf_sql(_HOLD_INSERT_SQL, _SCHEMA_LABEL)
+_WAIT_MARKER_READ_SQL = render_wf_sql(_CLAIM_MARKER_READ_SQL, _SCHEMA_LABEL)
+_WAIT_MARKER_WRITE_SQL = render_wf_sql(_CLAIM_MARKER_WRITE_SQL, _SCHEMA_LABEL)
+
+_GET_LOCK_TIMEOUT_SQL = "SELECT current_setting('lock_timeout')"
+_SET_LOCK_TIMEOUT_SQL = "SELECT set_config('lock_timeout', $1, true)"
+_SET_STATEMENT_TIMEOUT_SQL = "SELECT set_config('statement_timeout', $1, true)"
+_SET_STATEMENT_TIMEOUT_CUSTOM_PLAN_SQL = (
+    "SELECT set_config('statement_timeout', $1, true), "
+    "set_config('plan_cache_mode', 'force_custom_plan', true)"
+)
+_ADVISORY_XACT_LOCK_SQL = "SELECT pg_try_advisory_xact_lock(hashtextextended($1, 0))"
+_HOLD_DEADLINE_SQL = "SELECT now() + ($1::double precision * interval '1 second')"
+_NOTIFY_SINGLE_SQL = "SELECT pg_notify($1, $2)"
+_NOTIFY_BATCH_SQL = "SELECT pg_notify($1, q) FROM unnest($2::text[]) AS q"
 
 
 class _Record:
@@ -187,10 +261,11 @@ class _Tx:
 class _RecordingConn:
     """Every statement and transaction boundary, in wire order.
 
-    *responders* maps a SQL substring to the rows a ``fetch`` of that
-    statement returns (``fetchrow`` returns the first, ``fetchval`` its
-    first column); a callable receives the bind arguments and returns the
-    rows. Unmatched statements return nothing.
+    *responders* maps an exact SQL statement (preferred) or a narrow SQL
+    substring for dynamic queries to the rows a ``fetch`` of that statement
+    returns (``fetchrow`` returns the first, ``fetchval`` its first column); a
+    callable receives the bind arguments and returns the rows. Unmatched
+    statements return nothing.
     """
 
     def __init__(
@@ -205,7 +280,12 @@ class _RecordingConn:
         self._execute_results = execute_results or {}
 
     def _rows(self, sql: str, args: tuple[object, ...]) -> list[_Record]:
+        exact = self._responders.get(sql)
+        if exact is not None:
+            return list(exact(*args)) if callable(exact) else list(exact)
         for marker, responder in self._responders.items():
+            if marker in _EXACT_SQL_LABELS:
+                continue
             if marker in sql:
                 if callable(responder):
                     return list(responder(*args))
@@ -228,7 +308,12 @@ class _RecordingConn:
 
     async def execute(self, sql: str, *args: object) -> str:
         self.wire.append(sql)
+        exact = self._execute_results.get(sql)
+        if exact is not None:
+            return exact
         for marker, result in self._execute_results.items():
+            if marker in _EXACT_SQL_LABELS:
+                continue
             if marker in sql:
                 return result
         return "OK"
@@ -273,122 +358,193 @@ class _RecordingPool:
         yield self.conn
 
 
-_SQL_LABELS: tuple[tuple[str, str], ...] = (
-    ("WHERE dead_letter_id = $1 FOR UPDATE", "dlq_entry_lock"),
-    ("dead_letter_id, source_job_id, source_attempt", "dlq_list"),
-    ("SELECT depth_arm.depth", "dlq_summary_sample"),
-    ("SELECT set_config('statement_timeout', $1, true)", "statement_timeout_bound"),
-    ("set_config('enable_bitmapscan', 'off', true)", "dlq_plan_controls"),
-    ("WITH p AS MATERIALIZED", "batch_guc_bound"),
-    ("AS source_flow_id", "dlq_read_source"),
-    ("redriven_from_job_id", "dlq_clone_insert"),
-    ("SET state = 'redriven'", "dlq_close_redriven"),
-    ("SELECT pg_catalog.pg_notify($1, ac.queue)", "dlq_wake_moved"),
-    ("SELECT actor, queue, max_pending, default_priority, actor_tags", "actor_snapshots"),
-    ("WITH raw_page AS (", "watch_events_page"),
-    ("run_epoch, created_at)", "claim_flow_run"),
-    ("WHERE idempotency_scope = $1 AND idempotency_key = $2", "flow_run_read"),
-    ("AND identity_key = $2", "unique_for_preflight"),
-    ("SELECT count(*)::int\nFROM taskq.jobs", "active_run_count"),
-    ("deps_pending, metadata, idempotency_scope, idempotency_key", "static_nodes_insert"),
+_TX_TOKENS = frozenset(
+    {"BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "ROLLBACK TO SAVEPOINT"}
+)
+
+# Exact production SQL identities for every rendered dataclass bundle and named
+# statement template. Sibling queries with shared prefixes or projections stay
+# distinct because lookup matches the full rendered statement verbatim.
+_SHARED_SQL_ALIASES: Mapping[str, str] = {
+    "fork.edges_insert": "wf.fork_edges",
+    "fork.pending_nodes_insert": "runner.static_nodes_insert",
+}
+
+_EXTRA_EXACT_SQL: tuple[tuple[str, str], ...] = (
+    ("dlq.sample_plan_controls", DEAD_LETTER_SAMPLE_PLAN_CONTROLS_SQL),
+    ("dlq.summary_sample", _DLQ_SUMMARY_SAMPLE_SQL),
+    ("dlq.read_source_jobs", _DLQ_SOURCE_JOBS_SQL),
+    ("dlq.read_source_archive", _DLQ_SOURCE_ARCHIVE_SQL),
+    ("dlq.clone_insert_jobs", _DLQ_CLONE_JOBS_SQL),
+    ("dlq.clone_insert_archive", _DLQ_CLONE_ARCHIVE_SQL),
+    ("dlq.close_redriven", _DLQ_CLOSE_REDRIVEN_SQL),
+    ("dlq.wake_moved_clone", _DLQ_WAKE_MOVED_CLONE_SQL),
+    ("emit.caller_transaction_preflight", CALLER_TRANSACTION_PREFLIGHT_SQL),
+    ("emit.pool_target", POOL_TARGET_SQL),
+    ("runner.static_nodes_insert", _STATIC_NODES_INSERT_SQL),
+    ("runner.root_start", _RUNNER_ROOT_START_SQL),
+    ("effects.terminal_hooks_batch", _TERMINAL_HOOKS_BATCH_SQL),
+    ("effects.terminal_hooks_for", _TERMINAL_HOOKS_FOR_SQL),
+    ("effects.terminal_hook_settle", _TERMINAL_HOOK_SETTLE_SQL),
+    ("hitl.ledger_await", _HITL_LEDGER_AWAIT_SQL),
+    ("hitl.hold_park_node", _HITL_HOLD_PARK_NODE_SQL),
+    ("hitl.hold_insert", _HITL_HOLD_INSERT_SQL),
+    ("wait.marker_read", _WAIT_MARKER_READ_SQL),
+    ("wait.marker_write", _WAIT_MARKER_WRITE_SQL),
+    ("guc.get_lock_timeout", _GET_LOCK_TIMEOUT_SQL),
+    ("guc.set_lock_timeout", _SET_LOCK_TIMEOUT_SQL),
+    ("guc.set_statement_timeout", _SET_STATEMENT_TIMEOUT_SQL),
+    ("guc.set_statement_timeout_custom_plan", _SET_STATEMENT_TIMEOUT_CUSTOM_PLAN_SQL),
+    ("lock.advisory_xact", _ADVISORY_XACT_LOCK_SQL),
+    ("hitl.hold_deadline", _HOLD_DEADLINE_SQL),
+    ("notify.single", _NOTIFY_SINGLE_SQL),
+    ("notify.batch", _NOTIFY_BATCH_SQL),
+)
+
+# Narrow structural rules only for statements built dynamically or inline at
+# call sites. Every rule requires all listed fragments and must never collide
+# with another dynamic rule or reuse any exact statement label.
+_DYNAMIC_SQL_RULES: tuple[tuple[tuple[str, ...], str], ...] = (
     (
-        "INSERT INTO taskq.wf_edge (child_id, parent_id, flow_id, failure_policy)\n"
-        "SELECT * FROM ROWS FROM",
-        "emit_edges",
-    ),
-    ("INSERT INTO taskq.wf_edge (child_id, parent_id, flow_id, failure_policy)", "edge_insert"),
-    ("SET status = 'running' WHERE id = $1 AND status = 'pending'", "root_start"),
-    ("WITH claimed AS (", "ledger_claim_if_live"),
-    ("INSERT INTO taskq.wf_step_ledger", "ledger_claim"),
-    ("UPDATE taskq.wf_step_ledger\nSET status = $2", "ledger_terminal_by_id"),
-    ("UPDATE taskq.wf_step_ledger\nSET status = 'fenced'", "ledger_fence"),
-    ("UPDATE taskq.wf_step_ledger\nSET status = 'awaited'", "ledger_await"),
-    ("AS workflow_name, (metadata ? 'wf_chain_barrier')", "finalize_root_lock"),
-    ("SELECT (metadata ? 'wf_after_terminal_effect') AS durable_effect", "finalize_node_flags"),
-    ("-- THE RESERVATION CAPTURE: capture the winning row", "terminal_mark"),
-    ("SET deps_pending = j.deps_pending - 1", "decrement"),
-    ("SELECT pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtext", "emit_admission_lock"),
-    (
-        "SELECT pg_catalog.current_setting('transaction_isolation') AS isolation",
-        "caller_transaction_preflight",
-    ),
-    (
-        "SELECT pg_catalog.current_database() AS database,\n       system_identifier",
-        "pool_target",
-    ),
-    (
-        "INSERT INTO taskq.jobs\n    (id, actor, queue, payload, max_attempts, retry_kind,\n"
-        "     parent_id, map_index, step_key, trace_id, metadata,\n     idempotency_scope",
-        "emit_children",
-    ),
-    (
-        "pg_catalog.jsonb_build_object('wf_caller_emit_hold', true)",
-        "emit_cursor_caller_tx",
-    ),
-    (
-        "SET metadata = (metadata - 'wf_emit_reservation') || $2::text::jsonb",
-        "emit_cursor",
-    ),
-    ("SELECT metadata->>'kind' AS kind", "wait_job_shape"),
-    ("SELECT metadata->$2::text AS marker", "wait_marker_read"),
-    ("AND status = 'delivered' ORDER BY hold_epoch", "wait_answer_queue"),
-    ("SET metadata = metadata || $3::jsonb", "wait_marker_write"),
-    ("SELECT id, signal_name, expires_at FROM taskq.wf_signals", "wait_held_read"),
-    ("status = 'abandoned' ORDER BY hold_epoch DESC", "wait_abandoned_read"),
-    ("SELECT COALESCE(MAX(hold_epoch), 0) + 1", "wait_epoch_read"),
-    ("SELECT now() + ($1::double precision * interval '1 second')", "hold_deadline"),
-    ("budget_paused = CASE WHEN metadata @>", "hold_park_node"),
-    ("INSERT INTO taskq.wf_signals\n    (id, workflow_id, node_key", "hold_insert"),
-    ("SELECT pg_notify($1, $2)", "hold_notify"),
-    ("SELECT pg_notify($1, q) FROM unnest($2::text[]) AS q", "wake_queues"),
-    ("SELECT j.id\nFROM taskq.jobs j\nLEFT JOIN LATERAL", "barrier_settle_candidate_read"),
-    ("WITH armed AS (", "barrier_settle"),
-    ("WHERE j.id = ANY($1::uuid[])\n  AND j.status = 'pending'", "barrier_lock_candidates"),
-    ("WITH records AS (\n    SELECT j.map_index", "barrier_summary"),
-    ("FOR UPDATE OF r SKIP LOCKED", "terminal_hooks_batch"),
-    ("WITH target AS (\n    SELECT * FROM unnest", "terminal_hook_settle"),
-    ("FROM taskq.jobs\nWHERE parent_id = $1::uuid AND status = 'succeeded'", "map_child_results"),
-    ("j.metadata->>'parent_step_key'", "review_run_root"),
-    ("WITH grouped AS (", "review_run_node_summary"),
-    ("ORDER BY (status = 'held') DESC", "review_run_holds"),
-    ("WITH receipt_children AS (", "review_child_flows"),
-    ("SELECT j.id, j.step_key, j.map_index, j.status, j.attempt", "review_step_target"),
-    ("WHERE l.job_id = $1::uuid AND l.status = 'failed'", "review_capture_failed_read"),
-    (
-        "WHERE l.job_id = $1::uuid AND l.status IN ('succeeded', 'failed')",
-        "review_capture_read",
+        ("WITH p AS MATERIALIZED (", "current_setting('statement_timeout')"),
+        "guc.batch_bound",
     ),
     (
-        "SELECT p.id, p.step_key, p.map_index, p.status, p.result_size_bytes",
-        "review_parent_manifest",
+        (
+            'FROM "taskq".dead_letter_entries',
+            "WHERE state = 'open'",
+            "ORDER BY entered_at DESC, dead_letter_id DESC LIMIT",
+        ),
+        "dlq.list_open",
     ),
     (
-        'SELECT id, result\nFROM "taskq".jobs\nWHERE id = ANY($1::uuid[])',
-        "review_hydrate_parents",
+        ('FROM "taskq".dead_letter_entries', "WHERE dead_letter_id = $1 FOR UPDATE"),
+        "dlq.entry_lock",
     ),
-    ("WITH a_steps AS (", "review_diff_steps"),
-    ("SELECT e.child_id,", "review_diff_edges"),
-    ("SELECT t.ord,\n       (a.result IS NOT NULL", "review_compare_results"),
+    (
+        ("FROM taskq.jobs WHERE id = $1 FOR UPDATE", "AS workflow_name", "AS chain_barrier"),
+        "finalize.root_lock",
+    ),
+    (
+        (
+            "FROM taskq.jobs WHERE id = $1",
+            "AS durable_effect",
+            "AS cancel_requested",
+            "AS peer_cancelled",
+        ),
+        "finalize.node_flags",
+    ),
+    (
+        ("FROM taskq.jobs WHERE id = $1", "AS kind", "AS iteration"),
+        "wait.job_shape",
+    ),
+    (
+        ("FROM taskq.wf_signals WHERE", "AND status = 'delivered'", "ORDER BY hold_epoch"),
+        "wait.answer_queue",
+    ),
+    (
+        ("SELECT id, signal_name, expires_at FROM taskq.wf_signals WHERE", "AND status = 'held'"),
+        "wait.held_read",
+    ),
+    (
+        ("FROM taskq.wf_signals WHERE", "AND status = 'abandoned'", "ORDER BY hold_epoch DESC"),
+        "wait.abandoned_read",
+    ),
+    (
+        ("SELECT COALESCE(MAX(hold_epoch), 0) + 1 FROM taskq.wf_signals WHERE",),
+        "wait.epoch_read",
+    ),
+    (
+        ('INSERT INTO "taskq_fake".rate_limit_buckets', "'token_bucket'"),
+        "ratelimit.token_bucket_acquire",
+    ),
+    (
+        ('INSERT INTO "taskq_fake".rate_limit_buckets', "'gcra'"),
+        "ratelimit.gcra_acquire",
+    ),
+    (
+        ('FROM "taskq_fake".rate_limit_buckets', "SELECT kind, state->>'tat' AS tat"),
+        "ratelimit.gcra_deny_read",
+    ),
+    (
+        ('WITH pruned AS ( DELETE FROM "taskq_fake".rate_limit_window_entries',),
+        "ratelimit.log_window_acquire",
+    ),
 )
 
 
+def _register_exact_sql(
+    table: dict[str, str],
+    labels_seen: set[str],
+    label: str,
+    sql: str,
+) -> None:
+    assert label not in labels_seen, f"duplicate statement label: {label!r}"
+    existing = table.get(sql)
+    if existing is not None:
+        assert _SHARED_SQL_ALIASES.get(label) == existing, (
+            f"unexpected SQL collision between {existing!r} and {label!r}"
+        )
+        return
+    labels_seen.add(label)
+    table[sql] = label
+
+
+def _build_exact_sql_labels() -> dict[str, str]:
+    """Map every rendered production SQL statement to a unique label."""
+    table: dict[str, str] = {}
+    labels_seen: set[str] = set()
+    for prefix, bundle in (
+        ("core", _SQL),
+        ("schedule", _SCHEDULE_SQL),
+        ("wf", _WF_SQL),
+        ("review", _REVIEW_SQL),
+        ("diff", _DIFF_SQL),
+    ):
+        for field in fields(bundle):
+            if field.name == "schema":
+                continue
+            value = getattr(bundle, field.name)
+            if isinstance(value, str):
+                _register_exact_sql(table, labels_seen, f"{prefix}.{field.name}", value)
+
+    for label, sql in _EXTRA_EXACT_SQL:
+        _register_exact_sql(table, labels_seen, label, sql)
+
+    for field in fields(_FORK_SQL):
+        value = getattr(_FORK_SQL, field.name)
+        if isinstance(value, str):
+            _register_exact_sql(table, labels_seen, f"fork.{field.name}", value)
+
+    for _parts, label in _DYNAMIC_SQL_RULES:
+        assert label not in labels_seen, f"duplicate dynamic statement label: {label!r}"
+        labels_seen.add(label)
+
+    return table
+
+
+_EXACT_SQL_LABELS: dict[str, str] = _build_exact_sql_labels()
+
+
 def _shape(wire: list[str]) -> list[str]:
-    """The conversation as recognisable tokens."""
+    """The conversation as distinct statement and transaction tokens."""
     out: list[str] = []
     for sql in wire:
-        if sql in {"BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "ROLLBACK TO SAVEPOINT"}:
+        if sql in _TX_TOKENS:
             out.append(sql)
-        elif _CLAIM_MARKER in sql:
-            out.append("claim")
-        elif _PROBE_MARKER in sql:
-            out.append("probe")
+            continue
+        exact_label = _EXACT_SQL_LABELS.get(sql)
+        if exact_label is not None:
+            out.append(exact_label)
+            continue
+        matches = [
+            label for parts, label in _DYNAMIC_SQL_RULES if all(part in sql for part in parts)
+        ]
+        assert len(matches) <= 1, f"ambiguous dynamic SQL labels {matches} for: {sql[:160]!r}"
+        if matches:
+            out.append(matches[0])
         else:
-            for marker, label in _SQL_LABELS:
-                if marker in sql:
-                    out.append(label)
-                    break
-            else:
-                out.append(sql.split("\n", 1)[0][:40])
+            out.append(sql.split("\n", 1)[0][:40])
     return out
 
 
@@ -416,10 +572,10 @@ async def test_a_dispatch_round_that_claims_is_one_statement() -> None:
     """The claim is one atomic UPDATE … RETURNING whose row locks end with
     the statement; wrapping it in a transaction only adds BEGIN and
     COMMIT round trips around it."""
-    conn = _RecordingConn({_CLAIM_MARKER: [_job_record()]})
+    conn = _RecordingConn({_SQL.dispatch_strict_fifo: [_job_record()]})
     rows = await _dispatch(conn)
     assert len(rows) == 1
-    assert _shape(conn.wire) == ["claim"]
+    assert _shape(conn.wire) == ["core.dispatch_strict_fifo"]
 
 
 async def test_an_empty_dispatch_round_is_claim_then_probe() -> None:
@@ -428,7 +584,7 @@ async def test_an_empty_dispatch_round_is_claim_then_probe() -> None:
     conn = _RecordingConn()
     rows = await _dispatch(conn)
     assert rows == []
-    assert _shape(conn.wire) == ["claim", "probe"]
+    assert _shape(conn.wire) == ["core.dispatch_strict_fifo", "core.dispatch_claimable_probe"]
 
 
 async def test_a_warm_all_paused_round_spends_no_round_trip() -> None:
@@ -486,10 +642,10 @@ async def test_a_plain_enqueue_is_one_statement() -> None:
     atomic on its own and the arm takes no lock) and no app-side notify
     (the row trigger is the wake source)."""
     args = _enqueue_args()
-    conn = _RecordingConn({"INSERT INTO": [_job_record(job_id=args.id)]})
+    conn = _RecordingConn({_SQL.enqueue: [_job_record(job_id=args.id)]})
     row = await _enqueue_on_pool(conn, args)
     assert row.id == args.id
-    assert _shape(conn.wire) == ['INSERT INTO "taskq".jobs']
+    assert _shape(conn.wire) == ["core.enqueue"]
 
 
 async def test_a_keyed_pool_enqueue_bounds_its_wait_without_a_savepoint_or_restore() -> None:
@@ -500,12 +656,12 @@ async def test_a_keyed_pool_enqueue_bounds_its_wait_without_a_savepoint_or_resto
     caller's lock_timeout that a caller-owned transaction needs are pure
     cost here."""
     args = _enqueue_args(idempotency_key="k-1")
-    conn = _RecordingConn({"INSERT INTO": [_job_record(job_id=args.id)]})
+    conn = _RecordingConn({_SQL.enqueue: [_job_record(job_id=args.id)]})
     await _enqueue_on_pool(conn, args)
     assert _shape(conn.wire) == [
         "BEGIN",
-        "SELECT set_config('lock_timeout', $1, tr",
-        'INSERT INTO "taskq".jobs',
+        "guc.set_lock_timeout",
+        "core.enqueue",
         "COMMIT",
     ]
 
@@ -518,8 +674,8 @@ async def test_a_keyed_enqueue_in_a_callers_transaction_keeps_the_restore_discip
     args = _enqueue_args(idempotency_key="k-1")
     conn = _RecordingConn(
         {
-            "INSERT INTO": [_job_record(job_id=args.id)],
-            "current_setting": [_Record({"current_setting": "0"})],
+            _SQL.enqueue: [_job_record(job_id=args.id)],
+            _GET_LOCK_TIMEOUT_SQL: [_Record({"current_setting": "0"})],
         }
     )
     async with conn.transaction():
@@ -527,10 +683,10 @@ async def test_a_keyed_enqueue_in_a_callers_transaction_keeps_the_restore_discip
     assert _shape(conn.wire) == [
         "BEGIN",
         "SAVEPOINT",
-        "SELECT current_setting('lock_timeout')",
-        "SELECT set_config('lock_timeout', $1, tr",
-        'INSERT INTO "taskq".jobs',
-        "SELECT set_config('lock_timeout', $1, tr",
+        "guc.get_lock_timeout",
+        "guc.set_lock_timeout",
+        "core.enqueue",
+        "guc.set_lock_timeout",
         "RELEASE",
         "COMMIT",
     ]
@@ -542,7 +698,7 @@ async def test_a_batch_enqueue_is_one_insert_inside_its_transaction() -> None:
     id; the transaction is the batch's atomicity, not a wrapper around a
     single statement."""
     items = [_enqueue_args() for _ in range(3)]
-    conn = _RecordingConn({"INSERT INTO": [_job_record(job_id=a.id) for a in items]})
+    conn = _RecordingConn({_SQL.enqueue_batch: [_job_record(job_id=a.id) for a in items]})
     rows = await _enqueue_batch(
         _RecordingPool(conn),  # type: ignore[arg-type]  # Why: duck-typed recording pool.
         _SQL,
@@ -550,7 +706,7 @@ async def test_a_batch_enqueue_is_one_insert_inside_its_transaction() -> None:
         items,
     )
     assert [r.id for r in rows] == [a.id for a in items]
-    assert _shape(conn.wire) == ["BEGIN", 'INSERT INTO "taskq".jobs (', "COMMIT"]
+    assert _shape(conn.wire) == ["BEGIN", "core.enqueue_batch", "COMMIT"]
 
 
 # ── cron tick ─────────────────────────────────────────────────────────────
@@ -669,8 +825,8 @@ async def test_bounded_token_bucket_acquire_is_four_round_trips() -> None:
     assert decision.remaining == 4.0
     assert _shape(conn.wire) == [
         "BEGIN",
-        "SELECT set_config('lock_timeout', $1, tr",
-        'INSERT INTO "taskq_fake".rate_limit_buck',
+        "guc.set_lock_timeout",
+        "ratelimit.token_bucket_acquire",
         "COMMIT",
     ], _shape(conn.wire)
 
@@ -692,7 +848,7 @@ async def test_indefinite_token_bucket_acquire_is_one_statement() -> None:
         lock_timeout_ms=0.0,
     )
     assert decision.allowed is True
-    assert _shape(conn.wire) == ['INSERT INTO "taskq_fake".rate_limit_buck'], _shape(conn.wire)
+    assert _shape(conn.wire) == ["ratelimit.token_bucket_acquire"], _shape(conn.wire)
 
 
 async def test_log_window_acquire_is_lock_plus_one_statement() -> None:
@@ -714,7 +870,7 @@ async def test_log_window_acquire_is_lock_plus_one_statement() -> None:
     )
     conn = _RecordingConn(
         {
-            "pg_try_advisory_xact_lock": [_Record({"got": True})],
+            _ADVISORY_XACT_LOCK_SQL: [_Record({"got": True})],
             "WITH pruned AS": [
                 _Record(
                     {"inserted": True, "count_in_window": 0, "oldest_ts": None, "server_now": None}
@@ -731,8 +887,8 @@ async def test_log_window_acquire_is_lock_plus_one_statement() -> None:
     assert decision.allowed is True
     assert _shape(conn.wire) == [
         "BEGIN",
-        "SELECT pg_try_advisory_xact_lock(hashtex",
-        'WITH pruned AS ( DELETE FROM "taskq_fake',
+        "lock.advisory_xact",
+        "ratelimit.log_window_acquire",
         "COMMIT",
     ], _shape(conn.wire)
 
@@ -757,8 +913,8 @@ async def test_bounded_gcra_acquire_is_four_round_trips() -> None:
     assert decision.allowed is True
     assert _shape(conn.wire) == [
         "BEGIN",
-        "SELECT set_config('lock_timeout', $1, tr",
-        'INSERT INTO "taskq_fake".rate_limit_buck',
+        "guc.set_lock_timeout",
+        "ratelimit.gcra_acquire",
         "COMMIT",
     ], _shape(conn.wire)
 
@@ -780,12 +936,9 @@ async def test_gcra_denial_adds_exactly_one_retry_hint_read() -> None:
     conn = _RecordingConn(
         {
             "new_tat": [],  # the fused upsert: no row (denied)
-            "deny_read": [_Record({"kind": "gcra", "tat": 100.0, "now_s": 50.0})],
+            "SELECT kind, state->>'tat'": [_Record({"kind": "gcra", "tat": 100.0, "now_s": 50.0})],
         }
     )
-    conn._responders["SELECT kind, state->>'tat'"] = [  # pyright: ignore[reportPrivateUsage]  # Why: seeding the denial follow-up read's responder on the recording double.
-        _Record({"kind": "gcra", "tat": 100.0, "now_s": 50.0})
-    ]
     decision = await _acquire_pg_gcra(
         sw,
         _RecordingPool(conn),  # type: ignore[arg-type]  # Why: duck-typed recording pool.
@@ -796,21 +949,18 @@ async def test_gcra_denial_adds_exactly_one_retry_hint_read() -> None:
     shapes = _shape(conn.wire)
     assert shapes == [
         "BEGIN",
-        "SELECT set_config('lock_timeout', $1, tr",
-        'INSERT INTO "taskq_fake".rate_limit_buck',
+        "guc.set_lock_timeout",
+        "ratelimit.gcra_acquire",
         "COMMIT",
         # The deny read carries the standing tat as text: the guarded
         # Python conversion family (the PG state boundary) converts it, a
         # server-side ::float8 cast would crash the read with
         # NumericValueOutOfRangeError on a poisoned value.
-        "SELECT kind, state->>'tat' AS tat, EXTRA",
+        "ratelimit.gcra_deny_read",
     ], shapes
 
 
 # ── Schedules by (actor, name) ────────────────────────────────────────────
-
-_SCHEDULE_SQL = ScheduleSql.build(_SCHEMA_LABEL)
-_BY_NAME_MARKER = "WHERE actor = $1 AND name = $2"
 
 
 def _schedule_record() -> _Record:
@@ -839,7 +989,7 @@ def _schedule_record() -> _Record:
 async def test_get_schedule_by_name_is_one_statement() -> None:
     """The by-key read spends exactly one indexed SELECT: no transaction
     around a single read, and no follow-up statement to materialise it."""
-    conn = _RecordingConn({_BY_NAME_MARKER: [_schedule_record()]})
+    conn = _RecordingConn({_SCHEDULE_SQL.select_by_actor_name: [_schedule_record()]})
     record = await get_schedule_by_name(
         _RecordingPool(conn),  # type: ignore[arg-type]  # Why: duck-typed recording pool.
         _SCHEDULE_SQL,
@@ -850,13 +1000,13 @@ async def test_get_schedule_by_name_is_one_statement() -> None:
     assert record is not None
     assert (record.actor, record.name) == ("cron_actor", "nightly")
     assert len(conn.wire) == 1, _shape(conn.wire)
-    assert _BY_NAME_MARKER in conn.wire[0]
+    assert conn.wire[0] == _SCHEDULE_SQL.select_by_actor_name
 
 
 async def test_delete_schedule_by_name_is_one_statement() -> None:
     """The by-key delete establishes existence from its own RETURNING row,
     so it costs one statement rather than a read plus a delete."""
-    conn = _RecordingConn({_BY_NAME_MARKER: [_Record({"id": new_uuid()})]})
+    conn = _RecordingConn({_SCHEDULE_SQL.delete_by_actor_name: [_Record({"id": new_uuid()})]})
     deleted = await delete_schedule_by_name(
         _RecordingPool(conn),  # type: ignore[arg-type]  # Why: duck-typed recording pool.
         _SCHEDULE_SQL,
@@ -877,7 +1027,7 @@ async def test_a_partitioned_round_robin_claim_is_one_statement() -> None:
     partition headroom and max_concurrent_per_key admission are evaluated
     inside the claim, with no per-partition query and no wrapping
     transaction."""
-    conn = _RecordingConn({_CLAIM_MARKER: [_job_record()]})
+    conn = _RecordingConn({_SQL.dispatch_round_robin: [_job_record()]})
     cache = QueueStateCache()
     cache.store({_QUEUE: QueueState(mode="round_robin", paused=False)})
 
@@ -946,13 +1096,7 @@ async def test_stored_actor_defaults_single_flight_ttl_cache_reads_once_within_t
             await release.wait()
             return self._rows(sql, args)
 
-    conn = _GatedConn(
-        {
-            "SELECT actor, queue, max_pending, default_priority, actor_tags": [
-                _actor_snapshot_record()
-            ]
-        }
-    )
+    conn = _GatedConn({_SQL.list_actor_snapshots: [_actor_snapshot_record()]})
     cache = ActorCapacityCache(_recording_backend(conn), actor_defaults="stored")
 
     first = asyncio.create_task(cache.effective_max_pending("approved", None))
@@ -974,13 +1118,7 @@ async def test_stored_actor_defaults_single_flight_ttl_cache_reads_once_within_t
 async def test_resolve_actor_queue_warm_cache_hit_spends_no_query() -> None:
     """A warm snapshot answers stored and missing queue assignments with zero
     statements; the one folded read happens on the first resolve only."""
-    conn = _RecordingConn(
-        {
-            "SELECT actor, queue, max_pending, default_priority, actor_tags": [
-                _actor_snapshot_record()
-            ]
-        }
-    )
+    conn = _RecordingConn({_SQL.list_actor_snapshots: [_actor_snapshot_record()]})
     cache = ActorCapacityCache(_recording_backend(conn))
 
     assert await cache.resolve_actor_queue("approved", "declared") == "review"
@@ -1036,7 +1174,7 @@ async def test_a_dead_letter_page_is_one_keyset_statement() -> None:
     assert [item.dead_letter_id for item in page.entries] == [
         entry["dead_letter_id"] for entry in entries
     ]
-    assert _shape(conn.wire) == ["dlq_list"]
+    assert _shape(conn.wire) == ["dlq.list_open"]
     sql = conn.wire[0]
     assert "WHERE state = 'open'" in sql
     assert "ORDER BY entered_at DESC, dead_letter_id DESC" in sql
@@ -1048,7 +1186,7 @@ async def test_a_dead_letter_summary_is_one_bounded_sample_in_one_transaction() 
     statement inside one read-only transaction, with no separate count or
     age query."""
     sample = _Record({"depth": 3, "oldest_open_at": _NOW, "oldest_age_seconds": 12.5})
-    conn = _RecordingConn({"SELECT depth_arm.depth": [sample]})
+    conn = _RecordingConn({_DLQ_SUMMARY_SAMPLE_SQL: [sample]})
 
     summary = await _dead_letter_summary(
         _RecordingPool(conn),  # type: ignore[arg-type]  # Why: duck-typed recording pool.
@@ -1061,10 +1199,10 @@ async def test_a_dead_letter_summary_is_one_bounded_sample_in_one_transaction() 
     assert summary.oldest_open_age_seconds == 12.5
     assert _shape(conn.wire) == [
         "BEGIN",
-        "statement_timeout_bound",
-        "dlq_plan_controls",
+        "guc.set_statement_timeout",
+        "dlq.sample_plan_controls",
         "SAVEPOINT",
-        "dlq_summary_sample",
+        "dlq.summary_sample",
         "RELEASE",
         "COMMIT",
     ]
@@ -1099,10 +1237,10 @@ async def test_redrive_is_clone_close_and_wake_in_one_bounded_transaction() -> N
         {
             "WHERE dead_letter_id = $1 FOR UPDATE": [entry],
             "WITH p AS MATERIALIZED": [bounds],
-            "AS source_flow_id": [source],
-            "redriven_from_job_id": [_Record({"id": clone_id})],
+            _DLQ_SOURCE_JOBS_SQL: [source],
+            _DLQ_CLONE_JOBS_SQL: [_Record({"id": clone_id})],
         },
-        execute_results={"SET state = 'redriven'": "UPDATE 1"},
+        execute_results={_DLQ_CLOSE_REDRIVEN_SQL: "UPDATE 1"},
     )
 
     outcome = await _redrive_dead_letter(
@@ -1115,13 +1253,13 @@ async def test_redrive_is_clone_close_and_wake_in_one_bounded_transaction() -> N
     assert (outcome.status, outcome.redriven_job_id) == ("redriven", clone_id)
     assert _shape(conn.wire) == [
         "BEGIN",
-        "batch_guc_bound",
-        "dlq_entry_lock",
-        "dlq_read_source",
+        "guc.batch_bound",
+        "dlq.entry_lock",
+        "dlq.read_source_jobs",
         "SAVEPOINT",
-        "dlq_clone_insert",
-        "dlq_close_redriven",
-        "dlq_wake_moved",
+        "dlq.clone_insert_jobs",
+        "dlq.close_redriven",
+        "dlq.wake_moved_clone",
         "RELEASE",
         "COMMIT",
     ]
@@ -1137,7 +1275,7 @@ async def test_a_watch_events_page_is_one_autocommit_statement() -> None:
     job_id = new_job_id()
     conn = _RecordingConn(
         {
-            "WITH raw_page AS (": [
+            _SQL.poll_job_events: [
                 _Record(
                     {
                         "event_id": 7,
@@ -1211,7 +1349,7 @@ async def test_create_flow_spends_one_transaction_and_two_set_based_writes() -> 
     """A static create is one transaction with a single root claim and the
     two set-based node/edge writes: no per-node insert and no extra read."""
     _, compiled = _simple_workflow("rt_budget_create")
-    conn = _RecordingConn({"run_epoch, created_at)": [_flow_claim_record()]})
+    conn = _RecordingConn({_WF_SQL.flow_run_insert: [_flow_claim_record()]})
     runner = FlowRunner(compiled, _RecordingPool(conn), _SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: duck-typed recording pool.
 
     claim = await runner.create_flow()
@@ -1219,10 +1357,10 @@ async def test_create_flow_spends_one_transaction_and_two_set_based_writes() -> 
     assert (claim.created, claim.status) == (True, "running")
     assert _shape(conn.wire) == [
         "BEGIN",
-        "claim_flow_run",
-        "static_nodes_insert",
-        "edge_insert",
-        "root_start",
+        "wf.flow_run_insert",
+        "runner.static_nodes_insert",
+        "wf.fork_edges",
+        "runner.root_start",
         "COMMIT",
     ]
 
@@ -1234,9 +1372,9 @@ async def test_create_flow_unique_for_admission_is_one_lock_and_preflight_before
     _, compiled = _simple_workflow("rt_budget_unique_for")
     conn = _RecordingConn(
         {
-            "pg_try_advisory_xact_lock": [_Record({"pg_try_advisory_xact_lock": True})],
-            "AND identity_key = $2": [],
-            "run_epoch, created_at)": [_flow_claim_record()],
+            _ADVISORY_XACT_LOCK_SQL: [_Record({"pg_try_advisory_xact_lock": True})],
+            _WF_SQL.flow_unique_for_preflight: [],
+            _WF_SQL.flow_run_insert: [_flow_claim_record()],
         }
     )
     runner = FlowRunner(compiled, _RecordingPool(conn), _SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: duck-typed recording pool.
@@ -1246,12 +1384,12 @@ async def test_create_flow_unique_for_admission_is_one_lock_and_preflight_before
     assert claim.created is True
     assert _shape(conn.wire) == [
         "BEGIN",
-        "SELECT pg_try_advisory_xact_lock(hashtex",
-        "unique_for_preflight",
-        "claim_flow_run",
-        "static_nodes_insert",
-        "edge_insert",
-        "root_start",
+        "lock.advisory_xact",
+        "wf.flow_unique_for_preflight",
+        "wf.flow_run_insert",
+        "runner.static_nodes_insert",
+        "wf.fork_edges",
+        "runner.root_start",
         "COMMIT",
     ]
 
@@ -1270,8 +1408,8 @@ async def test_create_flow_unique_for_hit_skips_capacity_and_create_writes() -> 
 
     conn = _RecordingConn(
         {
-            "pg_try_advisory_xact_lock": _grant_lock,
-            "AND identity_key = $2": [
+            _ADVISORY_XACT_LOCK_SQL: _grant_lock,
+            _WF_SQL.flow_unique_for_preflight: [
                 _Record(
                     {
                         "id": existing_id,
@@ -1298,8 +1436,8 @@ async def test_create_flow_unique_for_hit_skips_capacity_and_create_writes() -> 
     assert lock_keys == [f"taskq:wf:unique_for:{_SCHEMA_LABEL}:rt_budget_unique_for_hit:tenant-1"]
     assert _shape(conn.wire) == [
         "BEGIN",
-        "SELECT pg_try_advisory_xact_lock(hashtex",
-        "unique_for_preflight",
+        "lock.advisory_xact",
+        "wf.flow_unique_for_preflight",
         "COMMIT",
     ]
 
@@ -1311,9 +1449,9 @@ async def test_create_flow_max_active_runs_admission_is_one_lock_and_count_befor
     _, compiled = _simple_workflow("rt_budget_max_active")
     conn = _RecordingConn(
         {
-            "pg_try_advisory_xact_lock": [_Record({"pg_try_advisory_xact_lock": True})],
-            "SELECT count(*)::int\nFROM taskq.jobs": [_Record({"count": 0})],
-            "run_epoch, created_at)": [_flow_claim_record()],
+            _ADVISORY_XACT_LOCK_SQL: [_Record({"pg_try_advisory_xact_lock": True})],
+            _WF_SQL.flow_active_run_count: [_Record({"count": 0})],
+            _WF_SQL.flow_run_insert: [_flow_claim_record()],
         }
     )
     runner = FlowRunner(compiled, _RecordingPool(conn), _SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: duck-typed recording pool.
@@ -1323,12 +1461,12 @@ async def test_create_flow_max_active_runs_admission_is_one_lock_and_count_befor
     assert claim.created is True
     assert _shape(conn.wire) == [
         "BEGIN",
-        "SELECT pg_try_advisory_xact_lock(hashtex",
-        "active_run_count",
-        "claim_flow_run",
-        "static_nodes_insert",
-        "edge_insert",
-        "root_start",
+        "lock.advisory_xact",
+        "wf.flow_active_run_count",
+        "wf.flow_run_insert",
+        "runner.static_nodes_insert",
+        "wf.fork_edges",
+        "runner.root_start",
         "COMMIT",
     ]
 
@@ -1339,8 +1477,8 @@ async def test_create_flow_max_active_runs_refusal_stops_before_graph_writes() -
     _, compiled = _simple_workflow("rt_budget_max_active_refusal")
     conn = _RecordingConn(
         {
-            "pg_try_advisory_xact_lock": [_Record({"pg_try_advisory_xact_lock": True})],
-            "SELECT count(*)::int\nFROM taskq.jobs": [_Record({"count": 2})],
+            _ADVISORY_XACT_LOCK_SQL: [_Record({"pg_try_advisory_xact_lock": True})],
+            _WF_SQL.flow_active_run_count: [_Record({"count": 2})],
         }
     )
     runner = FlowRunner(compiled, _RecordingPool(conn), _SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: duck-typed recording pool.
@@ -1351,8 +1489,8 @@ async def test_create_flow_max_active_runs_refusal_stops_before_graph_writes() -
     assert (exc_info.value.active_runs, exc_info.value.max_active_runs) == (2, 2)
     assert _shape(conn.wire) == [
         "BEGIN",
-        "SELECT pg_try_advisory_xact_lock(hashtex",
-        "active_run_count",
+        "lock.advisory_xact",
+        "wf.flow_active_run_count",
         "ROLLBACK",
     ]
 
@@ -1371,10 +1509,10 @@ async def test_create_flow_combined_admission_orders_identity_then_capacity_lock
 
     conn = _RecordingConn(
         {
-            "pg_try_advisory_xact_lock": _grant_lock,
-            "AND identity_key = $2": [],
-            "SELECT count(*)::int\nFROM taskq.jobs": [_Record({"count": 0})],
-            "run_epoch, created_at)": [_flow_claim_record()],
+            _ADVISORY_XACT_LOCK_SQL: _grant_lock,
+            _WF_SQL.flow_unique_for_preflight: [],
+            _WF_SQL.flow_active_run_count: [_Record({"count": 0})],
+            _WF_SQL.flow_run_insert: [_flow_claim_record()],
         }
     )
     runner = FlowRunner(compiled, _RecordingPool(conn), _SCHEMA_LABEL)  # type: ignore[arg-type]  # Why: duck-typed recording pool.
@@ -1392,14 +1530,14 @@ async def test_create_flow_combined_admission_orders_identity_then_capacity_lock
     ]
     assert _shape(conn.wire) == [
         "BEGIN",
-        "SELECT pg_try_advisory_xact_lock(hashtex",
-        "unique_for_preflight",
-        "SELECT pg_try_advisory_xact_lock(hashtex",
-        "active_run_count",
-        "claim_flow_run",
-        "static_nodes_insert",
-        "edge_insert",
-        "root_start",
+        "lock.advisory_xact",
+        "wf.flow_unique_for_preflight",
+        "lock.advisory_xact",
+        "wf.flow_active_run_count",
+        "wf.flow_run_insert",
+        "runner.static_nodes_insert",
+        "wf.fork_edges",
+        "runner.root_start",
         "COMMIT",
     ]
 
@@ -1429,7 +1567,7 @@ async def test_claim_step_ledger_is_one_autocommit_statement() -> None:
     flow_id = JobId(new_uuid())
     job_id = JobId(new_uuid())
     record = _ledger_claim_record(flow_id, job_id, "only")
-    conn = _RecordingConn({"INSERT INTO taskq.wf_step_ledger": [record]})
+    conn = _RecordingConn({wsql.ledger_claim: [record]})
 
     claim = await claim_step_ledger(
         conn,  # type: ignore[arg-type]  # Why: duck-typed recording connection.
@@ -1453,7 +1591,7 @@ async def test_claim_step_ledger_if_live_is_one_autocommit_statement() -> None:
     flow_id = JobId(new_uuid())
     job_id = JobId(new_uuid())
     record = _ledger_claim_record(flow_id, job_id, "only")
-    conn = _RecordingConn({"INSERT INTO taskq.wf_step_ledger": [record]})
+    conn = _RecordingConn({wsql.ledger_claim_if_live: [record]})
 
     claim = await claim_step_ledger_if_live(
         conn,  # type: ignore[arg-type]  # Why: duck-typed recording connection.
@@ -1501,10 +1639,10 @@ async def test_finalize_node_spends_two_fenced_transactions_with_no_extra_reads(
                     }
                 )
             ],
-            "-- THE RESERVATION CAPTURE": [_Record({"id": job_id})],
-            "SET deps_pending = j.deps_pending - 1": [],
+            wsql.terminal_mark: [_Record({"id": job_id})],
+            wsql.decrement: [],
         },
-        execute_results={"UPDATE taskq.wf_step_ledger\nSET status = $2": "UPDATE 1"},
+        execute_results={wsql.ledger_terminal_by_id: "UPDATE 1"},
     )
 
     result = await finalize_node(
@@ -1526,13 +1664,13 @@ async def test_finalize_node_spends_two_fenced_transactions_with_no_extra_reads(
     assert result.outcome == "succeeded"
     assert _shape(conn.wire) == [
         "BEGIN",
-        "finalize_root_lock",
-        "finalize_node_flags",
-        "terminal_mark",
-        "ledger_terminal_by_id",
+        "finalize.root_lock",
+        "finalize.node_flags",
+        "wf.terminal_mark",
+        "wf.ledger_terminal_by_id",
         "COMMIT",
         "BEGIN",
-        "decrement",
+        "wf.decrement",
         "COMMIT",
     ]
 
@@ -1571,10 +1709,8 @@ async def test_emit_batch_with_caller_conn_spends_no_pool_checkout_and_constant_
     worker_id = JobId(new_uuid())
     conn = _AsyncpgRecordingConn(
         {
-            "SELECT pg_catalog.current_database() AS database": [
-                _Record({"database": "taskq", "cluster_id": 1})
-            ],
-            "SELECT pg_catalog.current_setting('transaction_isolation') AS isolation": [
+            POOL_TARGET_SQL: [_Record({"database": "taskq", "cluster_id": 1})],
+            CALLER_TRANSACTION_PREFLIGHT_SQL: [
                 _Record(
                     {
                         "isolation": "read committed",
@@ -1584,7 +1720,7 @@ async def test_emit_batch_with_caller_conn_spends_no_pool_checkout_and_constant_
                     }
                 )
             ],
-            "wf_caller_emit_hold": [_Record({"id": source_id})],
+            wsql.emit_cursor_caller_tx: [_Record({"id": source_id})],
         }
     )
     pool = _RecordingPool(conn)
@@ -1622,12 +1758,12 @@ async def test_emit_batch_with_caller_conn_spends_no_pool_checkout_and_constant_
         )
 
     assert first_page_shape == [
-        "caller_transaction_preflight",
+        "emit.caller_transaction_preflight",
         "SAVEPOINT",
-        "emit_admission_lock",
-        "emit_children",
-        "emit_edges",
-        "emit_cursor_caller_tx",
+        "wf.emit_admission_lock",
+        "wf.emit_children",
+        "wf.emit_edges",
+        "wf.emit_cursor_caller_tx",
         "RELEASE",
     ]
     assert _shape(conn.wire) == [
@@ -1654,11 +1790,11 @@ async def test_wait_signal_delivered_answer_replay_is_five_autocommit_statements
     conn = _RecordingConn(
         {
             "SELECT metadata->>'kind' AS kind": [_Record({"kind": "step", "iteration": None})],
-            "SELECT metadata->$2::text AS marker": [_Record({"marker": None})],
+            _WAIT_MARKER_READ_SQL: [_Record({"marker": None})],
             "AND status = 'delivered' ORDER BY hold_epoch": [
                 _Record({"id": new_uuid(), "payload": '{"verdict":"ok"}', "hold_epoch": 2})
             ],
-            "SET metadata = metadata || $3::jsonb": [_Record({"id": job_id})],
+            _WAIT_MARKER_WRITE_SQL: [_Record({"id": job_id})],
         }
     )
     ctx = build_step_context(
@@ -1678,11 +1814,11 @@ async def test_wait_signal_delivered_answer_replay_is_five_autocommit_statements
 
     assert outcome == Approval(verdict="ok")
     assert _shape(conn.wire) == [
-        "ledger_await",
-        "wait_job_shape",
-        "wait_marker_read",
-        "wait_answer_queue",
-        "wait_marker_write",
+        "hitl.ledger_await",
+        "wait.job_shape",
+        "wait.marker_read",
+        "wait.answer_queue",
+        "wait.marker_write",
     ]
 
 
@@ -1697,18 +1833,14 @@ async def test_wait_signal_hold_mint_spends_bounded_reads_and_one_mint_transacti
     conn = _RecordingConn(
         {
             "SELECT metadata->>'kind' AS kind": [_Record({"kind": "step", "iteration": None})],
-            "SELECT metadata->$2::text AS marker": [_Record({"marker": None})],
+            _WAIT_MARKER_READ_SQL: [_Record({"marker": None})],
             "AND status = 'delivered' ORDER BY hold_epoch": [],
             "SELECT id, signal_name, expires_at FROM taskq.wf_signals": [],
             "status = 'abandoned' ORDER BY hold_epoch DESC": [],
             "SELECT COALESCE(MAX(hold_epoch), 0) + 1": [_Record({"epoch": 1})],
-            "SELECT now() + ($1::double precision * interval '1 second')": [
-                _Record({"deadline": _NOW})
-            ],
-            "budget_paused = CASE WHEN metadata @>": [_Record({"id": job_id})],
-            "INSERT INTO taskq.wf_signals\n    (id, workflow_id, node_key": [
-                _Record({"created_at": _NOW})
-            ],
+            _HOLD_DEADLINE_SQL: [_Record({"deadline": _NOW})],
+            _HITL_HOLD_PARK_NODE_SQL: [_Record({"id": job_id})],
+            _HITL_HOLD_INSERT_SQL: [_Record({"created_at": _NOW})],
         }
     )
     ctx = build_step_context(
@@ -1732,18 +1864,18 @@ async def test_wait_signal_hold_mint_spends_bounded_reads_and_one_mint_transacti
         raise AssertionError("a fresh wait must mint a hold and unwind as NodeHeldError")
 
     assert _shape(conn.wire) == [
-        "ledger_await",
-        "wait_job_shape",
-        "wait_marker_read",
-        "wait_answer_queue",
-        "wait_held_read",
-        "wait_abandoned_read",
-        "wait_epoch_read",
-        "hold_deadline",
+        "hitl.ledger_await",
+        "wait.job_shape",
+        "wait.marker_read",
+        "wait.answer_queue",
+        "wait.held_read",
+        "wait.abandoned_read",
+        "wait.epoch_read",
+        "hitl.hold_deadline",
         "BEGIN",
-        "hold_park_node",
-        "hold_insert",
-        "hold_notify",
+        "hitl.hold_park_node",
+        "hitl.hold_insert",
+        "notify.single",
         "COMMIT",
     ]
 
@@ -1756,10 +1888,10 @@ async def test_chain_barrier_settle_is_candidate_read_lock_settle_and_wake() -> 
     barrier_ids = [JobId(new_uuid()), JobId(new_uuid())]
     conn = _RecordingConn(
         {
-            "SELECT j.id\nFROM taskq.jobs j\nLEFT JOIN LATERAL": [
+            wsql.chain_barrier_settle_probe: [
                 _Record({"id": barrier_id}) for barrier_id in barrier_ids
             ],
-            "WITH armed AS (": [
+            wsql.chain_barrier_settle: [
                 _Record(
                     {
                         "released": 2,
@@ -1778,7 +1910,7 @@ async def test_chain_barrier_settle_is_candidate_read_lock_settle_and_wake() -> 
                     }
                 )
             ],
-            "WHERE j.id = ANY($1::uuid[])\n  AND j.status = 'pending'": [
+            wsql.chain_barrier_lock_candidates: [
                 _Record({"id": barrier_id}) for barrier_id in barrier_ids
             ],
         }
@@ -1792,10 +1924,10 @@ async def test_chain_barrier_settle_is_candidate_read_lock_settle_and_wake() -> 
 
     assert (settled.released, settled.released_ids) == (2, tuple(barrier_ids))
     assert _shape(conn.wire) == [
-        "barrier_settle_candidate_read",
-        "barrier_lock_candidates",
-        "barrier_settle",
-        "wake_queues",
+        "wf.chain_barrier_settle_probe",
+        "wf.chain_barrier_lock_candidates",
+        "wf.chain_barrier_settle",
+        "notify.batch",
     ]
 
 
@@ -1806,7 +1938,7 @@ async def test_on_terminal_settlement_is_one_bounded_batch_read_and_write() -> N
     flow_ids = [JobId(new_uuid()), JobId(new_uuid())]
     conn = _RecordingConn(
         {
-            "FOR UPDATE OF r SKIP LOCKED": [
+            _TERMINAL_HOOKS_BATCH_SQL: [
                 _Record(
                     {
                         "id": flow_id,
@@ -1833,7 +1965,7 @@ async def test_on_terminal_settlement_is_one_bounded_batch_read_and_write() -> N
                 )
                 for flow_id in flow_ids
             ],
-            "WITH target AS (\n    SELECT * FROM unnest": [_Record({"count": 2})],
+            _TERMINAL_HOOK_SETTLE_SQL: [_Record({"count": 2})],
         }
     )
 
@@ -1846,8 +1978,8 @@ async def test_on_terminal_settlement_is_one_bounded_batch_read_and_write() -> N
     assert settled == 2
     assert _shape(conn.wire) == [
         "BEGIN",
-        "terminal_hooks_batch",
-        "terminal_hook_settle",
+        "effects.terminal_hooks_batch",
+        "effects.terminal_hook_settle",
         "COMMIT",
     ]
 
@@ -1858,7 +1990,7 @@ async def test_read_map_aggregate_is_one_ordered_child_read() -> None:
     wsql = WorkflowSql.build(_SCHEMA_LABEL)
     conn = _RecordingConn(
         {
-            "FROM taskq.jobs\nWHERE parent_id = $1::uuid AND status = 'succeeded'": [
+            wsql.progress_child_results: [
                 _Record(
                     {
                         "id": new_job_id(),
@@ -1891,16 +2023,13 @@ async def test_read_map_aggregate_is_one_ordered_child_read() -> None:
 
     assert (read.value, read.children) == (3, 2)
     assert conn.wire == [wsql.progress_child_results]
-    assert _shape(conn.wire) == ["map_child_results"]
+    assert _shape(conn.wire) == ["wf.progress_child_results"]
     assert conn.wire[0].rstrip().endswith("ORDER BY id")
 
 
 # ── RunReviewer round trips ──────────────────────────────────────────────
 
 _BODY_COLUMN_READ = re.compile(r"\b(?:j|ja|jb|p|a|b)\.(?:payload|result)\b(?!\s+IS\s+NOT\s+NULL)")
-_TX_TOKENS = frozenset(
-    {"BEGIN", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE", "ROLLBACK TO SAVEPOINT"}
-)
 
 
 def _review_statements(wire: list[str]) -> list[str]:
@@ -1941,8 +2070,8 @@ async def test_run_reviewer_summary_is_four_metadata_queries_without_bodies() ->
     run_id = new_uuid()
     conn = _RecordingConn(
         {
-            "j.metadata->>'parent_step_key'": [_review_root_record(run_id)],
-            "WITH grouped AS (": [
+            _REVIEW_SQL.run_root: [_review_root_record(run_id)],
+            _REVIEW_SQL.run_node_summary: [
                 _Record(
                     {
                         "step_count": 1,
@@ -1955,8 +2084,8 @@ async def test_run_reviewer_summary_is_four_metadata_queries_without_bodies() ->
                     }
                 )
             ],
-            "ORDER BY (status = 'held') DESC": [],
-            "WITH receipt_children AS (": [],
+            _REVIEW_SQL.run_holds: [],
+            _REVIEW_SQL.run_child_flows: [],
         }
     )
 
@@ -1969,11 +2098,11 @@ async def test_run_reviewer_summary_is_four_metadata_queries_without_bodies() ->
     assert (review.step_count, review.steps_by_status) == (1, {"succeeded": 1})
     assert _shape(conn.wire) == [
         "BEGIN",
-        "statement_timeout_bound",
-        "review_run_root",
-        "review_run_node_summary",
-        "review_run_holds",
-        "review_child_flows",
+        "guc.set_statement_timeout_custom_plan",
+        "review.run_root",
+        "review.run_node_summary",
+        "review.run_holds",
+        "review.run_child_flows",
         "COMMIT",
     ]
     statements = _review_statements(conn.wire)
@@ -2042,15 +2171,13 @@ async def test_run_reviewer_step_io_hydrates_parents_in_bounded_batches() -> Non
 
     conn = _RecordingConn(
         {
-            "j.finished_at, j.error_class, j.error_message, j.metadata->>'blocking_reason'": [
-                _review_step_target_record(job_id)
-            ],
-            "WHERE l.job_id = $1::uuid AND l.status = 'failed'": [],
-            "WHERE l.job_id = $1::uuid AND l.status IN ('succeeded', 'failed')": [
+            _REVIEW_SQL.step_target_static: [_review_step_target_record(job_id)],
+            _REVIEW_SQL.ledger_after_terminal_capture_failed: [],
+            _REVIEW_SQL.ledger_after_terminal_capture: [
                 _Record({"attempt": 1, "status": "succeeded", "capture": None})
             ],
-            'FROM "taskq".wf_edge e': manifest,
-            'SELECT id, result\nFROM "taskq".jobs\nWHERE id = ANY($1::uuid[])': _hydrate,
+            _REVIEW_SQL.parent_manifest: manifest,
+            _REVIEW_SQL.hydrate_parents: _hydrate,
         }
     )
 
@@ -2064,13 +2191,13 @@ async def test_run_reviewer_step_io_hydrates_parents_in_bounded_batches() -> Non
     assert hydrate_sizes == [16, 1]
     assert _shape(conn.wire) == [
         "BEGIN",
-        "statement_timeout_bound",
-        "review_step_target",
-        "review_capture_failed_read",
-        "review_capture_read",
-        "review_parent_manifest",
-        "review_hydrate_parents",
-        "review_hydrate_parents",
+        "guc.set_statement_timeout_custom_plan",
+        "review.step_target_static",
+        "review.ledger_after_terminal_capture_failed",
+        "review.ledger_after_terminal_capture",
+        "review.parent_manifest",
+        "review.hydrate_parents",
+        "review.hydrate_parents",
         "COMMIT",
     ]
 
@@ -2135,8 +2262,8 @@ async def test_run_reviewer_default_diff_uses_no_body_columns_and_one_edge_read(
     b_id = new_job_id()
     conn = _RecordingConn(
         {
-            "FROM paired p": [_diff_pair_record("only", a_id, b_id)],
-            "SELECT e.child_id,": _diff_edge_records([a_id, b_id]),
+            _DIFF_SQL.run_steps: [_diff_pair_record("only", a_id, b_id)],
+            _DIFF_SQL.run_edges: _diff_edge_records([a_id, b_id]),
         }
     )
 
@@ -2148,9 +2275,9 @@ async def test_run_reviewer_default_diff_uses_no_body_columns_and_one_edge_read(
     assert [step.value_status for step in diff.steps] == ["unknown"]
     assert _shape(conn.wire) == [
         "BEGIN",
-        "statement_timeout_bound",
-        "review_diff_steps",
-        "review_diff_edges",
+        "guc.set_statement_timeout_custom_plan",
+        "diff.run_steps",
+        "diff.run_edges",
         "COMMIT",
     ]
     statements = _review_statements(conn.wire)
@@ -2168,15 +2295,15 @@ async def test_run_reviewer_value_targets_run_one_batched_equality_query() -> No
     a_tail, b_tail = new_job_id(), new_job_id()
     conn = _RecordingConn(
         {
-            "FROM paired p": [
+            _DIFF_SQL.run_steps: [
                 _diff_pair_record("branch", a_branch, b_branch, total_steps=2),
                 _diff_pair_record("tail", a_tail, b_tail, total_steps=2),
             ],
-            "SELECT e.child_id,": [
+            _DIFF_SQL.run_edges: [
                 *_diff_edge_records([a_branch, b_branch], parents_hash="h1"),
                 *_diff_edge_records([a_tail, b_tail], parents_hash="h2"),
             ],
-            "SELECT t.ord,\n       (a.result IS NOT NULL": [
+            _DIFF_SQL.compare_results: [
                 _Record({"ord": 0, "available": True, "equal": True}),
                 _Record({"ord": 1, "available": True, "equal": False}),
             ],
@@ -2194,12 +2321,52 @@ async def test_run_reviewer_value_targets_run_one_batched_equality_query() -> No
     }
     assert _shape(conn.wire) == [
         "BEGIN",
-        "statement_timeout_bound",
-        "review_diff_steps",
-        "review_diff_edges",
-        "review_compare_results",
+        "guc.set_statement_timeout_custom_plan",
+        "diff.run_steps",
+        "diff.run_edges",
+        "diff.compare_results",
         "COMMIT",
     ]
-    comparisons = [sql for sql in conn.wire if "a.result = b.result" in sql]
+    comparisons = [sql for sql in conn.wire if sql == _DIFF_SQL.compare_results]
     assert len(comparisons) == 1
     assert "unnest($1::int[], $2::uuid[], $3::uuid[])" in comparisons[0]
+
+
+def test_statement_label_registry_keeps_sibling_statements_distinct() -> None:
+    """Every registered production statement maps to a unique label so sibling
+    queries with shared prefixes or projections cannot silently substitute."""
+    assert len(set(_EXACT_SQL_LABELS.values())) == len(_EXACT_SQL_LABELS)
+
+    sibling_groups = (
+        [
+            _REVIEW_SQL.steps_page,
+            _REVIEW_SQL.steps_page_after,
+            _REVIEW_SQL.step_target_static,
+            _REVIEW_SQL.step_target_map_by_key,
+            _REVIEW_SQL.step_target_map_by_ledger,
+            _REVIEW_SQL.step_target_map,
+        ],
+        [
+            _WF_SQL.fork_edges,
+            _WF_SQL.fork_consumer_edges,
+            _WF_SQL.node_edge,
+            _WF_SQL.emit_edges,
+        ],
+        [
+            _WF_SQL.outbox_drain_consumers,
+            _WF_SQL.fork_children,
+            _WF_SQL.emit_children,
+        ],
+        [
+            _WF_SQL.ledger_claim,
+            _WF_SQL.ledger_substep_claim,
+            _WF_SQL.ledger_claim_if_live,
+        ],
+        [
+            _SQL.enqueue_select_by_key,
+            _WF_SQL.flow_run_read,
+        ],
+    )
+    for group in sibling_groups:
+        labels = _shape(group)
+        assert len(set(labels)) == len(group), f"colliding labels in sibling group: {labels}"

@@ -62,9 +62,8 @@ from tests.system_e2e._credential_isolation_support import (
     reset_scenario_schema,
     spawn_scenario_worker,
     wait_for_job_terminal,
-    wait_until,
 )
-from tests.system_e2e._harness import WorkerProc, graceful_stop, reap
+from tests.system_e2e._harness import WorkerProc, graceful_stop, reap, wait_until
 from tests.system_e2e._invariants import assert_balanced, assert_effects_balance
 
 pytestmark = [pytest.mark.system, pytest.mark.integration]
@@ -141,7 +140,9 @@ async def test_keyed_cost_admission_enforces_cost_without_side_effects_or_crosst
                 KeyedCostPayload(tenant_id="tenant-a", tokens=4.0),
                 tags=[_ADMISSION_TAG],
             )
-            first_row = await wait_for_job_terminal(conn, schema, first_tenant_a.job_id)
+            first_row = await wait_for_job_terminal(
+                conn, schema, first_tenant_a.job_id, workers=[worker]
+            )
             assert first_row["status"] == "succeeded", f"first job failed: {dict(first_row)}"
             assert await _effect_kinds(conn, schema, first_tenant_a.job_id) == ["start", "done"]
 
@@ -150,7 +151,9 @@ async def test_keyed_cost_admission_enforces_cost_without_side_effects_or_crosst
                 KeyedCostPayload(tenant_id="tenant-a", tokens=11.0),
                 tags=[_ADMISSION_TAG],
             )
-            over_row = await wait_for_job_terminal(conn, schema, over_capacity.job_id)
+            over_row = await wait_for_job_terminal(
+                conn, schema, over_capacity.job_id, workers=[worker]
+            )
             assert over_row["status"] == "failed", (
                 f"over-capacity job did not fail: {dict(over_row)}"
             )
@@ -183,7 +186,9 @@ async def test_keyed_cost_admission_enforces_cost_without_side_effects_or_crosst
                 KeyedCostPayload(tenant_id="tenant-a", tokens=6.0),
                 tags=[_ADMISSION_TAG],
             )
-            remainder_row = await wait_for_job_terminal(conn, schema, exact_remainder.job_id)
+            remainder_row = await wait_for_job_terminal(
+                conn, schema, exact_remainder.job_id, workers=[worker]
+            )
             assert remainder_row["status"] == "succeeded", (
                 "the refused admission must leave the bucket untouched so the exact "
                 f"remainder is admitted: {dict(remainder_row)}"
@@ -198,7 +203,9 @@ async def test_keyed_cost_admission_enforces_cost_without_side_effects_or_crosst
                 KeyedCostPayload(tenant_id="tenant-b", tokens=8.0),
                 tags=[_ADMISSION_TAG],
             )
-            other_row = await wait_for_job_terminal(conn, schema, other_tenant.job_id)
+            other_row = await wait_for_job_terminal(
+                conn, schema, other_tenant.job_id, workers=[worker]
+            )
             assert other_row["status"] == "succeeded", (
                 f"another tenant's independent bucket must stay unaffected: {dict(other_row)}"
             )
@@ -307,6 +314,7 @@ async def test_isolated_actor_crash_is_contained_and_survivors_complete_sibling_
                     "the isolated crash actor never wrote its child PID",
                     lambda: _read_pid_marker(crash_marker),
                     cap_secs=60.0,
+                    workers=[worker_a, worker_b],
                 )
             )
             child_pids.append(crash_child_pid)
@@ -322,7 +330,9 @@ async def test_isolated_actor_crash_is_contained_and_survivors_complete_sibling_
                 queue=ISO_SIBLING_QUEUE,
                 tags=[_ISOLATION_TAG],
             )
-            sibling_row = await wait_for_job_terminal(conn, schema, sibling_handle.job_id)
+            sibling_row = await wait_for_job_terminal(
+                conn, schema, sibling_handle.job_id, workers=[worker_a, worker_b]
+            )
             assert sibling_row["status"] == "succeeded", f"sibling job failed: {dict(sibling_row)}"
             sibling_result = parse_job_result(sibling_row)
             assert sibling_result["result"] == 42
@@ -334,16 +344,18 @@ async def test_isolated_actor_crash_is_contained_and_survivors_complete_sibling_
             assert worker_a.proc.poll() is None and worker_b.proc.poll() is None
 
             crash_gate.write_text("release", encoding="utf-8")
-            crash_row = await wait_for_job_terminal(conn, schema, crash_handle.job_id)
+            crash_row = await wait_for_job_terminal(
+                conn, schema, crash_handle.job_id, workers=[worker_a, worker_b]
+            )
             assert crash_row["status"] == "failed", f"crash job did not fail: {dict(crash_row)}"
             assert crash_row["error_class"] == "IsolatedProcessCrashedError"
             assert int(crash_row["attempt"]) == 1
             assert "returncode=23" in str(crash_row["error_message"])
-            await wait_for_condition(
+            await wait_until(
+                "the crashed isolated child must be reaped",
                 lambda: pid_is_gone(crash_child_pid),
-                description="the crashed isolated child must be reaped",
-                timeout=30.0,
-                poll_interval=0.05,
+                cap_secs=30.0,
+                workers=[worker_a, worker_b],
             )
             assert worker_a.proc.poll() is None, (
                 "an isolated child crash must not kill the parent worker"
@@ -355,7 +367,9 @@ async def test_isolated_actor_crash_is_contained_and_survivors_complete_sibling_
                 queue=ISO_PRIMARY_QUEUE,
                 tags=[_ISOLATION_TAG],
             )
-            follow_row = await wait_for_job_terminal(conn, schema, follow_handle.job_id)
+            follow_row = await wait_for_job_terminal(
+                conn, schema, follow_handle.job_id, workers=[worker_a, worker_b]
+            )
             assert follow_row["status"] == "succeeded", (
                 f"the surviving worker did not complete follow-up work: {dict(follow_row)}"
             )

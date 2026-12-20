@@ -153,11 +153,15 @@ async def record_event(
         await conn.close()
 
 
+_GATE_WAIT_TIMEOUT_S = 180.0
+
+
 async def _await_gate(ctx: StepContext, label: str) -> None:
-    """Block until the test creates the scenario's release file for this run."""
+    """Wait for the test's release file for this run, failing with TimeoutError if orphaned."""
     path = Path(os.environ["TASKQ_WF_RECOVERY_GATES"]) / f"{label}-{ctx.flow_id}.release"
-    while not path.exists():  # noqa: ASYNC110  # Why: a file created by the test process is the only cross-process release channel; one stat per 20 ms tick is the mechanism.
-        await asyncio.sleep(0.02)
+    async with asyncio.timeout(_GATE_WAIT_TIMEOUT_S):
+        while not path.exists():  # noqa: ASYNC110  # Why: a file created by the test process is the cross-process release channel; polling every 20 ms inside the bounded timeout is the wait mechanism.
+            await asyncio.sleep(0.02)
 
 
 # ── shared payload and result models ────────────────────────────────────

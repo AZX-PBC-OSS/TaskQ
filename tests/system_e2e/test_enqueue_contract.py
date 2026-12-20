@@ -35,7 +35,7 @@ from taskq.testing.fixtures import ModulePgSchema
 from taskq.web._token_auth import token_auth
 from taskq.web.enqueue import create_router as create_enqueue_router
 from taskq.web.runs import create_router as create_runs_router
-from tests.system_e2e._harness import WorkerProc
+from tests.system_e2e._harness import WorkerProc, reap_workers, wait_until
 from tests.system_e2e._run_review_contract_enqueue import (
     ENQUEUE_CONTRACT_ACTOR,
     ENQUEUE_CONTRACT_QUEUE,
@@ -43,10 +43,8 @@ from tests.system_e2e._run_review_contract_enqueue import (
 )
 from tests.system_e2e._run_review_contract_support import (
     ENQUEUE_WORKER_ENTRY,
-    reap_workers,
     reset_contract_schema,
     spawn_contract_worker,
-    wait_until,
 )
 
 pytestmark = [pytest.mark.system, pytest.mark.integration]

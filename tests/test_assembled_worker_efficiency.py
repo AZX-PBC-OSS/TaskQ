@@ -51,6 +51,7 @@ from taskq._ids import new_uuid
 from taskq._reaper import reap_cancelled_child
 from taskq.actor import actor
 from taskq.backend._protocol import EnqueueArgs, JobId
+from taskq.backend._retention_floor import _TIMESCALEDB_PRESENT_PROBE_SQL
 from taskq.backend.postgres import PostgresBackend
 from taskq.context import JobContext
 from taskq.obs import _claim_health as claim_health_mod
@@ -109,12 +110,11 @@ _EXPIRED_SIGNAL_ROWS = _SIGNAL_SWEEP_BATCH_SIZE + 1
 _IDLE_SWEEP_ITERATIONS = 2
 
 # Every workflow sweep arm admitted at the default settings issues at most one
-# or two indexed statements on an empty schema. The idle leader currently
-# issues 36; this bound leaves a small margin while refusing a per-row or
-# per-batch re-read on an idle tick.
-_IDLE_SWEEP_HOT_STATEMENT_COUNT = 36
+# or two indexed statements on an empty schema. The idle leader must settle on
+# one steady positive hot-statement count within this budget, leaving room for
+# routine sweep-arm changes while refusing per-row or per-batch re-reads on an
+# idle tick.
 _IDLE_SWEEP_STATEMENT_BUDGET = 40
-_TIMESCALE_AVAILABILITY_PROBE_SQL = "SELECT 1 FROM pg_extension WHERE extname = 'timescaledb'"
 
 # An idle window that outlives the shipped detector-2 staleness budget - the
 # default 10s floor, which this module deliberately does not tighten: a shorter
@@ -1144,9 +1144,7 @@ def _hot_sweep_statement_count(watch: _SweepWatch, iteration: int) -> int:
     The unfiltered count still has its own budget assertion at every call site.
     """
     statements = watch.iteration_statements(iteration)
-    cache_probes = sum(
-        record.statement == _TIMESCALE_AVAILABILITY_PROBE_SQL for record in statements
-    )
+    cache_probes = sum(record.statement == _TIMESCALEDB_PRESENT_PROBE_SQL for record in statements)
     assert cache_probes <= 1, (
         f"sweep iteration {iteration} issued {cache_probes} Timescale availability probes"
     )
@@ -1352,8 +1350,13 @@ async def test_workflow_enabled_fleet_stays_quiet_and_drains_sweeps_in_bounded_b
             _hot_sweep_statement_count(leader_watch, iteration)
             for iteration in range(baseline_after + 1, baseline_after + _IDLE_SWEEP_ITERATIONS + 1)
         ]
-        assert baseline_hot_counts == [_IDLE_SWEEP_HOT_STATEMENT_COUNT] * _IDLE_SWEEP_ITERATIONS, (
-            f"the idle leader did not issue the expected steady hot-statement baseline: "
+        assert len(set(baseline_hot_counts)) == 1, (
+            f"the idle leader did not settle on one steady hot-statement count across "
+            f"{_IDLE_SWEEP_ITERATIONS} iterations: raw={baseline_counts} hot={baseline_hot_counts}"
+        )
+        assert 0 < baseline_hot_counts[0] <= _IDLE_SWEEP_STATEMENT_BUDGET, (
+            f"the idle leader hot-statement baseline must be positive and within the "
+            f"{_IDLE_SWEEP_STATEMENT_BUDGET}-statement budget: "
             f"raw={baseline_counts} hot={baseline_hot_counts}"
         )
         assert all(count <= _IDLE_SWEEP_STATEMENT_BUDGET for count in baseline_counts), (

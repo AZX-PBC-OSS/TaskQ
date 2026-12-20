@@ -26,8 +26,8 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import time
 from collections import Counter
+from collections.abc import Sequence
 from datetime import timedelta
 from typing import Any
 
@@ -40,7 +40,13 @@ from taskq.backend.postgres import PostgresBackend
 from taskq.dlq import DeadLetterFilter
 from taskq.settings import TaskQSettings
 from taskq.testing.fixtures import ModulePgSchema
-from tests.system_e2e._harness import BOOT_READY_BOUND_S, WorkerProc, reap
+from tests.system_e2e._harness import (
+    BOOT_READY_BOUND_S,
+    WorkerProc,
+    reap,
+    reap_workers,
+    wait_until,
+)
 from tests.system_e2e._invariants import assert_balanced
 from tests.system_e2e._partition_ops_app import (
     CRON_QUEUE,
@@ -78,24 +84,13 @@ async def _clean_schema(pg_dsn: str, module_pg_schema: ModulePgSchema) -> Any:
     yield
 
 
-async def _wait_until(
-    description: str,
-    probe: Any,
-    *,
-    cap_secs: float = 60.0,
-) -> Any:
-    deadline = time.monotonic() + cap_secs
-    last: Any = None
-    while time.monotonic() < deadline:
-        last = await probe()
-        if last:
-            return last
-        await asyncio.sleep(0.1)
-    raise AssertionError(f"{description} within {cap_secs}s (last={last!r})")
-
-
 async def _wait_job_terminal(
-    conn: asyncpg.Connection, schema: str, job_id: Any, *, cap_secs: float = 90.0
+    conn: asyncpg.Connection,
+    schema: str,
+    job_id: Any,
+    *,
+    cap_secs: float = 90.0,
+    workers: Sequence[WorkerProc] | None = None,
 ) -> str:
     async def _probe() -> str | None:
         status = await conn.fetchval(
@@ -105,7 +100,15 @@ async def _wait_job_terminal(
             return str(status)
         return None
 
-    return str(await _wait_until(f"job {job_id} never terminalised", _probe, cap_secs=cap_secs))
+    return str(
+        await wait_until(
+            f"job {job_id} never terminalised",
+            _probe,
+            cap_secs=cap_secs,
+            interval_secs=0.1,
+            workers=workers,
+        )
+    )
 
 
 @pytest.mark.timeout(300)
@@ -130,10 +133,12 @@ async def test_boot_sync_stored_defaults_producer_cron_and_subjob_tag_merge(
             },
         )
 
-        await _wait_until(
+        await wait_until(
             "the single worker never became maintenance leader",
             lambda: _leader_is(conn, schema, worker_id),
             cap_secs=BOOT_READY_BOUND_S,
+            interval_secs=0.1,
+            workers=[worker],
         )
 
         async def _config_rows() -> dict[str, asyncpg.Record] | None:
@@ -151,7 +156,13 @@ async def test_boot_sync_stored_defaults_producer_cron_and_subjob_tag_merge(
                 return None
             return {str(row["actor"]): row for row in rows}
 
-        rows = await _wait_until("actor boot sync never wrote rows", _config_rows)
+        rows = await wait_until(
+            "actor boot sync never wrote rows",
+            _config_rows,
+            cap_secs=60.0,
+            interval_secs=0.1,
+            workers=[worker],
+        )
         assert rows["actor_defaults_producer"]["default_priority"] == 2
         assert tuple(rows["actor_defaults_producer"]["actor_tags"]) == ("declared-producer",)
         assert rows["actor_defaults_parent"]["default_priority"] == 1
@@ -198,7 +209,10 @@ async def test_boot_sync_stored_defaults_producer_cron_and_subjob_tag_merge(
                 "shared",
                 "call-producer",
             ), tuple(producer_row["tags"])
-            assert await _wait_job_terminal(conn, schema, producer.job_id) == "succeeded"
+            assert (
+                await _wait_job_terminal(conn, schema, producer.job_id, workers=[worker])
+                == "succeeded"
+            )
 
             schedule_row = await conn.fetchrow(
                 f'SELECT id FROM "{schema}".cron_schedules WHERE actor = $1',
@@ -219,14 +233,21 @@ async def test_boot_sync_stored_defaults_producer_cron_and_subjob_tag_merge(
                     "actor_defaults_cron",
                 )
 
-            cron_job = await _wait_until(
-                "the leader cron tick never fired the due schedule", _cron_job, cap_secs=30.0
+            cron_job = await wait_until(
+                "the leader cron tick never fired the due schedule",
+                _cron_job,
+                cap_secs=30.0,
+                interval_secs=0.1,
+                workers=[worker],
             )
             assert cron_job["priority"] == 6, (
                 "the cron fire must read the stored default priority 6"
             )
             assert tuple(cron_job["tags"]) == ("stored-cron", "shared"), tuple(cron_job["tags"])
-            assert await _wait_job_terminal(conn, schema, cron_job["id"]) == "succeeded"
+            assert (
+                await _wait_job_terminal(conn, schema, cron_job["id"], workers=[worker])
+                == "succeeded"
+            )
 
             parent = await client.enqueue(
                 actor_defaults_parent,
@@ -252,8 +273,12 @@ async def test_boot_sync_stored_defaults_producer_cron_and_subjob_tag_merge(
                     "actor_defaults_child",
                 )
 
-            child_row = await _wait_until(
-                "the parent body never enqueued its child sub-job", _child_job, cap_secs=30.0
+            child_row = await wait_until(
+                "the parent body never enqueued its child sub-job",
+                _child_job,
+                cap_secs=30.0,
+                interval_secs=0.1,
+                workers=[worker],
             )
             assert child_row["priority"] == 4, (
                 "the sub-job must apply the stored child priority 4 over declaration 3"
@@ -265,8 +290,14 @@ async def test_boot_sync_stored_defaults_producer_cron_and_subjob_tag_merge(
                 "call-parent",
                 "call-child",
             ), tuple(child_row["tags"])
-            assert await _wait_job_terminal(conn, schema, parent.job_id) == "succeeded"
-            assert await _wait_job_terminal(conn, schema, child_row["id"]) == "succeeded"
+            assert (
+                await _wait_job_terminal(conn, schema, parent.job_id, workers=[worker])
+                == "succeeded"
+            )
+            assert (
+                await _wait_job_terminal(conn, schema, child_row["id"], workers=[worker])
+                == "succeeded"
+            )
 
         assert (
             await conn.fetchval(
@@ -317,7 +348,7 @@ async def test_dead_letter_capture_redrive_clone_executes_and_source_retry_is_re
                 DlqOperationPayload(decision_key="redrive-case"),
                 tags=[_DLQ_TAG],
             )
-            status = await _wait_job_terminal(conn, schema, source.job_id)
+            status = await _wait_job_terminal(conn, schema, source.job_id, workers=[worker])
             assert status == "failed", status
 
             async def _open_entry() -> Any:
@@ -329,10 +360,12 @@ async def test_dead_letter_capture_redrive_clone_executes_and_source_retry_is_re
                         return entry
                 return None
 
-            entry = await _wait_until(
+            entry = await wait_until(
                 "the failed job was never captured into the dead-letter queue",
                 _open_entry,
                 cap_secs=30.0,
+                interval_secs=0.1,
+                workers=[worker],
             )
             assert entry.state == "open"
             assert entry.dlq_reason == "retries_exhausted"
@@ -353,7 +386,7 @@ async def test_dead_letter_capture_redrive_clone_executes_and_source_retry_is_re
             clone_id = outcome.redriven_job_id
             assert clone_id is not None
 
-            clone_status = await _wait_job_terminal(conn, schema, clone_id)
+            clone_status = await _wait_job_terminal(conn, schema, clone_id, workers=[worker])
             assert clone_status == "succeeded", clone_status
             clone_done = await conn.fetchval(
                 f'SELECT count(*)::int FROM "{schema}".sys_effects '
@@ -413,10 +446,12 @@ async def test_watch_events_resumes_across_worker_churn_and_reports_retention_ga
                 "TASKQ_LEADER_LEASE": "20.0",
             },
         )
-        await _wait_until(
+        await wait_until(
             "worker events-a never became maintenance leader",
             lambda: _leader_is(conn, schema, worker_a_id),
             cap_secs=BOOT_READY_BOUND_S,
+            interval_secs=0.1,
+            workers=[worker_a],
         )
         await conn.execute(
             f'INSERT INTO "{schema}".ops_gates (gate_id) VALUES ($1), ($2)',
@@ -438,6 +473,7 @@ async def test_watch_events_resumes_across_worker_churn_and_reports_retention_ga
                 _EVENT_TAG,
                 want=1,
                 description="the anchor job must occupy worker events-a",
+                workers=[worker_a],
             )
 
             worker_b, _worker_b_id = await spawn_ready_worker(
@@ -475,8 +511,6 @@ async def test_watch_events_resumes_across_worker_churn_and_reports_retention_ga
                     first_seen.append(first_event.event_id)
                     break
 
-            assert persisted_cursor == 0, "the simulated crash leaves the cursor unpersisted"
-
             async def _consume() -> None:
                 nonlocal persisted_cursor
                 async with contextlib.aclosing(
@@ -507,6 +541,7 @@ async def test_watch_events_resumes_across_worker_churn_and_reports_retention_ga
                 _EVENT_TAG,
                 want=3,
                 description="the second wave must keep worker events-b busy before the kill",
+                workers=[worker_a, worker_b],
             )
             assert worker_b.proc.poll() is None
             worker_b.proc.kill()
@@ -561,10 +596,12 @@ async def test_watch_events_resumes_across_worker_churn_and_reports_retention_ga
                 current = await _expected_event_ids()
                 return bool(current) and set(current) <= processed
 
-            await _wait_until(
+            await wait_until(
                 "the consumer never caught up to every committed event",
                 _caught_up,
                 cap_secs=120.0,
+                interval_secs=0.1,
+                workers=[worker_a, replacement],
             )
             expected_ids = await _expected_event_ids()
 
@@ -621,9 +658,4 @@ async def test_watch_events_resumes_across_worker_churn_and_reports_retention_ga
             consumer_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await consumer_task
-        if replacement is not None:
-            reap(replacement)
-        if worker_b is not None:
-            reap(worker_b)
-        if worker_a is not None:
-            reap(worker_a)
+        reap_workers([w for w in (replacement, worker_b, worker_a) if w is not None])

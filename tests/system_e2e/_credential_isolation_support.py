@@ -17,7 +17,7 @@ import json
 import os
 import secrets
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -34,7 +34,12 @@ from tests.system_e2e._credential_isolation_provider import (
 from tests.system_e2e._credential_isolation_provider import (
     PROVIDER_REF,
 )
-from tests.system_e2e._harness import WorkerProc, reap, scoped_dsn, spawn_joined_worker
+from tests.system_e2e._harness import (
+    WorkerProc,
+    scoped_dsn,
+    spawn_joined_worker_with_id,
+    wait_until,
+)
 
 WORKER_ENTRY = "tests.system_e2e._credential_isolation_entry"
 ADMISSION_WORKER_ENTRY = "tests.system_e2e._credential_isolation_admission_entry"
@@ -75,46 +80,15 @@ async def spawn_scenario_worker(
     log_sink: str | None = None,
 ) -> tuple[WorkerProc, str]:
     """Spawn one real joined worker and return it with its workers row id."""
-    worker: WorkerProc | None = None
-    try:
-        worker = await spawn_joined_worker(
-            conn,
-            pg_dsn,
-            schema,
-            tag,
-            extra_env=extra_env,
-            entry=entry,
-            log_sink=log_sink,
-        )
-        worker_id = await conn.fetchval(
-            f'SELECT id::text FROM "{schema}".workers WHERE pid = $1', worker.proc.pid
-        )
-        if worker_id is None:
-            raise AssertionError(f"worker {tag} (pid {worker.proc.pid}) has no workers row")
-        return worker, str(worker_id)
-    except BaseException:
-        if worker is not None:
-            reap(worker)
-        raise
-
-
-async def wait_until(
-    description: str,
-    condition: Any,
-    *,
-    cap_secs: float = 60.0,
-) -> Any:
-    """Poll *condition* until it returns a truthy value or fail naming the gap."""
-    deadline = time.monotonic() + cap_secs
-    last: Any = None
-    while time.monotonic() < deadline:
-        last = condition()
-        if hasattr(last, "__await__"):
-            last = await last
-        if last:
-            return last
-        await asyncio.sleep(0.05)
-    raise AssertionError(f"{description} within {cap_secs}s (last={last!r})")
+    return await spawn_joined_worker_with_id(
+        conn,
+        pg_dsn,
+        schema,
+        tag,
+        extra_env=extra_env,
+        entry=entry,
+        log_sink=log_sink,
+    )
 
 
 async def wait_for_job_terminal(
@@ -123,11 +97,11 @@ async def wait_for_job_terminal(
     job_id: Any,
     *,
     cap_secs: float = 120.0,
+    workers: Sequence[WorkerProc] | None = None,
 ) -> asyncpg.Record:
     """Return the job row once it reaches a terminal status."""
-    deadline = time.monotonic() + cap_secs
-    row: asyncpg.Record | None = None
-    while time.monotonic() < deadline:
+
+    async def _terminal_row() -> asyncpg.Record | None:
         row = await conn.fetchrow(
             f"SELECT id, status::text AS status, attempt, error_class, error_message, result "
             f'FROM "{schema}".jobs WHERE id = $1',
@@ -135,10 +109,13 @@ async def wait_for_job_terminal(
         )
         if row is not None and str(row["status"]) in _TERMINAL_STATUSES:
             return row
-        await asyncio.sleep(0.05)
-    current = None if row is None else str(row["status"])
-    raise AssertionError(
-        f"job {job_id} never reached a terminal status within {cap_secs}s (last status={current!r})"
+        return None
+
+    return await wait_until(
+        f"job {job_id} reached a terminal status",
+        _terminal_row,
+        cap_secs=cap_secs,
+        workers=workers,
     )
 
 

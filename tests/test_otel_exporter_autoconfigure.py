@@ -369,6 +369,7 @@ print("SCRAPE_PORT:" + str([e.get("port") for e in events if e["event"] == "otel
     assert out["SCRAPE_PORT"] == "[9464]"
 
 
+@pytest.mark.prometheus
 def test_prometheus_env_write_is_scoped_to_the_sdk_call() -> None:
     """The port and host the worker hands the SDK's reader are written as
     environment variables because the reader reads nothing else, but the
@@ -392,7 +393,7 @@ print("BOUND_HOST:" + str(line.get("prometheus_host")))
 print("PROM_PORT_AFTER:" + str(os.environ.get("OTEL_EXPORTER_PROMETHEUS_PORT")))
 print("PROM_HOST_AFTER:" + str(os.environ.get("OTEL_EXPORTER_PROMETHEUS_HOST")))
 """,
-        env={"OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4317"},
+        env={},
     )
     assert out["OUTCOME"] == "configured"
     assert out["BOUND_PORT"] == str(port)
@@ -401,6 +402,7 @@ print("PROM_HOST_AFTER:" + str(os.environ.get("OTEL_EXPORTER_PROMETHEUS_HOST")))
     assert out["PROM_HOST_AFTER"] == "None"
 
 
+@pytest.mark.prometheus
 def test_metrics_host_overrides_health_host_for_the_scrape_listener() -> None:
     """Probes and the scrape may need different interfaces: the health TCP
     listener follows TASKQ_HEALTH_HOST while the scrape follows
@@ -427,6 +429,7 @@ print("BOUND_HOST:" + str(line.get("prometheus_host")))
     assert out["BOUND_HOST"] == "127.0.0.1"
 
 
+@pytest.mark.prometheus
 def test_metrics_host_unset_falls_back_to_the_health_host() -> None:
     pytest.importorskip("opentelemetry.exporter.prometheus")
     with socket.socket() as probe:
@@ -447,6 +450,7 @@ print("BOUND_HOST:" + str(line.get("prometheus_host")))
     assert out["BOUND_HOST"] == "0.0.0.0"  # noqa: S104  # Why: asserting the documented all-interfaces fallback, not binding one.
 
 
+@pytest.mark.prometheus
 def test_metrics_port_bind_failure_fails_the_startup_loudly() -> None:
     """A scrape listener the operator asked for and cannot get must fail the
     worker's startup, the same contract the health TCP listener keeps: an
@@ -477,6 +481,7 @@ except OtelExporterConfigurationError as exc:
     assert out["IS_BIND_ERROR"] == "True"
 
 
+@pytest.mark.prometheus
 def test_metrics_port_serves_the_worker_series_over_http() -> None:
     """``TASKQ_METRICS_PORT`` + the prometheus extra: the installed meter
     provider carries a Prometheus reader bound on the port, and a series

@@ -8,13 +8,12 @@ those helpers here keeps the scenarios focused on the behaviour they prove.
 
 from __future__ import annotations
 
-import asyncio
-import time
+from collections.abc import Sequence
 
 import asyncpg
 
 from taskq.testing.pg import reset_schema
-from tests.system_e2e._harness import WorkerProc, reap, spawn_joined_worker
+from tests.system_e2e._harness import WorkerProc, spawn_joined_worker_with_id, wait_until
 from tests.system_e2e._partition_ops_app import reset_support_tables
 
 WORKER_ENTRY = "tests.system_e2e._partition_ops_entry"
@@ -34,26 +33,14 @@ async def spawn_ready_worker(
     extra_env: dict[str, str],
 ) -> tuple[WorkerProc, str]:
     """Spawn one real joined worker and return it with its workers row id."""
-    worker: WorkerProc | None = None
-    try:
-        worker = await spawn_joined_worker(
-            conn,
-            pg_dsn,
-            schema,
-            tag,
-            extra_env=extra_env,
-            entry=WORKER_ENTRY,
-        )
-        worker_id = await conn.fetchval(
-            f'SELECT id::text FROM "{schema}".workers WHERE pid = $1', worker.proc.pid
-        )
-        if worker_id is None:
-            raise AssertionError(f"worker {tag} (pid {worker.proc.pid}) has no workers row")
-        return worker, str(worker_id)
-    except BaseException:
-        if worker is not None:
-            reap(worker)
-        raise
+    return await spawn_joined_worker_with_id(
+        conn,
+        pg_dsn,
+        schema,
+        tag,
+        extra_env=extra_env,
+        entry=WORKER_ENTRY,
+    )
 
 
 async def wait_for_running_actor_starts(
@@ -64,11 +51,11 @@ async def wait_for_running_actor_starts(
     want: int,
     description: str,
     cap_secs: float = 60.0,
+    workers: Sequence[WorkerProc] | None = None,
 ) -> None:
     """Wait until *want* tagged jobs are past admission and inside their body."""
-    deadline = time.monotonic() + cap_secs
-    count = 0
-    while time.monotonic() < deadline:
+
+    async def _enough_started() -> bool:
         count = int(
             await conn.fetchval(
                 f'SELECT count(DISTINCT e.job_id)::int FROM "{schema}".sys_effects e '
@@ -78,7 +65,12 @@ async def wait_for_running_actor_starts(
                 tag,
             )
         )
-        if count >= want:
-            return
-        await asyncio.sleep(0.1)
-    raise AssertionError(f"{description}: observed {count} < {want} within {cap_secs}s")
+        return count >= want
+
+    await wait_until(
+        f"{description} (want >= {want} running starts)",
+        _enough_started,
+        cap_secs=cap_secs,
+        interval_secs=0.1,
+        workers=workers,
+    )

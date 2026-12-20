@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -24,21 +24,29 @@ import asyncpg
 from taskq.backend._protocol import JobId
 from taskq.testing.pg import reset_schema
 from taskq.workflows import CompiledWorkflow, FlowRunner, RunClaim
-from tests.system_e2e._harness import WorkerProc, reap, spawn_joined_worker
+from tests.system_e2e._harness import (
+    HEARTBEAT_INTERVAL_S,
+    LOCK_LEASE_S,
+    SWEEP_INTERVAL_S,
+    WorkerProc,
+    spawn_joined_worker_with_id,
+    wait_until,
+)
 from tests.system_e2e._wf_recovery_app import WORKER_QUEUES, reset_support_tables
 
 WORKER_ENTRY = "tests.system_e2e._wf_recovery_entry"
 
-#: Worker timings: the leader lease and lock lease are shortened so a SIGKILL
-#: reclaim and a killed-leader failover complete inside the scenario bound,
-#: while still clearing the settings' heartbeat cascade floor (4.5 s).
+#: Worker timings: use the shared 8.0 s lock lease and a 12.0 s leader lease so
+#: gated step bodies keep comfortable heartbeat margin above the 4.5 s settings
+#: cascade floor while SIGKILL reclaim and leader failover still finish well
+#: inside the 90 s scenario wait caps.
 WORKER_ENV: dict[str, str] = {
     "TASKQ_QUEUES": WORKER_QUEUES,
-    "TASKQ_LEADER_LEASE": "5.0",
-    "TASKQ_LOCK_LEASE": "5.0",
-    "TASKQ_HEARTBEAT_INTERVAL": "0.5",
+    "TASKQ_LEADER_LEASE": "12.0",
+    "TASKQ_LOCK_LEASE": str(LOCK_LEASE_S),
+    "TASKQ_HEARTBEAT_INTERVAL": str(HEARTBEAT_INTERVAL_S),
     "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "0.5",
-    "TASKQ_SWEEP_INTERVAL": "1.0",
+    "TASKQ_SWEEP_INTERVAL": str(SWEEP_INTERVAL_S),
 }
 
 
@@ -62,10 +70,16 @@ async def create_flow(
         return await runner.create_flow(**kwargs)
 
 
-async def wait_leader(conn: asyncpg.Connection, schema: str) -> str:
+async def wait_leader(
+    conn: asyncpg.Connection,
+    schema: str,
+    *,
+    workers: Sequence[WorkerProc] | None = None,
+) -> str:
     leader = await wait_until(
         "the worker fleet elected a maintenance leader",
         lambda: leader_id(conn, schema),
+        workers=workers,
     )
     return str(leader)
 
@@ -89,33 +103,15 @@ async def spawn_recovery_worker(
     env = {**WORKER_ENV, "TASKQ_WF_RECOVERY_GATES": os.fspath(gates_dir)}
     if extra_env:
         env.update(extra_env)
-    worker: WorkerProc | None = None
-    try:
-        worker = await spawn_joined_worker(
-            conn,
-            pg_dsn,
-            schema,
-            tag,
-            extra_env=env,
-            entry=WORKER_ENTRY,
-            log_sink=os.fspath(log_sink) if log_sink is not None else None,
-        )
-        worker_id = await conn.fetchval(
-            f'SELECT id::text FROM "{schema}".workers WHERE pid = $1', worker.proc.pid
-        )
-        if worker_id is None:
-            raise AssertionError(f"worker {tag} (pid {worker.proc.pid}) has no workers row")
-        return worker, str(worker_id)
-    except BaseException:
-        if worker is not None:
-            reap(worker)
-        raise
-
-
-def reap_workers(workers: list[WorkerProc]) -> None:
-    """Reap every spawned worker and remove its unique health socket file."""
-    for worker in workers:
-        reap(worker)
+    return await spawn_joined_worker_with_id(
+        conn,
+        pg_dsn,
+        schema,
+        tag,
+        extra_env=env,
+        entry=WORKER_ENTRY,
+        log_sink=log_sink,
+    )
 
 
 async def kill_worker(worker: WorkerProc) -> int:
@@ -136,25 +132,6 @@ def json_object(raw: object) -> dict[str, Any]:
     decoded = decode_json(raw)
     assert isinstance(decoded, dict), f"expected a JSON object, got {decoded!r}"
     return {str(key): value for key, value in decoded.items()}
-
-
-async def wait_until(
-    description: str,
-    probe: Any,
-    *,
-    cap_secs: float = 90.0,
-) -> Any:
-    """Poll a durable condition until it is truthy or the bound expires."""
-    deadline = time.monotonic() + cap_secs
-    last: Any = None
-    while time.monotonic() < deadline:
-        last = probe()
-        if hasattr(last, "__await__"):
-            last = await last
-        if last:
-            return last
-        await asyncio.sleep(0.05)
-    raise AssertionError(f"{description} within {cap_secs}s (last={last!r})")
 
 
 async def flow_root_ids(conn: asyncpg.Connection, schema: str, workflow_name: str) -> list[JobId]:
@@ -208,18 +185,11 @@ async def wait_root_status(
     expected: str,
     *,
     cap_secs: float = 90.0,
-    workers: list[WorkerProc] | None = None,
+    workers: Sequence[WorkerProc] | None = None,
 ) -> asyncpg.Record:
-    """Wait for the run root's status, failing fast if a worker died."""
-    worker_list = workers or []
+    """Wait for the run root's status, failing fast if a watched worker died."""
 
     async def _reached() -> bool:
-        for worker in worker_list:
-            if worker.poll() is not None:
-                raise AssertionError(
-                    f"worker pid {worker.proc.pid} exited rc={worker.returncode} "
-                    f"while waiting for run {flow_id} to reach {expected!r}"
-                )
         status = await conn.fetchval(
             f'SELECT status::text FROM "{schema}".jobs WHERE id = $1', flow_id
         )
@@ -229,6 +199,7 @@ async def wait_root_status(
         f"run {flow_id} reached {expected!r}",
         _reached,
         cap_secs=cap_secs,
+        workers=workers,
     )
     return await flow_root_row(conn, schema, flow_id)
 
@@ -297,25 +268,18 @@ async def wait_events(
     event: str | None = None,
     predicate: Any,
     description: str,
-    workers: list[WorkerProc] | None = None,
+    workers: Sequence[WorkerProc] | None = None,
     cap_secs: float = 90.0,
 ) -> list[dict[str, Any]]:
     """Wait until the matching event rows satisfy *predicate*."""
     observed: list[dict[str, Any]] = []
-    worker_list = workers or []
 
     async def _found() -> bool:
         nonlocal observed
-        for worker in worker_list:
-            if worker.poll() is not None:
-                raise AssertionError(
-                    f"worker pid {worker.proc.pid} exited rc={worker.returncode} "
-                    f"while waiting for: {description}"
-                )
         observed = await events(conn, schema, flow_id=flow_id, event=event)
         return bool(predicate(observed))
 
-    await wait_until(description, _found, cap_secs=cap_secs)
+    await wait_until(description, _found, cap_secs=cap_secs, workers=workers)
     return observed
 
 

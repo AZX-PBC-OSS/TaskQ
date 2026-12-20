@@ -131,6 +131,7 @@ from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._sql_review import (  # pyright: ignore[reportPrivateUsage]  # Why: EXPLAIN pins must audit the production run-review statements directly.
     review_sql,
 )
+from tests._dispatch_explain import plan_nodes, plan_tree
 
 pytestmark = [pytest.mark.integration, pytest.mark.load_sensitive]
 
@@ -257,38 +258,23 @@ async def archive_seeded(pg_dsn: str, scan_schema: str) -> None:
 
 def _walk(plan: dict[str, Any]) -> list[dict[str, Any]]:
     """Every plan node, flattened, parents before children."""
-    out: list[dict[str, Any]] = []
-    stack = [plan]
-    while stack:
-        node = stack.pop()
-        out.append(node)
-        stack.extend(node.get("Plans") or [])
-    return out
+    return list(plan_tree(plan))
 
 
 def _widest_row_touches(plan: dict[str, Any]) -> tuple[float, str]:
-    """(rows touched, label) for the widest node — the bounded-work oracle.
+    """(rows touched, label) for the widest node as the bounded-work oracle.
 
-    Touched = ``(Actual Rows + Rows Removed by Filter) * Actual Loops``:
-    every row the node VISITED, emitted or filtered. The sibling
-    depth-bound pin counts emitted rows (its plans emit their work); the
-    probe pages pinned here are LIMIT-bounded existences whose cost hides
-    in filter removals — a LIMIT-1 seq scan over a dense match visits 1
-    row, over a non-matching backlog every row — and only ``Rows Removed
-    by Filter`` shows the difference. Panning the touched count pins the
-    work itself: a scan regression to unbounded row visits goes red
-    regardless of which node shape carries it.
+    Touched = ``(Actual Rows + Rows Removed by Filter + Rows Removed by Join Filter)
+    * Actual Loops``: every row the node visited, emitted or discarded. The
+    sibling depth-bound pin counts emitted rows; the probe and join plans
+    pinned here can hide cost in filter or join-filter removals, so counting
+    both keeps unbounded row visits visible regardless of node shape.
     """
     best = (0.0, "no nodes")
-    for node in _walk(plan):
-        emitted = float(node.get("Actual Rows", 0) or 0)
-        removed = float(node.get("Rows Removed by Filter", 0) or 0)
-        loops = int(node.get("Actual Loops", 1) or 1)
-        node_type = str(node.get("Node Type", "unknown"))
-        relation = node.get("Relation Name")
-        label = node_type if relation is None else f"{node_type} on {relation}"
-        if (emitted + removed) * loops > best[0]:
-            best = ((emitted + removed) * loops, label)
+    for node in plan_nodes(plan):
+        touched = (node.rows + node.rows_removed) * node.loops
+        if touched > best[0]:
+            best = (touched, node.label)
     return best
 
 
@@ -379,11 +365,12 @@ def _assert_seeks_are_bounded(plan: dict[str, Any], label: str, bound: int) -> N
 
 
 def _assert_no_scan_on(plan: dict[str, Any], relation: str) -> None:
-    """No node of the plan may Seq Scan *relation*."""
+    """No node of the plan may run a sequential scan on *relation*."""
     for node in _walk(plan):
-        if node.get("Node Type") == "Seq Scan" and node.get("Relation Name") == relation:
+        node_type = node.get("Node Type")
+        if node_type in {"Seq Scan", "Parallel Seq Scan"} and node.get("Relation Name") == relation:
             pytest.fail(
-                f"plan Seq Scans {relation} — a hot path regressed to a scan at depth: "
+                f"plan runs {node_type} on {relation}; a hot path regressed to a scan at depth: "
                 f"nodes={[(n['Node Type'], n.get('Relation Name')) for n in _walk(plan)]}"
             )
 
@@ -1662,9 +1649,7 @@ async def test_run_review_list_steps_pages_are_index_served_on_a_multi_run_table
     conn = await asyncpg.connect(pg_dsn)
     try:
         for name, statement, args in checks:
-            async with conn.transaction():
-                await conn.execute("SET LOCAL plan_cache_mode = 'force_custom_plan'")
-                plan = await _explain(conn, statement, *args)
+            plan = await _explain(conn, statement, *args)
             _assert_no_scan_on(plan, "jobs")
             _assert_index_used(plan, "jobs_wf_flow_nodes_idx", label=name)
             _assert_bounded_row_work(plan, name, _REVIEW_STEP_ROW_BOUND)
@@ -1695,9 +1680,7 @@ async def test_run_review_parent_manifest_seeks_edge_and_job_keys(
     sql = review_sql(review_fleet.schema)
     conn = await asyncpg.connect(pg_dsn)
     try:
-        async with conn.transaction():
-            await conn.execute("SET LOCAL plan_cache_mode = 'force_custom_plan'")
-            plan = await _explain(conn, sql.parent_manifest, review_fleet.manifest_child_id)
+        plan = await _explain(conn, sql.parent_manifest, review_fleet.manifest_child_id)
         _assert_no_scan_on(plan, "wf_edge")
         _assert_no_scan_on(plan, "jobs")
         _assert_index_used(plan, "wf_edge_pkey", label="parent_manifest edge seek")

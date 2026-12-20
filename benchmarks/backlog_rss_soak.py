@@ -2,8 +2,11 @@
 
 A real worker (``worker_main_async``: real dispatch loop, real LISTEN/NOTIFY,
 real terminal writes) drains a backlog of trivial jobs while the process
-samples its RSS every ``SAMPLE_EVERY`` completed jobs. The worker runs on
-this process's event loop, so the sampled process is the worker process.
+samples its RSS every ``sample_every`` completed jobs (capped at
+``SAMPLE_EVERY`` and adapted down for smaller workloads, plus a final
+post-drain sample whenever the total job count is not an exact multiple of
+the cadence). The worker runs on this process's event loop, so the sampled
+process is the worker process.
 
 The recorded quantity is the least-squares RSS slope in bytes per processed
 job plus the peak. The threshold is ``SLOPE_BOUND_BYTES_PER_JOB`` (2 KiB
@@ -31,6 +34,7 @@ import contextlib
 import json
 import sys
 import time
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -73,6 +77,7 @@ SOAK_JOBS = 50_000
 SMOKE_JOBS = 200
 ENQUEUE_CHUNK = 5_000
 SAMPLE_EVERY = 500
+SMOKE_MAX_SAMPLE_EVERY = 25
 SLOPE_BOUND_BYTES_PER_JOB = 2 * 1024  # 2 KiB/job: <=100 MB over the 50k soak
 
 SOAK_ACTOR = "soak_actor"
@@ -81,12 +86,43 @@ SOAK_QUEUE = "soak_q"
 RESULTS_DIR = Path(__file__).parent / "results"
 RESULTS_NAME = "backlog-rss-soak.json"
 
-# The soak's samples and counter live at module level: the actor body (a
-# module-level def; get_type_hints cannot resolve function-local classes,
-# so the handler and its payload model must be module-scope) writes them
-# and the driver reads them, one event loop, no lock.
-SAMPLES: list[tuple[int, int]] = []  # (jobs succeeded, VmRSS KiB)
-_COUNT: dict[str, int] = {"done": 0}
+
+def resolve_sample_every(jobs: int, *, smoke: bool = False) -> int:
+    """Choose an RSS sampling cadence that collects enough points for a slope."""
+    if jobs < 2:
+        raise ValueError("jobs must be at least 2 to compute an RSS slope")
+    cap = SMOKE_MAX_SAMPLE_EVERY if smoke else SAMPLE_EVERY
+    return max(1, min(cap, jobs // 4))
+
+
+@dataclass
+class _RssState:
+    """Completion counter and sampled (jobs, RSS KiB) points for one soak."""
+
+    sample_every: int = SAMPLE_EVERY
+    completed: int = 0
+    samples: list[tuple[int, int]] = field(default_factory=list[tuple[int, int]])
+
+    def reset(self, *, sample_every: int) -> None:
+        if sample_every < 1:
+            raise ValueError("sample_every must be at least 1")
+        self.sample_every = sample_every
+        self.completed = 0
+        self.samples.clear()
+
+    def record_completion(self) -> None:
+        self.completed += 1
+        if self.completed % self.sample_every == 0:
+            self.samples.append((self.completed, read_rss_kib()))
+
+    def finish(self) -> None:
+        if self.completed > 0 and (not self.samples or self.samples[-1][0] != self.completed):
+            self.samples.append((self.completed, read_rss_kib()))
+
+
+# One benchmark process runs one soak at a time on one event loop; the
+# module-level actor body and driver share this state, reset per run.
+_RSS_STATE = _RssState()
 
 
 class SoakPayload(BaseModel):
@@ -98,9 +134,7 @@ class SoakPayload(BaseModel):
 @actor
 async def soak_actor(payload: SoakPayload) -> dict[str, Any]:
     """The soaked body: count, sample the RSS on the cadence, return."""
-    _COUNT["done"] += 1
-    if _COUNT["done"] % SAMPLE_EVERY == 0:
-        SAMPLES.append((_COUNT["done"], read_rss_kib()))
+    _RSS_STATE.record_completion()
     return {"ok": True}
 
 
@@ -110,9 +144,14 @@ async def run_soak(
     dsn: str,
     schema: str,
     jobs: int,
-    sample_every: int,
+    sample_every: int | None = None,
     provisioned: ProvisionedPostgres | None,
 ) -> None:
+    effective_sample_every = (
+        resolve_sample_every(jobs, smoke=args.smoke) if sample_every is None else sample_every
+    )
+    if effective_sample_every < 1:
+        raise ValueError("sample_every must be at least 1")
     t_start = time.perf_counter()
     if provisioned is not None:
         await wait_ready(dsn, label="postgres")
@@ -160,11 +199,11 @@ async def run_soak(
                 "TASKQ_QUEUES": SOAK_QUEUE,
                 "TASKQ_MAX_CONCURRENCY": "4",
                 "TASKQ_HEALTH_ENABLED": "false",
+                "TASKQ_LOG_LEVEL": "error",
             }
         )
 
-        SAMPLES.clear()
-        _COUNT["done"] = 0
+        _RSS_STATE.reset(sample_every=effective_sample_every)
         baseline = read_rss_kib()
         print(f"worker draining (baseline RSS {baseline:,} KiB)", flush=True)
         t0 = time.perf_counter()
@@ -180,6 +219,7 @@ async def run_soak(
                 await worker_task
             raise
         wall = time.perf_counter() - t0
+        _RSS_STATE.finish()
         print(f"drained in {wall:.1f}s", flush=True)
 
         succeeded = await pool.fetchval(
@@ -187,9 +227,9 @@ async def run_soak(
         )
         assert succeeded == jobs, (succeeded, jobs)
 
-        samples = list(SAMPLES)
+        samples = list(_RSS_STATE.samples)
         slope = slope_per_job(samples)
-        peak_kib = max(y for _, y in samples)
+        peak_kib = max(baseline, *(y for _, y in samples))
         growth_mb = (peak_kib - baseline) / 1024
         verdict = (
             "flat-or-sublinear"
@@ -207,7 +247,7 @@ async def run_soak(
             mode="smoke" if args.smoke else "full",
             flags={
                 "jobs": jobs,
-                "sample_every": sample_every,
+                "sample_every": effective_sample_every,
                 "keep": args.keep,
                 "dsn_provided": args.dsn is not None,
                 "out": args.out,
@@ -226,7 +266,7 @@ async def run_soak(
                 "schema_name": schema,
                 "jobs": jobs,
                 "concurrency": 4,
-                "sample_every": sample_every,
+                "sample_every": effective_sample_every,
                 "samples": len(samples),
                 "worker": "worker_main_async(until_idle=True): the real dispatch loop",
                 "rss_source": "/proc/self/status VmRSS on Linux, ps RSS on macOS (the worker process)",
@@ -263,7 +303,6 @@ async def run_soak(
 
 
 def main() -> None:
-    global SAMPLE_EVERY
     ap = argparse.ArgumentParser(description="Worker-loop RSS soak")
     ap.add_argument(
         "--dsn", default=None, help="reuse this PostgreSQL DSN instead of starting a container"
@@ -283,8 +322,9 @@ def main() -> None:
     args = ap.parse_args()
 
     jobs = args.jobs if args.jobs is not None else (SMOKE_JOBS if args.smoke else SOAK_JOBS)
-    sample_every = max(1, min(25, jobs // 4)) if args.smoke else SAMPLE_EVERY
-    SAMPLE_EVERY = sample_every
+    if jobs < 2:
+        ap.error("--jobs must be at least 2 to compute an RSS slope")
+    sample_every = resolve_sample_every(jobs, smoke=args.smoke)
     schema = unique_schema("tq_rss_soak")
 
     provisioned = None

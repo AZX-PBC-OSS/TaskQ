@@ -41,7 +41,7 @@ import pytest_asyncio
 from taskq.exceptions import MaxActiveRunsExceededError
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.workflows import HitlClient, RunClaim, retry_workflow_node
-from tests.system_e2e._harness import WorkerProc
+from tests.system_e2e._harness import WorkerProc, reap_workers, wait_until
 from tests.system_e2e._wf_recovery_app import (
     ADMISSION_WORKFLOW,
     CHILD_SHARED_RESERVATION_BASE,
@@ -66,14 +66,12 @@ from tests.system_e2e._wf_recovery_support import (
     flow_root_row,
     json_object,
     kill_worker,
-    reap_workers,
     release_gate,
     reset_scenario_schema,
     seats,
     spawn_recovery_worker,
     wait_events,
     wait_root_status,
-    wait_until,
 )
 from tests.system_e2e._wf_recovery_support import open_conn as _open_conn
 from tests.system_e2e._wf_recovery_support import wait_leader as _wait_leader
@@ -140,6 +138,7 @@ async def test_windowed_unique_for_races_max_active_runs(
             event="admission_work_start",
             predicate=lambda rows: len(rows) == 1,
             description="the initial active run entered its body",
+            workers=workers,
         )
 
         duplicate_results = await asyncio.gather(
@@ -211,8 +210,10 @@ async def test_windowed_unique_for_races_max_active_runs(
                 f"run {flow_id} executed its body outside the admitted run: {observed!r}"
             )
     finally:
-        reap_workers(workers)
-        await conn.close()
+        try:
+            reap_workers(workers)
+        finally:
+            await conn.close()
 
 
 @pytest.mark.timeout(300)
@@ -239,7 +240,7 @@ async def test_on_terminal_fires_once_per_epoch_and_again_after_retry(
                 log_sink=tmp_path / "terminal-hook.log",
             )
             workers.append(worker)
-        await _wait_leader(conn, schema)
+        await _wait_leader(conn, schema, workers=workers)
 
         claim = await _create_flow(module_pg_pool, schema, compiled)
         await wait_root_status(conn, schema, claim.flow_id, "failed", workers=workers)
@@ -250,6 +251,7 @@ async def test_on_terminal_fires_once_per_epoch_and_again_after_retry(
             event="terminal_hook",
             predicate=lambda rows: len(rows) == 1,
             description="the failed first epoch delivered its terminal hook once",
+            workers=workers,
             cap_secs=60.0,
         )
         assert first_hooks[0]["detail"]["run_epoch"] == 1
@@ -260,6 +262,7 @@ async def test_on_terminal_fires_once_per_epoch_and_again_after_retry(
         effect_jobs_first = await wait_until(
             "the first epoch terminal hook job reached succeeded",
             lambda: _succeeded_effect_jobs(conn, schema, claim.flow_id, 1),
+            workers=workers,
         )
         assert len(effect_jobs_first) == 1
         outbox_first = await conn.fetch(
@@ -289,6 +292,7 @@ async def test_on_terminal_fires_once_per_epoch_and_again_after_retry(
             event="terminal_hook",
             predicate=lambda rows: len(rows) == 2,
             description="the reopened second epoch delivered its own terminal hook",
+            workers=workers,
         )
         assert [row["detail"]["run_epoch"] for row in hooks] == [1, 2]
         assert [row["detail"]["outcome"] for row in hooks] == ["failed", "succeeded"]
@@ -303,6 +307,7 @@ async def test_on_terminal_fires_once_per_epoch_and_again_after_retry(
         effect_jobs = await wait_until(
             "both epoch terminal hook jobs reached succeeded",
             lambda: _succeeded_effect_jobs(conn, schema, claim.flow_id, 2),
+            workers=workers,
         )
         assert len(effect_jobs) == 2
         outbox = await conn.fetch(
@@ -317,8 +322,10 @@ async def test_on_terminal_fires_once_per_epoch_and_again_after_retry(
         keys = {str(json_object(row["bindings"])["wf_effect_key"]) for row in outbox}
         assert len(keys) == 2
     finally:
-        reap_workers(workers)
-        await conn.close()
+        try:
+            reap_workers(workers)
+        finally:
+            await conn.close()
 
 
 @pytest.mark.timeout(420)
@@ -347,7 +354,7 @@ async def test_run_reservation_held_across_human_timer_and_worker_sigkill(
                     log_sink=tmp_path / f"reservation-{index}.log",
                 )
                 workers.append(worker)
-        await _wait_leader(conn, schema)
+        await _wait_leader(conn, schema, workers=workers)
 
         run = await _create_flow(module_pg_pool, schema, lifecycle)
         await wait_events(
@@ -363,6 +370,7 @@ async def test_run_reservation_held_across_human_timer_and_worker_sigkill(
         holds = await wait_until(
             "the HITL hold is a durable row",
             lambda: _run_holds(hitl, run.flow_id),
+            workers=workers,
         )
         assert {hold.node_key for hold in holds} == {"wait_human"}
         assert await seats(conn, schema, run.flow_id) == [(RESERVATION_BUCKET_NAME, 0)]
@@ -372,6 +380,7 @@ async def test_run_reservation_held_across_human_timer_and_worker_sigkill(
             "the competing run was denied the held reservation bucket",
             lambda: _blocked(conn, schema, competitor.flow_id, "compete"),
             cap_secs=45.0,
+            workers=workers,
         )
         assert await seats(conn, schema, run.flow_id) == [(RESERVATION_BUCKET_NAME, 0)]
         assert await seats(conn, schema, competitor.flow_id) == []
@@ -406,6 +415,7 @@ async def test_run_reservation_held_across_human_timer_and_worker_sigkill(
         await wait_until(
             "the durable timer hold row is standing",
             lambda: _standing_timer(conn, schema, run.flow_id),
+            workers=workers,
         )
         assert await seats(conn, schema, run.flow_id) == [(RESERVATION_BUCKET_NAME, 0)]
         assert await seats(conn, schema, competitor.flow_id) == []
@@ -487,6 +497,7 @@ async def test_run_reservation_held_across_human_timer_and_worker_sigkill(
             "the finished run released its reservation seat",
             lambda: _seats_released(conn, schema, run.flow_id),
             cap_secs=30.0,
+            workers=live_workers,
         )
 
         await wait_events(
@@ -503,6 +514,7 @@ async def test_run_reservation_held_across_human_timer_and_worker_sigkill(
             "the competitor released its reservation seat",
             lambda: _seats_released(conn, schema, competitor.flow_id),
             cap_secs=30.0,
+            workers=live_workers,
         )
 
         finished = await events(conn, schema, flow_id=run.flow_id, event="reservation_finished")
@@ -514,8 +526,10 @@ async def test_run_reservation_held_across_human_timer_and_worker_sigkill(
         competitor_row = await flow_nodes_by_key(conn, schema, competitor.flow_id, "compete")
         assert int(competitor_row[0]["rate_limit_blocked_count"]) >= 1
     finally:
-        reap_workers(workers)
-        await conn.close()
+        try:
+            reap_workers(workers)
+        finally:
+            await conn.close()
 
 
 @pytest.mark.timeout(300)
@@ -542,7 +556,7 @@ async def test_child_run_reservation_ancestor_conflict_refuses_and_fails_closed(
                 log_sink=tmp_path / "child-conflict.log",
             )
             workers.append(worker)
-        await _wait_leader(conn, schema)
+        await _wait_leader(conn, schema, workers=workers)
 
         parent = await _create_flow(
             module_pg_pool,
@@ -577,6 +591,7 @@ async def test_child_run_reservation_ancestor_conflict_refuses_and_fails_closed(
         await wait_until(
             "the parent released its reservation seats",
             lambda: _seats_released(conn, schema, parent.flow_id),
+            workers=workers,
         )
 
         refusal = await wait_events(
@@ -586,6 +601,7 @@ async def test_child_run_reservation_ancestor_conflict_refuses_and_fails_closed(
             event="static_spawn_refused",
             predicate=lambda rows: bool(rows),
             description="the static child spawn was refused before any child row existed",
+            workers=workers,
         )
         assert refusal[0]["detail"]["child_workflow"] == RESERVATION_CHILD_STATIC_WORKFLOW
         assert CHILD_STATIC_BUCKET_NAME in refusal[0]["detail"]["buckets"]
@@ -610,8 +626,10 @@ async def test_child_run_reservation_ancestor_conflict_refuses_and_fails_closed(
             conn, schema, flow_id=child_id, event="dynamic_child_record_entered"
         )
     finally:
-        reap_workers(workers)
-        await conn.close()
+        try:
+            reap_workers(workers)
+        finally:
+            await conn.close()
 
 
 async def _succeeded_effect_jobs(

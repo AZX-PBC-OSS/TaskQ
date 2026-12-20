@@ -10,16 +10,15 @@ health sockets on every exit path.
 
 from __future__ import annotations
 
-import asyncio
 import os
-import time
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
 import asyncpg
 
 from taskq.testing.pg import reset_schema
-from tests.system_e2e._harness import WorkerProc, reap, spawn_joined_worker
+from tests.system_e2e._harness import WorkerProc, spawn_joined_worker, wait_until
 
 RUN_REVIEW_WORKER_ENTRY = "tests.system_e2e._run_review_contract_entry"
 ENQUEUE_WORKER_ENTRY = "tests.system_e2e._run_review_contract_enqueue_entry"
@@ -54,45 +53,13 @@ async def spawn_contract_worker(
     )
 
 
-def reap_workers(workers: list[WorkerProc]) -> None:
-    """Reap every spawned worker and remove its unique health socket file."""
-    for worker in workers:
-        reap(worker)
-
-
-async def wait_until(
-    description: str,
-    condition: Any,
-    *,
-    cap_secs: float = 90.0,
-    workers: list[WorkerProc] | None = None,
-) -> Any:
-    """Poll a durable condition until truthy, failing fast when a worker died."""
-    deadline = time.monotonic() + cap_secs
-    last: Any = None
-    while time.monotonic() < deadline:
-        for worker in workers or []:
-            if worker.poll() is not None:
-                raise AssertionError(
-                    f"worker pid {worker.proc.pid} exited rc={worker.returncode} while waiting for: "
-                    f"{description}"
-                )
-        last = condition()
-        if hasattr(last, "__await__"):
-            last = await last
-        if last:
-            return last
-        await asyncio.sleep(0.05)
-    raise AssertionError(f"{description} within {cap_secs}s (last={last!r})")
-
-
 async def wait_job_status(
     conn: asyncpg.Connection,
     schema: str,
     job_id: Any,
     expected: str,
     *,
-    workers: list[WorkerProc] | None = None,
+    workers: Sequence[WorkerProc] | None = None,
     cap_secs: float = 90.0,
 ) -> None:
     """Wait for one job row to reach *expected*."""
@@ -113,7 +80,7 @@ async def wait_jobs_terminal(
     schema: str,
     job_ids: list[Any],
     *,
-    workers: list[WorkerProc] | None = None,
+    workers: Sequence[WorkerProc] | None = None,
     cap_secs: float = 90.0,
 ) -> None:
     """Wait until every listed job row has reached a terminal status."""

@@ -199,7 +199,7 @@ async def test_a_post_join_lookup_failure_reaps_the_worker_and_health_socket(
         async def fetchval(self, *_args: object) -> None:
             return None
 
-    monkeypatch.setattr(owner, "spawn_joined_worker", _joined)
+    monkeypatch.setattr(_harness, "spawn_joined_worker", _joined)
     try:
         await asyncio.to_thread(wait_worker_ready, worker)
         with pytest.raises(AssertionError, match="has no workers row"):
@@ -396,3 +396,47 @@ async def test_cancelling_a_spawn_during_connection_release_releases_worker_reso
             proc.wait()
         with contextlib.suppress(FileNotFoundError):
             os.unlink(worker.sock_path)
+
+
+@pytest.mark.parametrize("use_sink", [False, True], ids=["tee_log", "sink_log"])
+async def test_wait_until_fails_fast_with_worker_exit_code_and_log_tail(
+    use_sink: bool, tmp_path: Path
+) -> None:
+    """A dead watched worker aborts wait_until immediately with its exit code and log tail."""
+    sink = tmp_path / "wait-until-crash.log" if use_sink else None
+    worker = spawn_worker(
+        _BAD_DSN,
+        _PROBE_SCHEMA,
+        tag="wait-until-crash",
+        entry=_ENTRY,
+        log_sink=str(sink) if sink is not None else None,
+    )
+    expected_log_path = sink if sink is not None else Path(worker.sock_path + ".worker.log")
+    polls = 0
+
+    def _never_ready() -> bool:
+        nonlocal polls
+        polls += 1
+        return False
+
+    try:
+        rc = await asyncio.to_thread(worker.proc.wait, 10.0)
+        assert rc == CRASH_RC
+        with pytest.raises(AssertionError) as raised:
+            await _harness.wait_until(
+                "the watched job reached terminal status",
+                _never_ready,
+                cap_secs=60.0,
+                interval_secs=30.0,
+                workers=[worker],
+            )
+    finally:
+        reap(worker)
+
+    message = str(raised.value)
+    assert polls == 0, "wait_until should fail fast before polling when a watched worker has exited"
+    assert "the watched job reached terminal status" in message, message
+    assert str(worker.proc.pid) in message, message
+    assert str(expected_log_path) in message, message
+    _assert_full_record(message)
+    assert expected_log_path.read_text() == BANNER

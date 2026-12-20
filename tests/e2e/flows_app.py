@@ -5,9 +5,9 @@ real worker container: a source step fans items out through ``map_source``,
 the derived join feeds a typed summary step, and an ``on_terminal`` hook
 writes the run's terminal verdict into the e2e effects scratch table.
 
-The module is imported only by a container carrying ``TASKQ_E2E_FLOWS=1``
-(see ``e2e.worker_entry``). It depends only on the installed wheel and its
-own code, never on ``examples/``.
+The module is imported at worker boot only by a container carrying
+``TASKQ_E2E_FLOWS=1`` (see ``e2e.worker_entry``). It depends only on the
+installed wheel and its own code, never on ``examples/``.
 """
 
 from __future__ import annotations

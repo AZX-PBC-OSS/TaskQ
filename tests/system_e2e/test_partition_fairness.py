@@ -20,9 +20,7 @@ the assembled multi-process composition.
 
 from __future__ import annotations
 
-import asyncio
 import hashlib
-import time
 from typing import Any
 
 import asyncpg
@@ -31,10 +29,15 @@ import pytest_asyncio
 
 from taskq import TaskQ
 from taskq.insights import QueuePartitionOccupancy, fetch_queue_partitions
-from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.worker.queue_ops import set_queue_max_concurrent_per_key, set_queue_mode
-from tests.system_e2e._harness import BOOT_READY_BOUND_S, WorkerProc, reap
+from tests.system_e2e._harness import (
+    BOOT_READY_BOUND_S,
+    WorkerProc,
+    reap,
+    reap_workers,
+    wait_until,
+)
 from tests.system_e2e._invariants import assert_balanced, assert_effects_balance
 from tests.system_e2e._partition_ops_app import (
     PARTITION_QUEUE,
@@ -186,6 +189,7 @@ async def test_round_robin_three_tenants_live_cap_raise_and_partition_agreement(
                 _FAIR_TAG,
                 want=3,
                 description="three distinct tenant jobs must be held in flight",
+                workers=workers,
             )
             assert await _running_tenants(conn, schema, PARTITION_QUEUE, _FAIR_TAG) == sorted(
                 _TENANTS
@@ -230,6 +234,7 @@ async def test_round_robin_three_tenants_live_cap_raise_and_partition_agreement(
                     "while the first three tenants stay held"
                 ),
                 cap_secs=120.0,
+                workers=workers,
             )
             running = await _running_tenants(conn, schema, PARTITION_QUEUE, _FAIR_TAG)
             assert running.count("tenant-alpha") == 2 and len(running) == 4, running
@@ -253,8 +258,7 @@ async def test_round_robin_three_tenants_live_cap_raise_and_partition_agreement(
                 conn, schema, PARTITION_QUEUE, expected_held={}, expected_cap=2
             )
     finally:
-        for worker in workers:
-            reap(worker)
+        reap_workers(workers)
 
 
 @pytest.mark.timeout(300)
@@ -287,16 +291,20 @@ async def test_sigkill_slot_reclaim_reruns_with_idempotent_effects(
                 "TASKQ_LEADER_LEASE": "20.0",
             },
         )
-        leader_deadline = time.monotonic() + BOOT_READY_BOUND_S
-        while time.monotonic() < leader_deadline:
+
+        async def _slot_a_is_leader() -> bool:
             leader_id = await conn.fetchval(
                 f'SELECT worker_id::text FROM "{schema}".maintenance_leader'
             )
-            if leader_id == worker_a_id:
-                break
-            await asyncio.sleep(0.1)
-        else:
-            raise AssertionError("worker slot-a never became the maintenance leader")
+            return leader_id == worker_a_id
+
+        await wait_until(
+            "worker slot-a never became the maintenance leader",
+            _slot_a_is_leader,
+            cap_secs=BOOT_READY_BOUND_S,
+            interval_secs=0.1,
+            workers=[worker_a],
+        )
 
         async with TaskQ(dsn=pg_dsn, schema=schema, enable_redis=False) as client:
             filler = await client.enqueue(
@@ -311,6 +319,7 @@ async def test_sigkill_slot_reclaim_reruns_with_idempotent_effects(
                 _SLOT_TAG,
                 want=1,
                 description="the filler job must occupy worker slot-a",
+                workers=[worker_a],
             )
             filler_row = await conn.fetchrow(
                 f'SELECT locked_by_worker::text AS wid FROM "{schema}".jobs WHERE id = $1',
@@ -342,6 +351,7 @@ async def test_sigkill_slot_reclaim_reruns_with_idempotent_effects(
                 _SLOT_TAG,
                 want=2,
                 description="the target job must be claimed by worker slot-b",
+                workers=[worker_a, worker_b],
             )
             holder = await conn.fetchval(
                 f'SELECT locked_by_worker::text FROM "{schema}".jobs WHERE id = $1',
@@ -370,10 +380,11 @@ async def test_sigkill_slot_reclaim_reruns_with_idempotent_effects(
                     )
                 )
 
-            await wait_for_condition(
+            await wait_until(
+                "the killed attempt never committed its idempotent effect",
                 _first_attempt_effect_committed,
-                description="the killed attempt never committed its idempotent effect",
-                timeout=30.0,
+                cap_secs=30.0,
+                workers=[worker_a, worker_b],
             )
 
             worker_b.proc.kill()
@@ -385,23 +396,24 @@ async def test_sigkill_slot_reclaim_reruns_with_idempotent_effects(
             await conn.execute(
                 f'UPDATE "{schema}".ops_gates SET released = TRUE WHERE gate_id = $1', "filler"
             )
-            deadline = time.monotonic() + 90.0
-            while time.monotonic() < deadline:
-                retry_started = int(
+
+            async def _retry_started() -> bool:
+                return bool(
                     await conn.fetchval(
                         f'SELECT count(*)::int FROM "{schema}".sys_effects '
                         "WHERE job_id = $1 AND kind = 'start' AND attempt >= 2",
                         target.job_id,
                     )
                 )
-                if retry_started:
-                    break
-                await asyncio.sleep(0.2)
-            else:
-                raise AssertionError(
-                    "the surviving leader never reclaimed the killed worker's job/slot "
-                    "and re-ran the target at attempt two"
-                )
+
+            await wait_until(
+                "the surviving leader never reclaimed the killed worker's job/slot "
+                "and re-ran the target at attempt two",
+                _retry_started,
+                cap_secs=90.0,
+                interval_secs=0.2,
+                workers=[worker_a],
+            )
 
             assert (
                 await conn.fetchval(
@@ -459,7 +471,4 @@ async def test_sigkill_slot_reclaim_reruns_with_idempotent_effects(
                 conn, schema, PARTITION_QUEUE, expected_held={}, expected_cap=1
             )
     finally:
-        if worker_b is not None:
-            reap(worker_b)
-        if worker_a is not None:
-            reap(worker_a)
+        reap_workers([w for w in (worker_b, worker_a) if w is not None])
