@@ -1,11 +1,11 @@
 """Behavioral integration proofs for the flagship example demos.
 
-The five ``examples.actor_patterns_demo`` scenarios run through the real
-CLI against a shared, migrated PostgreSQL schema. Scenario tests read the
-machine-readable evidence line and independently check the durable rows.
-The shared ``demo_database`` fixture resets the migrated schema before
-every scenario test so later example demo cases can run on the same schema
-without leaking state.
+The ``examples.actor_patterns_demo`` and ``examples.tenant_fairness_demo``
+scenarios run through their real CLIs against a shared, migrated PostgreSQL
+schema. Scenario tests read the machine-readable evidence line and
+independently check the durable rows. The shared ``demo_database`` fixture
+resets the migrated schema before every scenario test so later example demo
+cases can run on the same schema without leaking state.
 """
 
 # ruff: noqa: S608  # Why: every query interpolates only the fixture-validated schema name; all values are bound parameters.
@@ -14,12 +14,13 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import os
 import signal
 import subprocess
 import sys
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -29,9 +30,12 @@ from uuid import UUID
 import asyncpg
 import pytest
 import pytest_asyncio
+from examples._demo_runtime import DemoEnvironment, build_worker_env, run_command
 from examples.actor_patterns_demo import credential_reload, watch_events
-from examples.actor_patterns_demo.runtime import DemoEnvironment, run_command
+from examples.actor_patterns_demo.runtime import running_worker as running_actor_worker
+from examples.tenant_fairness_demo.runtime import running_worker as running_tenant_worker
 
+from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.pg import drop_schema_bounded, reset_schema
@@ -134,9 +138,9 @@ def _example_cli_argv(scenario: str) -> list[str]:
     ]
 
 
-def _invoke_example_cli(database: DemoDatabase, scenario: str) -> list[dict[str, Any]]:
+def _invoke_demo_cli(database: DemoDatabase, argv: list[str]) -> list[dict[str, Any]]:
     proc = subprocess.run(  # noqa: S603  # Why: fixed argv invoking this interpreter and the repository's own demo module; no external input reaches the command line.
-        _example_cli_argv(scenario),
+        argv,
         cwd=str(REPO_ROOT),
         env=_cli_env(database),
         capture_output=True,
@@ -144,8 +148,7 @@ def _invoke_example_cli(database: DemoDatabase, scenario: str) -> list[dict[str,
         timeout=240,
     )
     assert proc.returncode == 0, (
-        f"scenario {scenario} exited {proc.returncode}\n"
-        f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+        f"demo {argv} exited {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
     )
     records: list[dict[str, Any]] = []
     for line in proc.stdout.splitlines():
@@ -157,6 +160,24 @@ def _invoke_example_cli(database: DemoDatabase, scenario: str) -> list[dict[str,
     return records
 
 
+def _invoke_example_cli(database: DemoDatabase, scenario: str) -> list[dict[str, Any]]:
+    return _invoke_demo_cli(database, _example_cli_argv(scenario))
+
+
+def _tenant_demo_cli_argv(scenario: str) -> list[str]:
+    return [
+        sys.executable,
+        "-m",
+        "examples.tenant_fairness_demo.run_demo",
+        "--scenario",
+        scenario,
+    ]
+
+
+def _invoke_tenant_cli(database: DemoDatabase, scenario: str) -> list[dict[str, Any]]:
+    return _invoke_demo_cli(database, _tenant_demo_cli_argv(scenario))
+
+
 async def _run_scenario(database: DemoDatabase, scenario: str) -> dict[str, Any]:
     records = await asyncio.to_thread(_invoke_example_cli, database, scenario)
     matches = [record for record in records if record.get("scenario") == scenario]
@@ -166,6 +187,17 @@ async def _run_scenario(database: DemoDatabase, scenario: str) -> dict[str, Any]
 
 async def _run_all_scenarios(database: DemoDatabase) -> list[dict[str, Any]]:
     return await asyncio.to_thread(_invoke_example_cli, database, "all")
+
+
+async def _run_tenant_scenario(database: DemoDatabase, scenario: str) -> dict[str, Any]:
+    records = await asyncio.to_thread(_invoke_tenant_cli, database, scenario)
+    matches = [record for record in records if record.get("scenario") == scenario]
+    assert len(matches) == 1, f"expected one evidence line for {scenario}, got {records}"
+    return matches[0]
+
+
+async def _run_all_tenant_scenarios(database: DemoDatabase) -> list[dict[str, Any]]:
+    return await asyncio.to_thread(_invoke_tenant_cli, database, "all")
 
 
 async def _assert_no_registered_workers(database: DemoDatabase) -> None:
@@ -698,3 +730,420 @@ async def test_cli_all_runs_every_scenario_in_order(
         "reload",
     ]
     await _assert_no_registered_workers(demo_database)
+
+
+def test_demo_worker_environment_ignores_developer_dotfiles(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / ".env").write_text(
+        "TASKQ_SCHEMA_NAME=dotenv_schema\nTASKQ_MAX_CONCURRENCY=1\n",
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("DOTENV_DIR", str(tmp_path))
+    monkeypatch.setenv("DOTENV_OVERRIDE", "true")
+    environment = DemoEnvironment(dsn="postgresql://localhost/taskq", schema="tenant_test")
+
+    env = build_worker_env(
+        environment,
+        queues=["tenant_fairness"],
+        workflows_enabled=False,
+        max_concurrency=3,
+    )
+    for name in list(os.environ):
+        if name.startswith(("TASKQ_", "DOTENV_")):
+            monkeypatch.delenv(name)
+    for name, value in env.items():
+        if name.startswith(("TASKQ_", "DOTENV_")):
+            monkeypatch.setenv(name, value)
+
+    settings = WorkerSettings.load()
+
+    assert settings.schema_name == "tenant_test"
+    assert settings.max_concurrency == 3
+
+
+def _string_mapping(value: object) -> dict[str, object]:
+    assert isinstance(value, dict), f"expected a JSON object, got {value!r}"
+    return {str(key): item for key, item in value.items()}
+
+
+def _partition_digest(tenant: str) -> str:
+    return hashlib.sha256(tenant.encode("utf-8")).hexdigest()
+
+
+async def _assert_tenant_fairness_evidence(
+    database: DemoDatabase, evidence: dict[str, Any]
+) -> None:
+    assert evidence["queue"] == "tenant_fairness"
+    assert evidence["max_concurrent_per_key"] == 1
+    assert evidence["noisy_first_status"] == "succeeded"
+    assert evidence["noisy_second_status"] == "succeeded"
+    assert evidence["quiet_status"] == "succeeded"
+    assert evidence["noisy_second_started_while_noisy_held"] is False
+    assert evidence["quiet_completed_while_noisy_held"] is True
+    assert evidence["noisy_second_started_after_release"] is True
+    assert evidence["cli_partitions_exit_code"] == 0
+
+    conn = database.connection
+    schema = database.schema
+    queue_row = await conn.fetchrow(
+        f'SELECT mode, max_concurrent_per_key FROM "{schema}".queues WHERE name = $1',
+        "tenant_fairness",
+    )
+    assert queue_row is not None
+    assert queue_row["mode"] == "round_robin"
+    assert int(queue_row["max_concurrent_per_key"]) == 1
+
+    job_ids = {
+        "noisy": [
+            UUID(str(evidence["noisy_first_job_id"])),
+            UUID(str(evidence["noisy_second_job_id"])),
+        ],
+        "quiet": [UUID(str(evidence["quiet_job_id"]))],
+    }
+    all_ids = [job_id for ids in job_ids.values() for job_id in ids]
+    rows = await conn.fetch(
+        f'SELECT id, status::text AS status, fairness_key FROM "{schema}".jobs '
+        "WHERE id = ANY($1::uuid[])",
+        all_ids,
+    )
+    by_id = {row["id"]: row for row in rows}
+    assert set(by_id) == set(all_ids)
+    assert all(row["status"] == "succeeded" for row in by_id.values())
+    for tenant, ids in job_ids.items():
+        assert all(by_id[job_id]["fairness_key"] == tenant for job_id in ids)
+
+    partitions = evidence["partitions"]
+    assert isinstance(partitions, list)
+    observed_partitions = {
+        str(partition["partition_digest"]): (
+            int(partition["held_slots"]),
+            int(partition["occupied_in_cap"]),
+            int(partition["max_concurrent_per_key"]),
+        )
+        for partition in partitions
+    }
+    assert observed_partitions == {
+        _partition_digest("noisy"): (1, 1, 1),
+        _partition_digest("quiet"): (1, 1, 1),
+    }
+
+    cli_output = str(evidence["cli_partitions_output"])
+    assert "no partition of queue" not in cli_output
+    for tenant in ("noisy", "quiet"):
+        digest_prefix = _partition_digest(tenant)[:12]
+        assert cli_output.count(digest_prefix) == 1, cli_output
+
+
+async def _assert_tenant_cost_evidence(database: DemoDatabase, evidence: dict[str, Any]) -> None:
+    assert evidence["rate_base"] == "tenant-api-cost"
+    assert evidence["rate_backend"] == "postgres"
+    assert float(evidence["capacity"]) == 10.0
+    assert evidence["fit_status"] == "succeeded"
+    assert evidence["over_capacity_status"] == "failed"
+    assert evidence["over_capacity_error_class"] == "RateLimitCostExceededError"
+    assert int(evidence["over_capacity_attempt"]) == 1
+    assert evidence["remainder_status"] == "succeeded"
+    assert evidence["other_tenant_status"] == "succeeded"
+    assert sorted(evidence["actor_started_labels"]) == ["fit", "other-tenant", "remainder"]
+    error_message = str(evidence["over_capacity_error_message"])
+    assert "exceeds capacity" in error_message
+    assert "tenant-api-cost:acme" in error_message
+
+    conn = database.connection
+    schema = database.schema
+    job_ids = {
+        "fit": UUID(str(evidence["fit_job_id"])),
+        "over-capacity": UUID(str(evidence["over_capacity_job_id"])),
+        "remainder": UUID(str(evidence["remainder_job_id"])),
+        "other-tenant": UUID(str(evidence["other_tenant_job_id"])),
+    }
+    rows = await conn.fetch(
+        "SELECT id, status::text AS status, error_class, error_message, attempt, result "
+        f'FROM "{schema}".jobs WHERE id = ANY($1::uuid[])',
+        list(job_ids.values()),
+    )
+    by_id = {row["id"]: row for row in rows}
+    assert set(by_id) == set(job_ids.values())
+    for label in ("fit", "remainder", "other-tenant"):
+        row = by_id[job_ids[label]]
+        assert row["status"] == "succeeded", f"{label} did not succeed"
+        assert int(row["attempt"]) == 1
+    over_row = by_id[job_ids["over-capacity"]]
+    assert over_row["status"] == "failed"
+    assert over_row["error_class"] == "RateLimitCostExceededError"
+    assert int(over_row["attempt"]) == 1
+    assert over_row["result"] is None
+    assert "exceeds capacity" in str(over_row["error_message"])
+
+    bucket_rows = await conn.fetch(
+        f'SELECT bucket_name, state FROM "{schema}".rate_limit_buckets '
+        "WHERE bucket_name = ANY($1::text[])",
+        ["tenant-api-cost:acme", "tenant-api-cost:globex"],
+    )
+    bucket_states = {str(row["bucket_name"]): _json_object(row["state"]) for row in bucket_rows}
+    assert set(bucket_states) == {"tenant-api-cost:acme", "tenant-api-cost:globex"}
+    assert float(bucket_states["tenant-api-cost:acme"]["tokens"]) == 0.0
+    assert float(bucket_states["tenant-api-cost:globex"]["tokens"]) == 2.0
+
+
+async def _assert_tenant_workflow_evidence(
+    database: DemoDatabase, evidence: dict[str, Any]
+) -> None:
+    assert evidence["queue"] == "tenants"
+    assert evidence["rate_base"] == "tenant-api"
+    assert evidence["rate_backend"] == "postgres"
+    assert int(evidence["items_per_tenant"]) == 3
+    flow_ids = _string_mapping(evidence["flow_ids"])
+    assert set(flow_ids) == {"acme", "globex"}
+    statuses = _string_mapping(evidence["statuses"])
+    assert statuses == {"acme": "succeeded", "globex": "succeeded"}
+    results = _string_mapping(evidence["results"])
+    for tenant in ("acme", "globex"):
+        result = _string_mapping(results[tenant])
+        assert result == {"tag": f"{tenant}:2", "seq": 2}
+
+    child_buckets = _string_mapping(evidence["child_bucket_names"])
+    for tenant in ("acme", "globex"):
+        assert child_buckets[tenant] == [[f"tenant-api:{tenant}"]] * 3
+    assert evidence["child_statuses"] == ["succeeded"] * 6
+
+    conn = database.connection
+    schema = database.schema
+    flow_uuid_by_tenant = {tenant: UUID(str(flow_id)) for tenant, flow_id in flow_ids.items()}
+    rows = await conn.fetch(
+        "SELECT (metadata->>'flow_id')::uuid AS flow_id, map_index, "
+        f"status::text AS status, metadata->'rate_limits' AS rate_limits "
+        f'FROM "{schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = ANY($1::uuid[]) AND step_key = 'source.item' "
+        "ORDER BY map_index",
+        list(flow_uuid_by_tenant.values()),
+    )
+    assert len(rows) == 6
+    rows_by_flow: dict[UUID, list[Any]] = {flow_id: [] for flow_id in flow_uuid_by_tenant.values()}
+    for row in rows:
+        rows_by_flow[row["flow_id"]].append(row)
+    for tenant, flow_id in flow_uuid_by_tenant.items():
+        tenant_rows = rows_by_flow[flow_id]
+        assert [int(row["map_index"]) for row in tenant_rows] == [0, 1, 2]
+        assert all(row["status"] == "succeeded" for row in tenant_rows)
+        for row in tenant_rows:
+            raw_buckets = row["rate_limits"]
+            decoded_buckets = (
+                json.loads(raw_buckets) if isinstance(raw_buckets, str) else raw_buckets
+            )
+            assert decoded_buckets == [f"tenant-api:{tenant}"]
+
+    root_rows = await conn.fetch(
+        f'SELECT id, status::text AS status FROM "{schema}".jobs WHERE id = ANY($1::uuid[])',
+        list(flow_uuid_by_tenant.values()),
+    )
+    assert {row["id"] for row in root_rows} == set(flow_uuid_by_tenant.values())
+    assert all(row["status"] == "succeeded" for row in root_rows)
+
+    bucket_rows = await conn.fetch(
+        f'SELECT bucket_name, state FROM "{schema}".rate_limit_buckets '
+        "WHERE bucket_name = ANY($1::text[])",
+        ["tenant-api:acme", "tenant-api:globex"],
+    )
+    bucket_states = {str(row["bucket_name"]): _json_object(row["state"]) for row in bucket_rows}
+    assert set(bucket_states) == {"tenant-api:acme", "tenant-api:globex"}
+    for bucket_state in bucket_states.values():
+        assert float(bucket_state["tokens"]) == 0.0
+
+
+_TENANT_EVIDENCE_CHECKERS: dict[str, Callable[[DemoDatabase, dict[str, Any]], Awaitable[None]]] = {
+    "fairness": _assert_tenant_fairness_evidence,
+    "cost": _assert_tenant_cost_evidence,
+    "workflow": _assert_tenant_workflow_evidence,
+}
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["fairness", "cost", "workflow"],
+    ids=["fairness", "cost", "workflow"],
+)
+async def test_tenant_fairness_demo_scenario_delivers_its_documented_behavior(
+    demo_database: DemoDatabase, scenario: str
+) -> None:
+    evidence = await _run_tenant_scenario(demo_database, scenario)
+
+    await _TENANT_EVIDENCE_CHECKERS[scenario](demo_database, evidence)
+    await _assert_no_registered_workers(demo_database)
+
+
+async def test_tenant_fairness_cli_all_runs_every_scenario_in_order(
+    demo_database: DemoDatabase,
+) -> None:
+    records = await _run_all_tenant_scenarios(demo_database)
+
+    assert [record.get("scenario") for record in records] == [
+        "fairness",
+        "cost",
+        "workflow",
+    ]
+    await _assert_no_registered_workers(demo_database)
+
+
+@pytest.mark.parametrize("scenario", ["cost", "workflow"], ids=["cost", "workflow"])
+async def test_tenant_fixed_quota_scenario_reruns_in_the_same_schema(
+    demo_database: DemoDatabase, scenario: str
+) -> None:
+    first = await _run_tenant_scenario(demo_database, scenario)
+    await _TENANT_EVIDENCE_CHECKERS[scenario](demo_database, first)
+
+    second = await _run_tenant_scenario(demo_database, scenario)
+
+    await _TENANT_EVIDENCE_CHECKERS[scenario](demo_database, second)
+    assert second != first
+    await _assert_no_registered_workers(demo_database)
+
+
+@pytest.mark.parametrize("demo", ["actor", "tenant"], ids=["actor", "tenant"])
+async def test_demo_worker_cleanup_preserves_other_host_worker_with_same_pid(
+    demo_database: DemoDatabase, tmp_path: Path, demo: str
+) -> None:
+    environment = DemoEnvironment(dsn=demo_database.dsn, schema=demo_database.schema)
+    remote_worker_id = UUID(int=0x7E7A47)
+    conn = demo_database.connection
+    if demo == "actor":
+        worker_context = running_actor_worker(
+            environment,
+            scenario="dlq",
+            queues=["actor_dlq_demo"],
+            log_path=tmp_path / "worker.log",
+        )
+    else:
+        worker_context = running_tenant_worker(
+            environment,
+            scenario="cost",
+            queues=["tenant_cost"],
+            workflows_enabled=False,
+            max_concurrency=1,
+            log_path=tmp_path / "worker.log",
+        )
+    try:
+        async with worker_context as worker:
+
+            async def _worker_is_registered() -> bool:
+                count = await conn.fetchval(
+                    f'SELECT count(*)::int FROM "{demo_database.schema}".workers WHERE pid = $1',
+                    worker.pid,
+                )
+                return count == 1
+
+            await wait_for_condition(
+                _worker_is_registered,
+                description="tenant demo worker to register",
+                timeout=10.0,
+            )
+            registered_at = await conn.fetchval(
+                f'SELECT last_seen_at FROM "{demo_database.schema}".workers WHERE pid = $1',
+                worker.pid,
+            )
+
+            async def _heartbeat_advanced() -> bool:
+                last_seen_at = await conn.fetchval(
+                    f'SELECT last_seen_at FROM "{demo_database.schema}".workers WHERE pid = $1',
+                    worker.pid,
+                )
+                return last_seen_at > registered_at
+
+            await wait_for_condition(
+                _heartbeat_advanced,
+                description="tenant demo worker to enter its live loop",
+                timeout=10.0,
+            )
+            await conn.execute(
+                f'INSERT INTO "{demo_database.schema}".workers '
+                "(id, hostname, pid, queues, worker_label) "
+                "VALUES ($1, $2, $3, $4, $5)",
+                remote_worker_id,
+                "other-host",
+                worker.pid,
+                [],
+                "other-demo",
+            )
+
+        remaining = await conn.fetchval(
+            f'SELECT count(*)::int FROM "{demo_database.schema}".workers WHERE id = $1',
+            remote_worker_id,
+        )
+        assert remaining == 1
+    finally:
+        await conn.execute(
+            f'DELETE FROM "{demo_database.schema}".workers WHERE id = $1',
+            remote_worker_id,
+        )
+
+
+def _process_exists(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    return True
+
+
+async def test_tenant_fairness_scenario_cleans_up_its_worker_on_sigterm(
+    demo_database: DemoDatabase,
+) -> None:
+    proc = await asyncio.create_subprocess_exec(
+        *_tenant_demo_cli_argv("fairness"),
+        cwd=str(REPO_ROOT),
+        env=_cli_env(demo_database),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    worker_pid: int | None = None
+    try:
+
+        async def _gated_job_is_running() -> bool:
+            nonlocal worker_pid
+            row = await demo_database.connection.fetchrow(
+                f'SELECT w.pid FROM "{demo_database.schema}".workers w '
+                f'JOIN "{demo_database.schema}".jobs j ON j.locked_by_worker = w.id '
+                "WHERE j.actor = $1 AND j.status = 'running'",
+                "tenant_fairness_job",
+            )
+            if row is None:
+                return False
+            worker_pid = int(row["pid"])
+            return True
+
+        await wait_for_condition(
+            _gated_job_is_running,
+            description="tenant fairness worker to start its gated job",
+            timeout=30.0,
+        )
+        assert worker_pid is not None
+
+        proc.send_signal(signal.SIGTERM)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=40.0)
+
+        remaining_workers = await demo_database.connection.fetchval(
+            f'SELECT count(*)::int FROM "{demo_database.schema}".workers'
+        )
+        observed = {
+            "exit_code": proc.returncode,
+            "workers": remaining_workers,
+            "worker_process_exists": _process_exists(worker_pid),
+        }
+        assert observed == {
+            "exit_code": 143,
+            "workers": 0,
+            "worker_process_exists": False,
+        }, f"stdout:\n{stdout.decode()}\nstderr:\n{stderr.decode()}"
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
+        if worker_pid is not None and _process_exists(worker_pid):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                if hasattr(os, "killpg"):
+                    os.killpg(worker_pid, signal.SIGKILL)
+                else:
+                    os.kill(worker_pid, signal.SIGKILL)

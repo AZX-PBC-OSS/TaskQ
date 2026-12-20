@@ -35,12 +35,8 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import asyncpg
 from pydantic import BaseModel
 
-from examples.actor_patterns_demo.runtime import (
-    DemoEnvironment,
-    running_worker,
-    say,
-    wait_until,
-)
+from examples._demo_runtime import DemoEnvironment, say, wait_until
+from examples.actor_patterns_demo.runtime import running_worker
 from taskq import ActorRef, JobContext, TaskQ, actor
 from taskq.auth import PgCredential, ReloadSchedule
 

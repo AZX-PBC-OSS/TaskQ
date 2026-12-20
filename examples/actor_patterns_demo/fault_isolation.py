@@ -22,14 +22,14 @@ from typing import Any
 import asyncpg
 from pydantic import BaseModel
 
-from examples.actor_patterns_demo.runtime import (
+from examples._demo_runtime import (
     DemoEnvironment,
     WorkerProcess,
     decode_json_object,
-    running_worker,
     say,
     wait_until,
 )
+from examples.actor_patterns_demo.runtime import running_worker
 from taskq import ActorRef, JobContext, RetryPolicy, TaskQ, actor
 
 FOR_EACH_QUEUE = "actor_isolation_batch"

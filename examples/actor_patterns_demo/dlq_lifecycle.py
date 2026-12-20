@@ -18,13 +18,8 @@ from typing import Any
 import asyncpg
 from pydantic import BaseModel
 
-from examples.actor_patterns_demo.runtime import (
-    DemoEnvironment,
-    WorkerProcess,
-    running_worker,
-    say,
-    wait_until,
-)
+from examples._demo_runtime import DemoEnvironment, WorkerProcess, say, wait_until
+from examples.actor_patterns_demo.runtime import running_worker
 from taskq import ActorRef, JobContext, RetryPolicy, TaskQ, actor
 from taskq.dlq import DeadLetterEntry, DeadLetterFilter
 

@@ -27,13 +27,8 @@ from uuid import UUID
 import asyncpg
 from pydantic import BaseModel
 
-from examples.actor_patterns_demo.runtime import (
-    DemoEnvironment,
-    WorkerProcess,
-    running_worker,
-    say,
-    wait_until,
-)
+from examples._demo_runtime import DemoEnvironment, WorkerProcess, say, wait_until
+from examples.actor_patterns_demo.runtime import running_worker
 from taskq import ActorRef, TaskQ, actor
 from taskq.backend.postgres import PostgresBackend
 from taskq.exceptions import EventRetentionGapError

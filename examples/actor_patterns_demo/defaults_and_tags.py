@@ -21,15 +21,15 @@ from typing import Any
 import asyncpg
 from pydantic import BaseModel
 
-from examples.actor_patterns_demo.runtime import (
+from examples._demo_runtime import (
     DemoEnvironment,
     WorkerProcess,
     build_tool_env,
     run_command,
-    running_worker,
     say,
     wait_until,
 )
+from examples.actor_patterns_demo.runtime import running_worker
 from taskq import ActorRef, JobContext, TaskQ, actor
 
 QUEUE = "actor_defaults_demo"

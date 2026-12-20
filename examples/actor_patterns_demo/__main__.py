@@ -7,6 +7,7 @@ import asyncio
 import signal
 from collections.abc import Awaitable, Callable, Sequence
 
+from examples._demo_runtime import DemoEnvironment, apply_migrations, emit_evidence
 from examples.actor_patterns_demo import (
     credential_reload,
     defaults_and_tags,
@@ -14,12 +15,7 @@ from examples.actor_patterns_demo import (
     fault_isolation,
     watch_events,
 )
-from examples.actor_patterns_demo.runtime import (
-    DemoEnvironment,
-    apply_migrations,
-    emit_evidence,
-    resolve_environment,
-)
+from examples.actor_patterns_demo.runtime import resolve_environment
 
 type ScenarioRunner = Callable[[DemoEnvironment], Awaitable[object]]
 
