@@ -97,8 +97,9 @@ pruned``, ``archive-expiry-                         completions, failover
 completed``, ``prune-fire-                          catch-up turns, and graceful
 catchup``, ``archive-expiry-                        shutdown cuts (the happy
 fire-catchup``, ``prune-drain-                      path; failures and
-cut-shutdown``,                                     demotion cuts classify
-``keepalive-applied``                               ANOMALY).
+cut-shutdown``, ``archive-expiry-                   demotion cuts classify
+drain-cut-shutdown``,                               ANOMALY).
+``keepalive-applied``
 lifecycle INFO lines                   HAPPY       Lifecycle/build-time, not per
 (``health-server-*``,                              job, but they are the
 ``pool-draining``,                                 happy path; ``warning``
@@ -452,6 +453,7 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "archive-expiry-completed",
         "archive-expiry-fire-catchup",
         "prune-drain-cut-shutdown",
+        "archive-expiry-drain-cut-shutdown",
         "keepalive-applied",
         # Lifecycle and credential-build info lines (the happy path).
         "health-server-started",

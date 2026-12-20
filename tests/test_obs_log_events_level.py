@@ -65,6 +65,7 @@ _HAPPY_REPRESENTATIVES = (
     "archive-expiry-completed",
     "archive-expiry-fire-catchup",
     "prune-drain-cut-shutdown",
+    "archive-expiry-drain-cut-shutdown",
     "keepalive-applied",
     "health-server-started",
     "producer-loop-exit",
@@ -705,6 +706,25 @@ def test_retention_catchup_is_happy_path_while_drain_cut_survives(
     for level in ("warning", "off"):
         assert _capture_with_filter(level, (catchup_event,)) == []
         assert cut_event in _captured_names(_capture_with_filter(level, (cut_event,)))
+
+
+@pytest.mark.parametrize(
+    "shutdown_event",
+    [
+        pytest.param("prune-drain-cut-shutdown", id="prune"),
+        pytest.param("archive-expiry-drain-cut-shutdown", id="archive-expiry"),
+    ],
+)
+def test_retention_drain_cut_shutdown_is_happy_path(
+    events_level: object, shutdown_event: str
+) -> None:
+    """Retention shutdown cuts follow the happy-path knob like the completion
+    and catch-up lines, while demotion cuts remain in the anomaly stream."""
+    expected = [{"event": shutdown_event, "methods": ["info", "warning", "error"]}]
+    for level in ("info", "debug"):
+        assert _capture_with_filter(level, (shutdown_event,)) == expected
+    for level in ("warning", "off"):
+        assert _capture_with_filter(level, (shutdown_event,)) == []
 
 
 def test_classification_table_pins() -> None:

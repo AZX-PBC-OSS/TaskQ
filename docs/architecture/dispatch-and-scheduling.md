@@ -415,7 +415,11 @@ window (resolved leader lease plus heartbeat interval plus twice the
 dispatcher command timeout plus twice the larger of reload factory timeout
 and Postgres connect timeout; 120 s at the defaults) is caught up by the next
 leader and logged at INFO as `prune-fire-catchup` or
-`archive-expiry-fire-catchup`.
+`archive-expiry-fire-catchup`. A retention drain cut by shutdown leaves the day
+unstamped, arms no retry, and logs `prune-drain-cut-shutdown` or
+`archive-expiry-drain-cut-shutdown` at INFO; a drain cut by demotion leaves the
+day unstamped and logs `prune-drain-cut-demotion` or
+`archive-expiry-drain-cut-demotion` at WARNING.
 
 The schema-qualified advisory lock, `taskq:maintenance_leader:<schema>`, is still
 taken after winning. It keeps a pod from a release that knows only the lock from

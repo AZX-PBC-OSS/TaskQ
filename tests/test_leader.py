@@ -3062,18 +3062,65 @@ async def test_prune_loop_drain_stops_on_shutdown_and_ticks_liveness(
     )
 
 
+def _record_sweep_completion_resets(monkeypatch: Any) -> list[str]:
+    import taskq.worker._leader_sweeps as _leader_sweeps_mod
+
+    sequence: list[str] = []
+    real_guard = _leader_sweeps_mod.UnexpectedLoopErrorGuard
+
+    def _instrumented_guard(loop: str, **kwargs: Any) -> Any:
+        guard = real_guard(loop, **kwargs)
+        original_ok = guard.ok
+
+        def ok() -> None:
+            sequence.append("guard.ok")
+            original_ok()
+
+        guard.ok = ok  # type: ignore[method-assign]  # Why: per-test spy wraps this guard instance's bound method.
+        return guard
+
+    monkeypatch.setattr(_leader_sweeps_mod, "UnexpectedLoopErrorGuard", _instrumented_guard)
+
+    real_state = _leader_sweeps_mod._ScheduledSweepState
+    real_clear_retry = real_state.clear_retry
+
+    def _recording_clear_retry(self: Any) -> None:
+        sequence.append("clear_retry")
+        real_clear_retry(self)
+
+    monkeypatch.setattr(real_state, "clear_retry", _recording_clear_retry)
+    return sequence
+
+
 async def test_archive_expiry_loop_drain_stops_on_shutdown(
     monkeypatch: Any,  # type: ignore[reportUnknownParameterType]
 ) -> None:
     """The archive-expiry drain honors the same shutdown-between-batches
-    contract as the prune drain."""
+    contract as the prune drain: it stops after the cut batch, records the
+    shutdown cut at INFO without arming a retry, and leaves the day unstamped."""
     import croniter as croniter_mod
+
+    import taskq.worker._leader_sweeps as _leader_sweeps_mod
+
+    completion_resets = _record_sweep_completion_resets(monkeypatch)
+    sweep_states: list[Any] = []
+    real_state = _leader_sweeps_mod._ScheduledSweepState
+
+    def _capturing_state() -> Any:
+        state = real_state()
+        sweep_states.append(state)
+        return state
+
+    monkeypatch.setattr(_leader_sweeps_mod, "_ScheduledSweepState", _capturing_state)
 
     shutdown = asyncio.Event()
     batches_seen: list[int] = []
 
     def on_batch() -> None:
         batches_seen.append(1)
+        if len(batches_seen) == 1:
+            # A scheduled turn may clear stale retry debt before its lock.
+            completion_resets.clear()
         if len(batches_seen) == 2:
             shutdown.set()
 
@@ -3098,10 +3145,210 @@ async def test_archive_expiry_loop_drain_stops_on_shutdown(
     # must be 10 too - the sizer's default tier comes from this setting.
     deps.settings.prune_batch_size = 10
 
-    task = asyncio.create_task(leader._archive_expiry_loop(shutdown))
-    await asyncio.wait_for(task, timeout=5.0)
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader._archive_expiry_loop(shutdown))
+        await asyncio.wait_for(task, timeout=5.0)
 
+    events = [event.get("event") for event in captured]
     assert leader_conn.batches == 2
+    assert "archive-expiry-drain-cut-shutdown" in events, (
+        f"a shutdown cut is an unfinished day and must be recorded; got {events!r}"
+    )
+    cut_event = next(
+        event for event in captured if event.get("event") == "archive-expiry-drain-cut-shutdown"
+    )
+    assert cut_event.get("log_level") == "info"
+    assert cut_event.get("kind") == "archive_expiry"
+    assert cut_event.get("worker_id") == str(leader._worker_id)
+    assert cut_event.get("deleted_so_far") == 20
+    assert "archive-expiry-drain-cut-demotion" not in events, "a shutdown is not a demotion"
+    assert "archive-expiry-completed" not in events, (
+        "a cut is not a completed day, so no completion line may be emitted"
+    )
+    assert _lock_attempts(leader_conn) == 1, "a shutdown cut must not arm a retry ladder"
+    assert len(sweep_states) == 1
+    assert sweep_states[0].last_completed_date is None
+    assert sweep_states[0].retry_backoff is None
+    assert completion_resets == []
+
+
+async def test_archive_expiry_loop_demotion_then_reelection_cut_arms_ladder(
+    monkeypatch: Any,  # type: ignore[reportUnknownParameterType]
+) -> None:
+    """An archive-expiry drain that demotes and re-elects inside the awaited
+    sweep still leaves the day unstamped, arms the ladder, and logs the
+    demotion cut, even though ``leading()`` is true at the post-drain fence
+    and ``demotion_count`` is the only remaining evidence of the gap."""
+    import croniter as croniter_mod
+
+    import taskq.worker._leader_sweeps as _leader_sweeps_mod
+
+    monkeypatch.setattr(_leader_sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    monkeypatch.setattr(_leader_sweeps_mod, "_PRUNE_RETRY_BACKOFF_CAP_SECS", 0.2)
+    monkeypatch.setattr(croniter_mod, "croniter", _soon_then_far_croniter())
+
+    completion_resets = _record_sweep_completion_resets(monkeypatch)
+    deps_holder: list[WorkerDeps] = []
+    post_drain_state: list[tuple[int, bool]] = []
+    events_before_retry: list[object] = []
+    completion_resets_before_retry: list[str] = []
+
+    class _DemoteAndReelectInsideDrainConn(_FakeConnForPrune):
+        def __init__(self) -> None:
+            super().__init__(
+                batch_rows=[
+                    [_FakeRecord({"status": "succeeded", "cnt": 5})],
+                    [_FakeRecord({"status": "succeeded", "cnt": 5})],
+                ],
+                fetchval_result=True,
+            )
+            self._flipped = False
+
+        async def fetch(self, sql: str, *args: object) -> list[_FakeRecord]:
+            result = await super().fetch(sql, *args)
+            if not self._flipped and "WITH expired AS MATERIALIZED" in sql and result:
+                completion_resets.clear()
+                self._flipped = True
+                deps_holder[0].stop_leading()
+                deps_holder[0].is_leader.set()
+                post_drain_state.append(
+                    (deps_holder[0].is_leader.demotion_count, deps_holder[0].leading())
+                )
+            return result
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if "pg_try_advisory_lock" in sql and _lock_attempts(self) == 1:
+                events_before_retry.extend(event.get("event") for event in captured)
+                completion_resets_before_retry.extend(completion_resets)
+            return await super().fetchval(sql, *args)
+
+    leader_conn = _DemoteAndReelectInsideDrainConn()
+    leader, deps, _backend, _, _, shutdown = await _make_leader(
+        leader_conn=leader_conn,
+        dispatcher_pool=_PoolWithFixedConn(leader_conn),
+        is_leader=True,
+        monkeypatch=monkeypatch,
+    )
+    deps_holder.append(deps)
+    deps.settings.prune_batch_size = 10
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader._archive_expiry_loop(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(
+                    event.get("event") == "archive-expiry-drain-cut-demotion" for event in captured
+                ),
+                description="a demote-then-reelect gap inside the archive-expiry "
+                "drain must be recorded as a cut even when leading() is true",
+                timeout=3.0,
+            )
+            await wait_for_condition(
+                lambda: _lock_attempts(leader_conn) >= 2,
+                description="the demotion cut must arm a retry that reaches its next lock attempt",
+                timeout=3.0,
+            )
+            assert "archive-expiry-completed" not in events_before_retry, (
+                "the cut attempt must not announce completion before the retry drains the day"
+            )
+            assert completion_resets_before_retry == []
+            await wait_for_condition(
+                lambda: any(event.get("event") == "archive-expiry-completed" for event in captured),
+                description="the retry after the demotion cut must finish the day",
+                timeout=3.0,
+            )
+        finally:
+            shutdown.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    assert post_drain_state == [(1, True)], (
+        "fixture: the post-drain fence must see leading() true after a demotion"
+    )
+    events = [event.get("event") for event in captured]
+    assert "archive-expiry-drain-cut-demotion" in events
+    cut_event = next(
+        event for event in captured if event.get("event") == "archive-expiry-drain-cut-demotion"
+    )
+    assert cut_event.get("log_level") == "warning"
+    assert cut_event.get("kind") == "archive_expiry"
+    assert cut_event.get("worker_id") == str(leader._worker_id)
+    assert cut_event.get("deleted_so_far") == 5
+    assert cut_event.get("retry_in_secs") == 0.02
+    assert "archive-expiry-drain-cut-shutdown" not in events, "a demotion is not a shutdown"
+    assert _lock_attempts(leader_conn) >= 2, (
+        "the demotion-cut attempt must arm the retry ladder so the remainder is "
+        "re-attempted within the day"
+    )
+    assert "archive-expiry-drain-cut-demotion" in events_before_retry
+
+
+async def test_archive_expiry_loop_uninterrupted_attempt_stamps_and_resets(
+    monkeypatch: Any,  # type: ignore[reportUnknownParameterType]
+) -> None:
+    """An uninterrupted archive-expiry attempt stamps the day, clears retry
+    debt, resets the success streak, and emits archive-expiry-completed; the
+    second same-day fire is then deferred by the day latch."""
+    import croniter as croniter_mod
+
+    monkeypatch.setattr(croniter_mod, "croniter", _immediate_fire_daily_schedule_croniter())
+    sequence = _record_sweep_completion_resets(monkeypatch)
+
+    class _RecordingExpiryConn(_FakeConnForPrune):
+        def __init__(self) -> None:
+            super().__init__(
+                batch_rows=[[_FakeRecord({"status": "succeeded", "cnt": 5})]],
+                fetchval_result=True,
+            )
+
+        async def fetchval(self, sql: str, *args: object) -> object:
+            if "pg_try_advisory_lock" in sql:
+                sequence.append("lock")
+            return await super().fetchval(sql, *args)
+
+    leader_conn = _RecordingExpiryConn()
+    leader, deps, _backend, _, _, shutdown = await _make_leader(
+        leader_conn=leader_conn,
+        dispatcher_pool=_PoolWithFixedConn(leader_conn),
+        is_leader=True,
+        monkeypatch=monkeypatch,
+    )
+    deps.settings.archive_expiry_cron_expr = "0 4 * * *"
+    deps.settings.prune_batch_size = 10
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader._archive_expiry_loop(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(
+                    event.get("event") == "archive-expiry-skipped-day-latch" for event in captured
+                ),
+                description="a completed day must be stamped so the next same-day "
+                "fire is deferred by the day latch",
+                timeout=3.0,
+            )
+        finally:
+            shutdown.set()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+    events = [event.get("event") for event in captured]
+    completed = [event for event in captured if event.get("event") == "archive-expiry-completed"]
+    assert completed, f"an uninterrupted attempt must emit completion; got {events!r}"
+    assert completed[0].get("kind") == "archive_expiry"
+    assert completed[0].get("status") == "succeeded"
+    assert completed[0].get("count") == 5
+    assert "archive-expiry-drain-cut-demotion" not in events
+    assert "archive-expiry-drain-cut-shutdown" not in events
+    assert _lock_attempts(leader_conn) == 1
+    assert events.index("archive-expiry-completed") < events.index(
+        "archive-expiry-skipped-day-latch"
+    )
+    lock_at = sequence.index("lock")
+    assert sequence[lock_at : lock_at + 3] == ["lock", "clear_retry", "guard.ok"], (
+        "the successful attempt must clear retry debt and reset the streak; "
+        f"observed sequence was {sequence!r}"
+    )
 
 
 # ── Prune loop releases lock on error ────────────────────────────────────────

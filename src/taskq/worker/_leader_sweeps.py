@@ -2646,9 +2646,11 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
 async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     """Daily archive expiry with intra-day retry on failure, the same
     policy shape as :func:`_prune_loop` (once per successful attempt per
-    day; failures retry on the shared backoff ladder; a demotion-cut
-    drain is an unfinished day whose remainder the ladder retries, see
-    ``_prune_loop``).
+    day; failures retry on the shared backoff ladder; a shutdown or
+    demotion-cut drain is an unfinished day, with the ladder armed only for
+    a demotion, see ``_prune_loop``). The attempt snapshots
+    ``LeaderFlag.demotion_count`` so a demote-then-reelect gap remains a
+    cut even when the final ``leading()`` read is true.
 
     Mirror-maintained on purpose: extracting the shared scaffold into one
     parameterized loop would risk reordering the demotion-cut latch and the
@@ -2751,6 +2753,7 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
                     continue
 
                 attempt_start = time.monotonic()
+                demotion_count = ctx.deps.is_leader.demotion_count
                 try:
                     result = await archive_expiry_sweep(
                         conn,
@@ -2759,37 +2762,47 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
                         statement_timeout_ms=statement_timeout_ms,
                         sizer=expiry_sizer,
                     )
-                    if not ctx.deps.leading():
-                        # Same demotion-cut half as _prune_loop: the gate
-                        # stopped the drain between batches, so the day
-                        # is not stamped and the ladder arms - the
-                        # remainder is retried on the ladder instead of
-                        # waiting for the next cron fire (up to 24h).
-                        retry_in_secs = state.arm_retry(turn.fire_date)
-                        log.warning(
-                            "archive-expiry-drain-cut-demotion",
-                            kind="archive_expiry",
-                            worker_id=str(ctx.worker_id),
-                            deleted_so_far=result.total_deleted,
-                            retry_in_secs=retry_in_secs,
-                        )
-                    else:
-                        state.last_completed_date = turn.fire_date
-                        state.clear_retry()
-                        # Reset-on-success, same contract as _prune_loop's
-                        # guard: only a completed attempt buys the streak
-                        # down. The demotion-cut day above is not a
-                        # completed attempt.
-                        guard.ok()
-                        for status, count in result.by_status.items():
-                            log.info(
-                                "archive-expiry-completed",
-                                kind="archive_expiry",
-                                status=status,
-                                count=count,
-                                expire_before=result.expire_before.isoformat(),
-                                duration_ms=result.duration_ms,
+                    if (
+                        ctx.deps.is_leader.demotion_count != demotion_count
+                        or shutdown.is_set()
+                        or not ctx.deps.leading()
+                    ):
+                        # Same fence as _prune_loop: a cut attempt does not
+                        # stamp the day, and only demotion arms the ladder.
+                        # Shutdown arms no retry; the demotion-count snapshot
+                        # keeps a demote-then-reelect gap visible after the
+                        # awaited sweep, including when the final leading()
+                        # read is true.
+                        cut_fields: dict[str, object] = {
+                            "kind": "archive_expiry",
+                            "worker_id": str(ctx.worker_id),
+                            "deleted_so_far": result.total_deleted,
+                        }
+                        if shutdown.is_set():
+                            log.info("archive-expiry-drain-cut-shutdown", **cut_fields)
+                        else:
+                            retry_in_secs = state.arm_retry(turn.fire_date)
+                            log.warning(
+                                "archive-expiry-drain-cut-demotion",
+                                **cut_fields,
+                                retry_in_secs=retry_in_secs,
                             )
+                        continue
+                    state.last_completed_date = turn.fire_date
+                    state.clear_retry()
+                    # Reset-on-success, same contract as _prune_loop's
+                    # guard: only a completed attempt buys the streak
+                    # down. The cut day above is not a completed attempt.
+                    guard.ok()
+                    for status, count in result.by_status.items():
+                        log.info(
+                            "archive-expiry-completed",
+                            kind="archive_expiry",
+                            status=status,
+                            count=count,
+                            expire_before=result.expire_before.isoformat(),
+                            duration_ms=result.duration_ms,
+                        )
                 except Exception as exc:
                     # Same failure half as _prune_loop: retry on the ladder,
                     # never a second successful expiry in one day.
