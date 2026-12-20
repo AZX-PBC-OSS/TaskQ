@@ -42,7 +42,6 @@ import argparse
 import asyncio
 import contextlib
 import json
-import statistics
 import sys
 import time
 from datetime import UTC, datetime, timedelta
@@ -60,7 +59,7 @@ from taskq.context import JobContext  # pyright: ignore[reportPrivateUsage]
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from backlog_support import (  # pyright: ignore[reportMissingImports]  # Why: the sys.path bootstrap above is the benchmarks/ convention.
+from bench_support import (  # pyright: ignore[reportMissingImports]  # Why: the sys.path bootstrap above is the benchmarks/ convention.
     ProvisionedPostgres,
     artifact_path,
     drop_schema,
@@ -71,7 +70,7 @@ from backlog_support import (  # pyright: ignore[reportMissingImports]  # Why: t
     wait_ready,
 )
 from tors_harness import (
-    percentile,  # pyright: ignore[reportMissingImports]  # Why: the sys.path bootstrap above is the benchmarks/ convention; pyright's include is src/tests/examples.
+    ms_distribution,  # pyright: ignore[reportMissingImports]  # Why: the sys.path bootstrap above is the benchmarks/ convention; pyright's include is src/tests/examples.
 )
 
 from taskq._ids import new_job_id  # pyright: ignore[reportPrivateUsage]
@@ -204,19 +203,6 @@ async def ensure_worker_row(pool: asyncpg.Pool, worker_id: Any) -> None:
     )
 
 
-def dist(vals_ms: list[float]) -> dict[str, float]:
-    xs = sorted(vals_ms)
-    return {
-        "n": len(xs),
-        "p50_ms": percentile(xs, 0.50),
-        "p95_ms": percentile(xs, 0.95),
-        "p99_ms": percentile(xs, 0.99),
-        "min_ms": xs[0],
-        "max_ms": xs[-1],
-        "mean_ms": statistics.fmean(xs),
-    }
-
-
 # ── Stage 1: claim latency vs depth ─────────────────────────────────────
 
 
@@ -262,7 +248,7 @@ async def claim_ladder(pg_dsn: str, checkpoints: list[int]) -> list[dict[str, An
                         " WHERE id = ANY($1)",
                         [r.id for r in rows],
                     )
-                checkpoint["claim"][f"limit_{width}"] = dist(samples)
+                checkpoint["claim"][f"limit_{width}"] = ms_distribution(samples)
                 d = checkpoint["claim"][f"limit_{width}"]
                 print(
                     f"    depth {depth:>9,} limit {width:>2}: "
@@ -476,10 +462,10 @@ async def wake_arms(pg_dsn: str, checkpoints: list[int]) -> list[dict[str, Any]]
                 "depth": depth,
                 "seed_s_for_depth": round(t_seed, 3),
                 "samples": WAKE_SAMPLES,
-                "notify": dist(arms["notify"]),
-                "poll": dist(arms["poll"]),
-                "poll_minus_notify_p50_ms": dist(arms["poll"])["p50_ms"]
-                - dist(arms["notify"])["p50_ms"],
+                "notify": ms_distribution(arms["notify"]),
+                "poll": ms_distribution(arms["poll"]),
+                "poll_minus_notify_p50_ms": ms_distribution(arms["poll"])["p50_ms"]
+                - ms_distribution(arms["notify"])["p50_ms"],
             }
             results.append(row)
             print(

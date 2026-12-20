@@ -10,21 +10,21 @@ from pathlib import Path
 from typing import ClassVar
 
 import pytest
-from benchmarks import backlog_rss_soak, backlog_support, backlog_throughput
+from benchmarks import backlog_rss_soak, backlog_throughput, bench_support
 
 
 def test_smoke_artifacts_are_separate_unless_an_output_is_explicit(
     tmp_path: Path,
 ) -> None:
     """Default smoke output cannot overwrite the tracked full-run artifact."""
-    canonical = backlog_support.artifact_path(tmp_path, "backlog-rss-soak.json", smoke=False)
-    smoke = backlog_support.artifact_path(tmp_path, "backlog-rss-soak.json", smoke=True)
+    canonical = bench_support.artifact_path(tmp_path, "backlog-rss-soak.json", smoke=False)
+    smoke = bench_support.artifact_path(tmp_path, "backlog-rss-soak.json", smoke=True)
     explicit = tmp_path / "chosen.json"
 
     assert canonical == tmp_path / "backlog-rss-soak.json"
     assert smoke == tmp_path / "backlog-rss-soak.smoke.json"
     assert (
-        backlog_support.artifact_path(
+        bench_support.artifact_path(
             tmp_path, "backlog-rss-soak.json", smoke=True, out=str(explicit)
         )
         == explicit
@@ -44,7 +44,7 @@ def test_smoke_explicit_job_count_uses_a_cadence_that_collects_samples(
         schema: str,
         jobs: int,
         sample_every: int,
-        provisioned: backlog_support.ProvisionedPostgres | None,
+        provisioned: bench_support.ProvisionedPostgres | None,
     ) -> None:
         captured.update(jobs=jobs, sample_every=sample_every)
 
@@ -89,10 +89,10 @@ def test_container_cleanup_only_targets_a_container_created_by_the_run(
         stdout = "container-id" if cmd[1] == "run" else "127.0.0.1:54321"
         return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
-    monkeypatch.setattr(backlog_support.subprocess, "run", fake_subprocess_run)
+    monkeypatch.setattr(bench_support.subprocess, "run", fake_subprocess_run)
 
     with pytest.raises(subprocess.CalledProcessError):
-        backlog_support.start_postgres_container(
+        bench_support.start_postgres_container(
             name_prefix="taskq-backlog-test", image="postgres:18.6", server_flags=[]
         )
 
@@ -218,6 +218,10 @@ def test_rss_slope_rejects_a_single_sample() -> None:
     """One observation cannot support a flat-memory verdict."""
     with pytest.raises(RuntimeError, match="distinct job-count samples"):
         backlog_rss_soak.slope_per_job([(1, 1024)])
+
+
+def test_rss_slope_reports_least_squares_bytes_per_job() -> None:
+    assert bench_support.slope_per_job([(0, 10), (2, 20), (4, 30)]) == 5 * 1024
 
 
 async def test_soak_drops_schema_when_pool_close_fails(

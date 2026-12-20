@@ -29,9 +29,6 @@ import argparse
 import asyncio
 import contextlib
 import json
-import os
-import statistics
-import subprocess
 import sys
 import time
 from datetime import UTC, datetime
@@ -45,11 +42,13 @@ from taskq.actor import actor  # pyright: ignore[reportPrivateUsage]
 
 sys.path.insert(0, str(Path(__file__).parent))
 
-from backlog_support import (  # pyright: ignore[reportMissingImports]  # Why: the sys.path bootstrap above is the benchmarks/ convention.
+from bench_support import (  # pyright: ignore[reportMissingImports]  # Why: the sys.path bootstrap above is the benchmarks/ convention.
     ProvisionedPostgres,
     artifact_path,
     drop_schema,
     environment_metadata,
+    read_rss_kib,
+    slope_per_job,
     start_postgres_container,
     stop_postgres_container,
     unique_schema,
@@ -103,39 +102,6 @@ async def soak_actor(payload: SoakPayload) -> dict[str, Any]:
     if _COUNT["done"] % SAMPLE_EVERY == 0:
         SAMPLES.append((_COUNT["done"], read_rss_kib()))
     return {"ok": True}
-
-
-def read_rss_kib() -> int:
-    """Return current RSS in KiB from /proc on Linux or ps on macOS."""
-    status_path = Path("/proc/self/status")
-    if status_path.is_file():
-        with status_path.open(encoding="utf-8") as f:
-            for line in f:
-                if line.startswith("VmRSS:"):
-                    return int(line.split()[1])
-        raise RuntimeError("VmRSS not found in /proc/self/status")
-    out = subprocess.run(  # noqa: S603  # Why: fixed ps arguments for this process only.
-        ["ps", "-o", "rss=", "-p", str(os.getpid())],  # noqa: S607  # Why: ps is resolved from PATH.
-        check=True,
-        capture_output=True,
-        text=True,
-    )
-    return int(out.stdout.strip())
-
-
-def slope_per_job(samples: list[tuple[int, int]]) -> float:
-    """Least-squares slope of RSS (KiB) against jobs completed, in bytes per job."""
-    if not samples:
-        raise RuntimeError("no RSS samples were collected")
-    xs = [x for x, _ in samples]
-    ys = [y for _, y in samples]
-    mx = statistics.fmean(xs)
-    my = statistics.fmean(ys)
-    sxx = sum((x - mx) ** 2 for x in xs)
-    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True))
-    if sxx == 0:
-        raise RuntimeError("RSS slope requires at least two distinct job-count samples")
-    return (sxy / sxx) * 1024  # KiB/job to bytes/job
 
 
 async def run_soak(

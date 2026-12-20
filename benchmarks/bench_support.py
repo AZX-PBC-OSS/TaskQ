@@ -1,18 +1,21 @@
-"""Shared isolation and environment helpers for the backlog benchmarks.
+"""Shared isolation, resident-set, and environment helpers for the benchmarks.
 
-The backlog benchmarks run against either a caller-provided PostgreSQL DSN
-or a short-lived container they provision themselves. Both paths need the
-same guarantees: a unique schema per run, ownership labels and a unique
-name on a self-provisioned container, dynamic host port allocation, clean
-teardown in ``finally``, and a consistent environment metadata record in
-the output JSON.
+The benchmarks run against either a caller-provided PostgreSQL DSN or a
+short-lived container they provision themselves. Both paths need the same
+guarantees: a unique schema per run, ownership labels and a unique name on a
+self-provisioned container, dynamic host port allocation, clean teardown in
+``finally``, and a consistent environment metadata record in the output JSON.
+The resident-set readers are shared by the soak benchmarks so both report the
+same quantity.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import platform
 import secrets
+import statistics
 import subprocess
 import sys
 from collections.abc import Mapping, Sequence
@@ -184,3 +187,35 @@ async def environment_metadata(
         "mode": mode,
         "flags": dict(flags),
     }
+
+
+def read_rss_kib() -> int:
+    """Return this process's current resident set in KiB.
+
+    Linux reads ``VmRSS`` from ``/proc/self/status``; macOS and other Unix
+    hosts fall back to ``ps -o rss=`` for the current pid.
+    """
+    status_path = Path("/proc/self/status")
+    if status_path.is_file():
+        with status_path.open(encoding="utf-8") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1])
+        raise RuntimeError("VmRSS not found in /proc/self/status")
+    out = subprocess.run(  # noqa: S603  # Why: fixed ps arguments for this process only.
+        ["ps", "-o", "rss=", "-p", str(os.getpid())],  # noqa: S607  # Why: ps is resolved from PATH.
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    return int(out.stdout.strip())
+
+
+def slope_per_job(samples: list[tuple[int, int]]) -> float:
+    """Least-squares slope of RSS (KiB) against jobs completed, in bytes per job."""
+    if not samples:
+        raise RuntimeError("no RSS samples were collected")
+    xs, ys = zip(*samples, strict=True)
+    if len(set(xs)) < 2:
+        raise RuntimeError("RSS slope requires at least two distinct job-count samples")
+    return statistics.linear_regression(xs, ys).slope * 1024  # KiB/job to bytes/job

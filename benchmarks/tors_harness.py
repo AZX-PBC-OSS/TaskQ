@@ -14,6 +14,7 @@ sys.path bootstrap puts this directory on the import path).
 from __future__ import annotations
 
 import json
+import statistics
 import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -42,6 +43,20 @@ def percentile(sorted_xs: list[float], p: float) -> float:
     return sorted_xs[idx]
 
 
+def ms_distribution(values_ms: list[float]) -> dict[str, float]:
+    """Nearest-rank p50/p95/p99 plus the elementary stats for a millisecond sample."""
+    xs = sorted(values_ms)
+    return {
+        "n": len(xs),
+        "p50_ms": percentile(xs, 0.50),
+        "p95_ms": percentile(xs, 0.95),
+        "p99_ms": percentile(xs, 0.99),
+        "min_ms": xs[0],
+        "max_ms": xs[-1],
+        "mean_ms": statistics.fmean(xs),
+    }
+
+
 def ab(
     name: str,
     a: Callable[[], object],
@@ -56,7 +71,7 @@ def ab(
 
     ``batch`` ops per timed round (large enough that one round dominates
     timer noise for fast calls); ``rounds`` interleaved A/B rounds total.
-    ``check`` is a truthiness callable run once up front — a False marks
+    ``check`` is a truthiness callable run once up front; a False marks
     the row incorrect so the runner reports the mismatch rather than
     silently timing a wrong variant.
     """
