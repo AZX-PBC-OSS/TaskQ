@@ -7,6 +7,30 @@ the recent additions.
 
 ## Unreleased
 
+### Retention sweeps park on followers and catch up within the failover window
+
+No configuration or API change; observable for log alerts and dashboards that
+match the old follower warning lines, and for retention timing around failover.
+
+Non-leading workers no longer keep prune or archive-expiry timers armed.
+Followers park both loops with no timers, no database checkouts, no new retry debt,
+and no missed-fire warnings, so the `WARNING prune-fire-missed-leaderless` and
+`WARNING archive-expiry-fire-missed-leaderless` events are removed. A leader
+sleeping between scheduled fires now wakes immediately when leadership is lost
+and parks.
+
+When a daily prune or archive-expiry fire falls inside the leader failover
+window (resolved leader lease plus `TASKQ_HEARTBEAT_INTERVAL` plus
+`TASKQ_DISPATCHER_COMMAND_TIMEOUT` plus `TASKQ_RELOAD_FACTORY_TIMEOUT`), the
+next leader runs it immediately and emits INFO `prune-fire-catchup` or
+`archive-expiry-fire-catchup` with `kind`, `worker_id`, `scheduled_fire`, and
+`delay_secs`. Both events are classified as happy path for
+`TASKQ_LOG_EVENTS_LEVEL`: they appear at `info` and `debug` and are suppressed
+at `warning` and `off`. If the most recent daily fire is older than that window,
+whether because of a longer leaderless outage or a routine daytime rolling
+deploy, it still waits for the next scheduled fire. Update log alerts or
+dashboards that matched the removed event names.
+
 ### Credential reload rotates leader connections in place without demotion
 
 Silent for workloads that only monitor queue throughput and leadership

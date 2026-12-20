@@ -93,11 +93,12 @@ Event (family)                         Class       Rationale / boundary case
                                                    state-changes are already
                                                    ledgered.
 ``prune-completed``, ``batches         HAPPY       Daily maintenance
-pruned``, ``archive-expiry-                         completions and graceful
-completed``, ``prune-drain-cut-                     shutdown cuts (the happy
-shutdown``, ``keepalive-applied``                   path; failures and
-                                                    demotion cuts classify
-                                                    ANOMALY).
+pruned``, ``archive-expiry-                         completions, failover
+completed``, ``prune-fire-                          catch-up turns, and graceful
+catchup``, ``archive-expiry-                        shutdown cuts (the happy
+fire-catchup``, ``prune-drain-                      path; failures and
+cut-shutdown``,                                     demotion cuts classify
+``keepalive-applied``                               ANOMALY).
 lifecycle INFO lines                   HAPPY       Lifecycle/build-time, not per
 (``health-server-*``,                              job, but they are the
 ``pool-draining``,                                 happy path; ``warning``
@@ -439,15 +440,17 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "heartbeat-tick-success",
         "heartbeat-post-tx-deferred",
         "dispatch",
-        # Sweep/prune/archive completions (their failures are anomaly,
-        # below). The names are the emitted ones - the prune family's
-        # completion lines are "prune-completed" and "batches pruned"
-        # (worker/_leader_sweeps.py, backend/_batch_sql.py), the
+        # Sweep/prune/archive completions and failover catch-ups (their
+        # failures are anomaly, below). The names are the emitted ones - the
+        # prune family's completion lines are "prune-completed" and "batches
+        # pruned" (worker/_leader_sweeps.py, backend/_batch_sql.py), the
         # archive-expiry family's is "archive-expiry-completed"; a table
         # entry under a name no call site emits is a dead classification.
         "prune-completed",
+        "prune-fire-catchup",
         "batches pruned",
         "archive-expiry-completed",
+        "archive-expiry-fire-catchup",
         "prune-drain-cut-shutdown",
         "keepalive-applied",
         # Lifecycle and credential-build info lines (the happy path).

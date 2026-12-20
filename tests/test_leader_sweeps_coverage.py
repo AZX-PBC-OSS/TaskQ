@@ -755,12 +755,27 @@ async def test_archive_expiry_loop_skips_when_lock_not_acquired(
     assert not any("expired" in sql for sql in fetch_calls), "sweep must not run without lock"
 
 
-async def test_archive_expiry_loop_continues_when_not_leader(monkeypatch: Any) -> None:
-    """After a cron timeout fires, a non-leader ``continue``s without
-    acquiring the advisory lock."""
+async def test_archive_expiry_loop_parks_silently_when_not_leader(monkeypatch: Any) -> None:
+    """A non-leader parks without acquiring the advisory lock or logging a
+    missed-fire warning."""
+    import structlog.testing
+
     import taskq.worker._leader_sweeps as sweeps_mod
 
     monkeypatch.setattr(sweeps_mod.cr, "croniter", _InstantCroniter)
+    parked = asyncio.Event()
+    real_park = sweeps_mod._park_while_not_leading
+
+    async def announce_park(
+        deps: WorkerDeps,
+        shutdown: asyncio.Event,
+        *,
+        liveness_name: str | None = None,
+    ) -> None:
+        parked.set()
+        await real_park(deps, shutdown, liveness_name=liveness_name)
+
+    monkeypatch.setattr(sweeps_mod, "_park_while_not_leading", announce_park)
 
     conn = FakeConn(fetchval_result=True)
     pool = FakePool(conn=conn)
@@ -769,14 +784,19 @@ async def test_archive_expiry_loop_continues_when_not_leader(monkeypatch: Any) -
         deps=_make_deps(dispatcher_pool=pool, is_leader=False),
     )
     shutdown = asyncio.Event()
-    task = asyncio.create_task(leader._archive_expiry_loop(shutdown))
-    # Let the cron timeout fire once (50 ms) so the not-leader continue runs.
-    await asyncio.sleep(0.12)
-    await _stop_loop(task, shutdown, delay=0.0)
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(leader._archive_expiry_loop(shutdown))
+        try:
+            await asyncio.wait_for(parked.wait(), timeout=2.0)
+        finally:
+            await _stop_loop(task, shutdown, delay=0.0)
 
-    # Because is_leader is False, no advisory lock is ever acquired.
     lock_calls = [sql for sql, _ in conn.fetchval_calls if "pg_try_advisory_lock" in sql]
     assert not lock_calls, "non-leader must not acquire the advisory lock"
+    assert pool.acquire_count == 0, "a parked follower must not check out a connection"
+    events = [event.get("event") for event in captured]
+    assert not any(str(name).endswith("-fire-missed-leaderless") for name in events)
+    assert "archive-expiry-fire-catchup" not in events
 
 
 # ── _queue_depth_loop ────────────────────────────────────────────────────

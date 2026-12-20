@@ -7,10 +7,10 @@ scheduling, and retention-config helpers against InMemoryBackend.
 import asyncio
 import contextlib
 import itertools
-from collections.abc import AsyncGenerator, Callable, Iterable, Sequence
+from collections.abc import AsyncGenerator, Awaitable, Callable, Iterable, Sequence
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock
 from uuid import UUID
 
@@ -18,6 +18,8 @@ import asyncpg
 import pytest
 import structlog.testing
 
+import taskq.worker._leader_shared as leader_shared_mod
+import taskq.worker._leader_sweeps as sweeps_mod
 import taskq.worker.leader as leader_mod
 from taskq._ids import new_job_id, new_uuid
 from taskq.auth import PgCredential, ReloadSchedule, make_dedicated_conn_factory, with_lease_slot
@@ -2800,6 +2802,7 @@ async def test_prune_loop_batch_prune_unexpected_error_is_fatal_at_the_guard_cap
         retry_backoff: float | None,
         *,
         tick_period_secs: float | None = None,
+        demoted: asyncio.Event | None = None,
     ) -> bool:
         if retry_backoff is not None:
             retry_delays.append(retry_backoff)
@@ -8538,6 +8541,7 @@ async def test_capacity_drain_loop_leaks_neither_subscription_nor_waiter(
         return created
 
     patch_ns(monkeypatch, leader_mod, "asyncio", create_task=_recording_create_task)
+    patch_ns(monkeypatch, leader_shared_mod, "asyncio", create_task=_recording_create_task)
 
     task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
     for _ in range(2):
@@ -8592,6 +8596,7 @@ async def test_capacity_drain_loop_cancellation_reaps_waiters_and_subscription(
         return created
 
     patch_ns(monkeypatch, leader_mod, "asyncio", create_task=_recording_create_task)
+    patch_ns(monkeypatch, leader_shared_mod, "asyncio", create_task=_recording_create_task)
     task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
     deps.lead(_leader_term())
     await wait_for_condition(
@@ -8608,3 +8613,781 @@ async def test_capacity_drain_loop_cancellation_reaps_waiters_and_subscription(
     assert all(created.done() for created in recordings), (
         "cancellation left a capacity-loop waiter pending"
     )
+
+
+# ── Retention loop scheduling: follower park and failover catch-up ─────
+
+_SCHEDULER_KINDS = [
+    pytest.param("prune", id="prune"),
+    pytest.param("archive_expiry", id="archive-expiry"),
+]
+
+
+def _scheduler_event_name(kind: str, suffix: str) -> str:
+    prefix = "prune" if kind == "prune" else "archive-expiry"
+    return f"{prefix}-{suffix}"
+
+
+class _FakeUtcClock:
+    def __init__(self, now: datetime) -> None:
+        self.now = now
+
+    def __call__(self) -> datetime:
+        return self.now
+
+    def set(self, now: datetime) -> None:
+        self.now = now
+
+    def advance(self, seconds: float) -> None:
+        self.now += timedelta(seconds=seconds)
+
+
+class _RetentionLoopObserver:
+    """Records sleep/park entries while delegating to the production helpers."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.sleep_calls: list[tuple[datetime, float | None, float | None]] = []
+        self.park_calls: list[str | None] = []
+        real_sleep = sweeps_mod._sleep_until_next_attempt  # pyright: ignore[reportPrivateUsage]  # Why: observing the loop's wait entry point without replacing its production semantics.
+        real_park = sweeps_mod._park_while_not_leading  # pyright: ignore[reportPrivateUsage]  # Why: observing the loop's park entry point without replacing its production semantics.
+
+        async def observe_sleep(
+            shutdown: asyncio.Event,
+            next_fire: datetime,
+            retry_backoff: float | None,
+            *,
+            tick_period_secs: float | None = None,
+            demoted: asyncio.Event | None = None,
+        ) -> bool:
+            self.sleep_calls.append((next_fire, retry_backoff, tick_period_secs))
+            return await real_sleep(
+                shutdown,
+                next_fire,
+                retry_backoff,
+                tick_period_secs=tick_period_secs,
+                demoted=demoted,
+            )
+
+        async def observe_park(
+            deps: WorkerDeps,
+            shutdown: asyncio.Event,
+            *,
+            liveness_name: str | None = None,
+        ) -> None:
+            self.park_calls.append(liveness_name)
+            await real_park(deps, shutdown, liveness_name=liveness_name)
+
+        monkeypatch.setattr(sweeps_mod, "_sleep_until_next_attempt", observe_sleep)
+        monkeypatch.setattr(sweeps_mod, "_park_while_not_leading", observe_park)
+
+    async def wait_sleep_calls(self, count: int) -> None:
+        await wait_for_condition(
+            lambda: len(self.sleep_calls) >= count,
+            description=f"retention loop must reach sleep call {count}",
+            timeout=2.0,
+        )
+
+    async def wait_park_calls(self, count: int) -> None:
+        await wait_for_condition(
+            lambda: len(self.park_calls) >= count,
+            description=f"retention loop must reach park call {count}",
+            timeout=2.0,
+        )
+
+
+def _scheduler_settings(*, sweep_interval: float = 30.0) -> WorkerSettings:
+    return _worker_settings(
+        "postgresql://x:x@localhost/x",
+        HEARTBEAT_INTERVAL="10.0",
+        LEADER_LEASE="40.0",
+        DISPATCHER_COMMAND_TIMEOUT="5.0",
+        RELOAD_FACTORY_TIMEOUT="30.0",
+        SWEEP_INTERVAL=str(sweep_interval),
+        HEARTBEAT_COMMAND_TIMEOUT="0.1",
+        LOCK_LEASE="60.0",
+        WATCHDOG_LOOP_LAG_BUDGET="1.2",
+        WATCHDOG_LOOP_LAG_WARN_BUDGET="0.5",
+        WATCHDOG_CHECK_INTERVAL="0.25",
+        MAX_HEARTBEAT_FAILURES="3",
+        CANCELLATION_GRACE_PERIOD="0.0",
+        CLEANUP_GRACE_PERIOD="0.0",
+    )
+
+
+def _scheduler_rig(
+    kind: str,
+    *,
+    cron_expr: str = "0 3 * * *",
+    is_leader: bool = False,
+    sweep_interval: float = 30.0,
+    conn: _FakeConnForPrune | None = None,
+) -> tuple[MaintenanceLeader, WorkerDeps, _FakeConnForPrune, _PoolWithFixedConn, UUID]:
+    settings = _scheduler_settings(sweep_interval=sweep_interval)
+    if kind == "prune":
+        settings.prune_cron_expr = cron_expr
+        settings.prune_schedule_utc = "03:00"
+    else:
+        settings.archive_expiry_cron_expr = cron_expr
+        settings.archive_expiry_schedule_utc = "03:00"
+    fake_conn = conn or _CompletionConn(kind)
+    pool = _PoolWithFixedConn(fake_conn)
+    deps = WorkerDeps(
+        settings=settings,
+        dispatcher_pool=pool,  # pyright: ignore[reportArgumentType]  # Why: pool double stands in for asyncpg.Pool at the loop's only pool touchpoint.
+        heartbeat_pool=pool,  # pyright: ignore[reportArgumentType]  # Why: same stand-in.
+        worker_pool=pool,  # pyright: ignore[reportArgumentType]  # Why: same stand-in.
+        notify_conn=None,
+        leader_conn=FakeConn(),  # pyright: ignore[reportArgumentType]  # Why: FakeConn is a drop-in for asyncpg.Connection in unit tests.
+    )
+    if is_leader:
+        deps.is_leader.set()
+    clock = FakeClock(datetime(2025, 1, 1, tzinfo=UTC))
+    backend = InMemoryBackend(clock=clock)
+    worker_id = new_uuid()
+    leader = MaintenanceLeader(deps, worker_id, backend, clock=clock)
+    return leader, deps, fake_conn, pool, worker_id
+
+
+def _retention_loop_for(
+    leader: MaintenanceLeader, kind: str
+) -> Callable[[asyncio.Event], Awaitable[None]]:
+    if kind == "prune":
+        return leader._prune_loop  # pyright: ignore[reportPrivateUsage]  # Why: drive the production loop method directly in unit tests.
+    return leader._archive_expiry_loop  # pyright: ignore[reportPrivateUsage]  # Why: drive the production loop method directly in unit tests.
+
+
+async def _stop_retention_tasks(shutdown: asyncio.Event, *tasks: asyncio.Task[None]) -> None:
+    shutdown.set()
+    with contextlib.suppress(asyncio.CancelledError):
+        await asyncio.wait_for(asyncio.gather(*tasks), timeout=2.0)
+
+
+async def _let_waiters_register() -> None:
+    """Let Event.wait child tasks enter their wait before a set/clear race."""
+    for _ in range(5):
+        await asyncio.sleep(0)
+
+
+class _CompletionConn(_FakeConnForPrune):
+    """Answers one bounded sweep batch on every attempt so each completed
+    cycle emits its completion event."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(batch_rows=[], fetchval_result=True, actor_config_rows=[])
+        self._kind = kind
+
+    def _next_scripted_batch(self) -> list[_FakeRecord]:
+        if self._kind == "archive_expiry":
+            return [_FakeRecord({"status": "succeeded", "cnt": 1})]
+        return [_FakeRecord({"actor": "a", "status": "succeeded", "cnt": 1})]
+
+
+class _DailyCompletionConn(_CompletionConn):
+    """Advances the fake clock one day after the first advisory-lock attempt
+    so a daily cron fires on two consecutive days."""
+
+    def __init__(self, kind: str, clock: _FakeUtcClock) -> None:
+        super().__init__(kind)
+        self._clock = clock
+        self._advanced = False
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        result = await super().fetchval(sql, *args)
+        if "pg_try_advisory_lock" in sql and not self._advanced:
+            self._advanced = True
+            self._clock.advance(timedelta(days=1).total_seconds())
+        return result
+
+
+class _FailFirstLockConn(_CompletionConn):
+    """Reports advisory-lock contention on the first attempt, then acquires."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(kind)
+        self._attempts = 0
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        if "pg_try_advisory_lock" in sql:
+            self._attempts += 1
+            self.fetchval_calls.append((sql, args))
+            return self._attempts > 1
+        return await super().fetchval(sql, *args)
+
+
+class _DemoteOnFirstLockConn(_CompletionConn):
+    """Demotes the pod when the first advisory lock is acquired."""
+
+    def __init__(self, kind: str) -> None:
+        super().__init__(kind)
+        self.on_first_lock: Callable[[], None] | None = None
+        self._demoted = False
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        if "pg_try_advisory_lock" in sql:
+            self.fetchval_calls.append((sql, args))
+            if not self._demoted and self.on_first_lock is not None:
+                self._demoted = True
+                self.on_first_lock()
+            return True
+        return await super().fetchval(sql, *args)
+
+
+class _FailOnceAtMidnightConn(_CompletionConn):
+    """Fails the first sweep batch once, after rolling the clock past midnight."""
+
+    def __init__(self, kind: str, clock: _FakeUtcClock) -> None:
+        super().__init__(kind)
+        self._clock = clock
+        self._failed = False
+
+    async def fetch(self, sql: str, *args: object) -> list[_FakeRecord]:
+        should_fail = (
+            "expired" in sql if self._kind == "archive_expiry" else _is_prune_candidate_sql(sql)
+        )
+        if should_fail and not self._failed:
+            self._failed = True
+            self._clock.set(datetime(2026, 1, 3, 0, 0, 10, tzinfo=UTC))
+            raise RuntimeError("retry crosses UTC midnight")
+        return await super().fetch(sql, *args)
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_retention_follower_is_silent_across_daily_leader_cycles(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    _RetentionLoopObserver(monkeypatch)
+
+    leader_conn = _DailyCompletionConn(kind, clock)
+    leader, _leader_deps, _lconn, _lpool, _lwid = _scheduler_rig(
+        kind, is_leader=True, conn=leader_conn
+    )
+    follower, follower_deps, follower_conn, follower_pool, _fwid = _scheduler_rig(
+        kind, is_leader=False
+    )
+    completed_event = _scheduler_event_name(kind, "completed")
+    missed_event = _scheduler_event_name(kind, "fire-missed-leaderless")
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        tasks = [
+            asyncio.create_task(_retention_loop_for(leader, kind)(shutdown)),
+            asyncio.create_task(_retention_loop_for(follower, kind)(shutdown)),
+        ]
+        try:
+            await wait_for_condition(
+                lambda: sum(1 for e in captured if e.get("event") == completed_event) >= 2,
+                description="the leader must complete two daily retention cycles",
+                timeout=5.0,
+            )
+        finally:
+            await _stop_retention_tasks(shutdown, *tasks)
+
+    assert follower_pool.acquire_count == 0
+    assert _lock_attempts(follower_conn) == 0
+    assert follower_deps.liveness.ages() == {}
+    assert not any(e.get("event") == missed_event for e in captured)
+    assert _lock_attempts(leader_conn) >= 2, "fixture fidelity: the leader ran two cycles"
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_retention_follower_is_silent_across_sub_daily_leader_cycles(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 3, 0, 30, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    _RetentionLoopObserver(monkeypatch)
+
+    leader, _leader_deps, leader_conn, _lpool, _lwid = _scheduler_rig(
+        kind, cron_expr="*/5 * * * *", is_leader=True, sweep_interval=0.01
+    )
+    follower, follower_deps, follower_conn, follower_pool, _fwid = _scheduler_rig(
+        kind, cron_expr="*/5 * * * *", is_leader=False, sweep_interval=0.01
+    )
+    completed_event = _scheduler_event_name(kind, "completed")
+    missed_event = _scheduler_event_name(kind, "fire-missed-leaderless")
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        tasks = [
+            asyncio.create_task(_retention_loop_for(leader, kind)(shutdown)),
+            asyncio.create_task(_retention_loop_for(follower, kind)(shutdown)),
+        ]
+        try:
+            await wait_for_condition(
+                lambda: sum(1 for e in captured if e.get("event") == completed_event) >= 2,
+                description="the leader must complete two sub-daily retention cycles",
+                timeout=5.0,
+            )
+        finally:
+            await _stop_retention_tasks(shutdown, *tasks)
+
+    assert follower_pool.acquire_count == 0
+    assert _lock_attempts(follower_conn) == 0
+    assert follower_deps.liveness.ages() == {}
+    assert not any(e.get("event") == missed_event for e in captured)
+    assert _lock_attempts(leader_conn) >= 2
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_retention_follower_never_evaluates_cron(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 14, 0, 0, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    observer = _RetentionLoopObserver(monkeypatch)
+    real_croniter = sweeps_mod.cr.croniter
+    cron_calls: list[str] = []
+
+    def observe_croniter(expr: str, start_time: datetime) -> Any:
+        cron_calls.append(expr)
+        return real_croniter(expr, start_time)
+
+    monkeypatch.setattr(sweeps_mod.cr, "croniter", observe_croniter)
+    leader, _deps, conn, pool, _wid = _scheduler_rig(kind, is_leader=False)
+    shutdown = asyncio.Event()
+
+    task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+    try:
+        await observer.wait_park_calls(1)
+        await _let_waiters_register()
+
+        assert cron_calls == []
+        assert pool.acquire_count == 0
+        assert _lock_attempts(conn) == 0
+    finally:
+        await _stop_retention_tasks(shutdown, task)
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_demoted_leader_wakes_immediately_and_parks(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 14, 0, 0, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    observer = _RetentionLoopObserver(monkeypatch)
+    leader, deps, conn, _pool, _wid = _scheduler_rig(kind, is_leader=True)
+    missed_event = _scheduler_event_name(kind, "fire-missed-leaderless")
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await observer.wait_sleep_calls(1)
+            await _let_waiters_register()
+
+            deps.stop_leading()
+            await observer.wait_park_calls(1)
+            assert not task.done()
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    assert _lock_attempts(conn) == 0
+    assert not any(e.get("event") == missed_event for e in captured)
+    assert not any(e.get("event") == _scheduler_event_name(kind, "fire-catchup") for e in captured)
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_demote_and_reelect_mid_sleep_never_runs_an_early_sweep(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 14, 0, 0, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    observer = _RetentionLoopObserver(monkeypatch)
+    leader, deps, conn, _pool, _wid = _scheduler_rig(kind, is_leader=True)
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await observer.wait_sleep_calls(1)
+            await _let_waiters_register()
+
+            deps.stop_leading()
+            deps.lead(_leader_term())
+            await observer.wait_sleep_calls(2)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    assert _lock_attempts(conn) == 0
+    assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 3, 0, tzinfo=UTC)
+    assert not any(e.get("event") == _scheduler_event_name(kind, "fire-catchup") for e in captured)
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+@pytest.mark.parametrize("promotion_time", ["03:00:00", "03:00:45", "03:01:20", "03:01:25"])
+async def test_cross_pod_promotion_inside_failover_window_catches_up(
+    monkeypatch: pytest.MonkeyPatch, kind: str, promotion_time: str
+) -> None:
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 2, 59, 50, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    observer = _RetentionLoopObserver(monkeypatch)
+    leader, deps, conn, _pool, worker_id = _scheduler_rig(kind, is_leader=False)
+    shutdown = asyncio.Event()
+    catchup_event = _scheduler_event_name(kind, "fire-catchup")
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await observer.wait_park_calls(1)
+            clock.set(datetime.fromisoformat(f"2026-01-02T{promotion_time}+00:00"))
+            deps.lead(_leader_term())
+            await wait_for_condition(
+                lambda: _lock_attempts(conn) > 0,
+                description="an inside-window promotion must catch up the daily fire",
+                timeout=2.0,
+            )
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    catchups = [e for e in captured if e.get("event") == catchup_event]
+    assert len(catchups) == 1
+    assert catchups[0]["kind"] == kind
+    assert catchups[0]["worker_id"] == str(worker_id)
+    assert catchups[0]["scheduled_fire"] == "2026-01-02T03:00:00+00:00"
+    expected_delay = {
+        "03:00:00": 0.0,
+        "03:00:45": 45.0,
+        "03:01:20": 80.0,
+        "03:01:25": 85.0,
+    }[promotion_time]
+    assert catchups[0]["delay_secs"] == expected_delay
+    assert not any(
+        e.get("event") == _scheduler_event_name(kind, "fire-missed-leaderless") for e in captured
+    )
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+@pytest.mark.parametrize("promotion_time", ["03:02:00", "14:00:00"])
+async def test_promotion_outside_failover_window_waits_for_next_fire(
+    monkeypatch: pytest.MonkeyPatch, kind: str, promotion_time: str
+) -> None:
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 2, 59, 50, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    observer = _RetentionLoopObserver(monkeypatch)
+    leader, deps, conn, _pool, _wid = _scheduler_rig(kind, is_leader=False)
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await observer.wait_park_calls(1)
+            clock.set(datetime.fromisoformat(f"2026-01-02T{promotion_time}+00:00"))
+            deps.lead(_leader_term())
+            await observer.wait_sleep_calls(1)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    assert _lock_attempts(conn) == 0
+    assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 3, 0, tzinfo=UTC)
+    assert observer.sleep_calls[-1][1] is None
+    assert not any(e.get("event") == _scheduler_event_name(kind, "fire-catchup") for e in captured)
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_catchup_lock_contention_arms_retry_instead_of_deferring_a_day(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_CAP_SECS", 0.2)
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 2, 59, 50, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    observer = _RetentionLoopObserver(monkeypatch)
+    conn = _FailFirstLockConn(kind)
+    leader, deps, _conn, _pool, _wid = _scheduler_rig(kind, is_leader=False, conn=conn)
+    shutdown = asyncio.Event()
+    completed_event = _scheduler_event_name(kind, "completed")
+    held_event = _scheduler_event_name(kind, "skipped-advisory-lock-held")
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await observer.wait_park_calls(1)
+            clock.set(datetime(2026, 1, 2, 3, 0, 20, tzinfo=UTC))
+            deps.lead(_leader_term())
+            await wait_for_condition(
+                lambda: any(e.get("event") == completed_event for e in captured),
+                description="the catch-up retry after lock contention must complete the sweep",
+                timeout=2.0,
+            )
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    assert _lock_attempts(conn) >= 2
+    events = [e.get("event") for e in captured]
+    assert held_event in events
+    assert completed_event in events
+    assert _scheduler_event_name(kind, "fire-missed-leaderless") not in events
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_retry_debt_survives_a_short_follower_stay(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    observer = _RetentionLoopObserver(monkeypatch)
+    conn = _DemoteOnFirstLockConn(kind)
+    leader, deps, _conn, _pool, _wid = _scheduler_rig(kind, is_leader=True, conn=conn)
+    conn.on_first_lock = deps.stop_leading
+    completed_event = _scheduler_event_name(kind, "completed")
+    cut_event = _scheduler_event_name(kind, "drain-cut-demotion")
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await observer.wait_park_calls(1)
+            clock.advance(600.0)
+            deps.lead(_leader_term())
+            await wait_for_condition(
+                lambda: any(e.get("event") == completed_event for e in captured),
+                description="preserved retry debt must resume the unfinished day within the horizon",
+                timeout=2.0,
+            )
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    events = [e.get("event") for e in captured]
+    assert cut_event in events
+    assert completed_event in events
+    assert _lock_attempts(conn) >= 2
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_retry_debt_expires_past_the_follower_horizon(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 2, 59, 59, 990_000, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    observer = _RetentionLoopObserver(monkeypatch)
+    conn = _DemoteOnFirstLockConn(kind)
+    leader, deps, _conn, _pool, _wid = _scheduler_rig(kind, is_leader=True, conn=conn)
+    conn.on_first_lock = deps.stop_leading
+    completed_event = _scheduler_event_name(kind, "completed")
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await observer.wait_park_calls(1)
+            clock.advance(2100.0)
+            deps.lead(_leader_term())
+            await observer.wait_sleep_calls(2)
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    assert observer.sleep_calls[-1][1] is None
+    assert _lock_attempts(conn) == 1
+    assert not any(e.get("event") == completed_event for e in captured)
+    assert not any(e.get("event") == _scheduler_event_name(kind, "fire-catchup") for e in captured)
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_midnight_catchup_stamps_the_originating_date(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 23, 58, 50, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    observer = _RetentionLoopObserver(monkeypatch)
+    leader, deps, conn, _pool, _wid = _scheduler_rig(kind, cron_expr="59 23 * * *", is_leader=False)
+    completed_event = _scheduler_event_name(kind, "completed")
+    catchup_event = _scheduler_event_name(kind, "fire-catchup")
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await observer.wait_park_calls(1)
+            clock.set(datetime(2026, 1, 3, 0, 0, 10, tzinfo=UTC))
+            deps.lead(_leader_term())
+            await wait_for_condition(
+                lambda: any(e.get("event") == completed_event for e in captured),
+                description="the 23:59 fire caught up after midnight must complete",
+                timeout=2.0,
+            )
+            await observer.wait_sleep_calls(1)
+            assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 23, 59, tzinfo=UTC)
+
+            clock.set(datetime(2026, 1, 3, 23, 59, 5, tzinfo=UTC))
+            deps.stop_leading()
+            await observer.wait_park_calls(2)
+            deps.lead(_leader_term())
+            await wait_for_condition(
+                lambda: sum(1 for e in captured if e.get("event") == completed_event) >= 2,
+                description="the next UTC day's 23:59 fire must still run",
+                timeout=2.0,
+            )
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    catchups = [e for e in captured if e.get("event") == catchup_event]
+    assert catchups[0]["scheduled_fire"] == "2026-01-02T23:59:00+00:00"
+    assert catchups[0]["delay_secs"] == 70.0
+    assert _lock_attempts(conn) >= 2
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_midnight_retry_stamps_the_originating_date(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 0.02)
+    monkeypatch.setattr(sweeps_mod, "_PRUNE_RETRY_BACKOFF_CAP_SECS", 0.2)
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 23, 58, 59, 990_000, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    observer = _RetentionLoopObserver(monkeypatch)
+    conn = _FailOnceAtMidnightConn(kind, clock)
+    leader, deps, _conn, _pool, _wid = _scheduler_rig(
+        kind, cron_expr="59 23 * * *", is_leader=True, conn=conn
+    )
+    completed_event = _scheduler_event_name(kind, "completed")
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await wait_for_condition(
+                lambda: any(e.get("event") == completed_event for e in captured),
+                description="the retry crossing midnight must complete the originating day",
+                timeout=2.0,
+            )
+            await observer.wait_sleep_calls(3)
+            assert observer.sleep_calls[-1][0] == datetime(2026, 1, 3, 23, 59, tzinfo=UTC)
+
+            clock.set(datetime(2026, 1, 3, 23, 59, 5, tzinfo=UTC))
+            deps.stop_leading()
+            await observer.wait_park_calls(1)
+            deps.lead(_leader_term())
+            await wait_for_condition(
+                lambda: sum(1 for e in captured if e.get("event") == completed_event) >= 2,
+                description="the next UTC day's 23:59 fire must still run after a midnight retry",
+                timeout=2.0,
+            )
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    assert _lock_attempts(conn) >= 3
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_trust_lapsed_flag_parks_without_spinning_or_sweeping(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 14, 0, 0, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    observer = _RetentionLoopObserver(monkeypatch)
+    leader, deps, conn, _pool, _wid = _scheduler_rig(kind, is_leader=False)
+    deps.lead(
+        LeaderTerm(
+            elected_at=datetime.now(UTC),
+            trusted_until=asyncio.get_running_loop().time() - 1.0,
+        )
+    )
+    shutdown = asyncio.Event()
+
+    with structlog.testing.capture_logs() as captured:
+        task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+        try:
+            await observer.wait_park_calls(1)
+            for _ in range(10):
+                await asyncio.sleep(0)
+            assert len(observer.park_calls) == 1
+            assert not task.done()
+        finally:
+            await _stop_retention_tasks(shutdown, task)
+
+    assert _lock_attempts(conn) == 0
+    assert not any(
+        e.get("event") == _scheduler_event_name(kind, "fire-missed-leaderless") for e in captured
+    )
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+async def test_plain_event_leadership_flap_does_not_wake_retention_sleep(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 14, 0, 0, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    observer = _RetentionLoopObserver(monkeypatch)
+    leader, deps, conn, _pool, _wid = _scheduler_rig(kind, is_leader=True)
+    plain_flag = asyncio.Event()
+    plain_flag.set()
+    cast(Any, deps).is_leader = plain_flag
+    shutdown = asyncio.Event()
+
+    task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+    try:
+        await observer.wait_sleep_calls(1)
+        await _let_waiters_register()
+
+        plain_flag.clear()
+        plain_flag.set()
+        for _ in range(10):
+            await asyncio.sleep(0)
+
+        assert len(observer.sleep_calls) == 1
+        assert _lock_attempts(conn) == 0
+    finally:
+        await _stop_retention_tasks(shutdown, task)
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+@pytest.mark.parametrize("mode", ["parked-follower", "sleeping-leader"])
+async def test_shutdown_exits_parked_and_sleeping_retention_loops(
+    monkeypatch: pytest.MonkeyPatch, kind: str, mode: str
+) -> None:
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 14, 0, 0, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    observer = _RetentionLoopObserver(monkeypatch)
+    leader, _deps, conn, _pool, _wid = _scheduler_rig(kind, is_leader=(mode == "sleeping-leader"))
+    shutdown = asyncio.Event()
+
+    task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+    try:
+        if mode == "sleeping-leader":
+            await observer.wait_sleep_calls(1)
+        else:
+            await observer.wait_park_calls(1)
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        await _stop_retention_tasks(shutdown, task)
+
+    assert _lock_attempts(conn) == 0
+
+
+@pytest.mark.parametrize("kind", _SCHEDULER_KINDS)
+@pytest.mark.parametrize("mode", ["parked-follower", "sleeping-leader"])
+async def test_cancelling_retention_loop_reaps_child_waiters(
+    monkeypatch: pytest.MonkeyPatch, kind: str, mode: str
+) -> None:
+    clock = _FakeUtcClock(datetime(2026, 1, 2, 14, 0, 0, tzinfo=UTC))
+    monkeypatch.setattr(sweeps_mod, "_utc_now", clock)
+    observer = _RetentionLoopObserver(monkeypatch)
+    leader, _deps, _conn, _pool, _wid = _scheduler_rig(kind, is_leader=(mode == "sleeping-leader"))
+    shutdown = asyncio.Event()
+    baseline = set(asyncio.all_tasks())
+    task = asyncio.create_task(_retention_loop_for(leader, kind)(shutdown))
+    child_tasks: set[asyncio.Task[Any]] = set()
+    try:
+        if mode == "sleeping-leader":
+            await observer.wait_sleep_calls(1)
+        else:
+            await observer.wait_park_calls(1)
+        await _let_waiters_register()
+        child_tasks = set(asyncio.all_tasks()) - baseline - {task}
+        assert child_tasks, "the wait helper must create Event.wait child tasks"
+
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert all(child.done() for child in child_tasks)
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task

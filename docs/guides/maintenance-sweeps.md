@@ -288,6 +288,17 @@ A deferred job can therefore sit unpromoted for about
 bounds every sweep's stall. The `{schema}.maintenance_leader` row naming a live
 worker is the takeover receipt.
 
+Followers park the prune and archive-expiry loops with no timers, no database
+checkouts, and no missed-fire warnings. A leader waiting for the next scheduled
+fire wakes immediately on demotion and parks. If a daily fire falls inside the
+leader failover window (resolved leader lease plus heartbeat interval plus
+dispatcher command timeout plus reload factory timeout), the next leader catches
+it up immediately and logs `prune-fire-catchup` or
+`archive-expiry-fire-catchup` at INFO with the scheduled fire time and delay.
+If the most recent daily fire is older than that window, whether because of a
+longer leaderless outage or a routine daytime rolling deploy, the next leader
+waits for the following scheduled fire instead of running an off-window sweep.
+
 ## Workflow liveness guards
 
 Retention and result expiry are workflow-aware. The guards use the existing

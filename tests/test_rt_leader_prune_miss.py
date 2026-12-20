@@ -1,35 +1,17 @@
-"""Adversarial review pin: the prune loop's fire-second leadership gate must not cost a day.
+"""Daily retention fires missed by a short leadership flap are caught up.
 
-``_prune_loop`` (``src/taskq/worker/_leader_sweeps.py``) wakes at the once-daily
-cron fire and gates on ``is_leader`` before attempting: a wake that finds the pod
-leaderless for an instant ``continue``s back to the top of the loop, where the
-next fire is recomputed from the cron expression - TOMORROW.  A seconds-scale
-leadership flap that happens to span the fire second therefore becomes a 24-hour
-prune miss with no log, no metric, no retry: the failure half of the loop's own
-policy (``_PRUNE_RETRY_BACKOFF_INITIAL_SECS`` - "a prune that keeps failing under
-load does not wait for tomorrow") is armed only for FAILED attempts, not for
-missed ones.
-
-Contract under test (RED until fixed): a prune wake that finds itself leaderless
-at the fire second must retry within a bounded window (the shared backoff ladder
-is the obvious arm), or at minimum record the miss loudly - a 1-second leadership
-gap must not silently defer retention work by 24 hours.
-
-Driven at the loop seam with fakes (no PG): the loop's own scheduling decision is
-the unit under test, so the croniter call is scripted (fire under test 3 s out;
-from a base at the just-missed fire second a daily cron's next slot is exactly
-fire+24h - what the script returns), the advisory-lock acquire is a counted fake
-that reports contention (the cheapest observable "attempt"), and the module-level
-backoff initial is shrunk to 1 s - the documented shrink seam
-("Module-level (not settings) so tests shrink it without threading a knob through
-every loop").
+A prune or archive-expiry leader arms its next daily fire before sleeping.
+If leadership is lost across that fire and the same pod is re-elected inside
+the leader failover window, the loop catches the fire up immediately, logs the
+INFO catch-up event with the originating fire and delay, and attempts the
+sweep. The old missed-fire warning is gone.
 """
 
 from __future__ import annotations
 
 import asyncio
-import time
-from datetime import datetime, timedelta
+import contextlib
+from datetime import UTC, datetime
 from typing import Any, cast
 
 import pytest
@@ -38,68 +20,23 @@ import structlog
 import taskq.worker._leader_sweeps as sweeps
 from taskq._ids import new_uuid
 from taskq.backend.clock import SystemClock
+from taskq.testing.assertions import wait_for_condition
 from taskq.testing.settings import make_integration_settings
 from taskq.worker._leader_shared import SweepContext
-from taskq.worker._leader_sweeps import _prune_loop
-from taskq.worker.deps import WorkerDeps
-
-#: The bounded window the contract demands for a missed-fire retry. With the
-#: backoff initial shrunk to 1 s, a fixed loop must attempt (or log) within the
-#: first backoff rung or two - 10 s is generous to that fix and merciless to a
-#: 24-hour defer.
-_MISSED_FIRE_RETRY_WINDOW_SECS: float = 10.0
-
-#: Seconds from loop start to the scheduled fire under test.
-_FIRE_DELAY_SECS: float = 3.0
-
-
-class _ScriptedCroniter:
-    """Stand-in for one ``croniter(expr, base).get_next(datetime)`` call.
-
-    The first call returns ``base + _FIRE_DELAY_SECS`` (the scheduled fire under
-    test); every later call returns ``fire1 + 24 h`` - exactly what a daily cron
-    expression's ``get_next`` yields from a base at the just-missed fire second
-    (the next slot is tomorrow's), which is the defer the pin attacks.
-    """
-
-    def __init__(self, mod: _CroniterShim, base: datetime) -> None:
-        self._mod = mod
-        self._base = base
-
-    def get_next(self, ret_type: type[datetime]) -> datetime:
-        assert ret_type is datetime
-        if self._mod.fire1 is None:
-            self._mod.fire1 = self._base + timedelta(seconds=_FIRE_DELAY_SECS)
-            fire = self._mod.fire1
-        else:
-            fire = self._mod.fire1 + timedelta(days=1)
-        self._mod.calls.append((self._base, fire))
-        return fire
-
-
-class _CroniterShim:
-    """Module-shaped stand-in for ``croniter as cr`` in _leader_sweeps."""
-
-    def __init__(self) -> None:
-        self.fire1: datetime | None = None
-        self.calls: list[tuple[datetime, datetime]] = []
-
-    def croniter(self, expr: str, base: datetime) -> _ScriptedCroniter:
-        return _ScriptedCroniter(self, base)
+from taskq.worker._leader_sweeps import _archive_expiry_loop, _prune_loop
+from taskq.worker.deps import LeaderFlag, WorkerDeps
 
 
 class _FakeLiveness:
-    """Detector-2 registry stub: the prune loop only ticks/forgets it."""
+    def forget(self, name: str) -> None:
+        return None
 
     def tick(self, name: str, *, period: float) -> None:
         return None
 
-    def forget(self, name: str) -> None:
-        return None
-
 
 class _FakePruneConn:
-    """Pool conn stub: counts advisory-lock attempts, reports contention."""
+    """Pool conn stub: counts advisory-lock attempts and reports contention."""
 
     def __init__(self) -> None:
         self.lock_attempts = 0
@@ -128,25 +65,21 @@ class _FakePool:
         self.conn = _FakePruneConn()
 
     def acquire(self, timeout: float | None = None) -> _FakeAcquire:
+        del timeout
         return _FakeAcquire(self.conn)
 
 
 class _FakeDeps:
-    """The WorkerDeps subset _prune_loop touches, on fakes."""
+    """The WorkerDeps subset the retention loops touch, on fakes."""
 
     def __init__(self, settings: Any) -> None:
         self.settings = settings
-        self.is_leader = asyncio.Event()
+        self.is_leader = LeaderFlag()
         self.liveness = _FakeLiveness()
         self.dispatcher_pool = _FakePool()
         self.leader_term = None
 
     def leading(self) -> bool:
-        """The per-iteration gate, answered the way a live worker answers it.
-
-        Bound to the production predicate rather than restated so this fake
-        cannot drift into its own idea of what leading means.
-        """
         return bool(WorkerDeps.leading(cast(WorkerDeps, self)))
 
 
@@ -155,76 +88,110 @@ class _FakeBackend:
         return 0
 
 
-async def test_prune_miss_at_fire_second_must_not_silently_defer_24h(
+@pytest.mark.parametrize(
+    ("loop_fn", "kind", "cron_attr", "catchup_event"),
+    [
+        pytest.param(_prune_loop, "prune", "prune_cron_expr", "prune-fire-catchup", id="prune"),
+        pytest.param(
+            _archive_expiry_loop,
+            "archive_expiry",
+            "archive_expiry_cron_expr",
+            "archive-expiry-fire-catchup",
+            id="archive-expiry",
+        ),
+    ],
+)
+async def test_short_leadership_flap_across_fire_catches_up_immediately(
     monkeypatch: pytest.MonkeyPatch,
+    loop_fn: Any,
+    kind: str,
+    cron_attr: str,
+    catchup_event: str,
 ) -> None:
     settings = make_integration_settings(
         "postgresql://user:pass@localhost:5432/tlrt_no_pg",  # unused: the pool is a fake
         schema_name="tlrt_prune_miss",
         prune_cron_expr="0 3 * * *",
+        archive_expiry_cron_expr="0 3 * * *",
     )
+    setattr(settings, cron_attr, "0 3 * * *")
     fake_deps = _FakeDeps(settings)
+    worker_id = new_uuid()
     ctx = SweepContext(
-        deps=fake_deps,  # type: ignore[arg-type]  # Why: duck-typed deps - only settings/is_leader/liveness/dispatcher_pool are touched by _prune_loop.
+        deps=fake_deps,  # type: ignore[arg-type]  # Why: duck-typed deps - only settings/is_leader/liveness/dispatcher_pool are touched by the loop.
         backend=_FakeBackend(),  # type: ignore[arg-type]  # Why: duck-typed backend - prune_old_batches is never reached (the lock fake reports contention).
         clock=SystemClock(),
-        worker_id=new_uuid(),
+        worker_id=worker_id,
     )
-    shim = _CroniterShim()
-    monkeypatch.setattr(sweeps, "cr", shim)
-    # The documented shrink seam: a fixed loop retrying a missed fire on this
-    # ladder wakes within ~1 s, not 60 s.
-    monkeypatch.setattr(sweeps, "_PRUNE_RETRY_BACKOFF_INITIAL_SECS", 1.0)
+    now = {"value": datetime(2026, 1, 2, 2, 59, 57, tzinfo=UTC)}
+    monkeypatch.setattr(sweeps, "_utc_now", lambda: now["value"])
+
+    real_sleep = sweeps._sleep_until_next_attempt
+    real_park = sweeps._park_while_not_leading
+    sleep_entered = asyncio.Event()
+    park_entered = asyncio.Event()
+
+    async def announce_sleep(
+        shutdown: asyncio.Event,
+        next_fire: datetime,
+        retry_backoff: float | None,
+        *,
+        tick_period_secs: float | None = None,
+        demoted: asyncio.Event | None = None,
+    ) -> bool:
+        sleep_entered.set()
+        return await real_sleep(
+            shutdown,
+            next_fire,
+            retry_backoff,
+            tick_period_secs=tick_period_secs,
+            demoted=demoted,
+        )
+
+    async def announce_park(
+        deps: WorkerDeps,
+        shutdown: asyncio.Event,
+        *,
+        liveness_name: str | None = None,
+    ) -> None:
+        park_entered.set()
+        await real_park(deps, shutdown, liveness_name=liveness_name)
+
+    monkeypatch.setattr(sweeps, "_sleep_until_next_attempt", announce_sleep)
+    monkeypatch.setattr(sweeps, "_park_while_not_leading", announce_park)
 
     shutdown = asyncio.Event()
     fake_deps.is_leader.set()
     with structlog.testing.capture_logs() as captured:
-        t0 = time.monotonic()
-        task = asyncio.create_task(_prune_loop(ctx, shutdown), name="rt-prune-miss")
+        task = asyncio.create_task(loop_fn(ctx, shutdown), name="retention-leader-flap")
         try:
-            # A ~1.3 s leadership flap spanning the fire second (fire at t0+3):
-            # leaderless from t0+2, leader again from t0+3.3.
-            await asyncio.sleep(2.0)
+            await asyncio.wait_for(sleep_entered.wait(), timeout=2.0)
+
+            now["value"] = datetime(2026, 1, 2, 2, 59, 59, tzinfo=UTC)
             fake_deps.is_leader.clear()
-            await asyncio.sleep(1.3)
+            await asyncio.wait_for(park_entered.wait(), timeout=2.0)
+
+            now["value"] = datetime(2026, 1, 2, 3, 0, 5, tzinfo=UTC)
             fake_deps.is_leader.set()
-            t_miss = t0 + _FIRE_DELAY_SECS
-            miss_index = len(captured)
-
-            # The contract: within the bounded window of the missed fire, the
-            # loop must either attempt the prune again (the counted advisory-lock
-            # acquire) or record the miss loudly (any prune-kind log event) -
-            # not silently sleep to tomorrow's slot.
-            outcome: str | None = None
-            while time.monotonic() - t_miss < _MISSED_FIRE_RETRY_WINDOW_SECS:
-                if fake_deps.dispatcher_pool.conn.lock_attempts > 0:
-                    outcome = "re-attempted the prune within the window"
-                    break
-                if any(e.get("kind") == "prune" for e in captured[miss_index:]):
-                    outcome = "recorded the missed fire loudly"
-                    break
-                await asyncio.sleep(0.05)
-
-            defer_hours: float | None = None
-            if len(shim.calls) >= 2:
-                _base2, next_fire = shim.calls[-1]
-                assert shim.fire1 is not None
-                defer_hours = (next_fire - shim.fire1).total_seconds() / 3600.0
-            assert outcome is not None, (
-                "CONTRACT: a prune wake that finds the pod leaderless at the fire "
-                "second must retry within a bounded window (or at minimum record the "
-                "miss loudly) - a seconds-scale leadership flap must not cost a day "
-                "of retention drift. TODAY: the is_leader gate at _leader_sweeps.py "
-                "(right after the wake) `continue`s with no log, and the loop top "
-                "recomputes the next fire from the daily cron as TOMORROW"
-                + (f" ({defer_hours:.1f}h away in this run)" if defer_hours is not None else "")
-                + f" - a ~1.3 s leadership gap became a 24 h prune miss, unlogged "
-                f"(captured prune events since the miss: "
-                f"{[e.get('event') for e in captured[miss_index:]]}); the loop's own "
-                "failure policy retries failed attempts intra-day "
-                "(_PRUNE_RETRY_BACKOFF_INITIAL_SECS) but a MISSED fire waits for "
-                "tomorrow's slot"
+            await wait_for_condition(
+                lambda: fake_deps.dispatcher_pool.conn.lock_attempts > 0,
+                description="the missed daily fire must be caught up immediately",
+                timeout=2.0,
             )
         finally:
             shutdown.set()
-            await asyncio.wait_for(task, timeout=5.0)
+            with contextlib.suppress(asyncio.CancelledError):
+                await asyncio.wait_for(task, timeout=2.0)
+
+    assert fake_deps.dispatcher_pool.conn.lock_attempts > 0, (
+        "the catch-up turn must attempt the sweep instead of only logging the miss"
+    )
+    events = [event.get("event") for event in captured]
+    assert not any(str(name).endswith("-fire-missed-leaderless") for name in events)
+    catchups = [event for event in captured if event.get("event") == catchup_event]
+    assert len(catchups) == 1, f"expected one {catchup_event}; events were {events!r}"
+    catchup = catchups[0]
+    assert catchup["kind"] == kind
+    assert catchup["worker_id"] == str(worker_id)
+    assert catchup["scheduled_fire"] == "2026-01-02T03:00:00+00:00"
+    assert catchup["delay_secs"] == 5.0
