@@ -27,11 +27,11 @@ Pins, one per hot path:
   depth: page 1 and a deep value-cursor page must both run on
   ``jobs_archive_page_idx`` (migration 01.00.21_01) as Index Scan seeks,
   never a Seq Scan or a Filter-only scan. This is the regression pin for
-  the campaign's finding: before 01.00.21_01 no shipped index served the
+  the campaign's regression: before 01.00.21_01 no shipped index served the
   tab's ``finished_at DESC NULLS last, id DESC`` ordering (every page
   top-N sorted the whole archive — the committed sweep artifact's
   3.81 ms/page @ 10k → 135.82 ms/page @ 2M plain points; the 10M
-  red/green legs in archive-scale.json's pagination_pathology: 690 ms
+  before/after legs in archive-scale.json's pagination_pathology: 690 ms
   vs 0.47 ms), and before the builder's UNION split the or-wrapped
   cursor predicate defeated index-condition extraction (23.9 ms per
   cursor page, 58k rows removed by filter, at a 100k archive; the bare
@@ -591,7 +591,7 @@ async def test_archive_first_page_is_index_served(
     Before migration 01.00.21_01 no shipped index served the tab's
     ``finished_at DESC NULLS last, id DESC`` ordering: every page — the
     first page included — top-N sorted the whole archive (16.6 ms at
-    100k, the red probe in the campaign artifact; the committed sweep's
+    100k, the before-index measurement in the campaign artifact; the committed sweep's
     3.81→135.82 ms/page over 10k→2M rows is this shape at scale).
     """
     conn = await asyncpg.connect(pg_dsn)
@@ -633,7 +633,7 @@ async def test_archive_cursor_page_seeks_not_filters(
     """A deep VALUE-cursor page: the row-wise compare must extract as an
     Index Cond (the seek), not degrade to a Filter over the index.
 
-    This is the pin for the campaign's second finding: the builder's
+    This is the pin for the campaign's second regression: the builder's
     single-statement shape wrapped the keyset predicate as
     ``(finished_at IS NULL or row-compare)``; the or defeated the
     extraction and every cursor page filter-scanned from the index start

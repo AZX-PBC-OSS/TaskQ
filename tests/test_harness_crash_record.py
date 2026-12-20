@@ -174,6 +174,54 @@ async def test_a_failed_join_reaps_the_replica_and_removes_its_health_socket(
             os.unlink(worker.sock_path)
 
 
+async def test_a_post_join_lookup_failure_reaps_the_worker_and_health_socket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A scenario wrapper retains ownership until its workers-row lookup succeeds."""
+    import taskq.scheduler as scheduler
+
+    # Importing the scenario declares its cron schedule. Isolate that process-global
+    # registry just as the workflow fleet case isolates its workflow registry.
+    monkeypatch.setattr(
+        scheduler,
+        "_CRON_REGISTRY",
+        scheduler.get_registered_crons(),
+    )
+    from tests.system_e2e import _partition_ops_support as owner
+
+    worker = _spawn_health_socket_worker(unique_health_sock_path("join-lookup"))
+    proc = worker.proc
+
+    async def _joined(*_args: object, **_kwargs: object) -> WorkerProc:
+        return worker
+
+    class _MissingWorkerRow:
+        async def fetchval(self, *_args: object) -> None:
+            return None
+
+    monkeypatch.setattr(owner, "spawn_joined_worker", _joined)
+    try:
+        await asyncio.to_thread(wait_worker_ready, worker)
+        with pytest.raises(AssertionError, match="has no workers row"):
+            await owner.spawn_ready_worker(
+                cast("asyncpg.Connection", _MissingWorkerRow()),
+                _BAD_DSN,
+                _PROBE_SCHEMA,
+                "join-lookup",
+                {},
+            )
+        assert proc.poll() is not None, "a failed workers-row lookup left its worker running"
+        assert not await asyncio.to_thread(os.path.exists, worker.sock_path), (
+            "a failed workers-row lookup left its health socket behind"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(worker.sock_path)
+
+
 async def test_a_retried_join_removes_the_failed_attempts_health_socket(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -250,12 +298,8 @@ async def test_a_failed_fleet_spawn_reaps_the_replicas_already_started(
 
         spawn_fleet = owner._spawn_joined_fleet
 
-    proc = subprocess.Popen(  # noqa: ASYNC220  # Why: the real child proves ownership of an already-started replica; no loop wait depends on spawning it.
-        [sys.executable, "-c", "import time; time.sleep(60)"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    worker = WorkerProc(proc=proc, sock_path=unique_health_sock_path("fleet-reap"))
+    worker = _spawn_health_socket_worker(unique_health_sock_path("fleet-reap"))
+    proc = worker.proc
     attempts = 0
 
     async def _join(*_args: object, **_kwargs: object) -> WorkerProc:
@@ -267,6 +311,7 @@ async def test_a_failed_fleet_spawn_reaps_the_replicas_already_started(
 
     monkeypatch.setattr(owner, "spawn_joined_worker", _join)
     try:
+        await asyncio.to_thread(wait_worker_ready, worker)
         with pytest.raises(RuntimeError, match="second replica"):
             await spawn_fleet(
                 cast("asyncpg.Connection", None),
@@ -275,10 +320,15 @@ async def test_a_failed_fleet_spawn_reaps_the_replicas_already_started(
                 ["first", "second"],
             )
         assert proc.poll() is not None, "a partial fleet left its first replica running"
+        assert not os.path.exists(worker.sock_path), (  # noqa: ASYNC240  # Why: one metadata check after the failed fleet spawn completed.
+            "a partial fleet left its first replica's health socket behind"
+        )
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(worker.sock_path)
 
 
 async def test_cancelling_a_spawn_during_connection_release_releases_worker_resources(

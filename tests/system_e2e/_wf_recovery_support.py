@@ -13,7 +13,6 @@ it proves.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import json
 import os
 import time
@@ -117,8 +116,6 @@ def reap_workers(workers: list[WorkerProc]) -> None:
     """Reap every spawned worker and remove its unique health socket file."""
     for worker in workers:
         reap(worker)
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(worker.sock_path)
 
 
 async def kill_worker(worker: WorkerProc) -> int:

@@ -11,7 +11,6 @@ health sockets on every exit path.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 import os
 import time
 from pathlib import Path
@@ -55,16 +54,10 @@ async def spawn_contract_worker(
     )
 
 
-def _remove_health_socket(worker: WorkerProc) -> None:
-    with contextlib.suppress(FileNotFoundError):
-        os.unlink(worker.sock_path)
-
-
 def reap_workers(workers: list[WorkerProc]) -> None:
     """Reap every spawned worker and remove its unique health socket file."""
     for worker in workers:
         reap(worker)
-        _remove_health_socket(worker)
 
 
 async def wait_until(

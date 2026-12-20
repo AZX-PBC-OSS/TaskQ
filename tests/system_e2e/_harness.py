@@ -352,12 +352,8 @@ async def spawn_joined_worker(
             # the join (a cancelled caller, a readiness crash, a ledger
             # error) it is reaped before the caller sees the failure.
             reap(worker)
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(worker.sock_path)
             raise
         reap(worker)
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(worker.sock_path)
     raise AssertionError(f"the replica never joined the fleet in 3 spawns: {last_error}")
 
 
@@ -394,8 +390,6 @@ async def spawn_joined_worker_from_pool(
     except BaseException:
         if worker is not None:
             reap(worker)
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(worker.sock_path)
         raise
 
 
@@ -505,10 +499,13 @@ def reap(worker: WorkerProc) -> None:
     """Teardown: make sure nothing survives the test, however the body
     ended. The log reader is joined too; a reader stuck past its bound
     is named in the output (never silently suppressed), but the reap
-    still completes."""
+    still completes. The health socket is removed after the process is
+    gone, including when a spawn wrapper fails after joining."""
     proc = worker.proc
     if proc.poll() is None:
         proc.kill()
     with contextlib.suppress(subprocess.TimeoutExpired):  # reap of last resort
         proc.wait(timeout=10)
     _join_log_drain(worker, fail_loud=False)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(worker.sock_path)

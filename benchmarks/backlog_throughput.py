@@ -184,7 +184,7 @@ def make_backend(pg_dsn: str, pool: asyncpg.Pool) -> PostgresBackend:
         {"TASKQ_PG_DSN": pg_dsn, "TASKQ_SCHEMA_NAME": SCHEMA}, validate=False
     )
     return PostgresBackend(
-        _DepsShim(settings, pool),  # type: ignore[arg-type]  # Why: the same duck-typed deps shape the differential harness and tests/test_typed_outcomes_attacks.py use.
+        _DepsShim(settings, pool),  # type: ignore[arg-type]  # Why: the same duck-typed deps shape the differential harness uses.
         clock=SystemClock(),
         cancellation_grace_period=timedelta(seconds=30),
         cleanup_grace_period=timedelta(seconds=30),

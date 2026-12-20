@@ -31,6 +31,20 @@ def test_smoke_artifacts_are_separate_unless_an_output_is_explicit(
     )
 
 
+async def test_schema_cleanup_surfaces_connection_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed schema drop is a cleanup error, not a successful warning-only exit."""
+
+    async def fail_connect(dsn: str, **kwargs: object) -> None:
+        raise ConnectionError("schema cleanup connection failed")
+
+    monkeypatch.setattr(bench_support.asyncpg, "connect", fail_connect)
+
+    with pytest.raises(ConnectionError, match="schema cleanup connection failed"):
+        await bench_support.drop_schema("postgresql://caller-provided/taskq", "tq_cleanup")
+
+
 def test_smoke_explicit_job_count_uses_a_cadence_that_collects_samples(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
