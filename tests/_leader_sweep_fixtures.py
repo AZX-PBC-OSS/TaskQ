@@ -1,18 +1,20 @@
 """Doubles and drivers shared by the leader-sweep test modules.
 
 Not a test module: these are the connection/pool/transaction stand-ins, the
-dependency and leader factories, the retention clock and sleep/park observer
-helpers, the loop-stop helper, and the stranded-jobs driver used by
-``test_leader_sweeps_coverage.py``, ``test_leader_sweep_tick_table.py``,
-``test_stranded_reason_contract.py``, ``test_leader_retention_scheduler.py``,
-``test_fleet_leader_failover.py``, and ``test_leader.py``. They live here so a
+dependency and leader factories, the retention clock, sleep/park observer,
+guard-ok spy, and hooked full-batch drain helpers, the loop-stop helper,
+and the stranded-jobs driver used by ``test_leader_sweeps_coverage.py``,
+``test_leader_sweep_tick_table.py``, ``test_stranded_reason_contract.py``,
+``test_leader_retention_scheduler.py``, ``test_fleet_leader_failover.py``,
+``test_leader.py``, and ``test_attack_leader_gaps.py``. They live here so a
 consumer imports the machinery instead of another test module, and so the
 doubles have one home to change.
 """
 
 import asyncio
 import contextlib
-from collections.abc import AsyncGenerator, Mapping
+import time
+from collections.abc import AsyncGenerator, Callable, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
@@ -43,6 +45,7 @@ __all__ = [
     "VirtualUtcClock",
     "_FakeConnForPrune",
     "_FakeRecord",
+    "_HookedRetentionBatchConn",
     "_WorkflowCapableBackend",
     "_capture_sweep_specs",
     "_is_prune_candidate_sql",
@@ -56,6 +59,7 @@ __all__ = [
     "_stranded_row",
     "_worker_settings",
     "install_virtual_retention_clock",
+    "record_guard_ok_instants",
 ]
 
 # ── Test doubles ─────────────────────────────────────────────────────────
@@ -625,3 +629,64 @@ class RetentionLoopObserver:
             description=f"retention loop must reach park call {count}",
             timeout=2.0,
         )
+
+
+def record_guard_ok_instants(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    """Record the monotonic instant of every reset-on-success
+    ``guard.ok()`` call the sweep loops' backstop makes.
+
+    Only a fully completed attempt resets the streak (the reset-on-success
+    contract, ``worker/_transient.py``), so a test observing these instants
+    can hold a cut or failed attempt to that contract without touching the
+    product: an empty list while an attempt ended in a cut proves the cut
+    bought no streak reset.
+    """
+    real_guard = _leader_sweeps.UnexpectedLoopErrorGuard  # pyright: ignore[reportPrivateUsage]  # Why: wrapping the guard constructor the sweep loops construct through, to observe its reset calls.
+    ok_instants: list[float] = []
+
+    def _instrumented_guard(loop: str, **kwargs: Any) -> Any:
+        guard = real_guard(loop, **kwargs)
+        original_ok = guard.ok
+
+        def ok() -> None:
+            ok_instants.append(time.monotonic())
+            original_ok()
+
+        guard.ok = ok  # type: ignore[method-assign]  # Why: per-test spy wraps this guard instance's bound method.
+        return guard
+
+    monkeypatch.setattr(_leader_sweeps, "UnexpectedLoopErrorGuard", _instrumented_guard)
+    return ok_instants
+
+
+class _HookedRetentionBatchConn(_FakeConnForPrune):
+    """Answers every prune or archive-expiry batch with a full batch,
+    invoking *on_batch* with the 1-based batch number and confirming zero
+    holds on ``pg_advisory_unlock`` - a backlog no drain can exhaust, with
+    an observation seam at each batch."""
+
+    def __init__(
+        self,
+        kind: str,
+        *,
+        batch_size: int,
+        on_batch: Callable[[int], None],
+    ) -> None:
+        super().__init__(batch_rows=[], fetchval_result=True, actor_config_rows=[])
+        self._kind = kind
+        self._batch_size = batch_size
+        self._on_batch = on_batch
+        self.batches = 0
+
+    def _next_scripted_batch(self) -> list[_FakeRecord]:
+        self.batches += 1
+        self._on_batch(self.batches)
+        if self._kind == "archive_expiry":
+            return [_FakeRecord({"status": "succeeded", "cnt": self._batch_size})]
+        return [_FakeRecord({"actor": "a", "status": "succeeded", "cnt": self._batch_size})]
+
+    async def fetchval(self, sql: str, *args: object) -> object:
+        if "pg_advisory_unlock" in sql:
+            self.fetchval_calls.append((sql, args))
+            return False
+        return await super().fetchval(sql, *args)

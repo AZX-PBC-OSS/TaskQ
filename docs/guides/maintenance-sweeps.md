@@ -304,10 +304,14 @@ failed or demotion-cut attempt arms the intra-day backoff ladder (60 s
 doubling, capped at 30 minutes), a follower stay shorter than the longer of
 the failover window and that cap preserves it, and the same pod regaining
 leadership finishes the unfinished day at its backoff wake. A drain cut by
-shutdown leaves the day unstamped, arms no retry, and logs
-`prune-drain-cut-shutdown` or `archive-expiry-drain-cut-shutdown` at INFO; a
-drain cut by demotion leaves the day unstamped and logs
-`prune-drain-cut-demotion` or `archive-expiry-drain-cut-demotion` at WARNING.
+a shutdown signal, either the graceful shutdown start (rolling deploys and
+self-isolation arm it first, and the worker hands over leadership on it
+before the final shutdown event) or the final worker-wide shutdown, leaves
+the day unstamped, arms no retry, and logs
+`prune-drain-cut-shutdown` or `archive-expiry-drain-cut-shutdown` at INFO;
+a drain cut by demotion outside a shutdown leaves the day unstamped and
+logs `prune-drain-cut-demotion` or `archive-expiry-drain-cut-demotion` at
+WARNING.
 A sweep that resumes minutes past the missed fire on that path is recovery,
 not an off-schedule retention bug.
 

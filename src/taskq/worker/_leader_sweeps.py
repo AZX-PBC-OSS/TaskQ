@@ -313,6 +313,20 @@ class _ScheduledTurn:
     catchup_fire: datetime | None = None
 
 
+def _retention_stopping(ctx: SweepContext, shutdown: asyncio.Event) -> bool:
+    """Whether this worker's shutdown has begun, on either stop signal.
+
+    The retention loops' twin of ``MaintenanceLeader._stopping``
+    (worker/leader.py): the shutdown orchestrator and ``isolate_self`` arm
+    ``deps.shutdown_start_event`` first and hand leadership over on it,
+    while the worker-wide ``shutdown`` stays unset until the final phase,
+    so a cut classifier that watched only ``shutdown`` would read a
+    routine graceful deploy's drain cut as a demotion and arm retry debt
+    for it.
+    """
+    return shutdown.is_set() or ctx.deps.shutdown_start_event.is_set()
+
+
 async def _await_scheduled_leader_turn(
     ctx: SweepContext,
     shutdown: asyncio.Event,
@@ -321,12 +335,22 @@ async def _await_scheduled_leader_turn(
     resolve_cron_expr: Callable[[], str],
     liveness_name: str,
 ) -> _ScheduledTurn | None:
-    """Wait for the next scheduled fire, retry, or failover catch-up turn."""
+    """Wait for the next scheduled fire, retry, or failover catch-up turn.
+
+    Stop-exit contract: once shutdown has begun (either signal, see
+    :func:`_retention_stopping`), this wait parks until the worker-wide
+    ``shutdown`` fires and then returns ``None`` (never reaching
+    ``just_promoted``, catch-up, or another scheduled sleep), so no fresh
+    retention turn is armed under a worker that is stopping, even in the
+    window before the election loop's ``_demote()`` clears ``leading()``.
+    """
     while not shutdown.is_set():
-        if not ctx.deps.leading():
+        if not ctx.deps.leading() or ctx.deps.shutdown_start_event.is_set():
             park_started_mono = time.monotonic()
             park_started_utc = _utc_now()
-            while not shutdown.is_set() and not ctx.deps.leading():
+            while not shutdown.is_set() and (
+                not ctx.deps.leading() or ctx.deps.shutdown_start_event.is_set()
+            ):
                 await _park_while_not_leading(ctx.deps, shutdown, liveness_name=liveness_name)
             if shutdown.is_set():
                 return None
@@ -402,7 +426,11 @@ async def _await_scheduled_leader_turn(
         if shutdown.is_set():
             return None
         _, demotion_after = _demotion_edge_and_count(ctx.deps)
-        if not ctx.deps.leading() or demotion_after != demotion_before:
+        if (
+            not ctx.deps.leading()
+            or demotion_after != demotion_before
+            or ctx.deps.shutdown_start_event.is_set()
+        ):
             continue
         state.armed_fire = None
         if woke_for_retry:
@@ -504,8 +532,10 @@ def _batch_drain_gate(
     period_secs: float,
 ) -> Callable[[], bool]:
     """The between-batches gate the prune-family drains receive: False once
-    shutdown is set (the drain stops; committed batches stay committed),
-    a detector-2 liveness tick otherwise.
+    shutdown has begun on either stop signal (worker-wide ``shutdown`` or
+    ``deps.shutdown_start_event``, see ``_retention_stopping``; the drain
+    stops; committed batches stay committed), a detector-2 liveness tick
+    otherwise.
 
     The DEMOTION clause: the gate also returns False once ``leading()``
     is false, so a leader demoted mid-drain stops between batches - the
@@ -515,8 +545,8 @@ def _batch_drain_gate(
     session-advisory lock must not outlive the authority that started
     them (pinned by ``test_prune_drain_gate_stops_on_demotion`` and
     ``test_demoted_leader_stops_pruning_mid_drain``). The caller treats
-    the cut as an UNFINISHED day - the date latch stays unstamped and
-    the retry ladder arms - see ``_prune_loop``.
+    the cut as an UNFINISHED day - the date latch stays unstamped, and
+    only a demotion arms the retry ladder - see ``_prune_loop``.
 
     The prune loops are cron-driven, up to a day between attempts, so an
     always-registered liveness entry with the cron cadence would give
@@ -528,7 +558,7 @@ def _batch_drain_gate(
     """
 
     def gate() -> bool:
-        if shutdown.is_set() or not ctx.deps.leading():
+        if _retention_stopping(ctx, shutdown) or not ctx.deps.leading():
             return False
         ctx.deps.liveness.tick(loop_name, period=period_secs)
         return True
@@ -2316,13 +2346,18 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     ``_PRUNE_RETRY_BACKOFF_INITIAL_SECS``.
     Every batch is a committed, server-side-bounded statement
     (:func:`~taskq.worker._leader_shared.prune_terminal_jobs`), and the
-    drain stops between batches on shutdown or once ``leading()`` is
-    false (the demotion clause, see ``_batch_drain_gate``).
+    drain stops between batches once shutdown has begun on either stop
+    signal (worker-wide ``shutdown`` or ``deps.shutdown_start_event``,
+    see ``_retention_stopping``) or once ``leading()`` is false (the
+    demotion clause, see ``_batch_drain_gate``).
 
     The demotion clause makes a demotion-cut drain an UNFINISHED day,
     not a done one: the gate stopped the drain between batches with
     prunable rows left, so the date latch stays unstamped and the retry
-    ladder arms. The ladder's wake (bounded by the doubling cap, never a
+    ladder arms. A stop on either signal cuts the drain the same way but
+    arms no retry: shutdown is routine (every rolling deploy, every
+    self-isolation), so its cut is recorded at INFO instead. The ladder's
+    wake (bounded by the doubling cap, never a
     hot loop) lands the remainder within the day: the successor pod's
     own cron fire prunes sooner, and if THIS pod regains leadership its
     next ladder wake resumes the remainder at the (possibly latched)
@@ -2493,7 +2528,7 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     # Skip the batch drain once the terminal drain was cut (see
                     # the cut handling below): nothing further starts under a
                     # pod that no longer leads or a worker that is stopping.
-                    if not shutdown.is_set() and ctx.deps.leading():
+                    if not _retention_stopping(ctx, shutdown) and ctx.deps.leading():
                         try:
                             batch_count = await ctx.backend.prune_old_batches(
                                 max_cutoff,
@@ -2546,11 +2581,11 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
 
                     if (
                         ctx.deps.is_leader.demotion_count != demotion_count
-                        or shutdown.is_set()
+                        or _retention_stopping(ctx, shutdown)
                         or not ctx.deps.leading()
                     ):
                         # The drain was cut, not exhausted: the gate returned
-                        # False on the shutdown or demotion boundary (see
+                        # False on the stop or demotion boundary (see
                         # _batch_drain_gate) with prunable rows left. Not a
                         # done day: the latch stays unstamped, so a day that
                         # stopped short is never recorded as complete. A
@@ -2570,7 +2605,7 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                         }
                         if batch_count is not None:
                             cut_fields["batches_pruned"] = batch_count
-                        if shutdown.is_set():
+                        if _retention_stopping(ctx, shutdown):
                             log.info("prune-drain-cut-shutdown", **cut_fields)
                         else:
                             retry_in_secs = state.arm_retry(turn.fire_date)
@@ -2646,11 +2681,11 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
 async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     """Daily archive expiry with intra-day retry on failure, the same
     policy shape as :func:`_prune_loop` (once per successful attempt per
-    day; failures retry on the shared backoff ladder; a shutdown or
-    demotion-cut drain is an unfinished day, with the ladder armed only for
-    a demotion, see ``_prune_loop``). The attempt snapshots
-    ``LeaderFlag.demotion_count`` so a demote-then-reelect gap remains a
-    cut even when the final ``leading()`` read is true.
+    day; failures retry on the shared backoff ladder; a drain cut by a
+    stop on either signal or by demotion is an unfinished day, with the
+    ladder armed only for a demotion, see ``_prune_loop``). The attempt
+    snapshots ``LeaderFlag.demotion_count`` so a demote-then-reelect gap
+    remains a cut even when the final ``leading()`` read is true.
 
     Mirror-maintained on purpose: extracting the shared scaffold into one
     parameterized loop would risk reordering the demotion-cut latch and the
@@ -2764,21 +2799,21 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
                     )
                     if (
                         ctx.deps.is_leader.demotion_count != demotion_count
-                        or shutdown.is_set()
+                        or _retention_stopping(ctx, shutdown)
                         or not ctx.deps.leading()
                     ):
                         # Same fence as _prune_loop: a cut attempt does not
                         # stamp the day, and only demotion arms the ladder.
-                        # Shutdown arms no retry; the demotion-count snapshot
-                        # keeps a demote-then-reelect gap visible after the
-                        # awaited sweep, including when the final leading()
-                        # read is true.
+                        # A stop on either signal arms no retry; the
+                        # demotion-count snapshot keeps a demote-then-reelect
+                        # gap visible after the awaited sweep, including when
+                        # the final leading() read is true.
                         cut_fields: dict[str, object] = {
                             "kind": "archive_expiry",
                             "worker_id": str(ctx.worker_id),
                             "deleted_so_far": result.total_deleted,
                         }
-                        if shutdown.is_set():
+                        if _retention_stopping(ctx, shutdown):
                             log.info("archive-expiry-drain-cut-shutdown", **cut_fields)
                         else:
                             retry_in_secs = state.arm_retry(turn.fire_date)

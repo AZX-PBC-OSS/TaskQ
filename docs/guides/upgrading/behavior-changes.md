@@ -34,12 +34,17 @@ A failed or demotion-cut attempt arms the intra-day backoff ladder (60 s
 doubling, capped at 30 minutes), a follower stay shorter than the longer of
 the failover window and that cap preserves the debt, and the same pod regaining
 leadership finishes the unfinished day at its backoff wake, so a sweep resuming
-minutes past the missed fire is recovery, not an off-schedule run. A drain cut
-by shutdown leaves the day unstamped, arms no retry, and logs
-`prune-drain-cut-shutdown` or `archive-expiry-drain-cut-shutdown` at INFO; a
-drain cut by demotion leaves the day unstamped and logs
-`prune-drain-cut-demotion` or `archive-expiry-drain-cut-demotion` at WARNING.
-The INFO shutdown cuts are classified as happy path for
+minutes past the missed fire is recovery, not an off-schedule run. A drain
+cut by a shutdown signal, either the graceful shutdown start (rolling
+deploys and self-isolation arm it first, and the worker hands over
+leadership on it before the final shutdown event) or the final worker-wide
+shutdown, leaves the day unstamped, arms no retry, and logs
+`prune-drain-cut-shutdown` or `archive-expiry-drain-cut-shutdown` at INFO;
+a drain cut by demotion outside a shutdown leaves the day unstamped and
+logs `prune-drain-cut-demotion` or `archive-expiry-drain-cut-demotion` at
+WARNING. Both prune and archive-expiry classify cuts this way, and the cut
+can land between batches or just after the final batch before the
+completion fence. The INFO shutdown cuts are classified as happy path for
 `TASKQ_LOG_EVENTS_LEVEL`: they appear at `info` and `debug` and are suppressed
 at `warning` and `off`. Update log alerts or dashboards that matched the
 removed event names.

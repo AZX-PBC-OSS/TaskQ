@@ -441,12 +441,16 @@ _HAPPY_PATH_EVENTS: frozenset[str] = frozenset(
         "heartbeat-tick-success",
         "heartbeat-post-tx-deferred",
         "dispatch",
-        # Sweep/prune/archive completions and failover catch-ups (their
-        # failures are anomaly, below). The names are the emitted ones - the
-        # prune family's completion lines are "prune-completed" and "batches
+        # Sweep/prune/archive completions, failover catch-ups, and the
+        # graceful-shutdown drain cuts (their failures and demotion cuts
+        # are anomaly, below). The names are the emitted ones - the prune
+        # family's completion lines are "prune-completed" and "batches
         # pruned" (worker/_leader_sweeps.py, backend/_batch_sql.py), the
-        # archive-expiry family's is "archive-expiry-completed"; a table
-        # entry under a name no call site emits is a dead classification.
+        # archive-expiry family's is "archive-expiry-completed", and a
+        # drain cut by a stop on either shutdown signal is
+        # "prune-drain-cut-shutdown" / "archive-expiry-drain-cut-shutdown";
+        # a table entry under a name no call site emits is a dead
+        # classification.
         "prune-completed",
         "prune-fire-catchup",
         "batches pruned",
