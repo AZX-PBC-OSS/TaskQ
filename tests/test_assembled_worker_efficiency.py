@@ -13,17 +13,18 @@ Why the real bootstrap: ``_main`` is the only entry point that wires every one
 of those siblings, so a defect in their composition (a loop that parks without
 unregistering from detector 2, a promotion that wakes the wrong queue's
 workers, an idle heartbeat that stops renewing a held row) surfaces here instead
-of only in production. Nothing here substitutes a loop, a pool, or a backend:
+of only in production. Nothing here substitutes a loop or a backend:
 the workers, their deps, their backend, and their leadership election are the
-production objects.
+production objects. Workflow-enabled scenarios add the real leader sweep arms
+to that composition.
 
 Observability without instrumentation: the two handles a test needs -
 ``WorkerDeps`` and the ``PostgresBackend`` - have no public accessor, so the
 fleet resolves them from the ``MaintenanceLeader`` each worker registers in
 ``taskq.worker.leader._active_leaders`` (the same objects the
-``taskq.maintenance_leader.is_leader`` gauge reads). The only substitution in
-the module is the heartbeat-pool proxy the heartbeat integration suite already
-owns, which delegates every statement to the real pool, plus a queue-scoped
+``taskq.maintenance_leader.is_leader`` gauge reads). The only substitutions in
+the module are pass-through pool and liveness proxies that delegate to the real
+objects while recording statements and sweep iterations, plus a queue-scoped
 wake latch entered through the public ``Backend.subscribe_wake`` surface.
 
 Every wait is on an observable - a row, a heartbeat stamp, a subscriber
@@ -34,8 +35,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import signal
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -49,6 +51,7 @@ from taskq._ids import new_uuid
 from taskq._reaper import reap_cancelled_child
 from taskq.actor import actor
 from taskq.backend._protocol import EnqueueArgs, JobId
+from taskq.backend._retention_floor import _TIMESCALEDB_PRESENT_PROBE_SQL
 from taskq.backend.postgres import PostgresBackend
 from taskq.context import JobContext
 from taskq.obs import _claim_health as claim_health_mod
@@ -60,9 +63,21 @@ from taskq.testing.health import unique_health_sock_path
 from taskq.testing.pg import reset_schema
 from taskq.worker import _bootstrap
 from taskq.worker import leader as leader_mod
+from taskq.worker._watchdog import LoopLiveness
 from taskq.worker.deps import WorkerDeps
 from taskq.worker.leader import MaintenanceLeader
 from taskq.worker.notify import _connected_lookup
+from taskq.workflows import (
+    ExecutionPolicy,
+    Promise,
+    RunTerminalEvent,
+    StepContext,
+    TerminalEffect,
+    WorkflowApp,
+    build,
+    step,
+)
+from taskq.workflows._effects import run_terminal_binding_template
 from tests.test_heartbeat_integration import _is_liveness_only, _PerBeatStatementRecorder
 
 pytestmark = pytest.mark.integration
@@ -78,8 +93,28 @@ _ACTOR_FOR_QUEUE = {_ALPHA_QUEUE: _ALPHA_ACTOR, _BETA_QUEUE: _BETA_ACTOR}
 _HEARTBEAT_INTERVAL = 0.5
 _HEARTBEAT_COMMAND_TIMEOUT = 0.5
 _LOCK_LEASE = 5.0
+_SWEEP_INTERVAL = 1.0
 _WATCHDOG_CHECK_INTERVAL = 0.1
 _WORKER_STOP_TIMEOUT = 60.0
+
+# The workflow-enabled fleet's own scenario knobs. Workflow rows land on a
+# queue no worker serves so the maintenance sweeps alone exercise them; the
+# bound sizes are small enough to force several committed batches in one tick.
+_WORKFLOW_QUEUE = "workflow_unserved"
+_WORKFLOW_EFFECT_ACTOR = "assembly_terminal_effect"
+_WORKFLOW_NAME = "assembly_terminal_hook"
+_WORKFLOW_BATCH_SIZE = 2
+_WORKFLOW_BATCH_ROWS = 5
+_SIGNAL_SWEEP_BATCH_SIZE = 100
+_EXPIRED_SIGNAL_ROWS = _SIGNAL_SWEEP_BATCH_SIZE + 1
+_IDLE_SWEEP_ITERATIONS = 2
+
+# Every workflow sweep arm admitted at the default settings issues at most one
+# or two indexed statements on an empty schema. The idle leader must settle on
+# one steady positive hot-statement count within this budget, leaving room for
+# routine sweep-arm changes while refusing per-row or per-batch re-reads on an
+# idle tick.
+_IDLE_SWEEP_STATEMENT_BUDGET = 40
 
 # An idle window that outlives the shipped detector-2 staleness budget - the
 # default 10s floor, which this module deliberately does not tighten: a shorter
@@ -116,44 +151,77 @@ async def assembly_beta(payload: _ProgressPayload, ctx: JobContext[_ProgressPayl
     await ctx.progress(percent=100.0, detail="beta-ran", data={"marker": payload.marker})
 
 
-def _worker_settings(pg_dsn: str, schema: str, *, queue: str) -> WorkerSettings:
+async def _workflow_leaf(ctx: StepContext) -> str:
+    del ctx
+    return "ok"
+
+
+async def _workflow_terminal_effect(ctx: StepContext, event: RunTerminalEvent) -> None:
+    del ctx, event
+
+
+_TERMINAL_EFFECT = TerminalEffect(
+    body=_workflow_terminal_effect,
+    policy=ExecutionPolicy(actor=_WORKFLOW_EFFECT_ACTOR, queue=_WORKFLOW_QUEUE),
+)
+
+
+def _register_workflow_app() -> WorkflowApp:
+    """Register one runnable workflow so boot stamps workflow execution capable."""
+    app = WorkflowApp()
+
+    @app.workflow(_WORKFLOW_NAME, on_terminal=_TERMINAL_EFFECT)
+    def _flow() -> Promise[object]:
+        return build(step(_workflow_leaf, key="leaf", queue=_WORKFLOW_QUEUE))
+
+    return app
+
+
+def _worker_settings(
+    pg_dsn: str,
+    schema: str,
+    *,
+    queue: str,
+    settings_overrides: Mapping[str, str] | None = None,
+) -> WorkerSettings:
     """One worker's settings: its own queue and label, the fleet's shared schema."""
-    return WorkerSettings.load_from_dict(
-        {
-            "pg_dsn": pg_dsn,
-            "schema_name": schema,
-            "queues": [queue],
-            "worker_label": f"assembled-{queue}",
-            "max_concurrency": "2",
-            "heartbeat_interval": str(_HEARTBEAT_INTERVAL),
-            "heartbeat_command_timeout": str(_HEARTBEAT_COMMAND_TIMEOUT),
-            "lock_lease": str(_LOCK_LEASE),
-            "leader_lease": "2.0",
-            # Bounded inside the leader loops' staleness budget (the boot
-            # validator requires the timeout plus a 1.0s period to fit).
-            "dispatcher_command_timeout": "1.0",
-            "sweep_interval": "1.0",
-            # The notify wake is what this suite proves: the poll fallback is
-            # deliberately too slow to answer a promotion inside the assertion
-            # windows, so a missing or mis-scoped wake fails the scenario
-            # instead of being masked by the timer.
-            "notify_enabled": "true",
-            "notify_poll_interval": "30.0",
-            "progress_coalesce_interval": "0.1",
-            "watchdog_check_interval": str(_WATCHDOG_CHECK_INTERVAL),
-            "watchdog_loop_lag_budget": "2.0",
-            "watchdog_loop_lag_warn_budget": "1.0",
-            "watchdog_loop_lag_startup_grace": "1.0",
-            "watchdog_dump_interval": "1.0",
-            "cancellation_grace_period": "1.0",
-            "cleanup_grace_period": "1.0",
-            "termination_grace_period": "15.0",
-            # The listeners this suite observes are Postgres ones; the health
-            # server owns process-global sockets nothing here asserts.
-            "health_enabled": "false",
-            "health_socket_path": unique_health_sock_path(f"assembled_{queue}"),
-        }
-    )
+    raw = {
+        "pg_dsn": pg_dsn,
+        "schema_name": schema,
+        "queues": [queue],
+        "worker_label": f"assembled-{queue}",
+        "max_concurrency": "2",
+        "heartbeat_interval": str(_HEARTBEAT_INTERVAL),
+        "heartbeat_command_timeout": str(_HEARTBEAT_COMMAND_TIMEOUT),
+        "lock_lease": str(_LOCK_LEASE),
+        "leader_lease": "2.0",
+        # Bounded inside the leader loops' staleness budget (the boot
+        # validator requires the timeout plus a 1.0s period to fit).
+        "dispatcher_command_timeout": "1.0",
+        "sweep_interval": str(_SWEEP_INTERVAL),
+        # The notify wake is what this suite proves: the poll fallback is
+        # deliberately too slow to answer a promotion inside the assertion
+        # windows, so a missing or mis-scoped wake fails the scenario
+        # instead of being masked by the timer.
+        "notify_enabled": "true",
+        "notify_poll_interval": "30.0",
+        "progress_coalesce_interval": "0.1",
+        "watchdog_check_interval": str(_WATCHDOG_CHECK_INTERVAL),
+        "watchdog_loop_lag_budget": "2.0",
+        "watchdog_loop_lag_warn_budget": "1.0",
+        "watchdog_loop_lag_startup_grace": "1.0",
+        "watchdog_dump_interval": "1.0",
+        "cancellation_grace_period": "1.0",
+        "cleanup_grace_period": "1.0",
+        "termination_grace_period": "15.0",
+        # The listeners this suite observes are Postgres ones; the health
+        # server owns process-global sockets nothing here asserts.
+        "health_enabled": "false",
+        "health_socket_path": unique_health_sock_path(f"assembled_{queue}"),
+    }
+    if settings_overrides is not None:
+        raw.update(settings_overrides)
+    return WorkerSettings.load_from_dict(raw)
 
 
 @dataclass
@@ -323,7 +391,12 @@ async def _await_leader(fleet: _AssembledFleet) -> None:
 
 
 @contextlib.asynccontextmanager
-async def _open_assembled_fleet(pg_dsn: str, schema: str) -> AsyncGenerator[_AssembledFleet, None]:
+async def _open_assembled_fleet(
+    pg_dsn: str,
+    schema: str,
+    *,
+    settings_overrides: Mapping[str, str] | None = None,
+) -> AsyncGenerator[_AssembledFleet, None]:
     """Boot the two workers through ``_main`` and hand back their handles."""
     conn = await asyncpg.connect(pg_dsn)
     tasks: list[asyncio.Task[int]] = []
@@ -331,8 +404,12 @@ async def _open_assembled_fleet(pg_dsn: str, schema: str) -> AsyncGenerator[_Ass
         await reset_schema(conn, schema)
         reset_claim_health_state()
         settings = [
-            _worker_settings(pg_dsn, schema, queue=_ALPHA_QUEUE),
-            _worker_settings(pg_dsn, schema, queue=_BETA_QUEUE),
+            _worker_settings(
+                pg_dsn, schema, queue=_ALPHA_QUEUE, settings_overrides=settings_overrides
+            ),
+            _worker_settings(
+                pg_dsn, schema, queue=_BETA_QUEUE, settings_overrides=settings_overrides
+            ),
         ]
         for spec in settings:
             tasks.append(
@@ -375,6 +452,8 @@ async def _open_assembled_fleet(pg_dsn: str, schema: str) -> AsyncGenerator[_Ass
 
 def _open_fleet(
     module_pg_schema: ModulePgSchema,
+    *,
+    settings_overrides: Mapping[str, str] | None = None,
 ) -> contextlib.AbstractAsyncContextManager[_AssembledFleet]:
     """The module schema's two-worker fleet, opened inside the test body.
 
@@ -383,7 +462,11 @@ def _open_fleet(
     across the fixture boundary would hand the suite's leaked-task guard live
     residue it cannot tell from a test leak.
     """
-    return _open_assembled_fleet(module_pg_schema.pg_dsn, module_pg_schema.schema_name)
+    return _open_assembled_fleet(
+        module_pg_schema.pg_dsn,
+        module_pg_schema.schema_name,
+        settings_overrides=settings_overrides,
+    )
 
 
 # ── the idle window ────────────────────────────────────────────────────
@@ -886,3 +969,645 @@ async def test_leader_shutdown_promotes_the_follower_and_keeps_scheduled_work_fl
             job_id,
         )
         assert attempt_worker == survivor.worker_id
+
+
+# ── workflow-enabled fleet ──────────────────────────────────────────────
+
+
+@dataclass(frozen=True, slots=True)
+class _RecordedSql:
+    """One statement observed on a worker pool, tagged with its sweep iteration."""
+
+    statement: str
+    sweep_iteration: int | None
+    task_name: str
+
+
+class _SweepIterationObserver:
+    """``LoopLiveness`` proxy that counts the sweep loop's own iterations.
+
+    The production sweep loop ticks ``leader.sweep`` once per iteration before
+    running its arms. Recording the tick task and count lets the statement
+    recorder label statements issued by that exact coroutine, so the idle
+    budget excludes the other leader loops that share the dispatcher pool.
+    Drain batches re-tick the same liveness name, so per-iteration budget
+    accounting is limited to idle windows; follower silence also covers drains.
+    """
+
+    def __init__(self, inner: LoopLiveness) -> None:
+        self._inner = inner
+        self._sweep_task: asyncio.Task[object] | None = None
+        self._iteration = 0
+
+    def tick(self, name: str, *, period: float) -> None:
+        if name == "leader.sweep":
+            task = asyncio.current_task()
+            if task is not None:
+                if self._sweep_task is not task:
+                    self._sweep_task = task
+                    self._iteration = 0
+                self._iteration += 1
+        self._inner.tick(name, period=period)
+
+    def forget(self, name: str) -> None:
+        self._inner.forget(name)
+
+    def ages(self) -> dict[str, float]:
+        return self._inner.ages()
+
+    def stale(self) -> list[str]:
+        return self._inner.stale()
+
+    @property
+    def iteration_count(self) -> int:
+        return self._iteration
+
+    def sweep_iteration(self, task: asyncio.Task[object] | None) -> int | None:
+        if task is not None and task is self._sweep_task:
+            return self._iteration
+        return None
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+
+class _StatementRecorder:
+    """Statements issued through one worker's dispatcher and worker pools."""
+
+    def __init__(self, observer: _SweepIterationObserver) -> None:
+        self._observer = observer
+        self.records: list[_RecordedSql] = []
+
+    def record(self, statement: str) -> None:
+        task = asyncio.current_task()
+        self.records.append(
+            _RecordedSql(
+                statement=statement,
+                sweep_iteration=self._observer.sweep_iteration(task),
+                task_name=task.get_name() if task is not None else "",
+            )
+        )
+
+
+class _StatementRecordingPool:
+    """Pool proxy recording every statement executed on its connections."""
+
+    def __init__(self, inner: asyncpg.Pool, recorder: _StatementRecorder) -> None:
+        self._inner = inner
+        self._recorder = recorder
+
+    @contextlib.asynccontextmanager
+    async def acquire(self, **kwargs: object) -> AsyncGenerator[object, None]:
+        async with self._inner.acquire(**kwargs) as conn:
+            recorder = self._recorder
+
+            class _Conn:
+                async def execute(self, sql: str, *args: object) -> object:
+                    recorder.record(sql)
+                    return await conn.execute(sql, *args)
+
+                async def fetch(self, sql: str, *args: object) -> object:
+                    recorder.record(sql)
+                    return await conn.fetch(sql, *args)
+
+                async def fetchrow(self, sql: str, *args: object) -> object:
+                    recorder.record(sql)
+                    return await conn.fetchrow(sql, *args)
+
+                async def fetchval(self, sql: str, *args: object) -> object:
+                    recorder.record(sql)
+                    return await conn.fetchval(sql, *args)
+
+                async def executemany(self, sql: str, *args: object) -> object:
+                    recorder.record(sql)
+                    return await conn.executemany(sql, *args)
+
+                def __getattr__(self, name: str) -> object:
+                    return getattr(conn, name)
+
+            yield _Conn()
+
+    def __getattr__(self, name: str) -> object:
+        return getattr(self._inner, name)
+
+
+@dataclass(slots=True)
+class _SweepWatch:
+    """A worker's sweep iteration observer and statement recorder."""
+
+    runtime: _WorkerRuntime
+    observer: _SweepIterationObserver
+    recorder: _StatementRecorder
+
+    def iteration_statements(self, iteration: int) -> list[_RecordedSql]:
+        return [r for r in self.recorder.records if r.sweep_iteration == iteration]
+
+
+def _watch_sweep_loop(runtime: _WorkerRuntime) -> _SweepWatch:
+    """Observe the worker's real sweep loop and backend through pass-through
+    liveness and pool proxies."""
+    observer = _SweepIterationObserver(runtime.deps.liveness)
+    recorder = _StatementRecorder(observer)
+    runtime.deps.liveness = observer  # type: ignore[assignment]  # Why: the proxy delegates every attribute to the real registry.
+    wrapped: set[int] = set()
+    for attr in ("dispatcher_pool", "worker_pool"):
+        pool = cast(asyncpg.Pool, getattr(runtime.deps, attr))
+        if id(pool) in wrapped:
+            continue
+        wrapped.add(id(pool))
+        setattr(runtime.deps, attr, _StatementRecordingPool(pool, recorder))
+    return _SweepWatch(runtime=runtime, observer=observer, recorder=recorder)
+
+
+async def _await_completed_sweep_iterations(
+    watch: _SweepWatch, count: int, *, after: int
+) -> list[int]:
+    """Wait for *count* complete sweep iterations past *after* and return
+    each iteration's statement count."""
+    target = after + count
+    await wait_for_condition(
+        lambda: watch.observer.iteration_count > target,
+        description=f"{count} completed sweep iterations past iteration {after}",
+        timeout=(count + 2) * _SWEEP_INTERVAL + 30.0,
+        poll_interval=0.05,
+    )
+    return [
+        len(watch.iteration_statements(iteration)) for iteration in range(after + 1, target + 1)
+    ]
+
+
+def _hot_sweep_statement_count(watch: _SweepWatch, iteration: int) -> int:
+    """Exclude a per-connection Timescale availability cache fill.
+
+    The physical pool connection, not the sweep, owns that cache, so a cold
+    checkout can add its one catalog probe to any otherwise identical tick.
+    The unfiltered count still has its own budget assertion at every call site.
+    """
+    statements = watch.iteration_statements(iteration)
+    cache_probes = sum(record.statement == _TIMESCALEDB_PRESENT_PROBE_SQL for record in statements)
+    assert cache_probes <= 1, (
+        f"sweep iteration {iteration} issued {cache_probes} Timescale availability probes"
+    )
+    return len(statements) - cache_probes
+
+
+_WORKFLOW_RELATION_MARKERS = (
+    "wf_outbox",
+    "wf_signals",
+    "wf_join_fire",
+    "wf_step_ledger",
+    "wf_edge",
+    "wf_emit_capacity",
+    "wf_emit_intent_rotation",
+    "wf_node_progress",
+    "wf_node_stream",
+    "wf_step_cache",
+    "wf_rootless_sweep_state",
+)
+
+
+def _references_workflow_relation(statement: str) -> bool:
+    return any(marker in statement for marker in _WORKFLOW_RELATION_MARKERS)
+
+
+def _assert_active_jobs_empty(runtime: _WorkerRuntime) -> None:
+    active = runtime.deps.active_jobs
+    assert active.all() == [], f"{runtime.label} still tracks active jobs: {active.all()}"
+    assert active.count() == 0, f"{runtime.label} counts {active.count()} active jobs"
+    assert active.intent_count() == 0, (
+        f"{runtime.label} holds {active.intent_count()} claim intents"
+    )
+    assert active.queued_ids() == [], f"{runtime.label} still queues claims: {active.queued_ids()}"
+    assert not runtime.deps.progress_buffers, (
+        f"{runtime.label} still holds progress buffers: {runtime.deps.progress_buffers}"
+    )
+
+
+async def _assert_workflow_capable_workers(fleet: _AssembledFleet) -> None:
+    rows = await fleet.conn.fetch(
+        f"SELECT id, metadata ->> 'workflow_execution' AS workflow_execution "  # noqa: S608  # Why: schema is the fixture's generated identifier.
+        f'FROM "{fleet.schema}".workers WHERE id = ANY($1::uuid[])',
+        [runtime.worker_id for runtime in fleet.workers],
+    )
+    assert len(rows) == 2 and all(row["workflow_execution"] == "true" for row in rows), (
+        f"the fleet did not boot as workflow-execution capable: {[dict(row) for row in rows]}"
+    )
+
+
+async def _seed_terminal_hook_roots(fleet: _AssembledFleet, count: int) -> list[JobId]:
+    """Terminal roots carrying an unsettled run-level hook, stamped with
+    the production binding template."""
+    template = run_terminal_binding_template(_TERMINAL_EFFECT)
+    roots: list[JobId] = []
+    for index in range(count):
+        flow_id = JobId(new_uuid())
+        metadata = {
+            "workflow": _WORKFLOW_NAME,
+            "wf_on_terminal": template,
+            "wf_on_terminal_pending": True,
+        }
+        await fleet.conn.execute(
+            f'INSERT INTO "{fleet.schema}".jobs '  # noqa: S608  # Why: schema is the fixture's generated identifier.
+            "(id, actor, queue, payload, max_attempts, retry_kind, status, step_key, "
+            "idempotency_key, trace_id, metadata, run_epoch, attempt, finished_at) "
+            f"VALUES ($1, 'wf', $2, '{{}}'::jsonb, 1, 'transient', "
+            f"'succeeded'::\"{fleet.schema}\".job_status, '__flow__', $3, $4, $5::jsonb, "
+            "1, 1, clock_timestamp())",
+            flow_id,
+            _WORKFLOW_QUEUE,
+            f"wf-hook-{index}-{flow_id}",
+            f"trace-{flow_id}",
+            json.dumps(metadata),
+        )
+        roots.append(flow_id)
+    return roots
+
+
+async def _seed_dead_run_slots(fleet: _AssembledFleet, count: int) -> str:
+    """Run-coupled reservation holds whose owning root is absent."""
+    bucket = f"assembly-run-slots-{new_uuid().hex[:12]}"
+    await fleet.conn.executemany(
+        f'INSERT INTO "{fleet.schema}".reservation_slots '  # noqa: S608  # Why: schema is the fixture's generated identifier.
+        "(bucket_name, slot_index, job_id, acquired_at) "
+        "VALUES ($1, $2, $3, clock_timestamp())",
+        [(bucket, index, JobId(new_uuid())) for index in range(count)],
+    )
+    return bucket
+
+
+async def _seed_expired_signals(fleet: _AssembledFleet, count: int) -> list[JobId]:
+    """Expired human holds the signal sweep abandons in bounded batches."""
+    rows: list[tuple[UUID, UUID, str, str, str]] = []
+    for index in range(count):
+        rows.append(
+            (
+                new_uuid(),
+                new_uuid(),
+                f"held-node-{index}",
+                f"approval-{index}",
+                f"call-{index}",
+            )
+        )
+    await fleet.conn.executemany(
+        f'INSERT INTO "{fleet.schema}".wf_signals '  # noqa: S608  # Why: schema is the fixture's generated identifier.
+        "(id, workflow_id, node_key, signal_name, hold_epoch, call_id, status, expires_at) "
+        "VALUES ($1, $2, $3, $4, 1, $5, 'held', clock_timestamp() - interval '1 minute')",
+        rows,
+    )
+    return [JobId(row[0]) for row in rows]
+
+
+async def _workflow_sweep_drain_state(
+    fleet: _AssembledFleet,
+    roots: list[JobId],
+    bucket: str,
+    signals: list[JobId],
+) -> tuple[int, int, int, int, int]:
+    row = await fleet.conn.fetchrow(
+        f"SELECT "  # noqa: S608  # Why: schema is the fixture's generated identifier.
+        f'(SELECT count(*) FROM "{fleet.schema}".jobs '
+        " WHERE id = ANY($1::uuid[]) "
+        "   AND metadata @> '{\"wf_on_terminal_pending\": true}'::jsonb)::int AS pending_roots, "
+        f'(SELECT count(*) FROM "{fleet.schema}".wf_outbox '
+        " WHERE flow_id = ANY($1::uuid[]) AND NOT delivered)::int AS undelivered_outbox, "
+        f'(SELECT count(*) FROM "{fleet.schema}".jobs '
+        " WHERE queue = $2 AND step_key = '__flow__.on_terminal' "
+        "   AND (metadata->>'flow_id')::uuid = ANY($1::uuid[]))::int AS hook_jobs, "
+        f'(SELECT count(*) FROM "{fleet.schema}".reservation_slots '
+        " WHERE bucket_name = $3 AND job_id IS NOT NULL)::int AS held_slots, "
+        f'(SELECT count(*) FROM "{fleet.schema}".wf_signals '
+        " WHERE id = ANY($4::uuid[]) AND status <> 'abandoned')::int AS open_signals",
+        roots,
+        _WORKFLOW_QUEUE,
+        bucket,
+        signals,
+    )
+    assert row is not None
+    return (
+        int(row["pending_roots"]),
+        int(row["undelivered_outbox"]),
+        int(row["hook_jobs"]),
+        int(row["held_slots"]),
+        int(row["open_signals"]),
+    )
+
+
+async def _committed_batch_sizes(
+    conn: asyncpg.Connection, statement: str, *args: object
+) -> list[int]:
+    """Group rows mutated by the same committed transaction by xmin."""
+    rows = await conn.fetch(statement, *args)
+    counts: dict[str, int] = {}
+    for row in rows:
+        xid = str(row["xid"])
+        counts[xid] = counts.get(xid, 0) + 1
+    return sorted(counts.values())
+
+
+async def test_workflow_enabled_fleet_stays_quiet_and_drains_sweeps_in_bounded_batches(
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A workflow-enabled fleet keeps the idle contract and drains its sweeps.
+
+    The workflow app is registered before boot so both workers stamp
+    ``workflow_execution=true`` and the leader runs every workflow sweep arm.
+    The scenario observes the real production objects through pass-through
+    statement and liveness proxies: the follower sweep loop issues no workflow
+    query, the idle leader's per-iteration statement count stays inside a tight
+    bound, one scheduled job wakes the alpha worker and returns the fleet to
+    that baseline, and bounded workflow backlogs commit in configured batches
+    while every internal registry returns to empty after the drain and shutdown.
+    """
+    global _alpha_job_release
+
+    workflow_app = _register_workflow_app()
+    assert _WORKFLOW_NAME in workflow_app.workflow_names()
+    async with _open_fleet(
+        module_pg_schema,
+        settings_overrides={
+            "workflows_enabled": "true",
+            "event_writer_batch_size": str(_WORKFLOW_BATCH_SIZE),
+        },
+    ) as fleet:
+        leader = fleet.leader()
+        follower = fleet.follower()
+        alpha = fleet.by_queue(_ALPHA_QUEUE)
+        beta = fleet.by_queue(_BETA_QUEUE)
+        await _assert_workflow_capable_workers(fleet)
+
+        leader_watch = _watch_sweep_loop(leader)
+        follower_watch = _watch_sweep_loop(follower)
+
+        # Warm past the cadence-gated first tick, then sample two complete idle
+        # sweep iterations and require the leader to hold one steady statement
+        # count inside the budget.
+        await _await_completed_sweep_iterations(leader_watch, _IDLE_SWEEP_ITERATIONS, after=0)
+        baseline_after = leader_watch.observer.iteration_count
+        baseline_counts = await _await_completed_sweep_iterations(
+            leader_watch, _IDLE_SWEEP_ITERATIONS, after=baseline_after
+        )
+        baseline_hot_counts = [
+            _hot_sweep_statement_count(leader_watch, iteration)
+            for iteration in range(baseline_after + 1, baseline_after + _IDLE_SWEEP_ITERATIONS + 1)
+        ]
+        assert len(set(baseline_hot_counts)) == 1, (
+            f"the idle leader did not settle on one steady hot-statement count across "
+            f"{_IDLE_SWEEP_ITERATIONS} iterations: raw={baseline_counts} hot={baseline_hot_counts}"
+        )
+        assert 0 < baseline_hot_counts[0] <= _IDLE_SWEEP_STATEMENT_BUDGET, (
+            f"the idle leader hot-statement baseline must be positive and within the "
+            f"{_IDLE_SWEEP_STATEMENT_BUDGET}-statement budget: "
+            f"raw={baseline_counts} hot={baseline_hot_counts}"
+        )
+        assert all(count <= _IDLE_SWEEP_STATEMENT_BUDGET for count in baseline_counts), (
+            f"an idle leader sweep iteration exceeded the {_IDLE_SWEEP_STATEMENT_BUDGET}-statement "
+            f"budget: raw={baseline_counts} hot={baseline_hot_counts}"
+        )
+
+        follower_after = follower_watch.observer.iteration_count
+        follower_idle_counts = await _await_completed_sweep_iterations(
+            follower_watch, _IDLE_SWEEP_ITERATIONS, after=follower_after
+        )
+        assert follower_idle_counts == [0] * _IDLE_SWEEP_ITERATIONS, (
+            f"the follower sweep loop executed statements while idle: {follower_idle_counts}"
+        )
+
+        for runtime in fleet.workers:
+            assert "progress_flush" not in runtime.deps.liveness.ages(), (
+                f"{runtime.label} has an idle parked progress_flush loop registered in liveness"
+            )
+            _assert_active_jobs_empty(runtime)
+        assert len(follower.backend._wf_emit_capacity_subscribers) == 0
+        assert len(leader.backend._wf_emit_capacity_subscribers) == 1
+
+        # Single-item wake: one scheduled alpha job runs, flushes its progress,
+        # and returns the fleet to the same idle sweep baseline.
+        heartbeat_recorder = _PerBeatStatementRecorder(alpha.deps.heartbeat_pool)
+        alpha.deps.heartbeat_pool = heartbeat_recorder  # type: ignore[assignment]  # Why: the proxy delegates every call to the real pool.
+        release = asyncio.Event()
+        try:
+            async with (
+                alpha.backend.subscribe_wake(queues=[_ALPHA_QUEUE]) as alpha_wake,
+                beta.backend.subscribe_wake(queues=[_BETA_QUEUE]) as beta_wake,
+            ):
+                _alpha_job_started.clear()
+                _alpha_job_release = release
+                job_id = await _enqueue_scheduled(alpha, marker="workflow-fleet-wake")
+                await wait_for_condition(
+                    alpha_wake.is_set,
+                    description="the alpha-scoped wake from the scheduled promotion",
+                    timeout=15.0,
+                )
+                await wait_for_condition(
+                    _alpha_job_started.is_set,
+                    description="the single scheduled alpha job starting",
+                    timeout=30.0,
+                )
+                await wait_for_condition(
+                    lambda: _running_job_has_durable_progress(fleet, job_id),
+                    description="the wake job's progress reaching Postgres",
+                    timeout=15.0,
+                    poll_interval=0.05,
+                )
+                assert not beta_wake.is_set()
+                release.set()
+                _alpha_job_release = None
+                await wait_for_condition(
+                    lambda: _job_has_status(fleet, job_id, "succeeded"),
+                    description="the wake job reaching succeeded",
+                    timeout=30.0,
+                    poll_interval=0.05,
+                )
+        finally:
+            release.set()
+            _alpha_job_release = None
+
+        await wait_for_condition(
+            lambda: all(
+                not runtime.deps.progress_buffers
+                and "progress_flush" not in runtime.deps.liveness.ages()
+                for runtime in fleet.workers
+            ),
+            description="progress_flush parking again with empty buffers after the wake job",
+            timeout=15.0,
+        )
+        await _await_liveness_only_beats(heartbeat_recorder, 3)
+
+        # Allow one transitional iteration for the finished job's ledger rows to
+        # leave the sweep window, then require two consecutive iterations at the
+        # pre-wake hot-statement baseline. Per-connection cache fills are
+        # excluded only from this equality check; every raw count stays bounded.
+        recovery_after = leader_watch.observer.iteration_count
+        recovery_counts = await _await_completed_sweep_iterations(
+            leader_watch, _IDLE_SWEEP_ITERATIONS + 1, after=recovery_after
+        )
+        recovery_hot_counts = [
+            _hot_sweep_statement_count(leader_watch, iteration)
+            for iteration in range(recovery_after + 1, recovery_after + 4)
+        ]
+        assert all(count <= _IDLE_SWEEP_STATEMENT_BUDGET for count in recovery_counts), (
+            f"the leader exceeded its idle statement budget after the wake: {recovery_counts}"
+        )
+        assert recovery_hot_counts[1:] == baseline_hot_counts, (
+            f"the leader did not return to its idle hot-statement baseline after the wake: "
+            f"baseline={baseline_hot_counts} recovered={recovery_hot_counts}; "
+            f"raw={recovery_counts}"
+        )
+        follower_recovery_after = follower_watch.observer.iteration_count
+        follower_recovery_counts = await _await_completed_sweep_iterations(
+            follower_watch, _IDLE_SWEEP_ITERATIONS, after=follower_recovery_after
+        )
+        assert follower_recovery_counts == [0] * _IDLE_SWEEP_ITERATIONS
+        for runtime in fleet.workers:
+            _assert_active_jobs_empty(runtime)
+
+        # Seed all four workflow sweep populations at once and let the real
+        # leader sweeps drain them into bounded committed batches.
+        roots = await _seed_terminal_hook_roots(fleet, _WORKFLOW_BATCH_ROWS)
+        bucket = await _seed_dead_run_slots(fleet, _WORKFLOW_BATCH_ROWS)
+        signals = await _seed_expired_signals(fleet, _EXPIRED_SIGNAL_ROWS)
+
+        async def _drained() -> bool:
+            (
+                pending_roots,
+                undelivered,
+                hook_jobs,
+                held_slots,
+                open_signals,
+            ) = await _workflow_sweep_drain_state(fleet, roots, bucket, signals)
+            return (
+                pending_roots == 0
+                and undelivered == 0
+                and hook_jobs == _WORKFLOW_BATCH_ROWS
+                and held_slots == 0
+                and open_signals == 0
+            )
+
+        await wait_for_condition(
+            _drained,
+            description="all workflow sweep backlogs drained",
+            timeout=60.0,
+            poll_interval=0.05,
+        )
+
+        root_batches = await _committed_batch_sizes(
+            fleet.conn,
+            f'SELECT xmin::text AS xid FROM "{fleet.schema}".jobs WHERE id = ANY($1::uuid[])',  # noqa: S608  # Why: schema is the fixture's generated identifier.
+            roots,
+        )
+        outbox_batches = await _committed_batch_sizes(
+            fleet.conn,
+            f'SELECT xmin::text AS xid FROM "{fleet.schema}".wf_outbox '  # noqa: S608  # Why: schema is the fixture's generated identifier.
+            "WHERE flow_id = ANY($1::uuid[])",
+            roots,
+        )
+        hook_job_batches = await _committed_batch_sizes(
+            fleet.conn,
+            f'SELECT xmin::text AS xid FROM "{fleet.schema}".jobs '  # noqa: S608  # Why: schema is the fixture's generated identifier.
+            "WHERE queue = $2 AND step_key = '__flow__.on_terminal' "
+            "  AND (metadata->>'flow_id')::uuid = ANY($1::uuid[])",
+            roots,
+            _WORKFLOW_QUEUE,
+        )
+        slot_batches = await _committed_batch_sizes(
+            fleet.conn,
+            f'SELECT xmin::text AS xid FROM "{fleet.schema}".reservation_slots '  # noqa: S608  # Why: schema is the fixture's generated identifier.
+            "WHERE bucket_name = $1",
+            bucket,
+        )
+        signal_batches = await _committed_batch_sizes(
+            fleet.conn,
+            f'SELECT xmin::text AS xid FROM "{fleet.schema}".wf_signals '  # noqa: S608  # Why: schema is the fixture's generated identifier.
+            "WHERE id = ANY($1::uuid[])",
+            signals,
+        )
+        expected_settle_batches = [
+            _WORKFLOW_BATCH_ROWS - 2 * _WORKFLOW_BATCH_SIZE,
+            _WORKFLOW_BATCH_SIZE,
+            _WORKFLOW_BATCH_SIZE,
+        ]
+        assert root_batches == expected_settle_batches, (
+            f"wf_on_terminal committed {root_batches} row mutations per batch, not "
+            f"{expected_settle_batches}"
+        )
+        assert outbox_batches == expected_settle_batches, (
+            f"wf_outbox delivered {outbox_batches} rows per committed batch, not "
+            f"{expected_settle_batches}"
+        )
+        assert hook_job_batches == expected_settle_batches, (
+            f"wf_outbox materialized {hook_job_batches} hook jobs per committed batch, not "
+            f"{expected_settle_batches}"
+        )
+        assert slot_batches == expected_settle_batches, (
+            f"wf_run_reservation_reclaim freed {slot_batches} slots per committed batch, not "
+            f"{expected_settle_batches}"
+        )
+        assert signal_batches == [
+            _EXPIRED_SIGNAL_ROWS - _SIGNAL_SWEEP_BATCH_SIZE,
+            _SIGNAL_SWEEP_BATCH_SIZE,
+        ], (
+            f"wf_signals abandoned {signal_batches} holds per committed batch, not "
+            f"[1, {_SIGNAL_SWEEP_BATCH_SIZE}]"
+        )
+
+        for runtime in fleet.workers:
+            _assert_active_jobs_empty(runtime)
+        assert follower_watch.recorder.records, (
+            "the follower pool recorder observed no statements, so its sweep-silence proof "
+            "did not verify a working observation channel"
+        )
+        follower_sweep_statements = [
+            record
+            for record in follower_watch.recorder.records
+            if record.sweep_iteration is not None
+        ]
+        assert follower_sweep_statements == [], (
+            "the follower sweep loop executed statements while a leader was active: "
+            f"{follower_sweep_statements}"
+        )
+        follower_workflow_statements = [
+            record.statement
+            for record in follower_watch.recorder.records
+            if _references_workflow_relation(record.statement)
+        ]
+        assert follower_workflow_statements == [], (
+            "the follower executed workflow sweep queries: "
+            f"{[statement[:160] for statement in follower_workflow_statements]}"
+        )
+
+        retired = [
+            (runtime, runtime.backend, runtime.deps, runtime.worker_id) for runtime in fleet.workers
+        ]
+        for runtime in list(fleet.workers):
+            await fleet.stop(runtime)
+        retired_ids = {worker_id for _, _, _, worker_id in retired}
+        for runtime, backend, deps, _worker_id in retired:
+            assert backend._wf_emit_capacity_subscribers == set(), (
+                f"{runtime.label} left its emit-capacity subscription behind"
+            )
+            assert backend._wake_subscribers == set(), (
+                f"{runtime.label} left a dispatch wake subscription behind"
+            )
+            assert backend._leader_wake_subscribers == set(), (
+                f"{runtime.label} left a leadership wake subscription behind"
+            )
+            assert backend._cancel_subscribers == set(), (
+                f"{runtime.label} left a cancel wake subscription behind"
+            )
+            assert backend._queue_control_subscribers == set(), (
+                f"{runtime.label} left a queue-control subscription behind"
+            )
+            assert deps.registered_worker_id is None, (
+                f"{runtime.label} did not clear its registration handle on shutdown"
+            )
+            _assert_active_jobs_empty(runtime)
+        remaining_workers = await fleet.conn.fetchval(
+            f'SELECT count(*) FROM "{fleet.schema}".workers WHERE id = ANY($1::uuid[])',  # noqa: S608  # Why: schema is the fixture's generated identifier.
+            list(retired_ids),
+        )
+        assert remaining_workers == 0, (
+            f"stopped workers left {remaining_workers} rows behind in workers"
+        )
+        assert all(leader._worker_id not in retired_ids for leader in _active_leaders()), (
+            "a retired worker's MaintenanceLeader stayed registered in _active_leaders"
+        )

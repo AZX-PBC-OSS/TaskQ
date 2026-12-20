@@ -6,6 +6,7 @@ not run here: the e2e conftest migrates the module schema before the
 container starts (``TASKQ_MIGRATE_ON_START=false``).
 """
 
+import importlib
 import os
 import sys
 from typing import Any
@@ -88,6 +89,22 @@ def _e2e_cron_registry() -> list[CronScheduleSpec] | None:
             static_payload={"run_id": "cron-static", "beat": 0},
         )
     ]
+
+
+def _load_flows_app() -> None:
+    """Import the workflow E2E app only for the dedicated flows container.
+
+    Importing the module constructs its WorkflowApp, which registers it for
+    the worker boot projection and marks this worker workflow-capable. Gated
+    on TASKQ_E2E_FLOWS so default e2e workers stay vanilla and never load
+    taskq.workflows through this entrypoint.
+    """
+    if os.environ.get("TASKQ_E2E_FLOWS") != "1":
+        return
+    importlib.import_module("e2e.flows_app")
+
+
+_load_flows_app()
 
 
 if __name__ == "__main__":

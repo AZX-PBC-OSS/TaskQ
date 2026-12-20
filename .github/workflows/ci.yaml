@@ -88,9 +88,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
           cache: "npm"
@@ -117,7 +117,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/setup-uv-env
 
@@ -137,7 +137,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # The e2e group is required here: tests/e2e type-checks against
       # containerspec (TYPE_CHECKING imports of BuiltImage), which the
@@ -163,7 +163,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/setup-uv-env
         with:
@@ -188,7 +188,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/setup-uv-env
 
@@ -217,7 +217,7 @@ jobs:
         include:
           - { python-version: "3.13", scope: full }
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # The shared action exports UV_PYTHON for the whole job, so the sync
       # and every uv call in the leg agree on the interpreter by
@@ -231,7 +231,7 @@ jobs:
       # driving them under Node (jsdom for the rendered workflow page), so a
       # job whose pytest can reach tests/web_admin installs Node and the pinned
       # npm devDependencies unconditionally.
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
           cache: "npm"
@@ -418,8 +418,8 @@ jobs:
     # stays on a standard runner: GitHub bills per second but rounds up to
     # the minute, and a larger runner would cost more and buy nothing at
     # this duration. The importorskip guards inside these files stay as the
-    # safety net for local runs without selection; under selection they are
-    # dead code by construction.
+    # safety net for local runs without selection; under selection they must
+    # never fire, and --fail-on-skip enforces that.
     runs-on: ubuntu-latest
     timeout-minutes: 25
     strategy:
@@ -428,7 +428,9 @@ jobs:
           - { extra: aad, sync: "--extra aad" }
           - { extra: saml, sync: "--extra saml --extra fastapi" }
           - { extra: oidc, sync: "--extra oidc --extra fastapi" }
-          - { extra: otel, sync: "--extra otel --extra fastapi" }
+          # The otel leg installs no prometheus exporter, so tests requiring
+          # both otel and prometheus run in the prometheus leg only.
+          - { extra: otel, select: "otel and not prometheus", sync: "--extra otel --extra fastapi" }
           # The prometheus leg needs fastapi too: the metrics-router suites
           # (test_prometheus_metrics, test_prometheus_endpoint_e2e) drive
           # create_metrics_router through FastAPI's TestClient. The extra's
@@ -439,22 +441,37 @@ jobs:
           - { extra: vault, sync: "--extra vault" }
           - { extra: aws, sync: "--extra aws" }
           - { extra: redis, sync: "--extra redis --extra fastapi" }
-          - { extra: fastapi, sync: "--extra fastapi" }
+          # The fastapi leg installs no redis, saml, or oidc extras, so tests
+          # tagged for those extras run in their own legs (which install fastapi).
+          - { extra: fastapi, select: "fastapi and not redis and not saml and not oidc", sync: "--extra fastapi" }
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-uv-env
         with:
           sync-args: ${{ matrix.sync }} --group dev
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
           cache: "npm"
       - name: Install the pinned Node dependencies
         run: npm ci
       - name: Run the extra's own tests
-        # The fastapi leg installs no redis, so the tests tagged for both
-        # extras run in the redis leg (which installs fastapi) only.
-        run: uv run --no-sync pytest -n 2 -m "(${{ matrix.extra == 'fastapi' && 'fastapi and not redis' || matrix.extra }}) and not load_sensitive and not timescale"
+        # Scope pytest to modules whose items match this leg's marker
+        # expression before applying --fail-on-skip. Passing no paths would
+        # import every test file during collection and fail on unrelated
+        # extras' module-level importorskip guards before -m runs.
+        env:
+          MARKER_EXPR: "(${{ matrix.select || matrix.extra }}) and not load_sensitive and not timescale"
+        run: |
+          set -euo pipefail
+          files="$(uv run --no-sync python scripts/ci_marked_modules.py -m "$MARKER_EXPR")"
+          if [ -z "$files" ]; then
+            echo "::error::ci_marked_modules.py returned no modules for $MARKER_EXPR"
+            exit 1
+          fi
+          mapfile -t files <<< "$files"
+          echo "selected ${#files[@]} modules for $MARKER_EXPR"
+          uv run --no-sync pytest "${files[@]}" -n 2 -m "$MARKER_EXPR" --fail-on-skip
 
   test-cross:
     # Common extra PAIRS in one process: both families' tests run together
@@ -470,20 +487,35 @@ jobs:
           - { pair: "redis and saml", select: "redis or saml", sync: "--extra redis --extra saml --extra fastapi" }
           - { pair: "saml and oidc", select: "saml or oidc", sync: "--extra saml --extra oidc --extra fastapi" }
           - { pair: "aad and redis", select: "aad or redis", sync: "--extra aad --extra redis --extra fastapi" }
-          - { pair: "otel and fastapi", select: "otel or (fastapi and not redis)", sync: "--extra otel --extra fastapi" }
+          - { pair: "otel and fastapi", select: "(otel and not prometheus) or (fastapi and not redis and not saml and not oidc)", sync: "--extra otel --extra fastapi" }
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-uv-env
         with:
           sync-args: ${{ matrix.sync }} --group dev
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
           cache: "npm"
       - name: Install the pinned Node dependencies
         run: npm ci
       - name: Run both families together
-        run: uv run --no-sync pytest -n 2 -m "(${{ matrix.select }}) and not load_sensitive and not timescale"
+        # Same module-scoping rule as test-extras: pass only modules whose
+        # items can match this pair's marker expression so --fail-on-skip
+        # catches skips in selected modules without failing on unrelated
+        # extras during full-tree collection.
+        env:
+          MARKER_EXPR: "(${{ matrix.select }}) and not load_sensitive and not timescale"
+        run: |
+          set -euo pipefail
+          files="$(uv run --no-sync python scripts/ci_marked_modules.py -m "$MARKER_EXPR")"
+          if [ -z "$files" ]; then
+            echo "::error::ci_marked_modules.py returned no modules for $MARKER_EXPR"
+            exit 1
+          fi
+          mapfile -t files <<< "$files"
+          echo "selected ${#files[@]} modules for $MARKER_EXPR"
+          uv run --no-sync pytest "${files[@]}" -n 2 -m "$MARKER_EXPR" --fail-on-skip
 
   test-timescale:
     # The optional-TimescaleDB lane (TASKQ_TIMESCALEDB_HYPERTABLES): the
@@ -504,13 +536,13 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/setup-uv-env
         with:
           sync-args: --all-extras --group dev
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
 
@@ -576,7 +608,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 70
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # Defaults are exactly this family's environment: --all-extras --group
       # dev (redis included — the fleet and chaos tests are redis-marked, and
@@ -604,9 +636,10 @@ jobs:
     # per-test timeout markers - the soak's 2700 - override it). Honest
     # composition: the pre-existing family (~2 min) + the convicted
     # families + the soak's trials + the system-e2e window family (15
-    # pins) - ~32-60 min healthy against this job's 90-min cap (~1.5x,
-    # the repo's cap doctrine). The documented starve-trade still holds,
-    # now at 90: a runner so starved that a settle outlives the cap
+    # pins) - the tier ran ~32-60 min healthy as one serial lane before
+    # the sharding split it four ways, and each shard now runs against
+    # this job's 40-minute shard cap. The documented starve-trade still
+    # holds: a runner so starved that a settle outlives the cap
     # cancels this lane silently instead of reding at the test's own cap
     # (the marker comment in tests/test_rt_lost_job_soak.py). The
     # accepted trade: the 15 marked tier pins leave the 2-leg PG version
@@ -628,12 +661,12 @@ jobs:
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # Node and its pinned devDependencies are installed unconditionally: the
       # admin JS tests need them, and a selection edit that starts reaching
       # tests/web_admin must not also have to remember the install.
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
           cache: "npm"
@@ -665,12 +698,13 @@ jobs:
 
   coverage-shard:
     # The coverage lane as four runner-isolated instrumented shards: the same
-    # selection and the same -n 2 density, a quarter of the modules each. The
-    # green leg measured 59:09 (44777648403) and the 60-minute cap already
-    # killed one at 98% on main (44848562462).
+    # selection and the same -n 2 density, a quarter of the modules each.
+    # Before the sharding, the single whole-suite leg measured 59:09
+    # (44777648403) and its 60-minute cap already killed one at 98% on
+    # main (44848562462).
     name: coverage-shard (${{ matrix.shard }}/4)
-    # The coverage lane is the single longest CI job (the whole suite, one
-    # leg). The 8-core larger runner at -n 4 keeps the per-worker core
+    # The coverage lane was the single longest CI job when it ran the whole
+    # suite on one leg. The 8-core larger runner at -n 4 keeps the per-worker core
     # density identical to -n 2 on 4 cores (the timing-sensitive tests'
     # flake exposure is a per-core-density property, not a
     # parallelism-count property) and roughly halves the wall time; the
@@ -712,33 +746,32 @@ jobs:
     # leg stops being the suite's harshest timing environment. The lane
     # is the same test set with the same gate (--cov-fail-under=90 is
     # untouched and the measured 95% has room); the price is wall time,
-    # ~2x the -n 4 median (est. ~37min), priced into the timeout below.
-    # The cap needs headroom over the estimate, not parity with it: run
-    # 36600780724's coverage job saw the pytest step finish GREEN
-    # (12039 passed, gate 95.90%) in 44:44 and the 45-minute cap fire in
-    # the step's own teardown - a green leg killed by a cap that prices
-    # the median where the weather lands. 60 gives the measured 38-45
-    # band its headroom.
+    # ~2x the -n 4 median (est. ~37min for the pre-shard single leg).
+    # The cap needs headroom over the estimate, not parity with it: on
+    # the pre-shard single leg, run 36600780724 saw the pytest step
+    # finish GREEN (12039 passed, gate 95.90%) in 44:44 and the
+    # then-45-minute cap fire in the step's own teardown - a green leg
+    # killed by a cap that prices the median where the weather lands.
+    # Sharded four ways, the lane measured ~18-20 minutes per shard, and
+    # 40 gives that band its headroom.
     runs-on: ubuntu-latest
-    # 60, not 45: the cap priced "~37min" median, but the #606 head's green
-    # run was killed at 45m04s - the suite itself had already PASSED
-    # (12036 passed, 95.87% >= 90%) four seconds earlier, and the job's
-    # CANCELLED verdict was pure wall-clock, not a test failure. The head
-    # room a lane needs is measured from its worst observed run plus the
-    # report steps, not its median.
+    # A cap is priced from the worst observed run plus the report steps,
+    # not the median: the pre-shard lane's own receipt was a green suite
+    # (12036 passed, 95.87% >= 90%) cancelled at 45m04s, four seconds
+    # after it finished, by a cap priced from the median.
     timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         shard: [1, 2, 3, 4]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/setup-uv-env
 
       # Same reason as the test matrix: the admin JS tests run under Node with
       # jsdom and fail rather than skip when absent under CI=true.
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
           cache: "npm"
@@ -779,7 +812,7 @@ jobs:
           echo "coverage shard ${{ matrix.shard }}/4: ${#files[@]} modules"
           uv run --no-sync pytest "${files[@]}" -n 2 -m "not slow and not load_sensitive and not timescale" --cov=taskq --cov-report=term-missing -o faulthandler_timeout=300
       - name: Upload this shard's coverage data
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: coverage-data-${{ matrix.shard }}
           path: .coverage
@@ -800,9 +833,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-uv-env
-      - uses: actions/download-artifact@v8
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: coverage-data-*
           path: covdata
@@ -828,7 +861,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/setup-uv-env
         with:
@@ -887,14 +920,14 @@ jobs:
       matrix:
         postgres-version: ["18", "19"]
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/setup-uv-env
 
       # Node is installed unconditionally: this job's marker selection does not
       # reach tests/web_admin today, but the next selection edit may, and the
       # install costs seconds (the load-sensitive lane's precedent).
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
 
@@ -949,13 +982,13 @@ jobs:
       # (taskq/testing/_shared_containers.py).
       TASKQ_TEST_PG_IMAGE: postgres:19-alpine
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/setup-uv-env
         with:
           sync-args: --all-extras --group dev
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
 
@@ -1019,13 +1052,13 @@ jobs:
       # (taskq/testing/_shared_containers.py).
       TASKQ_TEST_PG_IMAGE: postgres:18.6-alpine
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/setup-uv-env
         with:
           sync-args: --all-extras --group dev
 
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
 
@@ -1059,16 +1092,16 @@ jobs:
     # evidence's row-truth.
     #
     # THE CHOICE, stated: this is its own lane on EVERY pull_request event
-    # (the maintainers' own shape — the e2e and system-e2e tiers are also
+    # (the maintainers' own shape: the e2e and system-e2e tiers are also
     # dedicated PR lanes precisely because their scenarios are
-    # wall-clock-bound), not a scheduled job: the lane costs ~8 minutes
-    # (cheaper than the e2e lane above), it needs no Docker and no image
-    # builds (plain service containers), and a scheduled-only lane would
-    # let the examples rot on main silently between runs — the scenarios'
-    # only failure mode is a src change that broke them, and that change
-    # arrives on a PR. No `paths:` filter (the deploy-check deadlock
-    # lesson: a check that must catch a src change cannot scope itself to
-    # the src paths — every lane here obeys that).
+    # wall-clock-bound), not a scheduled job. The lane costs ~8 minutes
+    # (cheaper than the e2e lane above), builds no images, and boots no
+    # testcontainers (plain prebuilt service containers), and a scheduled-only
+    # lane would let the examples rot on main silently between runs. The
+    # scenarios' only failure mode is a src change that broke them, and that
+    # change arrives on a PR. No `paths:` filter (the deploy-check deadlock
+    # lesson: a check that must catch a src change cannot scope itself to the
+    # src paths, and every lane here obeys that).
     #
     # The scenarios opt in via TASKQ_SCENARIO_GROUNDS=1 (a developer
     # without a local Postgres does not fail collection).
@@ -1102,14 +1135,14 @@ jobs:
           --health-timeout 5s
           --health-retries 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/setup-uv-env
 
       # Node is installed unconditionally: this job's selection does not reach
       # tests/web_admin today, but the next selection edit may, and the install
       # costs seconds (the system-e2e lane's precedent).
-      - uses: actions/setup-node@v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
         with:
           node-version: "22"
 
@@ -1132,7 +1165,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - uses: ./.github/actions/setup-uv-env
 
@@ -1253,7 +1286,7 @@ jobs:
       # fetch-depth 0: the merge-base diff needs the base branch's history
       # (git merge-base + the frozen-migration tree diff), which a shallow
       # PR checkout does not provide.
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
 
@@ -1455,7 +1488,8 @@ jobs:
     # The release-facing artifact job waits for every lane that proves the
     # modernization: a wheel that builds while the PG 18.6/19 capability lanes,
     # the assembled-system pass, the migration chain, TimescaleDB, the E2E/system
-    # tiers, the load-sensitive tier, the coverage floor, the type probes, the
+    # tiers, the scenario grounds, the extra and cross-extra legs, the slow
+    # suite, the load-sensitive tier, the coverage floor, the type probes, the
     # docs examples or the admin CSS drift check is red is a green artifact for
     # a broken tree. `coverage` is the combined gate (it needs `coverage-shard`),
     # so listing it here also waits for every shard.
@@ -1466,6 +1500,11 @@ jobs:
       - typecheck
       - type-probes
       - test
+      - test-extras
+      - test-cross
+      - slow-suite
+      - e2e
+      - scenario-grounds
       - security
       - coverage
       - load-sensitive
@@ -1477,7 +1516,7 @@ jobs:
       - docs-examples
       - admin-css-drift
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       # `sync-args: ""`: this job builds and inspects distributions and never
       # needs a project environment, so the shared action pins the interpreter
@@ -1530,7 +1569,7 @@ jobs:
           cd /tmp && "$GITHUB_WORKSPACE/test-src-env/bin/python" -c "import taskq, taskq.auth; assert taskq.auth.USE_STATIC_CREDENTIALS is not None and callable(taskq.auth.resolve_pg_credential_provider); print(taskq.__version__)"
 
       - name: Upload build artifacts
-        uses: actions/upload-artifact@v7.0.2
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: dist
           path: dist/

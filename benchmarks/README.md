@@ -1,90 +1,159 @@
-# Benchmark toolkit — ops manual
+# Benchmark toolkit
 
-Ongoing tooling around the A/B harness in `bench_hotspots.py` (which measures
-"current code" vs a "proposed variant" in interleaved batches, with
-correctness assertions). This manual covers monitoring, maintenance, and
-regression testing; see the harness docstrings for how individual benches work.
+Human-run measurement tools for TaskQ's hot paths, storage engines, and
+workflows. Benchmark artifacts are written under `benchmarks/results/` unless
+a command says otherwise. These measurements are investigation and
+regression-review tools for people; they are not CI gates, and no wall-clock or
+absolute RSS assertion runs in CI. See `tests/test_scan_budget.py` for the
+deterministic plan-shape pins that run in the `load-sensitive` lane.
 
-| File | Role |
-|---|---|
-| `bench_hotspots.py` | The A/B harness itself (19 benches + stall probes + cProfile mode) |
-| `latency_ladder.py` | The ops-promised latency ladder: claim-to-start / SSE first frame / e2e completion at a concurrency ladder, notify vs poll arms, interleaved batches with correctness asserted |
-| `backlog_throughput.py` | The backlog campaign at REAL queue depth (1k/10k/100k/1M pending rows): claim latency p50/p95/p99 vs depth, poll-vs-NOTIFY wakeup latency on a real worker at depth, and the dequeue-throughput ceiling across a 1/4/16-worker ladder. SERIAL. Artifact: `results/backlog-throughput.json` (tracked) |
-| `archive_scale.py` | The archive at 10M rows, plain vs hypertable+columnstore: the admin's (finished_at DESC, id DESC) keyset walk at real depth (10k-page walk + red/green per-page-vs-depth legs), count queries, the retention drain, and the columnstore's storage win. SERIAL. Artifact: `results/archive-scale.json` (tracked) |
-| `backlog_rss_soak.py` | The memory soak, compressed time: the real worker (`worker_main_async`) drains 50k jobs while VmRSS is sampled; least-squares slope pinned in `results/backlog-rss-soak.json` (tracked) |
-| `stress_dispatch.py` | ~20s per-job CPU-path stress (no Postgres), prints jobs/sec |
-| `gil_sample.py` | In-process GIL sampler + flamegraph (py-spy fallback for macOS) |
-| `run_bench.py` | CLI runner: structured JSON, baselines, regression gate |
-| `profile_hotspot.py` | Profile one named bench under cProfile / pyinstrument / gil-sampler |
-| `run_matrix.sh` | Run the suite across Python 3.12/3.13/3.14 via uv |
-| `results/` | Run history + baselines + profile artifacts (mostly gitignored; the `timescale-*.json` A/B runs are tracked — the docs' numbers cite them) |
+## Canonical inventory
+
+Every retained runnable benchmark and its exact command:
+
+| File | Role | Run |
+|---|---|---|
+| `workflow_scale.py` | Human-run workflow scale suite: static DAG throughput/latency, streaming chain throughput/backpressure, 50k-map-child RSS soak (peak plus least-squares slope), and `read_map_aggregate`/`RunReviewer` query counts with JSON `EXPLAIN (ANALYZE, BUFFERS)` plan summaries | `uv run --no-sync python benchmarks/workflow_scale.py --smoke` |
+| `backlog_throughput.py` | Backlog campaign at real queue depth: claim latency p50/p95/p99 vs depth (1k to 1M), poll-vs-NOTIFY wakeup latency on a real worker, and dequeue throughput across a 1/4/16-worker ladder. Serial. Artifact: `results/backlog-throughput.json` | `uv run --no-sync python benchmarks/backlog_throughput.py [--dsn DSN] [--smoke] [--keep]` |
+| `backlog_rss_soak.py` | Worker-loop memory soak: a real worker drains 50k jobs while the process samples RSS; records peak RSS and least-squares slope in bytes per job. Artifact: `results/backlog-rss-soak.json` | `uv run --no-sync python benchmarks/backlog_rss_soak.py [--jobs 50000] [--dsn DSN] [--smoke] [--keep]` |
+| `archive_scale.py` | Archive at 10M rows, plain PostgreSQL vs hypertable plus columnstore: keyset pagination at depth, count queries, retention drain, and storage size. Serial. Artifact: `results/archive-scale.json` | `uv run --no-sync python benchmarks/archive_scale.py [--archive 10000000] [--pages 10000] [--keep]` |
+| `timescale_tradeoffs.py` | TimescaleDB hypertable vs plain PostgreSQL A/B: retention sweeps, admin dashboard queries at 1M rows, write-path cost, and optional multi-scale sweep. Artifact: `results/timescale-tradeoffs.json` | `uv run --no-sync python benchmarks/timescale_tradeoffs.py [--scale-sweep] [--keep-containers]` |
+| `timescale_compression.py` | Columnstore compression vs rowstore hypertable A/B for `jobs_archive`: storage ratio, cold archive reads, point lookups, expiry drain, and first-tick behavior. Artifact: `results/timescale-compression.json` | `uv run --no-sync python benchmarks/timescale_compression.py [--keep-containers]` |
+| `latency_ladder.py` | End-to-end latency ladder (claim-to-start, SSE first frame, e2e completion) at concurrency 1/4/16, notify vs poll arms, with per-job correctness assertions | `uv run --no-sync python benchmarks/latency_ladder.py [--arm notify\|poll\|both] [--no-redis] [--ladder 1 4 16] [--rounds 5] [--json]` |
+| `e2e_dispatch.py` | Real-PostgreSQL dispatch benchmark: enqueue, dispatch, terminal write, and sweep loop; EXPLAIN mode, COPY vs INSERT, and sweep round-trip cost | `uv run --no-sync python benchmarks/e2e_dispatch.py [--dsn DSN] [--mode e2e\|explain\|copy\|sweep] [--jobs 2000]` |
+| `batch_reset_hotspot.py` | Per-job failure-counter reset cost on the batch-heavy terminal path plus `pg_stat_statements` share (needs an accessible PostgreSQL) | `uv run --no-sync python benchmarks/batch_reset_hotspot.py --jobs 2000 --batch-size 200` |
+| `hotpath_load.py` | Profiling harness for a real worker under sustained load: worker, client, and orchestrate roles with cProfile, tracemalloc, `pg_stat_statements`, and idle-loop query sampling. Writes `results/hotpath-profile.json` | `uv run --no-sync python benchmarks/hotpath_load.py orchestrate --dsn "$TASKQ_PG_DSN" --schema tq_bench_hotpath --jobs 20000` |
+| `loglevel_comparison.py` | Measures the CPU delta of `TASKQ_LOG_EVENTS_LEVEL=warning` on a real worker draining continuously enqueued jobs. Writes `results/loglevel-cpu-delta.{json,md}` | `uv run --no-sync python benchmarks/loglevel_comparison.py orchestrate --dsn "$TASKQ_PG_DSN" --jobs 4000` |
+| `bench_hotspots.py` | In-process A/B harness (DI solver, JSONB, decode, cron, row decode, retry, keyed eviction) with interleaved batches and correctness assertions | `uv run --no-sync python benchmarks/bench_hotspots.py [--only di,jsonb] [--profile di] [--stall]` |
+| `run_bench.py` | CLI runner around `bench_hotspots.py`: structured results, saved baselines, JSON output, and local baseline comparison | `uv run --no-sync python benchmarks/run_bench.py [--only di] [--stall] [--json]` |
+| `bench_structlog_ctx.py` | Structlog contextvars, span-context, and per-line render cost with I/O excluded | `uv run --no-sync python benchmarks/bench_structlog_ctx.py [--json]` |
+| `stress_dispatch.py` | Per-job dispatch CPU-path stress without PostgreSQL or network; prints jobs/sec | `uv run --no-sync python benchmarks/stress_dispatch.py` |
+| `soak_cardinality.py` | Virtual-clock keyed-ref cardinality soak for the rate-limit registry (no PostgreSQL or Redis) | `uv run --no-sync python benchmarks/soak_cardinality.py [--memory] [--csv results/cardinality.csv]` |
+| `gil_sample.py` | In-process GIL sampler and flamegraph fallback for macOS; writes `results/dispatch_gil.raw` and `results/dispatch_flame.svg` | `uv run --no-sync python benchmarks/gil_sample.py` |
+| `profile_hotspot.py` | Profiles one named A/B bench under cProfile, pyinstrument, or the GIL sampler; artifacts land under `results/` | `uv run --no-sync python benchmarks/profile_hotspot.py [jsonb] [--engine cprofile\|pyinstrument\|gil-sampler]` |
+| `example_image_spec.py` | Content-hashed containerspec image for the examples Compose stack; prints the tag or builds it | `uv run --no-sync python benchmarks/example_image_spec.py [--print-tag]` |
+| `run_matrix.sh` | Runs the A/B suite across Python 3.12/3.13/3.14 using uv venvs under `.bench-matrix/` | `bash benchmarks/run_matrix.sh` |
+| `bench_support.py` | Shared benchmark support: per-run schema names, smoke-safe artifact paths, ownership-labeled dynamic-port containers, schema cleanup, environment metadata, and RSS readers | library module; no CLI |
+| `tors_harness.py` | Shared A/B statistics helpers (percentile, millisecond distribution, interleaved row dumps) | library module; no CLI |
+| `results/` | Run history, baselines, and profiling artifacts. Only the canonical cited artifacts are tracked; the rest is gitignored | directory |
+
+## Workflow scale suite
+
+`benchmarks/workflow_scale.py` runs four independent modes against real
+PostgreSQL. Each mode provisions its own unique schema and drops it on every
+exit path unless `--keep` is supplied; when no `--dsn` is supplied, the script
+starts one uniquely named, ownership-labeled PostgreSQL container on a
+dynamic host port and removes it in `finally`.
+
+```sh
+# Fast end-to-end verification of all four modes (writes results/workflow-scale.smoke.json)
+uv run --no-sync python benchmarks/workflow_scale.py --smoke
+
+# One mode against the smoke-scaled workload
+uv run --no-sync python benchmarks/workflow_scale.py --mode review --smoke
+
+# Reuse an existing PostgreSQL instance
+uv run --no-sync python benchmarks/workflow_scale.py --mode all --dsn "$TASKQ_PG_DSN"
+
+# Retain the container and schemas for debugging
+uv run --no-sync python benchmarks/workflow_scale.py --mode rss --keep
+```
+
+Modes:
+
+- `dag`: creates a batch of static multi-stage DAG runs (source, map fan-out
+  with a declared read-side aggregate, join, decision-recording summarize step,
+  and finalize), drains them with a real in-process worker, and records node
+  throughput plus end-to-end run latency percentiles.
+- `stream`: creates a paged `chain_source` over a two-step typed-outcome chain
+  under the workflow's `max_in_flight` bound, drains it with a real worker, and
+  records record/node throughput plus the durable backpressure deferral count.
+- `rss`: creates a workflow with 50,000 map-child nodes (fifty sequential map
+  stages of one thousand children; scaled down under `--smoke`), samples
+  current RSS on a child-completion cadence (Linux `/proc/self/status` VmRSS,
+  `ps` fallback on macOS), and records peak RSS and the least-squares slope in
+  bytes per completed map child.
+- `review`: drains two runs of the DAG workflow, then measures query counts for
+  `read_map_aggregate` (declared aggregate and explicit function) and the
+  `RunReviewer` read surfaces (`get_run`, `list_steps`, `get_trace`,
+  `list_decisions`, `get_step_io_view`, `list_runs`, `list_forks`,
+  `diff_runs`). Every captured data statement also gets an
+  `EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON)` summary with planning and execution
+  time, buffer totals, scan relations, indexes, and per-node actual rows. The
+  `query_count` includes transaction boundaries and each call's bounded-read
+  session setup statement, and `explained_statements` counts the data queries
+  that also receive plan summaries.
+
+Use `--mode {all,dag,stream,rss,review}` to select modes and `--out PATH` to
+override the artifact path. By default, full runs write
+`results/workflow-scale.json` and smoke runs write
+`results/workflow-scale.smoke.json`, keeping canonical artifacts untouched. No
+new dependency is required, and the suite is never wired into CI.
+
+## Tracked canonical artifacts
 
 The scale campaign's artifacts are tracked and are what the pins in
 `tests/test_scan_budget.py` and the migration rationales cite:
 `results/backlog-throughput.json`, `results/archive-scale.json`,
-`results/backlog-rss-soak.json` (plus the earlier
-`results/timescale-tradeoffs*.json`).
+`results/archive-scale-before.json`, `results/backlog-rss-soak.json`,
+`results/timescale-tradeoffs.json`, `results/timescale-tradeoffs-sweep.json`,
+and `results/timescale-compression.json`. The local baseline comparison reads
+`results/baseline.json`, and the cited profiling records
+(`hotpath-profile.json`, `hotpath-profile.md`, `hotpath-fix-sweep-render.json`,
+`loglevel-cpu-delta.md`, `batch-hotspot.md`, and the batch hotspot JSON runs)
+are tracked as evidence. Everything else under `results/` is gitignored local
+history.
 
 ## Scan-regression pins
 
-`tests/test_scan_budget.py` pins the plan shapes at depth (marked
-`load_sensitive`: the serial lane, never under `-n`): the dispatch CTE
-and the claimable probe at a 100k due backlog (row-touches bound), and
-the admin archive tab's keyset pages at a 100k archive (index seeks on
-`jobs_archive_page_idx`, the row-wise Index Cond the UNION page shape
-provides, and row-exactness of the walked pages against a reference
-ORDER BY). A future regression to a scan — or to the OR-wrapped cursor
-predicate that defeats the seek — goes red in CI.
+`tests/test_scan_budget.py` pins plan shapes at depth (marked
+`load_sensitive`: the serial lane, never under `-n`). It covers the dispatch
+CTE and claimable probe at a 100k due backlog, the admin archive keyset pages
+at a 100k archive, and the workflow hot reads. A regression to a scan, or to
+the OR-wrapped cursor predicate that defeats the seek, goes red in CI.
 
 ## Quick spot-check
 
 ```sh
-make bench                          # full suite, human table
-python benchmarks/run_bench.py --only di,jsonb   # subset
-make bench-stall                    # + event-loop stall probes
+make bench                          # full A/B suite, human table
+uv run --no-sync python benchmarks/run_bench.py --only di,jsonb   # subset
+make bench-stall                    # plus event-loop stall probes
 ```
 
-Every run writes `results/run-<iso-ts>-<shortsha>.json` (gitignored history).
+Every A/B run writes `results/run-<iso-ts>-<shortsha>.json` (gitignored).
 
 ## Save a baseline
 
 ```sh
-make bench-save    # or: python benchmarks/run_bench.py --save-baseline
+make bench-save    # or: uv run --no-sync python benchmarks/run_bench.py --save-baseline
 ```
 
 Writes `results/baseline.json` (canonical, tracked) and
 `results/baseline-<pyver>-<shortsha>.json` (untracked copy). Re-save after
-landing an intentional perf change; commit the refreshed `baseline.json` in
-the same PR.
+landing an intentional perf change and commit the refreshed `baseline.json` in
+the same change.
 
-## CI regression gate
+## Local regression comparison
 
 ```sh
 make bench-check    # exit 0 clean, 1 regression, 2 missing baseline
 ```
 
-Compares the current run vs `results/baseline.json` per bench name and prints
-`bench / baseline / current / delta / verdict`. The rule, by design:
+Compares the current run against `results/baseline.json` per bench name and
+prints `bench / baseline / current / delta / verdict`. This is a local
+comparison for the engineer running it, not a CI gate. The rule:
 
-- Both sides are **medians of interleaved batches** (the harness's
-  interleaving cancels thermal/frequency drift within a run), so the gate
-  compares the **ratio of medians**.
-- A bench is a **REGRESSION** only when it is slower by **both**
-  `> --threshold` (default 1.20×, i.e. 20%) *and* **more than
-  `--min-abs-delta`** (default 100 ns/op). Requiring both conditions keeps
-  sub-microsecond benches from flip-flopping the gate on timer jitter.
-- `IMPROVED` is symmetric (faster by both conditions); `NEW`/`MISSING` benches
-  are reported but do not fail the gate.
-- A correctness mismatch (`correct=False` in either run) is `MISMATCH` and
-  **fails the gate** — a variant that stopped being output-identical is worse
-  than a slow one.
-
-CI snippet (after committing `baseline.json`):
-
-```yaml
-- run: uv run --no-sync python benchmarks/run_bench.py --check
-  # exit 1 fails the job; exit 2 means baseline.json is missing — commit it
-```
+- Both sides are medians of interleaved batches, so the comparison uses the
+  ratio of medians.
+- A bench is a REGRESSION only when it is slower by both `> --threshold`
+  (default 1.20x) and more than `--min-abs-delta` (default 100 ns/op).
+  Requiring both conditions keeps sub-microsecond benches from flip-flopping
+  on timer jitter.
+- IMPROVED is symmetric; NEW and MISSING benches are reported but do not fail
+  the comparison.
+- A correctness mismatch (`correct=False` in either run) is MISMATCH and fails
+  the comparison, because a variant that stopped being output-identical is
+  worse than a slow one.
 
 ## Cross-version matrix
 
@@ -95,50 +164,50 @@ BENCH_MATRIX_VERSIONS="3.12 3.14" bash benchmarks/run_matrix.sh   # subset
 
 Creates one uv venv per version under `.bench-matrix/` (gitignored), installs
 taskq editable, runs `run_bench.py --json` in each, collects the JSONs into
-`results/matrix-<ts>/`, and prints a bench × version summary of A-side medians.
-Fail-soft: an unavailable interpreter skips that version.
+`results/matrix-<ts>/`, and prints a bench by version summary of A-side
+medians. Fail-soft: an unavailable interpreter skips that version.
 
 ## Profiling spot-checks
 
 ```sh
 make bench-profile                            # cProfile the DI bench (default hotspot)
-python benchmarks/profile_hotspot.py jsonb    # named bench: jsonb|decode|cron|rows|retry|di
-python benchmarks/profile_hotspot.py cron --engine pyinstrument
-python benchmarks/profile_hotspot.py --engine gil-sampler
+uv run --no-sync python benchmarks/profile_hotspot.py jsonb    # named bench: jsonb|decode|cron|rows|retry|di
+uv run --no-sync python benchmarks/profile_hotspot.py cron --engine pyinstrument
+uv run --no-sync python benchmarks/profile_hotspot.py --engine gil-sampler
 ```
 
 `cprofile` is stdlib; `pyinstrument` falls back to `cprofile` with a warning
-if not installed; `gil-sampler` runs the ~20s dispatch stress under
-`gil_sample.py` and prints top GIL-holding leaf frames. Artifacts
+if not installed; `gil-sampler` runs the dispatch stress under
+`gil_sample.py` and prints top GIL-holding leaf frames. Profiling artifacts
 (`profile-*.txt`, `gil_dispatch-*.raw/.svg`) land in `results/`.
 
-**py-spy on macOS needs root** (`task_for_pid`), which is usually unavailable —
-that is why `gil_sample.py` exists: it samples `sys._current_frames()` from a
-sampler thread around the same stress workload, producing the same
-GIL-holding population py-spy `--gil` would report. On Linux, `py-spy` works
-without root: `uv run py-spy record -o results/flip.svg --gil -- python
+**py-spy on macOS needs root** (`task_for_pid`), which is usually unavailable,
+which is why `gil_sample.py` exists: it samples `sys._current_frames()` from a
+sampler thread around the same stress workload, producing the same GIL-holding
+population py-spy `--gil` would report. On Linux, `py-spy` works without root:
+`uv run py-spy record -o benchmarks/results/flip.svg --gil -- python
 benchmarks/stress_dispatch.py`.
 
 ## Adding a new A/B bench
 
 Write it in `bench_hotspots.py` following the house rules, then register it in
-**both** `bench_hotspots.main()`'s dispatch and `run_bench.py`'s
-`BENCH_GROUPS` so the runner and gate see it:
+both `bench_hotspots.main()`'s dispatch and `run_bench.py`'s `BENCH_GROUPS` so
+the runner and local comparison see it:
 
 1. **Interleaved batches, always.** Measure A and B in alternating batches
-   (`ab_bench()` does this) so thermal/frequency drift cancels; never run all
-   of A then all of B.
+   (`ab_bench()` does this) so thermal and frequency drift cancel; never run
+   all of A then all of B.
 2. **Correctness assertion required.** A bench that cannot prove B is
    output-identical to A must not report timings (`correct=False` fails the
-   regression gate). Write the assertion before trusting any number.
+   local comparison). Write the assertion before trusting any number.
 3. **Honest variants.** B must implement the real proposal, not a stub that
    skips work A must do. Say in `note=` what B actually changes; the note
-   travels into the JSON and the gate table.
-4. **Batch sizing.** Pick `batch` so one batch is ~0.1–10 ms of work:
-   too small and timer resolution dominates; too large and the interleaving
-   stops canceling drift. Use `batch=1` (plus `batches`) for naturally
-   batched work like 1000-row decodes; 200–500 for ns/µs-scale primitives.
-   Keep `batches` at 5–7 — the median needs odd counts.
+   travels into the JSON and the comparison table.
+4. **Batch sizing.** Pick `batch` so one batch is about 0.1 to 10 ms of work:
+   too small and timer resolution dominates; too large and interleaving stops
+   canceling drift. Use `batch=1` (plus `batches`) for naturally batched work
+   like 1000-row decodes; 200 to 500 for ns to microsecond-scale primitives.
+   Keep `batches` at 5 to 7 because the median needs odd counts.
 
 ## Results file schema
 
@@ -148,7 +217,7 @@ Written by `run_bench.py` to `results/run-*.json` and `results/baseline*.json`:
 {
   "schema": 1,
   "timestamp": "2026-09-12T10:15:30.123456+00:00",  // UTC, ISO-8601
-  "git_sha": "e89ba7a…",                             // "" when not a git repo
+  "git_sha": "e89ba7a...",                           // "" when not a git repo
   "git_dirty": false,                                // true if uncommitted changes
   "python_version": "3.13.7",
   "platform": "macOS-15.6.1-arm64-arm-64bit",
@@ -170,5 +239,5 @@ Written by `run_bench.py` to `results/run-*.json` and `results/baseline*.json`:
 }
 ```
 
-The regression gate compares `results[].a_ns` per `name` (see the rule above);
-`stall_probes` are recorded for trend-spotting, not gated.
+The local comparison compares `results[].a_ns` per `name`; `stall_probes` are
+recorded for trend-spotting, not compared.

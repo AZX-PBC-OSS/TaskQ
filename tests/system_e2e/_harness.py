@@ -15,6 +15,7 @@ that make the sweeps invisible.
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 import os
 import socket
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import threading
 import time
+from collections.abc import Awaitable, Callable, Sequence
 from typing import IO, TYPE_CHECKING, NamedTuple
 from urllib.parse import urlparse, urlunparse
 
@@ -310,8 +312,6 @@ async def spawn_joined_worker(
     heartbeat advances, else reap and respawn, and fail only when no
     spawn joins.
     """
-    import asyncio
-
     last_error = ""
     for _attempt in range(3):
         worker = spawn_worker(
@@ -366,7 +366,7 @@ async def spawn_joined_worker_from_pool(
     entry: str = _WORKER_ENTRY,
     log_sink: str | None = None,
 ) -> WorkerProc:
-    """Acquire a dedicated pooled connection, join one worker, and reap on release failure.
+    """Acquire a pooled connection, join one worker, and clean up on release failure.
 
     Each join reads the workers table on its own pooled connection so it never
     shares a connection with concurrent scenario queries or open control
@@ -387,6 +387,45 @@ async def spawn_joined_worker_from_pool(
                 log_sink=log_sink,
             )
             return worker
+    except BaseException:
+        if worker is not None:
+            reap(worker)
+        raise
+
+
+async def spawn_joined_worker_with_id(
+    conn: asyncpg.Connection,
+    dsn: str,
+    schema: str,
+    tag: str,
+    extra_env: dict[str, str] | None = None,
+    entry: str = _WORKER_ENTRY,
+    log_sink: str | os.PathLike[str] | None = None,
+) -> tuple[WorkerProc, str]:
+    """Spawn one joined worker and return it with its ``workers.id`` row value.
+
+    Retains ownership of the subprocess until the ``workers`` row lookup
+    succeeds so any lookup error or cancellation reaps the process and removes
+    its health socket before returning.
+    """
+    worker: WorkerProc | None = None
+    try:
+        worker = await spawn_joined_worker(
+            conn,
+            dsn,
+            schema,
+            tag,
+            extra_env=extra_env,
+            entry=entry,
+            log_sink=os.fspath(log_sink) if log_sink is not None else None,
+        )
+        worker_id = await conn.fetchval(
+            f'SELECT id::text FROM "{schema}".workers WHERE pid = $1',  # noqa: S608  # Why: every query's schema identifier comes from the settings boundary the caller validated, and every value is $-bound.
+            worker.proc.pid,
+        )
+        if worker_id is None:
+            raise AssertionError(f"worker {tag} (pid {worker.proc.pid}) has no workers row")
+        return worker, str(worker_id)
     except BaseException:
         if worker is not None:
             reap(worker)
@@ -415,21 +454,16 @@ def _log_tail(log_path: str, limit: int) -> str:
         return f"<the log at {log_path!r} could not be read>"
 
 
-def _exited_before_readiness(worker: WorkerProc) -> RuntimeError:
-    """The gate's crash record: the exit code, the log that owns the
-    worker's stderr, and that log's (bounded) tail.
+def _worker_exit_detail(worker: WorkerProc) -> str:
+    """Reap an exited worker handle and format its log path and bounded tail.
 
-    Exactly one reader. When the spawn teed the stderr pipe, the record
-    is read from the tee's log after its EOF - ``communicate()`` here
-    would be a second reader on the same pipe, stealing bytes from the
-    tee (a corrupted durable log) while usually receiving nothing itself
-    (an empty crash record). When both streams ride a sink file, no pipe
-    exists to read and ``communicate()`` would return no stream at all.
-    Only a handle with neither record - a raw ``Popen`` caller - reads
-    its own pipes, once, here.
+    Uses the single reader that owns the worker's stderr: the tee log after
+    joining its drain thread, the caller's log_sink file, or a single
+    ``communicate()`` on raw pipes when neither log file exists.
     """
     proc = worker.proc
-    proc.wait(timeout=5)  # poll() already saw the exit; this only reaps the handle
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        proc.wait(timeout=5)  # poll() already saw the exit; this only reaps the handle
     if worker.log_drain is not None:
         # The tee owns the pipe; its EOF is the log file's finality.
         _join_log_drain(worker, fail_loud=False)
@@ -438,17 +472,62 @@ def _exited_before_readiness(worker: WorkerProc) -> RuntimeError:
         # Both streams ride the caller's sink file; the record is there.
         log_path = worker.log_path
     else:
-        # No tee, no sink: the caller's raw pipes are ours to read - once.
+        # No tee, no sink: the caller's raw pipes are ours to read once.
         if proc.stderr is None:
             detail = "<the handle has no captured stderr stream>"
         else:
             _stdout, stderr = proc.communicate(timeout=5)
-            detail = stderr.decode()
-        return RuntimeError(f"worker exited rc={proc.returncode} before readiness: {detail!r}")
-    return RuntimeError(
-        f"worker exited rc={proc.returncode} before readiness; its log is "
-        f"{log_path!r} (tail): {_log_tail(log_path, _CRASH_RECORD_TAIL_CHARS)!r}"
-    )
+            detail = stderr.decode(errors="replace")
+        return f": {detail!r}"
+    return f"; its log is {log_path!r} (tail): {_log_tail(log_path, _CRASH_RECORD_TAIL_CHARS)!r}"
+
+
+def _exited_before_readiness(worker: WorkerProc) -> RuntimeError:
+    """The gate's crash record: the exit code, the log that owns the
+    worker's stderr, and that log's (bounded) tail."""
+    detail = _worker_exit_detail(worker)
+    return RuntimeError(f"worker exited rc={worker.proc.returncode} before readiness{detail}")
+
+
+async def _assert_workers_alive(watched: tuple[WorkerProc, ...], description: str) -> None:
+    """Fail fast with exit code and bounded log tail if any watched worker died."""
+    for worker in watched:
+        if worker.poll() is not None:
+            detail = await asyncio.to_thread(_worker_exit_detail, worker)
+            raise AssertionError(
+                f"worker pid {worker.proc.pid} exited rc={worker.returncode} "
+                f"while waiting for: {description}{detail}"
+            )
+
+
+async def wait_until[T](
+    description: str,
+    condition: Callable[[], Awaitable[T | None] | T | None],
+    *,
+    cap_secs: float = 90.0,
+    interval_secs: float = 0.05,
+    workers: Sequence[WorkerProc] | None = None,
+) -> T:
+    """Poll *condition* until it returns a truthy value or *cap_secs* expires.
+
+    When *workers* is supplied, checks each watched worker before every poll
+    and fails fast with the worker's exit code and bounded log tail if any
+    watched worker exits unexpectedly. Scenarios that intentionally SIGKILL a
+    worker to test reclaim should pass only the surviving workers.
+    """
+    deadline = time.monotonic() + cap_secs
+    last: object = None
+    watched = tuple(workers) if workers is not None else ()
+    while time.monotonic() < deadline:
+        await _assert_workers_alive(watched, description)
+        raw = condition()
+        result: T | None = await raw if isinstance(raw, Awaitable) else raw
+        if result is not None and result:
+            return result
+        last = result
+        await asyncio.sleep(interval_secs)
+    await _assert_workers_alive(watched, description)
+    raise AssertionError(f"{description} within {cap_secs}s (last={last!r})")
 
 
 def wait_for_socket(socket_path: str, worker: WorkerProc) -> None:
@@ -499,10 +578,26 @@ def reap(worker: WorkerProc) -> None:
     """Teardown: make sure nothing survives the test, however the body
     ended. The log reader is joined too; a reader stuck past its bound
     is named in the output (never silently suppressed), but the reap
-    still completes."""
+    still completes. The health socket is removed after the process is
+    gone, including when a spawn wrapper fails after joining."""
     proc = worker.proc
     if proc.poll() is None:
         proc.kill()
     with contextlib.suppress(subprocess.TimeoutExpired):  # reap of last resort
         proc.wait(timeout=10)
     _join_log_drain(worker, fail_loud=False)
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(worker.sock_path)
+
+
+def reap_workers(workers: Sequence[WorkerProc]) -> None:
+    """Reap every spawned worker and remove its unique health socket file."""
+    first_error: BaseException | None = None
+    for worker in workers:
+        try:
+            reap(worker)
+        except BaseException as exc:
+            if first_error is None:
+                first_error = exc
+    if first_error is not None:
+        raise first_error

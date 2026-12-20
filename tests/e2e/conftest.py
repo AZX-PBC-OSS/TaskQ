@@ -351,7 +351,7 @@ def e2e_worker_image() -> Iterator[BuiltImage]:
             # Python; upstream republishes (digest drift) are accepted.
             ImageSpec.from_registry("python:3.12-slim", pin_digest=False)
             .copy(str(wheel), f"/app/dist/{wheel.name}")
-            .pip_install(f"/app/dist/{wheel.name}[redis]")
+            .pip_install(f"/app/dist/{wheel.name}[redis,flows]")
             .copy(str(_REPO_ROOT / "tests" / "e2e"), "/app/e2e")
             .env({"PYTHONPATH": "/app"})
             .workdir("/app")
@@ -805,7 +805,7 @@ async def clean_e2e_state(request: pytest.FixtureRequest) -> AsyncIterator[None]
         description=f"idle gate: zero running jobs in {schema}.jobs",
     )
 
-    # F1: the idle gate cannot distinguish "drained" from "dead worker" -
+    # The idle gate cannot distinguish "drained" from "dead worker" -
     # verify the container is still alive before the DELETEs. The lazy
     # getfixturevalue runs only when the test requested e2e_worker itself:
     # booting the module worker lazily from inside this running async

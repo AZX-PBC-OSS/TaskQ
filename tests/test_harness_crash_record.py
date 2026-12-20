@@ -24,9 +24,11 @@ banner on stderr, then a nonzero exit — no DSN, no broker, no fixtures.
 """
 
 import asyncio
+import contextlib
 import os
 import subprocess
 import sys
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, cast
 
@@ -60,6 +62,21 @@ def _assert_full_record(message: str) -> None:
     assert f"rc={CRASH_RC}" in message, message
     for line in BANNER_LINES:
         assert line in message, message
+
+
+def _spawn_health_socket_worker(sock_path: str) -> WorkerProc:
+    bind_script = (
+        "import socket, sys, time; "
+        "sock = socket.socket(socket.AF_UNIX); "
+        "sock.bind(sys.argv[1]); sock.listen(1); "
+        "time.sleep(60)"
+    )
+    proc = subprocess.Popen(  # noqa: S603  # Why: fixed argv, no shell, this interpreter, test-owned script.
+        [sys.executable, "-c", bind_script, sock_path],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return WorkerProc(proc=proc, sock_path=sock_path)
 
 
 def test_tee_owned_stderr_reports_the_teed_log_and_leaves_it_complete() -> None:
@@ -117,31 +134,26 @@ def test_raw_pipe_handle_reads_its_pipes_once() -> None:
     [asyncio.CancelledError, RuntimeError],
     ids=["cancelled", "crashed"],
 )
-async def test_a_failed_join_reaps_the_replica_it_started(
+async def test_a_failed_join_reaps_the_replica_and_removes_its_health_socket(
     failure: type[BaseException], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A join that fails or is cancelled after the process started reaps it.
+    """A failed or cancelled join releases both resources it acquired.
 
     The replica has no other owner: the caller abandoned the join (its own
     task was cancelled) or its ledger read raised before the handle came
-    back. Without the reap the process outlives the test that spawned it,
-    and the rest of the suite inherits a live worker beating on a schema it
-    no longer owns. The child is a real OS process; only its entry is a
-    sleeper, because readiness is the gate under test here.
+    back. The real child binds its health socket before the induced failure,
+    so neither the process nor the socket can survive the failed join.
     """
-    proc = subprocess.Popen(  # noqa: ASYNC220  # Why: a real replica process must exist before the join gate is entered; the spawn is the test's own setup, not work the loop waits on.
-        [sys.executable, "-c", "import time; time.sleep(60)"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    worker = WorkerProc(proc=proc, sock_path=unique_health_sock_path("join-reap"))
-    monkeypatch.setattr(_harness, "spawn_worker", lambda *args, **kwargs: worker)
-
-    def _fail_readiness(*_args: object, **_kwargs: object) -> None:
-        raise failure
-
-    monkeypatch.setattr(_harness, "wait_worker_ready", _fail_readiness)
+    worker = _spawn_health_socket_worker(unique_health_sock_path("join-reap"))
+    proc = worker.proc
     try:
+        await asyncio.to_thread(wait_worker_ready, worker)
+        monkeypatch.setattr(_harness, "spawn_worker", lambda *_args, **_kwargs: worker)
+
+        def _fail_readiness(*_args: object, **_kwargs: object) -> None:
+            raise failure
+
+        monkeypatch.setattr(_harness, "wait_worker_ready", _fail_readiness)
         with pytest.raises(failure):
             await _harness.spawn_joined_worker(
                 # Why: readiness fails before the join reads the ledger.
@@ -151,10 +163,119 @@ async def test_a_failed_join_reaps_the_replica_it_started(
                 tag="join-reap",
             )
         assert proc.poll() is not None, "a failed join left its replica running"
+        assert not await asyncio.to_thread(os.path.exists, worker.sock_path), (
+            "a failed join left its health socket behind"
+        )
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(worker.sock_path)
+
+
+async def test_a_post_join_lookup_failure_reaps_the_worker_and_health_socket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A scenario wrapper retains ownership until its workers-row lookup succeeds."""
+    import taskq.scheduler as scheduler
+
+    # Importing the scenario declares its cron schedule. Isolate that process-global
+    # registry just as the workflow fleet case isolates its workflow registry.
+    monkeypatch.setattr(
+        scheduler,
+        "_CRON_REGISTRY",
+        scheduler.get_registered_crons(),
+    )
+    from tests.system_e2e import _partition_ops_support as owner
+
+    worker = _spawn_health_socket_worker(unique_health_sock_path("join-lookup"))
+    proc = worker.proc
+
+    async def _joined(*_args: object, **_kwargs: object) -> WorkerProc:
+        return worker
+
+    class _MissingWorkerRow:
+        async def fetchval(self, *_args: object) -> None:
+            return None
+
+    monkeypatch.setattr(_harness, "spawn_joined_worker", _joined)
+    try:
+        await asyncio.to_thread(wait_worker_ready, worker)
+        with pytest.raises(AssertionError, match="has no workers row"):
+            await owner.spawn_ready_worker(
+                cast("asyncpg.Connection", _MissingWorkerRow()),
+                _BAD_DSN,
+                _PROBE_SCHEMA,
+                "join-lookup",
+                {},
+            )
+        assert proc.poll() is not None, "a failed workers-row lookup left its worker running"
+        assert not await asyncio.to_thread(os.path.exists, worker.sock_path), (
+            "a failed workers-row lookup left its health socket behind"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(worker.sock_path)
+
+
+async def test_a_retried_join_removes_the_failed_attempts_health_socket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed join attempt leaves no health socket behind when a retry succeeds."""
+    socket_paths = [
+        unique_health_sock_path("join-retry-first"),
+        unique_health_sock_path("join-retry-second"),
+    ]
+    procs: list[subprocess.Popen[bytes]] = []
+
+    def _spawn(*_args: object, **_kwargs: object) -> WorkerProc:
+        worker = _spawn_health_socket_worker(socket_paths[len(procs)])
+        procs.append(worker.proc)
+        return worker
+
+    base = datetime(2020, 1, 1, tzinfo=UTC)
+    seen_counts: dict[int, int] = {}
+
+    class _HeartbeatConn:
+        async def fetchval(self, _sql: str, pid: int) -> object:
+            count = seen_counts.get(pid, 0)
+            seen_counts[pid] = count + 1
+            if pid == procs[0].pid:
+                return base
+            return base + timedelta(seconds=count)
+
+    real_sleep = asyncio.sleep
+
+    async def _no_sleep(_delay: float) -> None:
+        await real_sleep(0)
+
+    monkeypatch.setattr(_harness, "spawn_worker", _spawn)
+    monkeypatch.setattr(asyncio, "sleep", _no_sleep)
+    try:
+        worker = await _harness.spawn_joined_worker(
+            cast("asyncpg.Connection", _HeartbeatConn()),
+            _BAD_DSN,
+            _PROBE_SCHEMA,
+            tag="join-retry",
+        )
+        assert worker.proc.pid == procs[1].pid
+        assert procs[0].poll() is not None, "the failed join left its replica running"
+        assert not os.path.exists(socket_paths[0]), (  # noqa: ASYNC240  # Why: one metadata check in a test assertion after the join completed.
+            "the failed join attempt left its health socket behind"
+        )
+        assert os.path.exists(socket_paths[1])  # noqa: ASYNC240  # Why: one metadata check in a test assertion after the join completed.
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        for sock_path in socket_paths:
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(sock_path)
 
 
 @pytest.mark.parametrize("fleet_kind", ["workflow", "rolling"])
@@ -177,12 +298,8 @@ async def test_a_failed_fleet_spawn_reaps_the_replicas_already_started(
 
         spawn_fleet = owner._spawn_joined_fleet
 
-    proc = subprocess.Popen(  # noqa: ASYNC220  # Why: the real child proves ownership of an already-started replica; no loop wait depends on spawning it.
-        [sys.executable, "-c", "import time; time.sleep(60)"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    worker = WorkerProc(proc=proc, sock_path=unique_health_sock_path("fleet-reap"))
+    worker = _spawn_health_socket_worker(unique_health_sock_path("fleet-reap"))
+    proc = worker.proc
     attempts = 0
 
     async def _join(*_args: object, **_kwargs: object) -> WorkerProc:
@@ -194,6 +311,7 @@ async def test_a_failed_fleet_spawn_reaps_the_replicas_already_started(
 
     monkeypatch.setattr(owner, "spawn_joined_worker", _join)
     try:
+        await asyncio.to_thread(wait_worker_ready, worker)
         with pytest.raises(RuntimeError, match="second replica"):
             await spawn_fleet(
                 cast("asyncpg.Connection", None),
@@ -202,28 +320,29 @@ async def test_a_failed_fleet_spawn_reaps_the_replicas_already_started(
                 ["first", "second"],
             )
         assert proc.poll() is not None, "a partial fleet left its first replica running"
+        assert not os.path.exists(worker.sock_path), (  # noqa: ASYNC240  # Why: one metadata check after the failed fleet spawn completed.
+            "a partial fleet left its first replica's health socket behind"
+        )
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(worker.sock_path)
 
 
-async def test_cancelling_a_spawn_during_connection_release_reaps_the_worker(
+async def test_cancelling_a_spawn_during_connection_release_releases_worker_resources(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Cancellation while returning the pooled connection still reaps the worker.
+    """Cancellation during connection release reaps the worker and removes its socket.
 
     Returning the pooled connection is an await after ``spawn_joined_worker``
     returns. If the caller is cancelled there, the caller never receives the
     handle, so ``spawn_joined_worker_from_pool`` must retain ownership through
-    that release and reap the subprocess.
+    that release and clean up both resources acquired by the spawn.
     """
-    proc = subprocess.Popen(  # noqa: ASYNC220  # Why: the real child proves subprocess ownership; no loop wait depends on spawning it.
-        [sys.executable, "-c", "import time; time.sleep(60)"],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
-    )
-    worker = WorkerProc(proc=proc, sock_path=unique_health_sock_path("pool-spawn-release"))
+    worker = _spawn_health_socket_worker(unique_health_sock_path("pool-spawn-release"))
+    proc = worker.proc
     release_started = asyncio.Event()
     finish_release = asyncio.Event()
 
@@ -243,15 +362,17 @@ async def test_cancelling_a_spawn_during_connection_release_reaps_the_worker(
         return worker
 
     monkeypatch.setattr(_harness, "spawn_joined_worker", _joined)
-    spawn_task = asyncio.create_task(
-        _harness.spawn_joined_worker_from_pool(
-            cast("asyncpg.Pool", _Pool()),
-            _BAD_DSN,
-            _PROBE_SCHEMA,
-            tag="pool-spawn-release",
-        )
-    )
+    spawn_task: asyncio.Task[WorkerProc] | None = None
     try:
+        await asyncio.to_thread(wait_worker_ready, worker)
+        spawn_task = asyncio.create_task(
+            _harness.spawn_joined_worker_from_pool(
+                cast("asyncpg.Pool", _Pool()),
+                _BAD_DSN,
+                _PROBE_SCHEMA,
+                tag="pool-spawn-release",
+            )
+        )
         async with asyncio.timeout(5.0):
             await release_started.wait()
         spawn_task.cancel()
@@ -261,11 +382,61 @@ async def test_cancelling_a_spawn_during_connection_release_reaps_the_worker(
         assert proc.poll() is not None, (
             "cancellation during pooled connection release left the worker running"
         )
+        assert not await asyncio.to_thread(os.path.exists, worker.sock_path), (
+            "cancellation during pooled connection release left the health socket behind"
+        )
     finally:
         finish_release.set()
-        if not spawn_task.done():
-            spawn_task.cancel()
-        await reap_cancelled_child(spawn_task)
+        if spawn_task is not None:
+            if not spawn_task.done():
+                spawn_task.cancel()
+            await reap_cancelled_child(spawn_task)
         if proc.poll() is None:
             proc.kill()
             proc.wait()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(worker.sock_path)
+
+
+@pytest.mark.parametrize("use_sink", [False, True], ids=["tee_log", "sink_log"])
+async def test_wait_until_fails_fast_with_worker_exit_code_and_log_tail(
+    use_sink: bool, tmp_path: Path
+) -> None:
+    """A dead watched worker aborts wait_until immediately with its exit code and log tail."""
+    sink = tmp_path / "wait-until-crash.log" if use_sink else None
+    worker = spawn_worker(
+        _BAD_DSN,
+        _PROBE_SCHEMA,
+        tag="wait-until-crash",
+        entry=_ENTRY,
+        log_sink=str(sink) if sink is not None else None,
+    )
+    expected_log_path = sink if sink is not None else Path(worker.sock_path + ".worker.log")
+    polls = 0
+
+    def _never_ready() -> bool:
+        nonlocal polls
+        polls += 1
+        return False
+
+    try:
+        rc = await asyncio.to_thread(worker.proc.wait, 10.0)
+        assert rc == CRASH_RC
+        with pytest.raises(AssertionError) as raised:
+            await _harness.wait_until(
+                "the watched job reached terminal status",
+                _never_ready,
+                cap_secs=60.0,
+                interval_secs=30.0,
+                workers=[worker],
+            )
+    finally:
+        reap(worker)
+
+    message = str(raised.value)
+    assert polls == 0, "wait_until should fail fast before polling when a watched worker has exited"
+    assert "the watched job reached terminal status" in message, message
+    assert str(worker.proc.pid) in message, message
+    assert str(expected_log_path) in message, message
+    _assert_full_record(message)
+    assert expected_log_path.read_text() == BANNER

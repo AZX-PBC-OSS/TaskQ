@@ -1,5 +1,5 @@
 {
-  "bench": "ab_sweep_sql_render",
+  "bench": "sweep_sql_render",
   "calls_per_sample": 2000,
   "interleaved_batches": 5,
   "a_direct_format_ns": 1142.5,

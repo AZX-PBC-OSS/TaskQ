@@ -37,7 +37,7 @@ from taskq.web.admin import create_router, setup_admin_state  # noqa: E402
 
 from . import StubConnection  # noqa: E402
 
-pytestmark = [pytest.mark.fastapi]
+pytestmark = [pytest.mark.fastapi, pytest.mark.redis]
 
 
 class _OutageRedis:

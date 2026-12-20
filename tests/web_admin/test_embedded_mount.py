@@ -3436,6 +3436,7 @@ def test_standalone_progress_router_excluded_from_openapi_by_default(
     assert "/jobs/api/job/{job_id}/state" in opt_in_paths
 
 
+@pytest.mark.oidc
 def test_oidc_sso_routes_excluded_from_openapi_by_default_and_opt_in() -> None:
     """The OIDC bundle's routes stay out of the host's OpenAPI schema by
     default (the same opt-out the admin router ships) and opt in through
@@ -3465,6 +3466,7 @@ def test_oidc_sso_routes_excluded_from_openapi_by_default_and_opt_in() -> None:
     assert _paths(include_in_schema=True) == {"/admin/login", "/admin/callback", "/admin/logout"}
 
 
+@pytest.mark.saml
 def test_saml_sso_routes_excluded_from_openapi_by_default_and_opt_in() -> None:
     """The SAML bundle's routes stay out of the host's OpenAPI schema by
     default and opt in through include_in_schema=True on create_saml_auth

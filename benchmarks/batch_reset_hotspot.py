@@ -1,27 +1,27 @@
 # ruff: noqa: S608  # Why: schema is a fixed benchmark identifier, not user input; every value is $-bound.
-"""The batch-heavy hot path's dominant cost: the per-job failure-counter reset.
+"""Measure the per-job failure-counter reset on the batch-heavy hot path.
 
-Reproduces the latency red-team's batch-shape finding
-(``attack-hotpath-findings.md``): on the batch shape, the reset inside
-``apply_batch_terminal_outcome`` costs 8.2 ms/job - 24x the terminal
-UPDATE's 0.34 ms - with ``Lock:transactionid``/``Lock:tuple`` waits and
-ungranted ``pg_locks`` counts up to 5.
+On a batch workload, the reset inside ``apply_batch_terminal_outcome`` is
+contended across concurrent terminal writes: each successful job resets
+``consecutive_failures`` on the batch row, taking a row lock and running
+the statement's open-member LATERAL count even when the counter is already
+zero. This harness records the per-job terminal-path cost, the reset
+statement's pg_stat_statements share (calls, mean_exec_time,
+total_exec_time), and ungranted-lock samples.
 
-Shape: B batches x M members, each member driven through the REAL terminal
-path (terminal job UPDATE + ``apply_batch_terminal_outcome`` in its own
-transaction) by C concurrent workers - the fleet's "many batches in flight,
-every successful job pays reset+complete" shape. Measures:
+Shape: B batches x M members, each member driven through the real terminal
+path (terminal job UPDATE plus ``apply_batch_terminal_outcome`` in its own
+transaction) by C concurrent workers, mirroring many batches in flight
+where every successful job pays reset and complete. Measures:
 
 * per-job terminal-path wall (mean over the drain);
 * the reset statement's pg_stat_statements share (calls, mean_exec_time,
-  total_exec_time) - the finding's 8.2 ms/job number is its mean_exec_time;
+  total_exec_time);
 * ungranted-lock samples (the ``Lock:`` wait evidence).
 
 Every successful job's reset runs against a batch whose
-``consecutive_failures`` is 0 - the overwhelmingly common case the finding
-names: the noop actors never fail, so the reset re-writes an already-zero
-counter, taking the batches row lock (and paying the open-member count the
-statement's LATERAL carries) once per job.
+``consecutive_failures`` is 0 in the common case: the noop actors never
+fail, so the reset rewrites an already-zero counter once per job.
 
 Usage:
     python benchmarks/batch_reset_hotspot.py --jobs 2000 --batch-size 200
@@ -44,14 +44,13 @@ from taskq._ids import new_base62, new_job_id, new_uuid
 from taskq.backend._protocol import JobId, JobRow
 from taskq.batch import apply_batch_terminal_outcome
 
-# Why: the fleet harnesses reuse the test bootstrap's backend construction
-# verbatim (attack_hotpath_shapes.py's precedent).
+# Why: reuse the test bootstrap's backend construction verbatim.
 from taskq.testing.fixtures import _open_pg_backend  # pyright: ignore[reportPrivateUsage]
 
 RESULTS_DIR = Path(__file__).resolve().parent / "results"
 
 # The reset statement's pg_stat_statements fingerprint: the counter write
-# the finding measures, spelled so no other statement matches it (constant
+# this harness measures, spelled so no other statement matches it (constant
 # literals are normalized to $N placeholders).
 _RESET_FINGERPRINT = "consecutive_failures = $1"
 _INCREMENT_FINGERPRINT = "consecutive_failures = consecutive_failures + $1"

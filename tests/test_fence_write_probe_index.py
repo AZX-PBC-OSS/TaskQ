@@ -6,8 +6,8 @@ one row by
 ``id = $1 and status = 'running' and locked_by_worker = $2 and attempt = $k
 and claim_epoch = $m``.  The row is unique by ``id = $1``, but the planner
 is free to drive the UPDATE from any index the quals admit, and after bulk
-churn (a large enqueue burst before autovacuum's next ANALYZE - the
-measured regime in ``benchmarks/ab_fence_index.py``) the estimate collapse
+churn (a large enqueue burst before autovacuum's next ANALYZE) the
+estimate collapse
 mispicks the running-holder partial index and evaluates ``id = $1`` as a
 post-scan Filter over every running row the worker holds: measured at
 1.07 ms of heap-filter walking per terminal write at a 2,000-row running
@@ -137,8 +137,7 @@ async def _assert_no_heap_filter_walk(
             "the fenced terminal write's driving scan heap-filters the holder's "
             f"running population ({removed} rows removed by filter over "
             f"{node.get('Index Name') or node.get('Node Type')}) - the trailing-id "
-            "probe index (01.00.19_01) is gone or was reshaped; see "
-            "benchmarks/ab_fence_index.py for the measured cost curve"
+            "probe index (01.00.19_01) is gone or was reshaped"
         )
 
 
@@ -206,7 +205,7 @@ async def test_pre_migration_index_shape_exhibits_the_heap_filter_walk(pg_dsn: s
         assert removed > 1, (
             "the one-key pre-01.00.19_01 index shape no longer exhibits the "
             "O(running) heap-filter walk - the planner fixed the mispick; relax "
-            "this control and re-measure benchmarks/ab_fence_index.py"
+            "this control and re-measure"
         )
     finally:
         await _drop_schema(conn, schema)

@@ -1,7 +1,7 @@
 # ruff: noqa: S608  # Why: schema is a fixed test identifier, not user input; every value is $-bound.
 """The batch terminal path's per-job reset cost is not a batches-row lock queue.
 
-The latency adversarial review's batch-shape profile (`attack-hotpath-findings.md`)
+The batch-shape latency profile (`benchmarks/results/batch-hotspot.md`)
 measured `reset_batch_failures` - the `UPDATE batches SET
 consecutive_failures = 0` every successful job of a batch pays through
 `apply_batch_terminal_outcome` - at **8.2 ms/job, 24x the terminal UPDATE's

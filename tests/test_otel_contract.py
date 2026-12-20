@@ -90,6 +90,7 @@ def test_histogram_data_point_keeps_the_fields_taskq_reads() -> None:
     )
 
 
+@pytest.mark.prometheus
 def test_prometheus_reader_accepts_the_registry_kwarg() -> None:
     """The reason the floor is 1.42.0 and not lower.
 
@@ -112,8 +113,8 @@ def test_prometheus_reader_accepts_the_registry_kwarg() -> None:
 #
 # ``get_tracer()`` resolves the tracer
 # once per process, never per span (a per-span
-# ``importlib.metadata.version`` call costs ~320µs,
-# benchmarks/ab_otel_hotspots.py). The pins below hold the two halves of that design:
+# ``importlib.metadata.version`` call costs ~320µs). The pins below hold
+# the two halves of that design:
 # the memo actually memoizes, and - the part that makes memoization
 # legal - a tracer resolved before an SDK registers still rebinds to the
 # real one afterwards (the API's ProxyTracer re-checks the global

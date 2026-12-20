@@ -578,7 +578,7 @@ def _build_paginated_sql(
         # PostgreSQL 18.6, a 100k archive, the tab's own page statement:
         # 23.9 ms per cursor page, 58k rows removed by filter, where the
         # bare compare seeks at 0.13 ms -- the full A/B series in
-        # benchmarks/results/archive-scale-red-probe.json, the 10M-scale
+        # benchmarks/results/archive-scale-before.json, the 10M-scale
         # extension in archive-scale.json's pagination_pathology). The
         # split restores the seek without changing the rows:
         # under nulls last the NULL range is wholly after the values, so

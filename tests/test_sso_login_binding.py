@@ -31,26 +31,22 @@ import base64
 import re
 from collections.abc import Generator
 from contextlib import contextmanager
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from urllib.parse import parse_qs, urlparse
 
 import httpx
 import pytest
 
 pytest.importorskip("fastapi")
-pytest.importorskip("authlib")
-pytest.importorskip("respx")
-pytest.importorskip("httpx2")
 
-import respx
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from taskq.web.admin.auth.oidc import OIDCAuthConfig, create_oidc_auth
-from tests._sso_oidc_crypto import jwks_dict, make_discovery, make_token_response
-from tests.http_mock import mock_http
+if TYPE_CHECKING:
+    import respx
 
-pytestmark = [pytest.mark.saml]
+    from taskq.web.admin.auth.oidc import OIDCAuthConfig
+
 _ISSUER = "https://idp.test.invalid"
 _CLIENT_ID = "test-client"
 _CLIENT_SECRET = "test-secret"
@@ -64,8 +60,19 @@ _BASE_PATH = "/admin"
 # ── OIDC helpers ──────────────────────────────────────────────────────────
 
 
+def _oidc_bits() -> tuple[Any, Any]:
+    """Import the OIDC backend lazily so the SAML tests run without the oidc extra."""
+    pytest.importorskip("authlib")
+    pytest.importorskip("respx")
+    pytest.importorskip("httpx2")
+    from taskq.web.admin.auth.oidc import OIDCAuthConfig, create_oidc_auth
+
+    return OIDCAuthConfig, create_oidc_auth
+
+
 def _oidc_config() -> OIDCAuthConfig:
-    return OIDCAuthConfig(
+    oidc_auth_config, _ = _oidc_bits()
+    return oidc_auth_config(
         issuer=_ISSUER,
         client_id=_CLIENT_ID,
         client_secret=_CLIENT_SECRET,
@@ -76,6 +83,7 @@ def _oidc_config() -> OIDCAuthConfig:
 
 
 def _oidc_app(config: OIDCAuthConfig) -> FastAPI:
+    _, create_oidc_auth = _oidc_bits()
     bundle = create_oidc_auth(config, base_path=_BASE_PATH)
     app = FastAPI()
     app.include_router(bundle.router, prefix=_BASE_PATH)
@@ -87,6 +95,10 @@ def _mock_provider(
     token_response: dict[str, Any] | None = None,
 ) -> Generator[respx.MockRouter, None, None]:
     """Mock discovery, JWKS and the token endpoint across both httpx stacks."""
+    _oidc_bits()
+    from tests._sso_oidc_crypto import jwks_dict, make_discovery, make_token_response
+    from tests.http_mock import mock_http
+
     disc = make_discovery(_ISSUER)
     tok = token_response or make_token_response()
     with mock_http() as router:
@@ -106,6 +118,7 @@ def _login(client: TestClient) -> dict[str, list[str]]:
 # ── defect 1: OIDC nonce ──────────────────────────────────────────────────
 
 
+@pytest.mark.oidc
 def test_oidc_authorization_url_carries_a_nonce() -> None:
     """The authorization request must mint a per-login ``nonce``.
 
@@ -121,6 +134,7 @@ def test_oidc_authorization_url_carries_a_nonce() -> None:
     assert len(nonce) >= 16, f"nonce is too short to be unguessable: {nonce!r}"
 
 
+@pytest.mark.oidc
 def test_oidc_nonce_is_fresh_for_every_login() -> None:
     """A nonce reused across logins is replayable, so it must not be static."""
     client = TestClient(_oidc_app(_oidc_config()))
@@ -132,6 +146,7 @@ def test_oidc_nonce_is_fresh_for_every_login() -> None:
     assert first["nonce"][0] != second["nonce"][0], "nonce is constant across logins"
 
 
+@pytest.mark.oidc
 def test_oidc_callback_passes_the_nonce_into_id_token_validation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -142,7 +157,10 @@ def test_oidc_callback_passes_the_nonce_into_id_token_validation(
     the callback threads the login's nonce into ``params`` the check is dead
     code. Spy on the construction and assert the nonce arrives.
     """
+    _oidc_bits()
     from authlib.oidc.core import CodeIDToken
+
+    from tests._sso_oidc_crypto import make_token_response
 
     seen_params: list[dict[str, Any]] = []
     original_init = CodeIDToken.__init__
@@ -190,6 +208,7 @@ def test_oidc_callback_passes_the_nonce_into_id_token_validation(
     )
 
 
+@pytest.mark.oidc
 def test_oidc_rejects_an_id_token_with_no_nonce() -> None:
     """End-to-end: an ID token carrying no nonce must not mint a session.
 
@@ -213,12 +232,16 @@ def test_oidc_rejects_an_id_token_with_no_nonce() -> None:
     assert "taskq_session=" not in resp.headers.get("set-cookie", "")
 
 
+@pytest.mark.oidc
 def test_oidc_rejects_an_id_token_whose_nonce_belongs_to_another_login() -> None:
     """A nonce from a *different* login attempt must not validate.
 
     Proves the check is a real comparison against this session's nonce rather
     than a mere presence test.
     """
+    _oidc_bits()
+    from tests._sso_oidc_crypto import make_token_response
+
     client = TestClient(_oidc_app(_oidc_config()))
     with _mock_provider():
         state = _login(client)["state"][0]
@@ -320,6 +343,7 @@ def _spy_login_request_ids(
     yield issued
 
 
+@pytest.mark.saml
 def test_saml_callback_passes_a_request_id_to_process_response(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -344,6 +368,7 @@ def test_saml_callback_passes_a_request_id_to_process_response(
     )
 
 
+@pytest.mark.saml
 def test_saml_login_stores_the_authn_request_id_for_the_callback(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -384,6 +409,7 @@ def test_saml_login_stores_the_authn_request_id_for_the_callback(
     )
 
 
+@pytest.mark.saml
 def test_saml_rejects_an_unsolicited_assertion() -> None:
     """An assertion posted with no prior /login must not mint a session.
 
@@ -402,6 +428,7 @@ def test_saml_rejects_an_unsolicited_assertion() -> None:
     assert "taskq_session=" not in resp.headers.get("set-cookie", "")
 
 
+@pytest.mark.saml
 def test_saml_rejects_an_assertion_that_answers_no_authn_request(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -438,6 +465,7 @@ def test_saml_rejects_an_assertion_that_answers_no_authn_request(
     assert "taskq_session=" not in resp.headers.get("set-cookie", "")
 
 
+@pytest.mark.saml
 def test_saml_rejects_an_assertion_answering_a_foreign_authn_request() -> None:
     """A mismatched InResponseTo with a live cookie must not mint a session.
 
@@ -471,6 +499,7 @@ def _assertion_id(response_b64: str) -> str:
     return match.group(1)
 
 
+@pytest.mark.saml
 def test_saml_rejects_a_replayed_assertion_id() -> None:
     """The same assertion must not authenticate twice.
 
@@ -499,6 +528,7 @@ def test_saml_rejects_a_replayed_assertion_id() -> None:
     assert "taskq_session=" not in second.headers.get("set-cookie", "")
 
 
+@pytest.mark.saml
 def test_saml_replay_rejection_happens_even_when_every_other_check_passes(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

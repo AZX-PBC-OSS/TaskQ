@@ -95,7 +95,7 @@
       "name": "the sweep statements' per-call SQL re-render",
       "where": "src/taskq/backend/_sweeps.py (_render_sweep_sql + _render_event_ttl_base_sql, lru_cache 64), src/taskq/backend/postgres.py (heartbeat SQL rendered at backend init)",
       "why": "sweep_scheduled_to_pending runs on the leader's ~1 s scheduled-wake tick and re-rendered a 19,793-char template (plus 2 more) per call, byte-identical every time",
-      "red_green": "benchmarks/ab_sweep_sql_render.py + benchmarks/results/hotpath-fix-sweep-render.json: direct render 1242 ns/call vs cached 70 ns/call (17.8x), byte-equality asserted per (template, schema), invalid-identifier ValueError unchanged per call",
+      "before_after": "benchmarks/results/hotpath-fix-sweep-render.json: direct render 1242 ns/call vs cached 70 ns/call (17.8x), byte-equality asserted per (template, schema), invalid-identifier ValueError unchanged per call",
       "throughput_note": "the e2e drain is unchanged within run noise (base median 298 vs after 287 jps, interleaved 3x3) - expected: the fix removes the leader's per-tick render churn, not per-job work; the conservation pins (statement shape per job) are identical before/after"
     }
   ],

@@ -31,12 +31,10 @@ import pytest
 
 from taskq.testing.fixtures import ModulePgSchema
 
-pytestmark = [pytest.mark.otel, pytest.mark.prometheus]
-
 pytest.importorskip("fastapi")
 pytest.importorskip("opentelemetry.exporter.prometheus")
 
-pytestmark = pytest.mark.integration
+pytestmark = [pytest.mark.integration, pytest.mark.otel, pytest.mark.prometheus]
 
 _SCRIPT = """
 import asyncio

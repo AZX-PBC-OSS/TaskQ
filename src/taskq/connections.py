@@ -100,7 +100,7 @@ __all__ = [
 # client or UI whose filters vary crosses the 100-entry cap and thrashes
 # the cache, a measured 90-96% steady-state miss rate, with the eviction
 # churn measuring slower than ``statement_cache_size=0`` (1.27 vs
-# 0.77 ms/call; ``benchmarks/ab_stmt_cache.py``). Every miss re-pays the
+# 0.77 ms/call). Every miss re-pays the
 # Parse/Describe round trips: +10-40 ms/call at managed-PG rtt. The write
 # hot loop (dispatch, enqueue, terminal updates, sweeps) is textually
 # stable and unaffected.

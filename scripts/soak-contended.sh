@@ -30,8 +30,8 @@
 # Honest limits:
 #   - These engines are in-process; they do not exercise PG, network, or the
 #     docker workers. For system-level contention combine this lane with
-#     scripts/test-contended.sh and the e2e suite, and run the pg-spike probes
-#     (benchmarks/multi_worker_spike.py) manually with a real DSN.
+#     scripts/test-contended.sh and the e2e suite, and run the backlog campaign
+#     (benchmarks/backlog_throughput.py --dsn ...) manually with a real DSN.
 #   - Run solo: concurrent builds or test tiers on this machine show up
 #     directly in the numbers.
 #   - The lane reports measurements; it does not grade them. Compare against a

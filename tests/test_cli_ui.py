@@ -1654,6 +1654,7 @@ def _prometheus_available() -> bool:
         return False
 
 
+@pytest.mark.prometheus
 def test_ui_serve_metrics_endpoint_available(monkeypatch: pytest.MonkeyPatch) -> None:
     """_ui_serve mounts /jobs/health/metrics when taskq[prometheus] is installed."""
     pytest.importorskip("opentelemetry.exporter.prometheus")

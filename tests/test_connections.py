@@ -134,7 +134,7 @@ def test_statement_cache_defaults_hold_their_documented_values() -> None:
 
     512 covers the rendered list_jobs filter-combination space (384+
     distinct texts) that thrashed asyncpg's 100-entry default (measured
-    90-96% steady-state miss rate, benchmarks/ab_stmt_cache.py); 3600 s
+    90-96% steady-state miss rate); 3600 s
     stops needless re-prepares on long-running workers.
     """
     assert DEFAULT_STATEMENT_CACHE_SIZE == 512

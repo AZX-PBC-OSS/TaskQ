@@ -1434,6 +1434,13 @@ FROM generate_series(1, 3000)"""  # noqa: S608  # Why: schema is an integration 
                 f"{name} performed a sequential scan on jobs: "
                 f"{json.dumps(nodes, default=str)[:800]}"
             )
+            if name in ("descendant_walk", "children_page"):
+                index_names = sorted(
+                    {str(node["Index Name"]) for node in nodes if node.get("Index Name")}
+                )
+                assert "jobs_wf_children_idx" in index_names, (
+                    f"{name} did not seek jobs_wf_children_idx: {index_names}"
+                )
         await install_row_visit_counter(conn, schema, table="jobs")
     try:
         counter = RowVisitCounter(deps.worker_pool, schema, method="fetch", force_read_write=True)

@@ -126,8 +126,8 @@ def profile_gil_sampler() -> None:
         raise SystemExit(f"gil_sample.py exited with {proc.returncode}")
     copied = []
     for src, stem in (
-        (_BENCH_DIR / "dispatch_gil.raw", f"gil_dispatch-{ts}.raw"),
-        (_BENCH_DIR / "dispatch_flame.svg", f"gil_dispatch-{ts}.svg"),
+        (_RESULTS_DIR / "dispatch_gil.raw", f"gil_dispatch-{ts}.raw"),
+        (_RESULTS_DIR / "dispatch_flame.svg", f"gil_dispatch-{ts}.svg"),
     ):
         if src.is_file():
             dest = _RESULTS_DIR / stem
