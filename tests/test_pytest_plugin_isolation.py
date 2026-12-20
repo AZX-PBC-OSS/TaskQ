@@ -1,7 +1,7 @@
 """The pytest plugin wiring the collection-time guarantees rest on.
 
-Two properties of ``tests/conftest.py`` are invisible to an in-process test and
-must be driven through the installed pytest/xdist:
+These properties are invisible to an in-process test and must be driven through
+the installed pytest/xdist:
 
 * ``pytest_collection_modifyitems`` puts every item of a grouped module on one
   xdist worker - from an explicit ``xdist_group`` marker, from the per-module
@@ -12,10 +12,11 @@ must be driven through the installed pytest/xdist:
   extras lanes have (``taskq[fastapi]`` absent), keep its core PostgreSQL index
   pins collected, and isolate only the admin triage plan pins under the
   ``fastapi`` marker.
+* The project's xdist configuration refuses to replace a crashed worker and
+  retry its test, which would hide a hard crash behind a later green run.
 
-Both run in child processes: block the optional packages by installing an
-import blocker in a fresh interpreter, and observe xdist's real scheduling
-decisions rather than the marker text that feeds them.
+Child processes isolate optional imports and make xdist's real scheduling and
+crash handling observable rather than trusting the configuration text.
 """
 
 import json
@@ -145,6 +146,59 @@ def test_xdist_group_marker_preserves_single_worker_affinity(tmp_path: Path) -> 
     assert not split, f"one xdist group was split across workers: {split} ({records})"
     assert workers_by_module["test_cross_module_a"] == workers_by_module["test_cross_module_b"], (
         f"modules sharing an explicit group must share a worker: {records}"
+    )
+
+
+def test_crashed_xdist_worker_fails_without_retrying_its_test(tmp_path: Path) -> None:
+    """A hard worker exit fails the run instead of being hidden by a retry."""
+    attempts = tmp_path / "attempts.txt"
+    (tmp_path / "test_worker_crash.py").write_text(
+        textwrap.dedent(
+            """
+            import os
+            from pathlib import Path
+
+            def test_worker_crash() -> None:
+                with Path(os.environ["TASKQ_TEST_CRASH_ATTEMPTS"]).open(
+                    "a", encoding="utf-8"
+                ) as stream:
+                    stream.write("attempt\\n")
+                os._exit(1)
+            """
+        ),
+        encoding="utf-8",
+    )
+
+    result = subprocess.run(  # noqa: S603  # Why: fixed interpreter and flags over a test-owned temp directory; no shell or untrusted input.
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            str(tmp_path / "test_worker_crash.py"),
+            "-c",
+            str(_REPO_ROOT / "pyproject.toml"),
+            f"--confcutdir={tmp_path}",
+            "-n",
+            "2",
+            "-p",
+            "no:cacheprovider",
+            "-p",
+            "no:randomly",
+            "-q",
+            "--no-header",
+        ],
+        cwd=tmp_path,
+        env=_child_env(TASKQ_TEST_CRASH_ATTEMPTS=str(attempts)),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+
+    output = result.stdout + result.stderr
+    assert result.returncode != 0, f"a crashed xdist worker produced a green run:\n{output}"
+    assert attempts.read_text(encoding="utf-8").splitlines() == ["attempt"], (
+        f"the crashing test was retried on a replacement worker:\n{output}"
     )
 
 

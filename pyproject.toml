@@ -953,6 +953,10 @@ addopts = [
     "--strict-markers",
     "--strict-config",
     "--dist=loadgroup",
+    # A crashed xdist worker fails the run immediately; the default worker
+    # restart limit would silently replace the worker and retry its tests,
+    # hiding the crash behind a green rerun.
+    "--max-worker-restart=0",
     "--timeout=300",
 ]
 filterwarnings = [
@@ -967,7 +971,7 @@ markers = [
     "integration: marks tests requiring testcontainers",
     "timescale: marks tests requiring a real TimescaleDB container (the serial test-timescale lane; excluded from the xdist matrix)",
     "redis: marks tests requiring the [redis] extra and a Redis container",
-    "examples: marks tests for the example app (excluded from default CI run)",
+    "examples: marks tests for the example app (runs in the default CI lanes)",
     "docs_examples: executes docs code fences against the real package (requires TASKQ_DOCS_EXAMPLES=1 and Docker; see tests/test_docs_examples.py)",
     "e2e: end-to-end tests with containerized workers (requires --e2e opt-in; CI job 'e2e')",
     "system: system-e2e tier: stateful multi-process lifecycle simulations with worker subprocesses (requires --system-e2e opt-in; CI job 'system-e2e'); every test is also marked integration",
