@@ -406,9 +406,16 @@ exposed separately because `is_leader` is what the watchdog parks on and what th
 gauge and health report publish, while the term narrows how long the role is
 trusted between renewals. Clearing also sets `leader_demoted_event`, which carries
 the role's end as an edge, so a loop already holding leader work can await its own
-teardown. The capacity-drain, scheduled-wake, and cron loops park on `is_leader`
-whenever they hold no role, so a follower runs neither those timers nor that
-subscription.
+teardown. The capacity-drain, scheduled-wake, cron, prune, and archive-expiry loops park
+on `is_leader` whenever they hold no role, so a follower runs neither those
+timers nor that subscription and logs no missed-fire warnings. A leader waiting
+between scheduled retention fires wakes immediately on demotion and parks. A
+daily prune or archive-expiry fire missed inside the derived leader failover
+window (resolved leader lease plus heartbeat interval plus twice the
+dispatcher command timeout plus twice the larger of reload factory timeout
+and Postgres connect timeout; 120 s at the defaults) is caught up by the next
+leader and logged at INFO as `prune-fire-catchup` or
+`archive-expiry-fire-catchup`.
 
 The schema-qualified advisory lock, `taskq:maintenance_leader:<schema>`, is still
 taken after winning. It keeps a pod from a release that knows only the lock from

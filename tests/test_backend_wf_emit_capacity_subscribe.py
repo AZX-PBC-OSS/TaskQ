@@ -32,6 +32,7 @@ import pytest
 
 from taskq.backend._protocol import Backend
 from taskq.testing.fixtures import JobsApp, ModulePgSchema
+from taskq.worker import _leader_shared as leader_shared_mod
 from taskq.worker import leader as leader_mod
 from tests._ns_patch import patch_ns
 
@@ -182,8 +183,9 @@ class TestWfEmitCapacitySubscriptionLifecycle:
         # loop-spelled ``loop.create_task(...)`` too (two spellings, one
         # recorder); at the end each must be done (the loop's own finally
         # cancels and awaits its waiter tasks). The probe patches the
-        # OWNER's own ``asyncio`` binding (taskq.worker.leader's - the
-        # module whose code resolves the name), never the stdlib module
+        # OWNER modules' own ``asyncio`` bindings (taskq.worker.leader's
+        # and taskq.worker._leader_shared's - the modules whose code
+        # resolves the name), never the stdlib module
         # object: a process-global create_task patch is visible to every
         # coroutine in the process for the patch's length (the suite
         # hygiene control's own violation class) - tests/_ns_patch.py.
@@ -205,13 +207,14 @@ class TestWfEmitCapacitySubscriptionLifecycle:
         def _recording_get_running_loop() -> _RecordingLoopProxy:
             return _RecordingLoopProxy(real_get_running_loop(), _recording_create_task)
 
-        patch_ns(
-            monkeypatch,
-            leader_mod,
-            "asyncio",
-            create_task=_recording_create_task,
-            get_running_loop=_recording_get_running_loop,
-        )
+        for owner in (leader_mod, leader_shared_mod):
+            patch_ns(
+                monkeypatch,
+                owner,
+                "asyncio",
+                create_task=_recording_create_task,
+                get_running_loop=_recording_get_running_loop,
+            )
 
         async def _notify_and_stop() -> None:
             # Wait for the loop's own registration (the handshake — never

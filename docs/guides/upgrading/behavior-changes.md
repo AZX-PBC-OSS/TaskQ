@@ -7,6 +7,36 @@ the recent additions.
 
 ## Unreleased
 
+### Retention sweeps park on followers and catch up within the failover window
+
+No configuration or API change; observable for log alerts and dashboards that
+match the old follower warning lines, and for retention timing around failover.
+
+Non-leading workers no longer keep prune or archive-expiry timers armed.
+Followers park both loops with no timers, no database checkouts, no new retry debt,
+and no missed-fire warnings, so the `WARNING prune-fire-missed-leaderless` and
+`WARNING archive-expiry-fire-missed-leaderless` events are removed. A leader
+sleeping between scheduled fires now wakes immediately when leadership is lost
+and parks.
+
+When a daily prune or archive-expiry fire falls inside the leader failover
+window (resolved leader lease plus `TASKQ_HEARTBEAT_INTERVAL` plus twice
+`TASKQ_DISPATCHER_COMMAND_TIMEOUT` plus twice the larger of
+`TASKQ_RELOAD_FACTORY_TIMEOUT` and `TASKQ_PG_CONNECT_TIMEOUT`; 120 s at the
+defaults), the next leader runs it immediately and emits INFO
+`prune-fire-catchup` or `archive-expiry-fire-catchup` with `kind`,
+`worker_id`, `scheduled_fire`, and `delay_secs`. Both events are classified as happy path for
+`TASKQ_LOG_EVENTS_LEVEL`: they appear at `info` and `debug` and are suppressed
+at `warning` and `off`. If the most recent daily fire is older than that window,
+whether because of a longer leaderless outage or a routine daytime rolling
+deploy, it still waits for the next scheduled fire once no retry debt remains.
+A failed or demotion-cut attempt arms the intra-day backoff ladder (60 s
+doubling, capped at 30 minutes), a follower stay shorter than the longer of
+the failover window and that cap preserves the debt, and the same pod regaining
+leadership finishes the unfinished day at its backoff wake, so a sweep resuming
+minutes past the missed fire is recovery, not an off-schedule run. Update log
+alerts or dashboards that matched the removed event names.
+
 ### Credential reload rotates leader connections in place without demotion
 
 Silent for workloads that only monitor queue throughput and leadership

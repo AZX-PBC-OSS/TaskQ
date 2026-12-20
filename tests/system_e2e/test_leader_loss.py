@@ -26,11 +26,16 @@ every job ``succeeded``.
 from __future__ import annotations
 
 import asyncio
+import json
 import time
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
+from taskq._ids import new_uuid
+from taskq.testing.assertions import wait_for_condition
 from tests.system_e2e._harness import WorkerProc, reap, spawn_worker, wait_worker_ready
 from tests.system_e2e._invariants import (
     assert_balanced,
@@ -221,3 +226,331 @@ async def test_sigkill_the_leader_mid_flight_the_fleet_re_elects_and_conserves(
         if worker_b is not None:
             reap(worker_b)
         await delete_tagged(conn, schema, _TAG)
+
+
+_RETENTION_TAG = "sys-leader-retention"
+_RETENTION_CRON_ENV: dict[str, str] = {
+    "TASKQ_SWEEP_INTERVAL": "1.0",
+    "TASKQ_PRUNE_CRON_EXPR": "*/1 * * * *",
+    "TASKQ_ARCHIVE_EXPIRY_CRON_EXPR": "*/1 * * * *",
+    "TASKQ_PRUNE_RETENTION_SUCCEEDED": "0s",
+    "TASKQ_ARCHIVE_RETENTION_PERIOD": "0s",
+    "TASKQ_HEARTBEAT_INTERVAL": "1.0",
+    "TASKQ_LEADER_LEASE": "4.0",
+}
+
+
+async def _seed_retention_terminal_job(
+    conn: asyncpg.Connection, schema: str, *, wave_tag: str
+) -> None:
+    now = datetime.now(UTC)
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, priority, "
+        "scheduled_at, finished_at, tags, payload_schema_ver) "
+        f'VALUES ($1, $2, $3, $4::jsonb, 1, $5, $6::"{schema}".job_status, 0, $7, $8, '
+        "$9::text[], 1)",
+        new_uuid(),
+        "sys_fast",
+        "system_e2e",
+        '{"sleep": 0}',
+        "transient",
+        "succeeded",
+        now,
+        now - timedelta(minutes=5),
+        [_RETENTION_TAG, wave_tag],
+    )
+
+
+async def _seed_retention_expired_archive_row(
+    conn: asyncpg.Connection, schema: str, *, wave_tag: str
+) -> None:
+    now = datetime.now(UTC)
+    await conn.execute(
+        f'INSERT INTO "{schema}".jobs_archive '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, priority, "
+        "scheduled_at, finished_at, archived_at, expire_at, tags, metadata, "
+        "payload_schema_ver) "
+        f'VALUES ($1, $2, $3, $4::jsonb, 1, $5, $6::"{schema}".job_status, 0, $7, $8, '
+        "$9, $10, $11::text[], $12::jsonb, 1)",
+        new_uuid(),
+        "sys_fast",
+        "system_e2e",
+        '{"sleep": 0}',
+        "transient",
+        "succeeded",
+        now,
+        now - timedelta(days=31),
+        now - timedelta(days=30),
+        now - timedelta(minutes=5),
+        [_RETENTION_TAG, wave_tag],
+        "{}",
+    )
+
+
+async def _retention_rows_swept(conn: asyncpg.Connection, schema: str, wave_tag: str) -> bool:
+    live = await conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".jobs WHERE tags @> ARRAY[$1::text]',
+        wave_tag,
+    )
+    archived = await conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".jobs_archive WHERE tags @> ARRAY[$1::text]',
+        wave_tag,
+    )
+    return int(live) == 0 and int(archived) == 0
+
+
+async def _retention_tagged_rows(conn: asyncpg.Connection, schema: str) -> tuple[int, int]:
+    live = await conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".jobs WHERE tags @> ARRAY[$1::text]',
+        _RETENTION_TAG,
+    )
+    archived = await conn.fetchval(
+        f'SELECT count(*) FROM "{schema}".jobs_archive WHERE tags @> ARRAY[$1::text]',
+        _RETENTION_TAG,
+    )
+    return int(live), int(archived)
+
+
+async def _current_leader_worker_id(conn: asyncpg.Connection, schema: str) -> str | None:
+    value = await conn.fetchval(
+        f'SELECT worker_id::text FROM "{schema}".maintenance_leader WHERE singleton = true'
+    )
+    return str(value) if value is not None else None
+
+
+async def _all_workers_joined(
+    conn: asyncpg.Connection, schema: str, pids: list[int]
+) -> dict[int, str] | None:
+    rows = await conn.fetch(
+        f'SELECT pid, id::text AS id FROM "{schema}".workers WHERE pid = ANY($1::int[])',
+        pids,
+    )
+    if len(rows) != len(pids):
+        return None
+    by_pid = {int(row["pid"]): str(row["id"]) for row in rows}
+    leader = await _current_leader_worker_id(conn, schema)
+    if leader is None or leader not in set(by_pid.values()):
+        return None
+    return by_pid
+
+
+def _json_log_records(path: str) -> list[dict[str, object]]:
+    """Parse the per-line JSON stderr log, failing closed: a non-empty
+    line that is not a JSON object is rejected with its file location
+    instead of dropped, so a logging regression to plain text (or an
+    unexpected JSON shape) cannot hide a warning from the assertions that
+    read these records. An empty or blank-only file is legitimate: the
+    worker entry's pre-setup chain carries the WARNING-and-above stream
+    only, which can legitimately stay quiet."""
+    records: list[dict[str, object]] = []
+    for line_no, raw_line in enumerate(
+        Path(path).read_text(errors="replace").splitlines(), start=1
+    ):
+        line = raw_line.strip()
+        if not line:
+            continue
+        try:
+            parsed = json.loads(line)
+        except ValueError as exc:
+            raise AssertionError(f"{path}:{line_no}: not JSON ({exc}): {line!r}") from exc
+        if not isinstance(parsed, dict):
+            raise AssertionError(f"{path}:{line_no}: JSON value is not an object: {line!r}")
+        records.append(parsed)
+    return records
+
+
+@pytest.mark.parametrize(
+    "offending_line",
+    [
+        "worker-a WARNING prune-fire-missed-leaderless kind=prune",
+        '["prune-fire-missed-leaderless"]',
+    ],
+    ids=["plain-text", "json-array"],
+)
+def test_json_log_records_rejects_lines_that_are_not_json_objects(
+    tmp_path: Path, offending_line: str
+) -> None:
+    """The stderr evidence reader fails closed: a line that is not a JSON
+    object is rejected with its file location instead of dropped, so a
+    warning riding a plain-text or non-object stream cannot slip past the
+    retention scenario's absence assertions."""
+    log_path = tmp_path / "worker.log"
+    log_path.write_text('{"event": "boot"}\n' + offending_line + "\n")
+    with pytest.raises(AssertionError) as excinfo:
+        _json_log_records(str(log_path))
+    message = str(excinfo.value)
+    assert str(log_path) in message, f"the rejection must name the file: {message}"
+    assert ":2" in message, f"the rejection must name the line number: {message}"
+
+
+def test_json_log_records_allows_a_quiet_stream(tmp_path: Path) -> None:
+    """An empty or blank-only stream is legitimate evidence: the worker
+    entry runs before ``setup_logging``, so its pre-setup chain filters
+    INFO at the root WARNING level and a worker that never warns can
+    legitimately log nothing."""
+    empty_log = tmp_path / "empty.log"
+    empty_log.write_text("")
+    blank_log = tmp_path / "blank.log"
+    blank_log.write_text("\n \n")
+    assert _json_log_records(str(empty_log)) == []
+    assert _json_log_records(str(blank_log)) == []
+
+
+@pytest.mark.timeout(300)
+async def test_retention_sweeps_park_followers_and_recover_across_leader_sigkill(
+    pg_dsn: str,
+    module_pg_schema: ModulePgSchema,
+    clean_pg_conn: asyncpg.Connection,
+    tmp_path: Path,
+) -> None:
+    """Three subprocess workers keep retention sweeps leader-only across a kill.
+
+    Phase 1 exercises two real prune and archive-expiry sweep cycles on the
+    initial leader while the two followers stay quiet. Phase 2 SIGKILLs the
+    leader process, waits for a survivor to win the lapsed lease, and drives
+    a fresh eligible wave through the survivor's sweeps. Teardown always
+    reaps all subprocesses and deletes tagged rows, then asserts the parsed
+    JSON stderr streams closed cleanly with no leaderless or retry warnings.
+    """
+    schema = module_pg_schema.schema_name
+    conn = clean_pg_conn
+    log_paths = {
+        "worker-a": str(tmp_path / "retention-worker-a.log"),
+        "worker-b": str(tmp_path / "retention-worker-b.log"),
+        "worker-c": str(tmp_path / "retention-worker-c.log"),
+    }
+    workers: dict[str, WorkerProc] = {}
+
+    try:
+        for name, log_path in log_paths.items():
+            worker = spawn_worker(
+                pg_dsn,
+                schema,
+                tag=f"ret-{name}",
+                extra_env=_RETENTION_CRON_ENV,
+                log_sink=log_path,
+            )
+            workers[name] = worker
+            wait_worker_ready(worker)
+
+        pids = [worker.proc.pid for worker in workers.values()]
+        joined: dict[int, str] | None = None
+
+        async def _joined() -> bool:
+            nonlocal joined
+            joined = await _all_workers_joined(conn, schema, pids)
+            return joined is not None
+
+        await wait_for_condition(
+            _joined,
+            description="all three worker subprocesses registered and one held the leader row",
+            timeout=30.0,
+        )
+        assert joined is not None
+        leader_wid = await _current_leader_worker_id(conn, schema)
+        assert leader_wid is not None
+        leader_pid = next(pid for pid, wid in joined.items() if wid == leader_wid)
+        leader_worker = next(worker for worker in workers.values() if worker.proc.pid == leader_pid)
+
+        # Phase 1: two separate waves each require a fresh prune sweep to
+        # move the terminal row and a fresh archive-expiry sweep to delete
+        # the expired archive row on the initial leader.
+        for wave in ("wave-1", "wave-2"):
+            wave_tag = f"{_RETENTION_TAG}-{wave}"
+            await _seed_retention_terminal_job(conn, schema, wave_tag=wave_tag)
+            await _seed_retention_expired_archive_row(conn, schema, wave_tag=wave_tag)
+            await wait_for_condition(
+                lambda wave_tag=wave_tag: _retention_rows_swept(conn, schema, wave_tag),
+                description=f"the initial leader swept {wave} terminal and archive rows",
+                timeout=30.0,
+            )
+        assert leader_worker.proc.poll() is None
+        assert await _current_leader_worker_id(conn, schema) == leader_wid
+
+        # Phase 2: SIGKILL the leader; a survivor takes the row once the
+        # lease lapses and sweeps a freshly seeded wave.
+        leader_worker.proc.kill()
+        leader_rc = leader_worker.proc.wait(timeout=10)
+        assert leader_rc == -9, f"the leader exited {leader_rc}, not by SIGKILL"
+        surviving_wids = {wid for pid, wid in joined.items() if pid != leader_pid}
+
+        async def _survivor_elected() -> bool:
+            wid = await _current_leader_worker_id(conn, schema)
+            return wid is not None and wid in surviving_wids
+
+        await wait_for_condition(
+            _survivor_elected,
+            description="a surviving worker took the maintenance leader row",
+            timeout=25.0,
+        )
+        survivor_wid = await _current_leader_worker_id(conn, schema)
+        assert survivor_wid is not None and survivor_wid in surviving_wids
+        survivor_pid = next(pid for pid, wid in joined.items() if wid == survivor_wid)
+        survivor_worker = next(
+            worker for worker in workers.values() if worker.proc.pid == survivor_pid
+        )
+        assert survivor_worker.proc.poll() is None
+
+        final_wave = f"{_RETENTION_TAG}-wave-3"
+        await _seed_retention_terminal_job(conn, schema, wave_tag=final_wave)
+        await _seed_retention_expired_archive_row(conn, schema, wave_tag=final_wave)
+        await wait_for_condition(
+            lambda: _retention_rows_swept(conn, schema, final_wave),
+            description="the elected survivor swept the post-failover wave",
+            timeout=30.0,
+        )
+        for worker in workers.values():
+            if worker is not leader_worker:
+                assert worker.proc.poll() is None, (
+                    "a worker that survived the leader's SIGKILL exited during recovery"
+                )
+    finally:
+        for worker in workers.values():
+            reap(worker)
+        async with asyncio.timeout(30.0):
+            await delete_tagged(conn, schema, _RETENTION_TAG)
+            # The SIGKILLed pods never ran their deregister path; removing their
+            # worker rows cascades any maintenance_leader row they left behind so
+            # sibling tests in this schema start with an empty election table.
+            spawned_pids = [worker.proc.pid for worker in workers.values()]
+            await conn.execute(
+                f'DELETE FROM "{schema}".workers WHERE pid = ANY($1::int[])',
+                spawned_pids,
+            )
+
+    assert await _retention_tagged_rows(conn, schema) == (0, 0)
+    assert all(worker.proc.poll() is not None for worker in workers.values())
+    assert (
+        await conn.fetchval(
+            f'SELECT count(*) FROM "{schema}".workers WHERE pid = ANY($1::int[])', pids
+        )
+        == 0
+    )
+    assert await conn.fetchval(f'SELECT count(*) FROM "{schema}".maintenance_leader') == 0
+
+    # _worker_entry runs the bare _main bootstrap without setup_logging, so
+    # its pre-setup chain filters INFO at the root WARNING level and carries
+    # the warning stream only. Sweep completion is proven above by durable
+    # row transitions; the in-process real-PostgreSQL fleet test pins the
+    # INFO catch-up and completion records.
+    missed_events = {
+        "prune-fire-missed-leaderless",
+        "archive-expiry-fire-missed-leaderless",
+    }
+    retention_warning_prefixes = ("prune-", "archive-expiry-", "batch-prune-")
+    for name, log_path in log_paths.items():
+        records = _json_log_records(log_path)
+        events = {str(record.get("event")) for record in records}
+        assert not (events & missed_events), (
+            f"{name} logged a leaderless retention warning: {sorted(events & missed_events)}"
+        )
+        retry_warnings = [
+            record
+            for record in records
+            if record.get("level") == "warning"
+            and str(record.get("event", "")).startswith(retention_warning_prefixes)
+        ]
+        assert not retry_warnings, (
+            f"{name} logged follower retention retry/failure warnings: {retry_warnings!r}"
+        )

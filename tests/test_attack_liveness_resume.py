@@ -314,6 +314,7 @@ async def _fast_fire_sleep(
     retry_backoff: float | None,
     *,
     tick_period_secs: float | None = None,
+    demoted: asyncio.Event | None = None,
 ) -> bool:
     await asyncio.sleep(0.01)
     return retry_backoff is not None

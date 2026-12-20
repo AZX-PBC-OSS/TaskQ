@@ -60,8 +60,10 @@ _HAPPY_REPRESENTATIVES = (
     "cancel_phase_change",
     "dispatch",
     "prune-completed",
+    "prune-fire-catchup",
     "batches pruned",
     "archive-expiry-completed",
+    "archive-expiry-fire-catchup",
     "prune-drain-cut-shutdown",
     "keepalive-applied",
     "health-server-started",
@@ -679,6 +681,30 @@ def test_unclassified_event_fails_open(level: str) -> None:
 
 
 # ── the classification table itself ──────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("catchup_event", "cut_event"),
+    [
+        pytest.param("prune-fire-catchup", "prune-drain-cut-demotion", id="prune"),
+        pytest.param(
+            "archive-expiry-fire-catchup",
+            "archive-expiry-drain-cut-demotion",
+            id="archive-expiry",
+        ),
+    ],
+)
+def test_retention_catchup_is_happy_path_while_drain_cut_survives(
+    events_level: object, catchup_event: str, cut_event: str
+) -> None:
+    """Retention failover catch-up lines follow the happy-path knob while
+    demotion cuts stay in the anomaly stream at warning and off."""
+    expected = [{"event": catchup_event, "methods": ["info", "warning", "error"]}]
+    for level in ("info", "debug"):
+        assert _capture_with_filter(level, (catchup_event,)) == expected
+    for level in ("warning", "off"):
+        assert _capture_with_filter(level, (catchup_event,)) == []
+        assert cut_event in _captured_names(_capture_with_filter(level, (cut_event,)))
 
 
 def test_classification_table_pins() -> None:

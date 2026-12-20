@@ -115,7 +115,9 @@ from taskq.worker._leader_shared import (
     _load_actor_retention_overrides,
     _metric_duration,
     _metric_rows,
+    _park_while_not_leading,
     _schedule_utc_to_cron,
+    _wait_for_any,
     archive_expiry_sweep,
     cleanup_stale_workers,
     complete_stale_batches,
@@ -123,6 +125,7 @@ from taskq.worker._leader_shared import (
 )
 from taskq.worker._transient import TRANSIENT_PG_ERRORS, UnexpectedLoopErrorGuard
 from taskq.worker.cron_loop import fetch_cron_disabled_counts
+from taskq.worker.deps import LeaderFlag, WorkerDeps
 from taskq.worker.queue_caps import reconcile_drifted_queue_caps
 
 __all__ = [
@@ -231,12 +234,197 @@ def _next_retry_backoff(current: float | None) -> float:
     return min(current * 2.0, _PRUNE_RETRY_BACKOFF_CAP_SECS)
 
 
+def _utc_now() -> datetime:
+    return datetime.now(UTC)
+
+
+def _leader_failover_window_secs(ctx: SweepContext) -> float:
+    """Worst-case single-leader failover bound derived from ``leader.py``.
+
+    Covers lease lapse (``resolved_leader_lease``), the follower election tick
+    (``heartbeat_interval``), the election upsert and courtesy advisory-lock
+    probe (two ``dispatcher_command_timeout`` round trips), and the two
+    sequential dedicated connection opens in ``_assume_leadership``
+    (``leader_monitor_conn`` and ``cron_conn``, each bounded by
+    ``reload_factory_timeout`` on factory deployments or
+    ``pg_connect_timeout`` on direct DSN deployments). Sums to 120.0 s at
+    the default settings.
+    """
+    settings = ctx.deps.settings
+    dedicated_open_timeout = max(
+        settings.reload_factory_timeout,
+        settings.pg_connect_timeout,
+    )
+    return float(
+        settings.resolved_leader_lease
+        + settings.heartbeat_interval
+        + 2.0 * settings.dispatcher_command_timeout
+        + 2.0 * dedicated_open_timeout
+    )
+
+
+def _demotion_edge_and_count(deps: WorkerDeps) -> tuple[asyncio.Event | None, int]:
+    """Return ``(demoted_event, demotion_count)`` for real ``LeaderFlag`` deps.
+
+    Only ``LeaderFlag`` pairs its release edge with a monotonic transition
+    counter; plain ``asyncio.Event`` test stubs carry neither atomically and
+    stay shutdown-only so they can neither spin nor wake early on re-election.
+    """
+    flag = deps.is_leader
+    if isinstance(flag, LeaderFlag):  # pyright: ignore[reportUnnecessaryIsInstance]  # Why: test stand-ins pass a plain asyncio.Event without the transition counter.
+        edge = flag.demoted if not flag.demoted.is_set() else None
+        return edge, flag.demotion_count
+    return None, int(getattr(flag, "demotion_count", 0))
+
+
+def _most_recent_scheduled_fire(cron_expr: str, now_utc: datetime) -> datetime | None:
+    if not callable(getattr(cr.croniter, "get_prev", None)):
+        return None
+    try:
+        # croniter.get_prev is strictly < base; +1 us yields the fire <= now_utc.
+        it = cr.croniter(cron_expr, now_utc + timedelta(microseconds=1))
+        return it.get_prev(datetime).replace(tzinfo=UTC)
+    except (ValueError, KeyError):
+        return None
+
+
+@dataclass(slots=True)
+class _ScheduledSweepState:
+    last_completed_date: date | None = None
+    retry_backoff: float | None = None
+    retry_fire_date: date | None = None
+    armed_fire: datetime | None = None
+
+    def arm_retry(self, fire_date: date) -> float:
+        self.retry_backoff = _next_retry_backoff(self.retry_backoff)
+        self.retry_fire_date = fire_date
+        return self.retry_backoff
+
+    def clear_retry(self) -> None:
+        self.retry_backoff = None
+        self.retry_fire_date = None
+
+
+@dataclass(frozen=True, slots=True)
+class _ScheduledTurn:
+    next_fire: datetime
+    check_lane: bool
+    fire_date: date
+    catchup_fire: datetime | None = None
+
+
+async def _await_scheduled_leader_turn(
+    ctx: SweepContext,
+    shutdown: asyncio.Event,
+    state: _ScheduledSweepState,
+    *,
+    resolve_cron_expr: Callable[[], str],
+    liveness_name: str,
+) -> _ScheduledTurn | None:
+    """Wait for the next scheduled fire, retry, or failover catch-up turn."""
+    while not shutdown.is_set():
+        if not ctx.deps.leading():
+            park_started_mono = time.monotonic()
+            park_started_utc = _utc_now()
+            while not shutdown.is_set() and not ctx.deps.leading():
+                await _park_while_not_leading(ctx.deps, shutdown, liveness_name=liveness_name)
+            if shutdown.is_set():
+                return None
+            now_utc = _utc_now()
+            # Why: taking the max of monotonic and UTC wall-clock deltas resists
+            # backward NTP jumps in production while letting virtual-UTC tests
+            # simulate long follower stays without wall-clock sleeps.
+            parked_secs = max(
+                time.monotonic() - park_started_mono,
+                (now_utc - park_started_utc).total_seconds(),
+            )
+            if state.retry_backoff is not None:
+                retry_horizon = max(
+                    _leader_failover_window_secs(ctx), _PRUNE_RETRY_BACKOFF_CAP_SECS
+                )
+                if parked_secs > retry_horizon:
+                    state.clear_retry()
+            just_promoted = True
+        else:
+            just_promoted = False
+            now_utc = _utc_now()
+
+        cron_expr = resolve_cron_expr()
+        next_fire: datetime = cr.croniter(cron_expr, now_utc).get_next(datetime).replace(tzinfo=UTC)
+        check_lane = _sub_daily(cron_expr)
+        failover_window = _leader_failover_window_secs(ctx)
+
+        if not check_lane and state.retry_backoff is None:
+            if state.armed_fire is not None:
+                elapsed = (now_utc - state.armed_fire).total_seconds()
+                if 0.0 <= elapsed <= failover_window:
+                    due_fire = state.armed_fire
+                    state.armed_fire = None
+                    if state.last_completed_date != due_fire.date():
+                        if not ctx.deps.leading():
+                            state.armed_fire = due_fire
+                            continue
+                        return _ScheduledTurn(
+                            next_fire=next_fire,
+                            check_lane=False,
+                            fire_date=due_fire.date(),
+                            catchup_fire=due_fire,
+                        )
+                elif elapsed > failover_window:
+                    state.armed_fire = None
+            if just_promoted and state.armed_fire is None:
+                prev_fire = _most_recent_scheduled_fire(cron_expr, now_utc)
+                if prev_fire is not None:
+                    elapsed = (now_utc - prev_fire).total_seconds()
+                    if (
+                        0.0 <= elapsed <= failover_window
+                        and state.last_completed_date != prev_fire.date()
+                    ):
+                        if not ctx.deps.leading():
+                            continue
+                        return _ScheduledTurn(
+                            next_fire=next_fire,
+                            check_lane=False,
+                            fire_date=prev_fire.date(),
+                            catchup_fire=prev_fire,
+                        )
+
+        if not check_lane and state.retry_backoff is None:
+            state.armed_fire = next_fire
+        demoted, demotion_before = _demotion_edge_and_count(ctx.deps)
+        woke_for_retry = await _sleep_until_next_attempt(
+            shutdown,
+            next_fire,
+            state.retry_backoff,
+            tick_period_secs=ctx.deps.settings.sweep_interval if check_lane else None,
+            demoted=demoted,
+        )
+        if shutdown.is_set():
+            return None
+        _, demotion_after = _demotion_edge_and_count(ctx.deps)
+        if not ctx.deps.leading() or demotion_after != demotion_before:
+            continue
+        state.armed_fire = None
+        if woke_for_retry:
+            fire_date = state.retry_fire_date or next_fire.date()
+        else:
+            state.clear_retry()
+            fire_date = next_fire.date()
+        return _ScheduledTurn(
+            next_fire=next_fire,
+            check_lane=check_lane,
+            fire_date=fire_date,
+        )
+    return None
+
+
 async def _sleep_until_next_attempt(
     shutdown: asyncio.Event,
     next_fire: datetime,
     retry_backoff: float | None,
     *,
     tick_period_secs: float | None = None,
+    demoted: asyncio.Event | None = None,
 ) -> bool:
     """Sleep until the next scheduled cron fire, or, after a failed
     attempt, the next backoff retry, whichever is earlier; interruptible
@@ -254,20 +442,31 @@ async def _sleep_until_next_attempt(
     the tick-bounded wake, so the ladder's semantics are identical on
     both paths.
 
-    Returns True when the wake was a backoff retry (the failure sequence
-    continues from its current rung); False when the scheduled fire
-    governs (a fresh sequence starts, so yesterday's capped rung does not
-    carry into today's attempt).
+    A ``LeaderFlag`` demotion edge (*demoted*) interrupts the wait so a
+    leader that loses the role parks immediately instead of holding a
+    dangling timer. An already-set edge is not awaited (it would return
+    at once and spin); the caller's transition fence handles that race.
+
+    Returns True when a backoff retry was planned earlier than the next
+    scheduled fire (the failure sequence continues from its current rung);
+    False when the scheduled fire governs (a fresh sequence starts, so
+    yesterday's capped rung does not carry into today's attempt). If
+    shutdown or demotion cuts the wait short while retry debt is pending,
+    this function still returns True, so callers must check shutdown and
+    leadership before acting on the return value.
     """
-    until_fire = max(0.0, (next_fire - datetime.now(UTC)).total_seconds())
+    until_fire = max(0.0, (next_fire - _utc_now()).total_seconds())
     if retry_backoff is not None:
         secs = min(retry_backoff, until_fire)
     elif tick_period_secs is not None:
         secs = min(until_fire, tick_period_secs)
     else:
         secs = until_fire
-    with contextlib.suppress(TimeoutError):
-        await asyncio.wait_for(shutdown.wait(), timeout=secs)
+    if demoted is not None and not demoted.is_set():
+        await _wait_for_any(shutdown, demoted, timeout=secs)
+    else:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(shutdown.wait(), timeout=secs)
     return retry_backoff is not None and retry_backoff < until_fire
 
 
@@ -275,7 +474,7 @@ def _sub_daily(cron_expr: str) -> bool:
     """Whether *cron_expr* fires more than once per UTC day — the
     RETENTION-CHECK LANE's predicate.
 
-    The day-latch (``last_pruned_date``) exists for the genuinely-daily
+    The day-latch (``state.last_completed_date``) exists for the genuinely-daily
     lane: a day that pruned is done. On a SUB-DAILY schedule the latch
     was a silent at-most-daily conversion (measured in the soak: 80+ minutes
     with ``*/5`` + a 180 s retention produced zero prunes and zero log
@@ -289,7 +488,7 @@ def _sub_daily(cron_expr: str) -> bool:
     on the same expression moments later) conservatively answers False —
     the daily lane's behavior, never an unvalidated fast lane."""
     try:
-        it = cr.croniter(cron_expr, datetime.now(UTC))
+        it = cr.croniter(cron_expr, _utc_now())
         first: datetime = it.get_next(datetime).replace(tzinfo=UTC)
         second: datetime = it.get_next(datetime).replace(tzinfo=UTC)
     except (ValueError, KeyError):  # pragma: no cover - the loop's own parse fires first
@@ -2106,8 +2305,8 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     nothing, no batch runs.
 
     DAILY LANE (daily-or-slower schedules): the once-per-SUCCESSFUL-
-    prune-per-day guard (``last_pruned_date``) is deliberate policy: a
-    day that pruned is done — and the latch's truth is SURFACED (the
+    prune-per-day guard (``state.last_completed_date``) is deliberate
+    policy: a day that pruned is done, and the latch's truth is SURFACED (the
     ``prune-skipped-day-latch`` event names every deferral; silence read
     as "nothing to prune" is the misleading operator signal).
 
@@ -2144,10 +2343,17 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     no batch tables yet) is warned and still lets the terminal prune's
     day complete; anything else re-raises into the loop's backstop, so a
     real defect hits the guard's fatal cap instead of retrying forever.
+
+    Non-leading workers park the loop with no timer, no database checkout,
+    no new retry debt, and no missed-fire warning, and the leader sleep wakes on
+    demotion. A daily fire missed within the derived leader failover window
+    is caught up on promotion and recorded as ``prune-fire-catchup``; the
+    originating scheduled fire's UTC date carries through day-latch checks
+    and stamps.
     """
-    guard = UnexpectedLoopErrorGuard("leader.prune")
-    last_pruned_date: date | None = None
-    retry_backoff: float | None = None
+    loop_name = "leader.prune"
+    guard = UnexpectedLoopErrorGuard(loop_name)
+    state = _ScheduledSweepState()
     lock_name = schema_lock_name("prune", ctx.deps.settings.schema_name)
     # Loop-invariant policy, built once for the process lifetime: the
     # breaker's latch state must outlive any single attempt (a database
@@ -2164,57 +2370,32 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
     drain_gate = _batch_drain_gate(
         ctx,
         shutdown,
-        loop_name="leader.prune",
+        loop_name=loop_name,
         period_secs=statement_timeout_ms / 1000.0,
     )
 
     while not shutdown.is_set():
-        now_utc = datetime.now(UTC)
-        cron_expr = ctx.deps.settings.prune_cron_expr or _schedule_utc_to_cron(
-            ctx.deps.settings.prune_schedule_utc
-        )
-        it = cr.croniter(cron_expr, now_utc)
-        next_fire: datetime = it.get_next(datetime).replace(tzinfo=UTC)
-        # a sub-daily schedule is a retention policy, not a daily appointment —
-        # the arm checks every leader tick (the sweep interval, well under any
-        # sane sub-daily retention) instead of sleeping to the next cron fire.
-        # The day-latch below does not gate this lane.
-        check_lane = _sub_daily(cron_expr)
-
-        woke_for_retry = await _sleep_until_next_attempt(
+        turn = await _await_scheduled_leader_turn(
+            ctx,
             shutdown,
-            next_fire,
-            retry_backoff,
-            tick_period_secs=ctx.deps.settings.sweep_interval if check_lane else None,
+            state,
+            resolve_cron_expr=lambda: (
+                ctx.deps.settings.prune_cron_expr
+                or _schedule_utc_to_cron(ctx.deps.settings.prune_schedule_utc)
+            ),
+            liveness_name=loop_name,
         )
-        if shutdown.is_set():
+        if turn is None:
             break
-        if not woke_for_retry:
-            # The scheduled fire governs this wake: a failure below starts
-            # a fresh backoff sequence, not a continuation of the previous
-            # one's capped rung.
-            retry_backoff = None
-
-        if not ctx.deps.leading():
-            # A wake that finds the pod leaderless is a missed fire, not a
-            # done day: the loop top recomputes the next fire from the cron
-            # expression, and for a daily cron that is tomorrow, so a
-            # seconds-scale leadership flap spanning the fire second would
-            # silently defer retention work by 24 hours. The failure half's
-            # backoff ladder covers the missed half too, each leaderless
-            # wake advances the rung, so the retry cadence during a
-            # sustained flap is bounded, and the first wake with leadership
-            # back lands the attempt within the day.
-            retry_backoff = _next_retry_backoff(retry_backoff)
-            log.warning(
-                "prune-fire-missed-leaderless",
+        if turn.catchup_fire is not None:
+            log.info(
+                "prune-fire-catchup",
                 kind="prune",
                 worker_id=str(ctx.worker_id),
-                retry_in_secs=retry_backoff,
+                scheduled_fire=turn.catchup_fire.isoformat(),
+                delay_secs=round(max(0.0, (_utc_now() - turn.catchup_fire).total_seconds()), 3),
             )
-            continue
-        today_utc = datetime.now(UTC).date()
-        if not check_lane and last_pruned_date == today_utc:
+        if not turn.check_lane and state.last_completed_date == turn.fire_date:
             # the deferral is a named event, never silence (the soak's
             # observation — the latch deferred every sub-daily fire for 80+
             # minutes with zero log lines, so silence read as "nothing to
@@ -2224,14 +2405,14 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                 "prune-skipped-day-latch",
                 kind="prune",
                 worker_id=str(ctx.worker_id),
-                pruned_date=today_utc.isoformat(),
-                next_fire=next_fire.isoformat(),
+                pruned_date=turn.fire_date.isoformat(),
+                next_fire=turn.next_fire.isoformat(),
             )
             # The day's prune is done, so a ladder armed by an earlier
             # miss or failure has nothing left to retry; clearing it
             # keeps the loop from waking at the rung cadence until the
             # next fire.
-            retry_backoff = None
+            state.clear_retry()
             continue
 
         try:
@@ -2246,12 +2427,22 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     # rate equal to the attempt rate means this worker never
                     # prunes at all.
                     record_lock_contention(lock_name)
-                    log.warning(
-                        "prune-skipped-advisory-lock-held",
-                        kind="prune",
-                        worker_id=str(ctx.worker_id),
-                        lock=lock_name,
-                    )
+                    if turn.catchup_fire is not None:
+                        retry_in_secs = state.arm_retry(turn.fire_date)
+                        log.warning(
+                            "prune-skipped-advisory-lock-held",
+                            kind="prune",
+                            worker_id=str(ctx.worker_id),
+                            lock=lock_name,
+                            retry_in_secs=retry_in_secs,
+                        )
+                    else:
+                        log.warning(
+                            "prune-skipped-advisory-lock-held",
+                            kind="prune",
+                            worker_id=str(ctx.worker_id),
+                            lock=lock_name,
+                        )
                     continue
 
                 attempt_start = time.monotonic()
@@ -2281,7 +2472,7 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                         # sleeping to tomorrow's fire. Partially-drained
                         # batches are already committed; the retry resumes the
                         # remainder at the (possibly latched) reduced tier.
-                        retry_backoff = _next_retry_backoff(retry_backoff)
+                        retry_in_secs = state.arm_retry(turn.fire_date)
                         if _is_deadline_family(exc):
                             record_sweep_timeout("prune")
                         log.error(
@@ -2289,7 +2480,7 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                             kind="prune",
                             error=repr(exc),
                             duration_ms=int((time.monotonic() - attempt_start) * 1000),
-                            retry_in_secs=retry_backoff,
+                            retry_in_secs=retry_in_secs,
                         )
                         continue
 
@@ -2343,13 +2534,13 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                             # per attempt. The predicate also covers a raw
                             # transaction_timeout, which is not a member of
                             # TRANSIENT_PG_ERRORS.
-                            retry_backoff = _next_retry_backoff(retry_backoff)
+                            retry_in_secs = state.arm_retry(turn.fire_date)
                             log.warning(
                                 "batch-prune-failed",
                                 kind="batch",
                                 worker_id=str(ctx.worker_id),
                                 error=repr(exc),
-                                retry_in_secs=retry_backoff,
+                                retry_in_secs=retry_in_secs,
                             )
                             continue
 
@@ -2382,11 +2573,11 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                         if shutdown.is_set():
                             log.info("prune-drain-cut-shutdown", **cut_fields)
                         else:
-                            retry_backoff = _next_retry_backoff(retry_backoff)
+                            retry_in_secs = state.arm_retry(turn.fire_date)
                             log.warning(
                                 "prune-drain-cut-demotion",
                                 **cut_fields,
-                                retry_in_secs=retry_backoff,
+                                retry_in_secs=retry_in_secs,
                             )
                         continue
 
@@ -2394,8 +2585,8 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     # every failure above left the latch unstamped, so the
                     # retry ladder (never tomorrow's cron fire) lands the
                     # remainder.
-                    last_pruned_date = today_utc
-                    retry_backoff = None
+                    state.last_completed_date = turn.fire_date
+                    state.clear_retry()
                     # A fully successful attempt is what resets the backstop's
                     # streak (the reset-on-success contract,
                     # worker/_transient.py): a skipped or failed day, even a
@@ -2418,7 +2609,7 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
                     # forget it whether the attempt succeeded, failed, or
                     # stopped on shutdown, so the once-a-day loop cannot
                     # read as a stale sibling between attempts.
-                    ctx.deps.liveness.forget("leader.prune")
+                    ctx.deps.liveness.forget(loop_name)
                     # A session-scoped lock outlives this attempt's
                     # transactions and dies only with its session, so the
                     # release is loud and self-recovering (see
@@ -2430,13 +2621,13 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             # The lock attempt itself failed, same failure half, same
             # ladder (a PG blip at 03:00 must not defer the prune to
             # tomorrow).
-            retry_backoff = _next_retry_backoff(retry_backoff)
+            retry_in_secs = state.arm_retry(turn.fire_date)
             log.warning(
                 "prune-lock-attempt-failed",
                 kind="prune_lock_failed",
                 worker_id=str(ctx.worker_id),
                 error=repr(exc),
-                retry_in_secs=retry_backoff,
+                retry_in_secs=retry_in_secs,
             )
         except Exception as exc:
             # Backstop (see _transient.py): the acquire and the lock probe
@@ -2448,7 +2639,7 @@ async def _prune_loop(ctx: SweepContext, shutdown: asyncio.Event) -> None:
             # few times, arm the retry ladder so the attempt re-runs on
             # the backoff cadence rather than tomorrow's fire, and go
             # deliberately fatal at the cap.
-            retry_backoff = _next_retry_backoff(retry_backoff)
+            state.arm_retry(turn.fire_date)
             guard.unexpected(exc)
 
 
@@ -2463,10 +2654,17 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
     parameterized loop would risk reordering the demotion-cut latch and the
     ``leading()`` read whose no-await-between-them contract the demotion race
     tests pin, so the two loops stay line-aligned by review instead.
+
+    Non-leading workers park the loop with no timer, no database checkout,
+    no new retry debt, and no missed-fire warning, and the leader sleep wakes on
+    demotion. A daily fire missed within the derived leader failover window
+    is caught up on promotion and recorded as ``archive-expiry-fire-catchup``;
+    the originating scheduled fire's UTC date carries through day-latch
+    checks and stamps.
     """
-    guard = UnexpectedLoopErrorGuard("leader.archive_expiry")
-    last_expiry_date: date | None = None
-    retry_backoff: float | None = None
+    loop_name = "leader.archive_expiry"
+    guard = UnexpectedLoopErrorGuard(loop_name)
+    state = _ScheduledSweepState()
     lock_name = schema_lock_name("archive_expiry", ctx.deps.settings.schema_name)
     # Same loop-invariant policy as _prune_loop: the latch outlives any
     # single attempt, and the batch bound derives from the dispatcher
@@ -2481,61 +2679,44 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
     drain_gate = _batch_drain_gate(
         ctx,
         shutdown,
-        loop_name="leader.archive_expiry",
+        loop_name=loop_name,
         period_secs=statement_timeout_ms / 1000.0,
     )
 
     while not shutdown.is_set():
-        now_utc = datetime.now(UTC)
-        cron_expr = ctx.deps.settings.archive_expiry_cron_expr or _schedule_utc_to_cron(
-            ctx.deps.settings.archive_expiry_schedule_utc
-        )
-        it = cr.croniter(cron_expr, now_utc)
-        next_fire: datetime = it.get_next(datetime).replace(tzinfo=UTC)
-        # a sub-daily archive-expiry schedule checks every leader tick; the
-        # day-latch below does not gate this lane.
-        check_lane = _sub_daily(cron_expr)
-
-        woke_for_retry = await _sleep_until_next_attempt(
+        turn = await _await_scheduled_leader_turn(
+            ctx,
             shutdown,
-            next_fire,
-            retry_backoff,
-            tick_period_secs=ctx.deps.settings.sweep_interval if check_lane else None,
+            state,
+            resolve_cron_expr=lambda: (
+                ctx.deps.settings.archive_expiry_cron_expr
+                or _schedule_utc_to_cron(ctx.deps.settings.archive_expiry_schedule_utc)
+            ),
+            liveness_name=loop_name,
         )
-        if shutdown.is_set():
+        if turn is None:
             break
-        if not woke_for_retry:
-            # The scheduled fire governs this wake: a failure below starts
-            # a fresh backoff sequence (same rule as _prune_loop).
-            retry_backoff = None
-
-        if not ctx.deps.leading():
-            # Same missed-fire contract as _prune_loop: the loop top would
-            # recompute the next fire from the daily cron (tomorrow), so a
-            # leadership flap at the fire second defers archive expiry by
-            # a day unless the miss arms the backoff ladder.
-            retry_backoff = _next_retry_backoff(retry_backoff)
-            log.warning(
-                "archive-expiry-fire-missed-leaderless",
+        if turn.catchup_fire is not None:
+            log.info(
+                "archive-expiry-fire-catchup",
                 kind="archive_expiry",
                 worker_id=str(ctx.worker_id),
-                retry_in_secs=retry_backoff,
+                scheduled_fire=turn.catchup_fire.isoformat(),
+                delay_secs=round(max(0.0, (_utc_now() - turn.catchup_fire).total_seconds()), 3),
             )
-            continue
-        today_utc = datetime.now(UTC).date()
-        if not check_lane and last_expiry_date == today_utc:
+        if not turn.check_lane and state.last_completed_date == turn.fire_date:
             # the record states when the latch defers and what it defers to —
             # never silence.
             log.info(
                 "archive-expiry-skipped-day-latch",
                 kind="archive_expiry",
                 worker_id=str(ctx.worker_id),
-                expired_date=today_utc.isoformat(),
-                next_fire=next_fire.isoformat(),
+                expired_date=turn.fire_date.isoformat(),
+                next_fire=turn.next_fire.isoformat(),
             )
             # The day's expiry is done, same ladder-clearing rule as
             # _prune_loop's date gate.
-            retry_backoff = None
+            state.clear_retry()
             continue
 
         try:
@@ -2551,12 +2732,22 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
                     # rate equal to the attempt rate means this worker never
                     # expires archives at all.
                     record_lock_contention(lock_name)
-                    log.warning(
-                        "archive-expiry-skipped-advisory-lock-held",
-                        kind="archive_expiry",
-                        worker_id=str(ctx.worker_id),
-                        lock=lock_name,
-                    )
+                    if turn.catchup_fire is not None:
+                        retry_in_secs = state.arm_retry(turn.fire_date)
+                        log.warning(
+                            "archive-expiry-skipped-advisory-lock-held",
+                            kind="archive_expiry",
+                            worker_id=str(ctx.worker_id),
+                            lock=lock_name,
+                            retry_in_secs=retry_in_secs,
+                        )
+                    else:
+                        log.warning(
+                            "archive-expiry-skipped-advisory-lock-held",
+                            kind="archive_expiry",
+                            worker_id=str(ctx.worker_id),
+                            lock=lock_name,
+                        )
                     continue
 
                 attempt_start = time.monotonic()
@@ -2574,17 +2765,17 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
                         # is not stamped and the ladder arms - the
                         # remainder is retried on the ladder instead of
                         # waiting for the next cron fire (up to 24h).
-                        retry_backoff = _next_retry_backoff(retry_backoff)
+                        retry_in_secs = state.arm_retry(turn.fire_date)
                         log.warning(
                             "archive-expiry-drain-cut-demotion",
                             kind="archive_expiry",
                             worker_id=str(ctx.worker_id),
                             deleted_so_far=result.total_deleted,
-                            retry_in_secs=retry_backoff,
+                            retry_in_secs=retry_in_secs,
                         )
                     else:
-                        last_expiry_date = today_utc
-                        retry_backoff = None
+                        state.last_completed_date = turn.fire_date
+                        state.clear_retry()
                         # Reset-on-success, same contract as _prune_loop's
                         # guard: only a completed attempt buys the streak
                         # down. The demotion-cut day above is not a
@@ -2602,7 +2793,7 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
                 except Exception as exc:
                     # Same failure half as _prune_loop: retry on the ladder,
                     # never a second successful expiry in one day.
-                    retry_backoff = _next_retry_backoff(retry_backoff)
+                    retry_in_secs = state.arm_retry(turn.fire_date)
                     if _is_deadline_family(exc):
                         record_sweep_timeout("archive_expiry")
                     log.error(
@@ -2610,25 +2801,25 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
                         kind="archive_expiry",
                         error=repr(exc),
                         duration_ms=int((time.monotonic() - attempt_start) * 1000),
-                        retry_in_secs=retry_backoff,
+                        retry_in_secs=retry_in_secs,
                     )
                 finally:
                     # Attempt-scoped detector-2 registration, same as
                     # _prune_loop's forget.
-                    ctx.deps.liveness.forget("leader.archive_expiry")
+                    ctx.deps.liveness.forget(loop_name)
                     # Same session-scoped-lock discipline as _prune_loop's
                     # finally: loud, self-recovering release, a suppressed
                     # failure would strand the fleet's archive-expiry lock
                     # on the pooled session until pool recycle.
                     await _release_session_lock(conn, lock_name, kind="archive_expiry")
         except TRANSIENT_PG_ERRORS as exc:
-            retry_backoff = _next_retry_backoff(retry_backoff)
+            retry_in_secs = state.arm_retry(turn.fire_date)
             log.warning(
                 "archive-expiry-lock-attempt-failed",
                 kind="archive_expiry_lock_failed",
                 worker_id=str(ctx.worker_id),
                 error=repr(exc),
-                retry_in_secs=retry_backoff,
+                retry_in_secs=retry_in_secs,
             )
         except Exception as exc:
             # Backstop (see _transient.py), same rationale as
@@ -2636,7 +2827,7 @@ async def _archive_expiry_loop(ctx: SweepContext, shutdown: asyncio.Event) -> No
             # attempt body's broad failure half, and a non-transient shape
             # there must count loudly and retry on the ladder, not tear
             # the worker down for a once-a-day sweep's blip.
-            retry_backoff = _next_retry_backoff(retry_backoff)
+            state.arm_retry(turn.fire_date)
             guard.unexpected(exc)
 
 

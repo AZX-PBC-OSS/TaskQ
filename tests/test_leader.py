@@ -18,6 +18,7 @@ import asyncpg
 import pytest
 import structlog.testing
 
+import taskq.worker._leader_shared as leader_shared_mod
 import taskq.worker.leader as leader_mod
 from taskq._ids import new_job_id, new_uuid
 from taskq.auth import PgCredential, ReloadSchedule, make_dedicated_conn_factory, with_lease_slot
@@ -1896,7 +1897,7 @@ class _SpacedCroniter:
 
 
 async def test_prune_loop_date_guard_prevents_double_run(monkeypatch: Any) -> None:  # type: ignore[reportUnknownParameterType]
-    """The DAILY lane: _prune_loop skips when last_pruned_date == today
+    """The DAILY lane: _prune_loop skips when state.last_completed_date == today
     (UTC) — and the SKIP IS SURFACED (the D2 soak's P1 fix (a): the
     latch's deferral is a NAMED event, never silence — 80+ minutes of
     ``*/5`` fires deferred silently read as "nothing to prune" while 88k
@@ -2024,7 +2025,7 @@ async def test_prune_loop_sub_daily_retention_lane_checks_every_tick(monkeypatch
 
 
 async def test_archive_expiry_loop_date_guard_prevents_double_run(monkeypatch: Any) -> None:  # type: ignore[reportUnknownParameterType]
-    """_archive_expiry_loop skips when last_expiry_date == today (UTC)."""
+    """_archive_expiry_loop skips when state.last_completed_date == today (UTC)."""
     import croniter as croniter_mod
 
     expiry_result_rows = [
@@ -2800,6 +2801,7 @@ async def test_prune_loop_batch_prune_unexpected_error_is_fatal_at_the_guard_cap
         retry_backoff: float | None,
         *,
         tick_period_secs: float | None = None,
+        demoted: asyncio.Event | None = None,
     ) -> bool:
         if retry_backoff is not None:
             retry_delays.append(retry_backoff)
@@ -8538,6 +8540,7 @@ async def test_capacity_drain_loop_leaks_neither_subscription_nor_waiter(
         return created
 
     patch_ns(monkeypatch, leader_mod, "asyncio", create_task=_recording_create_task)
+    patch_ns(monkeypatch, leader_shared_mod, "asyncio", create_task=_recording_create_task)
 
     task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
     for _ in range(2):
@@ -8592,6 +8595,7 @@ async def test_capacity_drain_loop_cancellation_reaps_waiters_and_subscription(
         return created
 
     patch_ns(monkeypatch, leader_mod, "asyncio", create_task=_recording_create_task)
+    patch_ns(monkeypatch, leader_shared_mod, "asyncio", create_task=_recording_create_task)
     task = asyncio.create_task(leader._wf_emit_capacity_drain_loop(shutdown))  # pyright: ignore[reportPrivateUsage]
     deps.lead(_leader_term())
     await wait_for_condition(

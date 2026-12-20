@@ -423,6 +423,75 @@ async def test_retry_rung_no_earlier_than_the_fire_is_the_scheduled_fire() -> No
     )
 
 
+async def test_sleep_until_next_attempt_wakes_immediately_on_demoted() -> None:
+    """A leader waiting for a distant fire wakes as soon as the demotion edge
+    fires instead of holding the timer until shutdown or the scheduled fire."""
+    shutdown = asyncio.Event()
+    demoted = asyncio.Event()
+    fire = datetime.now(UTC) + timedelta(seconds=30)
+    task = asyncio.create_task(_sleep_until_next_attempt(shutdown, fire, None, demoted=demoted))
+    try:
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not task.done(), "the leader sleep must still be waiting before demotion"
+
+        demoted.set()
+        woke_for_retry = await asyncio.wait_for(task, timeout=1.0)
+
+        assert woke_for_retry is False
+        assert not shutdown.is_set()
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+async def test_sleep_until_next_attempt_does_not_spin_on_an_already_set_demoted_edge() -> None:
+    """An already-set demoted edge is not awaited as a wake signal: it would
+    return at once and spin the loop while the pod is still leading."""
+    shutdown = asyncio.Event()
+    demoted = asyncio.Event()
+    demoted.set()
+    fire = datetime.now(UTC) + timedelta(seconds=30)
+    task = asyncio.create_task(_sleep_until_next_attempt(shutdown, fire, None, demoted=demoted))
+    try:
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not task.done(), "an already-set demoted edge must not short-circuit the sleep"
+
+        shutdown.set()
+        await asyncio.wait_for(task, timeout=1.0)
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+async def test_sleep_until_next_attempt_returns_cleanly_when_shutdown_wins() -> None:
+    """Shutdown ends the bounded sleep cleanly, before any fire or demotion."""
+    shutdown = asyncio.Event()
+    demoted = asyncio.Event()
+    fire = datetime.now(UTC) + timedelta(seconds=30)
+    task = asyncio.create_task(_sleep_until_next_attempt(shutdown, fire, 5.0, demoted=demoted))
+    try:
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert not task.done()
+
+        shutdown.set()
+        woke_for_retry = await asyncio.wait_for(task, timeout=1.0)
+
+        assert woke_for_retry is True
+        assert shutdown.is_set()
+    finally:
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
 # ── _release_session_lock behavioral coverage & transient_errors ─────────
 
 

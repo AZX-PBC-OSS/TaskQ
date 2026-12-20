@@ -3,9 +3,10 @@ A single elected leader per cluster runs cooperative maintenance loops inside
 one asyncio.TaskGroup: election, watchdog, scheduled-wake, cron, recovery
 sweeps, retention, queue-cap reconciliation, and queue/rate-limit sampling.
 Non-leader pods retry election periodically and park the scheduled-wake,
-cron, and capacity-drain loops - no timer, no capacity subscription - until
-the role arrives; the backlog detector is the deliberate exception (every
-worker samples; see ``_backlog_detection_loop``).
+cron, capacity-drain, prune, and archive-expiry loops - no timer, no capacity
+subscription, no missed-fire warnings - until the role arrives; the backlog
+detector is the deliberate exception (every worker samples; see
+``_backlog_detection_loop``).
 Leadership is a row lease in ``maintenance_leader``: the holder writes an
 ``expires_at`` it chose from ``leader_lease`` and renews it every heartbeat
 interval, and any pod may take the row over once that instant has passed.
@@ -117,7 +118,6 @@ from taskq._close import (
     log_conn_timeout_terminating,
 )
 from taskq._json import dumps_str
-from taskq._reaper import reap_cancelled_child
 from taskq.auth import (
     credential_provider_of,
     promote_lease_slot,
@@ -175,7 +175,9 @@ from taskq.worker._leader_shared import (
     _load_actor_retention_overrides,
     _metric_duration,
     _metric_rows,
+    _park_while_not_leading,
     _schedule_utc_to_cron,
+    _wait_for_any,
     archive_expiry_sweep,
     cleanup_stale_workers,
     complete_stale_batches,
@@ -769,65 +771,14 @@ class MaintenanceLeader:
         *events: asyncio.Event,
         timeout: float | None = None,  # noqa: ASYNC109  # Why: a bounded wait is the point - the tick cadence and wake jitter are per-call deadlines, not an enclosing asyncio.timeout scope; the repo's established wait-helper shape.
     ) -> None:
-        """Return once the first of *events* is set, reaping the others.
-
-        With *timeout*, return once the first of *events* is set or the
-        timeout lapses, whichever comes first - the bounded-wait shape
-        the tick cadence and the wake jitter need.
-
-        Leadership acquisition, the demotion edge, a subscription's own wake
-        and shutdown are distinct wake signals, and a loop that waits on one
-        alone misses the others. Callers re-read their gate after the return
-        - the events are signals, never the decision.
-
-        Every waiter is a task, so every exit path - including the loop's
-        own cancellation by run()'s TaskGroup - must cancel and reap all of
-        them: a leaked ``Event.wait`` outlives its loop and keeps writing
-        state a later generation owns. Cancel them all first, then reap
-        each, never cancel-and-reap one at a time (a reaper's own concurrent
-        cancellation re-raising out of the first reap would orphan the
-        second waiter). Our own cancellation still propagates, after the
-        bounded reap.
-        """
-        waiters = [asyncio.create_task(event.wait()) for event in events]
-        try:
-            await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
-        finally:
-            pending = [t for t in waiters if not t.done()]
-            for t in pending:
-                t.cancel()
-            own: asyncio.CancelledError | None = None
-            for t in pending:
-                try:
-                    await reap_cancelled_child(t)
-                except asyncio.CancelledError as exc:
-                    own = exc
-            if own is not None:
-                raise own
+        """Delegate to the shared bounded waiter (see ``_leader_shared``)."""
+        await _wait_for_any(*events, timeout=timeout)
 
     async def _park_while_not_leading(
         self, shutdown: asyncio.Event, *, liveness_name: str | None = None
     ) -> None:
-        """Park a leader-gated loop until this pod leads again, or shutdown.
-
-        ``liveness_name`` drops that loop's detector-2 registration: a parked
-        loop cannot tick, and a lingering entry would force-exit a healthy
-        follower a grace period after every ordinary leadership change.
-
-        The flag-up/trust-lapsed shape needs its own arm. ``is_leader`` is a
-        level, so a pod whose term trust expired while the election loop is
-        still standing down (one bounded retry or one probe await away) has
-        the flag SET and ``leading()`` false - awaiting that flag returns at
-        once and the loop spins hot, on the very path that must stay idle.
-        That shape waits out one second instead, the cadence the election
-        loop itself uses to reach the stand-down that clears the flag.
-        """
-        if liveness_name is not None:
-            self._deps.liveness.forget(liveness_name)
-        if self._deps.is_leader.is_set():
-            await _sleep_interruptible(shutdown, 1.0)
-            return
-        await self._wait_for_any(self._deps.is_leader, shutdown)
+        """Delegate to the shared follower park (see ``_leader_shared``)."""
+        await _park_while_not_leading(self._deps, shutdown, liveness_name=liveness_name)
 
     async def _follower_park(self) -> None:
         """Park one election cycle: a heartbeat tick, or a peer's resign wake.

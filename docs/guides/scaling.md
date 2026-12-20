@@ -79,8 +79,20 @@ lives in `{schema}.maintenance_leader`, and the courtesy advisory lock name is
 schema-qualified, so each schema in a shared database elects its own leader.
 
 Followers are not idle replicas. Every worker dispatches and runs jobs.
-Leadership gates only the repair loops: lock reclaim, deadline sweeps,
-scheduled promotion, cron, prune, and archive expiry.
+Leadership gates only the maintenance loops: lock reclaim, deadline sweeps,
+scheduled promotion, cron, prune, and archive expiry. Followers park the prune
+and archive-expiry loops with no timers and no missed-fire warnings, and a
+leader waiting between fires parks immediately on demotion. If a daily fire
+falls inside the failover window (resolved leader lease plus heartbeat interval
+plus twice the dispatcher command timeout plus twice the larger of reload
+factory timeout and Postgres connect timeout; 120 s at the defaults), the next
+leader catches it up and logs an INFO `prune-fire-catchup` or
+`archive-expiry-fire-catchup` event; a longer leaderless gap waits for the next
+scheduled fire once no retry debt remains. A failed or demotion-cut attempt
+arms the intra-day backoff ladder (60 s doubling, capped at 30 minutes), a
+follower stay shorter than the longer of the failover window and that cap
+preserves the debt, and the same pod regaining leadership finishes the
+unfinished day at its backoff wake.
 
 Failover from a leader that dies without a graceful stop is bounded by
 `TASKQ_LEADER_LEASE + TASKQ_HEARTBEAT_INTERVAL` (40 s + 10 s at the defaults),

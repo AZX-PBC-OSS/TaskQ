@@ -9,6 +9,7 @@ from either of them.
 """
 
 import asyncio
+import contextlib
 import re
 import time
 from collections.abc import Callable, Sequence
@@ -19,6 +20,7 @@ from uuid import UUID
 import asyncpg
 import structlog
 
+from taskq._reaper import cancel_and_reap_tasks
 from taskq.actor_config import normalize_retention_days
 from taskq.backend._batch_sql import open_member_where
 from taskq.backend._protocol import Backend, ConnLike
@@ -71,6 +73,53 @@ __all__ = [
 ]
 
 log: structlog.stdlib.BoundLogger = get_logger(__name__)
+
+
+async def _wait_for_any(
+    *events: asyncio.Event,
+    timeout: float | None = None,  # noqa: ASYNC109  # Why: per-call bounded wait matching the leader loop's established wait-helper shape.
+) -> None:
+    """Wait until any of *events* is set or *timeout* elapses, reaping waiters.
+
+    Waiter tasks are always created and awaited through ``asyncio.wait`` so
+    callers still yield to the event loop when an event is already set or
+    *timeout* is non-positive. Callers re-read their gate after the return
+    because events are wake signals, never decisions. Every exit path cancels
+    and reaps all pending waiter tasks before returning or propagating the
+    caller's own cancellation.
+    """
+    waiters = [asyncio.create_task(event.wait()) for event in events]
+    try:
+        await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)
+    finally:
+        await cancel_and_reap_tasks(waiters)
+
+
+async def _park_while_not_leading(  # pyright: ignore[reportUnusedFunction]  # Why: imported by leader.py and _leader_sweeps.py
+    deps: WorkerDeps,
+    shutdown: asyncio.Event,
+    *,
+    liveness_name: str | None = None,
+) -> None:
+    """Park a leader-gated loop until this pod leads again, or shutdown.
+
+    ``liveness_name`` drops the loop's detector-2 registration so a parked
+    follower is never mistaken for a stale loop. A set ``is_leader`` with a
+    lapsed term waits one election stand-down cadence instead of spinning on an
+    already-set event while the election loop clears the flag.
+    """
+    if liveness_name is not None:
+        deps.liveness.forget(liveness_name)
+    if shutdown.is_set():
+        return
+    if deps.is_leader.is_set():
+        # Flag-up / trust-lapsed window: wait one election stand-down cadence
+        # rather than spinning on an already-set event.
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(shutdown.wait(), timeout=1.0)
+        return
+    await _wait_for_any(deps.is_leader, shutdown)
+
 
 _TERMINAL_NOT_IN = "NOT IN (" + ",".join(f"'{s}'" for s in TERMINAL_STATUSES) + ")"
 

@@ -21,15 +21,25 @@ operator to ignore exactly the signal that would matter.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
+import structlog
 
-from taskq._ids import new_base62
+from taskq._ids import new_base62, new_uuid
 from taskq.backend.clock import SystemClock
+from taskq.constants import schema_lock_name
 from taskq.testing.assertions import wait_for_condition
 from taskq.worker.leader import MaintenanceLeader
 from tests._fleet import Fleet, Pod, open_fleet
+from tests._leader_sweep_fixtures import (
+    RetentionLoopObserver,
+    VirtualUtcClock,
+    install_virtual_retention_clock,
+)
+from tests._wf_fixtures import StatementRecordingPool
 
 # Election turnover is paced by the heartbeat and the sweep loop, so
 # these tests wait on real elections rather than on a simulated clock:
@@ -53,6 +63,27 @@ _LEADER_SETTINGS = {"heartbeat_interval": "0.5", "lock_lease": "4.0"}
 # to turn, rather than asserting on a shorter wait and hoping.
 _SWEEPING_LEADER_SETTINGS = {**_LEADER_SETTINGS, "sweep_interval": "1.0"}
 
+# The failover window is pinned to 2.0 + 0.5 + 2*5.0 + 2*max(30.0, 10.0) = 72.5 s:
+# the 03:00:30 failover is inside it, while the 14:00 handover is far outside.
+_DAILY_RETENTION_SETTINGS = {
+    **_LEADER_SETTINGS,
+    "leader_lease": "2.0",
+    "dispatcher_command_timeout": "5.0",
+    "reload_factory_timeout": "30.0",
+    "prune_cron_expr": "0 3 * * *",
+    "archive_expiry_cron_expr": "0 4 * * *",
+    "prune_retention_succeeded": "0s",
+    "archive_retention_period": "0s",
+}
+
+
+def _start_leader_with_handle(
+    pod: Pod,
+) -> tuple[MaintenanceLeader, asyncio.Event, asyncio.Task[None]]:
+    leader = MaintenanceLeader(pod.deps, pod.worker_id, pod.backend, clock=SystemClock())
+    stop = asyncio.Event()
+    return leader, stop, asyncio.create_task(leader.run(stop))
+
 
 def _start_leader(pod: Pod) -> tuple[asyncio.Event, asyncio.Task[None]]:
     """Run the production election loop for this pod.
@@ -60,9 +91,100 @@ def _start_leader(pod: Pod) -> tuple[asyncio.Event, asyncio.Task[None]]:
     Returns the stop event and the running task: a caller sets the event
     to take this pod out of the election, exactly as its shutdown does.
     """
-    leader = MaintenanceLeader(pod.deps, pod.worker_id, pod.backend, clock=SystemClock())
-    stop = asyncio.Event()
-    return stop, asyncio.create_task(leader.run(stop))
+    _leader, stop, task = _start_leader_with_handle(pod)
+    return stop, task
+
+
+def _wrap_pod_pools(fleet: Fleet) -> dict[str, StatementRecordingPool]:
+    proxies: dict[str, StatementRecordingPool] = {}
+    for pod in fleet.pods:
+        proxy = StatementRecordingPool(pod.deps.dispatcher_pool)
+        pod.deps.dispatcher_pool = proxy  # type: ignore[assignment]  # Why: the statement-recording proxy delegates acquire() to the real pool and only observes SQL.
+        proxies[pod.name] = proxy
+    return proxies
+
+
+def _lock_probes(proxy: StatementRecordingPool, lock_name: str) -> int:
+    return sum(
+        1
+        for sql, args in proxy.statements
+        if "pg_try_advisory_lock" in sql and args and args[0] == lock_name
+    )
+
+
+async def _seed_terminal_job(fleet: Fleet, *, tag: str) -> None:
+    await fleet.fetch(
+        'INSERT INTO "{schema}".jobs '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, priority, "
+        "scheduled_at, finished_at, tags, payload_schema_ver) "
+        "VALUES ($1, $2, $3, $4::jsonb, 3, $5, $6::{schema}.job_status, 0, $7, $8, "
+        "$9::text[], 1)",
+        new_uuid(),
+        _ACTOR,
+        _QUEUE,
+        '{"v": 1}',
+        "transient",
+        "succeeded",
+        datetime.now(UTC),
+        datetime.now(UTC) - timedelta(minutes=5),
+        [tag],
+    )
+
+
+async def _seed_expired_archive_row(fleet: Fleet, *, tag: str) -> None:
+    now = datetime.now(UTC)
+    await fleet.fetch(
+        'INSERT INTO "{schema}".jobs_archive '
+        "(id, actor, queue, payload, max_attempts, retry_kind, status, priority, "
+        "scheduled_at, finished_at, archived_at, expire_at, tags, metadata, "
+        "payload_schema_ver) "
+        "VALUES ($1, $2, $3, $4::jsonb, 3, $5, $6::{schema}.job_status, 0, $7, $8, "
+        "$9, $10, $11::text[], $12::jsonb, 1)",
+        new_uuid(),
+        _ACTOR,
+        _QUEUE,
+        '{"v": 1}',
+        "transient",
+        "succeeded",
+        now,
+        now - timedelta(days=31),
+        now - timedelta(days=30),
+        now - timedelta(minutes=5),
+        [tag],
+        "{}",
+    )
+
+
+async def _tagged_count(fleet: Fleet, table: str, tag: str) -> int:
+    assert table in {"jobs", "jobs_archive"}
+    rows = await fleet.fetch(
+        f'SELECT count(*) AS n FROM "{{schema}}".{table} WHERE tags @> ARRAY[$1::text]',  # noqa: S608  # Why: table is narrowed to the two module-owned tagged tables above; the schema is the fixture identifier.
+        tag,
+    )
+    return int(rows[0]["n"])
+
+
+async def _stop_leader_silently(
+    leader: MaintenanceLeader, pod: Pod, task: asyncio.Task[None]
+) -> None:
+    """Cancel a leader without its resign write, then clear its role flag."""
+
+    async def _no_resign() -> bool:
+        return False
+
+    leader.resign = _no_resign  # type: ignore[method-assign]  # Why: SIGKILL leaves the lease row to lapse; suppressing only the graceful delete reproduces that.
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+    pod.deps.stop_leading()
+
+
+def _event_names(captured: list[dict[str, Any]], start: int = 0) -> set[str]:
+    return {str(event.get("event")) for event in captured[start:]}
+
+
+def _retention_liveness_entries(pod: Pod) -> set[str]:
+    return {"leader.prune", "leader.archive_expiry"} & set(pod.deps.liveness.ages())
 
 
 async def _elected_count(fleet: Fleet) -> int:
@@ -318,3 +440,263 @@ async def test_losing_an_election_is_not_reported_as_a_failure(
         finally:
             stop_b.set()
             await task_b
+
+
+async def test_three_leader_daily_retention_parks_followers_and_bounds_failover_catchup(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Three real leaders share one daily retention schedule in PostgreSQL.
+
+    Phase 1 proves steady-state: one elected leader archives terminal jobs
+    and deletes expired archive rows at 03:00/04:00 UTC while both parked
+    followers probe no retention lock and register no retention liveness.
+    Phase 2 proves a failover spanning the next day's 03:00 fire catches up
+    inside the derived failover window and records the INFO catch-up event.
+    Phase 3 proves a daytime rolling handover at 14:00 does not run the
+    missed fire off-window and leaves newly eligible rows untouched.
+    """
+    schema = f"fleet_retention_{new_base62()}".lower()
+    day1_0300 = datetime(2026, 1, 2, 3, 0, 0, tzinfo=UTC)
+    day1_0400 = datetime(2026, 1, 2, 4, 0, 0, tzinfo=UTC)
+    day1_after_0400 = datetime(2026, 1, 2, 4, 0, 10, tzinfo=UTC)
+    day2_0300 = datetime(2026, 1, 3, 3, 0, 0, tzinfo=UTC)
+    day2_0400 = datetime(2026, 1, 3, 4, 0, 0, tzinfo=UTC)
+    day2_after_0400 = datetime(2026, 1, 3, 4, 0, 10, tzinfo=UTC)
+    day3_0300 = datetime(2026, 1, 4, 3, 0, 0, tzinfo=UTC)
+    day3_0400 = datetime(2026, 1, 4, 4, 0, 0, tzinfo=UTC)
+    clock = VirtualUtcClock(datetime(2026, 1, 2, 2, 59, 0, tzinfo=UTC))
+    install_virtual_retention_clock(monkeypatch, clock, virtual_wait=True)
+    observer = RetentionLoopObserver(monkeypatch)
+    lock_prune = schema_lock_name("prune", schema)
+    lock_archive = schema_lock_name("archive_expiry", schema)
+    missed_events = {
+        "prune-fire-missed-leaderless",
+        "archive-expiry-fire-missed-leaderless",
+    }
+    catchup_events = {"prune-fire-catchup", "archive-expiry-fire-catchup"}
+
+    async with open_fleet(
+        pg_dsn,
+        schema=schema,
+        pods=("pod-1", "pod-2", "pod-3"),
+        actors=((_ACTOR, _QUEUE),),
+        settings_overrides=_DAILY_RETENTION_SETTINGS,
+    ) as fleet:
+        proxies = _wrap_pod_pools(fleet)
+        runners = {pod.name: _start_leader_with_handle(pod) for pod in fleet.pods}
+        tasks = [task for _leader, _stop, task in runners.values()]
+
+        phase1_terminal = "fleet-retention-phase1-terminal"
+        phase1_expired = "fleet-retention-phase1-archive"
+        phase2_terminal = "fleet-retention-phase2-terminal"
+        phase2_expired = "fleet-retention-phase2-archive"
+        phase3_terminal = "fleet-retention-phase3-terminal"
+        phase3_expired = "fleet-retention-phase3-archive"
+
+        with structlog.testing.capture_logs() as captured:
+            try:
+                await wait_for_condition(
+                    lambda: any(pod.deps.is_leader.is_set() for pod in fleet.pods),
+                    description="a pod won the initial leader election",
+                    timeout=10.0,
+                )
+                await wait_for_condition(
+                    lambda: (
+                        observer.count_for(day1_0300) >= 1 and observer.count_for(day1_0400) >= 1
+                    ),
+                    description="the leader's retention loops armed their daily waits",
+                    timeout=10.0,
+                )
+                leader_row = await _leader_row(fleet)
+                leader_pod = next(pod for pod in fleet.pods if pod.worker_id == leader_row)
+                followers = [pod for pod in fleet.pods if pod is not leader_pod]
+
+                # Phase 1: a daily fire at 03:00 archives terminal rows; the
+                # 04:00 archive-expiry fire deletes expired archive rows.
+                await _seed_terminal_job(fleet, tag=phase1_terminal)
+                await _seed_expired_archive_row(fleet, tag=phase1_expired)
+
+                clock.advance_to(day1_0300)
+                await wait_for_condition(
+                    lambda: _terminal_job_archived(fleet, phase1_terminal),
+                    description="the 03:00 leader archived the phase1 terminal job",
+                    timeout=10.0,
+                )
+                await wait_for_condition(
+                    lambda: observer.count_for(day2_0300) >= 1,
+                    description="the prune loop armed the next day's fire",
+                    timeout=10.0,
+                )
+
+                clock.advance_to(day1_after_0400)
+                await wait_for_condition(
+                    lambda: _archive_rows_expired(fleet, phase1_terminal, phase1_expired),
+                    description="the 04:00 leader deleted expired archive rows",
+                    timeout=10.0,
+                )
+                await wait_for_condition(
+                    lambda: observer.count_for(day2_0400) >= 1,
+                    description="the archive-expiry loop armed the next day's fire",
+                    timeout=10.0,
+                )
+
+                assert {"prune-completed", "archive-expiry-completed"} <= _event_names(captured)
+                assert _lock_probes(proxies[leader_pod.name], lock_prune) >= 1
+                assert _lock_probes(proxies[leader_pod.name], lock_archive) >= 1
+                for follower in followers:
+                    assert _lock_probes(proxies[follower.name], lock_prune) == 0, (
+                        f"follower {follower.name} probed the prune advisory lock"
+                    )
+                    assert _lock_probes(proxies[follower.name], lock_archive) == 0, (
+                        f"follower {follower.name} probed the archive-expiry advisory lock"
+                    )
+                    assert _retention_liveness_entries(follower) == set()
+                for pod in fleet.pods:
+                    assert pod.deps.liveness.stale() == []
+                assert not (_event_names(captured) & missed_events)
+
+                # Phase 2: the leader disappears before the next day's 03:00
+                # fire. A survivor wins the lapsed lease at 03:00:30 and
+                # catches up the fire inside the failover window.
+                clock.advance_to(datetime(2026, 1, 3, 2, 59, 55, tzinfo=UTC))
+                phase2_log_start = len(captured)
+                old_leader, _old_stop, old_task = runners[leader_pod.name]
+                await _stop_leader_silently(old_leader, leader_pod, old_task)
+
+                clock.advance_to(datetime(2026, 1, 3, 3, 0, 30, tzinfo=UTC))
+                await _seed_terminal_job(fleet, tag=phase2_terminal)
+                await _seed_expired_archive_row(fleet, tag=phase2_expired)
+
+                await wait_for_condition(
+                    lambda: _new_leader_is_not(fleet, leader_pod.worker_id),
+                    description="a surviving pod won the lapsed leader lease",
+                    timeout=15.0,
+                )
+                survivor_row = await _leader_row(fleet)
+                survivor = next(pod for pod in fleet.pods if pod.worker_id == survivor_row)
+                remaining = [
+                    pod for pod in fleet.pods if pod is not leader_pod and pod is not survivor
+                ]
+                assert len(remaining) == 1
+                remaining_follower = remaining[0]
+
+                await wait_for_condition(
+                    lambda: _terminal_job_archived(fleet, phase2_terminal),
+                    description="the survivor caught up and archived the phase2 terminal job",
+                    timeout=10.0,
+                )
+                await wait_for_condition(
+                    lambda: (
+                        observer.count_for(day3_0300) >= 1 and observer.count_for(day2_0400) >= 2
+                    ),
+                    description="the survivor's retention loops decided their next waits",
+                    timeout=10.0,
+                )
+
+                phase2_events = captured[phase2_log_start:]
+                catchups = [
+                    event for event in phase2_events if event.get("event") == "prune-fire-catchup"
+                ]
+                assert len(catchups) == 1, f"expected one prune catch-up; got {phase2_events!r}"
+                assert catchups[0]["scheduled_fire"] == "2026-01-03T03:00:00+00:00"
+                assert catchups[0]["delay_secs"] == 30.0
+                assert "prune-completed" in _event_names(captured, phase2_log_start)
+                assert _lock_probes(proxies[remaining_follower.name], lock_prune) == 0
+                assert _lock_probes(proxies[remaining_follower.name], lock_archive) == 0
+                assert _retention_liveness_entries(remaining_follower) == set()
+                assert not (_event_names(captured, phase2_log_start) & missed_events)
+
+                # The survivor runs the normal 04:00 archive-expiry fire before
+                # the daytime handover, so the 14:00 rotation is outside every
+                # scheduled fire's failover window.
+                clock.advance_to(day2_after_0400)
+                await wait_for_condition(
+                    lambda: _archive_rows_expired(fleet, phase2_terminal, phase2_expired),
+                    description="the survivor ran its 04:00 archive-expiry sweep",
+                    timeout=10.0,
+                )
+                await wait_for_condition(
+                    lambda: observer.count_for(day3_0400) >= 1,
+                    description="the archive-expiry loop armed the next day's fire",
+                    timeout=10.0,
+                )
+
+                # Phase 3: daytime rolling handover at 14:00. The third pod
+                # receives leadership outside the failover window, so it must
+                # not catch up 03:00/04:00 or touch newly eligible rows.
+                clock.advance_to(datetime(2026, 1, 3, 14, 0, 0, tzinfo=UTC))
+                await _seed_terminal_job(fleet, tag=phase3_terminal)
+                await _seed_expired_archive_row(fleet, tag=phase3_expired)
+                phase3_log_start = len(captured)
+
+                _survivor_leader, survivor_stop, survivor_task = runners[survivor.name]
+                survivor_stop.set()
+                await asyncio.wait_for(survivor_task, timeout=10.0)
+                survivor.deps.stop_leading()
+
+                await wait_for_condition(
+                    lambda: _leader_is(fleet, remaining_follower.worker_id),
+                    description="the third pod received leadership at 14:00",
+                    timeout=10.0,
+                )
+                await wait_for_condition(
+                    lambda: (
+                        observer.count_for(day3_0300) >= 2 and observer.count_for(day3_0400) >= 2
+                    ),
+                    description="the third pod's retention loops armed without a catch-up",
+                    timeout=10.0,
+                )
+
+                assert _lock_probes(proxies[remaining_follower.name], lock_prune) == 0
+                assert _lock_probes(proxies[remaining_follower.name], lock_archive) == 0
+                assert _retention_liveness_entries(remaining_follower) == set()
+                assert await _tagged_count(fleet, "jobs", phase3_terminal) == 1
+                assert await _tagged_count(fleet, "jobs_archive", phase3_terminal) == 0
+                assert await _tagged_count(fleet, "jobs_archive", phase3_expired) == 1
+                phase3_events = _event_names(captured, phase3_log_start)
+                assert not (phase3_events & catchup_events)
+                assert not (phase3_events & missed_events)
+                for pod in fleet.pods:
+                    assert pod.deps.liveness.stale() == []
+            finally:
+                for _leader, stop, _task in runners.values():
+                    stop.set()
+                try:
+                    results = await asyncio.wait_for(
+                        asyncio.gather(*tasks, return_exceptions=True), timeout=5.0
+                    )
+                except TimeoutError:
+                    for task in tasks:
+                        if not task.done():
+                            task.cancel()
+                    results = await asyncio.wait_for(
+                        asyncio.gather(*tasks, return_exceptions=True), timeout=5.0
+                    )
+                for result in results:
+                    if isinstance(result, BaseException) and not isinstance(
+                        result, asyncio.CancelledError
+                    ):
+                        raise result
+
+
+async def _terminal_job_archived(fleet: Fleet, tag: str) -> bool:
+    return await _tagged_count(fleet, "jobs", tag) == 0 and (
+        await _tagged_count(fleet, "jobs_archive", tag) == 1
+    )
+
+
+async def _archive_rows_expired(fleet: Fleet, *tags: str) -> bool:
+    for tag in tags:
+        if await _tagged_count(fleet, "jobs_archive", tag) != 0:
+            return False
+    return True
+
+
+async def _new_leader_is_not(fleet: Fleet, worker_id: object) -> bool:
+    leader_row = await _leader_row(fleet)
+    return leader_row is not None and leader_row != worker_id
+
+
+async def _leader_is(fleet: Fleet, worker_id: object) -> bool:
+    return await _leader_row(fleet) == worker_id
