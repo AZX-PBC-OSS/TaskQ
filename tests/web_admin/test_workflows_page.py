@@ -1799,6 +1799,15 @@ async def test_node_panel_reports_honest_upstream_omission_reasons(
             params={"decisions_cursor": "not-a-cursor"},
         )
         assert bad_cursor.status_code == 400
+        for overflow_timestamp in (
+            "0001-01-01T00:00:00+05:30",
+            "9999-12-31T23:59:59-05:00",
+        ):
+            overflow_cursor = await client.get(
+                f"/api/runs/{flow_id}/nodes/child",
+                params={"decisions_cursor": f"{overflow_timestamp}|1"},
+            )
+            assert overflow_cursor.status_code == 400, overflow_timestamp
 
 
 async def test_node_panel_caps_upstream_entries_and_workflow_trace_paginates(

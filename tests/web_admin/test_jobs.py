@@ -3150,7 +3150,47 @@ async def test_job_detail_names_lineage_and_decision_page_truncation(
         transport=httpx.ASGITransport(app=app), base_url="http://test"
     ) as client:
         bad = await client.get(f"/jobs/{root_id}", params={"decisions_cursor": "not-a-cursor"})
+        in_range_offset = await client.get(
+            f"/jobs/{root_id}",
+            params={"decisions_cursor": "2000-01-01T05:30:00+05:30|1"},
+        )
     assert bad.status_code == 400
+    assert in_range_offset.status_code == 200
+
+
+@pytest.mark.parametrize(
+    "overflow_timestamp",
+    ["0001-01-01T00:00:00+05:30", "9999-12-31T23:59:59-05:00"],
+    ids=["utc-underflow", "utc-overflow"],
+)
+async def test_job_detail_rejects_decision_cursor_overflowing_utc(
+    clean_pg_conn: asyncpg.Connection,
+    module_pg_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+    overflow_timestamp: str,
+) -> None:
+    """The admin job detail route answers 400 for an aware decision cursor
+    whose offset overflows UTC normalization, instead of failing in SQL."""
+    schema = module_pg_schema.schema_name
+    job_id = new_uuid()
+    await clean_pg_conn.execute(
+        f"""INSERT INTO "{schema}".jobs (
+                id, actor, queue, payload, max_attempts, retry_kind, status,
+                attempt, created_at, finished_at)
+            VALUES ($1, 'sub_job', 'default', '{{}}'::jsonb, 3, 'transient',
+                'succeeded', 1, now(), now())""",
+        job_id,
+    )
+    app = admin_app(module_pg_pool, schema)
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.get(
+            f"/jobs/{job_id}",
+            params={"decisions_cursor": f"{overflow_timestamp}|1"},
+        )
+    assert response.status_code == 400
+    assert "decision cursor" in response.text
 
 
 async def test_job_detail_handler_forwards_decisions_possibly_pruned(

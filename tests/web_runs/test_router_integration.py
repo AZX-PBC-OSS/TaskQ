@@ -657,6 +657,36 @@ async def test_oversized_decision_cursor_is_a_client_error(
 
 
 @pytest.mark.integration
+async def test_utc_overflow_cursor_is_a_client_error_on_every_timestamp_paged_route(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    schema = module_pg_schema.schema_name
+    run_id = new_job_id()
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        run_id,
+        step_key="__flow__",
+        metadata={"flow_id": str(run_id), "workflow": "wf_cursor"},
+    )
+    overflow = "9999-12-31T23:59:59-05:00"
+    router = create_router(runs_pool, schema=schema)
+    async with _client(router) as client:
+        for path, cursor in (
+            (f"/runs/{run_id}/trace", f"{overflow}|event"),
+            (f"/runs/{run_id}/decisions", f"{overflow}|1"),
+            (f"/runs/{run_id}/forks", f"{overflow}|{run_id}"),
+            (f"/jobs/{run_id}/decisions", f"{overflow}|1"),
+        ):
+            response = await client.get(path, params={"cursor": cursor})
+            assert response.status_code == 400, (path, response.text)
+            assert "cursor" in str(response.json()["detail"])
+            assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.integration
 async def test_closed_taskq_client_degrades_to_503(
     clean_pg_conn: asyncpg.Connection,
     module_pg_schema: ModulePgSchema,

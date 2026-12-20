@@ -24,8 +24,10 @@ from tors import content_hash
 from taskq import BoundedValueView, Page, WalkBudget
 from taskq._ids import new_job_id
 from taskq._json import dumps_jsonb_str
+from taskq._query import InvalidQueryError
 from taskq.backend._protocol import JobId
 from taskq.backend.postgres import PostgresBackend
+from taskq.connections import CheckoutPool
 from taskq.testing.pg import RowVisitCounter, install_row_visit_counter
 from taskq.workflows import (
     ChildOk,
@@ -129,6 +131,28 @@ def test_step_target_rejects_duplicate_iteration_and_direct_conflict() -> None:
         StepTarget.parse(StepTarget("loop", iteration=1), iteration=2)
     with pytest.raises(ValueError, match="map_index and iteration"):
         StepTarget("step", map_index=0, iteration=1)
+
+
+@pytest.mark.parametrize(
+    "overflow_timestamp",
+    ["0001-01-01T00:00:00+05:30", "9999-12-31T23:59:59-05:00"],
+    ids=["utc-underflow", "utc-overflow"],
+)
+async def test_get_trace_rejects_cursor_offset_overflowing_utc(
+    overflow_timestamp: str,
+) -> None:
+    """A trace cursor whose UTC normalization overflows is refused before any
+    database read instead of failing in asyncpg's timestamptz encoder."""
+    reviewer = RunReviewer(cast("CheckoutPool", object()), "trace_unit")
+    with pytest.raises(InvalidQueryError, match="trace cursor"):
+        await reviewer.get_trace(new_job_id(), cursor=f"{overflow_timestamp}|event")
+
+
+async def test_get_trace_rejects_naive_cursor_before_reading() -> None:
+    reviewer = RunReviewer(cast("CheckoutPool", object()), "trace_unit")
+
+    with pytest.raises(InvalidQueryError, match="trace cursor"):
+        await reviewer.get_trace(new_job_id(), cursor="2026-01-01T00:00:00|event")
 
 
 # ── Integration workflow bodies ─────────────────────────────────────────

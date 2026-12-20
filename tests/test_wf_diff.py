@@ -521,8 +521,26 @@ async def test_list_forks_validates_cursor_before_reading() -> None:
         await reviewer.list_forks(run_id, cursor="not-a-cursor")
     with pytest.raises(InvalidQueryError, match="fork cursor"):
         await reviewer.list_forks(run_id, cursor="2026-01-01T00:00:00+00:00|not-a-uuid")
+    with pytest.raises(InvalidQueryError, match="fork cursor"):
+        await reviewer.list_forks(run_id, cursor=f"2026-01-01T00:00:00|{run_id}")
     with pytest.raises(TypeError, match="cursor"):
         await reviewer.list_forks(run_id, cursor=cast("Any", 123))
+
+
+@pytest.mark.parametrize(
+    "overflow_timestamp",
+    ["0001-01-01T00:00:00+05:30", "9999-12-31T23:59:59-05:00"],
+    ids=["utc-underflow", "utc-overflow"],
+)
+async def test_list_forks_rejects_cursor_offset_overflowing_utc(
+    overflow_timestamp: str,
+) -> None:
+    """A fork cursor whose UTC normalization overflows is refused before any
+    database read instead of failing in asyncpg's timestamptz encoder."""
+    reviewer = _reviewer_without_database()
+    run_id = new_job_id()
+    with pytest.raises(InvalidQueryError, match="fork cursor"):
+        await reviewer.list_forks(run_id, cursor=f"{overflow_timestamp}|{run_id}")
 
 
 # ── Unit: bounded structural path diff ──────────────────────────────────
