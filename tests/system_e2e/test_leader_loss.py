@@ -336,15 +336,65 @@ async def _all_workers_joined(
 
 
 def _json_log_records(path: str) -> list[dict[str, object]]:
+    """Parse the per-line JSON stderr log, failing closed: a non-empty
+    line that is not a JSON object is rejected with its file location
+    instead of dropped, so a logging regression to plain text (or an
+    unexpected JSON shape) cannot hide a warning from the assertions that
+    read these records. An empty or blank-only file is legitimate: the
+    worker entry's pre-setup chain carries the WARNING-and-above stream
+    only, which can legitimately stay quiet."""
     records: list[dict[str, object]] = []
-    for line in Path(path).read_text(errors="replace").splitlines():
-        line = line.strip()
-        if not line.startswith("{"):
+    for line_no, raw_line in enumerate(
+        Path(path).read_text(errors="replace").splitlines(), start=1
+    ):
+        line = raw_line.strip()
+        if not line:
             continue
-        parsed = json.loads(line)
-        if isinstance(parsed, dict):
-            records.append(parsed)
+        try:
+            parsed = json.loads(line)
+        except ValueError as exc:
+            raise AssertionError(f"{path}:{line_no}: not JSON ({exc}): {line!r}") from exc
+        if not isinstance(parsed, dict):
+            raise AssertionError(f"{path}:{line_no}: JSON value is not an object: {line!r}")
+        records.append(parsed)
     return records
+
+
+@pytest.mark.parametrize(
+    "offending_line",
+    [
+        "worker-a WARNING prune-fire-missed-leaderless kind=prune",
+        '["prune-fire-missed-leaderless"]',
+    ],
+    ids=["plain-text", "json-array"],
+)
+def test_json_log_records_rejects_lines_that_are_not_json_objects(
+    tmp_path: Path, offending_line: str
+) -> None:
+    """The stderr evidence reader fails closed: a line that is not a JSON
+    object is rejected with its file location instead of dropped, so a
+    warning riding a plain-text or non-object stream cannot slip past the
+    retention scenario's absence assertions."""
+    log_path = tmp_path / "worker.log"
+    log_path.write_text('{"event": "boot"}\n' + offending_line + "\n")
+    with pytest.raises(AssertionError) as excinfo:
+        _json_log_records(str(log_path))
+    message = str(excinfo.value)
+    assert str(log_path) in message, f"the rejection must name the file: {message}"
+    assert ":2" in message, f"the rejection must name the line number: {message}"
+
+
+def test_json_log_records_allows_a_quiet_stream(tmp_path: Path) -> None:
+    """An empty or blank-only stream is legitimate evidence: the worker
+    entry runs before ``setup_logging``, so its pre-setup chain filters
+    INFO at the root WARNING level and a worker that never warns can
+    legitimately log nothing."""
+    empty_log = tmp_path / "empty.log"
+    empty_log.write_text("")
+    blank_log = tmp_path / "blank.log"
+    blank_log.write_text("\n \n")
+    assert _json_log_records(str(empty_log)) == []
+    assert _json_log_records(str(blank_log)) == []
 
 
 @pytest.mark.timeout(300)

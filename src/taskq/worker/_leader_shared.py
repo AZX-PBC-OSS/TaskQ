@@ -79,17 +79,15 @@ async def _wait_for_any(
     *events: asyncio.Event,
     timeout: float | None = None,  # noqa: ASYNC109  # Why: per-call bounded wait matching the leader loop's established wait-helper shape.
 ) -> None:
-    """Return once any of *events* is set or *timeout* elapses, reaping waiters.
+    """Wait until any of *events* is set or *timeout* elapses, reaping waiters.
 
-    Callers re-read their gate after the return: events are wake signals, never
-    decisions. Every exit path cancels and reaps the waiter tasks first so a
-    loop cancelled by its TaskGroup leaves no leaked ``Event.wait`` behind, and
-    the caller's own cancellation propagates after the reap.
+    Waiter tasks are always created and awaited through ``asyncio.wait`` so
+    callers still yield to the event loop when an event is already set or
+    *timeout* is non-positive. Callers re-read their gate after the return
+    because events are wake signals, never decisions. Every exit path cancels
+    and reaps all pending waiter tasks before returning or propagating the
+    caller's own cancellation.
     """
-    if any(event.is_set() for event in events):
-        return
-    if timeout is not None and timeout <= 0.0:
-        return
     waiters = [asyncio.create_task(event.wait()) for event in events]
     try:
         await asyncio.wait(waiters, timeout=timeout, return_when=asyncio.FIRST_COMPLETED)

@@ -657,7 +657,11 @@ timers, performing no database checkouts, and logging no missed-fire warnings.
 A leader sleeping between fires wakes immediately on demotion and parks. A daily
 fire missed inside the leader failover window is caught up on promotion and
 logged at INFO as `prune-fire-catchup` or `archive-expiry-fire-catchup`; a fire
-missed past that window waits for the next scheduled fire.
+missed past that window waits for the next scheduled fire once no retry debt
+remains. A failed or demotion-cut attempt arms the intra-day backoff ladder
+(60 s doubling, capped at 30 minutes), a follower stay shorter than the longer
+of the failover window and that cap preserves the debt, and the same pod
+regaining leadership finishes the unfinished day at its backoff wake.
 
 ### Dedicated-leader and least-privilege deployments
 

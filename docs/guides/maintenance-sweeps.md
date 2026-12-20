@@ -297,7 +297,14 @@ it up immediately and logs `prune-fire-catchup` or
 `archive-expiry-fire-catchup` at INFO with the scheduled fire time and delay.
 If the most recent daily fire is older than that window, whether because of a
 longer leaderless outage or a routine daytime rolling deploy, the next leader
-waits for the following scheduled fire instead of running an off-window sweep.
+waits for the following scheduled fire instead of running an off-window sweep,
+provided no retry debt remains. Retry debt is the separate, longer horizon: a
+failed or demotion-cut attempt arms the intra-day backoff ladder (60 s
+doubling, capped at 30 minutes), a follower stay shorter than the longer of
+the failover window and that cap preserves it, and the same pod regaining
+leadership finishes the unfinished day at its backoff wake. A sweep that
+resumes minutes past the missed fire on that path is recovery, not an
+off-schedule retention bug.
 
 ## Workflow liveness guards
 

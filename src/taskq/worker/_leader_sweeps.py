@@ -455,7 +455,7 @@ def _sub_daily(cron_expr: str) -> bool:
     """Whether *cron_expr* fires more than once per UTC day — the
     RETENTION-CHECK LANE's predicate.
 
-    The day-latch (``last_pruned_date``) exists for the genuinely-daily
+    The day-latch (``state.last_completed_date``) exists for the genuinely-daily
     lane: a day that pruned is done. On a SUB-DAILY schedule the latch
     was a silent at-most-daily conversion (measured in the soak: 80+ minutes
     with ``*/5`` + a 180 s retention produced zero prunes and zero log

@@ -28,8 +28,13 @@ next leader runs it immediately and emits INFO `prune-fire-catchup` or
 `TASKQ_LOG_EVENTS_LEVEL`: they appear at `info` and `debug` and are suppressed
 at `warning` and `off`. If the most recent daily fire is older than that window,
 whether because of a longer leaderless outage or a routine daytime rolling
-deploy, it still waits for the next scheduled fire. Update log alerts or
-dashboards that matched the removed event names.
+deploy, it still waits for the next scheduled fire once no retry debt remains.
+A failed or demotion-cut attempt arms the intra-day backoff ladder (60 s
+doubling, capped at 30 minutes), a follower stay shorter than the longer of
+the failover window and that cap preserves the debt, and the same pod regaining
+leadership finishes the unfinished day at its backoff wake, so a sweep resuming
+minutes past the missed fire is recovery, not an off-schedule run. Update log
+alerts or dashboards that matched the removed event names.
 
 ### Credential reload rotates leader connections in place without demotion
 
