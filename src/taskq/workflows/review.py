@@ -492,6 +492,8 @@ def _parse_trace_cursor(cursor: object) -> tuple[datetime, str] | None:
     occurred_text, separator, sort_key = cursor.rpartition("|")
     if not separator or not sort_key:
         raise InvalidQueryError(f"cursor must be a canonical trace cursor, got {cursor!r}")
+    if "\x00" in sort_key:
+        raise InvalidQueryError("trace cursor must not contain NUL bytes")
     try:
         occurred_at = parse_iso_utc(occurred_text, require_offset=True)
     except ValueError as exc:

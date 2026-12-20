@@ -133,6 +133,10 @@ def test_step_target_rejects_duplicate_iteration_and_direct_conflict() -> None:
         StepTarget("step", map_index=0, iteration=1)
 
 
+def _reviewer_without_database() -> RunReviewer:
+    return RunReviewer(cast("CheckoutPool", object()), "trace_unit")
+
+
 @pytest.mark.parametrize(
     "overflow_timestamp",
     ["0001-01-01T00:00:00+05:30", "9999-12-31T23:59:59-05:00"],
@@ -143,16 +147,25 @@ async def test_get_trace_rejects_cursor_offset_overflowing_utc(
 ) -> None:
     """A trace cursor whose UTC normalization overflows is refused before any
     database read instead of failing in asyncpg's timestamptz encoder."""
-    reviewer = RunReviewer(cast("CheckoutPool", object()), "trace_unit")
+    reviewer = _reviewer_without_database()
     with pytest.raises(InvalidQueryError, match="trace cursor"):
         await reviewer.get_trace(new_job_id(), cursor=f"{overflow_timestamp}|event")
 
 
 async def test_get_trace_rejects_naive_cursor_before_reading() -> None:
-    reviewer = RunReviewer(cast("CheckoutPool", object()), "trace_unit")
+    reviewer = _reviewer_without_database()
 
     with pytest.raises(InvalidQueryError, match="trace cursor"):
         await reviewer.get_trace(new_job_id(), cursor="2026-01-01T00:00:00|event")
+
+
+async def test_get_trace_rejects_nul_byte_in_cursor_sort_key_before_reading() -> None:
+    """A NUL byte in the trace cursor sort key is refused at parse time before
+    reaching asyncpg's text parameter bind."""
+    reviewer = _reviewer_without_database()
+
+    with pytest.raises(InvalidQueryError, match=r"trace cursor.*NUL"):
+        await reviewer.get_trace(new_job_id(), cursor="2026-01-01T00:00:00+00:00|a\x00b")
 
 
 # ── Integration workflow bodies ─────────────────────────────────────────

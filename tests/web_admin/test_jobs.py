@@ -3158,6 +3158,7 @@ async def test_job_detail_names_lineage_and_decision_page_truncation(
     assert in_range_offset.status_code == 200
 
 
+@pytest.mark.integration
 @pytest.mark.parametrize(
     "overflow_timestamp",
     ["0001-01-01T00:00:00+05:30", "9999-12-31T23:59:59-05:00"],

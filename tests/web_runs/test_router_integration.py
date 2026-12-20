@@ -687,6 +687,34 @@ async def test_utc_overflow_cursor_is_a_client_error_on_every_timestamp_paged_ro
 
 
 @pytest.mark.integration
+async def test_nul_byte_trace_cursor_is_a_client_error(
+    clean_pg_conn: asyncpg.Connection,
+    runs_pool: asyncpg.Pool,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A trace cursor whose sort key carries a NUL byte answers 400 instead of
+    reaching asyncpg's text parameter bind and returning 500."""
+    schema = module_pg_schema.schema_name
+    run_id = new_job_id()
+    await seed_job(
+        clean_pg_conn,
+        schema,
+        run_id,
+        step_key="__flow__",
+        metadata={"flow_id": str(run_id), "workflow": "wf_cursor"},
+    )
+    router = create_router(runs_pool, schema=schema)
+    async with _client(router) as client:
+        response = await client.get(
+            f"/runs/{run_id}/trace",
+            params={"cursor": "2026-01-01T00:00:00+00:00|a\x00b"},
+        )
+    assert response.status_code == 400, (response.status_code, response.text)
+    assert "cursor" in str(response.json()["detail"])
+    assert response.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.integration
 async def test_closed_taskq_client_degrades_to_503(
     clean_pg_conn: asyncpg.Connection,
     module_pg_schema: ModulePgSchema,

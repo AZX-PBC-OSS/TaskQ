@@ -1,8 +1,9 @@
 """Shared ISO-8601 timestamp parsing with aware-UTC normalization.
 
-Cursor codecs (:mod:`taskq.backend._cursor`, :mod:`taskq.dlq`) and admin
-filter parsers (:mod:`taskq.web.admin._constants`) all bind parsed timestamps
-to asyncpg ``timestamptz`` parameters. Normalizing to aware UTC here converts
+Cursor parsers (including :mod:`taskq.backend._cursor`, :mod:`taskq.dlq`,
+:mod:`taskq.inspection`, and :mod:`taskq.workflows.review`) and admin filter
+parsers (:mod:`taskq.web.admin._constants`) all bind parsed timestamps to
+asyncpg ``timestamptz`` parameters. Normalizing to aware UTC here converts
 offset-induced range overflow (such as ``0001-01-01T00:00:00+05:30`` or
 ``9999-12-31T23:59:59-05:00``) into ``ValueError`` before the value reaches
 asyncpg's encoder, which would otherwise raise an unhandled ``OverflowError``.
