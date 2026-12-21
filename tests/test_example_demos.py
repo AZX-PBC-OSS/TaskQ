@@ -21,9 +21,11 @@ import json
 import os
 import signal
 import sys
+import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID
@@ -46,7 +48,7 @@ from examples.actor_patterns_demo import credential_reload, watch_events
 from examples.actor_patterns_demo.runtime import running_worker as running_actor_worker
 from examples.tenant_fairness_demo.runtime import running_worker as running_tenant_worker
 
-from taskq import new_uuid
+from taskq import TaskQ, new_uuid
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
@@ -1105,6 +1107,205 @@ async def test_events_scenario_restarts_after_its_retention_sweep(
     assert second["first_seen_event_ids"] == second["expected_event_ids"]
     assert second["duplicate_event_ids"] == [second["expected_event_ids"][0]]
     assert second["swept_event_count"] == len(second["expected_event_ids"])
+
+
+async def test_events_live_consumer_delivers_out_of_order_committed_events(
+    demo_database: DemoDatabase,
+    tmp_path: Path,
+) -> None:
+    """The demo's live consumer must not skip a lower-id event committed out of order.
+
+    Under concurrent worker execution, one transaction can allocate a lower
+    ``job_events.id`` and commit slightly after a sibling holding a higher id.
+    Keeping the default visibility-delay margin intact holds the higher-id row
+    back long enough for this lower-id writer to commit within the visibility-delay
+    bound, so both events arrive in ascending order.
+    """
+    schema = demo_database.schema
+    cursor_path = tmp_path / "consumer-cursor.txt"
+    watch_events._write_cursor(cursor_path, 0)
+    consumer = watch_events._new_consumer(cursor_path)
+
+    async with TaskQ(dsn=demo_database.dsn, schema=schema, enable_redis=False) as client:
+        anchor = await client.enqueue(
+            watch_events.event_job, watch_events.EventJobPayload(seq=0), tags=[watch_events.JOB_TAG]
+        )
+        job_a = await client.enqueue(
+            watch_events.event_job, watch_events.EventJobPayload(seq=1), tags=[watch_events.JOB_TAG]
+        )
+        job_b = await client.enqueue(
+            watch_events.event_job, watch_events.EventJobPayload(seq=2), tags=[watch_events.JOB_TAG]
+        )
+
+        anchor_event_id = int(
+            await demo_database.connection.fetchval(
+                f'INSERT INTO "{schema}".job_events (job_id, occurred_at, kind, detail) '
+                "VALUES ($1, clock_timestamp() - interval '10 seconds', 'state_change', "
+                "'{}'::jsonb) RETURNING id",
+                anchor.job_id,
+            )
+        )
+
+        async with contextlib.AsyncExitStack() as stack:
+            conn_a = await asyncpg.connect(demo_database.dsn)
+            stack.push_async_callback(conn_a.close)
+            conn_b = await asyncpg.connect(demo_database.dsn)
+            stack.push_async_callback(conn_b.close)
+
+            consumer_task = asyncio.create_task(watch_events._consume_live(client, consumer))
+            try:
+                await wait_for_condition(
+                    lambda: anchor_event_id in consumer.processed_event_ids,
+                    description="live consumer to process the aged anchor event",
+                    timeout=5.0,
+                )
+
+                async with conn_a.transaction():
+                    event_id_a = int(
+                        await conn_a.fetchval(
+                            f'INSERT INTO "{schema}".job_events '
+                            "(job_id, occurred_at, kind, detail) "
+                            "VALUES ($1, clock_timestamp(), 'state_change', '{}'::jsonb) "
+                            "RETURNING id",
+                            job_a.job_id,
+                        )
+                    )
+                    event_id_b = int(
+                        await conn_b.fetchval(
+                            f'INSERT INTO "{schema}".job_events '
+                            "(job_id, occurred_at, kind, detail) "
+                            "VALUES ($1, clock_timestamp(), 'state_change', '{}'::jsonb) "
+                            "RETURNING id",
+                            job_b.job_id,
+                        )
+                    )
+                    assert event_id_a < event_id_b
+
+                    with contextlib.suppress(AssertionError):
+                        await wait_for_condition(
+                            lambda: event_id_b in consumer.processed_event_ids,
+                            description="premature delivery of higher-id event",
+                            timeout=0.25,
+                            poll_interval=0.01,
+                        )
+
+                await wait_for_condition(
+                    lambda: event_id_b in consumer.processed_event_ids,
+                    description="live consumer to deliver the higher-id event",
+                    timeout=10.0,
+                )
+
+                assert consumer.first_seen_event_ids == [anchor_event_id, event_id_a, event_id_b]
+                assert consumer.persisted_cursor == event_id_b
+            finally:
+                consumer_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await consumer_task
+
+
+@pytest.mark.parametrize(
+    "failure_factory",
+    [
+        lambda: RuntimeError("database connection lost"),
+        lambda: TimeoutError("database command timeout"),
+    ],
+    ids=["runtime-error", "timeout-error"],
+)
+async def test_events_scenario_propagates_live_consumer_failure_and_closes_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_factory: Callable[[], Exception],
+) -> None:
+    """A dead live consumer fails fast with its original cause and still closes the connection."""
+    failure = failure_factory()
+    fail_consumer = asyncio.Event()
+    client_closed = False
+
+    class _FakeObservationConn:
+        def __init__(self) -> None:
+            self.closed = False
+            self.terminated = False
+
+        async def fetchrow(self, query: str, *args: object) -> dict[str, object]:
+            _ = (query, args)
+            return {"status": "succeeded"}
+
+        async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
+            _ = (query, args)
+            fail_consumer.set()
+            return []
+
+        async def close(self) -> None:
+            self.closed = True
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    class _FakeClient:
+        def __init__(self, *, dsn: str, schema: str, enable_redis: bool) -> None:
+            _ = (dsn, schema, enable_redis)
+            self._watch_calls = 0
+
+        async def __aenter__(self) -> _FakeClient:
+            return self
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            nonlocal client_closed
+            _ = exc_info
+            client_closed = True
+
+        async def enqueue(
+            self, actor_ref: object, payload: object, *, tags: list[str]
+        ) -> SimpleNamespace:
+            _ = (actor_ref, payload, tags)
+            return SimpleNamespace(job_id=new_uuid())
+
+        async def watch_events(
+            self, *, after_id: int, poll_interval: float, batch_size: int
+        ) -> AsyncIterator[SimpleNamespace]:
+            _ = (after_id, poll_interval, batch_size)
+            self._watch_calls += 1
+            if self._watch_calls == 1:
+                yield SimpleNamespace(event_id=1)
+                return
+            await fail_consumer.wait()
+            raise failure
+
+    class _FakeWorker:
+        def is_running(self) -> bool:
+            return True
+
+        def log_tail(self) -> str:
+            return "worker-log-tail"
+
+    conn = _FakeObservationConn()
+
+    async def _fake_connect(dsn: str, **kwargs: object) -> _FakeObservationConn:
+        _ = (dsn, kwargs)
+        return conn
+
+    monkeypatch.setattr(asyncpg, "connect", _fake_connect)
+    monkeypatch.setattr(watch_events, "TaskQ", _FakeClient)
+
+    environment = DemoEnvironment(dsn="postgresql://example.invalid/taskq", schema="demo_schema")
+    with pytest.raises(watch_events.EventConsumerError) as exc_info:
+        async with asyncio.timeout(2.0):
+            await watch_events._run_events(
+                environment,
+                _FakeWorker(),  # type: ignore[arg-type]  # Why: minimal stand-in for WorkerProcess polling hooks.
+                tmp_path / "consumer-cursor.txt",
+            )
+
+    err = exc_info.value
+    assert not isinstance(err, TimeoutError)
+    assert "live event consumer failed" in str(err)
+    assert str(failure) in str(err)
+    assert "timed out waiting" not in str(err)
+    assert err.__cause__ is failure
+    cause_frames = [frame.name for frame in traceback.extract_tb(failure.__traceback__)]
+    assert "_consume_live" in cause_frames
+    assert conn.closed is True
+    assert client_closed is True
 
 
 async def test_isolation_scenario_aborts_for_each_and_contains_isolated_crash(
