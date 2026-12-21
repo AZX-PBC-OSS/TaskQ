@@ -32,9 +32,11 @@ pyproject.toml; the ignores serve as documentation of the access site.
 """
 
 import asyncio
+import time
 from collections.abc import AsyncGenerator
 from contextlib import AsyncExitStack, asynccontextmanager, suppress
 from datetime import timedelta
+from typing import Any
 from uuid import UUID
 
 import asyncpg
@@ -300,23 +302,27 @@ async def test_tc2_partition_leader_via_monitor_conn(pg_dsn: str) -> None:
                 orig_leader_conn = deps.leader_conn
                 assert orig_leader_conn is not None
 
-                raw_conn2 = await asyncpg.connect(str(deps.settings.pg_dsn_direct))
-                try:
-                    await raw_conn2.fetchval("SELECT pg_terminate_backend($1)", monitor_pid)
-                finally:
-                    await raw_conn2.close()
-
-                partition_timeout = _WATCHDOG_INTERVAL_SECS + deps.settings.heartbeat_interval + 5
-                deadline = asyncio.get_running_loop().time() + partition_timeout
                 # Why latch on the leadership_lost event instead of polling
                 # is_leader: both watchdog demote branches clear is_leader
                 # and drop the leader conn before logging, but the election
                 # loop can re-claim the just-released lock within one
                 # heartbeat, so the is_leader=False window can close between
                 # 0.05s samples under load (observed under -n 4). The log
-                # entry is the demotion's own record - it latches.
+                # entry is the demotion's own record - it latches. The
+                # capture must be armed before the trigger: the demote (and
+                # even the re-election) can complete while the terminate's
+                # own admin round trip is still returning, and a capture
+                # entered after close() would miss the log entirely.
+                partition_timeout = _WATCHDOG_INTERVAL_SECS + deps.settings.heartbeat_interval + 5
                 leader_deposed = False
                 with structlog.testing.capture_logs() as captured:
+                    raw_conn2 = await asyncpg.connect(str(deps.settings.pg_dsn_direct))
+                    try:
+                        await raw_conn2.fetchval("SELECT pg_terminate_backend($1)", monitor_pid)
+                    finally:
+                        await raw_conn2.close()
+
+                    deadline = asyncio.get_running_loop().time() + partition_timeout
                     while asyncio.get_running_loop().time() < deadline:
                         if any(e.get("kind") == "leadership_lost" for e in captured):
                             leader_deposed = True
@@ -348,6 +354,133 @@ async def test_tc2_partition_leader_via_monitor_conn(pg_dsn: str) -> None:
                         await task
     finally:
         await stack.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.xdist_group(name="chaos_leader")
+async def test_partition_leader_demotion_observed_when_completed_before_admin_close(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When watchdog demotion, leadership_lost logging, and re-election all
+    complete before raw_conn2.close() returns,
+    test_tc2_partition_leader_via_monitor_conn must still observe the
+    transition deterministically rather than missing it in a post-close log
+    capture window."""
+    import tests.test_leader_chaos as mod
+
+    captured_deps: list[WorkerDeps] = []
+    captured_leaders: list[MaintenanceLeader] = []
+    step_down_completed = asyncio.Event()
+
+    real_setup_single_pod = mod._setup_single_pod
+    real_start_leader = mod._start_leader_and_wait_for_win
+    real_step_down = MaintenanceLeader._step_down
+    real_connect = asyncpg.connect
+
+    async def _capturing_setup_single_pod(*args: Any, **kwargs: Any) -> Any:
+        result = await real_setup_single_pod(*args, **kwargs)
+        captured_deps.append(result[2])
+        return result
+
+    async def _capturing_start_leader(*args: Any, **kwargs: Any) -> Any:
+        result = await real_start_leader(*args, **kwargs)
+        captured_leaders.append(result[0])
+        return result
+
+    async def _observing_step_down(self: MaintenanceLeader, *args: Any, **kwargs: Any) -> None:
+        try:
+            await real_step_down(self, *args, **kwargs)
+        finally:
+            if captured_leaders and self is captured_leaders[0]:
+                step_down_completed.set()
+
+    armed = False
+    barriers: list[Any] = []
+
+    class _BarrierAdminConn:
+        def __init__(self, inner: asyncpg.Connection, deps: WorkerDeps) -> None:
+            self._inner = inner
+            self._deps = deps
+            self._terminated = False
+            self._before_demotions = deps.is_leader.demotion_count
+            self._terminated_at = 0.0
+            self.demoted_and_reelected_before_close = False
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        async def fetchval(self, query: str, *args: Any, **kwargs: Any) -> Any:
+            is_terminate = "pg_terminate_backend" in query
+            if is_terminate:
+                step_down_completed.clear()
+                self._before_demotions = self._deps.is_leader.demotion_count
+                self._terminated_at = time.monotonic()
+            result = await self._inner.fetchval(query, *args, **kwargs)
+            if is_terminate:
+                self._terminated = True
+            return result
+
+        async def close(self, *args: Any, **kwargs: Any) -> None:
+            try:
+                if self._terminated:
+                    partition_bound = (
+                        _WATCHDOG_INTERVAL_SECS + self._deps.settings.heartbeat_interval + 5.0
+                    )
+                    demote_deadline = self._terminated_at + partition_bound
+                    reelect_bound = self._deps.settings.heartbeat_interval + 5.0
+                    with suppress(TimeoutError):
+                        while self._deps.is_leader.demotion_count <= self._before_demotions:
+                            remaining = demote_deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            await asyncio.wait_for(
+                                self._deps.is_leader.demoted.wait(),
+                                timeout=remaining,
+                            )
+                        remaining = demote_deadline - time.monotonic()
+                        if (
+                            self._deps.is_leader.demotion_count > self._before_demotions
+                            and remaining > 0
+                        ):
+                            await asyncio.wait_for(
+                                step_down_completed.wait(),
+                                timeout=remaining,
+                            )
+                            await asyncio.wait_for(
+                                self._deps.is_leader.wait(),
+                                timeout=reelect_bound,
+                            )
+                            self.demoted_and_reelected_before_close = True
+            finally:
+                await self._inner.close(*args, **kwargs)
+
+    async def _wrapping_connect(*args: Any, **kwargs: Any) -> Any:
+        nonlocal armed
+        conn = await real_connect(*args, **kwargs)
+        if (
+            not armed
+            and captured_deps
+            and captured_deps[0].is_leader.is_set()
+            and captured_leaders
+            and captured_leaders[0]._leader_monitor_conn is not None
+        ):
+            armed = True
+            barrier = _BarrierAdminConn(conn, captured_deps[0])
+            barriers.append(barrier)
+            return barrier
+        return conn
+
+    monkeypatch.setattr(mod, "_setup_single_pod", _capturing_setup_single_pod)
+    monkeypatch.setattr(mod, "_start_leader_and_wait_for_win", _capturing_start_leader)
+    monkeypatch.setattr(MaintenanceLeader, "_step_down", _observing_step_down)
+    monkeypatch.setattr(asyncpg, "connect", _wrapping_connect)
+
+    await test_tc2_partition_leader_via_monitor_conn(pg_dsn)
+    assert barriers and barriers[0].demoted_and_reelected_before_close, (
+        "the barrier did not observe demotion, step-down logging, and "
+        "re-election before raw_conn2.close() returned"
+    )
 
 
 # ── PG primary failover (approximation via container stop/start) ───
@@ -586,8 +719,6 @@ async def test_tc4_advisory_lock_release_on_graceful_shutdown(
     deps.leader_conn directly. From a fresh connection, asserts
     pg_try_advisory_lock returns True - proving the lock released on
     connection close, not inside run().
-
-    Source:.
     """
     _schema, stack, deps, backend, worker_id = await _setup_single_pod(
         pg_dsn, f"tc4_{new_base62()}"

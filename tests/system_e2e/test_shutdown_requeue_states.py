@@ -33,8 +33,6 @@ balancing counter reconciles over the population.
 from __future__ import annotations
 
 import asyncio
-import json
-import socket
 import time
 from collections.abc import Coroutine
 from typing import TYPE_CHECKING, Any
@@ -49,8 +47,10 @@ from tests.system_e2e._harness import (
     DEPLOYMENT_TERMINATION_GRACE_S,
     WorkerProc,
     graceful_stop,
+    hold_ready_registration,
     reap,
     spawn_worker,
+    wait_registered,
     wait_worker_ready,
 )
 from tests.system_e2e._invariants import (
@@ -120,63 +120,6 @@ async def _wait_running(
     raise AssertionError(f"fewer than {want} jobs claimed within {cap_secs}s")
 
 
-def _read_ready_body(socket_path: str) -> dict[str, Any] | None:
-    """One ``GET /ready`` over the worker's health socket, or ``None``.
-
-    A socket that refuses, dies mid-read, or answers something that is not
-    the readiness body is a failed poll, not a scenario failure: the
-    caller's own deadline owns the failure shape.
-    """
-    try:
-        with socket.socket(socket.AF_UNIX) as sock:
-            sock.settimeout(_LEDGER_READ_TIMEOUT_S)
-            sock.connect(socket_path)
-            sock.sendall(b"GET /ready HTTP/1.0\r\n\r\n")
-            chunks: list[bytes] = []
-            while True:
-                chunk = sock.recv(65536)
-                if not chunk:
-                    break
-                chunks.append(chunk)
-    except OSError:
-        return None
-    _headers, _sep, body = b"".join(chunks).partition(b"\r\n\r\n")
-    try:
-        parsed = json.loads(body)
-    except ValueError:
-        return None
-    return parsed if isinstance(parsed, dict) else None
-
-
-async def _wait_registered(worker: WorkerProc, want: int, cap_secs: float = 30.0) -> None:
-    """Block until the worker's own ``/ready`` reports ``want`` registered jobs.
-
-    ``_wait_running`` proves only that the rows are ``running``, which the
-    claim stamp writes before the row reaches a consumer's take-to-register
-    handoff. A row still parked in ``local_queue`` is running too, and the
-    cancel ladder walks the registry - its ORIGIN and entry-level arms
-    iterate registered entries - so a SIGTERM landing on a queued row
-    leaves it with no writer (the drain's cancel fence keeps a phase-1 row
-    off ``drain_local_queue_to_pending`` by design). Readiness's
-    ``active_jobs`` is ``ActiveJobRegistry.count()``, so waiting on it puts
-    both jobs past the queue and inside the ladder's reach.
-    """
-    deadline = time.monotonic() + cap_secs
-    seen: object = None
-    while time.monotonic() < deadline:
-        body = await asyncio.to_thread(_read_ready_body, worker.sock_path)
-        if body is not None:
-            seen = body.get("active_jobs")
-            if isinstance(seen, int) and seen >= want:
-                return
-        await asyncio.sleep(0.05)
-    raise AssertionError(
-        f"the worker never registered {want} job(s) within {cap_secs}s "
-        f"(last /ready active_jobs={seen!r}): the rows were still in the local queue, "
-        "where neither the cancel ladder nor the drain's re-pend can reach them"
-    )
-
-
 @pytest.mark.timeout(240)
 async def test_sigterm_mid_body_interrupts_and_the_successor_completes(
     pg_dsn: str,
@@ -197,6 +140,11 @@ async def test_sigterm_mid_body_interrupts_and_the_successor_completes(
             await sys_client.enqueue(sys_slow, SysPayload(sleep=8.0), tags=[_TAG]) for _ in range(3)
         ]
         in_flight = await _wait_running(conn, schema, _TAG, want=3, cap_secs=30.0)
+        # Running is only the claim write, which lands before a consumer's
+        # take-to-register handoff: wait until the registry holds all three
+        # jobs, so the SIGTERM provably finds every slot mid-body rather
+        # than a row still parked in the local queue (see wait_registered).
+        await wait_registered(worker_a, want=3, cap_secs=30.0)
 
         # The SIGTERM with every slot mid-body: the drain's cancelling
         # signal reaches the async bodies, the forcing cancel lands, and
@@ -246,26 +194,14 @@ async def test_sigterm_mid_body_interrupts_and_the_successor_completes(
                 f"an interrupted job must be completed by the fleet, ended "
                 f"{row['status']!r} (archived={archived})"
             )
-            # The state the job was in at the SIGTERM decides the shape,
-            # and both requeue whole: taken-and-running jobs are
-            # interrupted (interrupt_count 1, the charged attempt stands,
-            # the successor's run is a new attempt); jobs still parked in
-            # the departing worker's local queue (claimed, untaken - the
-            # claim beats the take by milliseconds) are handed back with
-            # the attempt refunded, and the successor's run is the first
-            # attempt. The biconditional is the pin: an interrupted job
-            # with no re-run, or a refunded claim that still spent an
-            # attempt, is a broken requeue either way.
-            if row["interrupt_count"] == 1:
-                assert row["attempt"] >= 2, (
-                    f"the interrupted attempt stands charged and the "
-                    f"successor's run is a NEW attempt, got {row}"
-                )
-            else:
-                assert row["interrupt_count"] == 0 and row["attempt"] == 1, (
-                    f"a job never interrupted was handed back with its claim "
-                    f"refunded, so the successor's run is the first attempt, got {row}"
-                )
+            # Every job was registered in active_jobs before SIGTERM landed,
+            # so none can take the pre-registration local-queue refund path:
+            # generation A interrupted each body (interrupt_count == 1, spent
+            # attempt standing) and generation B completed it on a new attempt.
+            assert row["interrupt_count"] == 1 and row["attempt"] >= 2, (
+                f"every registered in-flight job must be interrupted once and "
+                f"completed on a new attempt by the successor, got {row}"
+            )
         assert set(counts) <= {"succeeded"}, (
             f"a deploy must not manufacture other outcomes: {counts}"
         )
@@ -290,6 +226,36 @@ async def test_sigterm_mid_body_interrupts_and_the_successor_completes(
         if worker_b is not None:
             reap(worker_b)
         await delete_tagged_resilient(conn, pg_dsn, schema, _TAG)
+
+
+@pytest.mark.timeout(240)
+async def test_sigterm_mid_body_waits_for_registration_before_graceful_stop(
+    pg_dsn: str,
+    module_pg_schema: ModulePgSchema,
+    sys_client: TaskQ,
+    sys_ledger: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SIGTERM must not be sent to generation A while /ready still reports zero
+    registered active_jobs: the scenario must complete a registration handshake
+    after _wait_running rather than signalling on the claim write alone."""
+    import tests.system_e2e.test_shutdown_requeue_states as mod
+
+    with hold_ready_registration(monkeypatch, mod, worker_tag="req-a") as held:
+        await test_sigterm_mid_body_interrupts_and_the_successor_completes(
+            pg_dsn,
+            module_pg_schema,
+            sys_client,
+            sys_ledger,
+        )
+
+    assert not held.early_signals, (
+        "SIGTERM was sent to generation A after _wait_running before waiting "
+        "for /ready active_jobs registration"
+    )
+    assert held.registration_wait_observed.is_set(), (
+        "generation A never polled /ready active_jobs to confirm job registration before signalling"
+    )
 
 
 @pytest.mark.timeout(240)
@@ -342,8 +308,8 @@ async def test_operator_cancel_racing_the_sigterm_owns_the_exit(
         in_flight = await _wait_running(conn, schema, _TAG, want=2, cap_secs=30.0)
         # Running is not yet registered: wait until the worker's own registry
         # holds both jobs, so the SIGTERM cannot land in the take-to-register
-        # window (see _wait_registered).
-        await _wait_registered(worker_a, want=2, cap_secs=30.0)
+        # window (see wait_registered).
+        await wait_registered(worker_a, want=2, cap_secs=30.0)
 
         # The operator's cancel lands on the running rows; the SIGTERM
         # lands while the ladder's poll may not have observed them yet.

@@ -26,10 +26,14 @@ banner on stderr, then a nonzero exit — no DSN, no broker, no fixtures.
 import asyncio
 import contextlib
 import os
+import socket
 import subprocess
 import sys
+import threading
+import time
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import ModuleType
 from typing import TYPE_CHECKING, cast
 
 import pytest
@@ -64,17 +68,22 @@ def _assert_full_record(message: str) -> None:
         assert line in message, message
 
 
-def _spawn_health_socket_worker(sock_path: str) -> WorkerProc:
+def _spawn_health_socket_worker(
+    sock_path: str,
+    *,
+    stderr_banner: str | None = None,
+) -> WorkerProc:
+    prefix = f"sys.stderr.write({stderr_banner!r}); sys.stderr.flush(); " if stderr_banner else ""
     bind_script = (
-        "import socket, sys, time; "
+        f"import socket, sys, time; {prefix}"
         "sock = socket.socket(socket.AF_UNIX); "
-        "sock.bind(sys.argv[1]); sock.listen(1); "
+        "sock.bind(sys.argv[1]); sock.listen(16); "
         "time.sleep(60)"
     )
     proc = subprocess.Popen(  # noqa: S603  # Why: fixed argv, no shell, this interpreter, test-owned script.
         [sys.executable, "-c", bind_script, sock_path],
         stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+        stderr=subprocess.PIPE if stderr_banner is not None else subprocess.DEVNULL,
     )
     return WorkerProc(proc=proc, sock_path=sock_path)
 
@@ -127,6 +136,36 @@ def test_raw_pipe_handle_reads_its_pipes_once() -> None:
     with pytest.raises(RuntimeError) as raised:
         wait_for_socket(sock_path, worker)
     _assert_full_record(str(raised.value))
+
+
+def test_registration_hold_readiness_failure_reaps_worker_and_health_socket(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The registration proxy owns its worker until the wrapped spawn returns."""
+    worker = _spawn_health_socket_worker(unique_health_sock_path("registration-hold-reap"))
+    proc = worker.proc
+
+    def _fail_readiness(*_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("worker readiness failed")
+
+    monkeypatch.setattr(_harness, "spawn_worker", lambda *_args, **_kwargs: worker)
+    monkeypatch.setattr(_harness, "wait_worker_ready", _fail_readiness)
+    try:
+        with (
+            pytest.raises(RuntimeError, match="worker readiness failed"),
+            _harness.hold_ready_registration(monkeypatch, _harness, worker_tag="registration-hold"),
+        ):
+            _harness.spawn_worker(_BAD_DSN, _PROBE_SCHEMA, tag="registration-hold")
+        assert proc.poll() is not None, "a failed proxied spawn left its worker running"
+        assert not os.path.exists(worker.sock_path), (
+            "a failed proxied spawn left its health socket behind"
+        )
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(worker.sock_path)
 
 
 @pytest.mark.parametrize(
@@ -276,6 +315,231 @@ async def test_a_retried_join_removes_the_failed_attempts_health_socket(
         for sock_path in socket_paths:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(sock_path)
+
+
+async def test_wait_registered_fails_fast_with_the_crash_record_when_the_worker_exits() -> None:
+    """A worker that dies before registering surfaces its crash record
+    immediately, not the poll cap's misleading still-in-the-queue timeout."""
+    worker = spawn_worker(_BAD_DSN, _PROBE_SCHEMA, tag="wait-registered-crash", entry=_ENTRY)
+    try:
+        await asyncio.to_thread(worker.proc.wait, 10.0)
+        started = time.monotonic()
+        with pytest.raises(AssertionError) as raised:
+            await _harness.wait_registered(worker, want=1, cap_secs=30.0)
+        assert time.monotonic() - started < 10.0, (
+            "wait_registered polled a dead worker all the way to its cap"
+        )
+    finally:
+        reap(worker)
+    _assert_full_record(str(raised.value))
+
+
+def _spawn_sleeper_proc() -> subprocess.Popen[bytes]:
+    return subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+
+
+async def test_wait_registered_honors_cap_on_a_stalled_ready_socket() -> None:
+    """A /ready socket that accepts but never responds must not overrun cap_secs."""
+    sock_path = unique_health_sock_path("wait-registered-stall")
+    server = socket.socket(socket.AF_UNIX)
+    server.bind(sock_path)
+    server.listen(16)
+    proc = _spawn_sleeper_proc()
+    try:
+        started = time.monotonic()
+        with pytest.raises(AssertionError, match="did not report 1 registered job"):
+            await _harness.wait_registered(WorkerProc(proc, sock_path), want=1, cap_secs=0.3)
+        elapsed = time.monotonic() - started
+        assert elapsed < 2.0, f"wait_registered overran cap_secs=0.3: elapsed {elapsed:.2f}s"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        server.close()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(sock_path)
+
+
+async def test_wait_registered_cancels_promptly_on_a_stalled_ready_socket() -> None:
+    """Cancelling wait_registered during a stalled /ready read unwinds promptly."""
+    sock_path = unique_health_sock_path("wait-registered-cancel")
+    accepted = asyncio.Event()
+    release = asyncio.Event()
+    writers: list[asyncio.StreamWriter] = []
+
+    async def _stall(_reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        writers.append(writer)
+        accepted.set()
+        await release.wait()
+
+    server = await asyncio.start_unix_server(_stall, path=sock_path)
+    proc = _spawn_sleeper_proc()
+    task: asyncio.Task[None] | None = None
+    try:
+        task = asyncio.create_task(
+            _harness.wait_registered(WorkerProc(proc, sock_path), want=1, cap_secs=30.0)
+        )
+        async with asyncio.timeout(2.0):
+            await accepted.wait()
+        task.cancel()
+        async with asyncio.timeout(1.0):
+            with pytest.raises(asyncio.CancelledError):
+                await task
+    finally:
+        release.set()
+        if task is not None and not task.done():
+            task.cancel()
+            await reap_cancelled_child(task)
+        for writer in writers:
+            writer.close()
+        server.close()
+        await server.wait_closed()
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(sock_path)
+
+
+async def test_wait_registered_final_poll_death_surfaces_crash_record(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A worker that dies during the final poll surfaces its crash record, not a timeout."""
+    sock_path = unique_health_sock_path("wait-registered-final-poll")
+    log_path = sock_path + ".worker.log"
+    worker = _spawn_health_socket_worker(sock_path, stderr_banner=BANNER)
+    worker = worker._replace(
+        log_path=log_path, log_drain=_harness._tee_stderr(worker.proc, log_path)
+    )
+
+    async def _kill_during_final_read(_path: str) -> None:
+        await asyncio.to_thread(worker.proc.kill)
+        await asyncio.to_thread(worker.proc.wait, 5)
+        # Ensure the caller's deadline has expired when the final poll returns.
+        await asyncio.sleep(0.06)
+        return None
+
+    try:
+        # Socket bind happens after stderr flush, guaranteeing BANNER is written.
+        await asyncio.to_thread(wait_worker_ready, worker)
+        monkeypatch.setattr(_harness, "_read_ready_body_async", _kill_during_final_read)
+        with pytest.raises(AssertionError) as raised:
+            await _harness.wait_registered(worker, want=1, cap_secs=0.05)
+        message = str(raised.value)
+        assert f"rc={worker.proc.returncode}" in message, message
+        for line in BANNER_LINES:
+            assert line in message, message
+    finally:
+        reap(worker)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(log_path)
+
+
+async def test_proxied_worker_crash_record_reads_real_tee_log(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A proxied WorkerProc preserves its real tee log path for crash diagnostics."""
+    sock_path = unique_health_sock_path("proxy-crash-log")
+    log_path = sock_path + ".worker.log"
+    worker = _spawn_health_socket_worker(sock_path, stderr_banner=BANNER)
+    worker = worker._replace(log_drain=_harness._tee_stderr(worker.proc, log_path))
+
+    mod = ModuleType("proxied_crash_log_scenario")
+    mod.spawn_worker = lambda *_a, **_k: worker  # type: ignore[attr-defined]
+
+    try:
+        with _harness.hold_ready_registration(monkeypatch, mod, worker_tag="proxy-log"):
+            proxied = mod.spawn_worker("dsn", "schema", tag="proxy-log")  # type: ignore[attr-defined]
+            assert proxied.sock_path != worker.sock_path
+            worker.proc.kill()
+            worker.proc.wait(timeout=5)
+            with pytest.raises(AssertionError) as raised:
+                await _harness._assert_workers_alive((proxied,), "registration")
+            message = str(raised.value)
+            assert log_path in message, message
+            for line in BANNER_LINES:
+                assert line in message, message
+    finally:
+        reap(worker)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(log_path)
+
+
+async def test_registration_hold_teardown_stops_proxy_thread_during_stalled_upstream_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Proxy teardown interrupts an in-flight stalled upstream read and joins its thread."""
+    sock_path = unique_health_sock_path("proxy-stalled-upstream")
+    upstream_connected = threading.Event()
+    release_upstream = threading.Event()
+    upstream_server = socket.socket(socket.AF_UNIX)
+    upstream_server.bind(sock_path)
+    upstream_server.listen(16)
+    upstream_server.settimeout(0.1)
+
+    def _accept_and_stall() -> None:
+        held_conns: list[socket.socket] = []
+        try:
+            while not release_upstream.is_set():
+                try:
+                    conn, _ = upstream_server.accept()
+                except TimeoutError:
+                    continue
+                except OSError:
+                    break
+                held_conns.append(conn)
+                # The first connection is wait_worker_ready's connect-and-close;
+                # the second is the proxy forwarding GET /ready.
+                if len(held_conns) >= 2:
+                    upstream_connected.set()
+            release_upstream.wait(timeout=5.0)
+        finally:
+            for conn in held_conns:
+                conn.close()
+
+    upstream_thread = threading.Thread(target=_accept_and_stall, daemon=True)
+    upstream_thread.start()
+
+    proc = _spawn_sleeper_proc()
+    worker = WorkerProc(proc=proc, sock_path=sock_path)
+    mod = ModuleType("proxy_teardown_scenario")
+    mod.spawn_worker = lambda *_a, **_k: worker  # type: ignore[attr-defined]
+
+    client: socket.socket | None = None
+    try:
+        with _harness.hold_ready_registration(monkeypatch, mod, worker_tag="proxy-join"):
+            proxied = mod.spawn_worker("dsn", "schema", tag="proxy-join")  # type: ignore[attr-defined]
+            client = socket.socket(socket.AF_UNIX)
+            client.settimeout(0.5)
+            client.connect(proxied.sock_path)
+            client.sendall(b"GET /ready HTTP/1.0\r\n\r\n")
+            assert await asyncio.to_thread(upstream_connected.wait, 2.0), (
+                "proxy never reached the upstream health socket"
+            )
+            teardown_started = time.monotonic()
+        teardown_elapsed = time.monotonic() - teardown_started
+        assert teardown_elapsed < 2.0, (
+            f"proxy teardown took {teardown_elapsed:.2f}s instead of interrupting upstream read"
+        )
+        live_proxies = [
+            t for t in threading.enumerate() if t.name == "proxy-join-ready-proxy" and t.is_alive()
+        ]
+        assert not live_proxies, f"proxy thread survived context teardown: {live_proxies}"
+    finally:
+        release_upstream.set()
+        if client is not None:
+            client.close()
+        upstream_server.close()
+        upstream_thread.join(timeout=5.0)
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(sock_path)
 
 
 @pytest.mark.parametrize("fleet_kind", ["workflow", "rolling"])
