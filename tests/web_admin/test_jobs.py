@@ -1029,6 +1029,65 @@ async def test_jobs_route_malformed_cursor_renders_the_first_page_without_a_prev
     assert "cursor_dir=next" not in response.text
 
 
+@pytest.mark.parametrize(
+    ("tab", "sort_col", "cursor_dir"),
+    [
+        ("live", "actor", "next"),
+        ("live", "queue", "next"),
+        ("live", "status", "prev"),
+        ("archived", "actor", "next"),
+        ("archived", "queue", "prev"),
+        ("archived", "status", "next"),
+    ],
+)
+def test_jobs_route_nul_text_cursor_falls_back_to_unpaged_first_page(
+    monkeypatch: pytest.MonkeyPatch,
+    make_app: Callable[..., Any],
+    stub_pool: _StubPool,
+    tab: str,
+    sort_col: str,
+    cursor_dir: str,
+) -> None:
+    """A NUL byte in ``cursor_at`` on any text-sorted column is malformed: the
+    route must drop the cursor and serve the unpaged first page without
+    executing the cursor-paged query or passing a NUL parameter to asyncpg."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    client = make_app()
+    cursor_id = "00000000-0000-0000-0000-00000000000f"
+    cursor_uuid = uuid.UUID(cursor_id)
+
+    response = client.get(
+        "/jobs",
+        params={
+            "tab": tab,
+            "sort": sort_col,
+            "order": "desc",
+            "cursor_at": "bad\x00cursor",
+            "cursor_id": cursor_id,
+            "cursor_dir": cursor_dir,
+        },
+    )
+
+    assert response.status_code == 200
+    page = ServedPage()
+    page.feed(response.text)
+    config = json.loads(page.island("taskq-job-config"))
+    assert config["cursorAt"] is None
+    assert config["cursorId"] is None
+    assert config["cursorDir"] is None
+    assert "cursor_dir=prev" not in response.text
+
+    fetch_calls = [call for conn in stub_pool.connections for call in conn.fetch_calls]
+    assert fetch_calls, "expected the jobs list query to execute"
+    for _sql, args in fetch_calls:
+        assert not any(isinstance(arg, str) and "\x00" in arg for arg in args), (
+            f"NUL-bearing cursor parameter reached the SQL driver: {args!r}"
+        )
+        assert cursor_uuid not in args, (
+            f"cursor-paged query executed despite NUL in text cursor: {args!r}"
+        )
+
+
 # ── _parse_time_range: explicit instants vs. a relative window ──────────
 
 

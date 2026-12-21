@@ -21,6 +21,7 @@ from datetime import datetime
 from typing import Final, Literal
 from uuid import UUID
 
+from taskq._json import check_no_nul_str
 from taskq._timestamps import parse_iso_utc
 from taskq.backend._protocol import JobRow, JobSortField
 
@@ -159,7 +160,9 @@ class SortColumn:
         ``ValueError``) at bind time -- past the malformed-cursor guard,
         a hand-edited URL 500'd the page instead of falling back to the
         first page. Out of range IS malformed, so it is refused here,
-        where the guard is watching.
+        where the guard is watching.  The "text" kind refuses NUL
+        (U+0000) for the same reason: PostgreSQL rejects it in a ``text``
+        bind with SQLSTATE 22021, a driver error past the guard.
         """
         if text == "":
             if not self.nullable:
@@ -173,6 +176,7 @@ class SortColumn:
             case "uuid":
                 return UUID(text)
             case "text":
+                check_no_nul_str(text, what=f"cursor column {self.name!r}")
                 return text
 
 
