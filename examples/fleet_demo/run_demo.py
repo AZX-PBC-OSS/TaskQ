@@ -48,6 +48,7 @@ import asyncpg
 from examples._demo_runtime import (
     WorkerProcess,
     close_pool,
+    finish_cleanup,
     run_with_termination,
     wait_for_worker_exit,
     wait_until,
@@ -668,7 +669,7 @@ async def _run_acts(environment: FleetEnvironment, acts: tuple[int, ...], log_di
                 await act8_workflow(environment, worker)
         return 0
     finally:
-        await act_cleanup(environment)
+        await finish_cleanup(act_cleanup(environment))
 
 
 def main(argv: Sequence[str] | None = None) -> int:

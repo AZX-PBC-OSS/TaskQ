@@ -1,7 +1,7 @@
 # TaskQ Examples
 
 Runnable TaskQ applications, compact demos, and test scripts. Every example
-below lists its exact run command and the CI coverage that keeps it honest.
+below lists how to run or use it and the CI coverage that keeps it honest.
 Requirements vary: the flagship demos need PostgreSQL (and Redis where noted),
 the Compose showcase runs its own stack, and the in-process unit example needs
 neither service.
@@ -95,10 +95,24 @@ TASKQ_ENVIRONMENT=dev \
 ```
 
 Run one scenario with `--scenario static` or `--scenario streaming`. The
-streaming drills use `--drill crash` or `--drill branch-failure`. Review/fork/
-diff uses `uv run python -m examples.flows_demo.review_run`; the web sidecar
-runs with `uv run uvicorn examples.flows_demo.webapp:app --port 8003`. See
-[the flows demo README](flows_demo/README.md).
+streaming drills use `--drill crash` or `--drill branch-failure`. Review, fork,
+and diff runs with the same `TASKQ_PG_DSN` and `TASKQ_ENVIRONMENT=dev`
+environment via `uv run python -m examples.flows_demo.review_run`.
+
+To inspect runs in the local web sidecar (trusted local development only; it
+mounts `/admin` and `/v1` without auth hooks), run:
+
+```bash
+TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \
+TASKQ_SCHEMA_NAME=flows_demo \
+TASKQ_ENVIRONMENT=dev \
+TASKQ_MIGRATE_ON_START=true \
+TASKQ_ADMIN_ACTIONS_ENABLED=true \
+TASKQ_ADMIN_UI_SECURE_COOKIES=false \
+  uv run uvicorn examples.flows_demo.webapp:app --host 127.0.0.1 --port 8003
+```
+
+See [the flows demo README](flows_demo/README.md).
 
 CI coverage: integration tests in `tests/test_wf_flows_demo.py` (full test
 matrix), including the FastAPI-marked web sidecar case in the FastAPI extra
@@ -111,7 +125,13 @@ lifespan owning a settings-built `TaskQ` client, a dedicated LISTEN pool, the
 admin UI, progress bridge, versioned enqueue and runs routers, and conditional
 health and metrics routers for a real `WorkerDeps`.
 
+Migrate the target schema before first use (`uv run taskq migrate up`), then
+start the app:
+
 ```bash
+TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \
+  uv run taskq migrate up
+
 TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \
 TASKQ_ENVIRONMENT=dev \
   uv run uvicorn examples.fastapi_app.main:create_app --factory --reload
@@ -189,8 +209,11 @@ TASKQ_SCENARIO_GROUNDS=1 \
 
 See [the scenario grounds README](scenario_grounds/README.md).
 
-CI coverage: opt-in local suite (`tests/test_scenario_grounds.py` is skipped
-unless `TASKQ_SCENARIO_GROUNDS=1`); not part of the default CI selection.
+CI coverage: runs in the required `scenario-grounds` CI job (listed in
+`build.needs`), which sets `TASKQ_SCENARIO_GROUNDS=1` and executes all seven
+`tests/test_scenario_grounds.py` nodes with `--fail-on-skip`. Locally,
+`tests/test_scenario_grounds.py` is opt-in and skips unless
+`TASKQ_SCENARIO_GROUNDS=1` is set.
 
 ## Compose showcase: trigger app and admin sidecar
 
@@ -238,16 +261,16 @@ matrix and Redis extra leg).
 
 ## Single-file workflow demos
 
-| File | What it demonstrates | Run command | CI coverage |
+| File | What it demonstrates | How to run or use | CI coverage |
 |---|---|---|---|
-| `deep_research.py` | A bounded loop with a `ContinueApproval` hold and fail-closed expiry | Imported by its runner and driven through `trigger_deep_research` | Pinned by `tests/test_wf_hitl_pubsub_pins.py` (full test matrix) |
-| `deep_research_web.py` | Hosting app approval board over SSE with per-run authorization | `TASKQ_HITL_DEMO=1 TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq uv run uvicorn examples.deep_research_web:app --port 8088` | Pinned by `tests/test_wf_hitl_web_demo.py` (FastAPI legs) |
+| `deep_research.py` | A bounded loop with a `ContinueApproval` hold and fail-closed expiry | Library module: import `dr_app` into a host app or worker and `await trigger_deep_research(pool, schema, topic=...)` | Pinned by `tests/test_wf_hitl_pubsub_pins.py` (full test matrix) |
+| `deep_research_web.py` | Hosting app approval board over SSE with per-run authorization | `TASKQ_HITL_DEMO=1 TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq uv run uvicorn examples.deep_research_web:app --port 8088` | Pinned by `tests/test_wf_hitl_web_demo.py` (full test matrix) |
 | `doc_mime_route.py` | Typed mime route, per-arm queue placement, and the chunk fan-in barrier | `TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq uv run python examples/doc_mime_route.py` | Pinned by `tests/test_wf_typed_route_pins.py` (full test matrix) |
-| `workflows.py` | The doc-ingest workflow behind the trigger app and admin sidecar | Mounted by `app.py` and `admin_app.py` | Pinned by `tests/test_doc_ingest_example.py` and `tests/test_docs_doc_ingest_truth.py` |
+| `workflows.py` | The doc-ingest workflow behind the trigger app and admin sidecar | Mounted by `app.py` and `admin_app.py` | Pinned by `tests/test_wf_demo_legs.py` (full test matrix) and `tests/test_wf_attack_demo.py` (full test matrix, FastAPI extra/cross legs, and `load-sensitive` lane) |
 
 ## Utilities and standalone scripts
 
-| File | What it demonstrates | Run command | CI coverage |
+| File | What it demonstrates | How to run or use | CI coverage |
 |---|---|---|---|
 | `client_script.py` | Enqueue, backfill, cancel, and list jobs from a CLI script | `uv run python -m examples.client_script [--backfill N \| --cancel ID \| --list \| --realworld]` | CLI parse smoke in `tests/test_examples_smoke.py` (non-integration smoke matrix) |
 | `otel_setup.py` | OpenTelemetry SDK initialization for OTLP exporters | `uv run python -m examples.otel_setup` (requires the `[otel]` extra) | Import and provider-safety smoke in `tests/test_examples_smoke.py` (non-integration smoke matrix) |

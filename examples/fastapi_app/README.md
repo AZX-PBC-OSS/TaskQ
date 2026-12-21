@@ -18,11 +18,13 @@ TASKQ_ENVIRONMENT=dev uv run uvicorn examples.fastapi_app.main:create_app --fact
 ```
 
 `TASKQ_ENVIRONMENT=dev` permits starting without bearer tokens for local
-development. Outside `dev`, the admin, progress, enqueue, runs, and mounted
-health/metrics routers each require their own bearer token (environment or
-`.env`) and startup fails closed when a required token is missing. Configured
-tokens must be distinct across surfaces so a leak of one credential does not
-open another surface.
+development. Outside `dev`, each token-guarded surface group requires its
+configured bearer token (environment or `.env`) and startup fails closed when a
+required token is missing: `/admin` and `/progress` share
+`TASKQ_DEMO_AUTH_TOKEN`, `/v1` enqueue uses `TASKQ_ENQUEUE_TOKEN`, `/v1` runs
+uses `TASKQ_RUNS_TOKEN`, and mounted `/jobs/health/*` health and metrics routes
+share `TASKQ_HEALTH_TOKEN`. Configured tokens must be distinct across surface
+groups so a leak of one credential does not open another group.
 
 The app only enqueues jobs; it does not run a worker. `process_item` is
 registered in `examples/worker.py`'s `ACTORS` dict on the `examples` queue, so
@@ -82,8 +84,8 @@ replaces those callbacks with per-run tenant checks.
 | `TASKQ_REDIS_URL` | No | Redis URL; serves live progress SSE and admin live state. Without it the progress stream answers `503` and clients poll `/progress/api/job/{job_id}/state`. |
 | `TASKQ_SCHEMA_NAME` | No | TaskQ schema name (default: `taskq`). |
 | `TASKQ_ENVIRONMENT` | No | Deployment environment label. Setting `dev` or `development` permits missing bearer tokens for local development. |
-| `TASKQ_DEMO_AUTH_TOKEN` | Outside dev | Bearer token for the `/admin` and `/progress` mounts, resolved through TaskQ's `.env` cascade as well as the process environment. Distinct from the other surface tokens. |
-| `TASKQ_ENQUEUE_TOKEN` | Outside dev | Bearer token for the `/v1` enqueue router and the AAD scaffold's `/enqueue` route. Distinct from `TASKQ_HEALTH_TOKEN` and the other surface tokens. |
+| `TASKQ_DEMO_AUTH_TOKEN` | Outside dev | Bearer token for the `/admin` and `/progress` mounts, resolved through TaskQ's `.env` cascade as well as the process environment. Distinct from the other surface-group tokens. |
+| `TASKQ_ENQUEUE_TOKEN` | Outside dev | Bearer token for the `/v1` enqueue router and the AAD scaffold's `/enqueue` route. Distinct from `TASKQ_HEALTH_TOKEN` and the other surface-group tokens. |
 | `TASKQ_RUNS_TOKEN` | Outside dev | Bearer token for the `/v1` runs router. |
 | `TASKQ_HEALTH_TOKEN` | Worker-attached mode outside dev | Bearer token for `/jobs/health/*` when health and metrics routes are mounted. |
 | `TASKQ_ADMIN_ACTIONS_ENABLED` | No | Opt-in to admin mutation actions such as cancel, retry, and run-now (default: `false`; mutations answer `403` until enabled). |

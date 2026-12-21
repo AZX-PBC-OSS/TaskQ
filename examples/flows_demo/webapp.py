@@ -15,7 +15,7 @@ Runs are driven by real TaskQ workers, not by this process. Create one with
     TASKQ_MIGRATE_ON_START=true \\
     TASKQ_ADMIN_ACTIONS_ENABLED=true \\
     TASKQ_ADMIN_UI_SECURE_COOKIES=false \\
-        uv run uvicorn examples.flows_demo.webapp:app --port 8003
+        uv run uvicorn examples.flows_demo.webapp:app --host 127.0.0.1 --port 8003
 """
 
 from __future__ import annotations
@@ -83,6 +83,8 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
             finally:
                 teardown_admin_state(application)
     finally:
+        if hasattr(application.state, "flows_demo_pool"):
+            delattr(application.state, "flows_demo_pool")
         await close_pool(pg_pool)
 
 

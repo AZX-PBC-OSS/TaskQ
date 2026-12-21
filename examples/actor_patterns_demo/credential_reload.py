@@ -35,7 +35,14 @@ from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import asyncpg
 from pydantic import BaseModel
 
-from examples._demo_runtime import DemoEnvironment, say, wait_until
+from examples._demo_runtime import (
+    DemoEnvironment,
+    close_connection,
+    finish_cleanup,
+    say,
+    wait_for_job_terminal,
+    wait_until,
+)
 from examples.actor_patterns_demo.runtime import running_worker
 from taskq import ActorRef, JobContext, TaskQ, actor
 from taskq.auth import PgCredential, ReloadSchedule
@@ -58,6 +65,9 @@ CREDENTIAL_FILE_ENV = "ACTOR_PATTERNS_DEMO_CREDENTIAL_FILE"
 #: heartbeat, and worker pools, the notify and leader connections, and the
 #: leader's monitor and cron connections. Every one rotates on SIGHUP.
 EXPECTED_WORKER_CONNECTIONS = 7
+
+#: Per-step timeout for session termination and role drops during teardown.
+ROLE_CLEANUP_STATEMENT_TIMEOUT_SECONDS = 10.0
 
 
 class ReloadJobPayload(BaseModel):
@@ -175,12 +185,14 @@ async def _create_role(
     password: str,
     created: list[str],
 ) -> None:
+    # Record ownership before CREATE ROLE so cancellation right after commit
+    # still reconciles the role in teardown.
+    created.append(role)
     await admin.execute(
         await _format_statement(
             admin, "CREATE ROLE %I LOGIN NOSUPERUSER PASSWORD %L", role, password
         )
     )
-    created.append(role)
     await admin.execute(
         await _format_statement(admin, "GRANT USAGE ON SCHEMA %I TO %I", schema, role)
     )
@@ -228,22 +240,31 @@ async def _terminate_role_sessions(admin: asyncpg.Connection, roles: list[str]) 
     )
 
 
-async def _drop_roles(admin: asyncpg.Connection, roles: list[str]) -> None:
-    with contextlib.suppress(TimeoutError):
+async def _drop_roles(
+    admin: asyncpg.Connection,
+    roles: list[str],
+    *,
+    statement_timeout_seconds: float = ROLE_CLEANUP_STATEMENT_TIMEOUT_SECONDS,
+) -> None:
+    if not roles:
+        return
+    with contextlib.suppress(Exception):
         # Session termination is best effort; the drops below still run so a
-        # lingering backend cannot strand the temporary roles.
-        await _terminate_role_sessions(admin, roles)
-    first_error: BaseException | None = None
+        # lingering backend or session-query failure cannot strand temporary roles.
+        async with asyncio.timeout(statement_timeout_seconds):
+            await _terminate_role_sessions(admin, roles)
+    first_error: Exception | None = None
     for role in roles:
         try:
-            await admin.execute(
-                await _format_statement(admin, "REASSIGN OWNED BY %I TO CURRENT_USER", role)
-            )
-            await admin.execute(await _format_statement(admin, "DROP OWNED BY %I", role))
-            await admin.execute(await _format_statement(admin, "DROP ROLE IF EXISTS %I", role))
-        except (
-            BaseException
-        ) as exc:  # Why: attempt every role's drop before re-raising the first failure.
+            async with asyncio.timeout(statement_timeout_seconds):
+                with contextlib.suppress(asyncpg.UndefinedObjectError):
+                    await admin.execute(
+                        await _format_statement(admin, "REASSIGN OWNED BY %I TO CURRENT_USER", role)
+                    )
+                with contextlib.suppress(asyncpg.UndefinedObjectError):
+                    await admin.execute(await _format_statement(admin, "DROP OWNED BY %I", role))
+                await admin.execute(await _format_statement(admin, "DROP ROLE IF EXISTS %I", role))
+        except Exception as exc:
             if first_error is None:
                 first_error = exc
     if first_error is not None:
@@ -276,9 +297,10 @@ async def rotating_roles(
         )
     finally:
         try:
-            await _drop_roles(admin, created)
+            if created:
+                await finish_cleanup(_drop_roles(admin, created))
         finally:
-            await admin.close()
+            await close_connection(admin)
 
 
 def _application_name(schema: str, component: Literal["worker", "client"]) -> str:
@@ -330,13 +352,6 @@ async def _leader_row(conn: asyncpg.Connection, schema: str) -> asyncpg.Record |
     return await conn.fetchrow(
         f'SELECT worker_id::text AS worker_id, elected_at FROM "{schema}".maintenance_leader '  # noqa: S608  # Why: only the validated schema name is interpolated.
         "WHERE singleton = true"
-    )
-
-
-async def _job_row(conn: asyncpg.Connection, schema: str, job_id: Any) -> asyncpg.Record | None:
-    return await conn.fetchrow(
-        f'SELECT id, status::text AS status FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: only the validated schema name is interpolated; the id is bound.
-        job_id,
     )
 
 
@@ -515,16 +530,11 @@ async def _run_reload(
                 post_handle = await client.enqueue(
                     reload_job, ReloadJobPayload(marker="after-reload")
                 )
-
-                async def _post_reload_job() -> asyncpg.Record | None:
-                    row = await _job_row(conn, schema, post_handle.job_id)
-                    if row is None or str(row["status"]) not in ("succeeded", "failed"):
-                        return None
-                    return row
-
-                post_row = await wait_until(
-                    "the post-reload job to reach a terminal state",
-                    _post_reload_job,
+                post_row = await wait_for_job_terminal(
+                    conn,
+                    schema,
+                    post_handle.job_id,
+                    label="post-reload",
                     worker=worker,
                 )
                 if str(post_row["status"]) != "succeeded":
@@ -554,4 +564,4 @@ async def _run_reload(
                     post_reload_status=str(post_row["status"]),
                 )
     finally:
-        await conn.close()
+        await close_connection(conn)

@@ -98,8 +98,14 @@ TASKQ_ENVIRONMENT=dev \
 ## Web sidecar
 
 The web app mounts the admin UI at `/admin` and `taskq.web.runs` at `/v1` over
-the same schema. Runs are driven by real workers, so call `run_demo` or start
-the worker separately before opening the UI:
+the same schema without authentication or authorization hooks. Anyone who can
+reach the bound port can view run inputs, step I/O, decisions, and lineage, and
+invoke enabled admin actions. Non-dev defaults fail closed; keep this sidecar
+for trusted local development only, bind it to `127.0.0.1`, and do not expose
+it beyond a trusted local interface.
+
+Runs are driven by real workers, so call `run_demo` or start the worker
+separately before opening the UI:
 
 ```bash
 TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \
@@ -114,11 +120,11 @@ TASKQ_ENVIRONMENT=dev \
 TASKQ_MIGRATE_ON_START=true \
 TASKQ_ADMIN_ACTIONS_ENABLED=true \
 TASKQ_ADMIN_UI_SECURE_COOKIES=false \
-  uv run uvicorn examples.flows_demo.webapp:app --port 8003
+  uv run uvicorn examples.flows_demo.webapp:app --host 127.0.0.1 --port 8003
 ```
 
-Then open `http://localhost:8003/admin/` or query the JSON router at
-`http://localhost:8003/v1/runs`.
+Then open `http://127.0.0.1:8003/admin/` or query the JSON router at
+`http://127.0.0.1:8003/v1/runs`.
 
 ## What to observe
 

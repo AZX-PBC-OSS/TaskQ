@@ -16,16 +16,32 @@ import sys
 from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping, Sequence
 from dataclasses import asdict, dataclass, is_dataclass
 from pathlib import Path
+from typing import Final
+from uuid import UUID
 
 import asyncpg
 
 from taskq import new_uuid
+from taskq.constants import require_schema
 from taskq.migrate import apply_pending
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_DSN = "postgresql://taskq:taskq@localhost:5432/taskq"
 DEFAULT_WAIT_SECONDS = 60.0
 WAIT_INTERVAL_SECONDS = 0.05
+CLOSE_TIMEOUT_SECONDS: Final[float] = 5.0
+DEREGISTER_CONNECT_TIMEOUT_SECONDS: Final[float] = 5.0
+DEREGISTER_COMMAND_TIMEOUT_SECONDS: Final[float] = 10.0
+COMMAND_TERMINATE_GRACE_SECONDS: Final[float] = 5.0
+COMMAND_KILL_WAIT_SECONDS: Final[float] = 5.0
+COMMAND_OUTPUT_TAIL_CHARS: Final[int] = 4000
+
+TERMINAL_JOB_STATUSES: Final[tuple[str, ...]] = ("succeeded", "failed", "cancelled")
+
+_JOB_ROW_COLUMNS: Final[str] = (
+    "id, actor, parent_id, priority, tags, status::text AS status, "
+    "error_class, error_message, attempt, result"
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,7 +67,20 @@ async def apply_migrations(environment: DemoEnvironment) -> None:
     try:
         await apply_pending(conn, schema=environment.schema)
     finally:
-        await conn.close()
+        await close_connection(conn)
+
+
+def write_text_atomic(path: str | Path, text: str) -> None:
+    """Write *text* to *path* through a sibling temp file and atomic replace."""
+    target = Path(path)
+    pending = target.with_name(f"{target.name}.tmp.{os.getpid()}.{new_uuid()}")
+    try:
+        pending.write_text(text, encoding="utf-8")
+        os.replace(pending, target)
+    except BaseException:
+        with contextlib.suppress(FileNotFoundError):
+            pending.unlink()
+        raise
 
 
 def say(line: str) -> None:
@@ -150,6 +179,93 @@ def build_tool_env(
     return env
 
 
+def _signal_command_group(
+    proc: asyncio.subprocess.Process,
+    sig: signal.Signals,
+    *,
+    signal_exited_group: bool = False,
+) -> None:
+    """Deliver *sig* to *proc*'s session process group, falling back to *proc*."""
+    if proc.returncode is not None and not signal_exited_group:
+        return
+    if hasattr(os, "killpg"):
+        try:
+            os.killpg(proc.pid, sig)
+            return
+        except ProcessLookupError:
+            return
+        except OSError:
+            pass
+    if proc.returncode is None:
+        with contextlib.suppress(ProcessLookupError):
+            if sig == signal.SIGKILL:
+                proc.kill()
+            else:
+                proc.terminate()
+
+
+def _format_timeout_output(stdout_text: str, stderr_text: str) -> str:
+    """Format a bounded tail of captured command output for timeout diagnostics."""
+    parts: list[str] = []
+    stdout_tail = stdout_text[-COMMAND_OUTPUT_TAIL_CHARS:].strip()
+    stderr_tail = stderr_text[-COMMAND_OUTPUT_TAIL_CHARS:].strip()
+    if stdout_tail:
+        parts.append(f"stdout tail:\n{stdout_tail}")
+    if stderr_tail:
+        parts.append(f"stderr tail:\n{stderr_tail}")
+    if not parts:
+        return ""
+    return "\n" + "\n".join(parts)
+
+
+async def _teardown_command(
+    proc: asyncio.subprocess.Process,
+    communicate_task: asyncio.Task[tuple[bytes, bytes]],
+    *,
+    terminate_grace_seconds: float = COMMAND_TERMINATE_GRACE_SECONDS,
+    kill_wait_seconds: float = COMMAND_KILL_WAIT_SECONDS,
+) -> tuple[str, str]:
+    """Stop a timed-out or cancelled subprocess cleanly, then force-kill if needed."""
+    if proc.returncode is None:
+        _signal_command_group(proc, signal.SIGTERM)
+        try:
+            stdout_bytes, stderr_bytes = await asyncio.wait_for(
+                asyncio.shield(communicate_task), timeout=terminate_grace_seconds
+            )
+            return (
+                stdout_bytes.decode(errors="replace"),
+                stderr_bytes.decode(errors="replace"),
+            )
+        except TimeoutError:
+            pass
+        except Exception:
+            if proc.returncode is None:
+                _signal_command_group(proc, signal.SIGKILL, signal_exited_group=True)
+                with contextlib.suppress(TimeoutError):
+                    await asyncio.wait_for(proc.wait(), timeout=kill_wait_seconds)
+            return ("", "")
+
+    _signal_command_group(proc, signal.SIGKILL, signal_exited_group=True)
+    if proc.returncode is None:
+        with contextlib.suppress(TimeoutError):
+            await asyncio.wait_for(proc.wait(), timeout=kill_wait_seconds)
+    try:
+        stdout_bytes, stderr_bytes = await asyncio.wait_for(
+            asyncio.shield(communicate_task), timeout=kill_wait_seconds
+        )
+    except TimeoutError:
+        communicate_task.cancel()
+        with contextlib.suppress(BaseException):
+            await asyncio.wait_for(communicate_task, timeout=1.0)
+        return ("", "")
+    except Exception:
+        return ("", "")
+    return (
+        stdout_bytes.decode(errors="replace"),
+        stderr_bytes.decode(errors="replace"),
+    )
+
+
 async def run_command(
     argv: Sequence[str],
     *,
@@ -163,21 +279,21 @@ async def run_command(
         env=dict(env),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
+        start_new_session=(os.name == "posix"),
     )
+    communicate_task = asyncio.create_task(proc.communicate())
     try:
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
-            proc.communicate(), timeout=budget_seconds
+            asyncio.shield(communicate_task), timeout=budget_seconds
         )
-    except BaseException as exc:
-        # Cancellation must not leave the CLI subprocess running.
-        with contextlib.suppress(ProcessLookupError):
-            proc.kill()
-        with contextlib.suppress(TimeoutError):
-            await asyncio.wait_for(proc.wait(), timeout=5.0)
-        if isinstance(exc, TimeoutError):
-            raise TimeoutError(
-                f"command timed out after {budget_seconds:g}s: {' '.join(argv)}"
-            ) from exc
+    except TimeoutError as exc:
+        stdout_text, stderr_text = await finish_cleanup(_teardown_command(proc, communicate_task))
+        output_detail = _format_timeout_output(stdout_text, stderr_text)
+        raise TimeoutError(
+            f"command timed out after {budget_seconds:g}s: {' '.join(argv)}{output_detail}"
+        ) from exc
+    except BaseException:
+        await finish_cleanup(_teardown_command(proc, communicate_task))
         raise
     return (
         int(proc.returncode or 0),
@@ -186,7 +302,23 @@ async def run_command(
     )
 
 
-async def close_pool(pool: asyncpg.Pool, *, timeout_seconds: float = 5.0) -> None:
+async def close_connection(
+    conn: asyncpg.Connection, *, timeout_seconds: float = CLOSE_TIMEOUT_SECONDS
+) -> None:
+    """Close a connection with a bound, forcing termination on timeout or cancellation."""
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            await conn.close()
+    except TimeoutError:
+        with contextlib.suppress(Exception):
+            conn.terminate()
+    except asyncio.CancelledError:
+        with contextlib.suppress(Exception):
+            conn.terminate()
+        raise
+
+
+async def close_pool(pool: asyncpg.Pool, *, timeout_seconds: float = CLOSE_TIMEOUT_SECONDS) -> None:
     """Close a pool with a bound, forcing termination on timeout or cancellation."""
     try:
         async with asyncio.timeout(timeout_seconds):
@@ -356,16 +488,30 @@ async def _start_worker(
     return WorkerProcess(proc=proc, log_path=log_path, worker_label=worker_label)
 
 
-async def _remove_worker_registration(environment: DemoEnvironment, worker_label: str) -> None:
+async def _remove_worker_registration(
+    environment: DemoEnvironment,
+    worker_label: str,
+    *,
+    connect_timeout: float = DEREGISTER_CONNECT_TIMEOUT_SECONDS,
+    command_timeout: float = DEREGISTER_COMMAND_TIMEOUT_SECONDS,
+    close_timeout: float = CLOSE_TIMEOUT_SECONDS,
+) -> None:
     """Remove only this run's row if startup cancellation skipped worker cleanup."""
-    conn = await asyncpg.connect(environment.dsn)
-    try:
-        await conn.execute(
-            f'DELETE FROM "{environment.schema}".workers WHERE worker_label = $1',  # noqa: S608  # Why: migrations validate the schema before a worker starts; the label is bound.
-            worker_label,
+    require_schema(environment.schema)
+    async with asyncio.timeout(connect_timeout):
+        conn = await asyncpg.connect(
+            environment.dsn,
+            timeout=connect_timeout,
+            command_timeout=command_timeout,
         )
+    try:
+        async with asyncio.timeout(command_timeout):
+            await conn.execute(
+                f'DELETE FROM "{environment.schema}".workers WHERE worker_label = $1',  # noqa: S608  # Why: require_schema validated the identifier; the label is bound.
+                worker_label,
+            )
     finally:
-        await conn.close()
+        await close_connection(conn, timeout_seconds=close_timeout)
 
 
 async def finish_cleanup[T](cleanup: Awaitable[T]) -> T:
@@ -467,3 +613,42 @@ async def wait_until[T](
         if loops.time() >= deadline:
             raise _timeout()
         await asyncio.sleep(interval)
+
+
+async def fetch_job_row(
+    conn: asyncpg.Connection,
+    schema: str,
+    job_id: UUID | str,
+) -> asyncpg.Record | None:
+    """Fetch one job row using the shared demo projection."""
+    require_schema(schema)
+    return await conn.fetchrow(
+        f'SELECT {_JOB_ROW_COLUMNS} FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: require_schema validated the identifier; the column list is a module constant and job_id is bound.
+        job_id,
+    )
+
+
+async def wait_for_job_terminal(
+    conn: asyncpg.Connection,
+    schema: str,
+    job_id: UUID | str,
+    *,
+    label: str,
+    worker: WorkerProcess | None = None,
+    budget_seconds: float = DEFAULT_WAIT_SECONDS,
+) -> asyncpg.Record:
+    """Poll until *job_id* reaches any status in :data:`TERMINAL_JOB_STATUSES`."""
+    require_schema(schema)
+
+    async def _probe() -> asyncpg.Record | None:
+        row = await fetch_job_row(conn, schema, job_id)
+        if row is None or str(row["status"]) not in TERMINAL_JOB_STATUSES:
+            return None
+        return row
+
+    return await wait_until(
+        f"{label} job {job_id} to reach a terminal state",
+        _probe,
+        budget_seconds=budget_seconds,
+        worker=worker,
+    )

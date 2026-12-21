@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
-import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -21,7 +20,16 @@ from typing import Any
 import asyncpg
 from pydantic import BaseModel
 
-from examples._demo_runtime import DemoEnvironment, WorkerProcess, say, wait_until
+from examples._demo_runtime import (
+    TERMINAL_JOB_STATUSES,
+    DemoEnvironment,
+    WorkerProcess,
+    fetch_job_row,
+    say,
+    wait_for_job_terminal,
+    wait_until,
+    write_text_atomic,
+)
 from examples.tenant_fairness_demo.runtime import (
     run_taskq_cli,
     run_taskq_cli_checked,
@@ -52,18 +60,12 @@ class FairnessResult(BaseModel):
     label: str
 
 
-def _write_marker(path: Path, label: str) -> None:
-    pending = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    pending.write_text(label, encoding="utf-8")
-    os.replace(pending, path)
-
-
 def _gate_exists(path: Path) -> bool:
     return path.exists()
 
 
 def _release_gate(path: Path) -> None:
-    path.write_text("release", encoding="utf-8")
+    write_text_atomic(path, "release")
 
 
 @actor(name=FAIRNESS_ACTOR, queue=FAIRNESS_QUEUE, retry=_NO_RETRY)
@@ -71,7 +73,7 @@ async def fairness_job(
     payload: FairnessPayload, ctx: JobContext[FairnessPayload]
 ) -> FairnessResult:
     _ = ctx
-    await asyncio.to_thread(_write_marker, Path(payload.marker_path), payload.label)
+    await asyncio.to_thread(write_text_atomic, payload.marker_path, payload.label)
     if payload.gate_path is not None:
         gate = Path(payload.gate_path)
         loop = asyncio.get_running_loop()
@@ -126,33 +128,6 @@ def _partition_snapshot(occupancy: QueuePartitionOccupancy) -> PartitionSnapshot
         held_slots=occupancy.held_slots,
         occupied_in_cap=occupancy.occupied_in_cap,
         max_concurrent_per_key=occupancy.max_concurrent_per_key,
-    )
-
-
-async def _terminal_row(
-    conn: asyncpg.Connection, schema: str, job_id: Any
-) -> asyncpg.Record | None:
-    row = await conn.fetchrow(
-        f'SELECT id, status::text AS status, error_class FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: only the validated schema name is interpolated; the id is bound.
-        job_id,
-    )
-    if row is None or str(row["status"]) not in ("succeeded", "failed", "cancelled"):
-        return None
-    return row
-
-
-async def _wait_terminal(
-    conn: asyncpg.Connection,
-    schema: str,
-    job_id: Any,
-    worker: WorkerProcess,
-    *,
-    label: str,
-) -> asyncpg.Record:
-    return await wait_until(
-        f"{label} job {job_id} to reach a terminal state",
-        lambda: _terminal_row(conn, schema, job_id),
-        worker=worker,
     )
 
 
@@ -306,12 +281,16 @@ async def _run_fairness(
             say("taskq queues partitions listed the same live tenant partitions.")
 
             _release_gate(quiet_gate)
-            quiet_row = await _wait_terminal(
-                conn, schema, quiet.job_id, worker, label="quiet tenant"
+            quiet_row = await wait_for_job_terminal(
+                conn, schema, quiet.job_id, label="quiet tenant", worker=worker
             )
             if quiet_row["status"] != "succeeded":
                 raise RuntimeError(f"the quiet tenant job failed: status={quiet_row['status']!r}")
-            noisy_first_still_held = await _terminal_row(conn, schema, noisy_first.job_id) is None
+            noisy_first_probe = await fetch_job_row(conn, schema, noisy_first.job_id)
+            noisy_first_still_held = (
+                noisy_first_probe is None
+                or str(noisy_first_probe["status"]) not in TERMINAL_JOB_STATUSES
+            )
             noisy_second_started_while_held = await asyncio.to_thread(noisy_second_marker.exists)
             quiet_completed_while_noisy_held = (
                 noisy_first_still_held and not noisy_second_started_while_held
@@ -322,11 +301,11 @@ async def _run_fairness(
             )
 
             _release_gate(noise_gate)
-            noisy_first_row = await _wait_terminal(
-                conn, schema, noisy_first.job_id, worker, label="noisy first"
+            noisy_first_row = await wait_for_job_terminal(
+                conn, schema, noisy_first.job_id, label="noisy first", worker=worker
             )
-            noisy_second_row = await _wait_terminal(
-                conn, schema, noisy_second.job_id, worker, label="noisy second"
+            noisy_second_row = await wait_for_job_terminal(
+                conn, schema, noisy_second.job_id, label="noisy second", worker=worker
             )
             for label, row in (
                 ("noisy first", noisy_first_row),

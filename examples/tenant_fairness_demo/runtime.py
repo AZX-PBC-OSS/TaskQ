@@ -37,7 +37,7 @@ async def reset_keyed_postgres_buckets(
     settings = WorkerSettings.load_from_dict(
         {"pg_dsn": environment.dsn, "schema_name": environment.schema}
     )
-    async with open_pool(environment.dsn, min_size=10, max_size=10) as pool:
+    async with open_pool(environment.dsn, min_size=1, max_size=1) as pool:
         for key in keys:
             bucket = TokenBucket(
                 name=f"{ref.base_name}:{key}",

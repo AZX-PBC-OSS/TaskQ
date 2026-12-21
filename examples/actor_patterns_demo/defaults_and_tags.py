@@ -22,11 +22,13 @@ import asyncpg
 from pydantic import BaseModel
 
 from examples._demo_runtime import (
+    TERMINAL_JOB_STATUSES,
     DemoEnvironment,
     WorkerProcess,
     build_tool_env,
     run_command,
     say,
+    wait_for_job_terminal,
     wait_until,
 )
 from examples.actor_patterns_demo.runtime import running_worker
@@ -140,29 +142,6 @@ async def _declared_rows_present(conn: asyncpg.Connection, schema: str) -> bool:
     )
 
 
-async def _job_row(conn: asyncpg.Connection, schema: str, job_id: str) -> asyncpg.Record | None:
-    return await conn.fetchrow(
-        f"SELECT id, actor, parent_id, priority, tags, status::text AS status "  # noqa: S608  # Why: only the validated schema name is interpolated; the id is bound.
-        f'FROM "{schema}".jobs WHERE id = $1',
-        job_id,
-    )
-
-
-async def _succeeded_job_row(
-    conn: asyncpg.Connection,
-    schema: str,
-    job_id: str,
-    worker: WorkerProcess,
-) -> asyncpg.Record:
-    async def _probe() -> asyncpg.Record | None:
-        row = await _job_row(conn, schema, job_id)
-        if row is None:
-            return None
-        return row if row["status"] == "succeeded" else None
-
-    return await wait_until(f"job {job_id} to succeed", _probe, worker=worker)
-
-
 async def _child_row_for_parent(
     conn: asyncpg.Connection, schema: str, parent_id: str, worker: WorkerProcess
 ) -> asyncpg.Record:
@@ -173,11 +152,14 @@ async def _child_row_for_parent(
             parent_id,
             CHILD_ACTOR,
         )
-        if row is None:
+        if row is None or str(row["status"]) not in TERMINAL_JOB_STATUSES:
             return None
-        return row if row["status"] == "succeeded" else None
+        return row
 
-    return await wait_until("the parent's sub-job to succeed", _probe, worker=worker)
+    row = await wait_until("the parent's sub-job to reach a terminal state", _probe, worker=worker)
+    if str(row["status"]) != "succeeded":
+        raise RuntimeError(f"the parent's sub-job finished {row['status']!r}")
+    return row
 
 
 async def run_defaults(environment: DemoEnvironment) -> DefaultsEvidence:
@@ -238,8 +220,16 @@ async def _run_defaults(environment: DemoEnvironment, worker: WorkerProcess) -> 
                 tags=["call-parent"],
             )
 
-            producer_row = await _succeeded_job_row(conn, schema, str(producer.job_id), worker)
-            parent_row = await _succeeded_job_row(conn, schema, str(parent.job_id), worker)
+            producer_row = await wait_for_job_terminal(
+                conn, schema, producer.job_id, label="producer", worker=worker
+            )
+            if str(producer_row["status"]) != "succeeded":
+                raise RuntimeError(f"the producer job finished {producer_row['status']!r}")
+            parent_row = await wait_for_job_terminal(
+                conn, schema, parent.job_id, label="parent", worker=worker
+            )
+            if str(parent_row["status"]) != "succeeded":
+                raise RuntimeError(f"the parent job finished {parent_row['status']!r}")
             child_row = await _child_row_for_parent(conn, schema, str(parent.job_id), worker)
 
         say(

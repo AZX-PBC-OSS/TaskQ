@@ -32,10 +32,40 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 _STAGE_TABLE = "flows_demo_stream_stage"
 
 
-@pytest.fixture
-def demo_environment(module_pg_schema: Any) -> DemoEnvironment:
+async def _sweep_leftover_workers(conn: asyncpg.Connection, schema: str) -> None:
+    """Kill leftover worker process groups registered in *schema* after a test."""
+    from taskq.constants import require_schema
+
+    require_schema(schema)
+    async with asyncio.timeout(10.0):
+        worker_rows = await conn.fetch(
+            f'SELECT pid FROM "{schema}".workers'  # noqa: S608  # Why: require_schema validated the identifier.
+        )
+    for row in worker_rows:
+        pid = int(row["pid"])
+        if pid == os.getpid():
+            continue
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            if hasattr(os, "killpg"):
+                os.killpg(pid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
+
+
+@pytest_asyncio.fixture
+async def demo_environment(
+    module_pg_schema: Any,
+    wf_conn: asyncpg.Connection,
+) -> AsyncIterator[DemoEnvironment]:
     """The demo target bound to the test module's migrated schema."""
-    return DemoEnvironment(dsn=module_pg_schema.pg_dsn, schema=module_pg_schema.schema_name)
+    environment = DemoEnvironment(
+        dsn=module_pg_schema.pg_dsn,
+        schema=module_pg_schema.schema_name,
+    )
+    try:
+        yield environment
+    finally:
+        await _sweep_leftover_workers(wf_conn, environment.schema)
 
 
 @pytest_asyncio.fixture
@@ -268,6 +298,34 @@ def test_streaming_spec_rejects_pages_wider_than_capacity() -> None:
     assert StreamingSpec(page_size=MAX_IN_FLIGHT).page_size == MAX_IN_FLIGHT
     with pytest.raises(ValidationError, match="page_size"):
         StreamingSpec(page_size=MAX_IN_FLIGHT + 1)
+
+
+async def test_flows_teardown_backstop_kills_leftover_worker_process_group() -> None:
+    """The teardown backstop terminates leftover worker process groups and skips this process."""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import threading; threading.Event().wait()",
+        start_new_session=(os.name == "posix"),
+    )
+
+    class _FakeWorkerRowsConn:
+        async def fetch(self, query: str) -> list[dict[str, int]]:
+            assert '"flows_demo_test".workers' in query
+            return [{"pid": proc.pid}, {"pid": os.getpid()}]
+
+    try:
+        await _sweep_leftover_workers(
+            _FakeWorkerRowsConn(),  # type: ignore[arg-type]  # Why: minimal fetch double for teardown sweep.
+            "flows_demo_test",
+        )
+        returncode = await asyncio.wait_for(proc.wait(), timeout=5.0)
+        assert returncode is not None
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
 
 
 async def test_streaming_chain_runs_on_real_worker(
@@ -650,7 +708,8 @@ async def test_webapp_mounts_admin_and_runs_router(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The web sidecar serves the admin UI and the runs JSON router."""
-    import httpx
+    pytest.importorskip("fastapi")
+    httpx = pytest.importorskip("httpx")
     from examples.flows_demo import webapp
 
     monkeypatch.setenv("TASKQ_PG_DSN", demo_environment.dsn)
@@ -671,3 +730,5 @@ async def test_webapp_mounts_admin_and_runs_router(
             admin = await client.get("/admin/")
             assert admin.status_code == 200, admin.text
             assert "TaskQ" in admin.text or "Jobs" in admin.text
+
+    assert not hasattr(app.state, "flows_demo_pool")

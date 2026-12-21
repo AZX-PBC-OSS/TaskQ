@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import os
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -27,7 +26,14 @@ from uuid import UUID
 import asyncpg
 from pydantic import BaseModel
 
-from examples._demo_runtime import DemoEnvironment, WorkerProcess, say, wait_until
+from examples._demo_runtime import (
+    DemoEnvironment,
+    WorkerProcess,
+    say,
+    wait_for_job_terminal,
+    wait_until,
+    write_text_atomic,
+)
 from examples.actor_patterns_demo.runtime import running_worker
 from taskq import ActorRef, TaskQ, actor
 from taskq.backend.postgres import PostgresBackend
@@ -70,9 +76,7 @@ class EventsEvidence:
 
 def _write_cursor(path: Path, cursor: int) -> None:
     """Persist the consumer cursor atomically."""
-    pending = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    pending.write_text(f"{cursor}\n", encoding="utf-8")
-    os.replace(pending, path)
+    write_text_atomic(path, f"{cursor}\n")
 
 
 def _read_cursor(path: Path) -> int:
@@ -127,14 +131,6 @@ async def _events_for_jobs(
     return [int(row["id"]) for row in rows]
 
 
-async def _job_terminal(conn: asyncpg.Connection, schema: str, job_id: UUID) -> bool:
-    status = await conn.fetchval(
-        f'SELECT status::text FROM "{schema}".jobs WHERE id = $1',  # noqa: S608  # Why: only the validated schema name is interpolated; the id is bound.
-        job_id,
-    )
-    return status == "succeeded"
-
-
 async def _consume_live(client: TaskQ, consumer: CursorConsumer) -> None:
     stream = client.watch_events(
         after_id=consumer.persisted_cursor,
@@ -175,11 +171,11 @@ async def _run_events(
     try:
         async with TaskQ(dsn=environment.dsn, schema=schema, enable_redis=False) as client:
             anchor = await client.enqueue(event_job, EventJobPayload(seq=0), tags=[JOB_TAG])
-            await wait_until(
-                "the anchor job to succeed",
-                lambda: _job_terminal(conn, schema, anchor.job_id),
-                worker=worker,
+            anchor_row = await wait_for_job_terminal(
+                conn, schema, anchor.job_id, label="anchor", worker=worker
             )
+            if str(anchor_row["status"]) != "succeeded":
+                raise RuntimeError(f"the anchor job finished {anchor_row['status']!r}")
             job_ids: list[UUID] = [anchor.job_id]
 
             consumer = _new_consumer(cursor_path)
@@ -210,11 +206,13 @@ async def _run_events(
                 )
             job_ids.extend(handle.job_id for handle in burst)
             for handle in burst:
-                await wait_until(
-                    f"burst job {handle.job_id} to succeed",
-                    lambda job_id=handle.job_id: _job_terminal(conn, schema, job_id),
-                    worker=worker,
+                burst_row = await wait_for_job_terminal(
+                    conn, schema, handle.job_id, label="burst", worker=worker
                 )
+                if str(burst_row["status"]) != "succeeded":
+                    raise RuntimeError(
+                        f"burst job {handle.job_id} finished {burst_row['status']!r}"
+                    )
 
             async def _caught_up() -> list[int] | None:
                 expected = await _events_for_jobs(conn, schema, job_ids)

@@ -155,15 +155,17 @@ async def authorize_tenant_job(request: Request, job_id: UUID) -> bool:
 async def authorize_run(request: Request, run_id: UUID, action: RunAction) -> bool:
     """Authorize a run action for the demo's single tenant.
 
-    The single runs token owns every existing run in this deployment, so any
-    caller that cleared the runs bearer gate may read, diff, and fork a run
-    that exists. Unknown identifiers are denied before the router reveals
-    whether a run exists. Replace this callback with per-run tenant checks in
-    a multi-tenant host; the router wiring keeps the hook active from day one.
+    The single ``TASKQ_RUNS_TOKEN`` owns every run in this single-tenant
+    deployment, so any caller that cleared the runs bearer gate may read, diff,
+    and fork runs directly. Returning ``True`` lets missing run IDs answer
+    ``404`` without issuing per-row database queries on ``GET /v1/runs`` or
+    fork list pages. In a multi-tenant host, replace this callback with a
+    per-run ownership check against the authenticated principal; the router
+    wiring keeps both ``authorize_run`` and ``authorize_list_runs`` active from
+    day one.
     """
-    _ = action
-    tq: TaskQ = request.app.state.tq
-    return await tq.get_row(JobId(run_id)) is not None
+    _ = request, run_id, action
+    return True
 
 
 async def authorize_list_runs(request: Request) -> bool:

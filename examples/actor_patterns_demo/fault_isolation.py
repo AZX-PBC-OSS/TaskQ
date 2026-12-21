@@ -27,7 +27,9 @@ from examples._demo_runtime import (
     WorkerProcess,
     decode_json_object,
     say,
+    wait_for_job_terminal,
     wait_until,
+    write_text_atomic,
 )
 from examples.actor_patterns_demo.runtime import running_worker
 from taskq import ActorRef, JobContext, RetryPolicy, TaskQ, actor
@@ -97,16 +99,9 @@ async def for_each_batch(payload: BatchPayload, ctx: JobContext[BatchPayload]) -
     return BatchResult(succeeded=outcomes.succeeded, failed=outcomes.failed_count)
 
 
-def _write_marker(path: str, value: str) -> None:
-    target = Path(path)
-    pending = target.with_name(f"{target.name}.tmp.{os.getpid()}")
-    pending.write_text(value, encoding="utf-8")
-    os.replace(pending, target)
-
-
 @actor(name=CRASH_ACTOR, queue=PRIMARY_QUEUE, isolate=True, retry=_NO_RETRY)
 def isolated_crash(payload: CrashPayload) -> ComputeResult:
-    _write_marker(payload.marker_path, str(os.getpid()))
+    write_text_atomic(payload.marker_path, str(os.getpid()))
     gate = Path(payload.gate_path)
     deadline = time.monotonic() + 120.0
     while not gate.exists() and time.monotonic() < deadline:
@@ -117,7 +112,7 @@ def isolated_crash(payload: CrashPayload) -> ComputeResult:
 @actor(name=COMPUTE_ACTOR, queue=SIBLING_QUEUE, isolate=True)
 def isolated_compute(payload: ComputePayload) -> ComputeResult:
     if payload.marker_path is not None:
-        _write_marker(payload.marker_path, str(os.getpid()))
+        write_text_atomic(payload.marker_path, str(os.getpid()))
     return ComputeResult(pid=os.getpid(), value=payload.value * 2)
 
 
@@ -171,35 +166,6 @@ def _pid_alive(pid: int) -> bool:
     return True
 
 
-async def _job_row(conn: asyncpg.Connection, schema: str, job_id: Any) -> asyncpg.Record | None:
-    return await conn.fetchrow(
-        f"SELECT id, status::text AS status, error_class, result "  # noqa: S608  # Why: only the validated schema name is interpolated; the id is bound.
-        f'FROM "{schema}".jobs WHERE id = $1',
-        job_id,
-    )
-
-
-async def _wait_terminal(
-    conn: asyncpg.Connection,
-    schema: str,
-    job_id: Any,
-    worker: WorkerProcess,
-    *,
-    label: str,
-) -> asyncpg.Record:
-    async def _probe() -> asyncpg.Record | None:
-        row = await _job_row(conn, schema, job_id)
-        if row is None:
-            return None
-        return row if str(row["status"]) in ("succeeded", "failed") else None
-
-    return await wait_until(
-        f"{label} job {job_id} to reach a terminal state",
-        _probe,
-        worker=worker,
-    )
-
-
 def _result_field(row: asyncpg.Record, field: str) -> int:
     raw = row["result"]
     if raw is None:
@@ -250,8 +216,8 @@ async def _run_isolation(
                     progress_path=str(progress_path),
                 ),
             )
-            batch_row = await _wait_terminal(
-                conn, schema, batch_handle.job_id, worker, label="for_each"
+            batch_row = await wait_for_job_terminal(
+                conn, schema, batch_handle.job_id, label="for_each", worker=worker
             )
             items_started = tuple(
                 line.strip()
@@ -287,8 +253,8 @@ async def _run_isolation(
                 isolated_compute,
                 ComputePayload(value=21, marker_path=str(sibling_marker)),
             )
-            sibling_row = await _wait_terminal(
-                conn, schema, sibling_handle.job_id, worker, label="sibling compute"
+            sibling_row = await wait_for_job_terminal(
+                conn, schema, sibling_handle.job_id, label="sibling compute", worker=worker
             )
             sibling_marker_pid = _read_int(sibling_marker)
             if sibling_marker_pid is None:
@@ -298,9 +264,9 @@ async def _run_isolation(
                 "crashing child was parked."
             )
 
-            gate_path.write_text("release", encoding="utf-8")
-            crash_row = await _wait_terminal(
-                conn, schema, crash_handle.job_id, worker, label="crash"
+            write_text_atomic(gate_path, "release")
+            crash_row = await wait_for_job_terminal(
+                conn, schema, crash_handle.job_id, label="crash", worker=worker
             )
             worker_survived = worker.is_running()
             if not worker_survived:
@@ -314,8 +280,8 @@ async def _run_isolation(
                 isolated_compute,
                 ComputePayload(value=5, marker_path=str(followup_marker)),
             )
-            followup_row = await _wait_terminal(
-                conn, schema, followup_handle.job_id, worker, label="follow-up compute"
+            followup_row = await wait_for_job_terminal(
+                conn, schema, followup_handle.job_id, label="follow-up compute", worker=worker
             )
             followup_marker_pid = _read_int(followup_marker)
             if followup_marker_pid is None:
@@ -351,5 +317,5 @@ async def _run_isolation(
             return evidence
     finally:
         if not gate_path.exists():
-            gate_path.write_text("release", encoding="utf-8")
+            write_text_atomic(gate_path, "release")
         await conn.close()

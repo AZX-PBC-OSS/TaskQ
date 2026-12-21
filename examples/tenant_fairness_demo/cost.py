@@ -11,7 +11,6 @@ also runs.
 from __future__ import annotations
 
 import asyncio
-import os
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
@@ -20,7 +19,13 @@ from typing import Any
 import asyncpg
 from pydantic import BaseModel
 
-from examples._demo_runtime import DemoEnvironment, WorkerProcess, say, wait_until
+from examples._demo_runtime import (
+    DemoEnvironment,
+    WorkerProcess,
+    say,
+    wait_for_job_terminal,
+    write_text_atomic,
+)
 from examples.tenant_fairness_demo.runtime import (
     reset_keyed_postgres_buckets,
     running_worker,
@@ -63,15 +68,9 @@ COST_LIMIT = KeyedRateLimitRef.typed(
 )
 
 
-def _write_marker(path: Path, label: str) -> None:
-    pending = path.with_name(f"{path.name}.tmp.{os.getpid()}")
-    pending.write_text(label, encoding="utf-8")
-    os.replace(pending, path)
-
-
 @actor(name=COST_ACTOR, queue=COST_QUEUE, rate_limits=[COST_LIMIT], retry=_NO_RETRY)
 async def cost_job(payload: CostPayload) -> CostResult:
-    await asyncio.to_thread(_write_marker, Path(payload.marker_path), payload.label)
+    await asyncio.to_thread(write_text_atomic, payload.marker_path, payload.label)
     return CostResult(tenant_id=payload.tenant_id, label=payload.label, cost=payload.cost)
 
 
@@ -97,38 +96,6 @@ class CostEvidence:
     remainder_status: str
     other_tenant_status: str
     actor_started_labels: tuple[str, ...]
-
-
-async def _job_row(conn: asyncpg.Connection, schema: str, job_id: Any) -> asyncpg.Record | None:
-    return await conn.fetchrow(
-        f"SELECT id, status::text AS status, error_class, error_message, attempt, result "  # noqa: S608  # Why: only the validated schema name is interpolated; the id is bound.
-        f'FROM "{schema}".jobs WHERE id = $1',
-        job_id,
-    )
-
-
-async def _terminal_row(
-    conn: asyncpg.Connection, schema: str, job_id: Any
-) -> asyncpg.Record | None:
-    row = await _job_row(conn, schema, job_id)
-    if row is None or str(row["status"]) not in ("succeeded", "failed", "cancelled"):
-        return None
-    return row
-
-
-async def _wait_terminal(
-    conn: asyncpg.Connection,
-    schema: str,
-    job_id: Any,
-    worker: WorkerProcess,
-    *,
-    label: str,
-) -> asyncpg.Record:
-    return await wait_until(
-        f"{label} job {job_id} to reach a terminal state",
-        lambda: _terminal_row(conn, schema, job_id),
-        worker=worker,
-    )
 
 
 async def run_cost(environment: DemoEnvironment) -> CostEvidence:
@@ -177,14 +144,16 @@ async def _run_cost(
     try:
         async with TaskQ(dsn=environment.dsn, schema=schema, enable_redis=False) as client:
             fit = await _enqueue(client, tenant_id="acme", cost=4.0, label="fit")
-            fit_row = await _wait_terminal(conn, schema, fit.job_id, worker, label="fit")
+            fit_row = await wait_for_job_terminal(
+                conn, schema, fit.job_id, label="fit", worker=worker
+            )
             if fit_row["status"] != "succeeded":
                 raise RuntimeError(f"the fit job failed: status={fit_row['status']!r}")
             say("A 4-token job for tenant acme succeeded against the 10-token bucket.")
 
             over = await _enqueue(client, tenant_id="acme", cost=11.0, label="over-capacity")
-            over_row = await _wait_terminal(
-                conn, schema, over.job_id, worker, label="over-capacity"
+            over_row = await wait_for_job_terminal(
+                conn, schema, over.job_id, label="over-capacity", worker=worker
             )
             if over_row["status"] != "failed":
                 raise RuntimeError(
@@ -196,8 +165,8 @@ async def _run_cost(
             )
 
             remainder = await _enqueue(client, tenant_id="acme", cost=6.0, label="remainder")
-            remainder_row = await _wait_terminal(
-                conn, schema, remainder.job_id, worker, label="remainder"
+            remainder_row = await wait_for_job_terminal(
+                conn, schema, remainder.job_id, label="remainder", worker=worker
             )
             if remainder_row["status"] != "succeeded":
                 raise RuntimeError(
@@ -206,8 +175,8 @@ async def _run_cost(
             say("The remaining 6 tokens for tenant acme were still available.")
 
             other = await _enqueue(client, tenant_id="globex", cost=8.0, label="other-tenant")
-            other_row = await _wait_terminal(
-                conn, schema, other.job_id, worker, label="other-tenant"
+            other_row = await wait_for_job_terminal(
+                conn, schema, other.job_id, label="other-tenant", worker=worker
             )
             if other_row["status"] != "succeeded":
                 raise RuntimeError(f"the other tenant job failed: status={other_row['status']!r}")

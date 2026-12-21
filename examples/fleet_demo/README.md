@@ -145,11 +145,13 @@ not failed and not abandoned.
 
 ## Act 6: `taskq doctor` on a deliberately sick config
 
-The worker is down after act 5's deploy. The demo stages six ways a deployment
-can rot silently and runs the read-only report (exit 0 either way, because
-every condition is one a worker keeps running through):
+The worker is down after act 5's deploy. The demo stages six configuration
+faults and runs the read-only report (exit 0 either way, because every
+condition is one a worker keeps running through). Together with the always-on
+storage-mode check and the stranded pending rows left by act 5's downed worker,
+the report surfaces eight finding families:
 
-| Staged sickness | Finding family |
+| Staged or observed condition | Finding family |
 |---|---|
 | always | storage mode and its capability consequences |
 | `TASKQ_NOT_A_REAL_KNOB=1` | unknown environment variable silently applying a default |
@@ -190,8 +192,8 @@ subscribed on the `fleetwf` queue.
 
 - Observability plumbing beyond structlog JSON. For OTLP tracing export see
   `examples/otel_setup.py`.
-- The admin UI and its workflow explorer. See `examples/app.py`,
-  `examples/admin_app.py`, and `examples/fleet_demo` companions.
+- The admin UI and its workflow explorer. See `examples/app.py` and
+  `examples/admin_app.py`.
 - Storage modes beyond vanilla. Doctor detects TimescaleDB modes from the
   server, so pointing `TASKQ_PG_DSN` at a TimescaleDB instance changes that
   report line.

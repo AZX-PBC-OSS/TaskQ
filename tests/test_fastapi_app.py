@@ -547,6 +547,7 @@ async def test_lifespan_binds_a_dedicated_stream_pool_and_tears_state_down(
         assert client.redis_client is not None, "the example configures Redis from TASKQ_REDIS_URL"
 
     assert not [attr for attr in _ADMIN_STATE_ATTRS if hasattr(app.state, attr)]
+    assert not hasattr(app.state, "tq"), "shutdown must clear app.state.tq"
     assert primary_pool.is_closing(), "the client's pool must close on shutdown"
     assert stream_pool.is_closing(), "the host-owned LISTEN pool must close on shutdown"
 
@@ -621,38 +622,87 @@ async def test_partial_startup_failure_closes_opened_resources_and_clears_admin_
     assert not [attr for attr in _ADMIN_STATE_ATTRS if hasattr(app.state, attr)], (
         "partial startup failure must leave no taskq_* admin state attributes"
     )
-    assert not hasattr(app.state, "taskq_example_routers_mounted")
+    mounted_paths = [
+        path
+        for route in app.routes
+        if isinstance(path := getattr(route, "path", None), str)
+        and path.startswith(("/admin", "/progress", "/v1"))
+    ]
+    assert mounted_paths == [], (
+        f"partial startup failure must leave no surface routes mounted: {mounted_paths}"
+    )
+    assert not hasattr(app.state, "tq"), (
+        "partial startup failure must not leave a closed client on app.state"
+    )
 
 
 @pytest.mark.integration
 @pytest.mark.redis
-async def test_restarted_lifespan_serves_admin_and_progress_from_its_fresh_client(
+async def test_restarted_lifespan_reloads_client_tokens_and_body_limit(
     example_db: str,
+    monkeypatch: pytest.MonkeyPatch,
     admin_headers: dict[str, str],
     enqueue_headers: dict[str, str],
     runs_headers: dict[str, str],
 ) -> None:
-    """A second lifespan serves admin, progress, enqueue, and runs from its fresh client."""
+    """Restarting the same app rotates surface tokens, client state, and router limits."""
     app = create_app()
+    large_body = {
+        "actor": "process_item",
+        "payload": {"name": "x" * 140, "steps": 1},
+    }
+    small_body = {
+        "actor": "process_item",
+        "payload": {"name": "ok", "steps": 1},
+    }
     async with live_lifespan(app):
         owned = await app.state.tq.enqueue(
             process_item, ItemPayload(name="owned", steps=1), metadata={"tenant": DEMO_TENANT}
         )
-
-    async with live_lifespan(app):
+        first_route_count = len(app.routes)
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
-            admin_page = await http.get("/admin/jobs", headers=admin_headers)
-            progress = await http.get(
-                f"/progress/api/job/{owned.job_id}/state", headers=admin_headers
-            )
-            enqueued = await http.post(
-                "/v1/jobs",
-                json={"actor": "process_item", "payload": {"name": "after-restart", "steps": 1}},
-                headers=enqueue_headers,
-            )
-            runs = await http.get("/v1/runs", headers=runs_headers)
+            accepted_before = await http.post("/v1/jobs", json=large_body, headers=enqueue_headers)
+            assert accepted_before.status_code == 201, accepted_before.text
 
+    assert not hasattr(app.state, "tq")
+
+    rotated_admin_token = "rotated-operator-token"
+    rotated_enqueue_token = "rotated-enqueue-token"
+    rotated_runs_token = "rotated-runs-token"
+    rotated_admin_headers = {"Authorization": f"Bearer {rotated_admin_token}"}
+    rotated_enqueue_headers = {"Authorization": f"Bearer {rotated_enqueue_token}"}
+    rotated_runs_headers = {"Authorization": f"Bearer {rotated_runs_token}"}
+
+    monkeypatch.setenv(DEMO_AUTH_ENV, rotated_admin_token)
+    monkeypatch.setenv(ENQUEUE_AUTH_ENV, rotated_enqueue_token)
+    monkeypatch.setenv(RUNS_AUTH_ENV, rotated_runs_token)
+    monkeypatch.setenv("TASKQ_ENQUEUE_MAX_BODY_BYTES", "128")
+
+    async with live_lifespan(app):
+        assert len(app.routes) == first_route_count
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+            assert (await http.get("/admin/jobs", headers=admin_headers)).status_code == 401
+            assert (
+                await http.get(f"/progress/api/job/{owned.job_id}/state", headers=admin_headers)
+            ).status_code == 401
+            assert (
+                await http.post("/v1/jobs", json=small_body, headers=enqueue_headers)
+            ).status_code == 401
+            assert (await http.get("/v1/runs", headers=runs_headers)).status_code == 401
+
+            admin_page = await http.get("/admin/jobs", headers=rotated_admin_headers)
+            progress = await http.get(
+                f"/progress/api/job/{owned.job_id}/state", headers=rotated_admin_headers
+            )
+            too_large = await http.post(
+                "/v1/jobs", json=large_body, headers=rotated_enqueue_headers
+            )
+            enqueued = await http.post("/v1/jobs", json=small_body, headers=rotated_enqueue_headers)
+            runs = await http.get("/v1/runs", headers=rotated_runs_headers)
+
+        assert too_large.status_code == 413, too_large.text
         assert enqueued.status_code == 201, enqueued.text
         fresh_row = await app.state.tq.get_row(UUID(enqueued.json()["job_id"]))
         assert fresh_row is not None
@@ -723,10 +773,11 @@ async def test_producer_only_lifespan_mounts_enqueue_and_runs_without_health_rou
 @pytest.mark.redis
 async def test_runs_router_forks_a_terminal_run_with_the_runs_token(
     example_db: str,
+    monkeypatch: pytest.MonkeyPatch,
     admin_headers: dict[str, str],
     runs_headers: dict[str, str],
 ) -> None:
-    """The runs mount enforces its own token, lists runs, and forks a terminal run."""
+    """The runs mount enforces its own token, lists runs without N+1 probes, and forks."""
     app = create_app()
     async with live_lifespan(app):
         runner = FlowRunner(workflow_app.get(WORKFLOW_NAME), app.state.tq.pg_pool, "taskq")
@@ -735,11 +786,20 @@ async def test_runs_router_forks_a_terminal_run_with_the_runs_token(
         assert await runner.drive(claim.flow_id) == "terminal"
         source_id = claim.flow_id
 
+        second_claim = await runner.create_flow(input={"name": "second-widget", "steps": 1})
+        assert second_claim.created
+        assert await runner.drive(second_claim.flow_id) == "terminal"
+        second_id = second_claim.flow_id
+
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
             assert (await http.get(f"/v1/runs/{source_id}")).status_code == 401
             wrong = await http.get(f"/v1/runs/{source_id}", headers=admin_headers)
             assert wrong.status_code == 401
+            assert (await http.get(f"/v1/runs/{_MISSING_JOB_ID}")).status_code == 401
+            assert (
+                await http.get(f"/v1/runs/{_MISSING_JOB_ID}", headers=admin_headers)
+            ).status_code == 401
 
             detail = await http.get(f"/v1/runs/{source_id}", headers=runs_headers)
             assert detail.status_code == 200, detail.text
@@ -748,11 +808,26 @@ async def test_runs_router_forks_a_terminal_run_with_the_runs_token(
             assert detail_body["workflow"] == WORKFLOW_NAME
 
             missing = await http.get(f"/v1/runs/{_MISSING_JOB_ID}", headers=runs_headers)
-            assert missing.status_code == 403
+            assert missing.status_code == 404
 
+            get_row_calls = 0
+            real_get_row = app.state.tq.get_row
+
+            async def _counting_get_row(*args: Any, **kwargs: Any) -> Any:
+                nonlocal get_row_calls
+                get_row_calls += 1
+                return await real_get_row(*args, **kwargs)
+
+            monkeypatch.setattr(app.state.tq, "get_row", _counting_get_row)
             listed = await http.get("/v1/runs", headers=runs_headers)
             assert listed.status_code == 200, listed.text
-            assert [item["run_id"] for item in listed.json()["items"]] == [str(source_id)]
+            assert {item["run_id"] for item in listed.json()["items"]} == {
+                str(source_id),
+                str(second_id),
+            }
+            assert get_row_calls == 0, (
+                f"listing runs must not issue per-row tq.get_row queries (saw {get_row_calls})"
+            )
 
             fork_body = {"overrides": {"draft": {"name": "forked", "steps": 5}}}
             denied_fork = await http.post(
@@ -857,6 +932,7 @@ async def test_worker_deps_mode_mounts_authenticated_health_routes(
     health_headers: dict[str, str],
 ) -> None:
     """Real WorkerDeps mounts authenticated health routes with no Redis client."""
+    pytest.importorskip("opentelemetry.exporter.prometheus")
     async with _worker_deps(postgres_only_db) as deps:
         app = create_app(worker_deps=deps)
         async with live_lifespan(app):
@@ -886,6 +962,7 @@ async def test_worker_deps_mode_mounts_authenticated_metrics_route(
     health_headers: dict[str, str],
 ) -> None:
     """Real WorkerDeps mounts the lazily imported Prometheus metrics route."""
+    pytest.importorskip("opentelemetry.exporter.prometheus")
     async with _worker_deps(postgres_only_db) as deps:
         app = create_app(worker_deps=deps)
         async with live_lifespan(app):

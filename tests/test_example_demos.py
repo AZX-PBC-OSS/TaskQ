@@ -20,7 +20,6 @@ import hashlib
 import json
 import os
 import signal
-import subprocess
 import sys
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -35,14 +34,19 @@ import pytest_asyncio
 from examples._demo_runtime import (
     DemoEnvironment,
     WorkerProcess,
+    _remove_worker_registration,
     build_worker_env,
+    finish_cleanup,
     run_command,
+    wait_for_job_terminal,
     wait_until,
+    write_text_atomic,
 )
 from examples.actor_patterns_demo import credential_reload, watch_events
 from examples.actor_patterns_demo.runtime import running_worker as running_actor_worker
 from examples.tenant_fairness_demo.runtime import running_worker as running_tenant_worker
 
+from taskq import new_uuid
 from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
@@ -152,25 +156,20 @@ def _example_cli_argv(scenario: str) -> list[str]:
     ]
 
 
-def _invoke_demo_cli(
+async def _invoke_demo_cli(
     database: DemoDatabase,
     argv: list[str],
     *,
     extra_env: Mapping[str, str] | None = None,
 ) -> list[dict[str, Any]]:
-    proc = subprocess.run(  # noqa: S603  # Why: fixed argv invoking this interpreter and the repository's own demo module; no external input reaches the command line.
+    returncode, stdout, stderr = await run_command(
         argv,
-        cwd=str(REPO_ROOT),
         env=_cli_env(database, extra_env=extra_env),
-        capture_output=True,
-        text=True,
-        timeout=240,
+        budget_seconds=240.0,
     )
-    assert proc.returncode == 0, (
-        f"demo {argv} exited {proc.returncode}\nstdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
-    )
+    assert returncode == 0, f"demo {argv} exited {returncode}\nstdout:\n{stdout}\nstderr:\n{stderr}"
     records: list[dict[str, Any]] = []
-    for line in proc.stdout.splitlines():
+    for line in stdout.splitlines():
         if not line.startswith("EVIDENCE "):
             continue
         payload = json.loads(line[len("EVIDENCE ") :])
@@ -179,8 +178,8 @@ def _invoke_demo_cli(
     return records
 
 
-def _invoke_example_cli(database: DemoDatabase, scenario: str) -> list[dict[str, Any]]:
-    return _invoke_demo_cli(database, _example_cli_argv(scenario))
+async def _invoke_example_cli(database: DemoDatabase, scenario: str) -> list[dict[str, Any]]:
+    return await _invoke_demo_cli(database, _example_cli_argv(scenario))
 
 
 def _tenant_demo_cli_argv(scenario: str) -> list[str]:
@@ -193,30 +192,30 @@ def _tenant_demo_cli_argv(scenario: str) -> list[str]:
     ]
 
 
-def _invoke_tenant_cli(database: DemoDatabase, scenario: str) -> list[dict[str, Any]]:
-    return _invoke_demo_cli(database, _tenant_demo_cli_argv(scenario))
+async def _invoke_tenant_cli(database: DemoDatabase, scenario: str) -> list[dict[str, Any]]:
+    return await _invoke_demo_cli(database, _tenant_demo_cli_argv(scenario))
 
 
 async def _run_scenario(database: DemoDatabase, scenario: str) -> dict[str, Any]:
-    records = await asyncio.to_thread(_invoke_example_cli, database, scenario)
+    records = await _invoke_example_cli(database, scenario)
     matches = [record for record in records if record.get("scenario") == scenario]
     assert len(matches) == 1, f"expected one evidence line for {scenario}, got {records}"
     return matches[0]
 
 
 async def _run_all_scenarios(database: DemoDatabase) -> list[dict[str, Any]]:
-    return await asyncio.to_thread(_invoke_example_cli, database, "all")
+    return await _invoke_example_cli(database, "all")
 
 
 async def _run_tenant_scenario(database: DemoDatabase, scenario: str) -> dict[str, Any]:
-    records = await asyncio.to_thread(_invoke_tenant_cli, database, scenario)
+    records = await _invoke_tenant_cli(database, scenario)
     matches = [record for record in records if record.get("scenario") == scenario]
     assert len(matches) == 1, f"expected one evidence line for {scenario}, got {records}"
     return matches[0]
 
 
 async def _run_all_tenant_scenarios(database: DemoDatabase) -> list[dict[str, Any]]:
-    return await asyncio.to_thread(_invoke_tenant_cli, database, "all")
+    return await _invoke_tenant_cli(database, "all")
 
 
 async def _assert_no_registered_workers(database: DemoDatabase) -> None:
@@ -317,25 +316,46 @@ async def test_command_cancellation_kills_and_reaps_subprocess(
 
 
 async def test_command_timeout_kills_process_and_names_the_budget(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     processes: list[asyncio.subprocess.Process] = []
     real_create = asyncio.create_subprocess_exec
+    ready_path = tmp_path / "ready.marker"
 
     async def _capture_process(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
         proc = await real_create(*args, **kwargs)
         processes.append(proc)
+        await wait_for_condition(
+            lambda: ready_path.exists(),
+            description="command subprocess to flush stdout and stderr",
+            timeout=5.0,
+        )
         return proc
 
     monkeypatch.setattr(asyncio, "create_subprocess_exec", _capture_process)
+    child_program = (
+        "import os, pathlib, sys, threading; "
+        "print('stdout diagnostic line', flush=True); "
+        "print('stderr diagnostic line', file=sys.stderr, flush=True); "
+        f"target = pathlib.Path({str(ready_path)!r}); "
+        "tmp = target.with_suffix('.tmp'); "
+        "tmp.write_text('ready', encoding='utf-8'); "
+        "os.replace(tmp, target); "
+        "threading.Event().wait()"
+    )
     try:
-        with pytest.raises(TimeoutError, match=r"command timed out after 0\.01s"):
+        with pytest.raises(TimeoutError) as exc_info:
             await run_command(
-                [sys.executable, "-c", "import threading; threading.Event().wait()"],
+                [sys.executable, "-c", child_program],
                 env=dict(os.environ),
-                budget_seconds=0.01,
+                budget_seconds=0.05,
             )
 
+        message = str(exc_info.value)
+        assert "command timed out after 0.05s" in message
+        assert "stdout diagnostic line" in message
+        assert "stderr diagnostic line" in message
         assert len(processes) == 1
         assert processes[0].returncode is not None
     finally:
@@ -344,6 +364,417 @@ async def test_command_timeout_kills_process_and_names_the_budget(
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
             await proc.communicate()
+
+
+@pytest.mark.parametrize("trigger", ["timeout", "cancel"], ids=["timeout", "cancel"])
+async def test_run_command_terminates_detached_grandchild_on_timeout_and_cancellation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    trigger: str,
+) -> None:
+    """Timeout or cancellation lets a termination-aware CLI stop its detached worker."""
+    processes: list[asyncio.subprocess.Process] = []
+    real_create = asyncio.create_subprocess_exec
+    grandchild_pid_path = tmp_path / "grandchild.pid"
+
+    async def _capture_process(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        proc = await real_create(*args, **kwargs)
+        processes.append(proc)
+        if trigger == "timeout":
+            await wait_for_condition(
+                lambda: grandchild_pid_path.exists(),
+                description="parent to spawn detached grandchild",
+                timeout=10.0,
+            )
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _capture_process)
+    parent_program = (
+        "import asyncio, contextlib, os, signal, sys\n"
+        "from examples._demo_runtime import run_with_termination, write_text_atomic\n"
+        "async def run() -> int:\n"
+        "    child = await asyncio.create_subprocess_exec(\n"
+        "        sys.executable, '-c', 'import threading; threading.Event().wait()',\n"
+        "        start_new_session=True,\n"
+        "    )\n"
+        "    try:\n"
+        f"        write_text_atomic({str(grandchild_pid_path)!r}, str(child.pid))\n"
+        "        await asyncio.Event().wait()\n"
+        "        return 0\n"
+        "    finally:\n"
+        "        if child.returncode is None:\n"
+        "            with contextlib.suppress(ProcessLookupError, PermissionError):\n"
+        "                os.killpg(child.pid, signal.SIGTERM)\n"
+        "            await child.wait()\n"
+        "raise SystemExit(asyncio.run(run_with_termination(run)))\n"
+    )
+    grandchild_pid: int | None = None
+    task: asyncio.Task[tuple[int, str, str]] | None = None
+    try:
+        if trigger == "timeout":
+            with pytest.raises(TimeoutError, match=r"command timed out after 0\.05s"):
+                await run_command(
+                    [sys.executable, "-c", parent_program],
+                    env=dict(os.environ),
+                    budget_seconds=0.05,
+                )
+            grandchild_pid = int(grandchild_pid_path.read_text(encoding="utf-8").strip())
+        else:
+            task = asyncio.create_task(
+                run_command(
+                    [sys.executable, "-c", parent_program],
+                    env=dict(os.environ),
+                    budget_seconds=30.0,
+                )
+            )
+            await wait_for_condition(
+                lambda: grandchild_pid_path.exists(),
+                description="parent to spawn detached grandchild",
+                timeout=10.0,
+            )
+            grandchild_pid = int(grandchild_pid_path.read_text(encoding="utf-8").strip())
+            assert _process_exists(grandchild_pid)
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+
+        assert len(processes) == 1
+        assert processes[0].returncode is not None
+        assert grandchild_pid is not None
+        assert not _process_exists(grandchild_pid)
+    finally:
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        if grandchild_pid is not None and _process_exists(grandchild_pid):
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                if hasattr(os, "killpg"):
+                    os.killpg(grandchild_pid, signal.SIGKILL)
+                else:
+                    os.kill(grandchild_pid, signal.SIGKILL)
+        for proc in processes:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+            await proc.communicate()
+
+
+class _FakeRoleAdminConn:
+    """In-memory stand-in for the admin connection used by rotating_roles."""
+
+    def __init__(
+        self,
+        *,
+        on_execute: Callable[[str], Awaitable[None]] | None = None,
+    ) -> None:
+        self._on_execute = on_execute
+        self.existing_roles: set[str] = set()
+        self.executed: list[str] = []
+        self.dropped_roles: list[str] = []
+        self.closed = False
+        self.terminated = False
+
+    async def fetchval(self, query: str, *args: object) -> object:
+        if query.startswith("SELECT format('"):
+            template = query.split("'", 2)[1]
+            rendered = template
+            for value in args:
+                if "%I" in rendered:
+                    rendered = rendered.replace("%I", f'"{value}"', 1)
+                elif "%L" in rendered:
+                    rendered = rendered.replace("%L", f"'{value}'", 1)
+            return rendered
+        return 0
+
+    async def execute(self, query: str, *args: object) -> str:
+        _ = args
+        if self._on_execute is not None:
+            await self._on_execute(query)
+        self.executed.append(query)
+        if query.startswith("CREATE ROLE "):
+            role = query.split('"')[1]
+            self.existing_roles.add(role)
+        elif query.startswith(("REASSIGN OWNED BY ", "DROP OWNED BY ")):
+            role = query.split('"')[1]
+            if role not in self.existing_roles:
+                raise asyncpg.UndefinedObjectError(f'role "{role}" does not exist')
+        elif query.startswith("DROP ROLE IF EXISTS "):
+            role = query.split('"')[1]
+            self.existing_roles.discard(role)
+            self.dropped_roles.append(role)
+        return "OK"
+
+    async def close(self) -> None:
+        self.closed = True
+
+    def terminate(self) -> None:
+        self.terminated = True
+
+
+async def test_rotating_roles_drops_role_cancelled_after_create_before_grants(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation right after CREATE ROLE still drops the partially provisioned role."""
+    grant_reached = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def _pause_on_grant(sql: str) -> None:
+        if sql.startswith("GRANT USAGE ON SCHEMA"):
+            grant_reached.set()
+            await gate.wait()
+
+    admin = _FakeRoleAdminConn(on_execute=_pause_on_grant)
+
+    async def _fake_connect(dsn: str, **kwargs: object) -> _FakeRoleAdminConn:
+        _ = (dsn, kwargs)
+        return admin
+
+    monkeypatch.setattr(asyncpg, "connect", _fake_connect)
+
+    async def _enter_roles() -> None:
+        async with credential_reload.rotating_roles(
+            "postgresql://example.invalid/taskq", "demo_schema", tmp_path
+        ):
+            pass
+
+    task = asyncio.create_task(_enter_roles())
+    try:
+        await wait_for_condition(
+            grant_reached.is_set,
+            description="role provisioning to reach GRANT USAGE",
+            timeout=5.0,
+        )
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert len(admin.dropped_roles) == 1
+        assert admin.existing_roles == set()
+        assert admin.closed is True
+    finally:
+        gate.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+async def test_drop_roles_continues_after_non_timeout_session_termination_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Any session-termination error still falls through to dropping every recorded role."""
+    admin = _FakeRoleAdminConn()
+    admin.existing_roles.add("actor_demo_existing")
+
+    async def _fail_termination(conn: object, roles: list[str]) -> None:
+        _ = (conn, roles)
+        raise RuntimeError("session termination failed")
+
+    monkeypatch.setattr(credential_reload, "_terminate_role_sessions", _fail_termination)
+
+    # Include one existing role and one uncommitted role so UndefinedObjectError
+    # reconciliation is exercised in the same pass.
+    await credential_reload._drop_roles(
+        admin,  # type: ignore[arg-type]  # Why: behavioral stand-in implementing the admin connection subset.
+        ["actor_demo_existing", "actor_demo_uncommitted"],
+    )
+
+    assert admin.dropped_roles == ["actor_demo_existing", "actor_demo_uncommitted"]
+    assert admin.existing_roles == set()
+
+
+async def test_rotating_roles_finishes_dropping_roles_when_cancelled_during_teardown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation arriving during role teardown completes every drop before propagating."""
+    drop_started = asyncio.Event()
+    release_drop = asyncio.Event()
+
+    async def _pause_first_drop(sql: str) -> None:
+        if sql.startswith("DROP ROLE IF EXISTS ") and not drop_started.is_set():
+            drop_started.set()
+            await release_drop.wait()
+
+    admin = _FakeRoleAdminConn(on_execute=_pause_first_drop)
+
+    async def _fake_connect(dsn: str, **kwargs: object) -> _FakeRoleAdminConn:
+        _ = (dsn, kwargs)
+        return admin
+
+    monkeypatch.setattr(asyncpg, "connect", _fake_connect)
+
+    async def _use_roles() -> None:
+        async with credential_reload.rotating_roles(
+            "postgresql://example.invalid/taskq", "demo_schema", tmp_path
+        ):
+            pass
+
+    task = asyncio.create_task(_use_roles())
+    try:
+        await wait_for_condition(
+            drop_started.is_set,
+            description="role teardown to begin dropping roles",
+            timeout=5.0,
+        )
+        task.cancel()
+        release_drop.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert len(admin.dropped_roles) == 2
+        assert admin.existing_roles == set()
+        assert admin.closed is True
+    finally:
+        release_drop.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
+@pytest.mark.parametrize("hang_phase", ["connect", "execute", "close"])
+async def test_remove_worker_registration_bounds_hung_connect_query_and_close(
+    monkeypatch: pytest.MonkeyPatch,
+    hang_phase: str,
+) -> None:
+    """A hung deregistration connect, query, or close finishes promptly inside finish_cleanup."""
+    never = asyncio.Event()
+    terminated = False
+    closed = False
+
+    class _HungConn:
+        async def execute(self, sql: str, *args: object) -> str:
+            _ = (sql, args)
+            if hang_phase == "execute":
+                await never.wait()
+            return "DELETE 1"
+
+        async def close(self) -> None:
+            nonlocal closed
+            if hang_phase == "close":
+                await never.wait()
+            closed = True
+
+        def terminate(self) -> None:
+            nonlocal terminated
+            terminated = True
+
+    async def _fake_connect(dsn: str, **kwargs: object) -> _HungConn:
+        _ = (dsn, kwargs)
+        if hang_phase == "connect":
+            await never.wait()
+        return _HungConn()
+
+    monkeypatch.setattr(asyncpg, "connect", _fake_connect)
+    environment = DemoEnvironment(dsn="postgresql://example.invalid/taskq", schema="demo_schema")
+
+    async with asyncio.timeout(1.0):
+        if hang_phase in ("connect", "execute"):
+            with pytest.raises(TimeoutError):
+                await finish_cleanup(
+                    _remove_worker_registration(
+                        environment,
+                        "worker-label",
+                        connect_timeout=0.05,
+                        command_timeout=0.05,
+                        close_timeout=0.05,
+                    )
+                )
+            if hang_phase == "execute":
+                assert closed is True
+        else:
+            await finish_cleanup(
+                _remove_worker_registration(
+                    environment,
+                    "worker-label",
+                    connect_timeout=0.05,
+                    command_timeout=0.05,
+                    close_timeout=0.05,
+                )
+            )
+            assert terminated is True
+
+
+async def test_wait_for_job_terminal_returns_immediately_for_cancelled_job() -> None:
+    """A cancelled job is terminal on the first poll and invalid schemas fail closed."""
+    job_id = new_uuid()
+    calls = 0
+
+    class _CancelledJobConn:
+        async def fetchrow(self, query: str, *args: object) -> dict[str, object]:
+            nonlocal calls
+            calls += 1
+            assert args == (job_id,)
+            assert '"demo_schema".jobs' in query
+            return {
+                "id": job_id,
+                "actor": "demo_actor",
+                "parent_id": None,
+                "priority": 0,
+                "tags": [],
+                "status": "cancelled",
+                "error_class": None,
+                "error_message": None,
+                "attempt": 1,
+                "result": None,
+            }
+
+    row = await wait_for_job_terminal(
+        _CancelledJobConn(),  # type: ignore[arg-type]  # Why: minimal stand-in for fetchrow.
+        "demo_schema",
+        job_id,
+        label="cancelled demo",
+        budget_seconds=1.0,
+    )
+
+    assert row["status"] == "cancelled"
+    assert calls == 1
+
+    with pytest.raises(ValueError, match="schema"):
+        await wait_for_job_terminal(
+            _CancelledJobConn(),  # type: ignore[arg-type]
+            "bad-schema; DROP TABLE jobs",
+            job_id,
+            label="invalid schema",
+            budget_seconds=1.0,
+        )
+
+
+def test_write_text_atomic_accepts_str_and_path_and_removes_temp_on_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """write_text_atomic works for str and Path inputs and leaves no stale temp files."""
+    path_target = tmp_path / "marker-path.txt"
+    str_target = tmp_path / "marker-str.txt"
+
+    write_text_atomic(path_target, "first")
+    write_text_atomic(str(str_target), "second")
+
+    assert path_target.read_text(encoding="utf-8") == "first"
+    assert str_target.read_text(encoding="utf-8") == "second"
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == [
+        "marker-path.txt",
+        "marker-str.txt",
+    ]
+
+    def _fail_replace(src: object, dst: object) -> None:
+        _ = (src, dst)
+        raise OSError("replace failed")
+
+    monkeypatch.setattr(os, "replace", _fail_replace)
+    failed_target = tmp_path / "marker-fail.txt"
+    with pytest.raises(OSError, match="replace failed"):
+        write_text_atomic(failed_target, "never-committed")
+
+    assert not failed_target.exists()
+    assert sorted(entry.name for entry in tmp_path.iterdir()) == [
+        "marker-path.txt",
+        "marker-str.txt",
+    ]
 
 
 async def test_wait_until_cancels_a_hung_probe_at_its_budget() -> None:
@@ -1193,7 +1624,7 @@ async def test_demo_worker_cleanup_preserves_other_host_worker_with_same_pid(
 
             await wait_for_condition(
                 _worker_is_registered,
-                description="tenant demo worker to register",
+                description=f"{demo} demo worker to register",
                 timeout=10.0,
             )
             registered_at = await conn.fetchval(
@@ -1210,7 +1641,7 @@ async def test_demo_worker_cleanup_preserves_other_host_worker_with_same_pid(
 
             await wait_for_condition(
                 _heartbeat_advanced,
-                description="tenant demo worker to enter its live loop",
+                description=f"{demo} demo worker to enter its live loop",
                 timeout=10.0,
             )
             await conn.execute(
@@ -1276,6 +1707,61 @@ async def test_fleet_demo_compose_cleanup_runs_when_an_act_fails(
     assert compose_calls == [["down", "-v"]]
 
 
+async def test_fleet_demo_compose_cleanup_finishes_when_caller_is_cancelled(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation arriving during Compose teardown finishes down -v before propagating."""
+    from examples.fleet_demo import run_demo
+    from examples.fleet_demo.runtime import FleetEnvironment
+
+    environment = FleetEnvironment(
+        pg_dsn="postgresql://example.invalid/taskq",
+        redis_url="redis://example.invalid/0",
+        schema="taskq",
+        uses_compose=True,
+    )
+    cleanup_started = asyncio.Event()
+    release_cleanup = asyncio.Event()
+    cleanup_finished = asyncio.Event()
+    compose_calls: list[list[str]] = []
+
+    async def noop_infrastructure(environment: FleetEnvironment) -> None:
+        _ = environment
+
+    async def gated_compose(args: list[str], *, budget_seconds: float = 300.0) -> str:
+        _ = budget_seconds
+        cleanup_started.set()
+        await release_cleanup.wait()
+        compose_calls.append(args)
+        cleanup_finished.set()
+        return ""
+
+    monkeypatch.setattr(run_demo, "act0_infrastructure", noop_infrastructure)
+    monkeypatch.setattr(run_demo, "run_compose", gated_compose)
+
+    task = asyncio.create_task(run_demo._run_acts(environment, (), tmp_path))
+    try:
+        await wait_for_condition(
+            cleanup_started.is_set,
+            description="fleet Compose teardown to start",
+            timeout=5.0,
+        )
+        task.cancel()
+        release_cleanup.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert cleanup_finished.is_set()
+        assert compose_calls == [["down", "-v"]]
+    finally:
+        release_cleanup.set()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+
+
 @pytest.mark.redis
 async def test_fleet_demo_act_one_enqueues_and_completes_ship_orders(
     demo_database: DemoDatabase,
@@ -1286,8 +1772,7 @@ async def test_fleet_demo_act_one_enqueues_and_completes_ship_orders(
     parsed = run_demo.build_parser().parse_args(["--acts", "1"])
     assert parsed.acts == (1,)
 
-    await asyncio.to_thread(
-        _invoke_demo_cli,
+    await _invoke_demo_cli(
         demo_database,
         [sys.executable, "-m", "examples.fleet_demo.run_demo", "--acts", "1"],
         extra_env={"TASKQ_REDIS_URL": clean_redis_url},
@@ -1322,8 +1807,7 @@ async def test_fleet_demo_workflow_act_resolves_every_review_hold(
     clean_redis_url: str,
 ) -> None:
     """Act 8 runs on its own worker and resolves both readable documents."""
-    await asyncio.to_thread(
-        _invoke_demo_cli,
+    await _invoke_demo_cli(
         demo_database,
         [sys.executable, "-m", "examples.fleet_demo.run_demo", "--acts", "8"],
         extra_env={"TASKQ_REDIS_URL": clean_redis_url},
