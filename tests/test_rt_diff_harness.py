@@ -300,6 +300,8 @@ class DiffSide:
         self._batches_by_token: dict[str, UUID] = {}
         self._result_ttl_enqueued: dict[str, bool] = {}
         self._result_ttl_finished: dict[str, bool] = {}
+        self._scheduled_at_anchor: dict[JobId, datetime] = {}
+        self._stc_anchor: dict[JobId, datetime] = {}
         self._records: dict[str, Any] = {}
 
     # ── Time domain ────────────────────────────────────────────────────
@@ -462,8 +464,19 @@ class DiffSide:
             **retry_kwargs,  # type: ignore[arg-type]  # Why: narrow dict-splat of one optional float field into a dataclass constructor; the key is a literal and the value type-checked above.
         )
         row = await self.backend.enqueue(args)
-        self._jobs_by_token[token] = JobId(row.id)
+        jid = JobId(row.id)
+        self._jobs_by_token[token] = jid
         self._token_by_id.setdefault(row.id, token)
+        # Anchor scheduled_at and schedule_to_close to the instant they were
+        # computed against so later scenario wall time on PG cannot shift
+        # rounded future buckets. setdefault preserves the existing row's
+        # anchor when enqueue hits an idempotency or uniqueness dedup arm.
+        assert self._t0 is not None
+        self._scheduled_at_anchor.setdefault(
+            jid, row.created_at if scheduled_in is None else self._t0
+        )
+        if stc_in is not None:
+            self._stc_anchor.setdefault(jid, self._t0)
         # The enqueue's own statement stamps result_expires_at beside
         # created_at when a TTL was passed (server-side on PG,
         # clock_timestamp() + ttl; the mirror's clock the same way) - the
@@ -597,6 +610,10 @@ class DiffSide:
             )
         self._jobs_by_token[token] = JobId(jid)
         self._token_by_id[jid] = token
+        assert self._t0 is not None
+        self._scheduled_at_anchor[JobId(jid)] = self._t0
+        if stc_in is not None:
+            self._stc_anchor[JobId(jid)] = self._t0
         return JobId(jid)
 
     async def mutate(
@@ -621,14 +638,17 @@ class DiffSide:
             row = memory._jobs.get(jid)  # pyright: ignore[reportPrivateUsage]  # Why: test-only private seeding, the established pattern.
             assert row is not None
             updates: dict[str, datetime] = {}
+            assert self._t0 is not None
             if lock_expired_ago_s is not None:
                 updates["lock_expires_at"] = self.ts(-lock_expired_ago_s)
             if created_ago_s is not None:
                 updates["created_at"] = self.ts(-created_ago_s)
             if scheduled_in_s is not None:
                 updates["scheduled_at"] = self.ts(scheduled_in_s)
+                self._scheduled_at_anchor[jid] = self._t0
             if stc_in_s is not None:
                 updates["schedule_to_close"] = self.ts(stc_in_s)
+                self._stc_anchor[jid] = self._t0
             memory._jobs[jid] = replace(row, **updates)  # pyright: ignore[reportPrivateUsage]  # Why: test-only private seeding, the established pattern.
         else:
             assert self._conn is not None and self.schema is not None
@@ -648,10 +668,16 @@ class DiffSide:
                     f"schedule_to_close = clock_timestamp() - interval '{-stc_in_s} seconds'"
                 )
             assert sets
-            await self._conn.execute(
-                f'UPDATE "{self.schema}".jobs SET {", ".join(sets)} WHERE id = $1',
+            mutated_at = await self._conn.fetchval(
+                f'UPDATE "{self.schema}".jobs SET {", ".join(sets)} WHERE id = $1 '
+                "RETURNING clock_timestamp()",
                 jid,
             )
+            if isinstance(mutated_at, datetime):
+                if scheduled_in_s is not None:
+                    self._scheduled_at_anchor[jid] = mutated_at
+                if stc_in_s is not None:
+                    self._stc_anchor[jid] = mutated_at
 
     # ── Dispatch ───────────────────────────────────────────────────────
 
@@ -720,8 +746,25 @@ class DiffSide:
 
     # ── Sweeps ─────────────────────────────────────────────────────────
 
+    async def _latest_event_stamp(self, jid: JobId) -> datetime:
+        events = await self.backend.get_events(jid)
+        if events:
+            return events[-1].occurred_at
+        return await self.now()
+
     async def sweep_reclaim(self, *, batch_size: int = 100) -> int:
-        return await self.backend.reclaim_expired_locks(_GRACE, _GRACE, batch_size=batch_size)
+        prior_scheduled: dict[JobId, datetime] = {}
+        for jid in set(self._jobs_by_token.values()):
+            row = await self.backend.get(jid)
+            if row is not None:
+                prior_scheduled[jid] = row.scheduled_at
+        count = await self.backend.reclaim_expired_locks(_GRACE, _GRACE, batch_size=batch_size)
+        if count > 0:
+            for jid, prev_scheduled in prior_scheduled.items():
+                row = await self.backend.get(jid)
+                if row is not None and row.scheduled_at != prev_scheduled:
+                    self._scheduled_at_anchor[jid] = await self._latest_event_stamp(jid)
+        return count
 
     async def sweep_deadline(self, *, batch_size: int = 100) -> int:
         return await self.backend.deadline_sweep(batch_size=batch_size)
@@ -803,14 +846,18 @@ class DiffSide:
         error_message: str = "boom",
         retry_delay_s: float | None = None,
     ) -> JobRow:
-        return await self.backend.mark_failed_or_retry(
-            self._jobs_by_token[token],
+        jid = self._jobs_by_token[token]
+        row = await self.backend.mark_failed_or_retry(
+            jid,
             await self.worker(worker_token),
             ErrorInfo(error_class=error_class, error_message=error_message, error_traceback=None),
             None if retry_delay_s is None else timedelta(seconds=retry_delay_s),
             attempt=await self._attempt_epoch_of(token),
             claim_epoch=await self._claim_epoch_of(token),
         )
+        if row.status in ("scheduled", "pending"):
+            self._scheduled_at_anchor[jid] = await self._latest_event_stamp(jid)
+        return row
 
     async def mark_cancelled(self, token: str, worker_token: str) -> bool:
         return await self.backend.mark_cancelled(
@@ -830,16 +877,25 @@ class DiffSide:
         metadata_update: dict[str, object] | None = None,
         denial_reason: DenialReason = "capacity",
     ) -> str:
-        return await self.backend.mark_snoozed(
-            self._jobs_by_token[token],
-            await self.worker(worker_token),
+        jid = self._jobs_by_token[token]
+        wid = await self.worker(worker_token)
+        attempt = await self._attempt_epoch_of(token)
+        claim_epoch = await self._claim_epoch_of(token)
+        before = await self.now()
+        outcome_result = await self.backend.mark_snoozed(
+            jid,
+            wid,
             timedelta(seconds=delay_s),
             metadata_update=metadata_update,
             outcome=outcome,
-            attempt=await self._attempt_epoch_of(token),
+            attempt=attempt,
             denial_reason=denial_reason,
-            claim_epoch=await self._claim_epoch_of(token),
+            claim_epoch=claim_epoch,
         )
+        if outcome_result == "scheduled":
+            after = await self.now()
+            self._scheduled_at_anchor[jid] = before + (after - before) / 2
+        return outcome_result
 
     async def mark_retry_after(
         self,
@@ -849,17 +905,33 @@ class DiffSide:
         *,
         consume_budget: bool = True,
     ) -> str:
-        return await self.backend.mark_retry_after(
-            self._jobs_by_token[token],
-            await self.worker(worker_token),
+        jid = self._jobs_by_token[token]
+        wid = await self.worker(worker_token)
+        attempt = await self._attempt_epoch_of(token)
+        claim_epoch = await self._claim_epoch_of(token)
+        before = await self.now()
+        outcome_result = await self.backend.mark_retry_after(
+            jid,
+            wid,
             timedelta(seconds=delay_s),
             consume_budget=consume_budget,
-            attempt=await self._attempt_epoch_of(token),
-            claim_epoch=await self._claim_epoch_of(token),
+            attempt=attempt,
+            claim_epoch=claim_epoch,
         )
+        if outcome_result == "scheduled":
+            if consume_budget:
+                self._scheduled_at_anchor[jid] = await self._latest_event_stamp(jid)
+            else:
+                after = await self.now()
+                self._scheduled_at_anchor[jid] = before + (after - before) / 2
+        return outcome_result
 
     async def retry_job(self, token: str) -> bool:
-        return await self.backend.retry_job(self._jobs_by_token[token])
+        jid = self._jobs_by_token[token]
+        ok = await self.backend.retry_job(jid)
+        if ok:
+            self._scheduled_at_anchor[jid] = await self._latest_event_stamp(jid)
+        return ok
 
     # ── Batch operations ───────────────────────────────────────────────
 
@@ -952,6 +1024,18 @@ class DiffSide:
         span_ms = (
             max(0, int((now - span_start).total_seconds() * 1000)) if span_start is not None else 0
         )
+        scheduled_anchor = self._scheduled_at_anchor.get(jid)
+        # Direct backend.mark_interrupted calls bypass DiffSide wrappers; their
+        # state_change event stamps occurred_at in the same statement as
+        # scheduled_at.
+        for event in events:
+            if (
+                event.kind == "state_change"
+                and event.detail.get("reason") == "interrupted"
+                and (scheduled_anchor is None or event.occurred_at > scheduled_anchor)
+            ):
+                scheduled_anchor = event.occurred_at
+        stc_anchor = self._stc_anchor.get(jid)
         return {
             "present": True,
             "id": token,
@@ -966,11 +1050,19 @@ class DiffSide:
             "attempt": row.attempt,
             "max_attempts": row.max_attempts,
             "retry_kind": row.retry_kind,
-            "schedule_to_close": _bucket(row.schedule_to_close, now, span_start),
+            "schedule_to_close": (
+                _bucket(row.schedule_to_close, stc_anchor)
+                if stc_anchor is not None
+                else _bucket(row.schedule_to_close, now, span_start)
+            ),
             "start_to_close": _seconds(row.start_to_close),
             "heartbeat_timeout": _seconds(row.heartbeat_timeout),
             "created_at": _bucket(row.created_at, now, span_start),
-            "scheduled_at": _bucket(row.scheduled_at, now, span_start),
+            "scheduled_at": (
+                _bucket(row.scheduled_at, scheduled_anchor)
+                if scheduled_anchor is not None
+                else _bucket(row.scheduled_at, now, span_start)
+            ),
             "started_at": _bucket(row.started_at, now, span_start),
             "finished_at": _bucket(row.finished_at, now, span_start),
             "last_heartbeat_at": _bucket(row.last_heartbeat_at, now, span_start),
@@ -1382,6 +1474,38 @@ async def test_diff_bucket_fence_absorbs_scenario_wall_time(pg_dsn: str) -> None
     assert pg["jobs"]["j1"]["status"] == "cancelled"
     assert pg["jobs"]["j1"]["scheduled_at"] == "now"
     assert pg["jobs"]["j1"]["created_at"] == "now"
+
+
+async def _reschedule_wall_tail_scenario(side: DiffSide) -> None:
+    await side.enqueue("retried", scheduled_in=-30.0, stc_in=300.0, max_attempts=3)
+    await side.enqueue("future", scheduled_in=300.0, stc_in=300.0, max_attempts=3)
+    await side.dispatch("w1", ["default"], limit=1)
+    await side.mark_failed_or_retry("retried", "w1", retry_delay_s=10.0)
+    if side.kind == "pg":
+        await asyncio.sleep(0.75)
+    await side.mutate("retried", stc_in_s=-10.0)
+    side.record("sweep", await side.sweep_deadline())
+
+
+async def test_diff_scheduled_at_anchors_to_reschedule_write(pg_dsn: str) -> None:
+    """A rescheduled row's scheduled_at keeps its exact delay bucket across
+    subsequent scenario wall time (for example, a deadline sweep running after
+    mark_failed_or_retry on a loaded runner), and enqueue-anchored future
+    timestamps keep their offsets across the same tail."""
+    mem, pg = await run_differential(_reschedule_wall_tail_scenario, pg_dsn=pg_dsn)
+    assert_mirror(
+        "scheduled_at and schedule_to_close measure from the write that "
+        "stamped them, so wall time between a retry reschedule and snapshot "
+        "does not round a 10s backoff down to 9 on Postgres",
+        mem,
+        pg,
+    )
+    assert pg["records"]["sweep"] == 1
+    assert pg["jobs"]["retried"]["status"] == "failed"
+    assert pg["jobs"]["retried"]["scheduled_at"] == 10
+    assert pg["jobs"]["retried"]["schedule_to_close"] == "past"
+    assert pg["jobs"]["future"]["scheduled_at"] == 300
+    assert pg["jobs"]["future"]["schedule_to_close"] == 300
 
 
 # ── Projection completeness: the differential's blind-spot guard ────────
