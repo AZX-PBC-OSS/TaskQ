@@ -66,6 +66,7 @@ from taskq.constants import progress_channel
 from taskq.context import JobContext
 from taskq.exceptions import MaxPendingExceededError
 from taskq.settings import WorkerSettings
+from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import (
     ModulePgSchema,
     _open_pg_backend_on_schema,  # pyright: ignore[reportPrivateUsage]  # Why: the driver's own backend on the module schema, the surface tests/test_postgres_max_pending.py reaches through clean_jobs_app.
@@ -75,6 +76,11 @@ from taskq.testing.health import unique_health_sock_path
 from taskq.testing.otel import counter_value, setup_meter
 from taskq.worker._leader_shared import prune_terminal_jobs
 from taskq.worker.run import _main
+from tests._heartbeat_budget import (
+    MIN_STATE_HEARTBEAT_COMMAND_TIMEOUT_S,
+    STATE_HEARTBEAT_COMMAND_TIMEOUT_S,
+    STATE_HEARTBEAT_LOCK_LEASE_S,
+)
 from tests._redis_pubsub import await_subscribed
 
 pytestmark = [pytest.mark.integration]
@@ -170,16 +176,21 @@ def _scoped_dsn(pg_dsn: str, schema: str) -> str:
 
 
 def _worker_settings(pg_dsn: str, schema: str, **extra: object) -> WorkerSettings:
+    # The in-process scenarios assert final state on the heartbeat pool, so
+    # their workers run on the production state-asserting budget
+    # (tests/_heartbeat_budget.py): the integration factory's 0.1s blitz
+    # default charges cold asyncpg statement preparation against the whole
+    # tick and isolates a healthy worker under parallel co-tenancy.
     base: dict[str, object] = {
         "pg_dsn": pg_dsn,
         "schema_name": schema,
         "heartbeat_interval": "0.5",
-        "lock_lease": "5",
+        "lock_lease": str(STATE_HEARTBEAT_LOCK_LEASE_S),
         "sweep_interval": "1",
         "poll_interval": "0.05",
         "cancellation_grace_period": "1",
         "cleanup_grace_period": "1",
-        "heartbeat_command_timeout": "0.1",
+        "heartbeat_command_timeout": str(STATE_HEARTBEAT_COMMAND_TIMEOUT_S),
         "watchdog_loop_lag_budget": "4.0",
         "watchdog_loop_lag_warn_budget": "0.5",
         "watchdog_check_interval": "0.25",  # the lag lattice: check < warn (the F6 storm refusal)
@@ -374,25 +385,55 @@ async def _drain_reclaims(conn: asyncpg.Connection, schema: str, max_calls: int 
 
 
 async def _settle_terminal(
-    conn: asyncpg.Connection, schema: str, tag: str, cap_secs: float
+    conn: asyncpg.Connection,
+    schema: str,
+    tag: str,
+    cap_secs: float,
+    *,
+    worker_task: asyncio.Task[object] | None = None,
 ) -> dict[str, int]:
-    """Wait until every tagged job is terminal (quiescence backstop)."""
-    deadline = time.monotonic() + cap_secs
-    while time.monotonic() < deadline:
-        row = await conn.fetchrow(
-            f'SELECT count(*)::int AS n FROM "{schema}".jobs '
-            "WHERE tags @> ARRAY[$1::text] AND status NOT IN "
-            "('succeeded', 'failed', 'crashed', 'cancelled', 'abandoned')",
+    """Wait until every tagged job is terminal (quiescence backstop).
+
+    With ``worker_task`` supplied the wait is worker-aware: a worker that
+    exits while tagged rows are still non-terminal fails immediately with
+    its outcome and the remaining status breakdown, because no surviving
+    worker can settle those rows - polling to ``cap_secs`` would only bury
+    the exit behind a generic timeout.
+    """
+
+    async def _tagged_status_counts() -> dict[str, int]:
+        rows = await conn.fetch(
+            f"SELECT status::text AS status, count(*)::int AS n "
+            f'FROM "{schema}".jobs WHERE tags @> ARRAY[$1::text] GROUP BY status',
             tag,
         )
-        assert row is not None
-        if row["n"] == 0:
-            counts = await conn.fetch(
-                f"SELECT status::text AS status, count(*)::int AS n "
-                f'FROM "{schema}".jobs WHERE tags @> ARRAY[$1::text] GROUP BY status',
-                tag,
+        return {r["status"]: r["n"] for r in rows}
+
+    def _non_terminal(counts: dict[str, int]) -> int:
+        return sum(n for status, n in counts.items() if status not in TERMINAL_STATUSES)
+
+    deadline = time.monotonic() + cap_secs
+    while time.monotonic() < deadline:
+        counts = await _tagged_status_counts()
+        if _non_terminal(counts) == 0:
+            return counts
+        if worker_task is not None and worker_task.done():
+            # One re-read: a terminal commit landing between the read above
+            # and the worker's done() must not false-fail the settlement.
+            counts = await _tagged_status_counts()
+            if _non_terminal(counts) == 0:
+                return counts
+            if worker_task.cancelled():
+                outcome = "cancelled"
+            else:
+                exc = worker_task.exception()
+                outcome = (
+                    f"raised {exc!r}" if exc is not None else f"returned {worker_task.result()!r}"
+                )
+            raise AssertionError(
+                f"the worker exited ({outcome}) while tagged jobs were still "
+                f"non-terminal ({counts}): no surviving worker can settle them"
             )
-            return {r["status"]: r["n"] for r in counts}
         await asyncio.sleep(0.25)
     raise AssertionError(
         f"NOT SETTLED within {cap_secs}s: tagged jobs never reached terminal - "
@@ -749,7 +790,9 @@ async def test_forced_cancel_slot_death_during_cap_refusal_storm(
             # death runs to success on the same worker.
             await client.enqueue(consv_fast, ConsvPayload(), tags=[tag])
 
-            counts = await _settle_terminal(conn, schema, tag, cap_secs=90.0)
+            counts = await _settle_terminal(
+                conn, schema, tag, cap_secs=90.0, worker_task=worker_task
+            )
 
             # Conservation: enqueue attempts == admitted + refused.
             total_jobs = sum(counts.values())
@@ -1259,8 +1302,6 @@ async def test_disowned_repend_never_double_runs_the_body(
     reconcile with the attempt ledger: never two body runs against one
     attempt (the claim-intent window double-run), never a body run with no
     claim row behind it."""
-    global _RUN_DSN, _RUN_SCHEMA
-
     schema = module_pg_schema.schema_name
     tag = f"{_TAG}-s6-{trial}"
     conn = await asyncpg.connect(pg_dsn)
@@ -1274,14 +1315,48 @@ async def test_disowned_repend_never_double_runs_the_body(
     _RUN_STATE["dsn"] = pg_dsn
     _RUN_STATE["schema"] = schema
 
+    # Earlier scenarios in this module schema run in-process workers under
+    # this same pid, so a stale workers row could satisfy a pid-only check;
+    # snapshot the pre-existing rows so the wait below targets THIS
+    # scenario's fresh registration.
+    prior_worker_ids = [
+        row["id"]
+        for row in await conn.fetch(
+            f'SELECT id FROM "{schema}".workers WHERE pid = $1', os.getpid()
+        )
+    ]
+
     async def _runner() -> int:
         with contextlib.suppress(asyncio.CancelledError):
             return await _main(settings, actor_registry=_LEDGER_REGISTRY)
         return 0
 
     worker_task = asyncio.create_task(_runner(), name=f"consv-s6-{trial}")
+
+    async def _worker_registered() -> bool:
+        if worker_task.done():
+            exc = None if worker_task.cancelled() else worker_task.exception()
+            pytest.fail(
+                f"the s6 worker died during bootstrap (exc={exc!r}): the "
+                "registration row can only come from its own bootstrap"
+            )
+        row = await conn.fetchrow(
+            f'SELECT id FROM "{schema}".workers WHERE pid = $1 AND id <> ALL($2::uuid[])',
+            os.getpid(),
+            prior_worker_ids,
+        )
+        return row is not None
+
     try:
-        await asyncio.sleep(2.0)
+        # A blind sleep only hoped 2s was enough under load; wait on the
+        # worker's own registration row instead, failing fast with the
+        # worker's outcome if it dies during bootstrap.
+        await wait_for_condition(
+            _worker_registered,
+            description="the s6 worker's fresh registration row",
+            timeout=30.0,
+            poll_interval=settings.poll_interval,
+        )
 
         stack, _deps, backend = await _open_pg_backend_on_schema(pg_dsn, schema)
         try:
@@ -1294,21 +1369,26 @@ async def test_disowned_repend_never_double_runs_the_body(
                 await asyncio.sleep(0.3)
 
             # Chaos: failover-shaped connection kills on the worker's
-            # sessions, mid-flight, three rounds.
+            # sessions, mid-flight, three rounds; every round must
+            # terminate at least one worker session, or the chaos fired
+            # at nothing.
             killer = await asyncpg.connect(pg_dsn)
             try:
                 for _ in range(3):
-                    await killer.execute(
+                    killed = await killer.fetch(
                         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                         "WHERE datname = current_database() AND pid <> pg_backend_pid() "
                         "AND application_name = $1",
                         schema,
                     )
+                    assert len(killed) >= 1, (
+                        "an empty kill round: the chaos fired at no worker connection"
+                    )
                     await asyncio.sleep(0.7)
             finally:
                 await killer.close()
 
-            # The slow bodies sleep 30s: phase-2 cancel whatever still
+            # The slow bodies sleep 10s: phase-2 cancel whatever still
             # runs so settle is bounded (the chaos may already have
             # killed some mid-flight; those the reclaim re-pends and the
             # fleet re-runs under new attempts).
@@ -1318,7 +1398,9 @@ async def test_disowned_repend_never_double_runs_the_body(
                 "WHERE tags @> ARRAY[$1::text] AND status = 'running'",
                 tag,
             )
-            counts = await _settle_terminal(conn, schema, tag, cap_secs=120.0)
+            counts = await _settle_terminal(
+                conn, schema, tag, cap_secs=120.0, worker_task=worker_task
+            )
         finally:
             await stack.aclose()
 
@@ -1340,12 +1422,168 @@ async def test_disowned_repend_never_double_runs_the_body(
         assert orphans == 0, (
             f"{orphans} body runs have no claim row behind them: a run without a claim"
         )
-        _ = counts
+        # Non-vacuity: the whole seeded workload ended terminal, and the
+        # bodies actually executed (each body writes its ledger row first,
+        # so a healthy run carries 8 and a re-pended rerun only adds more).
+        assert sum(counts.values()) == 8, (
+            f"the seeded workload must end with all 8 jobs terminal: {counts}"
+        )
+        body_runs = await conn.fetchval(
+            f'SELECT count(*)::int FROM "{schema}".consv_body_runs r '
+            f'JOIN "{schema}".jobs j ON j.id = r.job_id '
+            "WHERE j.tags @> ARRAY[$1::text]",
+            tag,
+        )
+        assert body_runs >= 8, (
+            f"only {body_runs} tagged body runs for 8 jobs: the bodies never all ran"
+        )
     finally:
         if not worker_task.done():
             worker_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, BaseException):
                 await asyncio.wait_for(worker_task, timeout=60.0)
         await conn.execute(f'DROP TABLE IF EXISTS "{schema}".consv_body_runs')
+        await conn.execute(f'DELETE FROM "{schema}".jobs WHERE tags @> ARRAY[$1::text]', tag)
+        await conn.close()
+
+
+def test_worker_settings_uses_production_heartbeat_budget() -> None:
+    """In-process conservation workers run on the production state-asserting
+    heartbeat budget rather than the 0.1s blitz timeout."""
+    settings = _worker_settings(
+        "postgresql://taskq:taskq@127.0.0.1:5432/taskq",
+        "consv_budget_check",
+    )
+    assert settings.heartbeat_command_timeout >= MIN_STATE_HEARTBEAT_COMMAND_TIMEOUT_S, (
+        "state-asserting conservation workers must not inherit the blitz "
+        f"heartbeat_command_timeout ({settings.heartbeat_command_timeout!r}s < "
+        f"{MIN_STATE_HEARTBEAT_COMMAND_TIMEOUT_S}s)"
+    )
+    assert settings.heartbeat_command_timeout == STATE_HEARTBEAT_COMMAND_TIMEOUT_S
+    assert settings.lock_lease == STATE_HEARTBEAT_LOCK_LEASE_S
+
+
+@pytest.mark.parametrize(
+    ("worker_outcome", "expected_message"),
+    [
+        ("returned", "returned 1"),
+        ("raised", "raised RuntimeError('worker failed')"),
+        ("cancelled", "cancelled"),
+    ],
+    ids=["returned", "raised", "cancelled"],
+)
+async def test_settle_terminal_fails_fast_when_worker_exits(
+    pg_dsn: str,
+    module_pg_schema: ModulePgSchema,
+    worker_outcome: str,
+    expected_message: str,
+) -> None:
+    """Settlement fails immediately naming the exited worker's outcome and
+    remaining job statuses instead of polling until cap_secs expires."""
+    schema = module_pg_schema.schema_name
+    tag = f"{_TAG}-settle-failfast-{worker_outcome}"
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs '
+            "(id, actor, queue, payload, status, max_attempts, retry_kind, "
+            "scheduled_at, tags) VALUES "
+            "($1, 'consv_fast', $2, '{}'::jsonb, 'pending', 5, 'transient', "
+            "clock_timestamp(), ARRAY[$3::text])",
+            new_uuid(),
+            _QUEUE,
+            tag,
+        )
+
+        async def _exited_worker() -> int:
+            if worker_outcome == "raised":
+                raise RuntimeError("worker failed")
+            return 1
+
+        worker_task: asyncio.Task[object] = asyncio.create_task(_exited_worker())
+        if worker_outcome == "cancelled":
+            worker_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await worker_task
+        elif worker_outcome == "raised":
+            with pytest.raises(RuntimeError, match="worker failed"):
+                await worker_task
+        else:
+            await worker_task
+
+        with pytest.raises(AssertionError) as exc_info:
+            await _settle_terminal(
+                conn,
+                schema,
+                tag,
+                cap_secs=1.0,
+                worker_task=worker_task,
+            )
+        message = str(exc_info.value)
+        assert "NOT SETTLED within" not in message, (
+            f"expected immediate worker-exit failure rather than cap timeout: {message}"
+        )
+        assert "worker" in message.lower(), f"worker exit not named in failure: {message}"
+        assert expected_message in message, f"worker exit outcome not named in failure: {message}"
+        assert "pending" in message, f"remaining status breakdown missing: {message}"
+    finally:
+        await conn.execute(f'DELETE FROM "{schema}".jobs WHERE tags @> ARRAY[$1::text]', tag)
+        await conn.close()
+
+
+async def test_settle_terminal_accepts_terminal_commit_as_worker_exits(
+    pg_dsn: str,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """A terminal commit between the first status read and the worker-exit
+    observation is seen by the confirmation read, not reported as stranded."""
+    schema = module_pg_schema.schema_name
+    tag = f"{_TAG}-settle-terminal-at-exit"
+    job_id = new_uuid()
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await conn.execute(
+            f'INSERT INTO "{schema}".jobs '
+            "(id, actor, queue, payload, status, max_attempts, retry_kind, "
+            "scheduled_at, tags) VALUES "
+            "($1, 'consv_fast', $2, '{}'::jsonb, 'pending', 5, 'transient', "
+            "clock_timestamp(), ARRAY[$3::text])",
+            job_id,
+            _QUEUE,
+            tag,
+        )
+
+        class _CommitTerminalAfterFirstRead:
+            def __init__(self) -> None:
+                self.reads = 0
+
+            async def fetch(self, query: str, fetch_tag: str) -> list[asyncpg.Record]:
+                rows = await conn.fetch(query, fetch_tag)
+                self.reads += 1
+                if self.reads == 1:
+                    await conn.execute(
+                        f"UPDATE \"{schema}\".jobs SET status = 'succeeded', "
+                        "finished_at = clock_timestamp() WHERE id = $1",
+                        job_id,
+                    )
+                return rows
+
+        async def _exited_worker() -> int:
+            return 0
+
+        worker_task: asyncio.Task[object] = asyncio.create_task(_exited_worker())
+        await worker_task
+        reader = _CommitTerminalAfterFirstRead()
+
+        counts = await _settle_terminal(
+            reader,
+            schema,
+            tag,
+            cap_secs=1.0,
+            worker_task=worker_task,
+        )
+
+        assert counts == {"succeeded": 1}
+    finally:
         await conn.execute(f'DELETE FROM "{schema}".jobs WHERE tags @> ARRAY[$1::text]', tag)
         await conn.close()

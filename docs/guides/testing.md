@@ -881,7 +881,7 @@ _START = datetime(2025, 1, 1, tzinfo=UTC)
 _LOCK_LEASE = timedelta(seconds=60)
 
 
-@settings(max_examples=200, deadline=None)
+@settings(max_examples=200)
 @given(
     delay_seconds=st.floats(
         min_value=1,
@@ -945,8 +945,12 @@ async def test_snooze_deterministic_outcome(
 
 Tips for TaskQ property tests:
 
-- Use `@settings(max_examples=200, deadline=None)`: async tests and Postgres latency make
-  Hypothesis's default deadline flaky.
+- The repository root `conftest.py` already re-registers Hypothesis's `default`
+  profile with `deadline=None`, so local runs match the built-in `ci` profile and a
+  cold first example under parallel co-tenancy cannot trip the default 200ms
+  per-example deadline. Write `@settings(max_examples=200)` and let the profile own
+  the deadline; pass an explicit `deadline=` only for a property with a declared
+  latency contract (a per-test setting always overrides the profile).
 - Use `allow_nan=False, allow_infinity=False` on `st.floats` to avoid `timedelta` edge
   cases.
 - Use `assume()` to exclude ranges where the invariant is ambiguous, such as the band

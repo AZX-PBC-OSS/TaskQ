@@ -5,6 +5,10 @@ live at the root: conftest files are registered as their directories are
 visited, so a gate in tests/conftest.py registers too late to reliably stop the
 tier from being collected on every invocation shape, and ``pytest_configure`` /
 ``pytest_terminal_summary`` only fire for a root-level plugin.
+
+The Hypothesis per-example deadline policy (see ``pytest_configure``) lives
+here for the same reason: it is suite-wide test configuration, not a fixture
+any single tier owns.
 """
 
 import faulthandler
@@ -18,6 +22,7 @@ from pathlib import Path
 from typing import cast
 
 import pytest
+from hypothesis import settings as hypothesis_settings
 
 
 def pytest_addoption(parser: pytest.Parser) -> None:
@@ -423,7 +428,19 @@ class _FailOnSkipPlugin:
 
 
 def pytest_configure(config: pytest.Config) -> None:
-    """Intercept ``os._exit`` in the pytest process (see ``_intercepted_force_exit``).
+    """Intercept ``os._exit`` in the pytest process (see ``_intercepted_force_exit``)
+    and disable Hypothesis's default per-example deadline for local runs.
+
+    Hypothesis activates its built-in ``ci`` profile (``deadline=None``) only
+    when CI environment variables are present; locally the ``default`` profile
+    enforces a 200ms per-example deadline that parallel co-tenancy (``-n 2``
+    and up) routinely exceeds on a cold first example, and the fast replay
+    converts the ``DeadlineExceeded`` into a ``FlakyFailure``. Re-registering
+    ``default`` with ``deadline=None`` matches local runs to CI while keeping
+    local randomization and the local example database; the ``ci`` profile,
+    ``--hypothesis-profile=<name>`` selection, and per-test
+    ``@settings(deadline=...)`` overrides are untouched (a per-test setting
+    always wins over the active profile).
 
     A config-time warning about multiple installed HTTP stacks used to live
     here too: stock respx patches ``httpcore`` only, so with ``taskq[oidc]``'s
@@ -442,6 +459,11 @@ def pytest_configure(config: pytest.Config) -> None:
     os._exit = _intercepted_force_exit  # type: ignore[assignment]  # Why: the seam is deliberate (see _intercepted_force_exit); mypy/pyright see a module builtin reassigned.
     if config.getoption("--fail-on-skip"):
         config.pluginmanager.register(_FailOnSkipPlugin(config), name="taskq_fail_on_skip")
+    hypothesis_settings.register_profile(
+        "default",
+        hypothesis_settings.get_profile("default"),
+        deadline=None,
+    )
 
 
 @pytest.fixture
