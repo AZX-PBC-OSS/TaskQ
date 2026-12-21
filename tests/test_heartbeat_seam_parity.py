@@ -29,14 +29,16 @@ pins them. PG is the production oracle:
   certified a heartbeat metric production never reports.
 """
 
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 
 import pytest
+import pytest_asyncio
 
 from taskq._ids import new_job_id, new_uuid
 from taskq.backend._protocol import EnqueueArgs
 from taskq.testing.clock import FakeClock
-from taskq.testing.fixtures import JobsApp, ModulePgSchema
+from taskq.testing.fixtures import JobsApp, pg_backend_on_throwaway_schema
 from taskq.testing.in_memory import InMemoryBackend
 from tests.test_in_memory_dispatch_parity import _ensure_pg_actor, _setup_pg_queue
 
@@ -45,6 +47,17 @@ pytestmark = pytest.mark.integration
 _LEASE = timedelta(seconds=30)
 _SCHEDULED_AT = datetime(2025, 1, 1, tzinfo=UTC)
 _IN_MEMORY_NOW = datetime(2026, 1, 1, tzinfo=UTC)
+_MIN_STATE_HEARTBEAT_COMMAND_TIMEOUT_S = 1.0
+
+
+def _assert_state_test_heartbeat_budget(app: JobsApp) -> None:
+    """Keep cold statement preparation off the 0.1s blitz command budget."""
+    timeout_s = app.deps.settings.heartbeat_command_timeout
+    assert timeout_s >= _MIN_STATE_HEARTBEAT_COMMAND_TIMEOUT_S, (
+        "heartbeat seam parity tests assert state, not timing, and must not "
+        f"inherit the blitz heartbeat_command_timeout ({timeout_s!r}s < "
+        f"{_MIN_STATE_HEARTBEAT_COMMAND_TIMEOUT_S}s)"
+    )
 
 
 def _args(*, job_id: object = None, actor: str) -> EnqueueArgs:
@@ -71,9 +84,27 @@ async def _pg_setup(pool: object, schema: str, actor: str) -> None:
         await _ensure_pg_actor(conn, schema, actor)
 
 
+@pytest_asyncio.fixture
+async def state_parity_jobs_app(pg_dsn: str) -> AsyncIterator[JobsApp]:
+    """Isolate each state-parity test on a throwaway schema.
+
+    Use the production heartbeat budget because asyncpg charges cold statement
+    preparation against it. The 12s lease meets the cascade floor:
+    max(0.5, 2.0) + 4 * (0.5 + 2.0) = 12.0.
+    """
+    async with pg_backend_on_throwaway_schema(
+        pg_dsn,
+        prefix="hb_parity",
+        settings_overrides={
+            "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "2.0",
+            "TASKQ_LOCK_LEASE": "12.0",
+        },
+    ) as app:
+        yield app
+
+
 async def test_extend_reservation_leases_counts_slots_not_held_jobs(
-    module_pg_schema: ModulePgSchema,
-    clean_jobs_app: JobsApp,
+    state_parity_jobs_app: JobsApp,
 ) -> None:
     """A worker holding plain running jobs extends no reservation slots: 0.
 
@@ -83,8 +114,9 @@ async def test_extend_reservation_leases_counts_slots_not_held_jobs(
     too. (Previously the mirror counted every held running job, reporting
     slot renewals production never made.)
     """
-    schema = module_pg_schema.schema_name
-    pg_backend = clean_jobs_app.backend
+    _assert_state_test_heartbeat_budget(state_parity_jobs_app)
+    schema = state_parity_jobs_app.deps.settings.schema_name
+    pg_backend = state_parity_jobs_app.backend
     actor = "parity_extend_leases"
 
     pg_ids = [new_job_id() for _ in range(3)]
@@ -95,7 +127,7 @@ async def test_extend_reservation_leases_counts_slots_not_held_jobs(
     for jid in mem_ids:
         await mem_backend.enqueue(_args(job_id=jid, actor=actor))
 
-    await _pg_setup(clean_jobs_app.deps.worker_pool, schema, actor)
+    await _pg_setup(state_parity_jobs_app.deps.worker_pool, schema, actor)
 
     pg_wid, mem_wid = new_uuid(), new_uuid()
     pg_rows = await pg_backend.dispatch_batch(pg_wid, ["default"], 3, _LEASE)
@@ -124,14 +156,14 @@ async def test_extend_reservation_leases_counts_slots_not_held_jobs(
 
 
 async def test_heartbeat_jobs_disowned_exclusion_matches_pg(
-    module_pg_schema: ModulePgSchema,
-    clean_jobs_app: JobsApp,
+    state_parity_jobs_app: JobsApp,
 ) -> None:
     """``heartbeat_jobs`` excludes the disowned ids on both backends; the
     count is job rows renewed. Duplicate ids in the Collection change
     nothing - the exclusion is a set predicate on both sides."""
-    schema = module_pg_schema.schema_name
-    pg_backend = clean_jobs_app.backend
+    _assert_state_test_heartbeat_budget(state_parity_jobs_app)
+    schema = state_parity_jobs_app.deps.settings.schema_name
+    pg_backend = state_parity_jobs_app.backend
     actor = "parity_heartbeat_disowned"
 
     pg_ids = [new_job_id() for _ in range(3)]
@@ -142,7 +174,7 @@ async def test_heartbeat_jobs_disowned_exclusion_matches_pg(
     for jid in mem_ids:
         await mem_backend.enqueue(_args(job_id=jid, actor=actor))
 
-    await _pg_setup(clean_jobs_app.deps.worker_pool, schema, actor)
+    await _pg_setup(state_parity_jobs_app.deps.worker_pool, schema, actor)
 
     pg_wid, mem_wid = new_uuid(), new_uuid()
     pg_rows = await pg_backend.dispatch_batch(pg_wid, ["default"], 3, _LEASE)
