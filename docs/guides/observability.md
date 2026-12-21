@@ -273,7 +273,9 @@ In a workgroup, ambient `TASKQ_METRICS_PORT` is ignored on children. Set
 |---|---|---|
 | `taskq_jobs_dead_letter_depth` | gauge | open episodes, capped at 1001 |
 | `taskq_jobs_dead_letter_oldest_age_seconds` | gauge | oldest open episode |
-| `taskq_jobs_dead_letter_classified_total` | counter | episodes opened by reason |
+| `taskq_jobs_dead_letter_classified_total` | counter | legacy redriven episodes whose hot-source verdict the prune resolves, by verdict (`prune_ready`, `retained`) |
+| `taskq_jobs_dead_letter_prune_backlog` | gauge | aged closed episodes the prune owes, by state (`ready`, `unverified`), capped sample |
+| `taskq_jobs_dead_letter_oldest_prune_eligible_age_seconds` | gauge | age of the oldest prune-eligible episode |
 | `taskq_wf_progress_nodes_total` | gauge | workflow node states by declared workflow |
 | `taskq_workflows_chain_barriers_armed` | gauge | chain barriers still waiting on work |
 | `taskq_workflows_oldest_armed_barrier_age_seconds` | gauge | age of the oldest waiting barrier |

@@ -192,38 +192,12 @@ the literal". See [Workers: ActorConfig sync](workers.md#actorconfig-sync).
 
 ## Choosing a concurrency control
 
-TaskQ limits concurrency at several independent scopes. They are not
-interchangeable, and only the leased-slot mechanisms are strict.
-
-| You want to | Use | Scope | Strict |
-| --- | --- | --- | --- |
-| Protect one actor that must not run twice at once (thread-unsafe library, single GPU, non-reentrant native code) | `@actor(reservations=[...])` with a [`ConcurrencyReservation`](rate-limiting.md#concurrencyreservation) | Fleet-wide, per named bucket | Yes, leased slot rows |
-| Bound a whole queue across the fleet | `taskq queues set-max-concurrent <queue> --max-concurrent N` | Fleet-wide, per queue | Yes, same slot machinery |
-| Damp one actor's share of the fleet without an exact bound | `@actor(max_concurrent=N)` or `taskq actor-config set` | Fleet-wide, per actor | No, best-effort |
-| Size a single process | `TASKQ_MAX_CONCURRENCY` | Per worker process | Per process only |
-
-!!! danger "Only a reservation is strict"
-    `actor_config.max_concurrent` is a per-round admission damper. Dispatch
-    reads the running count once, before it takes `FOR UPDATE SKIP LOCKED` row
-    locks, and never rechecks. Concurrent dispatchers each see the same count,
-    each admit up to the residual, and lock disjoint rows, so every one of them
-    succeeds. The over-dispatch bound is `(num_producers - 1) * max_concurrent`
-    per round, and those jobs really do run.
-
-    `identity_key` does not fix this. Its `running_identities` snapshot is read
-    in the same statement, before the same row locks, so two dispatchers can
-    each see an identity as idle and both admit a job for it.
-    `max_concurrent=1` plus an `identity_key` gives you roughly one job per
-    identity, which is useful for fairness and useless as a mutex.
-
-    `singleton=True` is a different guarantee, not a stronger one. It is
-    enforced at enqueue time by a partial unique index, it is actor-scoped
-    rather than identity-scoped, and the producer gets
-    `SingletonCollisionError` instead of a queued job. It bounds how many jobs
-    exist, not how many run at once.
-
-    If two concurrent executions would corrupt data, none of the above is
-    enough. Use a reservation.
+TaskQ limits concurrency at several independent scopes, and they are not
+interchangeable. Actor `max_concurrent` is a best-effort damper; leased-slot
+reservations and queue caps provide exact fleet-wide bounds. For the decision
+table covering all concurrency and fairness controls, including worker, queue,
+rate-limit, and workflow bounds, see
+[Concurrency and fairness](concurrency-and-fairness.md#start-with-the-question).
 
 ### A real mutex: one slot for a thread-unsafe library
 
@@ -266,9 +240,10 @@ Two details matter:
 
 !!! warning "Do not size a queue for its narrowest actor"
     A queue cap bounds a tier and cannot tell a PDF render from an HTTP call.
-    Throttling a queue to `1` to protect one thread-unsafe actor also serializes
-    every unrelated actor on that queue. Put the limit on the actor that needs
-    it, or move that actor to its own queue.
+    Put the limit on the actor that needs it with a reservation, or move that
+    actor to its own queue. See
+    [Concurrency and fairness](concurrency-and-fairness.md#queue-wide-and-per-tenant-caps)
+    for the queue cap details.
 
 ### What the decorator rejects
 

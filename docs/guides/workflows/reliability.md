@@ -399,6 +399,11 @@ terminal write plus your own idempotent domain closure; a root status of
 
 ## Run reservations and active-run limits
 
+These are the workflow-level bounds in the
+[Concurrency and fairness](../concurrency-and-fairness.md) decision guide. A node
+`reservations=` bounds that node, while a run-level declaration bounds the whole
+graph or the number of open runs.
+
 `reservations=` on a node bounds that node: the slot is taken at claim and
 returned at terminal. When a whole graph must not overlap another run's graph,
 declare the bound on the workflow instead:
@@ -438,9 +443,13 @@ the root row, so every later reader sees one set of names.
 The hold belongs to the run, not the worker: the slot row has the run's root
 id and no lease or expiry, so a worker kill, a retry, a human hold, or a timer
 cannot release it. Two runs of a `slots=1` bucket never interleave their
-graphs. The slot is taken when a node is admitted and returned in the
-transaction that terminalises the root; the maintenance sweep
-`wf_run_reservation_reclaim` is the backstop for a crash between the two.
+graphs. The slot is taken when a node is admitted and released when the run
+drains. A root that terminalises with no live graph work releases its seats in
+the same transaction. An operator cancel can terminalise the root while bodies
+are still unwinding; their seats remain held until the last body finishes and
+the post-cancel drain releases them. The maintenance sweep
+`wf_run_reservation_reclaim` is the backstop for a crash between acquisition
+and release.
 
 A run-level bucket that overlaps a bucket the same workflow's nodes acquire is
 refused at compile. A child flow whose reservations intersect a live

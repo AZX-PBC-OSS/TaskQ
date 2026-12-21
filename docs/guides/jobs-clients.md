@@ -1413,12 +1413,14 @@ if dead.installed and dead.open_count:
 
 Every transition of a job into terminal `failed` or `crashed` opens a dead-letter
 episode. A workflow run's `__flow__` root is excluded, because its failure is the
-run's own. An episode is a reference to the source job: id, attempt, actor,
-queue, error class, owner kind, and a structural `dlq_reason`. The payload stays
-in exactly one place, the job row.
+run's own. An episode is a reference to the source job, not a copy of its payload
+or traceback. The [Dead letters](dead-letters.md) guide is the canonical
+reference for capture, reason precedence, `vanilla` versus `workflow_node`
+ownership, triage, redrive clone semantics and source exclusion, discard, and
+pruning.
 
-Work episodes through these methods, the [`taskq dlq`](cli.md) commands, or the
-admin UI; all three call the same backend operations.
+Work episodes through these methods, the [`taskq dlq`](cli.md#dead-letters)
+commands, or the admin UI; all three call the same backend operations.
 
 ```python no-exec - fragment, names bound by an earlier fence
 async def list_dead_letters(
@@ -1427,6 +1429,11 @@ async def list_dead_letters(
 
 
 async def get_dead_letter(self, dead_letter_id: UUID) -> DeadLetterEntry | None: ...
+
+
+async def dead_letter_summary(
+    self, *, sample_cap: int = 1000, timeout: float = 5.0
+) -> DeadLetterSummary: ...
 
 
 async def redrive_dead_letter(
@@ -1469,25 +1476,25 @@ async def discard_dead_letters(
 `DeadLetterFilter` is a frozen dataclass with `actor`, `queue`, `error_class`,
 `dlq_reason`, `owner_kind`, and `source_job_id`. The same predicate set drives a
 paginated read and an unpaginated bulk write, just as `JobFilter` does for
-`list()` and `cancel_where()`.
+`list()` and `cancel_where()`. `dead_letter_summary(sample_cap=..., timeout=...)`
+returns a bounded `DeadLetterSummary` with open depth, an `installed` flag, a
+`truncated` flag when open depth exceeds the sample cap, and the oldest open
+age, without paging the queue.
 
 `DeadLetterEntry` carries the episode's scalars and its closure fields, and no
 payload or traceback. Read the source row with `get_row(entry.source_job_id)`,
 which falls back to `jobs_archive`.
 
-**Redriving** queues a fresh clone of the source job: a new id, `pending`,
-attempt `0`, the source's payload, tags, and retry settings. The source row stays
-terminal and the episode closes as `redriven` with the clone in
-`redriven_job_id`. **The clone is the re-run**, so while the episode is
-`redriven`, `retry_job(source_job_id)` returns `False` and leaves the source
-terminal; the same non-idempotent work can never be pending twice. The clone
-itself is an ordinary job, and a failure opens its own episode.
-
-`request_id` is the idempotency token for a single redrive: replaying it returns
+**Redriving** queues a fresh clone of the source job and leaves the source
+terminal. While the episode is `redriven`, `retry_job(source_job_id)` returns
+`False` and leaves the source terminal; the clone is the re-run. `request_id` is
+the idempotency token for a single redrive: replaying it returns
 `already_redriven` with the recorded clone. `redrive_dead_letters` examines up to
 `limit` entries in committed batches of `batch_size`. Refused entries stay open
 and are selectable again, so resolve or exclude them before re-running to reach
 older entries. `dry_run=True` previews with `would_redrive` and writes nothing.
+See [Dead letters: redrive](dead-letters.md#redrive) for the clone fields and the
+full redrive workflow.
 
 **A refusal is a value.** `RedriveOutcome.status` is one of `redriven`,
 `already_redriven`, `would_redrive`, `not_found`, `not_open`,
@@ -1496,12 +1503,17 @@ older entries. `dry_run=True` previews with `would_redrive` and writes nothing.
 `redriven` and `already_redriven`. Workflow-owned entries carry `flow_id` and
 `step_key` so the caller can use the verb that owns the retry:
 `taskq flows retry <flow_id> <step_key>`. `source_unavailable` means the source
-is gone from both tiers, so the episode can only be discarded.
+is gone from both tiers, or its current attempt and finish time no longer match
+the recorded episode, so it cannot be cloned safely and can only be discarded.
+See [Dead letters: single redrive](dead-letters.md#single-redrive) for each
+status's meaning and remedy.
 
 **Discarding** closes the targeted episodes with your `reason` as `close_reason`
 and `actor_by` as `closed_by`. It never touches the source row and never runs
-anything. `DiscardBatchResult.dead_letter_ids` lists the episodes a write
-actually closed. An id that was already closed appears in neither form.
+anything. For an applied call, `DiscardBatchResult.dead_letter_ids` lists the
+episodes a write actually closed; for a dry run, it lists the episodes that
+would be closed. An id that was already closed appears in neither form. See
+[Dead letters: discard](dead-letters.md#discard).
 
 ```python no-exec - fragment, names bound by an earlier fence
 from datetime import timedelta
@@ -1525,8 +1537,8 @@ print(closed.discarded)
 
 The vocabulary is importable from `taskq`: `DeadLetterEntry`, `DeadLetterFilter`,
 `DeadLetterOwnerKind`, `DeadLetterPage`, `DeadLetterReason`,
-`DeadLetterSourceStatus`, `DeadLetterState`, `DiscardBatchResult`,
-`RedriveBatchResult`, `RedriveOutcome`, and `RedriveStatus`.
+`DeadLetterSourceStatus`, `DeadLetterState`, `DeadLetterSummary`,
+`DiscardBatchResult`, `RedriveBatchResult`, `RedriveOutcome`, and `RedriveStatus`.
 
 ## `backpressure()`
 
@@ -2064,5 +2076,7 @@ on the same field with `?tags=comma,separated,values`.
 - [Actors](actors.md): the `@actor` decorator, retries, concurrency limits, DI.
 - [Cancellation](cancellation.md): the cancel protocol end to end.
 - [Progress and Streaming](progress.md): progress events and the SSE endpoint.
+- [Concurrency and Fairness](concurrency-and-fairness.md): choosing a concurrency, queue, rate-limit, or workflow bound.
+- [Dead Letters](dead-letters.md): capture, reason precedence, triage, redrive, discard, and pruning.
 - [Rate Limiting](rate-limiting.md): queues, buckets, and reservations.
 - [Workers](workers.md): queue modes, pools, heartbeats, shutdown.

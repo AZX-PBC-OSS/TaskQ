@@ -5,6 +5,8 @@ repo_url: https://github.com/AZX-PBC-OSS/TaskQ
 repo_name: AZX-PBC-OSS/TaskQ
 edit_uri: edit/main/docs/
 
+exclude_docs: superpowers/
+
 theme:
   name: material
   features:
@@ -111,9 +113,11 @@ nav:
           - Batches: guides/jobs/batches.md
           - Workers: guides/workers.md
           - Workgroups: guides/workgroups.md
-          - Retries & Dead Letters: guides/retries.md
+          - Retries: guides/retries.md
+          - Dead Letters (DLQ): guides/dead-letters.md
           - Cancellation: guides/cancellation.md
       - Scheduling & Control:
+          - Concurrency & Fairness: guides/concurrency-and-fairness.md
           - Rate Limiting: guides/rate-limiting.md
           - Cron Scheduling: guides/cron.md
           - Dependency Injection: guides/dependency-injection.md

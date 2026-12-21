@@ -298,40 +298,21 @@ in-flight jobs fleet-wide. See
 
 ## Concurrency model
 
-TaskQ limits concurrency at three independent scopes. A job must satisfy all three;
-they are not substitutes for one another.
-
-| Layer | Knob | Scope | Strict? | Change takes effect |
-|---|---|---|---|---|
-| Process | `TASKQ_MAX_CONCURRENCY` | One worker process | Per-process only | Worker restart |
-| Queue | `queues.max_concurrent` (`taskq queues set-max-concurrent`) | Fleet-wide, per queue | Yes (leased slots) | Immediately, through the queue-control notification |
-| Actor | `actor_config.max_concurrent` (`taskq actor-config set`) | Fleet-wide, per actor | No (best-effort) | Next dispatch cycle |
-| Resource | `@actor(reservations=[...])` ([`ConcurrencyReservation`](rate-limiting.md#concurrencyreservation)) | Fleet-wide, per named slot bucket | Yes (leased slots) | Worker restart |
-
-Total fleet concurrency for an actor is bounded by the lowest of these that applies.
-The process layer multiplies: `TASKQ_MAX_CONCURRENCY=8` across 5 replicas is up to 40
-concurrent jobs before any fleet-wide cap applies.
+Concurrency is limited independently at the process, queue, actor, and shared
+resource layers. A job must satisfy every bound that applies to it, and the
+process layer multiplies across replicas: `TASKQ_MAX_CONCURRENCY=8` across 5
+replicas is up to 40 concurrent jobs before any fleet-wide cap applies. See
+[Concurrency and fairness](concurrency-and-fairness.md) for the full decision
+guide across all controls.
 
 ### Which one do I want?
 
-- **"This actor must never run in parallel with itself."** A
-  `ConcurrencyReservation` with `slots=1`, declared through
-  `@actor(reservations=[...])`. It is the only real mutex. See
-  [Choosing a concurrency control](actors.md#choosing-a-concurrency-control).
-- **"This actor should not hog the fleet."**
-  `taskq actor-config set <actor> --max-concurrent N`.
-- **"At most N jobs from this queue, fleet-wide, whoever publishes to it."**
-  `taskq queues set-max-concurrent <queue> --max-concurrent N`.
-- **"How much work should one pod do at once?"** `TASKQ_MAX_CONCURRENCY`, sized
-  against the pod's CPU, memory, and pool sizes.
-
-!!! danger "Never size a queue for its narrowest actor"
-    A queue cap bounds a whole tier and cannot tell a thread-unsafe native call
-    from an HTTP round trip. Setting a queue's cap to `1` to protect one unsafe
-    actor serializes every other actor on that queue: the fleet looks healthy and
-    produces almost nothing. The symptom is low throughput with idle workers and a
-    growing `pending` backlog on one queue. Put the constraint where it belongs: a
-    reservation on the offending actor, or that actor on its own queue.
+The canonical
+[decision table](concurrency-and-fairness.md#start-with-the-question) maps each
+goal to one control. In short, a fleet-wide resource mutex is a
+`ConcurrencyReservation` with `slots=1`; a fleet-wide queue cap is
+`taskq queues set-max-concurrent`; a per-actor share is actor `max_concurrent`;
+and per-process capacity is `TASKQ_MAX_CONCURRENCY`.
 
 ### Process-level bound
 
@@ -1353,6 +1334,8 @@ inherited variables are marked with a dagger (†).
 
 ## See also
 
+- [Concurrency and fairness](concurrency-and-fairness.md): the decision guide for every concurrency and fairness control
+- [Dead letters](dead-letters.md): capture, reason precedence, triage, redrive, discard, and pruning
 - [Workgroups](workgroups.md): multi-worker orchestration, health, restarts
 - [Retries](retries.md): retry policies and control-flow signals
 - [Cancellation](cancellation.md): the cancel protocol and actor-side handling

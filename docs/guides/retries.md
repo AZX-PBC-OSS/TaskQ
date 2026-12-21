@@ -1023,13 +1023,14 @@ still stops at the `max_attempts`-th failure.
 
 An exhausted budget does not lose the job. Every transition into terminal `failed` or
 `crashed` except a workflow run's `__flow__` root opens a dead-letter episode carrying
-the source job's id, attempt, error class, and a structural `dlq_reason`, and an
-operator redrives (a fresh clone of the source) or discards it through `taskq dlq`, the
-Admin UI's `/dead-letters` pages, or the `JobsClient` / `TaskQ` dead-letter methods.
+the source job's id, attempt, error class, and a structural `dlq_reason`. The
+[Dead letters](dead-letters.md) guide covers capture, reason precedence,
+`vanilla` versus `workflow_node` ownership, triage, redrive clone semantics and
+source exclusion, discard, and pruning.
 
 The `on_retry_exhausted` hook and the worker's `ErrorReporter` remain the hooks for
 external alerting and fan-out; they are not the redrive path. See
-[cli.md: `taskq dlq`](cli.md#dead-letters).
+[cli.md: `taskq dlq`](cli.md#dead-letters) for the operator commands.
 
 ---
 
@@ -1059,6 +1060,7 @@ Workflow-specific rules compose on top:
 
 ## See also
 
+- [Dead letters](dead-letters.md): capture, reason precedence, triage, redrive, discard, and pruning
 - [Actors](actors.md): the full `@actor` decorator reference
 - [Workers](workers.md): `max_retry_backoff`, `default_start_to_close`, heartbeat knobs
 - [Jobs & clients](jobs-clients.md): `schedule_to_close`, `start_to_close`, enqueue options
