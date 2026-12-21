@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.1](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.8.0...v0.8.1) (2026-12-21)
+
+
+### Bug Fixes
+
+* **backend,web:** reject NUL bytes in text sort cursors ([#1139](https://github.com/AZX-PBC-OSS/TaskQ/issues/1139)) ([cf2cd98](https://github.com/AZX-PBC-OSS/TaskQ/commit/cf2cd98c4d07836d44c1b1602b12cb0d97b28c62))
+* **examples:** restore watch_events visibility delay in demo ([6d60084](https://github.com/AZX-PBC-OSS/TaskQ/commit/6d60084970c7035b6adfb725a6a9840ba7b8d1f9))
+* **timestamps:** reject NUL bytes in ISO-8601 cursor timestamps ([d7545ea](https://github.com/AZX-PBC-OSS/TaskQ/commit/d7545ea6fe76d25108d74b6fa540b2cd5974896a)), refs [#1132](https://github.com/AZX-PBC-OSS/TaskQ/issues/1132)
+
 ## [0.8.0](https://github.com/AZX-PBC-OSS/TaskQ/compare/v0.7.0...v0.8.0) (2026-12-21)
 
 

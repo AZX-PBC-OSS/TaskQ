@@ -411,4 +411,4 @@ __all__ = [
 try:
     __version__ = importlib.metadata.version("taskq-py")
 except importlib.metadata.PackageNotFoundError:
-    __version__ = "0.8.0"  # x-release-please-version
+    __version__ = "0.8.1"  # x-release-please-version
