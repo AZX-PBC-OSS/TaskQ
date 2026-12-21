@@ -2,7 +2,12 @@
 
 A self-contained runnable package that demonstrates five core TaskQ
 actor-layer patterns against a real PostgreSQL schema and real worker
-processes. The package uses only public TaskQ APIs.
+processes. The package uses public TaskQ APIs, with one direct database
+update in the `defaults` scenario: it writes operator-tuned
+`default_priority` and `actor_tags` directly to the schema's
+`actor_config` rows to simulate out-of-band stored defaults, because
+`taskq actor-config set` covers only `max_concurrent`, `max_pending`,
+and `result_ttl`.
 
 ## Prerequisites
 
