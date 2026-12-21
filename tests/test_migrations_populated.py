@@ -10,10 +10,16 @@ key in the assertion message.
 
 Two tiers live here:
 
-* ``test_seed_data_is_deterministic`` - pure (no PG) contract for the row
-  generator: identical output across calls, globally-unique idempotency
-  keys, exact status distribution, and no singleton-metadata on
-  active-status rows (which ``jobs_singleton_uniq`` would reject).
+* Pure (no PG) contracts for the seeder: ``test_seed_data_is_deterministic``
+  (identical output across calls, globally-unique idempotency keys, exact
+  status distribution, and no singleton-metadata on active-status rows,
+  which ``jobs_singleton_uniq`` would reject),
+  ``test_stepwise_seed_volume_stays_within_budget`` (pins full event,
+  attempt, and archive slice coverage plus the live cumulative inserted-row
+  and count-scan work envelope), and
+  ``test_stepwise_envelope_and_population_across_future_migration_counts``
+  (verifies slice coverage down to the 100-job floor, pre-floor and
+  post-floor work scaling, and standing-alarm thresholds).
 * ``test_bundled_migrations_apply_stepwise_onto_populated_database`` - the
   integration harness: stepwise apply + per-step invariants + per-step
   seeding, then a final integrity pass and a functional smoke through the
@@ -21,8 +27,17 @@ Two tiers live here:
   on a fully-migrated populated DB is a safe no-op).
 
 Runtime budget: the module must stay under ~45s (CI runs ``pytest -n 2``).
-Tune only via the ``SEED_*`` volume knobs below - halve ``SEED_JOBS``
-first, trim ``SEED_EVENTS_PER_JOB`` second.
+Per-slice seed volumes are derived from one cumulative jobs budget divided
+by the discovered migration count (floored at 100, in 100-job wheel steps;
+see the volume knobs below). That bounds total inserted rows until the
+100-job floor binds, while repeated per-step work (especially
+``SELECT count(*)`` across all accumulated rows after each slice, plus DDL
+applies and schema reloads) still grows linearly with migration count before
+the floor and quadratically once the floor binds. To spend less time, lower
+``_STEPWISE_RUN_JOBS_BUDGET`` down to the smallest budget that keeps total
+active jobs at or above ``_MIN_ACTIVE_JOBS``; once migration growth outpaces
+what the 100-job floor can absorb, the cumulative count-scan guard fails
+well before runtime approaches the 300s CI timeout.
 """
 
 from __future__ import annotations
@@ -56,16 +71,70 @@ from taskq.worker.deps import open_worker_deps
 pytestmark = pytest.mark.integration
 
 # ── Volume knobs ──────────────────────────────────────────────────────────
-# Tunable in one place. SEED_JOBS is per slice; across the full stepwise run
-# ~10k active-status rows land in the hot partial indexes (dispatch /
-# scheduled-wake / running-lock), which is the volume that matters for
-# index-building migrations. Keep SEED_JOBS a multiple of 100: the status
-# wheel below then yields the declared distribution exactly.
+# Derived from one cumulative jobs budget rather than fixed per-slice counts:
+# the harness seeds one slice after every discovered migration, so fixed
+# per-slice sizes scale total inserted rows linearly and per-step count(*)
+# scans quadratically with migration count N (the growth that pushed this
+# module from ~45s at 6 migrations to a 300s CI timeout at 118).
+#
+# Actual scaling law with N discovered migrations:
+# - Before the 100-job floor binds (N <= 240 at budget 48,000), dividing the
+#   budget by N and rounding down to 100-job wheel multiples holds total
+#   inserted rows roughly bounded (between ~half and full budget across
+#   100-job rounding steps), while cumulative per-step count(*) scan visits
+#   still grow linearly (~0.5 * total_inserted_rows * (N + 1)), alongside
+#   per-step DDL applies, schema reloads, and query round trips.
+# - Once the 100-job floor binds (N >= 241), total inserted rows grow
+#   linearly with N and cumulative count(*) scan visits grow quadratically
+#   (per_slice_rows * N * (N + 1) / 2 + constant_rows * N).
+#
+# SEED_JOBS stays a multiple of 100 with a floor of 100 so the 100-slot
+# status wheel yields its declared distribution exactly and running-slot /
+# spot-check wheel positions keep their rows. Across the full chain at the
+# current migration count, ~12k active-status rows accumulate across the
+# disjoint hot partial indexes (pending dispatch, scheduled wake, running
+# lock) by the final step.
+#
+# Envelope bounds enforced by test_stepwise_seed_volume_stays_within_budget:
+# - _MIN_ACTIVE_JOBS = 5_000: keeps >= 20,000 total jobs (25% active), about
+#   half the original ~10k active-row target, so hot partial indexes stay
+#   populated even right after a 100-job rounding cliff (6,025 active rows
+#   at N=241). Lowering _STEPWISE_RUN_JOBS_BUDGET is valid down to the
+#   smallest budget that clears this floor (at N=118, SEED_JOBS >= 200,
+#   budget >= 23,600).
+# - _MAX_TOTAL_INSERTED_ROWS = 200_000: ~1.2x the ~168k rows produced by a
+#   48,000-job budget (3.5 rows/job across jobs/events/attempts/archive plus
+#   small-table rows), catching accidental budget or per-job fan-out jumps.
+# - _MAX_CUMULATIVE_COUNT_SCAN_ROWS = 25_000_000: ~2.5x the ~9.9M count(*)
+#   row visits at N=118 (~14% of the ~175.6M scan load that hit the 300s CI
+#   timeout). Allows the full pre-floor range through N=240 (~20.6M visits)
+#   and trips at N=373 once post-floor quadratic growth accumulates, firing
+#   well before runtime can approach the 300s CI timeout.
 
-SEED_JOBS = 7_000
-SEED_EVENTS_PER_JOB = 2
-SEED_ATTEMPTS = 2_000
-SEED_ARCHIVE_ROWS = 1_000
+_MIGRATION_COUNT = len(migrate_mod.discover())
+_STEPWISE_RUN_JOBS_BUDGET = 48_000
+_MIN_ACTIVE_JOBS = 5_000
+_MAX_TOTAL_INSERTED_ROWS = 200_000
+_MAX_CUMULATIVE_COUNT_SCAN_ROWS = 25_000_000
+
+
+def _derive_slice_jobs(
+    migration_count: int, *, jobs_budget: int = _STEPWISE_RUN_JOBS_BUDGET
+) -> int:
+    """Derive per-slice job count: multiple of 100, floored at one full wheel."""
+    if migration_count <= 0:
+        raise ValueError(f"migration_count must be positive, got {migration_count}")
+    return max(100, jobs_budget // migration_count // 100 * 100)
+
+
+SEED_JOBS = _derive_slice_jobs(_MIGRATION_COUNT)
+# Slice shape below the jobs knob: attempts sample every fourth job across the
+# full 100-slot wheel (stride 4, offset 2) so all eight job statuses and all
+# three active-retry statuses receive attempts even at the 100-job floor;
+# archive rows are one eighth of the slice.
+_ATTEMPT_STRIDE = 4
+_ATTEMPT_OFFSET = 2
+_ARCHIVE_DIVISOR = 8
 
 # Declared status distribution (percent). The stepwise harness's job: prove
 # migrations behave against terminal rows (result/error payloads), active
@@ -276,28 +345,31 @@ class _SliceSeed:
     reservation_slots: list[dict[str, object]]
 
 
-def _generate_slice(slice_id: int, *, now: datetime) -> _SliceSeed:
+def _generate_slice(slice_id: int, *, now: datetime, seed_jobs: int = SEED_JOBS) -> _SliceSeed:
     """Deterministically generate one slice of seed rows.
 
-    Pure: same ``(slice_id, now)`` in → identical rows out. No unseeded RNG
-    anywhere - ids are uuid5 over a fixed namespace, keys are counter-based,
-    timestamps spread over the trailing ``_SPREAD_DAYS`` days relative to
-    ``now``.
+    Pure: same ``(slice_id, now, seed_jobs)`` in, identical rows out. No
+    unseeded RNG anywhere - ids are uuid5 over a fixed namespace, keys are
+    counter-based, timestamps spread over the trailing ``_SPREAD_DAYS`` days
+    relative to ``now``.
     """
+    if seed_jobs < 100 or seed_jobs % 100 != 0:
+        raise ValueError(f"seed_jobs must be a positive multiple of 100, got {seed_jobs}")
+    archive_rows = seed_jobs // _ARCHIVE_DIVISOR
     worker_id = _uuid5(f"worker:{slice_id}")
     base = now - timedelta(days=_SPREAD_DAYS)
 
     jobs: list[dict[str, object]] = []
     events: list[dict[str, object]] = []
     attempts: list[dict[str, object]] = []
-    job_step = timedelta(seconds=_SPREAD_DAYS * 86_400 / SEED_JOBS)
-    for i in range(SEED_JOBS):
+    job_step = timedelta(seconds=_SPREAD_DAYS * 86_400 / seed_jobs)
+    for i in range(seed_jobs):
         status = _STATUS_WHEEL[i % 100]
         created_at = base + job_step * i
         # Counter-based keys are globally unique across slices: the legacy
         # single-column jobs_idempotency_key_uniq index enforces global
         # uniqueness until 01.00.03_01:post drops it.
-        key = f"idem-{slice_id * SEED_JOBS + i:05d}" if i % 5 == 0 else None
+        key = f"idem-{slice_id * seed_jobs + i:05d}" if i % 5 == 0 else None
         job = _job_row(
             slice_id,
             i,
@@ -313,7 +385,8 @@ def _generate_slice(slice_id: int, *, now: datetime) -> _SliceSeed:
         # Kinds per the job_events contract comment: state_change (a subset
         # with detail->>'reason'='lock_expired' so 01.00.02_01's partial
         # reclaim index has real rows to index when it builds), progress,
-        # cancel_request, heartbeat_miss.
+        # cancel_request, heartbeat_miss. Each job gets exactly two events:
+        # this observed event and the state_change transition below.
         kind = ("state_change", "progress", "cancel_request", "heartbeat_miss")[i % 4]
         if kind == "state_change":
             detail: dict[str, object] = {
@@ -344,8 +417,20 @@ def _generate_slice(slice_id: int, *, now: datetime) -> _SliceSeed:
             }
         )
 
-        if i < SEED_ATTEMPTS:
+        # Stride across the full 100-slot wheel instead of taking a prefix so
+        # every slice (down to the 100-job floor) gives retried active jobs an
+        # earlier failed attempt and covers all four outcomes plus error fields.
+        if i % _ATTEMPT_STRIDE == _ATTEMPT_OFFSET:
             outcome = _ATTEMPT_OUTCOME.get(status, "failed")
+            if outcome == "failed":
+                attempt_error_class: str | None = "SeedError"
+                attempt_error_message: str | None = f"boom {i}"
+            elif outcome == "crashed":
+                attempt_error_class = "WorkerCrashed"
+                attempt_error_message = "worker died mid-flight"
+            else:
+                attempt_error_class = None
+                attempt_error_message = None
             attempts.append(
                 {
                     "job_id": job["id"],
@@ -353,8 +438,8 @@ def _generate_slice(slice_id: int, *, now: datetime) -> _SliceSeed:
                     "started_at": created_at + timedelta(minutes=1),
                     "finished_at": created_at + timedelta(minutes=2),
                     "outcome": outcome,
-                    "error_class": "SeedError" if outcome in ("failed", "crashed") else None,
-                    "error_message": f"boom {i}" if outcome in ("failed", "crashed") else None,
+                    "error_class": attempt_error_class,
+                    "error_message": attempt_error_message,
                     "error_traceback": None,
                     "duration_ms": 60_000,
                     "worker_id": worker_id,
@@ -364,12 +449,12 @@ def _generate_slice(slice_id: int, *, now: datetime) -> _SliceSeed:
 
     archive: list[dict[str, object]] = []
     archive_attempts: list[dict[str, object]] = []
-    archive_step = timedelta(seconds=_SPREAD_DAYS * 86_400 / SEED_ARCHIVE_ROWS)
-    for i in range(SEED_ARCHIVE_ROWS):
+    archive_step = timedelta(seconds=_SPREAD_DAYS * 86_400 / archive_rows)
+    for i in range(archive_rows):
         # jobs_archive mirrors jobs (and is ALTERed by 01.00.03_01:pre too),
         # so it is seeded through the same canonical row builder.
         status = _TERMINAL_ORDER[i % len(_TERMINAL_ORDER)]
-        key = f"idem-arc-{slice_id * SEED_ARCHIVE_ROWS + i:05d}" if i % 5 == 0 else None
+        key = f"idem-arc-{slice_id * archive_rows + i:05d}" if i % 5 == 0 else None
         created_at = base + archive_step * i
         row = _job_row(
             slice_id,
@@ -557,16 +642,22 @@ _JSONB_COLUMNS: dict[str, frozenset[str]] = {
 }
 
 
-async def _live_columns(conn: asyncpg.Connection, schema: str, table: str) -> set[str]:
+async def _live_columns(
+    conn: asyncpg.Connection, schema: str, tables: list[str]
+) -> dict[str, set[str]]:
+    """Live columns for every seeded table, in one catalog round trip."""
     rows = await conn.fetch(
         """
-        SELECT column_name FROM information_schema.columns
-        WHERE table_schema = $1 AND table_name = $2
+        SELECT table_name, column_name FROM information_schema.columns
+        WHERE table_schema = $1 AND table_name = ANY($2::text[])
         """,
         schema,
-        table,
+        tables,
     )
-    return {str(r["column_name"]) for r in rows}
+    live: dict[str, set[str]] = {table: set() for table in tables}
+    for r in rows:
+        live[str(r["table_name"])].add(str(r["column_name"]))
+    return live
 
 
 async def _seed_slice(
@@ -602,9 +693,9 @@ async def _seed_slice(
         ("rate_limit_buckets", _RATE_LIMIT_COLUMNS, seed.rate_limit_buckets),
         ("reservation_slots", _RESERVATION_COLUMNS, seed.reservation_slots),
     ]
+    live_columns = await _live_columns(conn, schema, [table for table, _, _ in plan])
     for table, superset, rows in plan:
-        live = await _live_columns(conn, schema, table)
-        columns = [c for c in superset if c in live]
+        columns = [c for c in superset if c in live_columns[table]]
         jsonb = _JSONB_COLUMNS[table]
         records = [
             tuple(
@@ -817,6 +908,282 @@ def test_seed_data_is_deterministic() -> None:
             assert not metadata.get("singleton"), (
                 f"active-status job {row['id']} must not carry singleton metadata"
             )
+
+
+@dataclass(frozen=True, slots=True)
+class _StepwiseWorkEnvelope:
+    """Cumulative inserted-row and repeated count-scan work for N migration steps."""
+
+    migration_count: int
+    jobs_per_slice: int
+    per_slice_rows: int
+    total_jobs: int
+    total_active_jobs: int
+    total_inserted_rows: int
+    cumulative_count_scan_rows: int
+
+
+def _slice_row_count(sample: _SliceSeed) -> int:
+    """Total additive rows inserted into all ten per-slice tables."""
+    return (
+        len(sample.workers)
+        + len(sample.jobs)
+        + len(sample.job_events)
+        + len(sample.job_attempts)
+        + len(sample.jobs_archive)
+        + len(sample.job_attempts_archive)
+        + len(sample.queues)
+        + len(sample.cron_schedules)
+        + len(sample.rate_limit_buckets)
+        + len(sample.reservation_slots)
+    )
+
+
+def _compute_work_envelope(
+    migration_count: int,
+    *,
+    sample: _SliceSeed,
+) -> _StepwiseWorkEnvelope:
+    """Compute cumulative inserted rows and per-step count(*) scan visits.
+
+    Each migration step inserts ``per_slice_rows`` additive rows across ten
+    tables, keeps ``actor_config`` idempotent at ``len(DEFAULT_ACTORS)`` rows,
+    and then executes ``SELECT count(*)`` on every table in
+    ``_assert_table_counts``. Across ``N`` steps, cumulative row visits are
+    ``per_slice_rows * N * (N + 1) // 2 + len(DEFAULT_ACTORS) * N``.
+    """
+    jobs_per_slice = len(sample.jobs)
+    active_per_slice = sum(1 for row in sample.jobs if str(row["status"]) in _ACTIVE_STATUSES)
+    per_slice_rows = _slice_row_count(sample)
+    constant_rows = len(DEFAULT_ACTORS)
+    return _StepwiseWorkEnvelope(
+        migration_count=migration_count,
+        jobs_per_slice=jobs_per_slice,
+        per_slice_rows=per_slice_rows,
+        total_jobs=jobs_per_slice * migration_count,
+        total_active_jobs=active_per_slice * migration_count,
+        total_inserted_rows=per_slice_rows * migration_count + constant_rows,
+        cumulative_count_scan_rows=(
+            per_slice_rows * migration_count * (migration_count + 1) // 2
+            + constant_rows * migration_count
+        ),
+    )
+
+
+def _assert_slice_population_contract(sample: _SliceSeed, *, expected_jobs: int) -> None:
+    """Verify a generated slice carries the full event, attempt, and archive mix."""
+    jobs_per_slice = len(sample.jobs)
+    assert jobs_per_slice == expected_jobs
+    assert jobs_per_slice >= 100 and jobs_per_slice % 100 == 0, (
+        f"each slice must cover at least one full 100-slot status wheel, got {jobs_per_slice}"
+    )
+
+    job_status_counts = Counter(str(row["status"]) for row in sample.jobs)
+    assert job_status_counts == {
+        status: jobs_per_slice * weight // 100 for status, weight in _STATUS_MIX
+    }
+
+    # Events: exactly two per job, expected per-kind counts, and lock_expired
+    # state_change rows so 01.00.02_01's reclaim partial index is never empty.
+    assert len(sample.job_events) == 2 * jobs_per_slice, (
+        f"each job must produce exactly two events, got {len(sample.job_events)} "
+        f"for {jobs_per_slice} jobs"
+    )
+    events_per_job = Counter(row["job_id"] for row in sample.job_events)
+    assert len(events_per_job) == jobs_per_slice
+    assert set(events_per_job.values()) == {2}, "every seeded job must have exactly two events"
+    quarter = jobs_per_slice // 4
+    event_kind_counts = Counter(str(row["kind"]) for row in sample.job_events)
+    assert event_kind_counts == {
+        "state_change": jobs_per_slice + quarter,
+        "progress": quarter,
+        "cancel_request": quarter,
+        "heartbeat_miss": quarter,
+    }
+    lock_expired_events = [
+        row
+        for row in sample.job_events
+        if row["kind"] == "state_change"
+        and isinstance(row["detail"], dict)
+        and row["detail"].get("reason") == "lock_expired"
+    ]
+    assert len(lock_expired_events) == quarter, (
+        "every slice must seed lock_expired state_change events so "
+        "job_events_reclaim_idx indexes real rows"
+    )
+
+    # Attempts: one quarter of slice jobs distributed across the full status
+    # wheel, giving retried active jobs an earlier failed attempt and covering
+    # every attempt outcome plus failed/crashed error payloads.
+    assert len(sample.job_attempts) == jobs_per_slice // _ATTEMPT_STRIDE
+    jobs_by_id = {row["id"]: row for row in sample.jobs}
+    attempted_job_statuses = {
+        str(jobs_by_id[row["job_id"]]["status"]) for row in sample.job_attempts
+    }
+    assert attempted_job_statuses == {status for status, _ in _STATUS_MIX}, (
+        f"attempts must span every job status, got {sorted(attempted_job_statuses)}"
+    )
+    active_retry_attempts = [
+        row
+        for row in sample.job_attempts
+        if str(jobs_by_id[row["job_id"]]["status"]) in _ACTIVE_STATUSES
+    ]
+    assert {
+        str(jobs_by_id[row["job_id"]]["status"]) for row in active_retry_attempts
+    } == _ACTIVE_STATUSES, (
+        "every active status (pending, scheduled, running) must have retried attempts"
+    )
+    assert {str(row["outcome"]) for row in active_retry_attempts} == {"failed"}, (
+        "retried active jobs must carry an earlier failed attempt"
+    )
+
+    expected_outcomes = set(_ATTEMPT_OUTCOME.values())
+    assert {str(row["outcome"]) for row in sample.job_attempts} == expected_outcomes
+    error_classes: set[str] = set()
+    error_messages: set[str] = set()
+    for attempt in sample.job_attempts:
+        outcome = str(attempt["outcome"])
+        if outcome in ("failed", "crashed"):
+            assert isinstance(attempt["error_class"], str) and attempt["error_class"]
+            assert isinstance(attempt["error_message"], str) and attempt["error_message"]
+            error_classes.add(attempt["error_class"])
+            error_messages.add(attempt["error_message"])
+        else:
+            assert attempt["error_class"] is None
+            assert attempt["error_message"] is None
+    assert error_classes == {"SeedError", "WorkerCrashed"}, (
+        f"attempts must cover both failed and crashed error classes, got {sorted(error_classes)}"
+    )
+    assert len(error_messages) >= 2, (
+        "failed and crashed attempts must carry distinct error messages"
+    )
+
+    # Archive: one eighth of slice jobs covering all five terminal statuses,
+    # paired with archive attempts covering all four outcomes.
+    expected_archive = jobs_per_slice // _ARCHIVE_DIVISOR
+    assert len(sample.jobs_archive) == expected_archive
+    assert len(sample.job_attempts_archive) == expected_archive
+    archive_statuses = {str(row["status"]) for row in sample.jobs_archive}
+    assert archive_statuses == set(_TERMINAL_ORDER), (
+        f"jobs_archive must cover all five terminal statuses, got {sorted(archive_statuses)}"
+    )
+    archive_attempt_outcomes = {str(row["outcome"]) for row in sample.job_attempts_archive}
+    assert archive_attempt_outcomes == expected_outcomes, (
+        f"job_attempts_archive must cover all attempt outcomes, got "
+        f"{sorted(archive_attempt_outcomes)}"
+    )
+
+
+def test_stepwise_seed_volume_stays_within_budget() -> None:
+    """Live slice population and cumulative stepwise work stay within budget.
+
+    The stepwise integration test seeds one slice after every migration in
+    ``migrate_mod.discover()`` and runs per-table ``SELECT count(*)`` checks
+    after every step. Dividing ``_STEPWISE_RUN_JOBS_BUDGET`` by the migration
+    count bounds inserted rows until the 100-job floor binds, while cumulative
+    count-scan visits still grow with the migration count (linearly before the
+    floor, quadratically once the floor binds). This guard pins both the live
+    slice population contract and the cumulative work envelope.
+    """
+    fixed_now = datetime(2026, 3, 1, tzinfo=UTC)
+    migration_count = len(migrate_mod.discover())
+    sample = _generate_slice(0, now=fixed_now)
+
+    _assert_slice_population_contract(sample, expected_jobs=SEED_JOBS)
+    envelope = _compute_work_envelope(migration_count, sample=sample)
+
+    assert envelope.total_active_jobs >= _MIN_ACTIVE_JOBS, (
+        f"stepwise run across {migration_count} migrations seeds "
+        f"{envelope.total_active_jobs:,} active-status jobs ({envelope.total_jobs:,} "
+        f"total jobs); expected >= {_MIN_ACTIVE_JOBS:,} active rows so hot partial "
+        "indexes stay meaningfully exercised"
+    )
+    assert envelope.total_inserted_rows <= _MAX_TOTAL_INSERTED_ROWS, (
+        f"stepwise run across {migration_count} migrations inserts "
+        f"{envelope.total_inserted_rows:,} cumulative rows across all seeded tables; "
+        f"expected <= {_MAX_TOTAL_INSERTED_ROWS:,} rows to keep bulk COPY and index "
+        "build volume within budget"
+    )
+    assert envelope.cumulative_count_scan_rows <= _MAX_CUMULATIVE_COUNT_SCAN_ROWS, (
+        f"stepwise run across {migration_count} migrations scans "
+        f"{envelope.cumulative_count_scan_rows:,} cumulative rows across per-step "
+        f"count(*) checks; expected <= {_MAX_CUMULATIVE_COUNT_SCAN_ROWS:,} visits "
+        "so runtime stays well below the 300s CI timeout"
+    )
+
+
+def test_stepwise_envelope_and_population_across_future_migration_counts() -> None:
+    """Derived slice shapes and work bounds hold across current and future N.
+
+    Verifies that every rounding tier (118, 121, 161, 240, and the 100-job
+    floor from 241 onward) preserves the full event, attempt, and archive
+    population contract, that cumulative count-scan work reflects both
+    pre-floor linear growth and post-floor quadratic growth, that the standing
+    scan alarm fires at N=373, and that budget tuning honors both the
+    active-jobs floor and inserted-row ceiling.
+    """
+    fixed_now = datetime(2026, 3, 1, tzinfo=UTC)
+
+    expected_tiers = (
+        (118, 400),
+        (121, 300),
+        (161, 200),
+        (240, 200),
+        (241, 100),
+    )
+    envelopes: dict[int, _StepwiseWorkEnvelope] = {}
+    for migration_count, expected_jobs in expected_tiers:
+        derived_jobs = _derive_slice_jobs(migration_count)
+        assert derived_jobs == expected_jobs
+        sample = _generate_slice(0, now=fixed_now, seed_jobs=derived_jobs)
+        _assert_slice_population_contract(sample, expected_jobs=expected_jobs)
+        envelope = _compute_work_envelope(migration_count, sample=sample)
+        assert envelope.total_active_jobs >= _MIN_ACTIVE_JOBS
+        assert envelope.total_inserted_rows <= _MAX_TOTAL_INSERTED_ROWS
+        assert envelope.cumulative_count_scan_rows <= _MAX_CUMULATIVE_COUNT_SCAN_ROWS
+        envelopes[migration_count] = envelope
+
+    # Pre-floor scaling: total inserted rows stay roughly flat between N=118
+    # and N=240, while cumulative count(*) scan visits more than double.
+    assert envelopes[240].total_inserted_rows <= _MAX_TOTAL_INSERTED_ROWS
+    assert envelopes[240].cumulative_count_scan_rows > 2 * envelopes[118].cumulative_count_scan_rows
+
+    # Post-floor scaling: once the 100-job floor binds at N=241, inserted rows
+    # grow linearly and cumulative count(*) scan visits grow quadratically,
+    # tripping the standing alarm at N=373 well before the old 300s timeout load.
+    floor_sample = _generate_slice(0, now=fixed_now, seed_jobs=100)
+    env_372 = _compute_work_envelope(372, sample=floor_sample)
+    env_373 = _compute_work_envelope(373, sample=floor_sample)
+    assert env_372.total_inserted_rows > envelopes[241].total_inserted_rows
+    assert env_372.cumulative_count_scan_rows <= _MAX_CUMULATIVE_COUNT_SCAN_ROWS
+    assert env_373.cumulative_count_scan_rows > _MAX_CUMULATIVE_COUNT_SCAN_ROWS
+
+    # Budget tuning alignment at N=118: lowering the budget works down to the
+    # active-jobs floor (SEED_JOBS=200 at budget=24,000), while dropping to
+    # SEED_JOBS=100 (budget=20,000) breaches _MIN_ACTIVE_JOBS and raising to
+    # SEED_JOBS=500 (budget=60,000) breaches _MAX_TOTAL_INSERTED_ROWS.
+    low_ok_jobs = _derive_slice_jobs(118, jobs_budget=24_000)
+    assert low_ok_jobs == 200
+    low_ok_env = _compute_work_envelope(
+        118, sample=_generate_slice(0, now=fixed_now, seed_jobs=low_ok_jobs)
+    )
+    assert low_ok_env.total_active_jobs >= _MIN_ACTIVE_JOBS
+    assert low_ok_env.total_inserted_rows <= _MAX_TOTAL_INSERTED_ROWS
+    assert low_ok_env.cumulative_count_scan_rows <= _MAX_CUMULATIVE_COUNT_SCAN_ROWS
+
+    too_low_jobs = _derive_slice_jobs(118, jobs_budget=20_000)
+    assert too_low_jobs == 100
+    too_low_env = _compute_work_envelope(
+        118, sample=_generate_slice(0, now=fixed_now, seed_jobs=too_low_jobs)
+    )
+    assert too_low_env.total_active_jobs < _MIN_ACTIVE_JOBS
+
+    too_high_jobs = _derive_slice_jobs(118, jobs_budget=60_000)
+    assert too_high_jobs == 500
+    too_high_env = _compute_work_envelope(
+        118, sample=_generate_slice(0, now=fixed_now, seed_jobs=too_high_jobs)
+    )
+    assert too_high_env.total_inserted_rows > _MAX_TOTAL_INSERTED_ROWS
 
 
 # ── Tier 2: stepwise apply onto populated data ────────────────────────────
