@@ -50,7 +50,10 @@ from taskq.worker.heartbeat import (
 )
 from taskq.worker.run import producer_loop, register_worker
 from taskq.workflows._capability import WORKER_BOOT_WORKFLOW_SCHEMA
-from tests._heartbeat_budget import assert_state_heartbeat_budget
+from tests._heartbeat_budget import (
+    STATE_HEARTBEAT_SETTINGS_OVERRIDES,
+    assert_state_heartbeat_budget,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -1154,12 +1157,7 @@ async def test_skip_locked_renewal_steps_over_caller_held_row(
 
     stack, deps, schema, obs_conn = await _setup_fast(
         module_pg_schema,
-        # Production heartbeat budget: this test asserts state through
-        # heartbeat_jobs, whose cold statement preparation asyncpg charges
-        # against command_timeout. The 12s lease meets the cascade floor
-        # max(0.5, 2.0) + 4 * (0.5 + 2.0) = 12.0.
-        HEARTBEAT_COMMAND_TIMEOUT="2.0",
-        LOCK_LEASE="12.0",
+        **STATE_HEARTBEAT_SETTINGS_OVERRIDES,
     )
     blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
     try:
@@ -1888,12 +1886,7 @@ async def test_renewal_spends_the_caller_page_mark_only_on_workflow_nodes(
 
     stack, deps, schema, obs_conn = await _setup_fast(
         module_pg_schema,
-        # Production heartbeat budget for the direct heartbeat_jobs state
-        # assertion (cold statement preparation is charged against
-        # command_timeout); the 12s lease meets the cascade floor
-        # max(0.5, 2.0) + 4 * (0.5 + 2.0) = 12.0.
-        HEARTBEAT_COMMAND_TIMEOUT="2.0",
-        LOCK_LEASE="12.0",
+        **STATE_HEARTBEAT_SETTINGS_OVERRIDES,
     )
     try:
         assert_state_heartbeat_budget(deps)

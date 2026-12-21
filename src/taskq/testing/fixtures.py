@@ -1198,11 +1198,15 @@ async def worker_with_running_job(
 async def _open_pg_backend_on_schema(
     pg_dsn: str,
     schema_name: str,
+    *,
+    settings_overrides: Mapping[str, str] | None = None,
 ) -> tuple[AsyncExitStack, WorkerDeps, PostgresBackend]:
     """Open WorkerDeps + PostgresBackend on an already-migrated schema.
 
     Unlike :func:`_open_pg_backend`, this does not drop or recreate the
-    schema, the caller must handle truncation/reset via :func:`reset_schema`.
+    schema; the caller must handle truncation/reset via :func:`reset_schema`.
+    Optional ``settings_overrides`` forward into
+    :func:`make_integration_settings_dict`, matching :func:`_open_pg_backend`.
     """
     from taskq.backend.clock import SystemClock
     from taskq.backend.postgres import PostgresBackend
@@ -1210,7 +1214,9 @@ async def _open_pg_backend_on_schema(
     from taskq.testing.settings import make_integration_settings_dict
     from taskq.worker.deps import open_worker_deps
 
-    settings = WorkerSettings.load_from_dict(make_integration_settings_dict(pg_dsn))
+    settings = WorkerSettings.load_from_dict(
+        make_integration_settings_dict(pg_dsn, **(settings_overrides or {}))
+    )
     settings.schema_name = schema_name
     assert settings.pg_dsn_direct is not None
 

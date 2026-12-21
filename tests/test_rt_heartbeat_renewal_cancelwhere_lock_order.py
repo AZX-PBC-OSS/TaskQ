@@ -37,7 +37,6 @@ from __future__ import annotations
 import asyncio
 import contextlib
 from collections.abc import AsyncIterator
-from contextlib import AsyncExitStack
 from datetime import timedelta
 from typing import Any
 from uuid import UUID
@@ -48,8 +47,11 @@ import pytest_asyncio
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobFilter
-from taskq.testing.fixtures import JobsApp, ModulePgSchema
-from tests._heartbeat_budget import assert_state_heartbeat_budget
+from taskq.testing.fixtures import JobsApp, ModulePgSchema, _open_pg_backend_on_schema
+from tests._heartbeat_budget import (
+    STATE_HEARTBEAT_SETTINGS_OVERRIDES,
+    assert_state_heartbeat_budget,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -71,33 +73,18 @@ _ISOLATE_THRESHOLD_BEATS = 3
 async def post_drain_jobs_app(module_pg_schema: ModulePgSchema) -> AsyncIterator[JobsApp]:
     """The post-drain beat's app: the production heartbeat budget on the module schema.
 
-    The contention loop keeps ``module_jobs_app``'s blitz budget - a
+    The contention loop keeps ``module_jobs_app``'s blitz budget: a
     command-budget expiry there is a recorded failed beat, which is the
     contract being exercised. The post-drain beat is an unguarded state
     assertion, so it runs on a pool whose command_timeout absorbs cold
-    statement preparation (the 12s lease meets the cascade floor
-    max(0.5, 2.0) + 4 * (0.5 + 2.0) = 12.0).
+    statement preparation.
     """
-    from taskq.backend.clock import SystemClock
-    from taskq.backend.postgres import PostgresBackend
-    from taskq.testing.settings import make_integration_settings
-    from taskq.worker.deps import open_worker_deps
-
-    settings = make_integration_settings(
+    stack, deps, backend = await _open_pg_backend_on_schema(
         module_pg_schema.pg_dsn,
-        SCHEMA_NAME=module_pg_schema.schema_name,
-        HEARTBEAT_COMMAND_TIMEOUT="2.0",
-        LOCK_LEASE="12.0",
+        module_pg_schema.schema_name,
+        settings_overrides=STATE_HEARTBEAT_SETTINGS_OVERRIDES,
     )
-    stack = AsyncExitStack()
     try:
-        deps = await stack.enter_async_context(open_worker_deps(settings))
-        backend = PostgresBackend(
-            deps,
-            clock=SystemClock(),
-            cancellation_grace_period=timedelta(seconds=deps.settings.cancellation_grace_period),
-            cleanup_grace_period=timedelta(seconds=deps.settings.cleanup_grace_period),
-        )
         yield JobsApp(deps=deps, backend=backend)
     finally:
         await stack.aclose()

@@ -59,7 +59,10 @@ from taskq.testing.in_memory import InMemoryBackend
 from taskq.testing.jobs import make_enqueue_args
 from taskq.testing.pg import create_running_job, create_worker
 from tests._fleet import open_fleet
-from tests._heartbeat_budget import assert_state_heartbeat_budget
+from tests._heartbeat_budget import (
+    STATE_HEARTBEAT_SETTINGS_OVERRIDES,
+    assert_state_heartbeat_budget,
+)
 
 _HORIZON = timedelta(hours=1)
 _START = datetime(2025, 1, 1, tzinfo=UTC)
@@ -1868,13 +1871,7 @@ async def test_heartbeat_lease_renewal_skips_non_worker_leased_slot_pg(
     async with pg_backend_on_throwaway_schema(
         pg_dsn,
         prefix="rs_hb_null",
-        # Production heartbeat budget: cold statement preparation is charged
-        # against command_timeout, and the 12s lease meets the cascade floor
-        # max(0.5, 2.0) + 4 * (0.5 + 2.0) = 12.0.
-        settings_overrides={
-            "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "2.0",
-            "TASKQ_LOCK_LEASE": "12.0",
-        },
+        settings_overrides=STATE_HEARTBEAT_SETTINGS_OVERRIDES,
     ) as app:
         assert_state_heartbeat_budget(app.deps)
         schema = app.deps.settings.schema_name

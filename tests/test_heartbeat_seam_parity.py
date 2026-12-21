@@ -40,7 +40,10 @@ from taskq.backend._protocol import EnqueueArgs
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import JobsApp, pg_backend_on_throwaway_schema
 from taskq.testing.in_memory import InMemoryBackend
-from tests._heartbeat_budget import assert_state_heartbeat_budget
+from tests._heartbeat_budget import (
+    STATE_HEARTBEAT_SETTINGS_OVERRIDES,
+    assert_state_heartbeat_budget,
+)
 from tests.test_in_memory_dispatch_parity import _ensure_pg_actor, _setup_pg_queue
 
 pytestmark = pytest.mark.integration
@@ -76,19 +79,11 @@ async def _pg_setup(pool: object, schema: str, actor: str) -> None:
 
 @pytest_asyncio.fixture
 async def state_parity_jobs_app(pg_dsn: str) -> AsyncIterator[JobsApp]:
-    """Isolate each state-parity test on a throwaway schema.
-
-    Use the production heartbeat budget because asyncpg charges cold statement
-    preparation against it. The 12s lease meets the cascade floor:
-    max(0.5, 2.0) + 4 * (0.5 + 2.0) = 12.0.
-    """
+    """Isolate each state-parity test on a throwaway schema with the production heartbeat budget."""
     async with pg_backend_on_throwaway_schema(
         pg_dsn,
         prefix="hb_parity",
-        settings_overrides={
-            "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "2.0",
-            "TASKQ_LOCK_LEASE": "12.0",
-        },
+        settings_overrides=STATE_HEARTBEAT_SETTINGS_OVERRIDES,
     ) as app:
         yield app
 

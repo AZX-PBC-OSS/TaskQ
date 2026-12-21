@@ -46,7 +46,10 @@ from taskq.workflows import (
 )
 from taskq.workflows.api import _runner as flow_runner_module
 from taskq.workflows.engine import render_workflow_sql
-from tests._heartbeat_budget import assert_state_heartbeat_budget
+from tests._heartbeat_budget import (
+    STATE_HEARTBEAT_SETTINGS_OVERRIDES,
+    assert_state_heartbeat_budget,
+)
 from tests._wf_fixtures import OneShotCheckoutTimeoutPool, StatementRecordingPool
 
 # ── the app pairs: every test builds its own (the D1 registry is
@@ -896,14 +899,7 @@ class TestChildWakeBatch:
         async with pg_backend_on_throwaway_schema(
             pg_dsn,
             prefix="childwake",
-            # Production heartbeat budget: the sweep runs one-shot on
-            # deps.heartbeat_pool, whose command_timeout absorbs cold
-            # statement preparation. The 12s lease meets the cascade floor
-            # max(0.5, 2.0) + 4 * (0.5 + 2.0) = 12.0.
-            settings_overrides={
-                "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "2.0",
-                "TASKQ_LOCK_LEASE": "12.0",
-            },
+            settings_overrides=STATE_HEARTBEAT_SETTINGS_OVERRIDES,
         ) as app:
             conn = await asyncpg.connect(pg_dsn)
             try:
