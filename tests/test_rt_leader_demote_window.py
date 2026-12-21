@@ -45,6 +45,14 @@ pytestmark = pytest.mark.integration
 _DEMOTE_BOUND_SLACK_SECS: float = 1.0
 
 
+def _demote_bound(deps: WorkerDeps) -> float:
+    return (
+        deps.settings.heartbeat_interval
+        + deps.settings.dispatcher_command_timeout
+        + _DEMOTE_BOUND_SLACK_SECS
+    )
+
+
 async def test_dead_leader_demotes_within_heartbeat_plus_command_timeout(
     pg_dsn: str,
 ) -> None:
@@ -53,7 +61,7 @@ async def test_dead_leader_demotes_within_heartbeat_plus_command_timeout(
     # _open_pg_backend hands back blitz settings: heartbeat 0.5 s.
     heartbeat = deps.settings.heartbeat_interval
     command_timeout = deps.settings.dispatcher_command_timeout
-    demote_bound = heartbeat + command_timeout + _DEMOTE_BOUND_SLACK_SECS
+    demote_bound = _demote_bound(deps)
     shutdown = asyncio.Event()
     leader: MaintenanceLeader | None = None
     task: asyncio.Task[None] | None = None
@@ -174,6 +182,7 @@ async def test_dead_leader_demote_observed_when_reelection_completes_before_admi
 
     real_connect = asyncpg.connect
     armed = False
+    barriers: list[_BarrierAdminConn] = []
 
     class _BarrierAdminConn:
         def __init__(self, inner: asyncpg.Connection, deps: WorkerDeps) -> None:
@@ -181,37 +190,62 @@ async def test_dead_leader_demote_observed_when_reelection_completes_before_admi
             self._deps = deps
             self._terminated = False
             self._before_demotions = deps.is_leader.demotion_count
+            self._terminated_at = 0.0
+            self.reelected_before_close = False
 
         def __getattr__(self, name: str) -> Any:
             return getattr(self._inner, name)
 
         async def fetchval(self, query: str, *args: Any, **kwargs: Any) -> Any:
-            if "pg_terminate_backend" in query:
-                self._terminated = True
+            is_terminate = "pg_terminate_backend" in query
+            if is_terminate:
                 self._before_demotions = self._deps.is_leader.demotion_count
-            return await self._inner.fetchval(query, *args, **kwargs)
+                self._terminated_at = time.monotonic()
+            result = await self._inner.fetchval(query, *args, **kwargs)
+            if is_terminate:
+                self._terminated = True
+            return result
 
-        async def close(self, *args: Any, **kwargs: Any) -> Any:
-            if self._terminated:
-                deadline = time.monotonic() + 5.0
-                while self._deps.is_leader.demotion_count <= self._before_demotions:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0:
-                        break
-                    await asyncio.wait_for(self._deps.is_leader.demoted.wait(), timeout=remaining)
-                remaining = max(deadline - time.monotonic(), 0.1)
-                await asyncio.wait_for(self._deps.is_leader.wait(), timeout=remaining)
-            return await self._inner.close(*args, **kwargs)
+        async def close(self, *args: Any, **kwargs: Any) -> None:
+            try:
+                if self._terminated:
+                    demote_deadline = self._terminated_at + _demote_bound(self._deps)
+                    reelect_bound = 2 * self._deps.settings.heartbeat_interval + 2.0
+                    # Release quietly on timeout so the inner test's labelled
+                    # CONTRACT assertion reports the failure instead of this
+                    # test double raising TimeoutError.
+                    with contextlib.suppress(TimeoutError):
+                        while self._deps.is_leader.demotion_count <= self._before_demotions:
+                            remaining = demote_deadline - time.monotonic()
+                            if remaining <= 0:
+                                break
+                            await asyncio.wait_for(
+                                self._deps.is_leader.demoted.wait(),
+                                timeout=remaining,
+                            )
+                        if self._deps.is_leader.demotion_count > self._before_demotions:
+                            await asyncio.wait_for(
+                                self._deps.is_leader.wait(),
+                                timeout=reelect_bound,
+                            )
+                            self.reelected_before_close = True
+            finally:
+                await self._inner.close(*args, **kwargs)
 
     async def _wrapping_connect(*args: Any, **kwargs: Any) -> Any:
         nonlocal armed
         conn = await real_connect(*args, **kwargs)
         if not armed and captured_deps and captured_deps[0].is_leader.is_set():
             armed = True
-            return _BarrierAdminConn(conn, captured_deps[0])
+            barrier = _BarrierAdminConn(conn, captured_deps[0])
+            barriers.append(barrier)
+            return barrier
         return conn
 
     monkeypatch.setattr(mod, "_open_pg_backend", _capturing_open_pg_backend)
     monkeypatch.setattr(asyncpg, "connect", _wrapping_connect)
 
     await test_dead_leader_demotes_within_heartbeat_plus_command_timeout(pg_dsn)
+    assert barriers and barriers[0].reelected_before_close, (
+        "the barrier did not observe demote and re-election before admin.close() returned"
+    )
