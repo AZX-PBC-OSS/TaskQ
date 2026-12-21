@@ -165,6 +165,9 @@ _PAIRED_CURSOR_AT_JUNK: list[tuple[str, str]] = [
     ("created_at", "9999-12-31T23:59:59-05:00"),  # UTC overflow (OverflowError on astimezone)
     ("attempt", "99999999999999"),
     ("attempt", "-99999999999999"),
+    ("actor", "a\x00b"),
+    ("queue", "\x00"),
+    ("status", "pending\x00"),
 ]
 
 

@@ -18,6 +18,8 @@ import pytest
 
 from taskq._ids import new_job_id
 from taskq.backend._cursor import (
+    JobOrdering,
+    SortColumn,
     decode_batch_cursor,
     decode_cursor,
     decode_job_cursor,
@@ -186,3 +188,38 @@ def test_cursor_codecs_reject_nul_byte_in_timestamp_as_value_error(nul_ts: str) 
         decode_batch_cursor(f"{nul_ts}|{job_id}")
     with pytest.raises(ValueError):
         decode_dead_letter_cursor(f"{nul_ts}|{job_id}")
+
+
+@pytest.mark.parametrize(
+    "raw_value",
+    ["\x00", "a\x00b", "\x00leading", "trailing\x00"],
+    ids=["bare-nul", "embedded-nul", "leading-nul", "trailing-nul"],
+)
+@pytest.mark.parametrize("nullable", [False, True], ids=["non-nullable", "nullable"])
+def test_text_sort_column_rejects_nul_bytes(raw_value: str, nullable: bool) -> None:
+    """Text cursor fields must reject NUL bytes with ValueError before binding.
+
+    PostgreSQL text parameters reject U+0000 with SQLSTATE 22021; rejecting at
+    ``SortColumn.parse`` keeps malformed cursors on the ``ValueError`` contract
+    shared by the int, timestamp, and UUID kinds.
+    """
+    col = SortColumn("actor", "text", descending=False, nullable=nullable)
+    with pytest.raises(ValueError, match="NUL"):
+        col.parse(raw_value)
+
+    ordering = JobOrdering((col, SortColumn("id", "uuid", descending=False)))
+    with pytest.raises(ValueError, match="NUL"):
+        ordering.decode(f"{raw_value}|{new_job_id()}")
+
+
+def test_text_sort_column_accepts_valid_text_and_respects_nullability() -> None:
+    """Valid text cursor values pass through unchanged; empty obeys nullability."""
+    non_nullable = SortColumn("actor", "text", descending=False, nullable=False)
+    nullable = SortColumn("actor", "text", descending=False, nullable=True)
+
+    assert non_nullable.parse("send_email") == "send_email"
+    assert non_nullable.parse("café:tenant") == "café:tenant"
+    assert nullable.parse("send_email") == "send_email"
+    assert nullable.parse("") is None
+    with pytest.raises(ValueError, match="empty cursor field"):
+        non_nullable.parse("")
