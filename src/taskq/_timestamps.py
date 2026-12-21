@@ -17,10 +17,13 @@ __all__ = ["parse_iso_utc"]
 def parse_iso_utc(text: str, *, require_offset: bool = False) -> datetime:
     """Parse an ISO-8601 timestamp string and normalize it to aware UTC.
 
-    Raises :class:`ValueError` on malformed input, a missing UTC offset when
-    *require_offset* is ``True``, or an offset conversion that overflows
-    Python's :class:`datetime` range.
+    Raises :class:`ValueError` on malformed input (including embedded NUL
+    bytes, which ``datetime.fromisoformat`` silently accepts in several
+    positions), a missing UTC offset when *require_offset* is ``True``, or
+    an offset conversion that overflows Python's :class:`datetime` range.
     """
+    if "\x00" in text:
+        raise ValueError(f"Invalid timestamp (must not contain NUL bytes): {text!r}")
     try:
         parsed = datetime.fromisoformat(text)
         if parsed.utcoffset() is None:

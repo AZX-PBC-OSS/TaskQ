@@ -1690,6 +1690,36 @@ def test_archived_job_detail_names_the_removed_decision_history(
     assert "Lineage is not available for archived jobs" in html
 
 
+@pytest.mark.parametrize(
+    "nul_timestamp",
+    [
+        "2026-01-01T00:00:00+00:00\x00",
+        "2026-01-01T00:00:00Z\x00",
+        "2026-01-01T00:00:00\x00+00:00",
+        "2026-01-01\x0000:00:00+00:00",
+    ],
+    ids=["trailing-offset", "trailing-z", "before-offset", "separator"],
+)
+def test_job_detail_rejects_decision_cursor_with_nul_byte_in_timestamp(
+    monkeypatch: pytest.MonkeyPatch,
+    nul_timestamp: str,
+) -> None:
+    """The admin job detail route answers 400 with the decision cursor error
+    for a NUL-bearing timestamp instead of normalizing it and rendering 200."""
+    job_id = new_uuid()
+    conn = _ArchivedJobConnection(_archived_job_row(job_id), [])
+    client = _archived_detail_client(monkeypatch, conn)
+
+    response = client.get(
+        f"/jobs/{job_id}",
+        params={"decisions_cursor": f"{nul_timestamp}|1"},
+    )
+
+    assert response.status_code == 400
+    assert "decision cursor" in response.text
+    assert not any("occurred_at >" in query for query in conn.fetched_queries)
+
+
 async def test_archived_job_detail_events_read_binds_the_path_job_id(
     clean_pg_conn: asyncpg.Connection,
     module_pg_pool: asyncpg.Pool,

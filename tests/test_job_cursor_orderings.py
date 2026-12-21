@@ -18,6 +18,8 @@ import pytest
 
 from taskq._ids import new_job_id
 from taskq.backend._cursor import (
+    decode_batch_cursor,
+    decode_cursor,
     decode_job_cursor,
     encode_cursor,
     encode_job_cursor,
@@ -158,3 +160,29 @@ def test_cursor_codecs_normalize_offset_timestamps_to_aware_utc() -> None:
     assert dlq_ts == expected
     assert dlq_ts.tzinfo is UTC
     assert dlq_id == job_id
+
+
+@pytest.mark.parametrize(
+    "nul_ts",
+    [
+        "2026-01-01T00:00:00+00:00\x00",
+        "2026-01-01T00:00:00Z\x00",
+        "2026-01-01T00:00:00\x00+00:00",
+        "2026-01-01\x0000:00:00+00:00",
+    ],
+    ids=["trailing-offset", "trailing-z", "before-offset", "separator"],
+)
+def test_cursor_codecs_reject_nul_byte_in_timestamp_as_value_error(nul_ts: str) -> None:
+    """A NUL byte in a cursor timestamp fails as ``ValueError`` across job,
+    batch, and dead-letter cursor codecs."""
+    from taskq.dlq import decode_dead_letter_cursor
+
+    job_id = new_job_id()
+    with pytest.raises(ValueError):
+        decode_job_cursor(f"{nul_ts}|{job_id}", JobSortField.CREATED_AT_DESC)
+    with pytest.raises(ValueError):
+        decode_cursor(f"0|{nul_ts}|{job_id}")
+    with pytest.raises(ValueError):
+        decode_batch_cursor(f"{nul_ts}|{job_id}")
+    with pytest.raises(ValueError):
+        decode_dead_letter_cursor(f"{nul_ts}|{job_id}")

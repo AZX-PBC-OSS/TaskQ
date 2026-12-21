@@ -28,6 +28,7 @@ from taskq.inspection import (
     JobTreeView,
     LineageNode,
     decisions_possibly_pruned,
+    parse_decision_cursor,
 )
 from taskq.settings import TaskQSettings
 from taskq.testing._runner import archive_terminal_jobs
@@ -453,6 +454,31 @@ async def test_decision_cursor_accepts_offset_normalizing_to_utc_boundary(
 
     assert page.items == []
     assert page.next_cursor is None
+
+
+@pytest.mark.parametrize(
+    "nul_timestamp",
+    [
+        "2026-01-01T00:00:00+00:00\x00",
+        "2026-01-01T00:00:00Z\x00",
+        "2026-01-01T00:00:00\x00+00:00",
+        "2026-01-01\x0000:00:00+00:00",
+    ],
+    ids=["trailing-offset", "trailing-z", "before-offset", "separator"],
+)
+async def test_decision_cursor_rejects_nul_byte_in_timestamp(
+    nul_timestamp: str,
+) -> None:
+    """A NUL byte anywhere in a decision cursor's timestamp half fails as
+    InvalidQueryError at parse time rather than being normalized by
+    datetime.fromisoformat."""
+    cursor = f"{nul_timestamp}|1"
+    with pytest.raises(InvalidQueryError, match="decision cursor"):
+        parse_decision_cursor(cursor)
+
+    inspector = JobInspector.from_backend(_backend())
+    with pytest.raises(InvalidQueryError, match="decision cursor"):
+        await inspector.list_decisions(new_job_id(), cursor=cursor)
 
 
 # ── PostgreSQL integration ────────────────────────────────────────────

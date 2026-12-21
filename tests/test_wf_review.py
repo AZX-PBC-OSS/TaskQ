@@ -168,6 +168,48 @@ async def test_get_trace_rejects_nul_byte_in_cursor_sort_key_before_reading() ->
         await reviewer.get_trace(new_job_id(), cursor="2026-01-01T00:00:00+00:00|a\x00b")
 
 
+@pytest.mark.parametrize(
+    "nul_timestamp",
+    [
+        "2026-01-01T00:00:00+00:00\x00",
+        "2026-01-01T00:00:00Z\x00",
+        "2026-01-01T00:00:00\x00+00:00",
+        "2026-01-01\x0000:00:00+00:00",
+    ],
+    ids=["trailing-offset", "trailing-z", "before-offset", "separator"],
+)
+async def test_get_trace_rejects_nul_byte_in_cursor_timestamp_before_reading(
+    nul_timestamp: str,
+) -> None:
+    """A NUL byte in a trace cursor's timestamp half is refused before any
+    database read rather than normalized by datetime.fromisoformat."""
+    reviewer = _reviewer_without_database()
+
+    with pytest.raises(InvalidQueryError, match="trace cursor"):
+        await reviewer.get_trace(new_job_id(), cursor=f"{nul_timestamp}|event")
+
+
+@pytest.mark.parametrize(
+    "nul_timestamp",
+    [
+        "2026-01-01T00:00:00+00:00\x00",
+        "2026-01-01T00:00:00Z\x00",
+        "2026-01-01T00:00:00\x00+00:00",
+        "2026-01-01\x0000:00:00+00:00",
+    ],
+    ids=["trailing-offset", "trailing-z", "before-offset", "separator"],
+)
+async def test_list_forks_rejects_nul_byte_in_cursor_timestamp_before_reading(
+    nul_timestamp: str,
+) -> None:
+    """A NUL byte in a fork cursor's timestamp half is refused before any
+    database read rather than normalized by datetime.fromisoformat."""
+    reviewer = _reviewer_without_database()
+
+    with pytest.raises(InvalidQueryError, match="fork cursor"):
+        await reviewer.list_forks(new_job_id(), cursor=f"{nul_timestamp}|{new_job_id()}")
+
+
 # ── Integration workflow bodies ─────────────────────────────────────────
 
 

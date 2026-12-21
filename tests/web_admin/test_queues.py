@@ -284,6 +284,36 @@ def test_queue_detail_cursor_at_outside_utc_datetime_range_returns_400(
     assert conn.fetch_queries == [], "a refused cursor must not run a list query"
 
 
+@pytest.mark.parametrize(
+    "cursor_at",
+    [
+        "2026-01-01T00:00:00+00:00\x00",
+        "2026-01-01T00:00:00Z\x00",
+        "2026-01-01T00:00:00\x00",
+        "2026-01-01\x0000:00:00+00:00",
+    ],
+    ids=["trailing-offset", "trailing-z", "trailing-naive", "separator"],
+)
+def test_queue_detail_cursor_at_with_nul_byte_returns_400(
+    make_app: Callable[..., Any], cursor_at: str
+) -> None:
+    """A NUL byte in cursor_at is rejected with HTTP 400 before any query."""
+    conn = _CursorRecordingConn()
+    client = make_app(pool=_CursorRecordingPool(conn))
+
+    response = client.get(
+        "/queues/default",
+        params={
+            "cursor_at": cursor_at,
+            "cursor_id": "00000000-0000-0000-0000-000000000001",
+        },
+    )
+
+    assert response.status_code == 400
+    assert "cursor_at" in response.text
+    assert conn.fetch_queries == [], "a refused cursor must not run a list query"
+
+
 def test_queue_detail_whitespace_cursor_at_returns_400_not_page_one(
     make_app: Callable[..., Any],
 ) -> None:
