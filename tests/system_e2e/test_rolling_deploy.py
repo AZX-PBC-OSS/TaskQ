@@ -24,15 +24,18 @@ from __future__ import annotations
 
 import asyncio
 import time
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import pytest
 
 from tests.system_e2e._harness import (
     WorkerProc,
     graceful_stop,
+    hold_ready_registration,
+    read_ready_body,
     reap,
     spawn_worker,
+    wait_registered,
     wait_worker_ready,
 )
 from tests.system_e2e._invariants import (
@@ -91,11 +94,18 @@ async def test_rolling_deploy_jobs_in_flight_across_the_boundary_all_terminate(
             await sys_client.enqueue(sys_slow, SysPayload(sleep=6.0), tags=[_TAG]) for _ in range(4)
         ]
         in_flight = await _wait_running(conn, schema, _TAG, want=4, cap_secs=30.0)
+        # Running is only the claim write, not a consumer's registration:
+        # establish that all four jobs entered A's registry before B boots.
+        await wait_registered(worker_a, want=4, cap_secs=30.0)
 
         # Generation B boots into the live fleet: the deploy's overlap
         # window, both generations serving one queue.
         worker_b = spawn_worker(pg_dsn, schema, tag="s1-b")
         wait_worker_ready(worker_b)
+        # B's boot can outlast A's six-second bodies. Recheck the actual
+        # trigger premise instead of draining an already-idle A and passing
+        # without exercising any job across the deploy boundary.
+        await wait_registered(worker_a, want=4, cap_secs=1.0)
 
         # A is SIGTERMed with all four slots full: the drain begins, and
         # the deploy keeps enqueueing while it runs.
@@ -137,3 +147,114 @@ async def test_rolling_deploy_jobs_in_flight_across_the_boundary_all_terminate(
         if worker_b is not None:
             reap(worker_b)
         await delete_tagged(conn, schema, _TAG)
+
+
+@pytest.mark.timeout(240)
+async def test_rolling_deploy_waits_for_registration_before_graceful_stop(
+    pg_dsn: str,
+    module_pg_schema: ModulePgSchema,
+    sys_client: TaskQ,
+    sys_ledger: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SIGTERM must not be sent to generation A while /ready still reports zero
+    registered active_jobs: the rolling deploy must synchronize on generation A's
+    registration handshake after _wait_running rather than signalling on the
+    claim write alone."""
+    import tests.system_e2e.test_rolling_deploy as mod
+
+    with hold_ready_registration(monkeypatch, mod, worker_tag="s1-a") as held:
+        await test_rolling_deploy_jobs_in_flight_across_the_boundary_all_terminate(
+            pg_dsn,
+            module_pg_schema,
+            sys_client,
+            sys_ledger,
+        )
+
+    assert not held.early_signals, (
+        "SIGTERM was sent to generation A after _wait_running before waiting "
+        "for /ready active_jobs registration"
+    )
+    assert held.registration_wait_observed.is_set(), (
+        "generation A never polled /ready active_jobs to confirm job registration before signalling"
+    )
+
+
+@pytest.mark.timeout(240)
+async def test_rolling_deploy_rejects_an_already_drained_generation_before_graceful_stop(
+    pg_dsn: str,
+    module_pg_schema: ModulePgSchema,
+    sys_client: TaskQ,
+    sys_ledger: asyncpg.Connection,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A slow generation-B boot must not turn the in-flight drain into a no-op."""
+    import tests.system_e2e.test_rolling_deploy as mod
+
+    real_spawn_worker = mod.spawn_worker
+    real_wait_ready = mod.wait_worker_ready
+    real_graceful_stop = mod.graceful_stop
+    workers_by_tag: dict[str, WorkerProc] = {}
+    generation_b_stalled = False
+
+    def _capturing_spawn_worker(*args: Any, **kwargs: Any) -> WorkerProc:
+        worker = real_spawn_worker(*args, **kwargs)
+        tag = kwargs.get("tag")
+        if isinstance(tag, str):
+            workers_by_tag[tag] = worker
+        return worker
+
+    def _wait_until_drained(worker: WorkerProc, *, cap_secs: float = 30.0) -> None:
+        deadline = time.monotonic() + cap_secs
+        last_active: object = None
+        while time.monotonic() < deadline:
+            if worker.poll() is not None:
+                raise RuntimeError(
+                    f"generation A exited rc={worker.returncode} while waiting for drain"
+                )
+            remaining = deadline - time.monotonic()
+            body = read_ready_body(worker.sock_path, timeout=min(1.0, remaining))
+            if body is not None:
+                last_active = body.get("active_jobs")
+                if last_active == 0:
+                    return
+            time.sleep(0.05)
+        raise RuntimeError(
+            f"generation A did not drain to active_jobs=0 within {cap_secs}s "
+            f"(last active_jobs={last_active!r})"
+        )
+
+    def _delayed_generation_b_ready(worker: WorkerProc) -> None:
+        nonlocal generation_b_stalled
+        real_wait_ready(worker)
+        if worker is workers_by_tag.get("s1-b"):
+            worker_a = workers_by_tag.get("s1-a")
+            if worker_a is None:
+                raise RuntimeError("generation A handle was not captured before generation B boot")
+            # Hold generation B's boot boundary until generation A actually
+            # reports zero active jobs, regardless of body length or host load.
+            _wait_until_drained(worker_a)
+            generation_b_stalled = True
+
+    def _require_in_flight_slots_at_stop(worker: WorkerProc, timeout: float = 60.0) -> int:
+        if worker is workers_by_tag.get("s1-a"):
+            body = read_ready_body(worker.sock_path)
+            active_jobs = body.get("active_jobs") if body is not None else None
+            if active_jobs != 4:
+                raise RuntimeError(
+                    "generation A was signalled after its in-flight jobs drained: "
+                    f"/ready active_jobs={active_jobs!r}"
+                )
+        return real_graceful_stop(worker, timeout=timeout)
+
+    monkeypatch.setattr(mod, "spawn_worker", _capturing_spawn_worker)
+    monkeypatch.setattr(mod, "wait_worker_ready", _delayed_generation_b_ready)
+    monkeypatch.setattr(mod, "graceful_stop", _require_in_flight_slots_at_stop)
+    with pytest.raises(AssertionError, match=r"did not report 4 registered job\(s\)"):
+        await test_rolling_deploy_jobs_in_flight_across_the_boundary_all_terminate(
+            pg_dsn,
+            module_pg_schema,
+            sys_client,
+            sys_ledger,
+        )
+    assert generation_b_stalled, "generation A failed before the slow-B boundary was reached"

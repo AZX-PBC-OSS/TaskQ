@@ -17,20 +17,24 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
+import signal
 import socket
 import subprocess
 import sys
 import threading
 import time
-from collections.abc import Awaitable, Callable, Sequence
-from typing import IO, TYPE_CHECKING, NamedTuple
+from collections.abc import Awaitable, Callable, Generator, Sequence
+from types import ModuleType
+from typing import IO, TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import urlparse, urlunparse
 
 from taskq.testing.health import unique_health_sock_path
 
 if TYPE_CHECKING:
     import asyncpg
+    from pytest import MonkeyPatch
 
 _WORKER_ENTRY = "tests.system_e2e._worker_entry"
 
@@ -135,13 +139,10 @@ def scoped_dsn(pg_dsn: str, schema: str) -> str:
 class WorkerProc(NamedTuple):
     """A spawned worker subprocess plus the readiness socket it was given.
 
-    ``log_path``: when the spawn was given a ``log_sink``, the file both
-    streams write to - the diagnostic surface a partitioned worker's own
-    failure record needs, and the reason partition scenarios use the sink
-    at all: a worker whose PG path is cut logs every failed tick, and a
-    64KB PIPE nobody drains fills in seconds, blocking the worker's
-    logging write - a WEDGE the HARNESS ITSELF would manufacture, exactly
-    the "hang" the partition contracts say must not happen.
+    ``log_path``: the worker's durable stderr log file (either the caller's
+    ``log_sink`` or the socket-adjacent tee log created by ``spawn_worker``).
+    Keeping the real log path on the handle ensures crash diagnostics still
+    read the worker's log even when a proxy swaps ``sock_path``.
 
     ``log_drain``: the tee reader thread that owns the log's finality.
     The harness joins it at the process's death, so a log read after
@@ -230,6 +231,7 @@ def spawn_worker(
         stdout=stdout,
     )
     log_drain: threading.Thread | None = None
+    log_path: str | None = log_sink
     if log_file is not None:
         # The child owns the dup'ed descriptors now.
         log_file.close()
@@ -239,8 +241,9 @@ def spawn_worker(
         # DEVNULL - there is no second pipe). The reader thread rides
         # the WorkerProc: the harness joins it at the process's
         # death, so the log file is final at assertion time.
-        log_drain = _tee_stderr(proc, f"{sock_path}.worker.log")
-    return WorkerProc(proc=proc, sock_path=sock_path, log_path=log_sink, log_drain=log_drain)
+        log_path = f"{sock_path}.worker.log"
+        log_drain = _tee_stderr(proc, log_path)
+    return WorkerProc(proc=proc, sock_path=sock_path, log_path=log_path, log_drain=log_drain)
 
 
 def _tee_stderr(proc: subprocess.Popen[bytes], log_path: str) -> threading.Thread:
@@ -467,7 +470,7 @@ def _worker_exit_detail(worker: WorkerProc) -> str:
     if worker.log_drain is not None:
         # The tee owns the pipe; its EOF is the log file's finality.
         _join_log_drain(worker, fail_loud=False)
-        log_path = worker.sock_path + ".worker.log"
+        log_path = worker.log_path or (worker.sock_path + ".worker.log")
     elif worker.log_path is not None:
         # Both streams ride the caller's sink file; the record is there.
         log_path = worker.log_path
@@ -554,6 +557,370 @@ def wait_for_socket(socket_path: str, worker: WorkerProc) -> None:
 def wait_worker_ready(worker: WorkerProc) -> None:
     """Readiness gate: the worker's own health socket answers."""
     wait_for_socket(worker.sock_path, worker)
+
+
+#: Default client-side bound on one ``/ready`` round trip over a health socket.
+#: Callers with a tighter remaining deadline pass that smaller bound so a
+#: silent socket cannot overrun the caller's cap.
+_READY_READ_TIMEOUT_S = 10.0
+
+#: Poll slice used when a synchronous health round trip checks a stop event
+#: (for example, proxy teardown interrupting an in-flight upstream read).
+_HEALTH_IO_SLICE_S = 0.1
+
+#: Upstream read bound and teardown join bound for ``hold_ready_registration``:
+#: the upstream bound is strictly shorter than the join bound, and the stop
+#: event interrupts an in-flight upstream read within one ``_HEALTH_IO_SLICE_S``.
+_PROXY_UPSTREAM_TIMEOUT_S = 2.0
+_PROXY_JOIN_TIMEOUT_S = 5.0
+
+
+def _health_round_trip(
+    socket_path: str,
+    request: bytes,
+    *,
+    timeout: float = _READY_READ_TIMEOUT_S,
+    stop_event: threading.Event | None = None,
+) -> bytes:
+    """One total-deadline-bounded request/response exchange over a health socket.
+
+    ``OSError`` (including ``TimeoutError``) propagates: each caller owns its
+    own failure shape. When *stop_event* is supplied, blocking socket calls
+    slice their timeout to ``_HEALTH_IO_SLICE_S`` so setting *stop_event*
+    aborts an in-flight read promptly.
+    """
+    deadline = time.monotonic() + timeout
+
+    def _next_slice() -> float:
+        if stop_event is not None and stop_event.is_set():
+            raise TimeoutError("health round trip stopped")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("health round trip timed out")
+        if stop_event is not None:
+            return min(remaining, _HEALTH_IO_SLICE_S)
+        return remaining
+
+    with socket.socket(socket.AF_UNIX) as sock:
+        sock.settimeout(_next_slice())
+        sock.connect(socket_path)
+        view = memoryview(request)
+        sent = 0
+        while sent < len(request):
+            sock.settimeout(_next_slice())
+            try:
+                written = sock.send(view[sent:])
+            except TimeoutError:
+                if (
+                    stop_event is not None
+                    and not stop_event.is_set()
+                    and time.monotonic() < deadline
+                ):
+                    continue
+                raise
+            if written == 0:
+                raise OSError("health socket closed while sending request")
+            sent += written
+        chunks: list[bytes] = []
+        while True:
+            sock.settimeout(_next_slice())
+            try:
+                chunk = sock.recv(65536)
+            except TimeoutError:
+                if (
+                    stop_event is not None
+                    and not stop_event.is_set()
+                    and time.monotonic() < deadline
+                ):
+                    continue
+                raise
+            if not chunk:
+                break
+            chunks.append(chunk)
+    return b"".join(chunks)
+
+
+def _parse_ready_response(resp: bytes) -> dict[str, Any] | None:
+    """Decode the JSON body of an HTTP ``/ready`` response, or return ``None``."""
+    _headers, sep, body = resp.partition(b"\r\n\r\n")
+    if not sep:
+        return None
+    try:
+        parsed = json.loads(body)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def read_ready_body(
+    socket_path: str, *, timeout: float = _READY_READ_TIMEOUT_S
+) -> dict[str, Any] | None:
+    """One synchronous ``GET /ready`` over the worker's health socket, or ``None``.
+
+    A socket that refuses, stalls past *timeout*, dies mid-read, or answers
+    something that is not the readiness body is a failed poll, not a scenario
+    failure: the caller's own deadline owns the failure shape.
+    """
+    try:
+        resp = _health_round_trip(socket_path, b"GET /ready HTTP/1.0\r\n\r\n", timeout=timeout)
+    except OSError:
+        return None
+    return _parse_ready_response(resp)
+
+
+async def _read_ready_body_async(socket_path: str) -> dict[str, Any] | None:
+    """One async ``GET /ready`` over the worker's health socket, or ``None``.
+
+    Callers bound this with ``asyncio.timeout(...)``. Uses
+    ``asyncio.open_unix_connection`` rather than a thread-pool socket read so
+    task cancellation and deadline expiry close the transport promptly without
+    leaving blocked executor threads behind.
+    """
+    writer: asyncio.StreamWriter | None = None
+    try:
+        reader, writer = await asyncio.open_unix_connection(socket_path)
+        writer.write(b"GET /ready HTTP/1.0\r\n\r\n")
+        await writer.drain()
+        chunks: list[bytes] = []
+        while True:
+            chunk = await reader.read(65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+    except OSError:
+        return None
+    finally:
+        if writer is not None:
+            writer.close()
+            with contextlib.suppress(OSError, TimeoutError):
+                await asyncio.wait_for(writer.wait_closed(), timeout=0.25)
+    return _parse_ready_response(b"".join(chunks))
+
+
+async def wait_registered(worker: WorkerProc, want: int, cap_secs: float = 30.0) -> None:
+    """Block until the worker's own ``/ready`` reports ``want`` registered jobs.
+
+    ``_wait_running`` proves only that the rows are ``running``, which the
+    claim stamp writes before the row reaches a consumer's take-to-register
+    handoff: a row still parked in ``local_queue`` is running too, and a
+    SIGTERM landing there hands it back as a queued claim refund instead of
+    interrupting a body. Readiness's ``active_jobs`` is
+    ``ActiveJobRegistry.count()``, so waiting on it puts the rows past the
+    queue and inside the cancel ladder's and the drain's reach.
+
+    Each poll is bounded by the remaining caller deadline (capped at
+    ``_READY_READ_TIMEOUT_S``) over an async Unix socket so a silent socket
+    cannot overrun ``cap_secs`` and cancelling the task closes the transport
+    promptly without leaving background socket reads running.
+    """
+    description = f"{want} registered active job(s)"
+    deadline = time.monotonic() + cap_secs
+    seen: object = None
+    while True:
+        # A worker that died registers nothing: surface its crash record
+        # now, never the cap's misleading still-in-the-queue assertion.
+        await _assert_workers_alive((worker,), description)
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        try:
+            async with asyncio.timeout(min(_READY_READ_TIMEOUT_S, remaining)):
+                body = await _read_ready_body_async(worker.sock_path)
+        except TimeoutError:
+            body = None
+        if body is not None:
+            seen = body.get("active_jobs")
+            if isinstance(seen, int) and seen >= want:
+                return
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        await asyncio.sleep(min(0.05, remaining))
+    await _assert_workers_alive((worker,), description)
+    raise AssertionError(
+        f"the worker did not report {want} registered job(s) within {cap_secs}s "
+        f"(last /ready active_jobs={seen!r}): the rows may still be in the local queue, "
+        "or the in-flight set may have drained before the trigger"
+    )
+
+
+class RegistrationHold(NamedTuple):
+    """What :func:`hold_ready_registration` observed once the scenario ran:
+    every SIGTERM that arrived while the hold was still up, and whether the
+    scenario's own ``/ready`` polling ever waited the hold out."""
+
+    early_signals: list[int]
+    registration_wait_observed: threading.Event
+
+
+@contextlib.contextmanager
+def hold_ready_registration(
+    monkeypatch: MonkeyPatch,
+    scenario_module: ModuleType,
+    *,
+    worker_tag: str,
+) -> Generator[RegistrationHold]:
+    """Interpose a ``/ready`` proxy on the *worker_tag* spawn that reports
+    ``active_jobs: 0`` for the first two polls, and record any SIGTERM that
+    reaches that generation while the hold is still up.
+
+    The double a scenario needs to prove it waits for registration before
+    signalling: a scenario that signals on the claim write alone (rows
+    running, registry still empty) sends its SIGTERM inside the held window
+    and lands in ``early_signals``; a scenario that polls ``/ready`` until
+    the registry fills waits the hold out (the third poll releases it) and
+    signals after. *scenario_module* is the module whose ``spawn_worker``
+    binding the scenario under test actually spawns its workers through.
+    """
+    registration_held = threading.Event()
+    registration_held.set()
+    registration_wait_observed = threading.Event()
+    stop_proxy = threading.Event()
+    early_signals: list[int] = []
+    held_polls = 0
+    target_proc: subprocess.Popen[bytes] | None = None
+    proxy_sock_path: str | None = None
+    real_sock_path: str | None = None
+    proxy_server: socket.socket | None = None
+    proxy_thread: threading.Thread | None = None
+
+    def _forward_ready(req: bytes, upstream_path: str) -> bytes:
+        nonlocal held_polls
+        resp = _health_round_trip(
+            upstream_path,
+            req,
+            timeout=_PROXY_UPSTREAM_TIMEOUT_S,
+            stop_event=stop_proxy,
+        )
+        if b"GET /ready" not in req or not registration_held.is_set():
+            return resp
+        _headers, sep, body = resp.partition(b"\r\n\r\n")
+        if not sep:
+            return resp
+        try:
+            payload = json.loads(body)
+        except ValueError:
+            return resp
+        if not isinstance(payload, dict):
+            return resp
+        held_polls += 1
+        if held_polls < 3:
+            payload["active_jobs"] = 0
+            rewritten = json.dumps(payload).encode()
+            return b"HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n" + rewritten
+        registration_wait_observed.set()
+        registration_held.clear()
+        return resp
+
+    def _serve_proxy(server: socket.socket, upstream_path: str) -> None:
+        while not stop_proxy.is_set():
+            try:
+                client, _ = server.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            with client:
+                client.settimeout(_HEALTH_IO_SLICE_S)
+                req = b""
+                req_deadline = time.monotonic() + 1.0
+                with contextlib.suppress(OSError):
+                    while (
+                        b"\r\n\r\n" not in req
+                        and not stop_proxy.is_set()
+                        and time.monotonic() < req_deadline
+                    ):
+                        try:
+                            chunk = client.recv(4096)
+                        except TimeoutError:
+                            continue
+                        if not chunk:
+                            break
+                        req += chunk
+                if not req or stop_proxy.is_set():
+                    continue
+                with contextlib.suppress(OSError):
+                    resp = _forward_ready(req, upstream_path)
+                    if not stop_proxy.is_set():
+                        client.settimeout(0.5)
+                        client.sendall(resp)
+
+    real_spawn_worker = scenario_module.spawn_worker
+
+    def _proxying_spawn_worker(*args: Any, **kwargs: Any) -> WorkerProc:
+        nonlocal target_proc, proxy_sock_path, real_sock_path, proxy_server, proxy_thread
+        worker = real_spawn_worker(*args, **kwargs)
+        if target_proc is None and kwargs.get("tag") == worker_tag:
+            try:
+                wait_worker_ready(worker)
+                target_proc = worker.proc
+                real_sock_path = worker.sock_path
+                proxy_sock_path = unique_health_sock_path(f"syse2e-{worker_tag}-proxy")
+                srv = socket.socket(socket.AF_UNIX)
+                proxy_server = srv
+                srv.bind(proxy_sock_path)
+                srv.listen(16)
+                srv.settimeout(_HEALTH_IO_SLICE_S)
+                proxy_thread = threading.Thread(
+                    target=_serve_proxy,
+                    args=(srv, real_sock_path),
+                    name=f"{worker_tag}-ready-proxy",
+                    daemon=True,
+                )
+                proxy_thread.start()
+                preserved_log_path = (
+                    worker.log_path
+                    if worker.log_path is not None
+                    else (
+                        f"{worker.sock_path}.worker.log" if worker.log_drain is not None else None
+                    )
+                )
+                return worker._replace(sock_path=proxy_sock_path, log_path=preserved_log_path)
+            except BaseException:
+                # The caller cannot reap a handle the wrapped spawn never returned.
+                reap(worker)
+                raise
+        return worker
+
+    real_send_signal = subprocess.Popen.send_signal
+
+    def _record_signal_while_unregistered(proc: subprocess.Popen[bytes], sig: int) -> None:
+        if proc is target_proc and sig == signal.SIGTERM and registration_held.is_set():
+            early_signals.append(sig)
+            registration_held.clear()
+        real_send_signal(proc, sig)
+
+    monkeypatch.setattr(scenario_module, "spawn_worker", _proxying_spawn_worker)
+    monkeypatch.setattr(subprocess.Popen, "send_signal", _record_signal_while_unregistered)
+    body_failed = False
+    try:
+        yield RegistrationHold(early_signals, registration_wait_observed)
+    except BaseException:
+        body_failed = True
+        raise
+    finally:
+        registration_held.clear()
+        stop_proxy.set()
+        if proxy_server is not None:
+            with contextlib.suppress(OSError):
+                proxy_server.close()
+        thread_still_alive = False
+        if proxy_thread is not None:
+            proxy_thread.join(timeout=_PROXY_JOIN_TIMEOUT_S)
+            thread_still_alive = proxy_thread.is_alive()
+        for path in (proxy_sock_path, real_sock_path):
+            if path is not None:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+        if thread_still_alive and proxy_thread is not None:
+            note = (
+                f"ready proxy thread {proxy_thread.name!r} did not exit within "
+                f"{_PROXY_JOIN_TIMEOUT_S}s during teardown"
+            )
+            if body_failed:
+                print(f"[harness] {note}")
+            else:
+                raise RuntimeError(note)
 
 
 def graceful_stop(worker: WorkerProc, timeout: float = 60.0) -> int:
