@@ -46,6 +46,7 @@ from taskq.workflows import (
 )
 from taskq.workflows.api import _runner as flow_runner_module
 from taskq.workflows.engine import render_workflow_sql
+from tests._heartbeat_budget import assert_state_heartbeat_budget
 from tests._wf_fixtures import OneShotCheckoutTimeoutPool, StatementRecordingPool
 
 # ── the app pairs: every test builds its own (the D1 registry is
@@ -892,7 +893,18 @@ class TestChildWakeBatch:
     async def wake_schema(self, pg_dsn: str) -> Any:
         from taskq.testing.fixtures import pg_backend_on_throwaway_schema
 
-        async with pg_backend_on_throwaway_schema(pg_dsn, prefix="childwake") as app:
+        async with pg_backend_on_throwaway_schema(
+            pg_dsn,
+            prefix="childwake",
+            # Production heartbeat budget: the sweep runs one-shot on
+            # deps.heartbeat_pool, whose command_timeout absorbs cold
+            # statement preparation. The 12s lease meets the cascade floor
+            # max(0.5, 2.0) + 4 * (0.5 + 2.0) = 12.0.
+            settings_overrides={
+                "TASKQ_HEARTBEAT_COMMAND_TIMEOUT": "2.0",
+                "TASKQ_LOCK_LEASE": "12.0",
+            },
+        ) as app:
             conn = await asyncpg.connect(pg_dsn)
             try:
                 yield conn, app
@@ -953,6 +965,7 @@ class TestChildWakeBatch:
         from taskq.workflows.api._hitl import sweep_child_joins
 
         conn, app = wake_schema
+        assert_state_heartbeat_budget(app.deps)
         schema = app.deps.settings.schema_name
         running_holds = []
         for _ in range(3):
@@ -988,6 +1001,7 @@ class TestChildWakeBatch:
         from taskq.workflows.api._hitl import cancel_run_signals, sweep_child_joins
 
         conn, app = wake_schema
+        assert_state_heartbeat_budget(app.deps)
         schema = app.deps.settings.schema_name
         child = await self._seed_child_flow(conn, schema, "succeeded")
         hold = await self._seed_join_hold(conn, schema, child)

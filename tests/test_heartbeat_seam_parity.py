@@ -40,6 +40,7 @@ from taskq.backend._protocol import EnqueueArgs
 from taskq.testing.clock import FakeClock
 from taskq.testing.fixtures import JobsApp, pg_backend_on_throwaway_schema
 from taskq.testing.in_memory import InMemoryBackend
+from tests._heartbeat_budget import assert_state_heartbeat_budget
 from tests.test_in_memory_dispatch_parity import _ensure_pg_actor, _setup_pg_queue
 
 pytestmark = pytest.mark.integration
@@ -47,17 +48,6 @@ pytestmark = pytest.mark.integration
 _LEASE = timedelta(seconds=30)
 _SCHEDULED_AT = datetime(2025, 1, 1, tzinfo=UTC)
 _IN_MEMORY_NOW = datetime(2026, 1, 1, tzinfo=UTC)
-_MIN_STATE_HEARTBEAT_COMMAND_TIMEOUT_S = 1.0
-
-
-def _assert_state_test_heartbeat_budget(app: JobsApp) -> None:
-    """Keep cold statement preparation off the 0.1s blitz command budget."""
-    timeout_s = app.deps.settings.heartbeat_command_timeout
-    assert timeout_s >= _MIN_STATE_HEARTBEAT_COMMAND_TIMEOUT_S, (
-        "heartbeat seam parity tests assert state, not timing, and must not "
-        f"inherit the blitz heartbeat_command_timeout ({timeout_s!r}s < "
-        f"{_MIN_STATE_HEARTBEAT_COMMAND_TIMEOUT_S}s)"
-    )
 
 
 def _args(*, job_id: object = None, actor: str) -> EnqueueArgs:
@@ -114,7 +104,7 @@ async def test_extend_reservation_leases_counts_slots_not_held_jobs(
     too. (Previously the mirror counted every held running job, reporting
     slot renewals production never made.)
     """
-    _assert_state_test_heartbeat_budget(state_parity_jobs_app)
+    assert_state_heartbeat_budget(state_parity_jobs_app.deps)
     schema = state_parity_jobs_app.deps.settings.schema_name
     pg_backend = state_parity_jobs_app.backend
     actor = "parity_extend_leases"
@@ -161,7 +151,7 @@ async def test_heartbeat_jobs_disowned_exclusion_matches_pg(
     """``heartbeat_jobs`` excludes the disowned ids on both backends; the
     count is job rows renewed. Duplicate ids in the Collection change
     nothing - the exclusion is a set predicate on both sides."""
-    _assert_state_test_heartbeat_budget(state_parity_jobs_app)
+    assert_state_heartbeat_budget(state_parity_jobs_app.deps)
     schema = state_parity_jobs_app.deps.settings.schema_name
     pg_backend = state_parity_jobs_app.backend
     actor = "parity_heartbeat_disowned"

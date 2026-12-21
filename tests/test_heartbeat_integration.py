@@ -50,6 +50,7 @@ from taskq.worker.heartbeat import (
 )
 from taskq.worker.run import producer_loop, register_worker
 from taskq.workflows._capability import WORKER_BOOT_WORKFLOW_SCHEMA
+from tests._heartbeat_budget import assert_state_heartbeat_budget
 
 pytestmark = pytest.mark.integration
 
@@ -1151,9 +1152,18 @@ async def test_skip_locked_renewal_steps_over_caller_held_row(
     from taskq.backend.postgres import PostgresBackend
     from taskq.worker.heartbeat import _lease_renewal_threshold
 
-    stack, deps, schema, obs_conn = await _setup_fast(module_pg_schema)
+    stack, deps, schema, obs_conn = await _setup_fast(
+        module_pg_schema,
+        # Production heartbeat budget: this test asserts state through
+        # heartbeat_jobs, whose cold statement preparation asyncpg charges
+        # against command_timeout. The 12s lease meets the cascade floor
+        # max(0.5, 2.0) + 4 * (0.5 + 2.0) = 12.0.
+        HEARTBEAT_COMMAND_TIMEOUT="2.0",
+        LOCK_LEASE="12.0",
+    )
     blocker = await asyncpg.connect(module_pg_schema.pg_dsn)
     try:
+        assert_state_heartbeat_budget(deps)
         lease = timedelta(seconds=3.0)
         threshold = _lease_renewal_threshold(lease, _HEARTBEAT_INTERVAL, 3, 0.1)
         _, gated_sql, _ = build_heartbeat_sql(schema, renewal_threshold=threshold)
@@ -1876,8 +1886,17 @@ async def test_renewal_spends_the_caller_page_mark_only_on_workflow_nodes(
     from taskq.backend.clock import SystemClock
     from taskq.backend.postgres import PostgresBackend
 
-    stack, deps, schema, obs_conn = await _setup_fast(module_pg_schema)
+    stack, deps, schema, obs_conn = await _setup_fast(
+        module_pg_schema,
+        # Production heartbeat budget for the direct heartbeat_jobs state
+        # assertion (cold statement preparation is charged against
+        # command_timeout); the 12s lease meets the cascade floor
+        # max(0.5, 2.0) + 4 * (0.5 + 2.0) = 12.0.
+        HEARTBEAT_COMMAND_TIMEOUT="2.0",
+        LOCK_LEASE="12.0",
+    )
     try:
+        assert_state_heartbeat_budget(deps)
         backend = PostgresBackend(
             deps,
             clock=SystemClock(),
