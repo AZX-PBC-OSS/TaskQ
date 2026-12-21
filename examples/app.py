@@ -113,7 +113,7 @@ ACTORS: dict[str, ActorRef[Any, Any]] = {
     "capped_job": capped_job,
     "deduplicated": deduplicated,
     "summer": summer,
-    # progress actors (M5)
+    # progress actors
     "file_processor": file_processor,
     # tagged actors
     "tagged_lower": tagged_lower,

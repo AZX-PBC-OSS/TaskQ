@@ -11,7 +11,8 @@ neither service.
 ### Actor patterns demo
 
 `actor_patterns_demo/` covers five actor-layer production patterns on real
-workers and public APIs: stored actor defaults and `taskq actor-config`, DLQ
+workers, using public TaskQ APIs for the demonstrated operations: stored actor
+defaults and `taskq actor-config`, DLQ
 capture/redrive/discard, persisted event cursors with retention gaps,
 `ctx.for_each` aborts and `@actor(isolate=True)` fault isolation, and live
 `SIGHUP` credential rotation across worker pools and background connections.
@@ -75,8 +76,9 @@ TASKQ_SCHEMA_NAME=fleet_demo \
 Pass `--acts` with a comma-separated list from 1 to 8, or `all` (the default).
 See [the fleet demo README](fleet_demo/README.md).
 
-CI coverage: the `--acts 1` integration case in `tests/test_example_demos.py`,
-marked `redis`, runs in the full test matrix and the Redis extra leg.
+CI coverage: the `--acts 1` and `--acts 8` integration cases in
+`tests/test_example_demos.py`, marked `redis`, run in the full test matrix and
+the Redis extra leg.
 
 ### Flows demo
 

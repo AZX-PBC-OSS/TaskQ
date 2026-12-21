@@ -20,6 +20,7 @@ from fastapi import Depends, FastAPI, Request, params
 
 from examples._demo_runtime import close_pool
 from examples.fastapi_app.access import (
+    DEMO_TENANT,
     authorize_list_runs,
     authorize_run,
     authorize_tenant_job,
@@ -81,11 +82,18 @@ class _LiveTaskQClient:
     The enqueue router captures its client in route closures, while routers
     are mounted once per app. This facade keeps a restarted lifespan's enqueue
     surface bound to the fresh ``TaskQ`` instead of the closed one from the
-    previous lifespan.
+    previous lifespan. Enqueue metadata also carries the demo's server-owned
+    tenant so these jobs pass the progress bridge's authorization check.
     """
 
     def __init__(self, app: FastAPI) -> None:
         self._app = app
+
+    async def enqueue(self, *args: Any, **kwargs: Any) -> Any:
+        metadata = dict(kwargs.get("metadata") or {})
+        metadata["tenant"] = DEMO_TENANT
+        kwargs["metadata"] = metadata
+        return await self._app.state.tq.enqueue(*args, **kwargs)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._app.state.tq, name)

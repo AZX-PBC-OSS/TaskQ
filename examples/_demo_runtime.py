@@ -168,12 +168,16 @@ async def run_command(
         stdout_bytes, stderr_bytes = await asyncio.wait_for(
             proc.communicate(), timeout=budget_seconds
         )
-    except BaseException:
+    except BaseException as exc:
         # Cancellation must not leave the CLI subprocess running.
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
         with contextlib.suppress(TimeoutError):
             await asyncio.wait_for(proc.wait(), timeout=5.0)
+        if isinstance(exc, TimeoutError):
+            raise TimeoutError(
+                f"command timed out after {budget_seconds:g}s: {' '.join(argv)}"
+            ) from exc
         raise
     return (
         int(proc.returncode or 0),
@@ -443,13 +447,23 @@ async def wait_until[T](
     """Poll *probe* until it returns a truthy value or the bound expires."""
     loops = asyncio.get_running_loop()
     deadline = loops.time() + budget_seconds
+
+    def _timeout() -> TimeoutError:
+        detail = f"; log tail:\n{worker.log_tail()}" if worker is not None else ""
+        return TimeoutError(f"timed out waiting for {description}{detail}")
+
     while True:
-        result = await probe()
+        remaining = deadline - loops.time()
+        if remaining <= 0:
+            raise _timeout()
+        try:
+            result = await asyncio.wait_for(probe(), timeout=remaining)
+        except TimeoutError as exc:
+            raise _timeout() from exc
         if result:
             return result
         if worker is not None and not worker.is_running():
             raise _worker_failure(worker, description)
         if loops.time() >= deadline:
-            detail = f"; log tail:\n{worker.log_tail()}" if worker is not None else ""
-            raise TimeoutError(f"timed out waiting for {description}{detail}")
+            raise _timeout()
         await asyncio.sleep(interval)

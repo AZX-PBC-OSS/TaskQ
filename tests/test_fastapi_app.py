@@ -1011,6 +1011,44 @@ async def test_the_admin_mounts_login_and_home_targets_resolve(example_app: Fast
 
 @pytest.mark.integration
 @pytest.mark.redis
+@pytest.mark.parametrize(
+    "supplied_metadata",
+    [None, {"tenant": "tenant-b", "request_id": "request-1"}],
+    ids=["metadata-omitted", "foreign-tenant-claim"],
+)
+async def test_v1_enqueue_assigns_the_server_owned_tenant_for_progress(
+    example_app: FastAPI,
+    enqueue_headers: dict[str, str],
+    admin_headers: dict[str, str],
+    supplied_metadata: dict[str, str] | None,
+) -> None:
+    """Versioned enqueues remain readable through the tenant-authorized progress API."""
+    body: dict[str, object] = {
+        "actor": "process_item",
+        "payload": {"name": "via-v1", "steps": 1},
+    }
+    if supplied_metadata is not None:
+        body["metadata"] = supplied_metadata
+
+    transport = httpx.ASGITransport(app=example_app)
+    async with httpx.AsyncClient(transport=transport, base_url="http://test") as http:
+        created = await http.post("/v1/jobs", json=body, headers=enqueue_headers)
+        assert created.status_code == 201, created.text
+        job_id = created.json()["job_id"]
+
+        row = await example_app.state.tq.get_row(UUID(job_id))
+        assert row is not None
+        assert row.metadata["tenant"] == DEMO_TENANT
+        if supplied_metadata is not None:
+            assert row.metadata["request_id"] == "request-1"
+
+        progress = await http.get(f"/progress/api/job/{job_id}/state", headers=admin_headers)
+        assert progress.status_code == 200, progress.text
+        assert progress.json()["status"] == "pending"
+
+
+@pytest.mark.integration
+@pytest.mark.redis
 async def test_progress_authorize_job_denies_a_job_from_another_tenant(
     example_app: FastAPI,
     admin_headers: dict[str, str],

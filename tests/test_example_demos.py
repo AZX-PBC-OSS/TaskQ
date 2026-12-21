@@ -32,7 +32,13 @@ from uuid import UUID
 import asyncpg
 import pytest
 import pytest_asyncio
-from examples._demo_runtime import DemoEnvironment, WorkerProcess, build_worker_env, run_command
+from examples._demo_runtime import (
+    DemoEnvironment,
+    WorkerProcess,
+    build_worker_env,
+    run_command,
+    wait_until,
+)
 from examples.actor_patterns_demo import credential_reload, watch_events
 from examples.actor_patterns_demo.runtime import running_worker as running_actor_worker
 from examples.tenant_fairness_demo.runtime import running_worker as running_tenant_worker
@@ -250,6 +256,21 @@ def test_reload_dsn_disables_tls_only_for_local_endpoints(
     assert query["application_name"] == "actor-patterns-test"
 
 
+def test_reload_dsn_preserves_multiple_query_hosts() -> None:
+    scoped = credential_reload._scoped_dsn(
+        "postgresql:///taskq?host=db-a.example.com&host=db-b.example.com",
+        application_name="actor-patterns-test",
+    )
+
+    query = parse_qsl(urlsplit(scoped).query, keep_blank_values=True)
+    assert [value for key, value in query if key == "host"] == [
+        "db-a.example.com",
+        "db-b.example.com",
+    ]
+    assert ("application_name", "actor-patterns-test") in query
+    assert not any(key == "sslmode" for key, _value in query)
+
+
 async def test_command_cancellation_kills_and_reaps_subprocess(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -293,6 +314,52 @@ async def test_command_cancellation_kills_and_reaps_subprocess(
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
             await proc.communicate()
+
+
+async def test_command_timeout_kills_process_and_names_the_budget(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    processes: list[asyncio.subprocess.Process] = []
+    real_create = asyncio.create_subprocess_exec
+
+    async def _capture_process(*args: Any, **kwargs: Any) -> asyncio.subprocess.Process:
+        proc = await real_create(*args, **kwargs)
+        processes.append(proc)
+        return proc
+
+    monkeypatch.setattr(asyncio, "create_subprocess_exec", _capture_process)
+    try:
+        with pytest.raises(TimeoutError, match=r"command timed out after 0\.01s"):
+            await run_command(
+                [sys.executable, "-c", "import threading; threading.Event().wait()"],
+                env=dict(os.environ),
+                budget_seconds=0.01,
+            )
+
+        assert len(processes) == 1
+        assert processes[0].returncode is not None
+    finally:
+        for proc in processes:
+            if proc.returncode is None:
+                with contextlib.suppress(ProcessLookupError):
+                    proc.kill()
+            await proc.communicate()
+
+
+async def test_wait_until_cancels_a_hung_probe_at_its_budget() -> None:
+    probe_cancelled = asyncio.Event()
+
+    async def hung_probe() -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            probe_cancelled.set()
+
+    with pytest.raises(TimeoutError, match="timed out waiting for a hung probe"):
+        async with asyncio.timeout(1.0):
+            await wait_until("a hung probe", hung_probe, budget_seconds=0.01)
+
+    assert probe_cancelled.is_set()
 
 
 async def test_demo_worker_completes_shutdown_when_caller_is_cancelled(

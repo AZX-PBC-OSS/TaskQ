@@ -294,12 +294,17 @@ def _scoped_dsn(dsn: str, *, application_name: str) -> str:
     their explicit sslmode or the provider factories add ``sslmode=require``.
     """
     parts = urlsplit(dsn)
-    query = dict(parse_qsl(parts.query, keep_blank_values=True))
-    raw_hosts = parts.hostname or query.get("host")
-    hosts = raw_hosts.split(",") if raw_hosts else [""]
-    if all(host in {"", "localhost", "127.0.0.1", "::1"} or host.startswith("/") for host in hosts):
-        query.setdefault("sslmode", "disable")
-    query["application_name"] = application_name
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    if parts.hostname:
+        hosts = parts.hostname.split(",")
+    else:
+        hosts = [host for key, value in query if key == "host" for host in value.split(",")] or [""]
+    if all(
+        host in {"", "localhost", "127.0.0.1", "::1"} or host.startswith("/") for host in hosts
+    ) and not any(key == "sslmode" for key, _value in query):
+        query.append(("sslmode", "disable"))
+    query = [(key, value) for key, value in query if key != "application_name"]
+    query.append(("application_name", application_name))
     return urlunsplit(parts._replace(query=urlencode(query, doseq=True)))
 
 
