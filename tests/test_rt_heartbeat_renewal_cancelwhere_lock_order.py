@@ -36,16 +36,22 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+from collections.abc import AsyncIterator
 from datetime import timedelta
 from typing import Any
 from uuid import UUID
 
 import asyncpg
 import pytest
+import pytest_asyncio
 
 from taskq._ids import new_uuid
 from taskq.backend._protocol import JobFilter
-from taskq.testing.fixtures import JobsApp, ModulePgSchema
+from taskq.testing.fixtures import JobsApp, ModulePgSchema, _open_pg_backend_on_schema
+from tests._heartbeat_budget import (
+    STATE_HEARTBEAT_SETTINGS_OVERRIDES,
+    assert_state_heartbeat_budget,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -61,6 +67,27 @@ _RACE_BOUND_SECS = 60.0
 #: are tolerated beats (recorded, retried), the third consecutive one
 #: means the drain is starving the renewal into an isolate.
 _ISOLATE_THRESHOLD_BEATS = 3
+
+
+@pytest_asyncio.fixture(scope="module")
+async def post_drain_jobs_app(module_pg_schema: ModulePgSchema) -> AsyncIterator[JobsApp]:
+    """The post-drain beat's app: the production heartbeat budget on the module schema.
+
+    The contention loop keeps ``module_jobs_app``'s blitz budget: a
+    command-budget expiry there is a recorded failed beat, which is the
+    contract being exercised. The post-drain beat is an unguarded state
+    assertion, so it runs on a pool whose command_timeout absorbs cold
+    statement preparation.
+    """
+    stack, deps, backend = await _open_pg_backend_on_schema(
+        module_pg_schema.pg_dsn,
+        module_pg_schema.schema_name,
+        settings_overrides=STATE_HEARTBEAT_SETTINGS_OVERRIDES,
+    )
+    try:
+        yield JobsApp(deps=deps, backend=backend)
+    finally:
+        await stack.aclose()
 
 
 async def _seed_inverted_running_backlog(
@@ -113,6 +140,7 @@ async def test_heartbeat_renewal_vs_bulk_cancel_running_arm_no_deadlock_no_lost_
     clean_pg_conn: asyncpg.Connection,
     module_jobs_app: JobsApp,
     module_pg_schema: ModulePgSchema,
+    post_drain_jobs_app: JobsApp,
     trial: int,
 ) -> None:
     """The inverted-order probe: both surfaces complete every round, the
@@ -197,7 +225,8 @@ async def test_heartbeat_renewal_vs_bulk_cancel_running_arm_no_deadlock_no_lost_
             )
         # The post-drain beat: with the drain's row locks released, every held
         # row is lockable again, so a skip deferred a lease instead of losing it.
-        settled = await backend.heartbeat_jobs(worker_id, timedelta(seconds=30))
+        assert_state_heartbeat_budget(post_drain_jobs_app.deps)
+        settled = await post_drain_jobs_app.backend.heartbeat_jobs(worker_id, timedelta(seconds=30))
         assert settled == _JOBS, (
             f"round {round_no}: only {settled}/{_JOBS} held rows were renewable "
             "once the drain released its row locks - a skipped lease was lost"

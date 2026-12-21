@@ -30,6 +30,10 @@ from taskq.testing._shared_containers import (
 )
 from taskq.testing.settings import make_integration_settings
 from taskq.worker.deps import open_worker_deps
+from tests._heartbeat_budget import (
+    STATE_HEARTBEAT_SETTINGS_OVERRIDES,
+    assert_state_heartbeat_budget,
+)
 
 pytestmark = pytest.mark.integration
 
@@ -128,9 +132,13 @@ async def test_dispatcher_heartbeat_use_direct_dsn(pg_dsn: str) -> None:
         async with open_worker_deps(settings):
             pass
 
-    # Separately verify that the direct-DSN pools work when all DSNs are the same
-    settings_all_direct = make_integration_settings(pg_dsn)
+    # Separately verify that the direct-DSN pools work when all DSNs are the same.
+    settings_all_direct = make_integration_settings(
+        pg_dsn,
+        **STATE_HEARTBEAT_SETTINGS_OVERRIDES,
+    )
     async with open_worker_deps(settings_all_direct) as deps:
+        assert_state_heartbeat_budget(deps)
         async with deps.dispatcher_pool.acquire() as conn:
             val = await conn.fetchval("SELECT 1")
             assert val == 1
