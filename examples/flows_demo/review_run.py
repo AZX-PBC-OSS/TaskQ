@@ -22,7 +22,12 @@ from pathlib import Path
 
 import asyncpg
 
-from examples._demo_runtime import DemoEnvironment, WorkerProcess, emit_evidence
+from examples._demo_runtime import (
+    DemoEnvironment,
+    WorkerProcess,
+    emit_evidence,
+    run_with_termination,
+)
 from examples.flows_demo.runtime import (
     create_static_run,
     open_pool,
@@ -172,16 +177,16 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-async def _run(namespace: argparse.Namespace) -> None:
+async def _run(namespace: argparse.Namespace) -> int:
     environment = resolve_environment(dsn=namespace.dsn, schema=namespace.schema)
     emit_evidence("review", await run_review_scenario(environment))
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     namespace = parser.parse_args(list(argv) if argv is not None else None)
-    asyncio.run(_run(namespace))
-    return 0
+    return asyncio.run(run_with_termination(lambda: _run(namespace)))
 
 
 if __name__ == "__main__":

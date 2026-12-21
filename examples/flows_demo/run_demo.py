@@ -31,7 +31,13 @@ from pathlib import Path
 
 import asyncpg
 
-from examples._demo_runtime import DemoEnvironment, WorkerProcess, emit_evidence
+from examples._demo_runtime import (
+    DemoEnvironment,
+    WorkerProcess,
+    emit_evidence,
+    run_with_termination,
+    wait_for_worker_exit,
+)
 from examples.flows_demo.runtime import (
     create_static_run,
     describe_failed_steps,
@@ -41,7 +47,6 @@ from examples.flows_demo.runtime import (
     running_flows_worker,
     wait_for_static_completion,
     wait_for_terminal_run,
-    wait_for_worker_exit,
 )
 from taskq import new_uuid
 from taskq.workflows import FlowRunner, RunReviewer
@@ -403,23 +408,24 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-async def _run(namespace: argparse.Namespace) -> None:
+async def _run(namespace: argparse.Namespace) -> int:
     environment = resolve_environment(dsn=namespace.dsn, schema=namespace.schema)
     if namespace.scenario == "all":
         static_evidence = await run_static_scenario(environment)
         emit_evidence("static", static_evidence)
         streaming_evidence = await run_streaming_scenario(environment)
         emit_evidence("streaming", streaming_evidence)
-        return
+        return 0
     if namespace.scenario == "static":
         emit_evidence("static", await run_static_scenario(environment))
-        return
+        return 0
     if namespace.drill == "crash":
         emit_evidence("streaming", await run_crash_drill(environment))
     elif namespace.drill == "branch-failure":
         emit_evidence("streaming", await run_branch_failure_drill(environment))
     else:
         emit_evidence("streaming", await run_streaming_scenario(environment))
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -427,8 +433,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     namespace = parser.parse_args(list(argv) if argv is not None else None)
     if namespace.drill != "none" and namespace.scenario != "streaming":
         parser.error("--drill requires --scenario streaming")
-    asyncio.run(_run(namespace))
-    return 0
+    return asyncio.run(run_with_termination(lambda: _run(namespace)))
 
 
 if __name__ == "__main__":

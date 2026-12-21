@@ -18,7 +18,7 @@ from pathlib import Path
 import asyncpg
 from pydantic import BaseModel
 
-from examples._demo_runtime import DemoEnvironment, WorkerProcess, say, wait_until
+from examples._demo_runtime import DemoEnvironment, WorkerProcess, open_pool, say, wait_until
 from examples.tenant_fairness_demo.app import (
     ITEMS_PER_TENANT,
     QUEUE,
@@ -143,7 +143,7 @@ async def run_workflow(environment: DemoEnvironment) -> WorkflowEvidence:
 
 async def _run_workflow(environment: DemoEnvironment, worker: WorkerProcess) -> WorkflowEvidence:
     schema = environment.schema
-    async with asyncpg.create_pool(environment.dsn) as pool, pool.acquire() as conn:
+    async with open_pool(environment.dsn, min_size=10, max_size=10) as pool, pool.acquire() as conn:
         flow_ids: dict[str, str] = {}
         runners: dict[str, FlowRunner] = {}
         for tenant in TENANTS:

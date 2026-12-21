@@ -24,10 +24,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
-import signal
 from collections.abc import Awaitable, Callable, Sequence
 
-from examples._demo_runtime import DemoEnvironment, apply_migrations, emit_evidence
+from examples._demo_runtime import (
+    DemoEnvironment,
+    apply_migrations,
+    emit_evidence,
+    run_with_termination,
+)
 from examples.tenant_fairness_demo.cost import run_cost
 from examples.tenant_fairness_demo.fairness import run_fairness
 from examples.tenant_fairness_demo.runtime import resolve_environment
@@ -85,37 +89,10 @@ async def _run(namespace: argparse.Namespace) -> int:
     return 0
 
 
-async def _run_with_termination(namespace: argparse.Namespace) -> int:
-    """Turn SIGTERM into task cancellation so scenario cleanup can finish."""
-    task = asyncio.current_task()
-    if task is None:
-        return await _run(namespace)
-    loop = asyncio.get_running_loop()
-    terminated = False
-
-    def _request_termination() -> None:
-        nonlocal terminated
-        terminated = True
-        task.cancel()
-
-    try:
-        loop.add_signal_handler(signal.SIGTERM, _request_termination)
-    except (NotImplementedError, RuntimeError):
-        return await _run(namespace)
-    try:
-        return await _run(namespace)
-    except asyncio.CancelledError:
-        if terminated:
-            return 128 + signal.SIGTERM
-        raise
-    finally:
-        loop.remove_signal_handler(signal.SIGTERM)
-
-
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     namespace = parser.parse_args(list(argv) if argv is not None else None)
-    return asyncio.run(_run_with_termination(namespace))
+    return asyncio.run(run_with_termination(lambda: _run(namespace)))
 
 
 if __name__ == "__main__":

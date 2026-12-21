@@ -26,6 +26,7 @@ from contextlib import asynccontextmanager
 import asyncpg
 from fastapi import FastAPI
 
+from examples._demo_runtime import close_pool
 from examples.flows_demo.app import flows_app
 from taskq import TaskQ
 from taskq.migrate import apply_pending_locked
@@ -82,7 +83,7 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
             finally:
                 teardown_admin_state(application)
     finally:
-        await pg_pool.close()
+        await close_pool(pg_pool)
 
 
 def create_app() -> FastAPI:

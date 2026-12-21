@@ -93,6 +93,30 @@ _MISSING_JOB_ID = "00000000-0000-0000-0000-000000000000"
 # ── Hermetic: the application's own routes over a fake clock ──────────────
 
 
+async def test_stream_pool_close_terminates_the_pool_when_caller_is_cancelled() -> None:
+    """Cancelling a stuck shutdown cannot leave the LISTEN pool open."""
+    close_started = asyncio.Event()
+
+    class _Pool:
+        terminated = False
+
+        async def close(self) -> None:
+            close_started.set()
+            await asyncio.Event().wait()
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    pool = _Pool()
+    task = asyncio.create_task(fastapi_app_main._close_stream_pool(pool))  # type: ignore[arg-type]  # Why: the test double implements the pool close boundary.
+    await close_started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert pool.terminated
+
+
 async def test_in_memory_client_serves_the_job_api_without_postgres() -> None:
     """Enqueue, read, clock advancement, and cancel work with no database.
 

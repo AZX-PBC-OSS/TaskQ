@@ -182,6 +182,60 @@ async def run_command(
     )
 
 
+async def close_pool(pool: asyncpg.Pool, *, timeout_seconds: float = 5.0) -> None:
+    """Close a pool with a bound, forcing termination on timeout or cancellation."""
+    try:
+        async with asyncio.timeout(timeout_seconds):
+            await pool.close()
+    except (TimeoutError, asyncio.CancelledError):
+        pool.terminate()
+        raise
+
+
+@contextlib.asynccontextmanager
+async def open_pool(
+    dsn: str, *, min_size: int, max_size: int
+) -> AsyncGenerator[asyncpg.Pool, None]:
+    """Open an observation pool and close it on every exit path."""
+    pool = await asyncpg.create_pool(dsn, min_size=min_size, max_size=max_size)
+    assert pool is not None  # asyncpg.create_pool returns Pool | None only on type overloading
+    try:
+        yield pool
+    finally:
+        await close_pool(pool)
+
+
+async def run_with_termination(run: Callable[[], Awaitable[int]]) -> int:
+    """Turn SIGTERM into cancellation so demo cleanup finishes before exit.
+
+    Repeated signals do not re-cancel a caller that is already tearing down.
+    """
+    task = asyncio.current_task()
+    if task is None:
+        return await run()
+    loop = asyncio.get_running_loop()
+    terminated = False
+
+    def _request_termination() -> None:
+        nonlocal terminated
+        if not terminated:
+            terminated = True
+            task.cancel()
+
+    try:
+        loop.add_signal_handler(signal.SIGTERM, _request_termination)
+    except (NotImplementedError, RuntimeError):
+        return await run()
+    try:
+        return await run()
+    except asyncio.CancelledError:
+        if terminated:
+            return 128 + signal.SIGTERM
+        raise
+    finally:
+        loop.remove_signal_handler(signal.SIGTERM)
+
+
 @dataclass(slots=True)
 class WorkerProcess:
     """One demo worker subprocess and the log file collecting its output."""
@@ -240,10 +294,22 @@ class WorkerProcess:
             os.killpg(self.proc.pid, signal.SIGKILL)
 
 
+async def wait_for_worker_exit(worker: WorkerProcess, *, timeout_seconds: float = 60.0) -> int:
+    """Wait for a signalled worker to exit and return its status."""
+    try:
+        returncode = await asyncio.wait_for(worker.proc.wait(), timeout=timeout_seconds)
+    except TimeoutError as exc:
+        raise RuntimeError(
+            f"worker pid {worker.pid} did not exit within {timeout_seconds:g}s; "
+            f"log tail:\n{worker.log_tail()}"
+        ) from exc
+    return int(returncode or 0)
+
+
 async def _start_worker(
     environment: DemoEnvironment,
     *,
-    worker_module: str,
+    worker_module: str | None,
     worker_label_prefix: str,
     scenario: str,
     queues: Sequence[str],
@@ -251,6 +317,7 @@ async def _start_worker(
     workflows_enabled: bool,
     max_concurrency: int,
     extra_env: Mapping[str, str] | None,
+    worker_argv: Sequence[str] | None,
 ) -> WorkerProcess:
     env = build_worker_env(
         environment,
@@ -262,13 +329,18 @@ async def _start_worker(
     worker_label = f"{worker_label_prefix}-{scenario}-{new_uuid()}"
     env["TASKQ_WORKER_LABEL"] = worker_label
     log_path.parent.mkdir(parents=True, exist_ok=True)
+    if worker_argv is not None:
+        if worker_module is not None or not worker_argv:
+            raise ValueError("worker_argv must be non-empty and exclusive with worker_module")
+        command = tuple(worker_argv)
+    elif worker_module is not None:
+        command = (sys.executable, "-m", worker_module, scenario)
+    else:
+        raise ValueError("either worker_module or worker_argv is required")
     log_handle = log_path.open("ab")
     try:
         proc = await asyncio.create_subprocess_exec(
-            sys.executable,
-            "-m",
-            worker_module,
-            scenario,
+            *command,
             cwd=str(REPO_ROOT),
             env=env,
             stdout=log_handle,
@@ -292,24 +364,37 @@ async def _remove_worker_registration(environment: DemoEnvironment, worker_label
         await conn.close()
 
 
+async def finish_cleanup[T](cleanup: Awaitable[T]) -> T:
+    """Finish mandatory teardown before propagating caller cancellation."""
+    cleanup_task = asyncio.ensure_future(cleanup)
+    try:
+        return await asyncio.shield(cleanup_task)
+    except asyncio.CancelledError:
+        await cleanup_task
+        raise
+
+
 @contextlib.asynccontextmanager
 async def running_worker(
     environment: DemoEnvironment,
     *,
-    worker_module: str,
     worker_label_prefix: str,
     scenario: str,
     queues: Sequence[str],
     log_path: Path,
+    worker_module: str | None = None,
+    worker_argv: Sequence[str] | None = None,
     workflows_enabled: bool = False,
     max_concurrency: int = 4,
     extra_env: Mapping[str, str] | None = None,
     allow_nonzero_exit: bool = False,
+    deregister: bool = True,
 ) -> AsyncGenerator[WorkerProcess, None]:
     """Run one real worker subprocess for the duration of the block.
 
-    ``allow_nonzero_exit`` lets a deliberate crash drill observe the worker's
-    nonzero exit status instead of treating shutdown as a test failure.
+    Supply either a module and scenario or an explicit argv for a production
+    CLI. ``allow_nonzero_exit`` permits a deliberate crash drill. Disable
+    ``deregister`` only for a child that is not a TaskQ worker.
     """
     worker = await _start_worker(
         environment,
@@ -321,22 +406,23 @@ async def running_worker(
         workflows_enabled=workflows_enabled,
         max_concurrency=max_concurrency,
         extra_env=extra_env,
+        worker_argv=worker_argv,
     )
     try:
         yield worker
     except BaseException:
-        await worker.stop()
+        await finish_cleanup(worker.stop())
         raise
     else:
-        returncode = await worker.stop()
+        returncode = await finish_cleanup(worker.stop())
         if returncode != 0 and not allow_nonzero_exit:
             raise RuntimeError(
                 f"worker pid {worker.pid} exited {returncode} during shutdown; log tail:\n"
                 f"{worker.log_tail()}"
             )
     finally:
-        if not worker.is_running():
-            await _remove_worker_registration(environment, worker.worker_label)
+        if deregister and not worker.is_running():
+            await finish_cleanup(_remove_worker_registration(environment, worker.worker_label))
 
 
 def _worker_failure(worker: WorkerProcess, description: str) -> RuntimeError:

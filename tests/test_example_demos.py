@@ -1,11 +1,13 @@
 """Behavioral integration proofs for the flagship example demos.
 
 The ``examples.actor_patterns_demo`` and ``examples.tenant_fairness_demo``
-scenarios run through their real CLIs against a shared, migrated PostgreSQL
-schema. Scenario tests read the machine-readable evidence line and
-independently check the durable rows. The shared ``demo_database`` fixture
-resets the migrated schema before every scenario test so later example demo
-cases can run on the same schema without leaking state.
+scenarios and selected ``examples.fleet_demo`` acts run through their real CLIs
+against a shared, migrated PostgreSQL schema. Scenario tests read the
+machine-readable evidence line and independently check the durable rows. The
+shared ``demo_database`` fixture resets the migrated schema before every
+scenario test so later example demo cases can run on the same schema without
+leaking state. The fleet demo case is marked ``redis`` because its actor
+module registers Redis-backed rate limiters at import time.
 """
 
 # ruff: noqa: S608  # Why: every query interpolates only the fixture-validated schema name; all values are bound parameters.
@@ -20,7 +22,7 @@ import os
 import signal
 import subprocess
 import sys
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -30,7 +32,7 @@ from uuid import UUID
 import asyncpg
 import pytest
 import pytest_asyncio
-from examples._demo_runtime import DemoEnvironment, build_worker_env, run_command
+from examples._demo_runtime import DemoEnvironment, WorkerProcess, build_worker_env, run_command
 from examples.actor_patterns_demo import credential_reload, watch_events
 from examples.actor_patterns_demo.runtime import running_worker as running_actor_worker
 from examples.tenant_fairness_demo.runtime import running_worker as running_tenant_worker
@@ -116,7 +118,11 @@ async def demo_database(module_pg_schema: ModulePgSchema) -> AsyncIterator[DemoD
         await conn.close()
 
 
-def _cli_env(database: DemoDatabase) -> dict[str, str]:
+def _cli_env(
+    database: DemoDatabase,
+    *,
+    extra_env: Mapping[str, str] | None = None,
+) -> dict[str, str]:
     env = {key: value for key, value in os.environ.items() if not key.startswith("TASKQ_")}
     env.update(
         {
@@ -125,6 +131,8 @@ def _cli_env(database: DemoDatabase) -> dict[str, str]:
             "TASKQ_ENVIRONMENT": "dev",
         }
     )
+    if extra_env is not None:
+        env.update(extra_env)
     return env
 
 
@@ -138,11 +146,16 @@ def _example_cli_argv(scenario: str) -> list[str]:
     ]
 
 
-def _invoke_demo_cli(database: DemoDatabase, argv: list[str]) -> list[dict[str, Any]]:
+def _invoke_demo_cli(
+    database: DemoDatabase,
+    argv: list[str],
+    *,
+    extra_env: Mapping[str, str] | None = None,
+) -> list[dict[str, Any]]:
     proc = subprocess.run(  # noqa: S603  # Why: fixed argv invoking this interpreter and the repository's own demo module; no external input reaches the command line.
         argv,
         cwd=str(REPO_ROOT),
-        env=_cli_env(database),
+        env=_cli_env(database, extra_env=extra_env),
         capture_output=True,
         text=True,
         timeout=240,
@@ -280,6 +293,83 @@ async def test_command_cancellation_kills_and_reaps_subprocess(
                 with contextlib.suppress(ProcessLookupError):
                     proc.kill()
             await proc.communicate()
+
+
+async def test_demo_worker_completes_shutdown_when_caller_is_cancelled(
+    demo_database: DemoDatabase,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancellation during shutdown cannot abandon a live demo worker."""
+    stop_started = asyncio.Event()
+    finish_stop = asyncio.Event()
+    stop_finished = asyncio.Event()
+    real_stop = WorkerProcess.stop
+
+    async def stop_after_release(worker: WorkerProcess) -> int:
+        stop_started.set()
+        await finish_stop.wait()
+        returncode = await real_stop(worker)
+        stop_finished.set()
+        return returncode
+
+    monkeypatch.setattr(WorkerProcess, "stop", stop_after_release)
+    environment = DemoEnvironment(dsn=demo_database.dsn, schema=demo_database.schema)
+    workers: list[WorkerProcess] = []
+
+    async def run_worker() -> None:
+        async with running_actor_worker(
+            environment,
+            scenario="dlq",
+            queues=["actor_dlq_demo"],
+            log_path=tmp_path / "shutdown-cancellation.log",
+        ) as worker:
+            workers.append(worker)
+
+            async def registered() -> bool:
+                count = await demo_database.connection.fetchval(
+                    f'SELECT count(*)::int FROM "{demo_database.schema}".workers '
+                    "WHERE worker_label = $1",
+                    worker.worker_label,
+                )
+                return count == 1
+
+            await wait_for_condition(
+                registered,
+                description="demo worker to register before shutdown",
+                timeout=10.0,
+            )
+
+    task = asyncio.create_task(run_worker())
+    try:
+        await wait_for_condition(
+            stop_started.is_set,
+            description="demo worker shutdown to start",
+            timeout=10.0,
+        )
+        task.cancel()
+        finish_stop.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+        assert stop_finished.is_set()
+        assert workers[0].proc.returncode is not None
+        remaining = await demo_database.connection.fetchval(
+            f'SELECT count(*)::int FROM "{demo_database.schema}".workers WHERE worker_label = $1',
+            workers[0].worker_label,
+        )
+        assert remaining == 0
+    finally:
+        finish_stop.set()
+        if workers:
+            proc = workers[0].proc
+            if proc.returncode is None:
+                proc.kill()
+            await proc.wait()
+        if not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
 
 
 async def test_events_worker_disables_background_retention(
@@ -1085,6 +1175,122 @@ def _process_exists(pid: int) -> bool:
     except ProcessLookupError:
         return False
     return True
+
+
+async def test_fleet_demo_compose_cleanup_runs_when_an_act_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A failed act still tears down the Compose stack owned by the run."""
+    from examples.fleet_demo import run_demo
+    from examples.fleet_demo.runtime import FleetEnvironment
+
+    environment = FleetEnvironment(
+        pg_dsn="postgresql://example.invalid/taskq",
+        redis_url="redis://example.invalid/0",
+        schema="taskq",
+        uses_compose=True,
+    )
+    compose_calls: list[list[str]] = []
+
+    async def fail_infrastructure(environment: FleetEnvironment) -> None:
+        raise RuntimeError("migration failed")
+
+    async def record_compose(args: list[str], *, budget_seconds: float = 300.0) -> str:
+        compose_calls.append(args)
+        return ""
+
+    monkeypatch.setattr(run_demo, "act0_infrastructure", fail_infrastructure)
+    monkeypatch.setattr(run_demo, "run_compose", record_compose)
+
+    with pytest.raises(RuntimeError, match="migration failed"):
+        await run_demo._run_acts(environment, (1,), tmp_path)
+
+    assert compose_calls == [["down", "-v"]]
+
+
+@pytest.mark.redis
+async def test_fleet_demo_act_one_enqueues_and_completes_ship_orders(
+    demo_database: DemoDatabase,
+    clean_redis_url: str,
+) -> None:
+    from examples.fleet_demo import run_demo
+
+    parsed = run_demo.build_parser().parse_args(["--acts", "1"])
+    assert parsed.acts == (1,)
+
+    await asyncio.to_thread(
+        _invoke_demo_cli,
+        demo_database,
+        [sys.executable, "-m", "examples.fleet_demo.run_demo", "--acts", "1"],
+        extra_env={"TASKQ_REDIS_URL": clean_redis_url},
+    )
+
+    conn = demo_database.connection
+    schema = demo_database.schema
+    rows = await conn.fetch(
+        f'SELECT actor, status::text AS status, result FROM "{schema}".jobs WHERE actor = $1',
+        "ship_order",
+    )
+    assert len(rows) == 3
+    assert all(row["status"] == "succeeded" for row in rows)
+    results = [_json_object(row["result"]) for row in rows]
+    assert {str(result["order_id"]) for result in results} == {
+        "ORD-1000",
+        "ORD-1001",
+        "ORD-1002",
+    }
+    assert {result["lanes"] for result in results} == {3}
+    unrelated_actors = await conn.fetch(
+        f'SELECT DISTINCT actor FROM "{schema}".jobs WHERE actor = ANY($1::text[])',
+        ["token_metered", "window_metered", "long_haul"],
+    )
+    assert unrelated_actors == []
+    await _assert_no_registered_workers(demo_database)
+
+
+@pytest.mark.redis
+async def test_fleet_demo_workflow_act_resolves_every_review_hold(
+    demo_database: DemoDatabase,
+    clean_redis_url: str,
+) -> None:
+    """Act 8 runs on its own worker and resolves both readable documents."""
+    await asyncio.to_thread(
+        _invoke_demo_cli,
+        demo_database,
+        [sys.executable, "-m", "examples.fleet_demo.run_demo", "--acts", "8"],
+        extra_env={"TASKQ_REDIS_URL": clean_redis_url},
+    )
+
+    conn = demo_database.connection
+    schema = demo_database.schema
+    root = await conn.fetchrow(
+        f'SELECT id, status::text AS status FROM "{schema}".jobs '
+        "WHERE metadata->>'workflow' = $1 AND step_key = '__flow__'",
+        "fleet_doc_ingest",
+    )
+    assert root is not None
+    assert root["status"] == "succeeded"
+
+    signal_rows = await conn.fetch(
+        f'SELECT status::text AS status FROM "{schema}".wf_signals '
+        "WHERE workflow_id = $1 AND signal_name = $2",
+        root["id"],
+        "ReviewDecision",
+    )
+    assert len(signal_rows) == 2
+    assert {row["status"] for row in signal_rows} == {"delivered"}
+
+    step_rows = await conn.fetch(
+        f'SELECT step_key, status::text AS status FROM "{schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = ANY($2::text[])",
+        root["id"],
+        ["screen", "enrich"],
+    )
+    assert len([row for row in step_rows if row["step_key"] == "screen"]) == 3
+    assert len([row for row in step_rows if row["step_key"] == "enrich"]) == 2
+    assert all(row["status"] == "succeeded" for row in step_rows)
+    await _assert_no_registered_workers(demo_database)
 
 
 async def test_tenant_fairness_scenario_cleans_up_its_worker_on_sigterm(

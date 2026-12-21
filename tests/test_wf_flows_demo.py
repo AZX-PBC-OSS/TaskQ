@@ -8,7 +8,11 @@ public review APIs independently of the example's own evidence line.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
+import os
+import signal
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -17,13 +21,14 @@ from typing import Any
 import asyncpg
 import pytest
 import pytest_asyncio
-from examples._demo_runtime import DemoEnvironment, build_tool_env, run_command
+from examples._demo_runtime import DemoEnvironment, build_tool_env, run_command, wait_until
 
 from taskq import JobInspector
 from taskq.workflows import FlowRunner, RunReviewer, StepTarget
 
 pytestmark = [pytest.mark.examples, pytest.mark.integration]
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
 _STAGE_TABLE = "flows_demo_stream_stage"
 
 
@@ -490,6 +495,61 @@ async def test_review_fork_and_diff_static_workflow(
     assert fork_row is not None
     fork_meta = _decoded(fork_row["metadata"])
     assert fork_meta["wf_fork"]["forked_from_run_id"] == base_run_id
+
+
+async def test_run_demo_completes_worker_cleanup_on_repeated_sigterm(
+    demo_environment: DemoEnvironment,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+) -> None:
+    """Repeated termination signals cannot strand the demo's worker subprocess."""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "examples.flows_demo.run_demo",
+        "--scenario",
+        "static",
+        cwd=str(REPO_ROOT),
+        env=build_tool_env(demo_environment),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    worker_pid: int | None = None
+    try:
+
+        async def registered_worker_pid() -> int | None:
+            return await wf_pool.fetchval(f'SELECT pid FROM "{wf_schema}".workers LIMIT 1')  # noqa: S608  # Why: the schema is the fixture-validated identifier.
+
+        worker_pid = await wait_until(
+            "the flows demo worker to register",
+            registered_worker_pid,
+            budget_seconds=30.0,
+        )
+        proc.send_signal(signal.SIGTERM)
+        with contextlib.suppress(ProcessLookupError):
+            proc.send_signal(signal.SIGTERM)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=40.0)
+
+        remaining = await wf_pool.fetchval(f'SELECT count(*) FROM "{wf_schema}".workers')  # noqa: S608  # Why: the schema is the fixture-validated identifier.
+        assert proc.returncode == 143, f"stdout:\n{stdout.decode()}\nstderr:\n{stderr.decode()}"
+        assert remaining == 0
+        with pytest.raises(ProcessLookupError):
+            os.kill(worker_pid, 0)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
+        if worker_pid is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                if hasattr(os, "killpg"):
+                    os.killpg(worker_pid, signal.SIGKILL)
+                else:
+                    os.kill(worker_pid, signal.SIGKILL)
+            await wf_pool.execute(
+                f'DELETE FROM "{wf_schema}".workers WHERE pid = $1',  # noqa: S608  # Why: the schema is the fixture-validated identifier; the pid is bound.
+                worker_pid,
+            )
 
 
 async def test_run_demo_all_emits_both_scenarios(

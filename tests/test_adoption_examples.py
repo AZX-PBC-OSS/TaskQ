@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import secrets
 import sys
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,19 +25,19 @@ import pytest_asyncio
 from examples._demo_runtime import (
     DemoEnvironment,
     WorkerProcess,
-    build_worker_env,
+    close_pool,
     decode_json_object,
+    finish_cleanup,
     wait_until,
 )
+from examples._demo_runtime import running_worker as _running_worker
 
-from taskq import new_uuid
 from taskq.migrate import apply_pending_locked
 from taskq.testing.pg import drop_schema_bounded
 from taskq.workflows import FlowRunner, HitlClient
 
 pytestmark = [pytest.mark.examples, pytest.mark.integration]
 
-REPO_ROOT = Path(__file__).resolve().parents[1]
 PROCESS_ENVIRONMENT = DemoEnvironment(
     dsn="postgresql://example.invalid/taskq", schema="adoption_process"
 )
@@ -85,24 +85,10 @@ class AdoptionDatabase:
     pool: asyncpg.Pool
 
 
-async def _finish_cleanup[T](cleanup: Awaitable[T]) -> T:
-    """Finish mandatory teardown before propagating caller cancellation."""
-    cleanup_task = asyncio.ensure_future(cleanup)
-    try:
-        return await asyncio.shield(cleanup_task)
-    except asyncio.CancelledError:
-        await cleanup_task
-        raise
-
-
 async def _cleanup_adoption_database(dsn: str, schema: str, pool: asyncpg.Pool | None) -> None:
     try:
         if pool is not None:
-            try:
-                await asyncio.wait_for(pool.close(), timeout=POOL_CLOSE_TIMEOUT_SECONDS)
-            except (TimeoutError, asyncio.CancelledError):
-                pool.terminate()
-                raise
+            await close_pool(pool, timeout_seconds=POOL_CLOSE_TIMEOUT_SECONDS)
     finally:
         await drop_schema_bounded(dsn, schema)
 
@@ -126,7 +112,7 @@ async def adoption_database(pg_dsn: str) -> AsyncIterator[AdoptionDatabase]:
         assert pool is not None
         yield AdoptionDatabase(dsn=pg_dsn, schema=schema, pool=pool)
     finally:
-        await _finish_cleanup(_cleanup_adoption_database(pg_dsn, schema, pool))
+        await finish_cleanup(_cleanup_adoption_database(pg_dsn, schema, pool))
 
 
 @asynccontextmanager
@@ -138,44 +124,22 @@ async def running_worker(
     queues: Sequence[str],
     log_path: Path,
     extra_env: Mapping[str, str],
+    deregister: bool = True,
 ) -> AsyncGenerator[WorkerProcess, None]:
-    """Run one real worker subprocess and tear it down on every exit path."""
-    env = build_worker_env(
+    """Run an adoption worker through the shared subprocess lifecycle."""
+    async with _running_worker(
         environment,
+        worker_label_prefix="adoption",
+        scenario=name,
         queues=queues,
+        log_path=log_path,
+        worker_argv=argv,
         workflows_enabled=True,
         max_concurrency=8,
         extra_env=extra_env,
-    )
-    label = f"adoption-{name}-{new_uuid()}"
-    env["TASKQ_WORKER_LABEL"] = label
-    log_path.parent.mkdir(parents=True, exist_ok=True)
-    log_handle = log_path.open("ab")
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            *argv,
-            cwd=str(REPO_ROOT),
-            env=env,
-            stdout=log_handle,
-            stderr=log_handle,
-            start_new_session=True,
-        )
-    finally:
-        log_handle.close()
-
-    worker = WorkerProcess(proc=proc, log_path=log_path, worker_label=label)
-    try:
+        deregister=deregister,
+    ) as worker:
         yield worker
-    except BaseException:
-        await _finish_cleanup(worker.stop())
-        raise
-    else:
-        returncode = await _finish_cleanup(worker.stop())
-        if returncode != 0:
-            raise RuntimeError(
-                f"worker pid {worker.pid} exited {returncode} during shutdown; "
-                f"log tail:\n{worker.log_tail()}"
-            )
 
 
 async def test_running_worker_stops_process_when_body_fails(
@@ -196,6 +160,7 @@ async def test_running_worker_stops_process_when_body_fails(
                 queues=(),
                 log_path=tmp_path / "body-failure.log",
                 extra_env={},
+                deregister=False,
             ) as worker:
                 workers.append(worker)
                 raise RuntimeError("stop the worker body")
@@ -246,6 +211,7 @@ async def test_running_worker_completes_shutdown_when_caller_is_cancelled(
             queues=(),
             log_path=tmp_path / "shutdown-cancellation.log",
             extra_env={},
+            deregister=False,
         ) as worker:
             workers.append(worker)
             await wait_until(

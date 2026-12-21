@@ -7,9 +7,13 @@ import sys
 from collections.abc import AsyncGenerator, Sequence
 from pathlib import Path
 
-import asyncpg
-
-from examples._demo_runtime import DemoEnvironment, WorkerProcess, build_tool_env, run_command
+from examples._demo_runtime import (
+    DemoEnvironment,
+    WorkerProcess,
+    build_tool_env,
+    open_pool,
+    run_command,
+)
 from examples._demo_runtime import resolve_environment as _resolve_environment
 from examples._demo_runtime import running_worker as _running_worker
 from taskq.ratelimit import KeyedRateLimitRef, TokenBucket
@@ -33,7 +37,7 @@ async def reset_keyed_postgres_buckets(
     settings = WorkerSettings.load_from_dict(
         {"pg_dsn": environment.dsn, "schema_name": environment.schema}
     )
-    async with asyncpg.create_pool(environment.dsn) as pool:
+    async with open_pool(environment.dsn, min_size=10, max_size=10) as pool:
         for key in keys:
             bucket = TokenBucket(
                 name=f"{ref.base_name}:{key}",

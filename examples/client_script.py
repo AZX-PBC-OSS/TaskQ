@@ -25,6 +25,7 @@ import asyncio
 import sys
 from uuid import UUID
 
+from examples._demo_runtime import close_pool
 from examples.actors.basic import CounterPayload, counter
 from examples.actors.realworld import (
     DigestEmailPayload,
@@ -86,7 +87,7 @@ async def enqueue_backfill(tq: TaskQ, n: int) -> None:
 
         print(f"batch done: {status.succeeded} succeeded, {status.failed} failed")
     finally:
-        await pool.close()
+        await close_pool(pool)
 
 
 async def enqueue_realworld(tq: TaskQ) -> None:

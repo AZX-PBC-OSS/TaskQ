@@ -11,7 +11,6 @@ PostgreSQL lives in the lifespan.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncGenerator, Callable
 from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from typing import TYPE_CHECKING, Any, cast
@@ -19,6 +18,7 @@ from typing import TYPE_CHECKING, Any, cast
 import asyncpg
 from fastapi import Depends, FastAPI, Request, params
 
+from examples._demo_runtime import close_pool
 from examples.fastapi_app.access import (
     authorize_list_runs,
     authorize_run,
@@ -62,11 +62,7 @@ STREAM_POOL_CLOSE_TIMEOUT_SECS = 5.0
 
 async def _close_stream_pool(pool: asyncpg.Pool) -> None:
     """Close the host-owned LISTEN pool with a bound so shutdown cannot hang."""
-    try:
-        async with asyncio.timeout(STREAM_POOL_CLOSE_TIMEOUT_SECS):
-            await pool.close()
-    except TimeoutError:
-        pool.terminate()
+    await close_pool(pool, timeout_seconds=STREAM_POOL_CLOSE_TIMEOUT_SECS)
 
 
 def _resolve_pg_pool(request: Request) -> asyncpg.Pool:

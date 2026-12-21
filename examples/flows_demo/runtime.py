@@ -7,7 +7,6 @@ public review reads shared by ``run_demo.py`` and ``review_run.py``.
 
 from __future__ import annotations
 
-import asyncio
 from collections.abc import AsyncGenerator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -21,6 +20,7 @@ from examples._demo_runtime import (
     apply_migrations,
     wait_until,
 )
+from examples._demo_runtime import open_pool as _open_pool
 from examples._demo_runtime import resolve_environment as _resolve_environment
 from examples._demo_runtime import running_worker as _running_worker
 from taskq.settings import TaskQSettings
@@ -43,16 +43,8 @@ class DemoDeps:
 async def managed_demo_deps() -> AsyncGenerator[DemoDeps, None]:
     """Create the streaming workflow's pool from the process settings and close it."""
     settings = TaskQSettings.load()
-    pool = await asyncpg.create_pool(
-        str(settings.resolved_pg_dsn_direct),
-        min_size=1,
-        max_size=4,
-    )
-    assert pool is not None  # asyncpg.create_pool returns Pool | None only on type overloading
-    try:
+    async with _open_pool(str(settings.resolved_pg_dsn_direct), min_size=1, max_size=4) as pool:
         yield DemoDeps(pool=pool, schema=settings.schema_name)
-    finally:
-        await pool.close()
 
 
 def resolve_environment(*, dsn: str | None, schema: str | None) -> DemoEnvironment:
@@ -63,12 +55,8 @@ def resolve_environment(*, dsn: str | None, schema: str | None) -> DemoEnvironme
 @asynccontextmanager
 async def open_pool(environment: DemoEnvironment) -> AsyncGenerator[asyncpg.Pool, None]:
     """Open a small observation pool for the controller process."""
-    pool = await asyncpg.create_pool(environment.dsn, min_size=1, max_size=4)
-    assert pool is not None  # asyncpg.create_pool returns Pool | None only on type overloading
-    try:
+    async with _open_pool(environment.dsn, min_size=1, max_size=4) as pool:
         yield pool
-    finally:
-        await pool.close()
 
 
 async def prepare_environment(environment: DemoEnvironment, *, streaming: bool) -> None:
@@ -225,15 +213,3 @@ async def describe_failed_steps(
         f"{step.step_key}[{step.map_index}] {step.error_class}: {step.error_message}"
         for step in failed
     )
-
-
-async def wait_for_worker_exit(worker: WorkerProcess, *, timeout_seconds: float = 60.0) -> int:
-    """Wait for a crash-drill worker to exit on its own and return its status."""
-    try:
-        returncode = await asyncio.wait_for(worker.proc.wait(), timeout=timeout_seconds)
-    except TimeoutError as exc:
-        raise RuntimeError(
-            f"worker pid {worker.pid} did not exit within {timeout_seconds:g}s; "
-            f"log tail:\n{worker.log_tail()}"
-        ) from exc
-    return int(returncode or 0)
