@@ -1,1 +1,1 @@
-"""The multi-tenant workflow demo (see README.md / run_demo.py)."""
+"""Multi-tenant fairness, keyed cost, and workflow examples for TaskQ."""

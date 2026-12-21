@@ -41,6 +41,7 @@ from uuid import UUID
 import asyncpg
 from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
+from fastapi.routing import APIRoute
 from jinja2 import Environment, FileSystemLoader
 from pydantic import BaseModel, TypeAdapter, ValidationError
 
@@ -85,7 +86,6 @@ from taskq import (
 from taskq.migrate import apply_pending_locked
 from taskq.ratelimit import ConcurrencyReservation, RateLimitRegistry, SlidingWindow, TokenBucket
 from taskq.settings import TaskQSettings
-from taskq.web._routing import HeadForGetRoute
 from taskq.web.admin import create_router, setup_admin_state
 
 _SUMMER_RESULT_ADAPTER: TypeAdapter[SumResult] = TypeAdapter(SumResult)
@@ -113,7 +113,7 @@ ACTORS: dict[str, ActorRef[Any, Any]] = {
     "capped_job": capped_job,
     "deduplicated": deduplicated,
     "summer": summer,
-    # progress actors (M5)
+    # progress actors
     "file_processor": file_processor,
     # tagged actors
     "tagged_lower": tagged_lower,
@@ -226,6 +226,21 @@ async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
         application.include_router(admin_bundle.router, prefix="/taskq")
 
         yield
+
+
+class HeadForGetRoute(APIRoute):
+    """Demo-local APIRoute that answers HEAD on GET routes.
+
+    Defined locally so the app relies only on public FastAPI and TaskQ APIs.
+    """
+
+    def __init__(self, path: str, endpoint: Any, **kwargs: Any) -> None:
+        methods = kwargs.get("methods")
+        if methods is not None:
+            upper = {str(m).upper() for m in methods}
+            if "GET" in upper and "HEAD" not in upper:
+                kwargs = {**kwargs, "methods": [*(str(m) for m in methods), "HEAD"]}
+        super().__init__(path, endpoint, **kwargs)
 
 
 # The monitor's HEAD check against the trigger app's GET routes

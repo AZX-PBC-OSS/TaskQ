@@ -50,9 +50,9 @@ class DynamicsProfile:
         }
 
 
-#: The clean profile: the world behaving. The happy-path drill's exact
-#: receipt comes from this profile.
-CLEAN_PROFILE = DynamicsProfile(latency_min_s=0.005, latency_max_s=0.02)
+#: The clean profile: the world behaving with zero flake, timeout, and
+#: latency jitter. The happy-path drill's exact receipt comes from this profile.
+CLEAN_PROFILE = DynamicsProfile()
 
 #: The adverse profile: 15% transient flake + 5% hangs past the declared
 #: timeout + 50-300 ms of realistic jitter. The drills' world.

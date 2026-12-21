@@ -2251,14 +2251,12 @@ def test_aad_worker_mode_propagates_the_drain_verdict(
 
     from examples.fastapi_app import aad
 
-    class _StubSettings:
-        pg_dsn_direct = "postgresql://u:p@localhost/db"
-        pg_dsn_pooled = "postgresql://u:p@localhost/db"
-        dispatcher_pool_size = 1
-        heartbeat_pool_size = 1
-        worker_pool_size = 1
-        redis_url = None
-        schema_name = "public"
+    settings = WorkerSettings.load_from_dict(
+        {
+            "TASKQ_PG_DSN": "postgresql://u:p@localhost/db",
+            "TASKQ_SCHEMA_NAME": "public",
+        }
+    )
 
     class _StubCredential:
         pass
@@ -2270,7 +2268,7 @@ def test_aad_worker_mode_propagates_the_drain_verdict(
     monkeypatch.setitem(sys.modules, "azure", azure_pkg)
     monkeypatch.setitem(sys.modules, "azure.identity", azure_identity)
     monkeypatch.setitem(sys.modules, "azure.identity.aio", azure_aio)
-    monkeypatch.setattr(aad, "WorkerSettings", types.SimpleNamespace(load=lambda: _StubSettings()))
+    monkeypatch.setattr(aad, "WorkerSettings", types.SimpleNamespace(load=lambda: settings))
     monkeypatch.setattr(aad, "worker_main", lambda *a, **kw: 3)
     monkeypatch.setattr(sys, "argv", ["aad.py", "worker"])
 

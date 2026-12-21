@@ -2367,13 +2367,18 @@ async def test_a_deadline_fired_inside_a_running_statement_answers_the_timeout_s
         async with pool.acquire() as conn:
             session_bound = await conn.fetchval("SHOW statement_timeout")
 
-        monkeypatch.setattr(queues_module, "PAGE_READ_DEADLINE_S", 0.4)
         locker = await asyncpg.connect(module_pg_schema.pg_dsn)
         try:
             await locker.execute("BEGIN")
             await locker.execute(f'LOCK TABLE "{schema}".jobs IN ACCESS EXCLUSIVE MODE')
 
-            with structlog.testing.capture_logs() as captured:
+            # Scope the shortened deadline to the locked request so the
+            # post-timeout recovery request runs under the normal page budget.
+            with (
+                monkeypatch.context() as deadline_patch,
+                structlog.testing.capture_logs() as captured,
+            ):
+                deadline_patch.setattr(queues_module, "PAGE_READ_DEADLINE_S", 0.4)
                 async with admin_client(admin_app(pool, schema)) as client:
                     response = await client.get(
                         "/queues", headers={"accept": "text/html,application/xhtml+xml"}
@@ -2394,6 +2399,7 @@ async def test_a_deadline_fired_inside_a_running_statement_answers_the_timeout_s
         assert timeout_logs[0]["path"] == "/queues"
         assert timeout_logs[0]["operation"] == "queues-overview"
         assert timeout_logs[0]["timeout_kind"] == "deadline"
+        assert timeout_logs[0]["deadline_s"] == 0.4
         assert timeout_logs[0]["schema"] == schema
 
         async with pool.acquire() as conn:

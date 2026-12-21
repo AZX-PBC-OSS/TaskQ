@@ -1,340 +1,734 @@
-"""The flows demo's smoke test (ledger E1): the workflow feature's
-end-to-end story, run IN-PROCESS through the dev door (``FlowRunner``/
-``drive`` — the same driver the docs fence and ``examples.workflows``
-use; the rows are the same rows a worker process would drive).
+"""Behavioral integration proofs for the flows demo.
 
-One run of ``examples/flows_demo/app.py``'s graph proves:
-
-* the SOURCE step fans the map out and the DOOMED item fails while the
-  flow COMPLETES — the failing item fans in as the typed
-  ``FailureInfo`` envelope (``policy: "collect"``) on the map join
-  row's ``metadata.failures`` (the failing-item collect);
-* the HITL gate actually HOLDS (drive #1 answers ``held``), the typed
-  resolve delivers (``HitlClient.resolve`` — the admin Resolve form's
-  rows), and the review node resumes to terminal;
-* the DURABLE TIMER fires from the sweep's timer arm
-  (``fired_by=timer`` on the resumed body's record);
-* the CAPPED stage's terms ride the handle's declaration
-  (``@app.actor(max_concurrent=1, …)``) into the node decl and the
-  ``actor_config`` row, and the not-thread-safe resource's overlap
-  guard never fires (the cap's tripwire stays silent for the whole
-  run);
-* the run leaves rows in every table the retention arms will sweep.
-
-Marked ``examples`` (the example tests' own marker — see
-``tests/test_examples_smoke.py``) + ``integration`` (testcontainers PG;
-no Redis — the workflow holds ride pg_notify, the demo needs no
-broker).
+The static DAG, streaming chain, review/fork/diff flow, and web sidecar run
+against a shared migrated PostgreSQL schema through their real CLIs and real
+worker subprocesses. The workflow scenario tests inspect durable rows and
+public review APIs independently of the example's own evidence line.
 """
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
-from typing import Any, cast
+import signal
+import sys
+from collections.abc import AsyncIterator
+from pathlib import Path
+from typing import Any
 
 import asyncpg
 import pytest
-from examples.flows_demo import run_demo as run_demo_module
-from examples.flows_demo.app import (
-    DOOMED_ITEM,
-    PDF_RESERVATION_NAME,
-    SERIAL_GUARD,
-    configure,
-    flows_app,
-)
+import pytest_asyncio
+from examples._demo_runtime import DemoEnvironment, build_tool_env, run_command, wait_until
 
-from taskq.ratelimit.reservation import ConcurrencyReservation
+from taskq import JobInspector
+from taskq.workflows import FlowRunner, RunReviewer, StepTarget
 
 pytestmark = [pytest.mark.examples, pytest.mark.integration]
 
-#: The demo's queue universe (the zero-warning compile's declaration).
-_DEMO_QUEUES = "flows-src,flows-review,flows-timer,flows-pub"
-
-_NodeRows = dict[tuple[str, int | None], dict[str, Any]]
+REPO_ROOT = Path(__file__).resolve().parents[1]
+_STAGE_TABLE = "flows_demo_stream_stage"
 
 
-@pytest.fixture
-def demo_env(monkeypatch: pytest.MonkeyPatch, module_pg_schema: Any) -> None:
-    """The demo's launch env: the queues declared, the retention arms
-    armed (the demo's launch surface), the schema bound before anything
-    compiles."""
-    monkeypatch.setenv("TASKQ_QUEUES", _DEMO_QUEUES)
-    for name, value in run_demo_module.RETENTION_ENV.items():
-        monkeypatch.setenv(name, value)
-    configure(module_pg_schema.schema_name)
+async def _sweep_leftover_workers(conn: asyncpg.Connection, schema: str) -> None:
+    """Kill leftover worker process groups registered in *schema* after a test."""
+    from taskq.constants import require_schema
+
+    require_schema(schema)
+    async with asyncio.timeout(10.0):
+        worker_rows = await conn.fetch(
+            f'SELECT pid FROM "{schema}".workers'  # noqa: S608  # Why: require_schema validated the identifier.
+        )
+    for row in worker_rows:
+        pid = int(row["pid"])
+        if pid == os.getpid():
+            continue
+        with contextlib.suppress(ProcessLookupError, PermissionError):
+            if hasattr(os, "killpg"):
+                os.killpg(pid, signal.SIGKILL)
+            else:
+                os.kill(pid, signal.SIGKILL)
 
 
-def _decoded(meta: Any) -> dict[str, Any]:
-    """The jsonb read's decode (asyncpg hands uncoded connections a str)."""
-    return json.loads(meta) if isinstance(meta, str) else meta
+@pytest_asyncio.fixture
+async def demo_environment(
+    module_pg_schema: Any,
+    wf_conn: asyncpg.Connection,
+) -> AsyncIterator[DemoEnvironment]:
+    """The demo target bound to the test module's migrated schema."""
+    environment = DemoEnvironment(
+        dsn=module_pg_schema.pg_dsn,
+        schema=module_pg_schema.schema_name,
+    )
+    try:
+        yield environment
+    finally:
+        await _sweep_leftover_workers(wf_conn, environment.schema)
 
 
-async def _drive_one_run(
+@pytest_asyncio.fixture
+async def clean_application_table(
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+) -> AsyncIterator[None]:
+    """Reset taskq tables through ``wf_conn`` and drop the demo's app table."""
+    await wf_conn.execute(f'DROP TABLE IF EXISTS "{wf_schema}".{_STAGE_TABLE}')
+    yield
+    await wf_conn.execute(f'DROP TABLE IF EXISTS "{wf_schema}".{_STAGE_TABLE}')
+
+
+async def _invoke_cli(
+    environment: DemoEnvironment,
+    module: str,
+    *args: str,
+    budget_seconds: float = 120.0,
+) -> list[dict[str, Any]]:
+    returncode, stdout, stderr = await run_command(
+        [sys.executable, "-m", module, *args],
+        env=build_tool_env(environment),
+        budget_seconds=budget_seconds,
+    )
+    assert returncode == 0, (
+        f"{module} {' '.join(args)} exited {returncode}\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    )
+    records: list[dict[str, Any]] = []
+    for line in stdout.splitlines():
+        if not line.startswith("EVIDENCE "):
+            continue
+        payload = json.loads(line[len("EVIDENCE ") :])
+        assert isinstance(payload, dict), payload
+        records.append(payload)
+    assert records, f"{module} printed no EVIDENCE line\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    return records
+
+
+def _evidence(records: list[dict[str, Any]], scenario: str) -> dict[str, Any]:
+    matches = [record for record in records if record.get("scenario") == scenario]
+    assert len(matches) == 1, records
+    return matches[0]
+
+
+def _decoded(value: object) -> dict[str, Any]:
+    decoded = json.loads(value) if isinstance(value, str) else value
+    assert isinstance(decoded, dict), decoded
+    return decoded
+
+
+async def test_static_workflow_runs_on_real_worker(
+    demo_environment: DemoEnvironment,
+    wf_conn: asyncpg.Connection,
     wf_pool: asyncpg.Pool,
     wf_schema: str,
-) -> tuple[Any, Any, dict[str, Any], _NodeRows]:
-    """One full demo run through the dev door: create → the HOLD → the
-    typed resolve → the timer → the capped publish → the terminal
-    report. Returns (run_id, digest, the map join's metadata, the node
-    rows keyed (step_key, map_index))."""
-    from examples.flows_demo.app import Digest
-
-    from taskq.workflows import FlowRunner, HitlClient
-
-    runner = FlowRunner(flows_app.get("flows_demo"), wf_pool, wf_schema)
-    claim = await runner.create_flow()
-    run_id = claim.flow_id
-    assert claim.kind == "created"
-
-    # the drive stops at the review hold — the hitl gate minted its typed hold
-    # (the hold row is the truth).
-    state = await runner.drive(run_id, until="held", max_ticks=500)
-    assert state == "held", f"the drive ended {state!r} before the review hold"
-
-    client = HitlClient(wf_pool, wf_schema)
-    holds = await client.list(run_id)
-    assert len(holds) == 1, f"expected the review hold, got {holds}"
-    assert holds[0].signal_name == "Approval", holds[0].signal_name
-
-    # the typed payload delivers through the gate's declared model.
-    verdict = await client.resolve(
-        holds[0].hold_id,
-        {"verdict": "approve", "note": "ship it"},
-        principal="smoke:flows-demo",
+) -> None:
+    """One static run: collect, typed route, review loop, child flow, timer,
+    unique_for, run reservation, terminal hook, and durable decisions."""
+    from examples.flows_demo.app import (
+        DEMO_ITEMS,
+        DOOMED_ITEM,
+        RUN_LOCK,
+        SUMMARY_WORKFLOW_NAME,
+        WORKFLOW_NAME,
+        Digest,
+        flows_app,
     )
-    assert verdict.status == "delivered", verdict
 
-    # the timer fires from the sweep's arm, the capped publish lands, the run
-    # terminalizes.
-    state = await runner.drive(run_id, until="terminal", max_ticks=3000)
-    assert state == "terminal", f"the resume ended {state!r} — a bounded stop is a defect"
+    records = await _invoke_cli(
+        demo_environment, "examples.flows_demo.run_demo", "--scenario", "static"
+    )
+    evidence = _evidence(records, "static")
+    run_id = str(evidence["run_id"])
 
-    # the terminal report (the envelope is the truth).
-    digest = Digest.model_validate(await runner.result(run_id))
+    assert evidence["status"] == "succeeded"
+    assert evidence["identity_key"].startswith("flows-demo-")
+    assert evidence["dedup_reason"] == "unique_for"
+    assert evidence["dedup_flow_id"] == run_id
+    assert evidence["published"] == sorted(DEMO_ITEMS)
+    assert evidence["routed_channels"] == ["media", "text"]
+    assert evidence["review_note"] == "approve: ship it"
+    assert "fired_by=timer" in str(evidence["cooldown"])
+    assert "4 items across media, text" in str(evidence["child_summary"])
+    assert evidence["terminal_outcome"] == "succeeded"
+    assert len(evidence["child_flow_ids"]) == 1
 
-    join_row = await wf_pool.fetchrow(
-        f'SELECT status, metadata FROM "{wf_schema}".jobs '  # noqa: S608  # Why: the schema is the fixture's settings-validated identifier; every value is a bound parameter.
+    reviewer = RunReviewer(wf_pool, wf_schema, workflow_app=flows_app)
+    run = await reviewer.get_run(run_id)
+    assert run is not None
+    assert run.workflow == WORKFLOW_NAME
+    assert run.root_status == "succeeded"
+    assert run.derived_status == "complete"
+    assert len(run.child_flow_ids) == 1
+    assert any(hold.signal_name == "Approval" and hold.status == "delivered" for hold in run.holds)
+
+    child = await reviewer.get_run(run.child_flow_ids[0])
+    assert child is not None
+    assert child.workflow == SUMMARY_WORKFLOW_NAME
+    assert child.root_status == "succeeded"
+
+    steps = (await reviewer.list_steps(run_id, limit=200)).items
+    map_children = [step for step in steps if step.step_key == "source.item"]
+    assert len(map_children) == 5
+    failed_children = [step for step in map_children if step.status == "failed"]
+    assert len(failed_children) == 1
+    assert failed_children[0].attempt == 1
+    assert DOOMED_ITEM in (failed_children[0].error_message or "")
+    assert all(
+        step.status == "succeeded" for step in map_children if step is not failed_children[0]
+    )
+
+    join_row = await wf_conn.fetchrow(
+        f'SELECT metadata FROM "{wf_schema}".jobs '  # noqa: S608  # Why: schema is the fixture's validated identifier; values are bound.
         "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'source.join'",
         run_id,
     )
-    assert join_row is not None, "the map join row is missing"
-
-    nodes: _NodeRows = {
-        (row["step_key"], row["map_index"]): dict(row)
-        for row in await wf_pool.fetch(
-            f'SELECT step_key, status, attempt, map_index FROM "{wf_schema}".jobs '  # noqa: S608  # Why: the schema is the fixture's settings-validated identifier; every value is a bound parameter.
-            "WHERE (metadata->>'flow_id')::uuid = $1",
-            run_id,
-        )
-    }
-    return run_id, digest, _decoded(join_row["metadata"]), nodes
-
-
-async def test_demo_flow_end_to_end(
-    demo_env: None,
-    wf_pool: asyncpg.Pool,
-    wf_schema: str,
-    wf_conn: asyncpg.Connection,
-) -> None:
-    """one run: fan-out → the doomed item's collect → the HOLD → the
-    typed resolve → the timer → the capped publish → the terminal
-    report. The overlap guard never fires; the root COMPLETES."""
-    run_id, digest, join_meta, nodes = await _drive_one_run(wf_pool, wf_schema)
-
-    # a failing item does not fail the flow.
-    assert DOOMED_ITEM not in digest.published
-    assert digest.published == sorted(digest.published)
-    assert "approve" in digest.review_note and "ship it" in digest.review_note
-    assert "fired_by=timer" in digest.cooldown, digest.cooldown
-
-    root = await wf_conn.fetchval(
-        f'SELECT status FROM "{wf_schema}".jobs WHERE id = $1',  # noqa: S608  # Why: the schema is the fixture's settings-validated identifier; every value is a bound parameter.
-        run_id,
-    )
-    assert root == "succeeded", root
-
-    # the map join row's metadata.failures names the doomed item with the typed
-    # FailureInfo envelope — the policy marker reads 'collect' (the envelope
-    # never lies about which policy ran).
-    assert join_meta.get("failures") is not None, join_meta
+    assert join_row is not None
+    join_meta = _decoded(join_row["metadata"])
     failures = join_meta["failures"]
-    assert len(failures) == 1, f"expected the doomed item's one collected failure, got {failures}"
-    envelope = failures[0]
-    assert envelope["node_key"] == "source.item"
-    assert envelope["policy"] == "collect"
-    assert envelope["error"]["error_class"] == "RuntimeError"
-    assert DOOMED_ITEM in envelope["error"]["error_message"]
+    assert len(failures) == 1
+    assert failures[0]["node_key"] == "source.item"
+    assert failures[0]["policy"] == "collect"
 
-    # terminal-failed at its ladder bound (the map's max_attempts=1 — one
-    # attempt, no retry storm); the survivors all succeeded.
-    doomed = nodes.get(("source.item", envelope["map_index"]))
-    assert doomed is not None, sorted(nodes)
-    assert doomed["status"] == "failed", doomed
-    assert doomed["attempt"] == 1, doomed
-    survivors = [
-        row for (key, _idx), row in nodes.items() if key == "source.item" and row is not doomed
-    ]
-    assert len(survivors) == 4
-    assert all(row["status"] == "succeeded" for row in survivors), survivors
+    decisions = (await reviewer.list_decisions(run_id)).items
+    decision_names = {decision.name for decision in decisions}
+    assert {
+        "batch.received",
+        "route.text",
+        "route.media",
+        "summary.requested",
+        "report.built",
+        "run.terminal",
+    } <= decision_names
+    terminal = next(decision for decision in decisions if decision.name == "run.terminal")
+    assert terminal.outcome == "succeeded"
+    child_decisions = (await reviewer.list_decisions(run.child_flow_ids[0])).items
+    assert any(decision.name == "summary.produced" for decision in child_decisions)
 
-    # the not-thread-safe resource was never entered twice — the guard is
-    # silent for the whole run.
-    assert SERIAL_GUARD.tripped == [], SERIAL_GUARD.tripped
-    assert SERIAL_GUARD.entries >= 5  # four enrich items + the publish
+    runner = FlowRunner(flows_app.get(WORKFLOW_NAME), wf_pool, wf_schema)
+    digest = Digest.model_validate(await runner.result(run_id))
+    assert digest.published == sorted(DEMO_ITEMS)
+    assert digest.routed_channels == ["media", "text"]
 
-
-async def test_capacity_terms_declared(demo_env: None) -> None:
-    """The capacity surface's DECLARATION: the capped step's terms ride
-    the wiring into the node decl (the same terms
-    ``project_workflow_actor_configs`` projects into ``actor_config``).
-    The reservation arrives as the declared ``ConcurrencyReservation``;
-    the TTLs and bounds arrive as declared."""
-    compiled = flows_app.get("flows_demo")
-    node = compiled.nodes["report"]
-    assert node.max_concurrent == 1
-    assert node.result_ttl == 3600.0
-    assert [type(r).__name__ for r in node.reservations] == ["ConcurrencyReservation"]
-    reservation = cast("ConcurrencyReservation", node.reservations[0])
-    assert reservation.name == PDF_RESERVATION_NAME
-    assert reservation.slots == 1
-
-    # The queue placement: the capped stage is its own cohort (the
-    # one-queue-per-actor law's shape).
-    assert (node.actor, node.queue) == ("flows-pub", "flows-pub")
+    root_row = await wf_conn.fetchrow(
+        f'SELECT metadata, required_worker_schema FROM "{wf_schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is the fixture's validated identifier; values are bound.
+        run_id,
+    )
+    assert root_row is not None
+    root_meta = _decoded(root_row["metadata"])
+    assert root_meta["run_reservations"] == [RUN_LOCK.name]
+    assert int(root_row["required_worker_schema"]) >= 4
+    slots = await wf_conn.fetch(
+        f'SELECT job_id FROM "{wf_schema}".reservation_slots '  # noqa: S608  # Why: schema is the fixture's validated identifier; values are bound.
+        "WHERE bucket_name = $1 ORDER BY slot_index",
+        RUN_LOCK.name,
+    )
+    assert len(slots) == RUN_LOCK.slots
+    assert all(slot["job_id"] is None for slot in slots)
+    trace = await reviewer.get_trace(run_id, limit=200)
+    assert trace.items
 
 
-async def test_capacity_terms_land_in_actor_config(
-    demo_env: None,
+async def test_static_review_rejections_stop_at_iteration_bound(
+    demo_environment: DemoEnvironment,
     wf_pool: asyncpg.Pool,
     wf_schema: str,
+    tmp_path: Path,
 ) -> None:
-    """The capacity terms' ACTOR_CONFIG face: the boot projection
-    carries the capped cohort's terms into the row (the seed-only law —
-    the declaration seeds, the operator owns thereafter). The same
-    two-phase upsert the worker boot runs lands the rows; the projection
-    reads the app through the registry the autouse isolation clears —
-    the demo's app re-registered for THIS test's projection."""
-    from taskq.actor_config import UNSET
-    from taskq.worker.startup import sync_actor_config
-    from taskq.workflows._worker_execution import (
-        project_workflow_actor_configs,
-        register_app,
+    """Three rejected reviews exhaust the example's bounded loop and fail the run."""
+    from examples._demo_runtime import wait_until
+    from examples.flows_demo.runtime import (
+        TERMINAL_STATUSES,
+        create_static_run,
+        running_flows_worker,
     )
 
-    register_app(flows_app)  # the autouse isolation cleared the registry at setup
-    configs = list(project_workflow_actor_configs())
-    by_actor = {config.actor: config for config in configs}
+    from taskq.workflows import HitlClient, RunReview
 
-    pub = by_actor["flows-pub"]
-    assert pub.queue == "flows-pub"
-    assert pub.max_concurrent == 1
-    assert pub.max_pending is UNSET
-    assert pub.result_ttl == 3600.0
-    assert pub.metadata.get("workflow_actor") is True, pub.metadata
+    async with running_flows_worker(
+        demo_environment,
+        scenario="static",
+        max_concurrency=4,
+        log_path=tmp_path / "worker.log",
+    ) as worker:
+        claim = await create_static_run(wf_pool, wf_schema)
+        flow_id = str(claim.flow_id)
+        reviewer = RunReviewer(wf_pool, wf_schema)
+        hitl = HitlClient(wf_pool, wf_schema)
+        resolved: set[str] = set()
 
-    # The row lands through the worker boot's own upsert (a connection —
-    # the sync runs its own transactions).
-    async with wf_pool.acquire() as conn:
-        await sync_actor_config(conn, configs, schema=wf_schema)
+        async def reject_review_holds() -> RunReview | None:
+            run = await reviewer.get_run(flow_id)
+            if run is None:
+                return None
+            if run.root_status in TERMINAL_STATUSES:
+                return run
+            for hold in await hitl.list(run=flow_id):
+                if hold.signal_name != "Approval" or hold.hold_id in resolved:
+                    continue
+                assert len(resolved) < 3, "the review loop requested a fourth rejection"
+                delivery = await hitl.resolve(
+                    hold.hold_id,
+                    {"verdict": "reject", "note": "revise"},
+                    principal="flows-demo:test",
+                )
+                assert delivery.status == "delivered"
+                resolved.add(hold.hold_id)
+            return None
 
-    row = await wf_pool.fetchrow(
-        "SELECT queue, max_concurrent, max_pending, result_ttl, metadata "  # noqa: S608  # Why: the schema is the fixture's settings-validated identifier; every value is a bound parameter.
-        f'FROM "{wf_schema}".actor_config WHERE actor = $1',
-        "flows-pub",
+        run = await wait_until(
+            "the bounded review loop to exhaust",
+            reject_review_holds,
+            budget_seconds=120.0,
+            worker=worker,
+        )
+
+    assert run.root_status == "failed"
+    assert len(resolved) == 3
+    steps = (await reviewer.list_steps(flow_id, limit=200)).items
+    review = next(step for step in steps if step.step_key == "review")
+    assert review.status == "failed"
+    assert review.error_class == "IterationLimitExhausted"
+
+
+def test_streaming_spec_rejects_pages_wider_than_capacity() -> None:
+    """Reject an impossible page at the input boundary instead of failing its run."""
+    from examples.flows_demo.streaming import MAX_IN_FLIGHT, StreamingSpec
+    from pydantic import ValidationError
+
+    assert StreamingSpec(page_size=MAX_IN_FLIGHT).page_size == MAX_IN_FLIGHT
+    with pytest.raises(ValidationError, match="page_size"):
+        StreamingSpec(page_size=MAX_IN_FLIGHT + 1)
+
+
+async def test_flows_teardown_backstop_kills_leftover_worker_process_group() -> None:
+    """The teardown backstop terminates leftover worker process groups and skips this process."""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        "import threading; threading.Event().wait()",
+        start_new_session=(os.name == "posix"),
     )
-    assert row is not None, "the capped cohort's actor_config row is missing"
-    assert row["queue"] == "flows-pub"
-    assert row["max_concurrent"] == 1
-    assert row["max_pending"] is None  # the: the dead knob is off the surface — the row seeds unset
-    assert row["result_ttl"] == 3600.0
-    meta = _decoded(row["metadata"])
-    assert meta.get("workflow_actor") is True, meta
+
+    class _FakeWorkerRowsConn:
+        async def fetch(self, query: str) -> list[dict[str, int]]:
+            assert '"flows_demo_test".workers' in query
+            return [{"pid": proc.pid}, {"pid": os.getpid()}]
+
+    try:
+        await _sweep_leftover_workers(
+            _FakeWorkerRowsConn(),  # type: ignore[arg-type]  # Why: minimal fetch double for teardown sweep.
+            "flows_demo_test",
+        )
+        returncode = await asyncio.wait_for(proc.wait(), timeout=5.0)
+        assert returncode is not None
+    finally:
+        if proc.returncode is None:
+            with contextlib.suppress(ProcessLookupError):
+                proc.kill()
+            await proc.wait()
 
 
-async def test_retention_arms_targets_exist(
-    demo_env: None,
-    wf_pool: asyncpg.Pool,
-    wf_schema: str,
+async def test_streaming_chain_runs_on_real_worker(
+    demo_environment: DemoEnvironment,
+    clean_application_table: None,
     wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
 ) -> None:
-    """The retention arms' TARGETS exist and the demo run fills them:
-    the run leaves ``wf_edge`` / ``wf_step_ledger`` / ``wf_signals`` /
-    ``wf_node_progress`` rows — the five bounded-batch sweeps' scan
-    targets — and one pass of the arms at the demo's DECLARED periods
-    (7d) deletes NOTHING (the rows are fresh; the arms' age clocks have
-    not run past the launch surface's values)."""
-    run_id, _digest, _join_meta, _nodes = await _drive_one_run(wf_pool, wf_schema)
+    """One streaming run: caller-owned page transactions, backpressure park
+    and resume, cursor checkpoint, and barrier conservation."""
+    from examples.flows_demo.streaming import (
+        DEFAULT_PAGE_SIZE,
+        DEFAULT_PAGES,
+        MAX_IN_FLIGHT,
+        STAGE_TABLE,
+        STREAMING_WORKFLOW_NAME,
+        StreamingReport,
+        streaming_app,
+    )
 
-    edge = await wf_conn.fetchval(
-        f'SELECT count(*) FROM "{wf_schema}".wf_edge WHERE flow_id = $1',  # noqa: S608  # Why: the schema is the fixture's settings-validated identifier; every value is a bound parameter.
+    records = await _invoke_cli(
+        demo_environment, "examples.flows_demo.run_demo", "--scenario", "streaming"
+    )
+    evidence = _evidence(records, "streaming")
+    run_id = str(evidence["run_id"])
+    total_records = DEFAULT_PAGES * DEFAULT_PAGE_SIZE
+
+    assert evidence["status"] == "succeeded"
+    assert evidence["source_key"] == "stream_source"
+    assert evidence["emitted_records"] == total_records
+    assert evidence["succeeded_records"] == total_records
+    assert evidence["failed_records"] == 0
+    assert evidence["cancelled_records"] == 0
+    assert evidence["cursor"] == {"page": DEFAULT_PAGES - 1}
+    assert evidence["processed_records"] == total_records
+    assert evidence["stage_records"] == total_records
+
+    stage_rows = await wf_conn.fetch(
+        f'SELECT record_id, page, flagged, processed FROM "{wf_schema}".{STAGE_TABLE} '  # noqa: S608  # Why: schema is the fixture's validated identifier; values are bound.
+        "WHERE run_id = $1 ORDER BY record_id",
         run_id,
     )
-    ledger = await wf_conn.fetchval(
-        f'SELECT count(*) FROM "{wf_schema}".wf_step_ledger WHERE flow_id = $1',  # noqa: S608  # Why: as above — the bound parameter carries the run id.
+    assert len(stage_rows) == total_records
+    assert [int(row["record_id"]) for row in stage_rows] == list(range(total_records))
+    assert sorted({int(row["page"]) for row in stage_rows}) == list(range(DEFAULT_PAGES))
+    assert all(bool(row["processed"]) for row in stage_rows)
+    flagged = [int(row["record_id"]) for row in stage_rows if bool(row["flagged"])]
+    assert flagged == [index for index in range(total_records) if index % 4 == 2]
+
+    compiled = streaming_app.get(STREAMING_WORKFLOW_NAME)
+    assert compiled.max_in_flight == MAX_IN_FLIGHT
+    runner = FlowRunner(compiled, wf_pool, wf_schema)
+    report = StreamingReport.model_validate(await runner.result(run_id))
+    assert report.emitted_records == total_records
+    assert report.processed_records == total_records
+    assert report.cursor == {"page": DEFAULT_PAGES - 1}
+
+    reviewer = RunReviewer(wf_pool, wf_schema, workflow_app=streaming_app)
+    steps = (await reviewer.list_steps(run_id, limit=200)).items
+    screen_steps = [step for step in steps if step.step_key == "screen"]
+    index_steps = [step for step in steps if step.step_key == "index"]
+    quarantine_steps = [step for step in steps if step.step_key == "quarantine"]
+    assert len(screen_steps) == total_records
+    assert len(index_steps) == total_records - len(flagged)
+    assert len(quarantine_steps) == len(flagged)
+    assert all(step.status == "succeeded" for step in screen_steps)
+
+    # The page width equals max_in_flight, so page one cannot fit until every
+    # page zero branch has terminalized: the page one child row is created
+    # after page zero's last terminal timestamp.
+    first_page_rows = [step for step in steps if step.map_index in {0, 1, 2}]
+    page_one_screen = next(step for step in screen_steps if step.map_index == DEFAULT_PAGE_SIZE)
+    assert first_page_rows
+    assert all(step.finished_at is not None for step in first_page_rows)
+    assert max(step.finished_at for step in first_page_rows) <= page_one_screen.created_at
+    assert any(step.step_key == "commit" and step.status == "succeeded" for step in steps)
+
+
+async def test_streaming_backpressure_rolls_back_refused_page(
+    demo_environment: DemoEnvironment,
+    clean_application_table: None,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+    tmp_path: Path,
+) -> None:
+    """A refused page leaves no stage rows, then resumes from its last commit."""
+    from examples._demo_runtime import wait_until
+    from examples.flows_demo.runtime import (
+        prepare_environment,
+        running_flows_worker,
+        wait_for_terminal_run,
+    )
+    from examples.flows_demo.streaming import (
+        DEFAULT_PAGE_SIZE,
+        DEFAULT_PAGES,
+        STAGE_TABLE,
+        STREAMING_WORKFLOW_NAME,
+        StreamingReport,
+        StreamingSpec,
+        streaming_app,
+    )
+
+    await prepare_environment(demo_environment, streaming=True)
+    runner = FlowRunner(
+        streaming_app.get(STREAMING_WORKFLOW_NAME),
+        wf_pool,
+        wf_schema,
+    )
+    reviewer = RunReviewer(wf_pool, wf_schema)
+    async with running_flows_worker(
+        demo_environment,
+        scenario="streaming",
+        max_concurrency=1,
+        log_path=tmp_path / "worker.log",
+    ) as worker:
+        claim = await runner.create_flow(input=StreamingSpec())
+        flow_id = str(claim.flow_id)
+
+        async def refused_page_stage_rows() -> asyncpg.Record | None:
+            steps = (await reviewer.list_steps(flow_id, limit=200)).items
+            source = next((step for step in steps if step.step_key == "stream_source"), None)
+            if source is None or source.blocking_reason != "backpressure":
+                return None
+            # Recheck the park and read the stage rows in one statement. A
+            # promoted source clears the marker before its next page commits,
+            # so a row returned here is a consistent refused-page snapshot.
+            return await wf_pool.fetchrow(
+                f"SELECT metadata->'emit_cursor'->>'page' AS cursor_page, "  # noqa: S608  # Why: validated schema and constant table identifiers; values are bound.
+                f"ARRAY(SELECT DISTINCT page FROM "
+                f'"{wf_schema}".{STAGE_TABLE} WHERE run_id = $1 ORDER BY page) AS pages '
+                f'FROM "{wf_schema}".jobs '
+                "WHERE id = $2 AND metadata->>'blocking_reason' = 'backpressure'",
+                flow_id,
+                source.job_id,
+            )
+
+        refused = await wait_until(
+            "the streaming source to park a refused page",
+            refused_page_stage_rows,
+            budget_seconds=120.0,
+            worker=worker,
+        )
+        assert refused["cursor_page"] is not None
+        cursor_page = int(refused["cursor_page"])
+        assert cursor_page >= 0
+        assert list(refused["pages"]) == list(range(cursor_page + 1))
+
+        review = await wait_for_terminal_run(wf_pool, wf_schema, flow_id, worker)
+        assert review.root_status == "succeeded"
+        report = StreamingReport.model_validate(await runner.result(claim.flow_id))
+        assert report.emitted_records == DEFAULT_PAGE_SIZE * DEFAULT_PAGES
+        assert report.processed_records == report.emitted_records
+        assert report.stage_records == report.emitted_records
+
+
+async def test_review_fork_and_diff_static_workflow(
+    demo_environment: DemoEnvironment,
+    wf_conn: asyncpg.Connection,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+) -> None:
+    """The review CLI inspects, forks, and diffs the static graph through the
+    public reviewer and inspector surfaces."""
+    from examples.flows_demo.app import flows_app
+
+    records = await _invoke_cli(demo_environment, "examples.flows_demo.review_run")
+    evidence = _evidence(records, "review")
+    base_run_id = str(evidence["base_run_id"])
+    fork_run_id = str(evidence["fork_run_id"])
+
+    assert evidence["base_status"] == "succeeded"
+    assert evidence["fork_status"] == "succeeded"
+    assert fork_run_id != base_run_id
+    assert "batch.received" in evidence["base_decision_names"]
+    assert "batch.received" in evidence["inspector_decision_names"]
+    assert evidence["fork_published"] == ["item-alpha", "item-beta"]
+    assert "2 items across media, text" in str(evidence["fork_child_summary"])
+    assert "classify" in evidence["overridden_steps"]
+    assert evidence["pending_steps"]
+    assert evidence["fork_links"] == [fork_run_id]
+    assert evidence["diff_total_steps"] > 0
+    assert any(
+        step.startswith("classify:None:overridden:") for step in evidence["diff_changed_steps"]
+    ), evidence["diff_changed_steps"]
+    assert evidence["diff_step_ops"]
+
+    reviewer = RunReviewer(wf_pool, wf_schema, workflow_app=flows_app)
+    base_run = await reviewer.get_run(base_run_id)
+    fork_run = await reviewer.get_run(fork_run_id)
+    assert base_run is not None and base_run.root_status == "succeeded"
+    assert fork_run is not None and fork_run.root_status == "succeeded"
+    assert fork_run.forked_from_run_id is not None
+    assert str(fork_run.forked_from_run_id) == base_run_id
+
+    forks = await reviewer.list_forks(base_run_id, limit=50)
+    assert [str(link.run_id) for link in forks.items] == [fork_run_id]
+    assert "classify" in forks.items[0].overridden_steps
+
+    diff = await reviewer.diff_runs(base_run_id, fork_run_id)
+    classify_diff = next(
+        step for step in diff.steps if step.step_key == "classify" and step.map_index is None
+    )
+    assert classify_diff.structural_status == "overridden"
+    step_diff = await reviewer.diff_step(base_run_id, fork_run_id, "classify")
+    assert step_diff.ops
+    assert not step_diff.truncated
+
+    steps = (await reviewer.list_steps(base_run_id, limit=200)).items
+    source_step = next(step for step in steps if step.step_key == "source")
+    inspector = JobInspector(wf_pool, wf_schema)
+    inspector_decisions = (await inspector.list_decisions(source_step.job_id)).items
+    assert any(decision.name == "batch.received" for decision in inspector_decisions)
+    trace = await reviewer.get_trace(base_run_id, limit=200)
+    assert any(
+        event.decision is not None and event.decision.name == "batch.received"
+        for event in trace.items
+    )
+    assert (await reviewer.list_decisions(base_run_id, target=StepTarget.parse("source"))).items
+
+    fork_row = await wf_conn.fetchrow(
+        f'SELECT metadata FROM "{wf_schema}".jobs WHERE id = $1',  # noqa: S608  # Why: schema is the fixture's validated identifier; values are bound.
+        fork_run_id,
+    )
+    assert fork_row is not None
+    fork_meta = _decoded(fork_row["metadata"])
+    assert fork_meta["wf_fork"]["forked_from_run_id"] == base_run_id
+
+
+async def test_run_demo_completes_worker_cleanup_on_repeated_sigterm(
+    demo_environment: DemoEnvironment,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+) -> None:
+    """Repeated termination signals cannot strand the demo's worker subprocess."""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-m",
+        "examples.flows_demo.run_demo",
+        "--scenario",
+        "static",
+        cwd=str(REPO_ROOT),
+        env=build_tool_env(demo_environment),
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    worker_pid: int | None = None
+    try:
+
+        async def registered_worker_pid() -> int | None:
+            return await wf_pool.fetchval(f'SELECT pid FROM "{wf_schema}".workers LIMIT 1')  # noqa: S608  # Why: the schema is the fixture-validated identifier.
+
+        worker_pid = await wait_until(
+            "the flows demo worker to register",
+            registered_worker_pid,
+            budget_seconds=30.0,
+        )
+        proc.send_signal(signal.SIGTERM)
+        with contextlib.suppress(ProcessLookupError):
+            proc.send_signal(signal.SIGTERM)
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=40.0)
+
+        remaining = await wf_pool.fetchval(f'SELECT count(*) FROM "{wf_schema}".workers')  # noqa: S608  # Why: the schema is the fixture-validated identifier.
+        assert proc.returncode == 143, f"stdout:\n{stdout.decode()}\nstderr:\n{stderr.decode()}"
+        assert remaining == 0
+        with pytest.raises(ProcessLookupError):
+            os.kill(worker_pid, 0)
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.communicate()
+        if worker_pid is not None:
+            with contextlib.suppress(ProcessLookupError, PermissionError):
+                if hasattr(os, "killpg"):
+                    os.killpg(worker_pid, signal.SIGKILL)
+                else:
+                    os.kill(worker_pid, signal.SIGKILL)
+            await wf_pool.execute(
+                f'DELETE FROM "{wf_schema}".workers WHERE pid = $1',  # noqa: S608  # Why: the schema is the fixture-validated identifier; the pid is bound.
+                worker_pid,
+            )
+
+
+async def test_run_demo_all_emits_both_scenarios(
+    demo_environment: DemoEnvironment,
+    clean_application_table: None,
+) -> None:
+    """The default ``--scenario all`` command prints both workflow evidence lines."""
+    records = await _invoke_cli(
+        demo_environment,
+        "examples.flows_demo.run_demo",
+        budget_seconds=180.0,
+    )
+    from examples.flows_demo.app import DEMO_ITEMS
+    from examples.flows_demo.streaming import DEFAULT_PAGE_SIZE, DEFAULT_PAGES
+
+    assert [record["scenario"] for record in records] == ["static", "streaming"]
+    assert all(record["status"] == "succeeded" for record in records)
+    assert records[0]["published"] == sorted(DEMO_ITEMS)
+    assert records[1]["emitted_records"] == DEFAULT_PAGES * DEFAULT_PAGE_SIZE
+
+
+async def test_streaming_crash_drill_resumes_from_cursor(
+    demo_environment: DemoEnvironment,
+    clean_application_table: None,
+    wf_conn: asyncpg.Connection,
+    wf_schema: str,
+) -> None:
+    """The explicit crash drill kills the worker after page zero and resumes."""
+    from examples.flows_demo.streaming import (
+        CRASH_EXIT_CODE,
+        DEFAULT_PAGE_SIZE,
+        DEFAULT_PAGES,
+        STAGE_TABLE,
+    )
+
+    records = await _invoke_cli(
+        demo_environment,
+        "examples.flows_demo.run_demo",
+        "--scenario",
+        "streaming",
+        "--drill",
+        "crash",
+        budget_seconds=180.0,
+    )
+    evidence = _evidence(records, "streaming")
+    run_id = str(evidence["run_id"])
+    total_records = DEFAULT_PAGES * DEFAULT_PAGE_SIZE
+
+    assert evidence["status"] == "succeeded"
+    assert evidence["crash_exit_code"] == CRASH_EXIT_CODE
+    assert evidence["committed_pages_before_resume"] == [0]
+    assert evidence["emitted_records"] == total_records
+    assert evidence["succeeded_records"] == total_records
+    assert evidence["cursor"] == {"page": DEFAULT_PAGES - 1}
+    assert evidence["processed_records"] == total_records
+    assert evidence["stage_records"] == total_records
+
+    rows = await wf_conn.fetch(
+        f'SELECT record_id, page FROM "{wf_schema}".{STAGE_TABLE} '  # noqa: S608  # Why: schema is the fixture's validated identifier; values are bound.
+        "WHERE run_id = $1 ORDER BY record_id",
         run_id,
     )
-    signals = await wf_conn.fetchval(
-        f'SELECT count(*) FROM "{wf_schema}".wf_signals WHERE workflow_id = $1',  # noqa: S608  # Why: as above — the bound parameter carries the run id.
-        run_id,
-    )
-    progress = await wf_conn.fetchval(
-        f'SELECT count(*) FROM "{wf_schema}".wf_node_progress p '  # noqa: S608  # Why: the schema is the fixture's settings-validated identifier; every value is a bound parameter.
-        f'JOIN "{wf_schema}".jobs j ON p.node_id = j.id '
-        "WHERE j.metadata->>'flow_id' = $1",  # the ->> read is text — bind the run id's spelling
-        str(run_id),
-    )
-    assert edge >= 4, "the demo run left no edge-ledger rows — nothing for the wf_edge arm to sweep"
-    assert ledger >= 4, (
-        "the demo run left no step-ledger rows — nothing for the wf_step_ledger arm to sweep"
-    )
-    assert signals >= 2, (
-        "the demo run left no signal rows (the Approval hold + the timer hold) — "
-        "nothing for the wf_signals arm to sweep"
-    )
-    assert progress >= 1, (
-        "the demo run left no node-progress rows — nothing for the wf_node_progress arm to sweep"
-    )
-
-    # one pass of the arms at the demo's declared periods: the leader's
-    # own sweep functions, the launch surface's values — a fresh run's
-    # history is not aged out (the zero-means-off convention's positive
-    # face: the arms run, nothing is old enough to die).
-    from datetime import timedelta
-
-    from taskq.workflows._sql import WorkflowSql
-    from taskq.workflows._sweep import (
-        prune_wf_edge,
-        prune_wf_join_fire,
-        prune_wf_node_progress,
-        prune_wf_signals,
-        prune_wf_step_ledger,
-    )
-
-    wsql = WorkflowSql.build(wf_schema)
-    week = timedelta(days=7)
-    assert await prune_wf_edge(wf_pool, wsql, retention=week) == 0
-    assert await prune_wf_join_fire(wf_pool, wsql, retention=week) == 0
-    assert await prune_wf_step_ledger(wf_pool, wsql, retention=week) == 0
-    assert await prune_wf_signals(wf_pool, wsql, retention=week) == 0
-    assert await prune_wf_node_progress(wf_pool, wsql, retention=week) == 0
+    assert [int(row["record_id"]) for row in rows] == list(range(total_records))
+    assert sorted({int(row["page"]) for row in rows}) == list(range(DEFAULT_PAGES))
 
 
-def test_retention_env_is_the_demo_launch_surface(monkeypatch: pytest.MonkeyPatch) -> None:
-    """The demo's launch surface: the retention arms arm through
-    ``os.environ.setdefault`` (an operator's explicit env wins); the
-    demo never reads raw env for anything else (the settings law)."""
-    assert set(run_demo_module.RETENTION_ENV) == {
-        "TASKQ_WORKFLOW_EDGE_RETENTION_PERIOD",
-        "TASKQ_WORKFLOW_STEP_LEDGER_RETENTION_PERIOD",
-        "TASKQ_WORKFLOW_JOIN_FIRE_RETENTION_PERIOD",
-        "TASKQ_WORKFLOW_SIGNALS_RETENTION_PERIOD",
-        "TASKQ_WORKFLOW_NODE_PROGRESS_RETENTION_PERIOD",
-    }
-    for name in run_demo_module.RETENTION_ENV:
-        # the monkeypatch's undo owns the restore (a bare os.environ write has
-        # no teardown; the direct-mutation pin rejects exactly this shape).
-        monkeypatch.delenv(name, raising=False)
-    run_demo_module._arm_env()
-    for name, value in run_demo_module.RETENTION_ENV.items():
-        assert os.environ.get(name) == value
+async def test_streaming_branch_failure_drill_fails_closed(
+    demo_environment: DemoEnvironment,
+    clean_application_table: None,
+    wf_pool: asyncpg.Pool,
+    wf_schema: str,
+) -> None:
+    """The explicit branch-failure drill fails the branch and the run loudly."""
+    records = await _invoke_cli(
+        demo_environment,
+        "examples.flows_demo.run_demo",
+        "--scenario",
+        "streaming",
+        "--drill",
+        "branch-failure",
+    )
+    evidence = _evidence(records, "streaming")
+    assert evidence["status"] == "failed"
+    assert any(step.startswith("index:0") for step in evidence["failed_steps"])
+    assert "RuntimeError" in evidence["failed_error_classes"]
+
+    reviewer = RunReviewer(wf_pool, wf_schema)
+    steps = (await reviewer.list_steps(str(evidence["run_id"]), limit=200)).items
+    failed_index = [step for step in steps if step.step_key == "index" and step.map_index == 0]
+    assert len(failed_index) == 1
+    assert failed_index[0].status == "failed"
+    assert failed_index[0].attempt == 1
+
+
+@pytest.mark.fastapi
+async def test_webapp_mounts_admin_and_runs_router(
+    demo_environment: DemoEnvironment,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The web sidecar serves the admin UI and the runs JSON router."""
+    pytest.importorskip("fastapi")
+    httpx = pytest.importorskip("httpx")
+    from examples.flows_demo import webapp
+
+    monkeypatch.setenv("TASKQ_PG_DSN", demo_environment.dsn)
+    monkeypatch.setenv("TASKQ_SCHEMA_NAME", demo_environment.schema)
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_MIGRATE_ON_START", "true")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
+
+    app = webapp.create_app()
+    async with webapp.lifespan(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
+            runs = await client.get("/v1/runs")
+            assert runs.status_code == 200, runs.text
+            assert runs.json()["items"] == []
+            assert runs.json()["next_cursor"] is None
+
+            admin = await client.get("/admin/")
+            assert admin.status_code == 200, admin.text
+            assert "TaskQ" in admin.text or "Jobs" in admin.text
+
+    assert not hasattr(app.state, "flows_demo_pool")

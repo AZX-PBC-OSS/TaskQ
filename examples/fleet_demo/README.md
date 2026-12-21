@@ -1,187 +1,199 @@
-# The Fleet Demo — TaskQ's flagship surfaces, end to end
+# The Fleet Demo: TaskQ's flagship surfaces end to end
 
-One script, eight acts, real containers. Everything you see is the engine
-running on Postgres 18 + Redis: no mocks, no stubs, no web framework. The
-worker's own structlog events are the proof at every step.
+One script, eight acts, real services. Everything you see is the engine running
+on PostgreSQL and Redis: no mocks, no stubs, no web framework. The worker's own
+structlog events are the proof at every step.
 
 ```bash
 uv run python -m examples.fleet_demo.run_demo
 ```
 
-The script brings up its own isolated infrastructure (compose project
-`taskq-fleet-demo`, Postgres on **:5433**, Redis on **:6380**), applies the
-schema migrations, runs a real `taskq worker` subprocess, and walks the
-story below. Re-runnable end to end; the final act runs `down -v` so no
-container or volume is left behind.
+By default the script brings up its own isolated Docker Compose stack (project
+`taskq-fleet-demo`, Postgres on port 5433, Redis on port 6380), applies the
+schema migrations, runs a real TaskQ worker subprocess, and walks the eight
+acts below. Re-runnable end to end; the cleanup step runs `down -v` so no
+container or volume is left behind on a successful run.
 
-**If a run dies mid-way** (a crash, a kill, a closed terminal): the
-cleanup lives in the FINAL act, so the demo's containers
-(`taskq-fleet-demo-postgres-1` on :5433, `taskq-fleet-demo-redis-1` on
-:6380) are still up. Recover with
-`docker compose -p taskq-fleet-demo down -v` and re-run — the demo is
-idempotent from a clean slate. Note: on a re-run Act 0 prints
-`migrations applied: 0` — that means "already applied" (the volume
-persists), not a failure.
+## Running against external services
 
----
+Set both `TASKQ_PG_DSN` and `TASKQ_REDIS_URL` to use externally managed
+PostgreSQL and Redis and skip Docker Compose entirely. Act 0 still applies
+migrations to the target database and schema.
 
-## Act 1 — Enqueue → dispatch → succeed
+```bash
+TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \
+TASKQ_REDIS_URL=redis://localhost:6379/0 \
+TASKQ_SCHEMA_NAME=fleet_demo \
+  uv run python -m examples.fleet_demo.run_demo --acts 1
+```
 
-Three `ship_order` jobs go in through the client, the worker's dispatch
-loop claims them (`"event":"dispatch"`, `pending → running`), and the rows
-terminalise (`state-change`, `running → succeeded`). This is the spine
-every later act hangs off.
+Setting only one of `TASKQ_PG_DSN` and `TASKQ_REDIS_URL` fails at startup with
+a message asking for both. `TASKQ_SCHEMA_NAME` selects the schema and defaults
+to `taskq`.
 
-## Act 2 — Rate limiting: the denial + the Retry-After
+## Selecting acts
+
+Pass `--acts` with a comma-separated list of act numbers from 1 to 8, or `all`
+(the default). Acts run in numeric order, and act 0 (infrastructure setup and
+migrations) always runs first. Act 8 starts its own replacement worker after
+act 5's deploy. Acts that inspect the run's stored state, such as act 6, expect
+the earlier acts' rows, so select a prefix such as `--acts 1` or `--acts 1,2,3`
+or run `all`.
+
+```bash
+# Run only the enqueue and dispatch smoke act.
+uv run python -m examples.fleet_demo.run_demo --acts 1
+
+# Run acts 1, 2, and 3.
+uv run python -m examples.fleet_demo.run_demo --acts 1,2,3
+```
+
+Worker subprocesses, log files, and the Compose stack are cleaned up on normal
+exit, failure, and cancellation. If the process is killed forcibly before Python
+cleanup can run, recover from the repository root with
+`docker compose -p taskq-fleet-demo -f examples/fleet_demo/docker-compose.yml down -v`
+and re-run. On a re-run, act 0 may print `migrations applied: 0`, which means the
+migrations were already applied.
+
+## Act 1: enqueue, dispatch, and succeed
+
+Three `ship_order` jobs go in through the client, the worker's dispatch loop
+claims them (`"event":"dispatch"`, `pending` to `running`), and the rows become
+terminal (`state-change`, `running` to `succeeded`). This is the spine every
+later act builds on.
+
+## Act 2: rate limiting, the denial and the Retry-After
 
 Twelve jobs hit the two Redis-backed limiters registered in `actors.py`:
 
 | Actor | Primitive | Quota |
 |---|---|---|
-| `token_metered` | **Token bucket** | capacity 2, refill 1/s |
-| `window_metered` | **GCRA sliding window** | 3 per 15s |
+| `token_metered` | Token bucket | capacity 2, refill 1/s |
+| `window_metered` | GCRA sliding window | 3 per 15s |
 
-Only a few dispatch immediately. Every denied dispatch emits the
-registry's decision log — `"event":"rate-limit-decision", "allowed":false`
-— and the line carries the **`retry_after_seconds`**: the exact time the
-limiter computed before a token (or a GCRA TAT slot) frees up.
+Only a few dispatch immediately. Every denied dispatch emits the registry's
+decision log (`"event":"rate-limit-decision"`, `"allowed":false`) with the
+`retry_after_seconds` the limiter computed before a token or GCRA TAT slot
+frees up.
 
-What the denial does to the JOB ROW is the part most systems get wrong:
-the dispatch is rolled back, the row re-pends as `scheduled` with
-`scheduled_at = now + retry_after` — the Retry-After literally becomes the
-row's due time — and **no retry budget is consumed** (`rate_limit_blocked_count`
-counts it, `attempt` does not move). The insights `wait` table at the end
-of the act reads these rows as the `deferred` segment, kept out of the
-clean queue-latency percentiles by construction.
+The denied dispatch is rolled back and the row re-pends as `scheduled` with
+`scheduled_at = now + retry_after`, so the Retry-After becomes the row's due
+time without consuming retry budget (`rate_limit_blocked_count` counts it,
+`attempt` does not move). The insights `wait` table at the end of the act reads
+these rows as the `deferred` segment.
 
-## Act 3 — The operator cancel: the ownership verdict
+## Act 3: the operator cancel and the ownership verdict
 
-A `long_haul` job (45s of work, polling `ctx.should_abort()`) goes
+A `long_haul` job (45 seconds of work, polling `ctx.should_abort()`) goes
 running, and the operator cancels it:
 
 ```bash
 taskq job cancel <id> --reason "operator drill"
 ```
 
-Watch the CLI's verdict honesty: a running job answers
-`outcome: cooperative cancel requested (cancel_phase=1)` — *requested*,
-not *done*, because **the worker running the job owns the transition**.
-The actor's next cancel checkpoint observes the flag (`"event":"long-haul
-unwinding at the cancel checkpoint"`), the row terminalises `cancelled`,
-and `taskq job events` shows the trail: the `cancel_request` entry with
-the operator's reason, then the `cancelled` state change.
+The CLI reports a cooperative cancel request above the running state, because
+the worker running the job owns the transition. The actor's next cancel
+checkpoint observes the flag, the row terminalises `cancelled`, and
+`taskq job events` shows the `cancel_request` entry with the operator's reason
+followed by the `cancelled` state change.
 
-The contract this act demonstrates: an operator cancel resolves to
-**cancelled, never abandoned** — the row keeps its cancel bookkeeping
-(`cancel_requested_at`, `cancel_phase`) and the verdict names who owns
-it. The operator-vs-shutdown *origin* itself is the worker's in-memory
-routing stamp: it decides who owns the terminal write, and the shutdown
-act's `cancel_origin_counts` event is where it surfaces.
+The contract this act demonstrates: an operator cancel resolves to `cancelled`,
+never `abandoned`, and the row keeps its cancel bookkeeping
+(`cancel_requested_at`, `cancel_phase`). The operator-versus-shutdown origin is
+the worker's in-memory routing stamp; act 5's `cancel_origin_counts` event is
+where a shutdown origin surfaces.
 
-## Act 4 — The cron tick budget + the catch-up window
+## Act 4: the cron tick budget and the catch-up window
 
 Three cron schedules register themselves at worker startup:
 
 | Schedule | Cadence | Payload factory |
 |---|---|---|
 | `cron_digest` | every 15s | instant |
-| `cron_greedy_one` | every 5s | sleeps **4.0s** |
-| `cron_greedy_two` | every 5s | sleeps **4.0s** |
+| `cron_greedy_one` | every 5s | sleeps 4.0s |
+| `cron_greedy_two` | every 5s | sleeps 4.0s |
 
-The leader's cron tick has a funded factory budget of ~4.5s per tick
-(`dispatcher_command_timeout` minus the write reserve). It can fund ONE
-greedy factory. The second one every greedy tick finds the leftover
-(≈0.45s) below the minimum fundable grant (a quarter of the funded
-budget) — and is **budget-DEFERRED**, not struck: `next_fire_at` advances
-one cadence, no strike, no retry budget. Watch the
-`cron-fire-budget-deferred` events. (Deferral is the strike-free outcome
-the tick owes a schedule that did nothing wrong: the factory never ran,
-so there is no evidence against it.)
+The leader's cron tick has a funded factory budget of about 4.5 seconds per
+tick (`dispatcher_command_timeout` minus the write reserve). It can fund one
+greedy factory. The second greedy on each tick finds the leftover (about 0.45s)
+below the minimum fundable grant (a quarter of the funded budget) and is budget
+deferred rather than struck: `next_fire_at` advances one cadence with no strike
+and no retry budget consumed. The act prints the
+`cron-fire-budget-deferred` events.
 
-**The catch-up window's budget skipping.** The operator then mutes the
-greedies and replays `cron_digest`'s clock 65 minutes into the past —
-*outside* the 1h `cron_catch_up_window`. The tick admits it lost the
-race: `"event":"cron missed slots skipped"` with `skipped_slots` counting
-every owed fire it drops, hopping straight to the next future occurrence.
-The window IS a budget: it bounds how far back the fleet will pay.
+The catch-up window's budget skipping: the operator mutes the greedies and
+replays `cron_digest`'s clock 65 minutes into the past, outside the one hour
+catch-up window. The tick drops every owed slot and hops to the next future
+occurrence, emitting `cron missed slots skipped` with `skipped_slots` counting
+the dropped slots.
 
-**The catch-up crawl.** Replayed only 75s back — *inside* the window —
-the same schedule owes 5 slots at a 15s cadence. Now the opposite
-behavior: each tick fires the oldest owed slot and advances
-`next_fire_at` by one cadence — a burst of `cron fired` events, one per
-tick, until the schedule has caught up. No budget consumed, nothing
+The catch-up crawl: replaying only 75 seconds back lands inside the window, so
+the same schedule owes 5 slots at a 15 second cadence. Each tick fires the
+oldest owed slot and advances `next_fire_at` by one cadence, giving a
+sequential burst of `cron fired` events with no budget consumed and nothing
 skipped.
 
-## Act 5 — The deploy story: SIGTERM mid-job
+## Act 5: the deploy story and SIGTERM mid-job
 
-A second `long_haul` goes running and the demo SIGTERMs the worker —
-twice, like a real orchestrator's escalation probe. The shutdown
-orchestration walks its phases (`DRAINING → CANCELLING → FORCING →
-RELEASING`, each a `shutdown-phase` event), the in-flight job is
-interrupted — and then the contract: **a deploy never terminalises a job
-row.** The interrupted row is released back to the fleet as `pending`
-with its spent attempt standing. Not failed, not abandoned: nobody lied
-about what happened to it.
+A second `long_haul` goes running and the demo sends SIGTERM to the worker
+twice, like a real orchestrator's escalation probe. The shutdown orchestration
+walks its phases (`DRAINING`, `CANCELLING`, `FORCING`, `RELEASING`, each a
+`shutdown-phase` event), the in-flight job is interrupted, and then the
+contract: a deploy never terminalises a job row. The interrupted row is
+released back to the fleet as `pending` with its spent attempt standing. It is
+not failed and not abandoned.
 
-## Act 6 — `taskq doctor` on a deliberately sick config
+## Act 6: `taskq doctor` on a deliberately sick config
 
-The worker is now down (act 5's deploy). The demo stages six ways a
-deployment can rot silently, then runs the read-only report:
+The worker is down after act 5's deploy. The demo stages six configuration
+faults and runs the read-only report (exit 0 either way, because every
+condition is one a worker keeps running through). Together with the always-on
+storage-mode check and the stranded pending rows left by act 5's downed worker,
+the report surfaces eight finding families:
 
-| Staged sickness | Finding family |
+| Staged or observed condition | Finding family |
 |---|---|
-| *(always)* | **storage mode** — the detected mode (vanilla) + its capability consequences |
-| `TASKQ_NOT_A_REAL_KNOB=1` | **unknown env** — a typo'd variable silently applies its intended setting's default |
-| `ghost_job` in the registry, never registered by a worker | **no stored row, NEVER DISPATCHES** |
-| `offline_meter` in the doctor's registry only (its queue is never subscribed) | **no stored row, NEVER DISPATCHES** — second instance of the family |
-| `legacy-ingest` queues row, no actor assigned | **stale queues row** — inert cap that silently binds the next actor moved there |
-| `ship_order` tuned `max_pending=1 < max_concurrent=4` | **incoherent stored config** — the concurrency cap is unreachable |
-| `--platform-grace-seconds 1` | **platform stop grace below the modelled worst-case shutdown** — SIGKILL mid-teardown, work re-runs |
-| pending rows due, zero live workers (act 5's released row is one) | **stranded work — unserved queue, `!! no capacity`** |
+| always | storage mode and its capability consequences |
+| `TASKQ_NOT_A_REAL_KNOB=1` | unknown environment variable silently applying a default |
+| `ghost_job` in the registry, never registered by a worker | no stored row, never dispatches |
+| `offline_meter` in the doctor's registry only, its queue never subscribed | no stored row, never dispatches |
+| `legacy-ingest` queues row with no actor assigned | stale queues row binding a future actor |
+| `ship_order` tuned `max_pending=1 < max_concurrent=4` | incoherent stored config with an unreachable cap |
+| `--platform-grace-seconds 1` | platform stop grace below the modelled worst case |
+| pending rows due with zero live workers | stranded work on an unserved queue |
 
-Exit code 0 either way — every condition is one a worker keeps running
-through; the report is the one surface that names them together.
-
-## Act 7 — `taskq insights` reads the same run back
+## Act 7: `taskq insights` reads the same run back
 
 The terminal surface over the run's own ledger:
 
 ```bash
-taskq insights   # wait · balance · drain · cron
+taskq insights
 ```
 
-- **wait** — the `deferred` segment is act 2's rate-limit denials; the
-  `clean` segment is act 1's first-delivery claims.
-- **balance** — the worker is down: `!! no capacity` on the fleet's
-  pending rows.
-- **drain** — the throughput extrapolation over the same window.
-- **cron** — the digest schedule's fan-out ledger (fires vs cleared) for
-  the schedule acts 4's budget and catch-up acts drove.
+- `wait`: the `deferred` segment is act 2's rate-limit denials; the clean
+  segment is act 1's first-delivery claims.
+- `balance`: the worker is down, so the fleet shows no capacity for the pending
+  rows.
+- `drain`: the throughput extrapolation over the same window.
+- `cron`: the digest schedule's fan-out ledger (fires versus cleared) for the
+  schedules acts 4's budget and catch-up drove.
 
-## Act 8 — The workflow: the doc-ingest shape's smallest leg
+## Act 8: the workflow with a typed review hold
 
-The **conditional router + the typed hold**, live on the fleet's own
-worker: the chain source emits each document (ONE emit tx per page), the
-SCREEN step's typed outcome routes — `READABLE → enrich`,
-`UNREADABLE → DONE` — and the enrich step **HOLDS** on the typed
-`ReviewDecision` until the act resolves it (`HitlClient.resolve` — the
-operator's stand-in).
+The demo starts a replacement worker and drives the smallest leg of the
+doc-ingest shape: the chain source emits each document in one transaction, the
+screen step's typed outcome routes `READABLE` to enrich and `UNREADABLE` to
+`DONE`, and the enrich step holds on the typed `ReviewDecision` until the act
+resolves it through `HitlClient.resolve`. The workflow definitions ride the
+worker's import of `examples.fleet_demo.workflows`, and the workflow cohort is
+subscribed on the `fleetwf` queue.
 
-The workflow definitions ride the module's import (the definition
-registry); the worker's boot projection declares the workflow cohort's queue
-(`fleetwf`) — the same worker, one more subscription.
+## What this demo does not cover
 
-## What this demo does NOT cover
-
-- **The observability plumbing** — structlog JSON is what you've been
-  reading throughout; for OTEL tracing export see
-  `examples/otel_setup.py` (Jaeger / any OTLP collector).
-- **The admin UI** — the same run, browsable: `examples/app.py` /
-  `examples/admin_app.py` (`docker compose up` in `examples/`).
-- **The admin UI's workflow explorer** — the run pages, the graph, the
-  holds: `examples/app.py` (`docker compose up` in `examples/`; the
-  workflow runs render at `/taskq/workflows/{id}`).
-- **Storage modes beyond vanilla** — doctor detects TimescaleDB modes
-  from the server (`timescale-apache`, `timescale-tsl`); point
-  `TASKQ_PG_DSN` at a TimescaleDB instance to see that report line
-  change (see `docs/guides/timescaledb.md`).
+- Observability plumbing beyond structlog JSON. For OTLP tracing export see
+  `examples/otel_setup.py`.
+- The admin UI and its workflow explorer. See `examples/app.py` and
+  `examples/admin_app.py`.
+- Storage modes beyond vanilla. Doctor detects TimescaleDB modes from the
+  server, so pointing `TASKQ_PG_DSN` at a TimescaleDB instance changes that
+  report line.

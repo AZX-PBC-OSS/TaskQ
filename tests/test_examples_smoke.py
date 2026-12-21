@@ -1,6 +1,6 @@
 """Smoke tests for the example apps' entry points.
 
-Pure import and ledger feed/validation checks need no containers.
+Import, config-loading, and CLI-parsing checks need no containers.
 ``test_trigger_app_enqueue`` drives ``examples.app`` through ``TestClient``
 against testcontainers PG + Redis to verify the trigger app can enqueue a job
 and redirect to the admin sidecar. The FastAPI example's own assembly is
@@ -11,6 +11,7 @@ import asyncio
 import re
 from pathlib import Path
 from types import ModuleType
+from uuid import UUID
 
 import asyncpg
 import pytest
@@ -88,58 +89,104 @@ def test_ticker_cron_auto_registered() -> None:
     assert spec.enabled is True
 
 
-# ── Ledger feed producer/consumer smoke ───────────────────────────────
+# ── Standalone example files smoke ─────────────────────────────────────
 
 
-def test_ledger_feed_validation_produces_expected_quarantine_reasons(
-    tmp_path: Path,
-) -> None:
-    """Every generated invalid class is refused with its documented reason."""
-    from collections import Counter
+def test_workgroup_toml_loads_and_validates() -> None:
+    """``examples/workgroup.toml`` loads through TaskQ's public workgroup
+    config loader: the ``examples.worker:CLI_ACTORS`` registry resolves at
+    import time and both supervised children parse with their declared
+    queue, concurrency, and poll budgets."""
+    from taskq.worker.workgroup import load_workgroup_config
 
-    from examples.ledger_import.feed import (
-        expected_invalid_reason_counts,
-        generate_feed,
-        read_feed,
+    repo_root = Path(__file__).resolve().parents[1]
+    cfg = load_workgroup_config(repo_root / "examples" / "workgroup.toml")
+
+    assert cfg.actors == "examples.worker:CLI_ACTORS"
+    assert [w.name for w in cfg.workers] == ["api", "background"]
+    api, background = cfg.workers
+    assert api.queues == ["examples"]
+    assert api.max_concurrency == 8
+    assert api.poll_interval == 0.5
+    assert api.health.enabled is True
+    assert background.queues == ["examples"]
+    assert background.max_concurrency == 2
+    assert background.poll_interval == 2.0
+    assert background.health.enabled is False
+    assert cfg.supervisor.shutdown_grace == 100.0
+
+
+@pytest.mark.parametrize(
+    ("argv", "expected"),
+    [
+        pytest.param(
+            [],
+            {"backfill": None, "cancel": None, "list": False, "realworld": False},
+            id="default-enqueues-one-job",
+        ),
+        pytest.param(
+            ["--backfill", "100"],
+            {"backfill": 100, "cancel": None, "list": False, "realworld": False},
+            id="backfill-batch",
+        ),
+        pytest.param(
+            ["--cancel", "0f8c6b2e-93a1-4c7d-8f3a-2b5e9d1a4c6f"],
+            {
+                "backfill": None,
+                "cancel": UUID("0f8c6b2e-93a1-4c7d-8f3a-2b5e9d1a4c6f"),
+                "list": False,
+                "realworld": False,
+            },
+            id="cancel-by-job-id",
+        ),
+        pytest.param(
+            ["--list"],
+            {"backfill": None, "cancel": None, "list": True, "realworld": False},
+            id="list-recent-jobs",
+        ),
+        pytest.param(
+            ["--realworld"],
+            {"backfill": None, "cancel": None, "list": False, "realworld": True},
+            id="realworld-actors",
+        ),
+    ],
+)
+def test_client_script_cli_parses_flags(argv: list[str], expected: dict[str, object]) -> None:
+    """``examples/client_script.py`` parses every declared flag through its
+    extracted parser builder - real argument parsing, no TaskQ client and
+    no PostgreSQL connection."""
+    from examples.client_script import build_parser
+
+    args = build_parser().parse_args(argv)
+
+    assert args.backfill == expected["backfill"]
+    assert args.cancel == expected["cancel"]
+    assert args.list == expected["list"]
+    assert args.realworld == expected["realworld"]
+
+
+def test_otel_setup_imports_without_touching_global_providers() -> None:
+    """``examples/otel_setup.py`` imports cleanly (its OTel SDK imports are
+    function-local, so no [otel] extra is needed) and exposes the setup and
+    entry-point callables. Importing must not initialize the global tracer
+    or meter providers: only ``setup_otel()`` does that, at operator
+    run time."""
+    import opentelemetry.metrics as otel_metrics
+    import opentelemetry.trace as otel_trace
+
+    tracer_provider_before = otel_trace.get_tracer_provider()
+    meter_provider_before = otel_metrics.get_meter_provider()
+
+    import examples.otel_setup
+
+    assert callable(examples.otel_setup.setup_otel)
+    assert callable(examples.otel_setup.main)
+    assert otel_trace.get_tracer_provider() is tracer_provider_before, (
+        "importing examples.otel_setup initialized a global tracer provider"
     )
-    from examples.ledger_import.workflow import validation_reasons
-
-    feed_path = tmp_path / "ledger.jsonl"
-    generate_feed(str(feed_path), rows=66)
-
-    actual = Counter(
-        reason for row in read_feed(str(feed_path)) for reason in validation_reasons(row)
+    assert otel_metrics.get_meter_provider() is meter_provider_before, (
+        "importing examples.otel_setup initialized a global meter provider"
     )
-
-    assert dict(actual) == expected_invalid_reason_counts(66)
-
-
-def test_ledger_validation_posting_date_horizon_boundary(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Posting dates on the pinned local calendar day are accepted; the next day is refused."""
-    from datetime import date, timedelta
-
-    import examples.ledger_import.models as ledger_models
-    import examples.ledger_import.workflow as ledger_workflow
-
-    pinned_today = date(2026, 6, 15)
-    monkeypatch.setattr(ledger_models, "posting_date_today", lambda: pinned_today)
-    monkeypatch.setattr(ledger_workflow, "posting_date_today", lambda: pinned_today)
-
-    base_row: dict[str, object] = {
-        "entry_id": "e_boundary",
-        "account": "AC000001",
-        "amount": 100.0,
-        "currency": "USD",
-        "memo": "boundary check",
-    }
-
-    today_row = {**base_row, "posted_at": pinned_today.isoformat()}
-    tomorrow_row = {**base_row, "posted_at": (pinned_today + timedelta(days=1)).isoformat()}
-
-    assert ledger_workflow.validation_reasons(today_row) == []
-    assert ledger_workflow.validation_reasons(tomorrow_row) == ["posted_at_not_in_future"]
 
 
 # ── Trigger app enqueue smoke ──────────────────────────────────

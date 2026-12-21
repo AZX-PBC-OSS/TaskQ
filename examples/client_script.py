@@ -25,6 +25,7 @@ import asyncio
 import sys
 from uuid import UUID
 
+from examples._demo_runtime import close_pool
 from examples.actors.basic import CounterPayload, counter
 from examples.actors.realworld import (
     DigestEmailPayload,
@@ -86,7 +87,7 @@ async def enqueue_backfill(tq: TaskQ, n: int) -> None:
 
         print(f"batch done: {status.succeeded} succeeded, {status.failed} failed")
     finally:
-        await pool.close()
+        await close_pool(pool)
 
 
 async def enqueue_realworld(tq: TaskQ) -> None:
@@ -143,7 +144,13 @@ async def list_jobs(tq: TaskQ) -> None:
         print(f"  (more available, cursor={page.next_cursor})")
 
 
-async def main() -> None:
+def build_parser() -> argparse.ArgumentParser:
+    """Build the standalone client's argument parser.
+
+    Separated from :func:`main` so a caller can parse flags without
+    opening a TaskQ client or dialing PostgreSQL - the CLI-parse smoke
+    tests exercise this builder directly.
+    """
     parser = argparse.ArgumentParser(description="TaskQ standalone client example")
     parser.add_argument(
         "--backfill", type=int, metavar="N", help="Enqueue N counter jobs as a batch"
@@ -153,7 +160,11 @@ async def main() -> None:
     parser.add_argument(
         "--realworld", action="store_true", help="Enqueue real-world scenario actors"
     )
-    args = parser.parse_args()
+    return parser
+
+
+async def main() -> None:
+    args = build_parser().parse_args()
 
     settings = TaskQSettings.load()
     async with TaskQ(dsn=str(settings.pg_dsn), schema=settings.schema_name) as tq:

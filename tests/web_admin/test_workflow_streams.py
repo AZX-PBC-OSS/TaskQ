@@ -16,6 +16,7 @@ from typing import Any
 
 import asyncpg
 import pytest
+from structlog.testing import capture_logs
 
 pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
@@ -359,7 +360,6 @@ async def test_flow_progress_stream_degrades_to_polling_loudly(
     — the stream still serves, so a refusal counter would misread a
     slowdown as a refusal."""
     import httpx
-    import structlog.testing
 
     import taskq.web._sse_limit as sse_limit_mod
     from tests.web_admin._fixtures import admin_app
@@ -383,7 +383,7 @@ async def test_flow_progress_stream_degrades_to_polling_loudly(
     # Saturated (size at max_size, nothing idle): no LISTEN capacity to spare.
     app = admin_app(_SizedPool(max_size=4, size=4, idle=0), schema="taskq")
 
-    with structlog.testing.capture_logs() as logs:
+    with capture_logs() as logs:
         async with (
             settled_sse_shutdown_watcher(),
             httpx.AsyncClient(
@@ -416,8 +416,8 @@ async def test_flow_progress_stream_does_not_offload_its_state_lookups(
     async route on the same router so both direct lookups and async ``Depends``
     aliases pass while any synchronous ``Depends`` on the flow route fails.
     """
-    import anyio.to_thread
     import httpx
+    from anyio import to_thread
     from fastapi import FastAPI
 
     from taskq._ids import new_uuid
@@ -438,13 +438,13 @@ async def test_flow_progress_stream_does_not_offload_its_state_lookups(
     app.include_router(bundle.router, prefix=bundle.base_path)
 
     offloaded: list[object] = []
-    real_run_sync = anyio.to_thread.run_sync
+    real_run_sync = to_thread.run_sync
 
     async def _recording_run_sync(func: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
         offloaded.append(func)
         return await real_run_sync(func, *args, **kwargs)
 
-    monkeypatch.setattr(anyio.to_thread, "run_sync", _recording_run_sync)
+    monkeypatch.setattr(to_thread, "run_sync", _recording_run_sync)
 
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=app),
@@ -558,7 +558,6 @@ async def test_flow_progress_stream_terminates_when_the_bounded_pool_times_out(
     warning instead of spinning on keepalives forever, and hands its SSE
     permit back — the next stream is admitted."""
     import httpx
-    import structlog.testing
     from fastapi import HTTPException
 
     import taskq.workflows._progress_read as progress_read_mod
@@ -586,7 +585,7 @@ async def test_flow_progress_stream_terminates_when_the_bounded_pool_times_out(
     from taskq._ids import new_uuid
 
     path = f"/api/flow/{new_uuid()}/progress/stream"
-    with structlog.testing.capture_logs() as logs:
+    with capture_logs() as logs:
         async with (
             settled_sse_shutdown_watcher(),
             httpx.AsyncClient(
@@ -709,8 +708,6 @@ async def test_the_progress_stream_degrades_to_polling_when_its_listener_stops()
     continues serving progress frames on the bounded poll cadence."""
     from unittest.mock import AsyncMock, MagicMock
 
-    import structlog.testing
-
     from taskq._ids import new_uuid
     from taskq.backend._protocol import JobId
     from taskq.workflows._progress_read import progress_stream_generator
@@ -751,7 +748,7 @@ async def test_the_progress_stream_degrades_to_polling_when_its_listener_stops()
         on_listener_closed=_on_listener_closed,
     )
     try:
-        with structlog.testing.capture_logs() as logs:
+        with capture_logs() as logs:
             first = await asyncio.wait_for(gen.__anext__(), timeout=5.0)
             assert first["event"] == "display"
 
@@ -1097,7 +1094,6 @@ async def test_the_flow_progress_stream_ends_cleanly_when_the_database_goes_away
     cleanly — no frames, no exception escaping into ASGI after the headers —
     and the stream's SSE permit is handed back for the next one."""
     import httpx
-    import structlog.testing
 
     import taskq.workflows._progress_read as progress_read_mod
     from taskq._ids import new_uuid
@@ -1123,7 +1119,7 @@ async def test_the_flow_progress_stream_ends_cleanly_when_the_database_goes_away
     app = admin_app(_SizedPool(max_size=4, size=4, idle=0), schema="taskq")
     path = f"/api/flow/{new_uuid()}/progress/stream"
 
-    with structlog.testing.capture_logs() as logs:
+    with capture_logs() as logs:
         async with (
             settled_sse_shutdown_watcher(),
             httpx.AsyncClient(
@@ -1160,7 +1156,6 @@ async def test_flow_progress_stream_refuses_a_revoked_session_before_opening(
     progress generator (hence no ``run_display``), no PostgreSQL checkout, and
     both permits stay in their budgets for the next connection."""
     import httpx
-    import structlog.testing
 
     from taskq._ids import new_uuid
     from taskq.workflows.engine import render_workflow_sql
@@ -1197,7 +1192,7 @@ async def test_flow_progress_stream_refuses_a_revoked_session_before_opening(
     app = admin_app(database, schema="taskq", session_verifier=_verifier)
     path = f"/api/flow/{new_uuid()}/progress/stream"
 
-    with structlog.testing.capture_logs() as logs:
+    with capture_logs() as logs:
         async with (
             settled_sse_shutdown_watcher(),
             httpx.AsyncClient(
@@ -1251,7 +1246,6 @@ async def test_flow_progress_stream_ends_when_the_session_is_revoked_mid_stream(
     The verifier is wired the way an SSO host wires it: derived from the auth
     dependency's ``session_verifier`` attribute, published by
     ``setup_admin_state``, and read back by the route."""
-    import structlog.testing
     from fastapi import HTTPException
 
     from taskq._ids import new_uuid
@@ -1307,7 +1301,7 @@ async def test_flow_progress_stream_ends_when_the_session_is_revoked_mid_stream(
     stream = asyncio.create_task(
         _open_stream_status(app, path, hold_until=hold, opened=opened, frames=frames, timeout=10.0)
     )
-    with structlog.testing.capture_logs() as logs:
+    with capture_logs() as logs:
         try:
             await asyncio.wait_for(opened.wait(), timeout=5.0)
             await wait_for_condition(
@@ -1348,8 +1342,6 @@ async def test_flow_progress_stream_enforces_revocation_on_an_idle_flow(
     """A quiet flow emits no frames, so only the poll tick can enforce a
     revocation: the tick that observes it issues no further progress read and
     the stream ends on its own with both permits back."""
-    import structlog.testing
-
     from taskq._ids import new_uuid
     from taskq.workflows.engine import render_workflow_sql
     from tests.web_admin._fixtures import admin_app
@@ -1377,7 +1369,7 @@ async def test_flow_progress_stream_enforces_revocation_on_an_idle_flow(
     stream = asyncio.create_task(
         _open_stream_status(app, path, hold_until=hold, opened=opened, frames=frames, timeout=10.0)
     )
-    with structlog.testing.capture_logs() as logs:
+    with capture_logs() as logs:
         try:
             await asyncio.wait_for(opened.wait(), timeout=5.0)
             assert await asyncio.wait_for(stream, timeout=5.0) == 200, (
@@ -1520,8 +1512,6 @@ async def test_the_run_stream_reports_each_session_denial_once(
     """A run generator refused by its session gate emits no frame, starts no
     poll, and names the one outcome it reached: a revocation, a re-check
     timeout, or a verifier crash, never two of them for one incident."""
-    import structlog.testing
-
     import taskq.web.admin._wf_actions as wf_actions
     from taskq._ids import new_uuid
 
@@ -1540,7 +1530,7 @@ async def test_the_run_stream_reports_each_session_denial_once(
     memo = wf_actions._RevisionMemo(ttl=0.0, clock=lambda: 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: a zero TTL disables memo sharing so any read reaches the pool.
 
     frames: list[str] = []
-    with structlog.testing.capture_logs() as logs:
+    with capture_logs() as logs:
         async with asyncio.timeout(5.0):
             async for frame in wf_actions._stream_generator(  # pyright: ignore[reportPrivateUsage]  # Why: direct generator test exercises the production stream machine.
                 pool,  # pyright: ignore[reportArgumentType]  # Why: test duck-type bounded pool.
@@ -1571,8 +1561,6 @@ async def test_the_run_stream_verifier_error_after_a_frame_stops_before_the_next
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """A verifier crash after a delivered run frame ends the stream before another read."""
-    import structlog.testing
-
     import taskq.web.admin._wf_actions as wf_actions
     from taskq._ids import new_uuid
 
@@ -1590,7 +1578,7 @@ async def test_the_run_stream_verifier_error_after_a_frame_stops_before_the_next
     memo = wf_actions._RevisionMemo(ttl=0.0, clock=lambda: 0.0)  # pyright: ignore[reportPrivateUsage]  # Why: a zero TTL disables memo sharing so any read reaches the pool.
     frames: list[str] = []
     reads_after_first_frame: int | None = None
-    with structlog.testing.capture_logs() as logs:
+    with capture_logs() as logs:
         async with asyncio.timeout(5.0):
             async for frame in wf_actions._stream_generator(  # pyright: ignore[reportPrivateUsage]  # Why: direct generator test exercises the production stream machine.
                 pool,  # pyright: ignore[reportArgumentType]  # Why: test duck-type bounded pool.

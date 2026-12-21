@@ -1,4 +1,4 @@
-# Example workgroup configuration — multi-queue worker supervision.
+# Example workgroup configuration - multi-queue worker supervision.
 #
 # This TOML file configures a TaskQ workgroup supervisor that manages
 # multiple worker processes with independent queue assignments and
@@ -49,7 +49,7 @@ startup_grace = 15.0
 consecutive_failure_limit = 3
 
 # Low-throughput worker for background tasks.
-# Longer poll interval, fewer concurrent jobs — ideal for CPU-bound actors
+# Longer poll interval, fewer concurrent jobs: ideal for CPU-bound actors
 # like generate_thumbnail that should not monopolize the event loop.
 [[workers]]
 name = "background"

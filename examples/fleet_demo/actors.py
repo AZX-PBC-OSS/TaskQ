@@ -2,22 +2,22 @@
 
 One module, every flagship surface the demo walks:
 
-- ``ship_order``          — the happy path: enqueue → dispatch → succeed.
-- ``token_metered``       — Redis-backed **token bucket** (2 capacity, 1/s refill).
-- ``window_metered``      — Redis-backed **GCRA sliding window** (3 per 15s).
-- ``long_haul``           — a long job that polls cooperative cancellation;
-  the operator-cancel act and the SIGTERM deploy act both drive it.
-- ``cron_digest``         — a cron schedule (every 15s) with a payload factory;
-  the catch-up window's skip and its sequential catch-up crawl both act on it.
-- ``cron_greedy_one`` / ``cron_greedy_two`` — two schedules whose payload
-  factories each burn ~4s of the cron tick's ~4.5s funded budget. The tick
-  can fund one of them; the other is budget-DEFERRED every greedy tick
-  (the ``cron-fire-budget-deferred`` event), never struck.
-- ``offline_meter``       — bound to queue ``offline``, which no worker
-  serves: the stranded-work finding the doctor act stages.
-- ``ghost_job``           — present only in ``SICK_ACTORS`` (the doctor
-  act's registry), never in the worker's registry, so it has no stored
-  actor_config row: the "never DISPATCHES" finding family.
+- ``ship_order``: the happy path from enqueue to dispatch to succeed.
+- ``token_metered``: Redis-backed **token bucket** (2 capacity, 1/s refill).
+- ``window_metered``: Redis-backed **GCRA sliding window** (3 per 15s).
+- ``long_haul``: a long job that polls cooperative cancellation; the
+  operator-cancel act and the SIGTERM deploy act both drive it.
+- ``cron_digest``: a cron schedule (every 15s) with a payload factory; the
+  catch-up window's skip and its sequential catch-up crawl both act on it.
+- ``cron_greedy_one`` / ``cron_greedy_two``: two schedules whose payload
+  factories each burn about 4s of the cron tick's about 4.5s funded budget.
+  The tick can fund one of them; the other is budget-deferred every greedy
+  tick (the ``cron-fire-budget-deferred`` event), never struck.
+- ``offline_meter``: bound to queue ``offline``, which no worker serves, so
+  it is the stranded-work finding the doctor act stages.
+- ``ghost_job``: present only in ``SICK_ACTORS`` (the doctor act's registry),
+  never in the worker's registry, so it has no stored actor_config row: the
+  never-dispatches finding family.
 
 Rate-limit primitives register on the module-level ``registry`` singleton
 at import time, so the worker picks them up before dispatch begins.
@@ -105,7 +105,7 @@ async def long_haul(payload: LongHaulPayload, ctx: JobContext[LongHaulPayload]) 
 
     The ownership contract's actor side lives here: on an operator cancel
     the checkpoint observes the flag and ``ctx.check_cancelled()`` raises
-    the cooperative unwind — the worker routes that terminal write by the
+    the cooperative unwind; the worker routes that terminal write by the
     cancel ORIGIN, so an operator cancel lands ``cancelled`` (the row keeps
     its cancel bookkeeping), while the same unwind under a deploy SIGTERM
     is instead interrupted and RELEASED back to the fleet: a deploy never
@@ -214,7 +214,7 @@ class MeterPayload2(BaseModel):
 
 @actor(name="offline_meter", queue="offline")
 async def offline_meter(payload: MeterPayload2) -> None:
-    """Bound to queue 'offline' — no worker in the demo serves that queue."""
+    """Bound to queue 'offline'; no worker in the demo serves that queue."""
 
 
 @actor(name="ghost_job", queue="fleet")
@@ -228,7 +228,7 @@ def _refs(*actors_: Any) -> dict[str, ActorRef[Any, Any]]:
 
 
 #: The worker's registry: everything the fleet serves. `offline_meter` and
-#: `ghost_job` are deliberately absent — their absence is the demo.
+#: `ghost_job` are deliberately absent; their absence is the demo.
 FLEET_ACTORS: dict[str, ActorRef[Any, Any]] = _refs(
     ship_order,
     token_metered,

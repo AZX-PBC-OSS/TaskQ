@@ -318,6 +318,13 @@ jobs:
             uv run --no-sync pytest "${files[@]}" -n 2 -m "not integration and not slow and not load_sensitive and not timescale" -o faulthandler_timeout=300
           fi
 
+      # The example package's in-process unit tests live outside tests/ so
+      # the sharded discovery does not collect them; they need no containers
+      # and run once alongside the full-interpreter suite.
+      - name: Run the example unit tests
+        if: matrix.scope == 'full' && matrix.shard == 1
+        run: uv run --no-sync pytest examples/test_example.py --fail-on-skip -q
+
       # THE ADVERSARIAL PROBES' GATE (the constitution's law: a regression
       # test outside your gate is not a defense). The probes are
       # collect-ignored (tests/conftest.py's collect_ignore_glob) — they
@@ -441,9 +448,10 @@ jobs:
           - { extra: vault, sync: "--extra vault" }
           - { extra: aws, sync: "--extra aws" }
           - { extra: redis, sync: "--extra redis --extra fastapi" }
-          # The fastapi leg installs no redis, saml, or oidc extras, so tests
-          # tagged for those extras run in their own legs (which install fastapi).
-          - { extra: fastapi, select: "fastapi and not redis and not saml and not oidc", sync: "--extra fastapi" }
+          # The fastapi leg installs no redis, saml, oidc, or prometheus
+          # extras, so tests tagged for those extras run in their own legs
+          # (which install fastapi).
+          - { extra: fastapi, select: "fastapi and not redis and not saml and not oidc and not prometheus", sync: "--extra fastapi" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-uv-env
@@ -487,7 +495,7 @@ jobs:
           - { pair: "redis and saml", select: "redis or saml", sync: "--extra redis --extra saml --extra fastapi" }
           - { pair: "saml and oidc", select: "saml or oidc", sync: "--extra saml --extra oidc --extra fastapi" }
           - { pair: "aad and redis", select: "aad or redis", sync: "--extra aad --extra redis --extra fastapi" }
-          - { pair: "otel and fastapi", select: "(otel and not prometheus) or (fastapi and not redis and not saml and not oidc)", sync: "--extra otel --extra fastapi" }
+          - { pair: "otel and fastapi", select: "(otel and not prometheus) or (fastapi and not redis and not saml and not oidc and not prometheus)", sync: "--extra otel --extra fastapi" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - uses: ./.github/actions/setup-uv-env

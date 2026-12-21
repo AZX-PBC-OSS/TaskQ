@@ -1,16 +1,17 @@
 """The fleet demo's workflow face (Act 8): the doc-ingest shape's
-SMALLEST leg — the source + one conditional chain + one hold resolved.
+SMALLEST leg: the source, one conditional chain, and the review holds
+resolved.
 
-* the SOURCE: the paged emit (each yield = one emit tx; the records ride
+* the SOURCE: the batch emit (one emit transaction; the records ride
   the chain);
-* the CONDITIONAL: the screen step's typed outcome routes — READABLE →
-  enrich, UNREADABLE → DONE (the router's totals are the fence);
-* the HOLD: the enrich step awaits the typed ``ReviewDecision`` — the
-  demo's act resolves it (the operator's stand-in: `HitlClient.resolve`).
+* the CONDITIONAL: the screen step's typed outcome routes, READABLE to
+  enrich and UNREADABLE to DONE (the router's totals are the fence);
+* the HOLD: each enrich step awaits the typed ``ReviewDecision`` and the
+  demo's act resolves them (the operator's stand-in: ``HitlClient.resolve``).
 
 The workflow definitions ride the module's import into the definition
 registry; the fleet worker's boot projection reads the app from
-`iter_imported_apps` so the fleet's own worker executes these rows.
+``iter_imported_apps`` so the fleet's own worker executes these rows.
 """
 
 from __future__ import annotations
@@ -23,8 +24,6 @@ from taskq.workflows import (
     DONE,
     Chain,
     Expired,
-    GateDecl,
-    HitlClient,
     Promise,
     Route,
     Step,
@@ -46,8 +45,6 @@ class ReviewDecision(BaseModel):
     note: str = ""
 
 
-REVIEW_GATE = GateDecl(name="ReviewDecision", payload_models=(ReviewDecision,), timeout_s=600.0)
-
 _DOCS: dict[str, str] = {
     "doc-a": "the text of doc-a",
     "doc-b": "the text of doc-b",
@@ -65,20 +62,19 @@ class EnrichOutcome(enum.Enum):
 
 
 async def screen_body(ctx: StepContext, doc_id: str) -> ScreenOutcome:
-    """The conditional's step: the record's text present → READABLE,
+    """The conditional's step: the record's text present means READABLE,
     else UNREADABLE (the router's decision IS the body's return)."""
     text = _DOCS.get(doc_id)
     if not text:
-        print(f"  [screen] {doc_id} → UNREADABLE")
+        print(f"  [screen] {doc_id} -> UNREADABLE")
         return ScreenOutcome.UNREADABLE
-    print(f"  [screen] {doc_id} → READABLE")
+    print(f"  [screen] {doc_id} -> READABLE")
     return ScreenOutcome.READABLE
 
 
 async def enrich_body(ctx: StepContext, doc_id: str) -> EnrichOutcome:
-    """The typed review — the
-    workflow pauses here until the operator resolves. the EXPIRY IS A
-    VALUE: the expiry member is the typed stop."""
+    """The typed review: the workflow pauses here until the operator
+    resolves. The EXPIRY IS A VALUE: the expiry member is the typed stop."""
     outcome = await ctx.wait_signal(
         (ReviewDecision,), timeout_s=600.0, reason="the fleet demo's review hold"
     )
@@ -94,6 +90,7 @@ async def enrich_body(ctx: StepContext, doc_id: str) -> EnrichOutcome:
 SCREEN_CHAIN = Chain(
     name="fleet-doc-screen",
     start="screen",
+    queue=FLEETWF_QUEUES,
     steps={
         "screen": Step(
             body=screen_body,
@@ -111,33 +108,21 @@ SCREEN_CHAIN = Chain(
 
 @wf_app.workflow("fleet_doc_ingest")
 def fleet_doc_ingest() -> Promise[object]:
-    return build(chain_source(SCREEN_CHAIN, source_body, key="screen_source"))
+    return build(
+        chain_source(
+            SCREEN_CHAIN,
+            source_body,
+            key="screen_source",
+            queue=FLEETWF_QUEUES,
+        )
+    )
 
 
 async def source_body(ctx: StepContext) -> None:
-    """The paged source: one yield = one emit tx (the chain's children +
-    the edges + the cursor checkpoint)."""
+    """Emit one page with its children, edges, and cursor in one transaction."""
     from taskq.workflows.chain import chain_start
 
     page = []
     for i, doc_id in enumerate(_DOCS):
         page.append(chain_start(SCREEN_CHAIN, doc_id, map_index=i, trace_id=doc_id))
     await ctx.emit_batch(page, cursor={"page": 0})
-
-
-async def resolve_any_hold(dsn: str, schema: str, run_id: str) -> str | None:
-    """The operator's stand-in: the run's pending hold → resolved."""
-    import asyncpg
-
-    pool = await asyncpg.create_pool(dsn, min_size=1, max_size=2)
-    try:
-        client = HitlClient(pool, schema=schema)
-        holds = await client.list(run_id)
-        if not holds:
-            return None
-        result = await client.resolve(
-            holds[0].hold_id, {"verdict": "approve", "note": "the fleet demo's resolve"}
-        )
-        return result.status
-    finally:
-        await pool.close()

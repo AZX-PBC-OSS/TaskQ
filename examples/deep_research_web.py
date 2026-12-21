@@ -52,11 +52,10 @@ from contextlib import asynccontextmanager
 from uuid import UUID
 
 import asyncpg
+import meteorjson
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import HTMLResponse, StreamingResponse
 
-from taskq._json import dumps_jsonb_str
-from taskq._json import loads as _json_loads
 from taskq.workflows import (
     Backfilled,
     HitlClient,
@@ -68,6 +67,31 @@ from taskq.workflows import (
 #: The per-user stream's keepalive tick (a quiet stream must still say
 #: something, or the proxies eat it — the admin feed's own discipline).
 _KEEPALIVE_S: float = 15.0
+
+
+def _validate_jsonb_decision(decision: object) -> None:
+    """Reject decision values PostgreSQL jsonb cannot store before resolving a hold.
+
+    Uses an iterative walk so deeply nested values cannot hit Python's recursion
+    limit while scanning for NUL (U+0000), then encodes via meteorjson to reject
+    lone surrogates and unencodable values.
+    """
+    stack: list[object] = [decision]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, str):
+            if "\x00" in current:
+                raise ValueError(
+                    "value contains a NUL character (U+0000), which PostgreSQL cannot "
+                    "store in a jsonb column"
+                )
+        elif isinstance(current, dict):
+            for key, value in current.items():
+                stack.append(key)
+                stack.append(value)
+        elif isinstance(current, (list, tuple)):
+            stack.extend(current)
+    meteorjson.dumps(decision)
 
 
 class DemoAuthz:
@@ -189,12 +213,11 @@ def build_app(pool: asyncpg.Pool | str, schema: str) -> FastAPI:
             raise HTTPException(status_code=404, detail="no such hold on this run")
         body = await request.body()
         try:
-            decision = _json_loads(body)
+            decision = meteorjson.loads(body)
         except ValueError:
-            # The demo parses with the admin doors' own bounded parser: a
-            # malformed body — the shallow junk and the nesting bomb the
-            # stdlib decoder answers with RecursionError — is the named
-            # 400, never a 500 out of the door.
+            # Bounded JSON parsing via meteorjson: a malformed body or
+            # nesting bomb (depth limit) raises ValueError and answers 400,
+            # never a 500 out of the door.
             raise HTTPException(status_code=400, detail="the body is not JSON") from None
         if not isinstance(decision, dict):
             # The typed door's own requirement: the decision is the
@@ -204,7 +227,7 @@ def build_app(pool: asyncpg.Pool | str, schema: str) -> FastAPI:
             # resumed body never declared.
             raise HTTPException(status_code=422, detail="the decision must be a JSON object")
         try:
-            dumps_jsonb_str(decision)
+            _validate_jsonb_decision(decision)
         except (ValueError, TypeError) as exc:
             # The payload's wire shape: a control character (a NUL) is
             # the serializer's ValueError; an unencodable value (a lone

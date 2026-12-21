@@ -1,4 +1,4 @@
-"""Toy actor definitions exercising M1-M5+ TaskQ features.
+"""Toy actor definitions exercising TaskQ features.
 
 All actors are registered on the ``"examples"`` queue and imported by both
 the worker entrypoint (``worker.py``) and the trigger app (``app.py``).
@@ -16,7 +16,7 @@ Actors are organized by feature domain:
 - :mod:`batch` - ``enqueue_batch`` and fan-out-then-finalize via ``wait_for_batch``.
 - :mod:`advanced` - singleton, max_concurrent, unique_for, and result_ttl.
 - :mod:`ticker` - cron-scheduled periodic actor.
-- :mod:`progress` - ctx.progress() and JobHandle.progress_stream() (M5).
+- :mod:`progress` - ctx.progress() and JobHandle.progress_stream().
 - :mod:`tags_demo` - job tagging and tag-based filtering.
 - :mod:`sync_demo` - plain ``def`` actor dispatched via ``asyncio.to_thread``.
 """
