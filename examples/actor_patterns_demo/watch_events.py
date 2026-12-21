@@ -136,7 +136,6 @@ async def _consume_live(client: TaskQ, consumer: CursorConsumer) -> None:
         after_id=consumer.persisted_cursor,
         poll_interval=0.02,
         batch_size=4,
-        visibility_delay=timedelta(0),
     )
     async with contextlib.aclosing(stream):
         async for event in stream:
@@ -186,7 +185,6 @@ async def _run_events(
                 after_id=0,
                 poll_interval=0.02,
                 batch_size=4,
-                visibility_delay=timedelta(0),
             )
             async with contextlib.aclosing(first_stream):
                 first_event = await anext(first_stream)
@@ -215,6 +213,10 @@ async def _run_events(
                     )
 
             async def _caught_up() -> list[int] | None:
+                if consumer_task.done():
+                    # A dead consumer never catches up: re-raise its failure
+                    # now instead of spinning out the wait budget.
+                    await consumer_task
                 expected = await _events_for_jobs(conn, schema, job_ids)
                 if not expected:
                     return None
@@ -265,7 +267,6 @@ async def _run_events(
             gap_stream = client.watch_events(
                 after_id=stale_cursor,
                 poll_interval=0.02,
-                visibility_delay=timedelta(0),
             )
             async with contextlib.aclosing(gap_stream):
                 try:
