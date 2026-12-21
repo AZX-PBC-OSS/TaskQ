@@ -21,9 +21,11 @@ import json
 import os
 import signal
 import sys
+import traceback
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 from urllib.parse import parse_qsl, urlsplit
 from uuid import UUID
@@ -1115,8 +1117,9 @@ async def test_events_live_consumer_delivers_out_of_order_committed_events(
 
     Under concurrent worker execution, one transaction can allocate a lower
     ``job_events.id`` and commit slightly after a sibling holding a higher id.
-    Keeping the visibility-delay margin intact holds the higher-id row back
-    until the lower-id writer commits, so both events arrive in ascending order.
+    Keeping the default visibility-delay margin intact holds the higher-id row
+    back long enough for this lower-id writer to commit within the visibility-delay
+    bound, so both events arrive in ascending order.
     """
     schema = demo_database.schema
     cursor_path = tmp_path / "consumer-cursor.txt"
@@ -1198,6 +1201,111 @@ async def test_events_live_consumer_delivers_out_of_order_committed_events(
                 consumer_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError):
                     await consumer_task
+
+
+@pytest.mark.parametrize(
+    "failure_factory",
+    [
+        lambda: RuntimeError("database connection lost"),
+        lambda: TimeoutError("database command timeout"),
+    ],
+    ids=["runtime-error", "timeout-error"],
+)
+async def test_events_scenario_propagates_live_consumer_failure_and_closes_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_factory: Callable[[], Exception],
+) -> None:
+    """A dead live consumer fails fast with its original cause and still closes the connection."""
+    failure = failure_factory()
+    fail_consumer = asyncio.Event()
+    client_closed = False
+
+    class _FakeObservationConn:
+        def __init__(self) -> None:
+            self.closed = False
+            self.terminated = False
+
+        async def fetchrow(self, query: str, *args: object) -> dict[str, object]:
+            _ = (query, args)
+            return {"status": "succeeded"}
+
+        async def fetch(self, query: str, *args: object) -> list[dict[str, object]]:
+            _ = (query, args)
+            fail_consumer.set()
+            return []
+
+        async def close(self) -> None:
+            self.closed = True
+
+        def terminate(self) -> None:
+            self.terminated = True
+
+    class _FakeClient:
+        def __init__(self, *, dsn: str, schema: str, enable_redis: bool) -> None:
+            _ = (dsn, schema, enable_redis)
+            self._watch_calls = 0
+
+        async def __aenter__(self) -> _FakeClient:
+            return self
+
+        async def __aexit__(self, *exc_info: object) -> None:
+            nonlocal client_closed
+            _ = exc_info
+            client_closed = True
+
+        async def enqueue(
+            self, actor_ref: object, payload: object, *, tags: list[str]
+        ) -> SimpleNamespace:
+            _ = (actor_ref, payload, tags)
+            return SimpleNamespace(job_id=new_uuid())
+
+        async def watch_events(
+            self, *, after_id: int, poll_interval: float, batch_size: int
+        ) -> AsyncIterator[SimpleNamespace]:
+            _ = (after_id, poll_interval, batch_size)
+            self._watch_calls += 1
+            if self._watch_calls == 1:
+                yield SimpleNamespace(event_id=1)
+                return
+            await fail_consumer.wait()
+            raise failure
+
+    class _FakeWorker:
+        def is_running(self) -> bool:
+            return True
+
+        def log_tail(self) -> str:
+            return "worker-log-tail"
+
+    conn = _FakeObservationConn()
+
+    async def _fake_connect(dsn: str, **kwargs: object) -> _FakeObservationConn:
+        _ = (dsn, kwargs)
+        return conn
+
+    monkeypatch.setattr(asyncpg, "connect", _fake_connect)
+    monkeypatch.setattr(watch_events, "TaskQ", _FakeClient)
+
+    environment = DemoEnvironment(dsn="postgresql://example.invalid/taskq", schema="demo_schema")
+    with pytest.raises(watch_events.EventConsumerError) as exc_info:
+        async with asyncio.timeout(2.0):
+            await watch_events._run_events(
+                environment,
+                _FakeWorker(),  # type: ignore[arg-type]  # Why: minimal stand-in for WorkerProcess polling hooks.
+                tmp_path / "consumer-cursor.txt",
+            )
+
+    err = exc_info.value
+    assert not isinstance(err, TimeoutError)
+    assert "live event consumer failed" in str(err)
+    assert str(failure) in str(err)
+    assert "timed out waiting" not in str(err)
+    assert err.__cause__ is failure
+    cause_frames = [frame.name for frame in traceback.extract_tb(failure.__traceback__)]
+    assert "_consume_live" in cause_frames
+    assert conn.closed is True
+    assert client_closed is True
 
 
 async def test_isolation_scenario_aborts_for_each_and_contains_isolated_crash(

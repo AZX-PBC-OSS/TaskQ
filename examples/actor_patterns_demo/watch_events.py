@@ -29,6 +29,8 @@ from pydantic import BaseModel
 from examples._demo_runtime import (
     DemoEnvironment,
     WorkerProcess,
+    close_connection,
+    finish_cleanup,
     say,
     wait_for_job_terminal,
     wait_until,
@@ -131,6 +133,51 @@ async def _events_for_jobs(
     return [int(row["id"]) for row in rows]
 
 
+class EventConsumerError(RuntimeError):
+    """Raised when the background live event consumer stops before catching up."""
+
+
+def _consumer_failed_error(exc: Exception) -> EventConsumerError:
+    return EventConsumerError(f"live event consumer failed with {type(exc).__name__}: {exc}")
+
+
+def _raise_if_consumer_stopped(consumer_task: asyncio.Task[None]) -> None:
+    """Fail fast when the background consumer exits before catching up."""
+    if not consumer_task.done():
+        return
+    if consumer_task.cancelled():
+        raise EventConsumerError("live event consumer was cancelled before catching up")
+    exc = consumer_task.exception()
+    if exc is not None:
+        if isinstance(exc, Exception):
+            raise _consumer_failed_error(exc) from exc
+        raise exc
+    raise EventConsumerError("live event consumer exited unexpectedly before catching up")
+
+
+async def _stop_consumer(
+    consumer_task: asyncio.Task[None],
+    *,
+    reraise_failure: bool,
+) -> None:
+    """Cancel the live consumer task, finish its teardown, and surface unobserved failures."""
+    if consumer_task.done():
+        failure = None if consumer_task.cancelled() else consumer_task.exception()
+    else:
+        consumer_task.cancel()
+
+        async def _wait_done() -> BaseException | None:
+            await asyncio.wait({consumer_task})
+            return None if consumer_task.cancelled() else consumer_task.exception()
+
+        failure = await finish_cleanup(_wait_done())
+
+    if failure is not None and reraise_failure:
+        if isinstance(failure, Exception):
+            raise _consumer_failed_error(failure) from failure
+        raise failure
+
+
 async def _consume_live(client: TaskQ, consumer: CursorConsumer) -> None:
     stream = client.watch_events(
         after_id=consumer.persisted_cursor,
@@ -166,7 +213,6 @@ async def _run_events(
     schema = environment.schema
     _write_cursor(cursor_path, 0)
     conn = await asyncpg.connect(environment.dsn)
-    consumer_task: asyncio.Task[None] | None = None
     try:
         async with TaskQ(dsn=environment.dsn, schema=schema, enable_redis=False) as client:
             anchor = await client.enqueue(event_job, EventJobPayload(seq=0), tags=[JOB_TAG])
@@ -197,48 +243,50 @@ async def _run_events(
             )
 
             consumer_task = asyncio.create_task(_consume_live(client, consumer))
-            burst = []
-            for index in range(BURST_SIZE):
-                burst.append(
-                    await client.enqueue(event_job, EventJobPayload(seq=index + 1), tags=[JOB_TAG])
-                )
-            job_ids.extend(handle.job_id for handle in burst)
-            for handle in burst:
-                burst_row = await wait_for_job_terminal(
-                    conn, schema, handle.job_id, label="burst", worker=worker
-                )
-                if str(burst_row["status"]) != "succeeded":
-                    raise RuntimeError(
-                        f"burst job {handle.job_id} finished {burst_row['status']!r}"
+            try:
+                burst = []
+                for index in range(BURST_SIZE):
+                    burst.append(
+                        await client.enqueue(
+                            event_job, EventJobPayload(seq=index + 1), tags=[JOB_TAG]
+                        )
                     )
+                job_ids.extend(handle.job_id for handle in burst)
+                for handle in burst:
+                    burst_row = await wait_for_job_terminal(
+                        conn, schema, handle.job_id, label="burst", worker=worker
+                    )
+                    if str(burst_row["status"]) != "succeeded":
+                        raise RuntimeError(
+                            f"burst job {handle.job_id} finished {burst_row['status']!r}"
+                        )
 
-            async def _caught_up() -> list[int] | None:
-                if consumer_task.done():
-                    # A dead consumer never catches up: re-raise its failure
-                    # now instead of spinning out the wait budget.
-                    await consumer_task
-                expected = await _events_for_jobs(conn, schema, job_ids)
-                if not expected:
-                    return None
-                if not set(expected) <= consumer.processed_event_ids:
-                    return None
-                if consumer.persisted_cursor < expected[-1]:
-                    return None
-                return expected
+                async def _caught_up() -> list[int] | None:
+                    _raise_if_consumer_stopped(consumer_task)
+                    expected = await _events_for_jobs(conn, schema, job_ids)
+                    if not expected:
+                        return None
+                    if not set(expected) <= consumer.processed_event_ids:
+                        return None
+                    if consumer.persisted_cursor < expected[-1]:
+                        return None
+                    return expected
 
-            expected_ids = await wait_until(
-                "the resumed consumer to catch up with every committed event",
-                _caught_up,
-                worker=worker,
-            )
+                expected_ids = await wait_until(
+                    "the resumed consumer to catch up with every committed event",
+                    _caught_up,
+                    worker=worker,
+                )
+            except BaseException:
+                await _stop_consumer(consumer_task, reraise_failure=False)
+                raise
+            else:
+                await _stop_consumer(consumer_task, reraise_failure=True)
+
             say(
                 "The resumed consumer caught up under churn, deduplicating the "
                 "redelivered event by event_id."
             )
-
-            consumer_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await consumer_task
 
             cursor_file_value = _read_cursor(cursor_path)
 
@@ -297,8 +345,4 @@ async def _run_events(
                 gap_error_pruned_through_id=gap_error_pruned_through_id,
             )
     finally:
-        if consumer_task is not None:
-            consumer_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await consumer_task
-        await conn.close()
+        await finish_cleanup(close_connection(conn))
