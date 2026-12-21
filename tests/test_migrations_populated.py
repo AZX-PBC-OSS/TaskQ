@@ -10,10 +10,13 @@ key in the assertion message.
 
 Two tiers live here:
 
-* ``test_seed_data_is_deterministic`` - pure (no PG) contract for the row
-  generator: identical output across calls, globally-unique idempotency
-  keys, exact status distribution, and no singleton-metadata on
-  active-status rows (which ``jobs_singleton_uniq`` would reject).
+* Pure (no PG) contracts for the seeder: ``test_seed_data_is_deterministic``
+  (identical output across calls, globally-unique idempotency keys, exact
+  status distribution, and no singleton-metadata on active-status rows,
+  which ``jobs_singleton_uniq`` would reject) and
+  ``test_stepwise_seed_volume_stays_within_budget`` (the derived per-slice
+  volumes keep the full chain's seeded population inside its runtime
+  envelope, however many migrations accumulate).
 * ``test_bundled_migrations_apply_stepwise_onto_populated_database`` - the
   integration harness: stepwise apply + per-step invariants + per-step
   seeding, then a final integrity pass and a functional smoke through the
@@ -21,8 +24,11 @@ Two tiers live here:
   on a fully-migrated populated DB is a safe no-op).
 
 Runtime budget: the module must stay under ~45s (CI runs ``pytest -n 2``).
-Tune only via the ``SEED_*`` volume knobs below - halve ``SEED_JOBS``
-first, trim ``SEED_EVENTS_PER_JOB`` second.
+Per-slice seed volumes are DERIVED from one cumulative jobs budget divided
+by the discovered migration count (see the volume knobs below), so the
+seeded population - and the runtime it drives - stays roughly constant as
+bundled migrations accumulate. To spend less time, lower the cumulative
+budget; the per-slice knobs follow from it.
 """
 
 from __future__ import annotations
@@ -56,16 +62,29 @@ from taskq.worker.deps import open_worker_deps
 pytestmark = pytest.mark.integration
 
 # ── Volume knobs ──────────────────────────────────────────────────────────
-# Tunable in one place. SEED_JOBS is per slice; across the full stepwise run
-# ~10k active-status rows land in the hot partial indexes (dispatch /
-# scheduled-wake / running-lock), which is the volume that matters for
-# index-building migrations. Keep SEED_JOBS a multiple of 100: the status
-# wheel below then yields the declared distribution exactly.
+# DERIVED from one cumulative budget, not hand-tuned: the harness seeds a
+# slice after every discovered migration, so fixed per-slice counts scale
+# total seeded rows linearly with the migration count (and the per-step
+# count(*) scans quadratically) - the growth that took this module from
+# ~45s at 6 bundled migrations to a 300s CI timeout at 118. The budget
+# below caps TOTAL jobs across one full stepwise run; dividing it by the
+# discovered count holds population (and runtime) steady as migrations
+# accumulate. SEED_JOBS stays a multiple of 100 with a floor of 100 (the
+# status wheel then yields its declared distribution exactly, and the
+# running-slot / spot-check wheel positions keep their rows), and
+# test_stepwise_seed_volume_stays_within_budget fails loudly once growth
+# outpaces what that floor can absorb. Across the full run ~12k
+# active-status rows land in the hot partial indexes (dispatch /
+# scheduled-wake / running-lock) - the volume that matters for
+# index-building migrations.
 
-SEED_JOBS = 7_000
-SEED_EVENTS_PER_JOB = 2
-SEED_ATTEMPTS = 2_000
-SEED_ARCHIVE_ROWS = 1_000
+_MIGRATION_COUNT = len(migrate_mod.discover())
+_STEPWISE_RUN_JOBS_BUDGET = 48_000
+SEED_JOBS = max(100, _STEPWISE_RUN_JOBS_BUDGET // _MIGRATION_COUNT // 100 * 100)
+# Slice shape below the jobs knob: attempts cover each slice's first
+# quarter of jobs; archive rows are an eighth of the slice.
+SEED_ATTEMPTS = SEED_JOBS // 4
+SEED_ARCHIVE_ROWS = SEED_JOBS // 8
 
 # Declared status distribution (percent). The stepwise harness's job: prove
 # migrations behave against terminal rows (result/error payloads), active
@@ -313,7 +332,8 @@ def _generate_slice(slice_id: int, *, now: datetime) -> _SliceSeed:
         # Kinds per the job_events contract comment: state_change (a subset
         # with detail->>'reason'='lock_expired' so 01.00.02_01's partial
         # reclaim index has real rows to index when it builds), progress,
-        # cancel_request, heartbeat_miss.
+        # cancel_request, heartbeat_miss. Each job gets exactly two events:
+        # this observed event and the state_change transition below.
         kind = ("state_change", "progress", "cancel_request", "heartbeat_miss")[i % 4]
         if kind == "state_change":
             detail: dict[str, object] = {
@@ -557,16 +577,22 @@ _JSONB_COLUMNS: dict[str, frozenset[str]] = {
 }
 
 
-async def _live_columns(conn: asyncpg.Connection, schema: str, table: str) -> set[str]:
+async def _live_columns(
+    conn: asyncpg.Connection, schema: str, tables: list[str]
+) -> dict[str, set[str]]:
+    """Live columns for every seeded table, in one catalog round trip."""
     rows = await conn.fetch(
         """
-        SELECT column_name FROM information_schema.columns
-        WHERE table_schema = $1 AND table_name = $2
+        SELECT table_name, column_name FROM information_schema.columns
+        WHERE table_schema = $1 AND table_name = ANY($2::text[])
         """,
         schema,
-        table,
+        tables,
     )
-    return {str(r["column_name"]) for r in rows}
+    live: dict[str, set[str]] = {table: set() for table in tables}
+    for r in rows:
+        live[str(r["table_name"])].add(str(r["column_name"]))
+    return live
 
 
 async def _seed_slice(
@@ -602,9 +628,9 @@ async def _seed_slice(
         ("rate_limit_buckets", _RATE_LIMIT_COLUMNS, seed.rate_limit_buckets),
         ("reservation_slots", _RESERVATION_COLUMNS, seed.reservation_slots),
     ]
+    live_columns = await _live_columns(conn, schema, [table for table, _, _ in plan])
     for table, superset, rows in plan:
-        live = await _live_columns(conn, schema, table)
-        columns = [c for c in superset if c in live]
+        columns = [c for c in superset if c in live_columns[table]]
         jsonb = _JSONB_COLUMNS[table]
         records = [
             tuple(
@@ -817,6 +843,54 @@ def test_seed_data_is_deterministic() -> None:
             assert not metadata.get("singleton"), (
                 f"active-status job {row['id']} must not carry singleton metadata"
             )
+
+
+def test_stepwise_seed_volume_stays_within_budget() -> None:
+    """Cumulative volume seeded across every discovered migration stays within
+    the stepwise harness's population envelope.
+
+    The stepwise integration test seeds one slice after every migration in
+    ``migrate_mod.discover()``. Fixed per-slice row counts scale total seeded
+    rows linearly (and per-step ``SELECT count(*)`` scans quadratically) with
+    the migration count, pushing the test past the 300s CI timeout as
+    migrations accumulate. The harness must keep hot partial indexes genuinely
+    populated while bounding cumulative volume across the full chain.
+    """
+    fixed_now = datetime(2026, 3, 1, tzinfo=UTC)
+    migration_count = len(migrate_mod.discover())
+    sample = _generate_slice(0, now=fixed_now)
+
+    jobs_per_slice = len(sample.jobs)
+    assert jobs_per_slice >= 100 and jobs_per_slice % 100 == 0, (
+        f"each slice must cover at least one full 100-slot status wheel, got {jobs_per_slice}"
+    )
+    assert len(sample.job_events) >= jobs_per_slice, (
+        "each slice must seed at least one job_events row per job"
+    )
+    assert len(sample.job_attempts) > 0, "each slice must seed job_attempts rows"
+    assert len(sample.jobs_archive) > 0, "each slice must seed jobs_archive rows"
+
+    active_per_slice = sum(1 for row in sample.jobs if str(row["status"]) in _ACTIVE_STATUSES)
+    total_jobs = jobs_per_slice * migration_count
+    total_active_jobs = active_per_slice * migration_count
+    total_rows = (
+        jobs_per_slice
+        + len(sample.job_events)
+        + len(sample.job_attempts)
+        + len(sample.jobs_archive)
+        + len(sample.job_attempts_archive)
+    ) * migration_count
+
+    assert 5_000 <= total_active_jobs <= 20_000, (
+        f"stepwise run across {migration_count} migrations seeds {total_active_jobs:,} "
+        f"active-status jobs ({total_jobs:,} total jobs); expected 5,000..20,000 active "
+        "rows so hot partial indexes are exercised without blowing the runtime budget"
+    )
+    assert total_rows <= 300_000, (
+        f"stepwise run across {migration_count} migrations seeds {total_rows:,} cumulative "
+        "rows across jobs/events/attempts/archive; expected <= 300,000 rows to stay within "
+        "the module runtime budget"
+    )
 
 
 # ── Tier 2: stepwise apply onto populated data ────────────────────────────
