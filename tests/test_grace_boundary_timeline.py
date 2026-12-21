@@ -53,6 +53,7 @@ import socket
 import subprocess
 import sys
 import time
+from collections.abc import Sequence
 from datetime import timedelta
 from pathlib import Path
 
@@ -62,6 +63,7 @@ from pydantic import BaseModel
 
 from taskq._ids import new_uuid
 from taskq.actor import actor
+from taskq.actor_config import actor_config_from_ref
 from taskq.client import JobsClient
 from taskq.context import JobContext
 from taskq.retry import RetryPolicy
@@ -71,7 +73,9 @@ from taskq.testing.fixtures import (
     _open_pg_backend_on_schema,  # pyright: ignore[reportPrivateUsage]  # Why: the driver's own backend on the module schema, the surface every conservation pin drives enqueues through.
 )
 from taskq.testing.health import unique_health_sock_path
+from taskq.testing.pg import create_worker
 from taskq.worker.run import _main
+from taskq.worker.startup import sync_actor_config
 
 pytestmark = pytest.mark.integration
 
@@ -393,6 +397,33 @@ async def _wait_attempt_run(
     )
 
 
+async def _wait_bodies_started(
+    conn: asyncpg.Connection, schema: str, job_ids: Sequence[object], cap_secs: float = 20.0
+) -> None:
+    """Wait until every claimed job's attempt-1 body-run row has committed.
+
+    ``_wait_running`` observes the producer's claim write, not the
+    consumer: a signal fired on it alone can land inside the
+    claim-to-body-insert window (taken, registered, body not yet
+    persisted) and interrupt an attempt whose ledger row is not there
+    yet. Every externally signalled shape synchronizes here first, so
+    the drain's graces and the ledger assertions measure a body that
+    provably started.
+    """
+    missing = list(job_ids)
+    deadline = time.monotonic() + cap_secs
+    while missing and time.monotonic() < deadline:
+        missing = [j for j in missing if not await _body_run_count(conn, schema, j, attempt=1)]
+        if not missing:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(
+        f"{len(missing)} of {len(job_ids)} claimed jobs never persisted an "
+        f"attempt-1 body run within {cap_secs}s (the claim never reached the "
+        f"actor body): {missing}"
+    )
+
+
 async def _wait_terminal(
     conn: asyncpg.Connection, schema: str, tag: str, status: str, want: int, cap_secs: float
 ) -> None:
@@ -484,11 +515,11 @@ async def _assert_drained_job_conserved(
 
     1. ``succeeded`` - the job finished within the graces and terminalised:
        the original single-form pin, byte-identical.
-    2. ``pending`` - the DRAINING hand-back: SIGTERM landed while the row
-       was claimed but still parked in local_queue (the claim-to-take
-       window: the claim commits before the consumer takes, and
-       ``_wait_running`` fires the signal the instant the DB says
-       running). The hand-back deliberately re-pends parked rows
+    2. ``pending`` - one of two doors, split by the interrupt stamp.
+       ``interrupt_count == 0`` is the DRAINING hand-back: SIGTERM landed
+       while the row was claimed but still parked in local_queue (the
+       claim-to-take window: the claim commits before the consumer takes
+       it). The hand-back deliberately re-pends parked rows
        (``held_ids`` covers registered consumers and claim intents, not
        queued ones), the consumer's post-take stop-check declines the
        stale copy, and the row goes back to the fleet with the claim's
@@ -496,6 +527,13 @@ async def _assert_drained_job_conserved(
        (a run under a refunded attempt with no successor is a lost
        verdict, the defect class the tooth hunts), no attempt row, the
        lock cleared, no interrupt/reclaim/succeeded event anywhere.
+       ``interrupt_count == 1`` is FORCING's zero-hold interrupt release:
+       the body ran and unwound inside the cleanup grace with no pending
+       sync/tx/body handle to hold the release open, so the attempt goes
+       back pending immediately - spent, not refunded, its verdict the
+       interrupt audit. Teeth: exactly one body run, no attempt row (an
+       interruption is not an execution outcome), the lock cleared, no
+       succeeded verdict, the release's own ``interrupted`` audit present.
     3. ``scheduled`` - the RELEASING interrupt-release: the unwind
        outlasted the cancellation and cleanup graces (wall-clock graces
        on a runner whose loop was starved - the #523 lesson: every
@@ -546,6 +584,41 @@ async def _assert_drained_job_conserved(
         return
 
     if status == "pending":
+        if row["interrupt_count"] == 1:
+            # FORCING's zero-hold interrupt release: the body ran once,
+            # unwound inside the cleanup grace, nothing held a hold open.
+            # The spent attempt stands un-refunded and the row is
+            # claimable again immediately.
+            assert await _body_run_count(conn, schema, job_id) == 1, (
+                "an interrupt release stamped an attempt whose body never ran: "
+                "the interrupt landed inside the claim-to-take window, where "
+                "the hand-back - not the release - owns the row"
+            )
+            assert row["attempt"] == 1, (
+                f"the release refunded an executed attempt: attempt {row['attempt']}"
+            )
+            attempts = await _attempt_rows(conn, schema, job_id)
+            assert len(attempts) == 0, (
+                f"an interruption is not an execution outcome, but the release "
+                f"grew an attempt ledger: {attempts}"
+            )
+            assert row["locked_by_worker"] is None, "the release left the row locked"
+            assert row["lock_expires_at"] is None, "the release left a lease on the row"
+            assert row["finished_at"] is None, "the release manufactured a finish stamp"
+            assert (
+                await _event_count(conn, schema, job_id, "detail->>'reason' = 'interrupted'") >= 1
+            ), "the release wrote no interrupted audit"
+            assert (
+                await _event_count(
+                    conn,
+                    schema,
+                    job_id,
+                    "kind = 'state_change' AND detail->>'to_state' = 'succeeded'",
+                )
+                == 0
+            ), "the released row also carries a succeeded verdict: a double verdict"
+            return
+
         # The hand-back's premise, in data: the claim never reached an
         # actor. A body run here is an executed attempt whose verdict
         # went nowhere - the run is lost to the ledger and a successor
@@ -606,8 +679,9 @@ async def _assert_drained_job_conserved(
 
     raise AssertionError(
         f"a drained job was left {status!r}: neither terminal nor a documented "
-        "hand-back (pending: the claimed-but-unstarted DRAINING hand-back; "
-        "scheduled: the graces-expired interrupt release) - a lost job"
+        "hand-back (pending: the claimed-but-unstarted DRAINING hand-back or "
+        "FORCING's zero-hold interrupt release; scheduled: the graces-expired "
+        "interrupt release) - a lost job"
     )
 
 
@@ -658,6 +732,7 @@ async def test_sigterm_with_jobs_finishing_within_grace_drains_to_terminal(
                 job_ids.append(handle.job_id)
 
             await _wait_running(conn, schema, tag, want=2)
+            await _wait_bodies_started(conn, schema, job_ids)
 
             t0 = time.monotonic()
             proc.send_signal(signal.SIGTERM)
@@ -733,6 +808,7 @@ async def test_grace_expiry_hard_exit_requeues_within_derived_hold_bound(
             job_id = handle.job_id
 
             await _wait_running(conn, schema, tag, want=1)
+            await _wait_bodies_started(conn, schema, [job_id])
 
             # The rolling-deploy shape: the replacement is already up before
             # the hard exit, so the measured pickup is the recovery
@@ -1076,6 +1152,7 @@ async def test_kill_mid_cancel_ladder_strands_nothing_loses_no_cancel(
             plain_id = handle_b.job_id
 
             await _wait_running(conn, schema, tag, want=2)
+            await _wait_bodies_started(conn, schema, [requested_id, plain_id])
 
             successor = await _start_successor(
                 pg_dsn,
@@ -1243,6 +1320,7 @@ async def test_immediate_kill_pure_lease_lapse_conserves_and_requeues_in_bound(
                 job_ids.append(handle.job_id)
 
             await _wait_running(conn, schema, tag, want=2)
+            await _wait_bodies_started(conn, schema, job_ids)
 
             successor = await _start_successor(
                 pg_dsn,
@@ -1329,5 +1407,126 @@ async def test_immediate_kill_pure_lease_lapse_conserves_and_requeues_in_bound(
             os.unlink(sock)
             os.unlink(succ_sock)
         await conn.execute(f'DELETE FROM "{schema}".jobs WHERE tags @> ARRAY[$1::text]', tag)
+        await conn.execute(f'DROP TABLE IF EXISTS "{schema}".consv_body_runs')
+        await conn.close()
+
+
+@pytest.mark.timeout(180)
+async def test_sigterm_drain_waits_for_body_run_before_signalling(
+    pg_dsn: str,
+    module_pg_schema: ModulePgSchema,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """SIGTERM must not be requested while body-run persistence is blocked."""
+    schema = module_pg_schema.schema_name
+    trial = 99
+    tag = f"{_TAG}-s1-{trial}"
+    inserts_blocked = asyncio.Event()
+    early_signals: list[int] = []
+
+    conn = await asyncpg.connect(pg_dsn)
+    try:
+        await _create_body_runs(conn, schema)
+    finally:
+        await conn.close()
+
+    real_send_signal = subprocess.Popen.send_signal
+
+    def _record_signal_while_inserts_blocked(proc: subprocess.Popen[bytes], sig: int) -> None:
+        if inserts_blocked.is_set():
+            early_signals.append(sig)
+        real_send_signal(proc, sig)
+
+    monkeypatch.setattr(subprocess.Popen, "send_signal", _record_signal_while_inserts_blocked)
+
+    async def _block_inserts_until_claimed() -> None:
+        lock_conn = await asyncpg.connect(pg_dsn)
+        try:
+            async with lock_conn.transaction():
+                # SHARE blocks INSERT but lets the test observe the claim.
+                await lock_conn.execute(f'LOCK TABLE "{schema}".consv_body_runs IN SHARE MODE')
+                inserts_blocked.set()
+                await _wait_running(lock_conn, schema, tag, want=2)
+        finally:
+            inserts_blocked.clear()
+            await lock_conn.close()
+
+    blocker = asyncio.create_task(_block_inserts_until_claimed(), name="grace-body-insert-lock")
+    try:
+        await asyncio.wait_for(inserts_blocked.wait(), timeout=20.0)
+        await test_sigterm_with_jobs_finishing_within_grace_drains_to_terminal(
+            pg_dsn,
+            module_pg_schema,
+            tmp_path,
+            trial=trial,
+        )
+        await blocker
+        assert not early_signals, (
+            "SIGTERM was requested after the claim but before the body-run rows could commit"
+        )
+    finally:
+        if not blocker.done():
+            blocker.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await blocker
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP TABLE IF EXISTS "{schema}".consv_body_runs')
+        finally:
+            await cleanup.close()
+
+
+@pytest.mark.timeout(180)
+async def test_assert_drained_job_conserved_accepts_zero_hold_interrupt_release(
+    pg_dsn: str,
+    module_pg_schema: ModulePgSchema,
+) -> None:
+    """An async actor cancelled during FORCING unwinds cleanly and releases with
+    hold=0, landing in status='pending' with attempt=1, interrupt_count=1, and
+    one body-run row. _assert_drained_job_conserved must recognize this valid
+    interrupt-release outcome separately from an unstarted DRAINING hand-back."""
+    schema = module_pg_schema.schema_name
+    tag = f"{_TAG}-hold0-interrupt"
+    conn = await asyncpg.connect(pg_dsn)
+    stack, _deps, backend = await _open_pg_backend_on_schema(pg_dsn, schema)
+    worker_id = new_uuid()
+    try:
+        await _create_body_runs(conn, schema)
+        await sync_actor_config(conn, [actor_config_from_ref(grace_tail)], schema=schema)
+        await create_worker(conn, schema, worker_id)
+        client = JobsClient(backend)
+        handle = await client.enqueue(grace_tail, ConsvPayload(calls=6), tags=[tag])
+        job_id = handle.job_id
+
+        claimed = await backend.dispatch_batch(
+            worker_id,
+            [_QUEUE],
+            limit=1,
+            lock_lease=timedelta(seconds=5),
+        )
+        assert len(claimed) == 1 and claimed[0].id == job_id
+
+        await conn.execute(
+            f'INSERT INTO "{schema}".consv_body_runs (job_id, attempt, run_token) '
+            "VALUES ($1, $2, $3)",
+            job_id,
+            1,
+            new_uuid(),
+        )
+        outcome = await backend.mark_interrupted(
+            job_id,
+            worker_id,
+            attempt=1,
+            claim_epoch=claimed[0].claim_epoch,
+            hold=timedelta(0),
+        )
+        assert outcome == "pending"
+
+        await _assert_drained_job_conserved(conn, schema, job_id)
+    finally:
+        await stack.aclose()
+        await conn.execute(f'DELETE FROM "{schema}".jobs WHERE tags @> ARRAY[$1::text]', tag)
+        await conn.execute(f'DELETE FROM "{schema}".workers WHERE id = $1', worker_id)
         await conn.execute(f'DROP TABLE IF EXISTS "{schema}".consv_body_runs')
         await conn.close()

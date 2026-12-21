@@ -26,6 +26,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import time
+from typing import Any
 
 import asyncpg
 import pytest
@@ -33,6 +34,7 @@ import pytest
 from taskq._ids import new_base62, new_uuid
 from taskq.backend.clock import SystemClock
 from taskq.testing.fixtures import _create_worker, _open_pg_backend
+from taskq.worker.deps import WorkerDeps
 from taskq.worker.leader import MaintenanceLeader
 
 pytestmark = pytest.mark.integration
@@ -55,6 +57,7 @@ async def test_dead_leader_demotes_within_heartbeat_plus_command_timeout(
     shutdown = asyncio.Event()
     leader: MaintenanceLeader | None = None
     task: asyncio.Task[None] | None = None
+    demote_observer: asyncio.Task[None] | None = None
     try:
         worker_id = new_uuid()
         async with deps.dispatcher_pool.acquire() as conn:
@@ -80,20 +83,34 @@ async def test_dead_leader_demotes_within_heartbeat_plus_command_timeout(
                 await asyncio.sleep(0.2)
         assert pid is not None, "could not read the leader_conn backend pid"
 
+        # Observe the demote on LeaderFlag's own release edge, armed
+        # before the kill: after a failed renewal the election loop
+        # reconnects and re-elects with no tick sleep, so is_leader can
+        # pulse True -> False -> True inside one poll sample (or before a
+        # post-close poll even starts). A waiter parked on ``demoted``
+        # stays woken through the re-elect, and ``demotion_count``
+        # latches the transition.
+        demotions_before = deps.is_leader.demotion_count
+        demote_instant: list[float] = []
+
+        async def _observe_demote_edge() -> None:
+            await deps.is_leader.demoted.wait()
+            demote_instant.append(time.monotonic())
+
+        demote_observer = asyncio.create_task(_observe_demote_edge(), name="rt-demote-edge")
+        await asyncio.sleep(0)  # park the waiter's future before the kill
+
         admin = await asyncpg.connect(str(deps.settings.pg_dsn_direct))
         try:
+            # The window opens when the lock-holding backend dies: anchor
+            # the clock at the kill, not after the admin round trip.
+            t_kill = time.monotonic()
             await admin.fetchval("SELECT pg_terminate_backend($1)", pid)
         finally:
             await admin.close()
 
-        t_kill = time.monotonic()
-        cleared_at: float | None = None
-        while time.monotonic() - t_kill < demote_bound + 1.0:
-            if not deps.is_leader.is_set():
-                cleared_at = time.monotonic()
-                break
-            await asyncio.sleep(0.02)
-        assert cleared_at is not None, (
+        done, _pending = await asyncio.wait({demote_observer}, timeout=demote_bound + 1.0)
+        assert demote_observer in done, (
             "CONTRACT: after the leader's election connection dies, the pod must "
             "demote (clear is_leader) within heartbeat_interval + "
             f"dispatcher_command_timeout = {heartbeat}s + {command_timeout}s - that is "
@@ -101,6 +118,10 @@ async def test_dead_leader_demotes_within_heartbeat_plus_command_timeout(
             "promote after the lock-holding backend died, so the overlap lasts "
             "exactly as long as the dead holder still acts as leader); the failover "
             "SLA in leader.py's docstring promises 'PG failover ≤ heartbeat_interval'"
+        )
+        cleared_at = demote_instant[0]
+        assert deps.is_leader.demotion_count > demotions_before, (
+            "the demote edge fired without a counted leadership transition"
         )
         assert cleared_at - t_kill <= demote_bound, (
             f"demote took {cleared_at - t_kill:.2f}s, bound is {demote_bound:.2f}s - "
@@ -112,6 +133,10 @@ async def test_dead_leader_demotes_within_heartbeat_plus_command_timeout(
         # pod re-establishes leadership on its next election cycle.
         await asyncio.wait_for(deps.is_leader.wait(), timeout=2 * heartbeat + 2.0)
     finally:
+        if demote_observer is not None and not demote_observer.done():
+            demote_observer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await demote_observer
         if task is not None:
             shutdown.set()
             try:
@@ -128,3 +153,65 @@ async def test_dead_leader_demotes_within_heartbeat_plus_command_timeout(
             await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
         finally:
             await cleanup.close()
+
+
+async def test_dead_leader_demote_observed_when_reelection_completes_before_admin_close(
+    pg_dsn: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When the dead leader demotes and re-elects before admin.close() returns,
+    the demote-window test must still observe the transition deterministically
+    rather than missing it in a post-close poll loop."""
+    import tests.test_rt_leader_demote_window as mod
+
+    captured_deps: list[WorkerDeps] = []
+    real_open_pg_backend = mod._open_pg_backend
+
+    async def _capturing_open_pg_backend(*args: Any, **kwargs: Any) -> Any:
+        result = await real_open_pg_backend(*args, **kwargs)
+        captured_deps.append(result[1])
+        return result
+
+    real_connect = asyncpg.connect
+    armed = False
+
+    class _BarrierAdminConn:
+        def __init__(self, inner: asyncpg.Connection, deps: WorkerDeps) -> None:
+            self._inner = inner
+            self._deps = deps
+            self._terminated = False
+            self._before_demotions = deps.is_leader.demotion_count
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+        async def fetchval(self, query: str, *args: Any, **kwargs: Any) -> Any:
+            if "pg_terminate_backend" in query:
+                self._terminated = True
+                self._before_demotions = self._deps.is_leader.demotion_count
+            return await self._inner.fetchval(query, *args, **kwargs)
+
+        async def close(self, *args: Any, **kwargs: Any) -> Any:
+            if self._terminated:
+                deadline = time.monotonic() + 5.0
+                while self._deps.is_leader.demotion_count <= self._before_demotions:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        break
+                    await asyncio.wait_for(self._deps.is_leader.demoted.wait(), timeout=remaining)
+                remaining = max(deadline - time.monotonic(), 0.1)
+                await asyncio.wait_for(self._deps.is_leader.wait(), timeout=remaining)
+            return await self._inner.close(*args, **kwargs)
+
+    async def _wrapping_connect(*args: Any, **kwargs: Any) -> Any:
+        nonlocal armed
+        conn = await real_connect(*args, **kwargs)
+        if not armed and captured_deps and captured_deps[0].is_leader.is_set():
+            armed = True
+            return _BarrierAdminConn(conn, captured_deps[0])
+        return conn
+
+    monkeypatch.setattr(mod, "_open_pg_backend", _capturing_open_pg_backend)
+    monkeypatch.setattr(asyncpg, "connect", _wrapping_connect)
+
+    await test_dead_leader_demotes_within_heartbeat_plus_command_timeout(pg_dsn)
