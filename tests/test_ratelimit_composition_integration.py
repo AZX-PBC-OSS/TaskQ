@@ -296,10 +296,7 @@ async def test_redis_dies_post_actor(
 # ── Composition invariants (Hypothesis) ────────────────────────────
 
 
-_IDENTIFIER_ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_0123456789"
-
-
-@settings(max_examples=20)
+@settings(max_examples=20, deadline=None)
 @given(
     n_rate_limits=integers(min_value=0, max_value=3),
     m_reservations=integers(min_value=0, max_value=3),

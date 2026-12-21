@@ -945,8 +945,17 @@ async def test_snooze_deterministic_outcome(
 
 Tips for TaskQ property tests:
 
-- Use `@settings(max_examples=200, deadline=None)`: async tests and Postgres latency make
-  Hypothesis's default deadline flaky.
+- In a standalone or downstream suite, pass `deadline=None` on `@settings` as the
+  recipe above does, or register a `deadline=None` profile in your own `conftest.py`.
+  Hypothesis's built-in `default` profile enforces a 200ms per-example deadline
+  locally, and a cold first example under parallel load can trip it. Inside TaskQ's
+  own repository the root `conftest.py` re-registers the `default` profile with
+  `deadline=None`, so writing `@settings(max_examples=200)` is enough there. That
+  profile matches CI's deadline only and keeps local randomization and the local
+  example database intact, unlike Hypothesis's built-in `ci` profile, which also
+  derandomizes and disables the example database. Pass an explicit `deadline=` only
+  for a property with a declared latency contract (a per-test setting always
+  overrides the profile).
 - Use `allow_nan=False, allow_infinity=False` on `st.floats` to avoid `timedelta` edge
   cases.
 - Use `assume()` to exclude ranges where the invariant is ambiguous, such as the band

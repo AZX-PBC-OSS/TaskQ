@@ -433,3 +433,231 @@ def test_index_audit_collects_core_pins_without_fastapi_extra() -> None:
     assert marked == expected_marked, (
         f"only the admin triage plan pins should carry @pytest.mark.fastapi; got {sorted(marked)}"
     )
+
+
+#: Environment variables that activate Hypothesis's built-in ``ci`` profile.
+_HYPOTHESIS_CI_ENV_VARS: tuple[str, ...] = (
+    "CI",
+    "__TOX_ENVIRONMENT_VARIABLE_ORIGINAL_CI",
+    "TF_BUILD",
+    "bamboo.buildKey",
+    "BUILDKITE",
+    "CIRCLECI",
+    "CIRRUS_CI",
+    "CODEBUILD_BUILD_ID",
+    "GITHUB_ACTIONS",
+    "GITLAB_CI",
+    "HEROKU_TEST_RUN_ID",
+    "TEAMCITY_VERSION",
+)
+
+
+def _child_env_without_ci(**overrides: str) -> dict[str, str]:
+    """Child pytest environment with all Hypothesis CI detection vars removed."""
+    env = _child_env()
+    for var in _HYPOTHESIS_CI_ENV_VARS:
+        env.pop(var, None)
+    env.update(overrides)
+    return env
+
+
+def test_root_plugin_disables_default_hypothesis_deadline_locally(tmp_path: Path) -> None:
+    """Root pytest configuration disables Hypothesis's default per-example
+    deadline for local runs while preserving the ``ci`` profile, CLI profile
+    selection, and explicit per-test finite deadlines.
+
+    Uses a controlled ``time.perf_counter`` (zero real sleeps) where the first
+    example appears to take 300ms and its replay 10ms, reproducing the exact
+    ``DeadlineExceeded`` / ``FlakyFailure`` failure mode deterministically.
+    """
+    test_module_source = textwrap.dedent(
+        """
+        import json
+        import os
+        import time
+        from collections.abc import Iterator
+        from pathlib import Path
+
+        import pytest
+        from hypothesis import HealthCheck, given, settings
+        from hypothesis import strategies as st
+
+        _CLOCK = [100.0]
+        _ACTIVE_CALLS = [0]
+        _FINITE_CALLS = [0]
+
+
+        @pytest.fixture(scope="module", autouse=True)
+        def _controlled_perf_counter() -> Iterator[None]:
+            mp = pytest.MonkeyPatch()
+            mp.setattr(time, "perf_counter", lambda: _CLOCK[0])
+            try:
+                yield
+            finally:
+                mp.undo()
+
+
+        @given(x=st.integers(min_value=0, max_value=10))
+        def test_slow_first_example_under_active_profile(x: int) -> None:
+            _ = x
+            _ACTIVE_CALLS[0] += 1
+            _CLOCK[0] += 0.30 if _ACTIVE_CALLS[0] == 1 else 0.01
+            report_path = os.environ.get("TASKQ_TEST_HYPOTHESIS_REPORT")
+            if report_path and _ACTIVE_CALLS[0] == 1:
+                active = settings.default
+                payload = {
+                    "profile": settings.get_current_profile_name(),
+                    "deadline": None if active.deadline is None else active.deadline.total_seconds(),
+                    "derandomize": active.derandomize,
+                    "has_database": active.database is not None,
+                    "print_blob": active.print_blob,
+                    "suppress_too_slow": HealthCheck.too_slow in active.suppress_health_check,
+                }
+                Path(report_path).write_text(json.dumps(payload), encoding="utf-8")
+
+
+        @settings(deadline=200)
+        @given(x=st.integers(min_value=0, max_value=10))
+        def test_explicit_finite_deadline_override(x: int) -> None:
+            _ = x
+            _FINITE_CALLS[0] += 1
+            _CLOCK[0] += 0.30 if _FINITE_CALLS[0] == 1 else 0.01
+        """
+    )
+    root_conftest_proxy = textwrap.dedent(
+        """
+        import importlib.util
+        import sys
+
+        spec = importlib.util.spec_from_file_location(
+            "taskq_root_pytest_plugin", __REPO_ROOT__ + "/conftest.py"
+        )
+        root = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = root
+        spec.loader.exec_module(root)
+        for name in ("pytest_addoption", "pytest_configure"):
+            globals()[name] = getattr(root, name)
+        """
+    ).replace("__REPO_ROOT__", repr(str(_REPO_ROOT)))
+
+    def _run_case(
+        case_name: str,
+        node_name: str,
+        *,
+        with_root_plugin: bool,
+        env: dict[str, str],
+        extra_args: tuple[str, ...] = (),
+    ) -> tuple[subprocess.CompletedProcess[str], dict[str, object] | None]:
+        case_dir = tmp_path / case_name
+        case_dir.mkdir()
+        if with_root_plugin:
+            (case_dir / "conftest.py").write_text(root_conftest_proxy, encoding="utf-8")
+        test_file = case_dir / "test_hypothesis_deadline.py"
+        test_file.write_text(test_module_source, encoding="utf-8")
+        report_file = case_dir / "report.json"
+        run_env = {**env, "TASKQ_TEST_HYPOTHESIS_REPORT": str(report_file)}
+        result = subprocess.run(  # noqa: S603  # Why: fixed interpreter and flags over a test-owned temp directory; no shell or untrusted input.
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                f"{test_file}::{node_name}",
+                f"--confcutdir={case_dir}",
+                "-p",
+                "no:cacheprovider",
+                "-p",
+                "no:randomly",
+                "-q",
+                "--no-header",
+                *extra_args,
+            ],
+            cwd=case_dir,
+            env=run_env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+            check=False,
+        )
+        report: dict[str, object] | None = None
+        if report_file.exists():
+            report = cast("dict[str, object]", json.loads(report_file.read_text(encoding="utf-8")))
+        return result, report
+
+    # 1. Control: without the root plugin and with CI env unset, Hypothesis's
+    # built-in default 200ms deadline fails the controlled 300ms first example.
+    res_no_plugin, _ = _run_case(
+        "no_plugin_local",
+        "test_slow_first_example_under_active_profile",
+        with_root_plugin=False,
+        env=_child_env_without_ci(),
+    )
+    out_no_plugin = res_no_plugin.stdout + res_no_plugin.stderr
+    assert res_no_plugin.returncode != 0, (
+        f"expected built-in default deadline to fail without root plugin:\n{out_no_plugin}"
+    )
+    assert "DeadlineExceeded" in out_no_plugin or "FlakyFailure" in out_no_plugin, out_no_plugin
+
+    # 2. With root plugin and CI env unset: active profile stays default with
+    # deadline disabled, local randomization enabled, and example DB preserved.
+    res_local, report_local = _run_case(
+        "with_plugin_local",
+        "test_slow_first_example_under_active_profile",
+        with_root_plugin=True,
+        env=_child_env_without_ci(),
+    )
+    out_local = res_local.stdout + res_local.stderr
+    assert res_local.returncode == 0, (
+        f"root plugin should disable default local deadline:\n{out_local}"
+    )
+    assert report_local is not None
+    assert report_local["profile"] == "default", report_local
+    assert report_local["deadline"] is None, report_local
+    assert report_local["derandomize"] is False, report_local
+    assert report_local["has_database"] is True, report_local
+    assert report_local["print_blob"] is False, report_local
+    assert report_local["suppress_too_slow"] is False, report_local
+
+    # 3. With CI=1: built-in ci profile remains active and untouched.
+    res_ci, report_ci = _run_case(
+        "with_plugin_ci_env",
+        "test_slow_first_example_under_active_profile",
+        with_root_plugin=True,
+        env=_child_env_without_ci(CI="1"),
+    )
+    out_ci = res_ci.stdout + res_ci.stderr
+    assert res_ci.returncode == 0, f"CI=1 run failed:\n{out_ci}"
+    assert report_ci is not None
+    assert report_ci["profile"] == "ci", report_ci
+    assert report_ci["deadline"] is None, report_ci
+    assert report_ci["derandomize"] is True, report_ci
+    assert report_ci["has_database"] is False, report_ci
+    assert report_ci["print_blob"] is True, report_ci
+    assert report_ci["suppress_too_slow"] is True, report_ci
+
+    # 4. Explicit CLI --hypothesis-profile=ci wins over local default.
+    res_cli_ci, report_cli_ci = _run_case(
+        "with_plugin_cli_ci",
+        "test_slow_first_example_under_active_profile",
+        with_root_plugin=True,
+        env=_child_env_without_ci(),
+        extra_args=("--hypothesis-profile=ci",),
+    )
+    out_cli_ci = res_cli_ci.stdout + res_cli_ci.stderr
+    assert res_cli_ci.returncode == 0, f"--hypothesis-profile=ci run failed:\n{out_cli_ci}"
+    assert report_cli_ci is not None
+    assert report_cli_ci["profile"] == "ci", report_cli_ci
+    assert report_cli_ci["derandomize"] is True, report_cli_ci
+    assert report_cli_ci["has_database"] is False, report_cli_ci
+
+    # 5. Explicit finite per-test deadline still fails the 300ms example.
+    res_finite, _ = _run_case(
+        "with_plugin_finite_override",
+        "test_explicit_finite_deadline_override",
+        with_root_plugin=True,
+        env=_child_env_without_ci(),
+    )
+    out_finite = res_finite.stdout + res_finite.stderr
+    assert res_finite.returncode != 0, (
+        f"explicit per-test finite deadline should still fail 300ms example:\n{out_finite}"
+    )
+    assert "DeadlineExceeded" in out_finite or "FlakyFailure" in out_finite, out_finite
