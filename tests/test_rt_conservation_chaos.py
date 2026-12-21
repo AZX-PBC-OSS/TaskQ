@@ -425,15 +425,19 @@ async def _settle_terminal(
                 return counts
             if worker_task.cancelled():
                 outcome = "cancelled"
+                exc = None
             else:
                 exc = worker_task.exception()
                 outcome = (
                     f"raised {exc!r}" if exc is not None else f"returned {worker_task.result()!r}"
                 )
-            raise AssertionError(
+            message = (
                 f"the worker exited ({outcome}) while tagged jobs were still "
                 f"non-terminal ({counts}): no surviving worker can settle them"
             )
+            if exc is not None:
+                raise AssertionError(message) from exc
+            raise AssertionError(message)
         await asyncio.sleep(0.25)
     raise AssertionError(
         f"NOT SETTLED within {cap_secs}s: tagged jobs never reached terminal - "
@@ -684,11 +688,14 @@ async def test_forced_cancel_slot_death_during_cap_refusal_storm(
         while time.monotonic() < bootstrap_deadline:
             if worker_task.done():
                 exc = None if worker_task.cancelled() else worker_task.exception()
-                pytest.fail(
+                message = (
                     f"the s2 worker died during bootstrap (exc={exc!r}): "
                     "the cap premise's row fact can only come from its "
                     "own bootstrap"
                 )
+                if exc is not None:
+                    raise AssertionError(message) from exc
+                pytest.fail(message)
             stored = await conn.fetchval(
                 f"SELECT max_pending FROM \"{schema}\".actor_config WHERE actor = 'consv_slow'"
             )
@@ -1336,10 +1343,13 @@ async def test_disowned_repend_never_double_runs_the_body(
     async def _worker_registered() -> bool:
         if worker_task.done():
             exc = None if worker_task.cancelled() else worker_task.exception()
-            pytest.fail(
+            message = (
                 f"the s6 worker died during bootstrap (exc={exc!r}): the "
                 "registration row can only come from its own bootstrap"
             )
+            if exc is not None:
+                raise AssertionError(message) from exc
+            pytest.fail(message)
         row = await conn.fetchrow(
             f'SELECT id FROM "{schema}".workers WHERE pid = $1 AND id <> ALL($2::uuid[])',
             os.getpid(),
@@ -1501,13 +1511,15 @@ async def test_settle_terminal_fails_fast_when_worker_exits(
             return 1
 
         worker_task: asyncio.Task[object] = asyncio.create_task(_exited_worker())
+        raised: RuntimeError | None = None
         if worker_outcome == "cancelled":
             worker_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await worker_task
         elif worker_outcome == "raised":
-            with pytest.raises(RuntimeError, match="worker failed"):
+            with pytest.raises(RuntimeError, match="worker failed") as raised_info:
                 await worker_task
+            raised = raised_info.value
         else:
             await worker_task
 
@@ -1526,6 +1538,18 @@ async def test_settle_terminal_fails_fast_when_worker_exits(
         assert "worker" in message.lower(), f"worker exit not named in failure: {message}"
         assert expected_message in message, f"worker exit outcome not named in failure: {message}"
         assert "pending" in message, f"remaining status breakdown missing: {message}"
+        if worker_outcome == "raised":
+            assert raised is not None, "the raised worker did not capture its RuntimeError"
+            assert exc_info.value.__cause__ is raised, (
+                "the settlement failure must chain the worker's original exception"
+            )
+            assert raised.__traceback__ is not None, (
+                "the chained worker exception lost its traceback"
+            )
+        else:
+            assert exc_info.value.__cause__ is None, (
+                f"a {worker_outcome} worker has no exception to chain"
+            )
     finally:
         await conn.execute(f'DELETE FROM "{schema}".jobs WHERE tags @> ARRAY[$1::text]', tag)
         await conn.close()

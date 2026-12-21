@@ -881,7 +881,7 @@ _START = datetime(2025, 1, 1, tzinfo=UTC)
 _LOCK_LEASE = timedelta(seconds=60)
 
 
-@settings(max_examples=200)
+@settings(max_examples=200, deadline=None)
 @given(
     delay_seconds=st.floats(
         min_value=1,
@@ -945,12 +945,17 @@ async def test_snooze_deterministic_outcome(
 
 Tips for TaskQ property tests:
 
-- The repository root `conftest.py` already re-registers Hypothesis's `default`
-  profile with `deadline=None`, so local runs match the built-in `ci` profile and a
-  cold first example under parallel co-tenancy cannot trip the default 200ms
-  per-example deadline. Write `@settings(max_examples=200)` and let the profile own
-  the deadline; pass an explicit `deadline=` only for a property with a declared
-  latency contract (a per-test setting always overrides the profile).
+- In a standalone or downstream suite, pass `deadline=None` on `@settings` as the
+  recipe above does, or register a `deadline=None` profile in your own `conftest.py`.
+  Hypothesis's built-in `default` profile enforces a 200ms per-example deadline
+  locally, and a cold first example under parallel load can trip it. Inside TaskQ's
+  own repository the root `conftest.py` re-registers the `default` profile with
+  `deadline=None`, so writing `@settings(max_examples=200)` is enough there. That
+  profile matches CI's deadline only and keeps local randomization and the local
+  example database intact, unlike Hypothesis's built-in `ci` profile, which also
+  derandomizes and disables the example database. Pass an explicit `deadline=` only
+  for a property with a declared latency contract (a per-test setting always
+  overrides the profile).
 - Use `allow_nan=False, allow_infinity=False` on `st.floats` to avoid `timedelta` edge
   cases.
 - Use `assume()` to exclude ranges where the invariant is ambiguous, such as the band
