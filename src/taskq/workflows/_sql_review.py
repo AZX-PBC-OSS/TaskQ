@@ -19,7 +19,6 @@ from typing import Final
 
 from taskq._sql_render import render as shared_render
 from taskq.constants import require_schema
-from taskq.workflows._childflow import CHILD_FLOWS_OF_RUN_SQL_TEMPLATE
 from taskq.workflows._sql_status import (
     CLAIMABLE_MARKERS_SQL,
     COMPLETE_MEMBER_STATUSES_SQL,
@@ -27,6 +26,7 @@ from taskq.workflows._sql_status import (
     absorbed_projection,
     ordinary_member_predicate,
 )
+from taskq.workflows.api._childflow import CHILD_FLOWS_OF_RUN_SQL_TEMPLATE
 
 __all__ = ["ReviewSql", "review_sql"]
 

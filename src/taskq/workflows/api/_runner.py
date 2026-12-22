@@ -1707,7 +1707,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         terminates it), each descendant's claimable nodes run through
         ITS own runner (the child's compiled graph resolves its bodies
         and args — never the parent's)."""
-        from taskq.workflows._childflow import DESCENDANT_FLOWS_SQL_TEMPLATE
+        from taskq.workflows.api._childflow import DESCENDANT_FLOWS_SQL_TEMPLATE
 
         async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             rows = await conn.fetch(render_sql(DESCENDANT_FLOWS_SQL_TEMPLATE, self.schema), flow_id)
@@ -1733,8 +1733,8 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         registry the spawn and the fleet door read). ``None`` = the
         name is unregistered in THIS process (loud, logged; the rows
         keep their work for a driver that carries the definition)."""
-        from taskq.workflows._childflow import FLOW_WORKFLOW_NAME_SQL_TEMPLATE
         from taskq.workflows._worker_execution import get_compiled_workflow
+        from taskq.workflows.api._childflow import FLOW_WORKFLOW_NAME_SQL_TEMPLATE
 
         async with self.pool.acquire(timeout=self._acquire_timeout) as conn:
             name = await conn.fetchval(

@@ -1863,20 +1863,6 @@ def step[R](
 
 
 @overload
-def map_source[**P, S, R](
-    source: Promise[S],
-    body: WorkflowActor[P, R],
-    *,
-    queue: str = "default",
-    on_failure: EdgeFailurePolicy = "fail_closed",
-    max_attempts: int = 3,
-    aggregate: Callable[[list[Any]], object] | None = None,
-    rate_limits: tuple[RateLimitDecl, ...] | list[RateLimitDecl] = (),
-    child_driven: bool = False,
-) -> Promise[list[R]]: ...
-
-
-@overload
 def map_source[S, R](
     source: Promise[S],
     body: Callable[..., Awaitable[R]],
@@ -1906,11 +1892,7 @@ def map_source[S, R](
 
 def map_source[S, R](
     source: Promise[S],
-    body: (
-        WorkflowActor[..., object]
-        | Callable[..., Awaitable[R]]
-        | Mapping[type, RouteArm[R] | Callable[..., Awaitable[R]]]
-    ),
+    body: (Callable[..., Awaitable[R]] | Mapping[type, RouteArm[R] | Callable[..., Awaitable[R]]]),
     *,
     queue: str = "default",
     on_failure: EdgeFailurePolicy = "fail_closed",
@@ -2506,13 +2488,15 @@ def gather[R](
     """The all-upstream join: ``gather([pa, pb]) → Promise[list[R]]``, the
     flat shape with the element type preserved. A homogeneous gather over
     ``Promise[Report]`` values is a ``Promise[list[Report]]`` (the generic's
-    join face); a heterogeneous gather infers the union of its element types,
-    so ``Report`` and ``Config`` promises join to
-    ``Promise[list[Report | Config]]``. Upcast the list at the call site
-    (``mixed: list[Promise[object]] = [p_report, p_config]``) when you want
-    ``Promise[list[object]]``. The join's default body packs the decoded
-    parents, and a consumer of the gather's promise is the join's downstream
-    (a normal step). ``gather([])`` is refused at the verb."""
+    join face). A heterogeneous gather keeps its union when the list is
+    annotated at the call site: ``mixed: list[Promise[Report | Config]]``
+    joins to ``Promise[list[Report | Config]]``, and an explicit
+    ``list[Promise[object]]`` upcast joins to ``Promise[list[object]]``.
+    An unannotated mixed list literal is not promised across type checkers,
+    so annotate the list when the union matters. The join's default body
+    packs the decoded parents, and a consumer of the gather's promise is
+    the join's downstream (a normal step). ``gather([])`` is refused at
+    the verb."""
     if not promises:
         raise WorkflowBuildError(
             "gather([]) is the stranded invisible join — a join over zero "

@@ -50,7 +50,6 @@ from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
 from typing import (
-    TYPE_CHECKING,
     Any,
     Concatenate,
     Final,
@@ -65,6 +64,11 @@ from pydantic import BaseModel
 
 from taskq.constants import WF_LOOP_ESCALATION_STEP_KEY
 from taskq.workflows._types import ConsumerBinding, _consumer_binding_doc, duration_seconds
+
+# Public annotation names live at module scope so typing.get_type_hints
+# resolves loop's implementation and overload signatures at runtime.
+from taskq.workflows.api._app import WorkflowActor
+from taskq.workflows.api._ctx import StepContext
 from taskq.workflows.api._graph import (
     BodyFn,
     GateDecl,
@@ -77,10 +81,6 @@ from taskq.workflows.api._graph import (
     union_types,
 )
 from taskq.workflows.api._hints import body_hint_namespaces, body_hints, inner_fn
-
-if TYPE_CHECKING:
-    from taskq.workflows.api._app import WorkflowActor
-    from taskq.workflows.api._ctx import StepContext
 
 __all__ = [
     "Done",
@@ -322,6 +322,25 @@ def _loop_result_type(body: BodyFn) -> object:
         # An unexpected alias-resolution failure degrades to the documented
         # unknown type; compilation never crashes on an annotation.
         return object
+
+
+# A Refine-only body also satisfies the Done[R] overloads' ``Refine[Any]``
+# arm while leaving R unsolved, so it is claimed here first: no Done payload
+# is declared, and the honest result type is Any.
+@overload
+def loop(
+    name: str,
+    body: WorkflowActor[..., Refine[Any]] | Callable[..., Awaitable[Refine[Any]]],
+    *,
+    initial: object | None = None,
+    carry_type: type[BaseModel] | None = None,
+    until: UntilPredicate | None = None,
+    max_iterations: int | None = None,
+    budget_s: timedelta | float | None = None,
+    on_exhausted: ExhaustionPolicy = "escalate",
+    escalates_to: BodyFn | None = None,
+    gates: tuple[GateDecl, ...] = (),
+) -> Promise[Any]: ...
 
 
 @overload

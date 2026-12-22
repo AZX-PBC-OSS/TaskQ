@@ -359,9 +359,13 @@ async def recon_body(ctx: StepContext, deps: LedgerWatchDeps) -> ReconReport:
     the resume re-executes this body from the top (the armed schedule
     replays from the step ledger — cheap, exactly-once)."""
     _ = ctx
-    scheduled_at = datetime.fromisoformat(
-        await ctx.substep("arm-recon-timer", _arm_timer, ctx, deps)
-    )
+    raw_deadline = await ctx.substep("arm-recon-timer", _arm_timer, ctx, deps)
+    if not isinstance(raw_deadline, str):
+        raise TypeError(
+            "the recon timer substep must return an ISO-format deadline string, "
+            f"got {type(raw_deadline).__name__}"
+        )
+    scheduled_at = datetime.fromisoformat(raw_deadline)
     _ = await ctx.wait_signal(
         (ReconTick,),
         timeout_s=deps.settings.recon_delay_s,

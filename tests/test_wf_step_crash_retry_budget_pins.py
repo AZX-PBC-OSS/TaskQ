@@ -43,7 +43,7 @@ import asyncio
 import contextlib
 import json
 from datetime import timedelta
-from typing import Any
+from typing import Any, Literal
 
 import asyncpg
 import pytest
@@ -146,7 +146,7 @@ async def test_crashes_and_body_failures_are_separate_budgets(
     wf_pool: asyncpg.Pool,
     script: str,
     terminal: str,
-    kind: str,
+    kind: Literal["transient", "permanent", "indefinite"],
 ) -> None:
     """Each character is one execution of the step body: ``C`` = the worker
     dies mid-body, ``F`` = the body raises. The step runs exactly
@@ -175,7 +175,7 @@ async def test_crashes_and_body_failures_are_separate_budgets(
                 Ingest(doc_id="d1"),
                 key="s",
                 max_attempts=MAX_ATTEMPTS,
-                retry_kind=declared_kind,  # type: ignore[reportCallIssue]  # Why: the finite kind is chosen dynamically by the parametrized scenario; the runtime policy validator owns its domain.
+                retry_kind=declared_kind,
             )
         )
 

@@ -58,9 +58,9 @@ from taskq.workflows import (
     loop,
     step,
 )
-from taskq.workflows._childflow import FLOW_WORKFLOW_NAME_SQL_TEMPLATE
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._sweep import sweep_hold_stamps, sweep_join_rederive
+from taskq.workflows.api._childflow import FLOW_WORKFLOW_NAME_SQL_TEMPLATE
 from taskq.workflows.api._ctx import build_step_context
 from taskq.workflows.api._hitl import sweep_child_joins
 from taskq.workflows.api._sql_runner import render_sql

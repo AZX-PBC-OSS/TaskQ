@@ -40,8 +40,8 @@ from taskq.workflows import (
     loop,
     step,
 )
-from taskq.workflows._childflow import FLOW_WORKFLOW_NAME_SQL_TEMPLATE
 from taskq.workflows._worker_execution import execute_flow_job
+from taskq.workflows.api._childflow import FLOW_WORKFLOW_NAME_SQL_TEMPLATE
 from taskq.workflows.api._ctx_wait import HoldMintFencedError, NodeHeldError
 from taskq.workflows.api._hitl import (
     CHILD_JOIN_SIGNAL_PREFIX,

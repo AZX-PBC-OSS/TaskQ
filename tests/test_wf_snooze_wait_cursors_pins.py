@@ -40,12 +40,12 @@ from taskq.workflows import (
     loop,
     step,
 )
-from taskq.workflows._childflow import (
+from taskq.workflows._sweep import sweep_join_rederive
+from taskq.workflows.api._childflow import (
     FLOW_WORKFLOW_NAME_SQL_TEMPLATE,
     ChildHandle,
     JoinSite,
 )
-from taskq.workflows._sweep import sweep_join_rederive
 from taskq.workflows.api._ctx import build_step_context
 from taskq.workflows.api._ctx_timer import TimerWake
 from taskq.workflows.api._ctx_wait import (

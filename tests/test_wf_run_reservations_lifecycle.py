@@ -41,9 +41,6 @@ from taskq.workflows import (
     step,
 )
 from taskq.workflows._capability import RUN_TERMINAL_HOOK_SCHEMA
-from taskq.workflows._childflow import (
-    _ANCESTOR_CHAIN_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: regression pin on malformed jsonb ancestor stamps.
-)
 from taskq.workflows._effects import RUN_TERMINAL_EFFECT_STEP_KEY
 from taskq.workflows._run_reservations import (
     _reclaim_dead_run_slots_on,  # pyright: ignore[reportPrivateUsage]  # Why: exercised directly under SET LOCAL enable_indexscan = off.
@@ -54,6 +51,9 @@ from taskq.workflows._run_reservations import (
     release_run_slots_if_drained,
 )
 from taskq.workflows._sweep import reap_nodeless_roots
+from taskq.workflows.api._childflow import (
+    _ANCESTOR_CHAIN_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: regression pin on malformed jsonb ancestor stamps.
+)
 from taskq.workflows.api._runner_exit import cancel_workflow_run
 from taskq.workflows.engine import render_workflow_sql
 

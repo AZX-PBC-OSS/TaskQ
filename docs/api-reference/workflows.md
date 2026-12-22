@@ -106,8 +106,12 @@ below on each symbol.
 `step()` is the only verb that names a node, and most policy lives on its
 arguments. `gather`, `map_source`, `route`, `sink`, `build`, and `loop` cover
 the remaining graph shapes. `gather([p])` keeps the element type: a list of
-`Promise[Report]` becomes `Promise[list[Report]]`, and mixed `Promise[Report]`
-and `Promise[Config]` inputs infer `Promise[list[Report | Config]]`. The
+`Promise[Report]` becomes `Promise[list[Report]]`, and mixed inputs keep
+their union when the list is annotated, so
+`mixed: list[Promise[Report | Config]]` gathers to
+`Promise[list[Report | Config]]` and an explicit `list[Promise[object]]`
+upcast gathers to `Promise[list[object]]`; an unannotated mixed list is not
+promised across type checkers. The
 [Building flows guide](../guides/workflows/building-flows.md) walks through the
 arguments, joins, fan-out, fan-in bounds, skipping, early exit, and route
 contracts.

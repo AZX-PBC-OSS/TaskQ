@@ -42,8 +42,8 @@ from taskq.workflows import (
     map_source,
     step,
 )
-from taskq.workflows._childflow import JoinSite
 from taskq.workflows._sql import WorkflowSql
+from taskq.workflows.api._childflow import JoinSite
 from taskq.workflows.api._runner_codec import decode_result_with_detail
 from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError
 from taskq.workflows.api._sql_runner import PARENT_RESULTS_BY_KEY_SQL_TEMPLATE, render_sql

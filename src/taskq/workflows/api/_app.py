@@ -7,8 +7,8 @@ workflow definition registry (the fleet's body source), and
 :meth:`WorkflowActor.actor_config` projects it into the estate's
 ``ActorConfig`` carrier so the config-sync, the drift guards, the
 deregistration guards, the admin's actors page and ``TASKQ_QUEUES_STRICT``'s
-fail-fast all SEE workflow actors — no second, invisible actor population
-(). The vanilla path is untouched: this decorator adds
+fail-fast all SEE workflow actors — no second, invisible actor population.
+The vanilla path is untouched: this decorator adds
 registrations, it never edits an existing one (the byte-identity pin
 holds).
 
@@ -46,6 +46,10 @@ from taskq.constants import check_max_attempts_domain, check_priority_domain
 from taskq.ratelimit.reservation import ConcurrencyReservation
 from taskq.workflows._emit import EMIT_MAX_IN_FLIGHT_DEFAULT
 from taskq.workflows._types import FiniteRetryKind, duration_seconds
+
+# StepContext lives at module scope (not under TYPE_CHECKING) so
+# typing.get_type_hints resolves the actor doors' signatures at runtime.
+from taskq.workflows.api._ctx import StepContext
 from taskq.workflows.api._graph import (
     BuildGraph,
     NodeDecl,
@@ -60,7 +64,6 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from taskq.workflows._policy import PolicyReservation, TerminalEffect
-    from taskq.workflows.api._ctx import StepContext
     from taskq.workflows.api._deps_factory import DepsFactory
     from taskq.workflows.api._validate import WorkflowValidationError
     from taskq.workflows.chain import Chain
@@ -221,21 +224,16 @@ class WorkflowActor(Generic[_P, _R]):  # noqa: UP046  # Why: module TypeVar/Para
         return getattr(self._fn, attr)
 
     def actor_config(self) -> dict[str, object]:
-        """the ACTOR-CONFIG CARRIER, IN the REAL PROJECTION'S one VOCABULARY
-        (never two name schemes): the ``ActorConfig`` field set the
-        estate's config-sync and guards consume, keyed exactly as
-        ``project_workflow_actor_configs`` keys the rows. The handle's
-        declared name + queue are its placement face; the CAPACITY TERMS
-        ride the row (the reservations do not — no field on
-        ``ActorConfig``; the ensure-slots pass owns their
-        materialization). The pre-fix carrier spoke a SECOND vocabulary
-        (a workflow-namespaced actor name, the ``ActorRef``'s
-        max_attempts/retry_kind fields, a ``workflow_name`` parameter) —
-        a tests-only divergence from the projection it mirrored.
-        ``max_concurrent`` carries the handle's own ``int | None`` authoring
-        value where ``None`` is the handle's omission spelling, not an
-        explicit projection clear (boot projection maps omitted handle caps
-        to ``UNSET``)."""
+        """The actor-config carrier in the projection's own vocabulary: the
+        ``ActorConfig`` field set the config sync and its guards consume,
+        keyed as ``project_workflow_actor_configs`` keys the rows. The
+        mapping carries ``actor``, ``queue``, ``max_concurrent``,
+        ``result_ttl``, ``metadata``, and ``capacity_owner``; the declared
+        name and queue are the placement face. ``reservations`` are
+        materialized separately (``ActorConfig`` has no field for them).
+        ``max_concurrent`` keeps the handle's ``int | None`` authoring
+        spelling: ``None`` is the omitted cap, which the boot projection
+        maps to ``UNSET`` rather than an explicit clear."""
         return {
             "actor": self.name,
             "queue": self.queue,

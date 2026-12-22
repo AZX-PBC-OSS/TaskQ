@@ -35,12 +35,12 @@ from taskq._decisions import record_decision as _record_decision
 from taskq._json import loads as _json_loads
 from taskq.backend._protocol import ConnLike, JobId
 from taskq.obs import get_logger
-from taskq.workflows._childflow import CtxSpawnOps
 from taskq.workflows._decision_events import PoolDecisionSink
 from taskq.workflows._machinery import machinery_region, machinery_statement
 from taskq.workflows._progress import ProgressEmitter, validate_emission
 from taskq.workflows._sql import WorkflowSql
 from taskq.workflows._types import EmitChild
+from taskq.workflows.api._childflow import CtxSpawnOps
 from taskq.workflows.api._ctx_cancel import (
     BodyTaskCarrier,
     CancelCarrier,

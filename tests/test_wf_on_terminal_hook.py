@@ -214,19 +214,18 @@ def _hook_workflow(
             ),
         ),
     )
-    leaf_policy: dict[str, Any] = {"max_attempts": 1}
     app = WorkflowApp()
 
     @app.workflow(name, on_terminal=effect)
     def flow() -> Promise[object]:
         if two_steps:
             return build(
-                step(leaf, key="leaf", **leaf_policy),
-                step(other, key="other", **leaf_policy),
+                step(leaf, key="leaf", max_attempts=1),
+                step(other, key="other", max_attempts=1),
             )
-        leaf_step = step(leaf, key="leaf", **leaf_policy)
+        leaf_step = step(leaf, key="leaf", max_attempts=1)
         if with_consumer:
-            return build(step(consumer, leaf_step, key="consumer", **leaf_policy))
+            return build(step(consumer, leaf_step, key="consumer", max_attempts=1))
         return build(leaf_step)
 
     return _HookWorkflow(

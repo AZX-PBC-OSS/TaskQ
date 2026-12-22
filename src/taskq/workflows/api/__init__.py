@@ -56,7 +56,7 @@ plumbing) is an engine internal and stays in its submodule:
   (``_sql_runner``, ``_runner_codec``, ``_runner_errors``, ``_ctx``,
   ``_ctx_wait``, ``_runner_loop``, ``_runner_chain``, ``_runner_ladder``,
   ``_runner_exit``) own create, drive, and result; ``api._loop`` owns loop
-  verbs; ``_childflow`` owns child flows (spawn face and join handle); the
+  verbs; ``api._childflow`` owns child flows (spawn face and join handle); the
   progress read surface (``run_display``, ``keyed_display``, and the map
   aggregate's ``read_map_aggregate`` plus ``AggregateRead``) is re-exported
   from ``_progress_read``.

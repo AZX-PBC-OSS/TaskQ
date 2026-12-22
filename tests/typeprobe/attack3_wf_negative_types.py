@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable
-from typing import Any
+from typing import Any, assert_type
 
 from pydantic import BaseModel
 
@@ -103,7 +103,9 @@ def probe_loop_body_wrong_union() -> None:
 
     @app.workflow("a3t5")
     def a3t5() -> Promise[object]:
-        return build(loop("l5", raw_body, max_iterations=2))
+        wired = loop("l5", raw_body, max_iterations=2)
+        assert_type(wired, Promise[Any])
+        return build(wired)
 
 
 _ = Awaitable

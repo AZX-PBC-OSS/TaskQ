@@ -14,8 +14,7 @@ from typing import Any, assert_type
 import asyncpg
 from pydantic import BaseModel
 
-from taskq import ItemOutcomes, JobContext
-from taskq.backend._protocol import JobId
+from taskq import ItemOutcomes, JobContext, JobId
 from taskq.testing import JobContext as TestingJobContext
 from taskq.workflows import (
     CompiledWorkflow,
@@ -306,6 +305,18 @@ def gather_preserves_actor_result() -> None:
     wired = step(bare_actor, Ingest(doc_id="d"))
     joined = gather([wired])
     assert_type(joined, Promise[list[Report]])
+    # The portable heterogeneous shapes: the union arrives from the
+    # annotated list, and the object upcast is the caller's.
+    mixed: list[Promise[Report | Config]] = [
+        wired,
+        step(config_actor, Ingest(doc_id="d")),
+    ]
+    assert_type(gather(mixed), Promise[list[Report | Config]])
+    upcast: list[Promise[object]] = [
+        step(bare_actor, Ingest(doc_id="d")),
+        step(config_actor, Ingest(doc_id="d")),
+    ]
+    assert_type(gather(upcast), Promise[list[object]])
 
 
 def build_preserves_actor_result() -> None:
@@ -416,19 +427,25 @@ def done_payload_is_read_only() -> None:
 
 
 def loop_fallback_keeps_unshaped_bodies_clean() -> None:
-    refine_only: Promise[object] = loop("refine_only", refine_only_body)
-    unshaped: Promise[object] = loop("unshaped", unshaped_body)
-    raw_payload: Promise[object] = loop("raw_payload", raw_payload_body)
-    actor_refine_only: Promise[object] = loop("actor_refine_only", refine_only_actor)
-    actor_unshaped: Promise[object] = loop("actor_unshaped", unshaped_actor)
-    actor_raw_payload: Promise[object] = loop("actor_raw_payload", raw_payload_actor)
+    refine_only = loop("refine_only", refine_only_body)
+    unshaped = loop("unshaped", unshaped_body)
+    raw_payload = loop("raw_payload", raw_payload_body)
+    actor_refine_only = loop("actor_refine_only", refine_only_actor)
+    actor_unshaped = loop("actor_unshaped", unshaped_actor)
+    actor_raw_payload = loop("actor_raw_payload", raw_payload_actor)
+    assert_type(refine_only, Promise[Any])
+    assert_type(unshaped, Promise[Any])
+    assert_type(raw_payload, Promise[Any])
+    assert_type(actor_refine_only, Promise[Any])
+    assert_type(actor_unshaped, Promise[Any])
+    assert_type(actor_raw_payload, Promise[Any])
     _ = (
-        refine_only,
-        unshaped,
-        raw_payload,
-        actor_refine_only,
-        actor_unshaped,
-        actor_raw_payload,
+        build(refine_only),
+        build(unshaped),
+        build(raw_payload),
+        build(actor_refine_only),
+        build(actor_unshaped),
+        build(actor_raw_payload),
     )
 
 
