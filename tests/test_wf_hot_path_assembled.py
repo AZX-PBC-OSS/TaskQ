@@ -289,7 +289,7 @@ def _build_app() -> WorkflowApp:
     @app.workflow(_BYSTANDER_FLOW)
     def assembled_hot_path_bystander_flow() -> Promise[object]:
         return build(
-            step(
+            step(  # type: ignore[reportCallIssue]  # Why: the bystander flow is never executed; its body omits the context parameter deliberately to stay out of the fan path.
                 _bystander_echo,
                 {"value": 1},
                 key="only",

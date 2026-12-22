@@ -87,7 +87,7 @@ from __future__ import annotations
 import re
 import types
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Final, Protocol, cast, get_origin
+from typing import TYPE_CHECKING, Final, Protocol, cast, get_origin
 
 from pydantic import BaseModel, ValidationError
 
@@ -760,8 +760,9 @@ class CtxSpawnOps(_SpawnHost):
 
     async def spawn_flow[G: BaseModel](
         self,
-        name: str | WorkflowSymbol[Any],
+        name: str | WorkflowSymbol[object],
         *,
+        # the child root's input payload; the child body receives decoded JSON and validates it
         input: object = None,
         result: type[G],
         key: str | None = None,

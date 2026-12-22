@@ -26,7 +26,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Literal, cast
+from typing import Literal, cast
 
 import asyncpg
 from opentelemetry import trace
@@ -60,6 +60,8 @@ class WorkflowRunResult:
 
     claim: RunClaim
     outcome: Literal["terminal", "held", "max_ticks"]
+    # JSONB-decoded result; models decode to dicts and are not rehydrated;
+    # validate with Model.model_validate(result).
     result: object | None
 
     @property
@@ -75,7 +77,7 @@ class WorkflowRunResult:
 
 
 async def run(
-    flow: CompiledWorkflow | WorkflowSymbol[Any],
+    flow: CompiledWorkflow | WorkflowSymbol[object],
     pool: asyncpg.Pool,
     schema: str,
     *,
@@ -101,6 +103,11 @@ async def run(
     """Create the run, drive it to ``until`` (``"terminal"`` by default;
     ``"held"`` stops at the human gate), and return the claim, the drive's
     outcome, and the decoded result.
+
+    The returned ``result`` is the terminal node's JSONB-decoded payload, typed
+    honestly as ``object | None``: pydantic models decode to dicts and are not
+    rehydrated, so validate it with ``Model.model_validate(outcome.result)``
+    before reading typed attributes.
 
     *key* is the run key. *flow* is the compiled workflow (``app.get(name)``;
     the compile is deterministic and registers the bodies it carries) or the

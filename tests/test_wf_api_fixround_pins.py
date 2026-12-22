@@ -57,7 +57,9 @@ def test_e9_the_fabricated_ctx_annotation_is_the_build_refusal() -> None:
 
     @app.workflow("e9_lying_ctx")
     def e9_lying_ctx() -> Promise[object]:
-        return build(step(lying_body, Ingest(doc_id="d1"), key="solo"))
+        return build(
+            step(lying_body, Ingest(doc_id="d1"), key="solo")  # type: ignore[reportCallIssue]  # Why: the fabricated ctx body is this pin's deliberate static-door violation.
+        )
 
     # the probe seam (app._compile): the door (app.get) raises on the
     # graph's error — the pin's subject is the compiled graph's own
@@ -282,7 +284,7 @@ def test_e11_the_nested_promise_carry_is_refused() -> None:
 
     @app.workflow("e11_nested_carry")
     def e11_nested_carry() -> object:
-        parent = step(lambda ctx: None, key="parent")
+        parent = step(lambda ctx: None, key="parent")  # type: ignore[reportCallIssue]  # Why: a graph handle seed only; the sync lambda never runs and the nested-carry refusal is the pin.
         return build(loop("l1", loop_body, initial={"parent": parent}))
 
     with pytest.raises(WorkflowValidationError, match="E11-loop-promise-carry") as exc_info:
@@ -309,7 +311,7 @@ def test_e11_the_nested_promise_deep_in_generics_is_refused() -> None:
 
     @app.workflow("e11_deep_carry")
     def e11_deep_carry() -> object:
-        parent = step(lambda ctx: None, key="parent")
+        parent = step(lambda ctx: None, key="parent")  # type: ignore[reportCallIssue]  # Why: a graph handle seed only; the sync lambda never runs and the nested-carry refusal is the pin.
         return build(loop("l1", loop_body, initial=[Carry(n=0), {"deep": parent}]))
 
     with pytest.raises(WorkflowValidationError, match="E11-loop-promise-carry"):

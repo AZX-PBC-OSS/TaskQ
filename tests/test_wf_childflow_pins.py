@@ -97,7 +97,7 @@ def _child_app(name: str = "childflow_child", *, fail: bool = False) -> Workflow
 
 
 def _parent_app(
-    child_name: str | WorkflowSymbol[Any],
+    child_name: str | WorkflowSymbol[object],
     *,
     body: Any = None,
     name: str = "childflow_parent",

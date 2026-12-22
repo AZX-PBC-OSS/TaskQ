@@ -24,7 +24,17 @@ from collections.abc import Awaitable, Callable, Mapping, MutableSequence, Seque
 from contextvars import ContextVar
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Concatenate, Final, cast, get_args, get_origin, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Concatenate,
+    Final,
+    TypeGuard,
+    cast,
+    get_args,
+    get_origin,
+    overload,
+)
 
 from pydantic import BaseModel
 
@@ -106,6 +116,14 @@ __all__ = [
 #: (:func:`taskq.workflows.api._validate`'s ``E5-incompatible-consumer``); the
 #: checker's face is the handle flow.
 BodyFn = Callable[..., Awaitable[object]]
+
+
+def is_workflow_actor(body: object) -> TypeGuard[WorkflowActor[..., object]]:
+    """Narrow a wiring body to the erased ``WorkflowActor`` handle shape."""
+    from taskq.workflows.api._app import WorkflowActor  # the cycle-break
+
+    return isinstance(body, WorkflowActor)
+
 
 #: A skip guard: ``Callable[[state], bool]``, called at
 #: dispatch against the flow's state, never at
@@ -436,7 +454,7 @@ def _refuse_skipped_fan_out_source(source_node: object, *, what: str) -> None:
     )
 
 
-def _capped_handle_of(body: object) -> WorkflowActor | None:
+def _capped_handle_of(body: object) -> WorkflowActor[..., object] | None:
     """The wired body's ``WorkflowActor`` handle WHEN it carries capacity
     terms (the subject — "a capped body"); ``None`` when the body is
     bare or the handle declares no terms.
@@ -446,11 +464,7 @@ def _capped_handle_of(body: object) -> WorkflowActor | None:
     with no caps is RETURNED (wired owner-only at the honoring sites,
     refused NAMED at the dropping sites), never the zero-signal no-op
     the pre-fix predicate was."""
-    from taskq.workflows.api._app import (  # the cycle-break (inner_fn's own pattern)
-        WorkflowActor,
-    )
-
-    if not isinstance(body, WorkflowActor):
+    if not is_workflow_actor(body):
         return None
     if (
         body.max_concurrent is not None
@@ -471,7 +485,9 @@ def _same_reservation_names(a: tuple[object, ...], b: tuple[object, ...]) -> boo
     return names_a == names_b
 
 
-def _wire_handle_terms_into_node(node: NodeDecl, handle: WorkflowActor, *, what: str) -> None:
+def _wire_handle_terms_into_node(
+    node: NodeDecl, handle: WorkflowActor[..., object], *, what: str
+) -> None:
     """the HANDLE'S TERMS FLOW at the map/route attachment (the same law
     ``step()`` keeps): a capped handle wired where the placement KEEPS
     the node's actor fills the node's UNSET term slots — the children
@@ -535,7 +551,7 @@ def _wire_handle_terms_into_node(node: NodeDecl, handle: WorkflowActor, *, what:
         )
 
 
-def _uncovered_handle_terms(arm: RouteArm[object], handle: WorkflowActor) -> list[str]:
+def _uncovered_handle_terms(arm: RouteArm[object], handle: WorkflowActor[..., object]) -> list[str]:
     """The capped handle's terms the arm's own declaration does not
     re-declare (the refusal list — the terms the placement override
     would drop)."""
@@ -1421,8 +1437,56 @@ def _json_array_element_type(
     return (args[0] if args else object), container in (list, tuple)
 
 
+@overload
+def step[**P, R](
+    body: WorkflowActor[P, R],
+    *args: object,
+    key: str | None = None,
+    actor: str = "wf",
+    queue: str = "default",
+    on_failure: EdgeFailurePolicy = "fail_closed",
+    max_attempts: int | None = None,
+    retry_kind: FiniteRetryKind | None = None,
+    skip: SkipPredicate | None = None,
+    gates: tuple[GateDecl, ...] = (),
+    progress_schema: type[BaseModel] | None = None,
+    rate_limits: tuple[RateLimitDecl, ...] | list[RateLimitDecl] = (),
+    max_concurrent: int | None = None,
+    reservations: tuple[object, ...] | list[object] | None = (),
+    result_ttl: timedelta | float | None = None,
+    priority: int | None = None,
+    start_to_close: timedelta | None = None,
+    cache: bool = False,
+    cache_ttl: timedelta | float | None = None,
+) -> Promise[R]: ...
+
+
+@overload
 def step[R](
     body: Callable[Concatenate[StepContext, ...], Awaitable[R]],
+    *args: object,
+    key: str | None = None,
+    actor: str = "wf",
+    queue: str = "default",
+    on_failure: EdgeFailurePolicy = "fail_closed",
+    max_attempts: int | None = None,
+    retry_kind: FiniteRetryKind | None = None,
+    skip: SkipPredicate | None = None,
+    gates: tuple[GateDecl, ...] = (),
+    progress_schema: type[BaseModel] | None = None,
+    rate_limits: tuple[RateLimitDecl, ...] | list[RateLimitDecl] = (),
+    max_concurrent: int | None = None,
+    reservations: tuple[object, ...] | list[object] | None = (),
+    result_ttl: timedelta | float | None = None,
+    priority: int | None = None,
+    start_to_close: timedelta | None = None,
+    cache: bool = False,
+    cache_ttl: timedelta | float | None = None,
+) -> Promise[R]: ...
+
+
+def step[R](
+    body: WorkflowActor[..., object] | Callable[Concatenate[StepContext, ...], Awaitable[R]],
     *args: object,
     key: str | None = None,
     actor: str = "wf",
@@ -1445,15 +1509,11 @@ def step[R](
     """Wire one node: ``p = step(fetch_body, params)``. The promise is
     ``Promise[R]``, where ``R`` is the body's declared return, inferred rather
     than cast: a plain-function body annotated ``-> Report`` wires a
-    ``Promise[Report]``. The boundary is honest about the promise: an
-    ``@app.actor``-wrapped body does not carry the inference yet because the
-    actor handle's ``__call__`` returns ``object`` (the checker cannot see
-    through the wrapper). Today wiring one erases the promise to
-    ``Promise[object]``, and the downstream decoding rides the runtime
-    validator; use ``cast`` on the promise at the wiring site when the checker
-    must carry the declared return. Inferring the actor handle's parameters
-    and return through ``WorkflowActor`` is planned work so this wiring
-    keeps ``Promise[R]``.
+    ``Promise[Report]``, and an ``@app.actor`` body's ``WorkflowActor[P, R]``
+    handle carries the same return type through the actor overload. The
+    wiring arguments remain erased to ``object`` because bodies receive
+    decoded data rather than handles, so payload compatibility is still the
+    runtime validator's face.
 
     Promise arguments become the node's incoming edges (a fan-in when there
     are several; the join's user body is this node's body, run inside the
@@ -1543,13 +1603,12 @@ def step[R](
     from taskq.workflows.api._app import (  # the cycle-break (inner_fn's own pattern)
         ACTOR_MAX_ATTEMPTS_DEFAULT,
         ACTOR_RETRY_KIND_DEFAULT,
-        WorkflowActor,
     )
 
     # "operator" unless the wired body is a code-owned handle (below) — the
     # per-actor declaration, defaulted.
     capacity_owner = "operator"
-    handle = body if isinstance(body, WorkflowActor) else None
+    handle = body if is_workflow_actor(body) else None
     if handle is not None:
         if max_concurrent is None:
             max_concurrent = getattr(handle, "max_concurrent", None)
@@ -1799,6 +1858,20 @@ def step[R](
 
 
 @overload
+def map_source[**P, S, R](
+    source: Promise[S],
+    body: WorkflowActor[P, R],
+    *,
+    queue: str = "default",
+    on_failure: EdgeFailurePolicy = "fail_closed",
+    max_attempts: int = 3,
+    aggregate: Callable[[list[Any]], object] | None = None,
+    rate_limits: tuple[RateLimitDecl, ...] | list[RateLimitDecl] = (),
+    child_driven: bool = False,
+) -> Promise[list[R]]: ...
+
+
+@overload
 def map_source[S, R](
     source: Promise[S],
     body: Callable[..., Awaitable[R]],
@@ -1828,7 +1901,11 @@ def map_source[S, R](
 
 def map_source[S, R](
     source: Promise[S],
-    body: Callable[..., Awaitable[R]] | Mapping[type, RouteArm[R] | Callable[..., Awaitable[R]]],
+    body: (
+        WorkflowActor[..., object]
+        | Callable[..., Awaitable[R]]
+        | Mapping[type, RouteArm[R] | Callable[..., Awaitable[R]]]
+    ),
     *,
     queue: str = "default",
     on_failure: EdgeFailurePolicy = "fail_closed",
@@ -1940,9 +2017,7 @@ def map_source[S, R](
     # not an absence), so a default handle meeting a node that already carries
     # a different owner is the named conflict (one cohort, one owner) — while a
     # default handle alone writes nothing.
-    from taskq.workflows.api._app import WorkflowActor  # the cycle-break (inner_fn's own pattern)
-
-    if isinstance(body, WorkflowActor):
+    if is_workflow_actor(body):
         # The fork owns map-row retry terms, but the wired handle's retry kind
         # still crosses this declaration door and must be a finite kind.
         declared_retry_kind(body.retry_kind, what=f"map {source.key!r}'s actor retry_kind")
@@ -2068,11 +2143,7 @@ def _attach_route[S](
         )
         # As above for map bodies: route-row terms come from the fork, while
         # the handle's own retry kind is still validated at this door.
-        from taskq.workflows.api._app import (  # the cycle-break (inner_fn's own pattern)
-            WorkflowActor,
-        )
-
-        if isinstance(arm.body, WorkflowActor):
+        if is_workflow_actor(arm.body):
             declared_retry_kind(arm.body.retry_kind, what=f"route arm {tag!r}'s actor retry_kind")
         # The priority domain (step()'s own law — the wiring site
         # refuses before any row exists): the arm's override checked at
@@ -2298,15 +2369,10 @@ def _attach_route[S](
             # a default-owner arm body handle is not "capped" (nothing to
             # refuse), but its owner face still flows when the placement keeps
             # the actor — the same-cohort conflict law reads it.
-            if arm.actor is None or arm.actor == source_node.actor:
-                from taskq.workflows.api._app import (
-                    WorkflowActor,  # the cycle-break (inner_fn's own pattern)
-                )
-
-                if isinstance(arm.body, WorkflowActor):
-                    _wire_handle_terms_into_node(
-                        source_node, arm.body, what=f"route arm {arm_tag!r}"
-                    )
+            if (arm.actor is None or arm.actor == source_node.actor) and is_workflow_actor(
+                arm.body
+            ):
+                _wire_handle_terms_into_node(source_node, arm.body, what=f"route arm {arm_tag!r}")
             continue
         overrides = arm.actor is not None and arm.actor != source_node.actor
         if overrides:

@@ -106,7 +106,7 @@ def _register_terminalless_child(app: WorkflowApp, name: str) -> None:
     assert compiled.terminal is None, compiled.terminal
 
 
-def _spawn_refusal(host: Any, name: str | WorkflowSymbol[Any]) -> ChildWorkflowUnknownError:
+def _spawn_refusal(host: Any, name: str | WorkflowSymbol[object]) -> ChildWorkflowUnknownError:
     """Invoke the spawn on ``host`` and return the refusal it raised."""
     with pytest.raises(ChildWorkflowUnknownError) as exc_info:
         asyncio.run(CtxSpawnOps.spawn_flow(host, name, result=_LeafOut))

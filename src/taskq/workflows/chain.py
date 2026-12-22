@@ -268,7 +268,7 @@ class Step[RecordT, OutcomeT]:
     type-tagged route, where the body returns the union element itself and
     on a type-tagged arm the element is the record."""
 
-    body: Callable[[StepContext, RecordT], Awaitable[OutcomeT]] | WorkflowActor
+    body: Callable[[StepContext, RecordT], Awaitable[OutcomeT]] | WorkflowActor[..., OutcomeT]
     outcomes: type[enum.Enum] | types.UnionType | type[object]
     route: Route | None = None  # None = the chain's terminal step
     policy: ExecutionPolicy | None = None

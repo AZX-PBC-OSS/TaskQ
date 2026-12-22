@@ -899,7 +899,9 @@ async def test_guard_the_held_iteration_is_invisible_to_the_budget_arm(
 
     @app.workflow("aloop_guard_held")
     def _wf() -> Promise[object]:
-        return build(loop("counter", None, budget_s=600.0))
+        return build(
+            loop("counter", None, budget_s=600.0)  # type: ignore[reportCallIssue]  # Why: the pin seeds the persisted loop row directly; no body is ever resolved.
+        )
 
     runner = FlowRunner(app.get("aloop_guard_held"), wf_pool, wf_schema)
     flow_id = (await runner.create_flow()).flow_id

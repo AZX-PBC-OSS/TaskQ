@@ -47,7 +47,7 @@ def probe_exhaustion_policy_literal() -> None:
     def a3t1() -> Promise[object]:
         return build(
             loop("l1", _body, on_exhausted="abort")
-        )  # MUST_ERROR(reportArgumentType, invalid-argument-type): "abort" is not in Literal["escalate", "fail"]
+        )  # MUST_ERROR(reportArgumentType, invalid-argument-type, no-matching-overload): "abort" is not in Literal["escalate", "fail"]
 
 
 def probe_sync_until_predicate() -> None:
@@ -62,7 +62,7 @@ def probe_sync_until_predicate() -> None:
     def a3t2() -> Promise[object]:
         return build(
             loop("l2", _body, until=sync_until)
-        )  # MUST_ERROR(reportArgumentType, invalid-argument-type): a sync bool-returning closure is not Awaitable[bool]
+        )  # MUST_ERROR(reportArgumentType, invalid-argument-type, no-matching-overload): a sync bool-returning closure is not Awaitable[bool]
 
 
 def probe_resolve_takes_a_dict_not_a_model() -> None:
@@ -93,11 +93,9 @@ def probe_awaiting_a_promise_again() -> None:
 
 
 def probe_loop_body_wrong_union() -> None:
-    """The loop body must return Done/Refine — a body returning the raw
-    payload type is the shape error (the residual machinery's static
-    face: BodyFn's object return makes this invisible to the checker —
-    this probe NAMES the gap; it is intentionally not a marked
-    assertion)."""
+    """A loop body returning the raw payload type is a runtime shape error;
+    statically it stays clean through loop's permissive ``Promise[Any]``
+    fallback, so this probe is intentionally not a marked assertion."""
     app = WorkflowApp()
 
     async def raw_body(ctx: Any, carry: Any) -> Report:

@@ -281,7 +281,9 @@ def test_3_a_non_gate_decl_in_step_gates_is_a_named_refusal() -> None:
 
     @app.workflow("non_decl_gate_mistake")
     def _wf() -> object:
-        return build(step(_hold_body, _Ingest(doc_id="d"), key="review", gates=(_Approval,)))
+        return build(
+            step(_hold_body, _Ingest(doc_id="d"), key="review", gates=(_Approval,))  # type: ignore[reportCallIssue]  # Why: the non-GateDecl gate is this pin's deliberate E13 refusal subject.
+        )
 
     with pytest.raises((WorkflowValidationError, WorkflowBuildError), match="E13-gate-door"):
         app.get("non_decl_gate_mistake")
@@ -294,7 +296,9 @@ def test_non_gate_decl_without_a_wait_is_still_a_named_refusal() -> None:
 
     @app.workflow("non_decl_gate_without_wait")
     def _wf() -> object:
-        return build(step(_unheld_body, _Ingest(doc_id="d"), key="review", gates=(_Approval,)))
+        return build(
+            step(_unheld_body, _Ingest(doc_id="d"), key="review", gates=(_Approval,))  # type: ignore[reportCallIssue]  # Why: the non-GateDecl gate is this pin's deliberate E13 refusal subject.
+        )
 
     with pytest.raises(WorkflowValidationError, match="E13-gate-door") as exc_info:
         app.get("non_decl_gate_without_wait")

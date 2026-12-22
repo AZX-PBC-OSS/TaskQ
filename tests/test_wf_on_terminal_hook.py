@@ -214,7 +214,7 @@ def _hook_workflow(
             ),
         ),
     )
-    leaf_policy = {"max_attempts": 1}
+    leaf_policy: dict[str, Any] = {"max_attempts": 1}
     app = WorkflowApp()
 
     @app.workflow(name, on_terminal=effect)

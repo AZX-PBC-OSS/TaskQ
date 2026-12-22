@@ -49,7 +49,7 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import Any, Final, Literal
+from typing import TYPE_CHECKING, Any, Concatenate, Final, Literal, cast, overload
 
 from pydantic import BaseModel
 
@@ -62,10 +62,15 @@ from taskq.workflows.api._graph import (
     WorkflowBuildError,
     active_graph,
     alias_visit_key,
+    is_workflow_actor,
     resolve_type_alias,
     union_types,
 )
 from taskq.workflows.api._hints import body_hint_namespaces, body_hints, inner_fn
+
+if TYPE_CHECKING:
+    from taskq.workflows.api._app import WorkflowActor
+    from taskq.workflows.api._ctx import StepContext
 
 __all__ = [
     "Done",
@@ -306,6 +311,39 @@ def _loop_result_type(body: BodyFn) -> object:
         return object
 
 
+@overload
+def loop[**P, R](
+    name: str,
+    body: WorkflowActor[P, Done[R] | Refine[Any]],
+    *,
+    initial: object | None = None,
+    carry_type: type[BaseModel] | None = None,
+    until: UntilPredicate | None = None,
+    max_iterations: int | None = None,
+    budget_s: timedelta | float | None = None,
+    on_exhausted: ExhaustionPolicy = "escalate",
+    escalates_to: BodyFn | None = None,
+    gates: tuple[GateDecl, ...] = (),
+) -> Promise[R]: ...
+
+
+@overload
+def loop[R](
+    name: str,
+    body: Callable[Concatenate[StepContext, ...], Awaitable[Done[R] | Refine[Any]]],
+    *,
+    initial: object | None = None,
+    carry_type: type[BaseModel] | None = None,
+    until: UntilPredicate | None = None,
+    max_iterations: int | None = None,
+    budget_s: timedelta | float | None = None,
+    on_exhausted: ExhaustionPolicy = "escalate",
+    escalates_to: BodyFn | None = None,
+    gates: tuple[GateDecl, ...] = (),
+) -> Promise[R]: ...
+
+
+@overload
 def loop(
     name: str,
     body: BodyFn,
@@ -318,13 +356,29 @@ def loop(
     on_exhausted: ExhaustionPolicy = "escalate",
     escalates_to: BodyFn | None = None,
     gates: tuple[GateDecl, ...] = (),
+) -> Promise[Any]: ...
+
+
+def loop(
+    name: str,
+    body: BodyFn | WorkflowActor[..., object],
+    *,
+    initial: object | None = None,
+    carry_type: type[BaseModel] | None = None,
+    until: UntilPredicate | None = None,
+    max_iterations: int | None = None,
+    budget_s: timedelta | float | None = None,
+    on_exhausted: ExhaustionPolicy = "escalate",
+    escalates_to: BodyFn | None = None,
+    gates: tuple[GateDecl, ...] = (),
 ) -> Promise[Any]:
     """Wire a loop node: fresh jobs per iteration, the carry advanced exactly
     once per iteration (in the atomic advance and cap statement), and the
-    control union consumed with the residual machinery. The returned
-    ``Promise[Any]`` is the loop's terminal boundary today, not the workflow
-    builder's type; the planned ``Done[R]`` inference will let a typed
-    body's loop keep its payload type.
+    control union consumed with the residual machinery. The returned promise
+    preserves the payload type of a ``Done[R]`` body as ``Promise[R]``,
+    whether that body is a plain callable or an ``@app.actor`` handle. A
+    ``Refine``-only, unresolved, or otherwise unshaped body still wires clean
+    through the permissive ``Promise[Any]`` fallback.
 
     *body* receives ``(ctx, carry)`` and returns ``Done(payload)`` or
     ``Refine(feedback)``. A body whose union has an unconsumed member fails the
@@ -397,12 +451,11 @@ def loop(
     a zombie driver's stale advance or exhaust is refused and a healthy loop is
     never killed."""
     from taskq.workflows._policy import declared_retry_kind
-    from taskq.workflows.api._app import WorkflowActor  # the cycle-break
     from taskq.workflows.api._graph import NodeDecl
 
     # Loop-row retry terms belong to the loop driver, but a wired actor handle
     # still crosses this declaration door and must carry a finite kind.
-    if isinstance(body, WorkflowActor):
+    if is_workflow_actor(body):
         declared_retry_kind(body.retry_kind, what="loop body actor retry_kind")
 
     # the loop's derived keys (``<key>.iter<i>``) own the dot.
@@ -442,4 +495,4 @@ def loop(
         result_type=_loop_result_type(body),
     )
     graph.add(node)
-    return Promise(name, object, graph)
+    return cast("Promise[Any]", Promise(name, object, graph))

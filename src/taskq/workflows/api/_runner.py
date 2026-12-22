@@ -480,7 +480,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
 
     def __init__(
         self,
-        compiled: CompiledWorkflow | WorkflowSymbol[Any],
+        compiled: CompiledWorkflow | WorkflowSymbol[object],
         pool: asyncpg.Pool,
         schema: str,
         *,
@@ -3937,7 +3937,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
 
     # ── reads ────────────────────────────────────────────────────────
 
-    async def result(self, flow_id: JobId) -> object:
+    # JSONB-decoded result; models decode to dicts and are not rehydrated;
+    # validate with Model.model_validate(result).
+    async def result(self, flow_id: JobId) -> object | None:
         """The flow's answer: the terminal node's result, decoded, never a
         raw jsonb string. It is ``None`` before the terminal node finalizes.
 

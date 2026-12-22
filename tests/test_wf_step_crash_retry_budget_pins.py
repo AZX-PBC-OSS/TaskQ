@@ -175,7 +175,7 @@ async def test_crashes_and_body_failures_are_separate_budgets(
                 Ingest(doc_id="d1"),
                 key="s",
                 max_attempts=MAX_ATTEMPTS,
-                retry_kind=declared_kind,
+                retry_kind=declared_kind,  # type: ignore[reportCallIssue]  # Why: the finite kind is chosen dynamically by the parametrized scenario; the runtime policy validator owns its domain.
             )
         )
 

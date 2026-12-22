@@ -139,13 +139,13 @@ def has_refuses_a_plain_callable() -> None:
 def runner_refuses_a_plain_callable(pool: asyncpg.Pool, schema: str) -> None:
     FlowRunner(
         plain_builder, pool, schema
-    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): FlowRunner's door is CompiledWorkflow | WorkflowSymbol[Any]
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): FlowRunner's door is CompiledWorkflow | WorkflowSymbol[object]
 
 
 async def run_refuses_a_plain_callable(pool: asyncpg.Pool, schema: str) -> None:
     await run(
         plain_builder, pool, schema
-    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): run's door is CompiledWorkflow | WorkflowSymbol[Any]
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): run's door is CompiledWorkflow | WorkflowSymbol[object]
 
 
 async def spawn_refuses_a_plain_callable(ctx: StepContext) -> None:

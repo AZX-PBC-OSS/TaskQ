@@ -73,14 +73,15 @@ def test_actor_projects_the_estate_carrier() -> None:
 
 def test_actor_preserves_the_function_identity() -> None:
     """The decorator is SUGAR: the handle preserves ``__name__``/
-    ``__doc__`` (attribute reads fall through) and is DIRECTLY callable
-    for unit tests (the body's own signature)."""
+    ``__doc__``/``__annotations__`` (attribute reads fall through) and is
+    DIRECTLY callable for unit tests (the body's own signature)."""
     app = WorkflowApp()
     decorate = app.actor()
     handle = decorate(_body)
     assert handle.name == "_body"
     assert handle.__name__ == "_body"  # type: ignore[attr-defined]  # Why: the fall-through is the pin (the callable-preserving decorator).
     assert "workflow actor handle" in handle.__doc__  # type: ignore[attr-defined]
+    assert handle.__annotations__ is _body.__annotations__
     # The direct call (the unit-test form) runs the body.
     report = asyncio_run(handle(None, Ingest(doc_id="d1")))
     assert isinstance(report, Report)

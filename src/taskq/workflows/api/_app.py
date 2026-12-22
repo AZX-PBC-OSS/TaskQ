@@ -24,7 +24,17 @@ import weakref
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Final, Literal, cast, overload
+from typing import (
+    TYPE_CHECKING,
+    Concatenate,
+    Final,
+    Generic,
+    Literal,
+    ParamSpec,
+    TypeVar,
+    cast,
+    overload,
+)
 
 from taskq.actor_config import (
     CAPACITY_OWNER_OPERATOR,
@@ -50,6 +60,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from taskq.workflows._policy import PolicyReservation, TerminalEffect
+    from taskq.workflows.api._ctx import StepContext
     from taskq.workflows.api._deps_factory import DepsFactory
     from taskq.workflows.api._validate import WorkflowValidationError
     from taskq.workflows.chain import Chain
@@ -82,7 +93,7 @@ def _require_workflow_name(name: object) -> str:
     return name
 
 
-def workflow_symbol_name(symbol: WorkflowSymbol[Any]) -> str | None:
+def workflow_symbol_name(symbol: WorkflowSymbol[object]) -> str | None:
     """The name the decorator stamped on *symbol*, or ``None`` when the
     callable was never decorated with ``@app.workflow``.
 
@@ -93,7 +104,7 @@ def workflow_symbol_name(symbol: WorkflowSymbol[Any]) -> str | None:
     return declared if isinstance(declared, str) else None
 
 
-def compile_workflow_symbol(symbol: WorkflowSymbol[Any]) -> CompiledWorkflow:
+def compile_workflow_symbol(symbol: WorkflowSymbol[object]) -> CompiledWorkflow:
     """Resolve the compiled workflow *symbol* declares through its owning app.
 
     First resolution runs the full registration door (``owner.get(symbol)``)
@@ -119,7 +130,11 @@ ACTOR_MAX_ATTEMPTS_DEFAULT: Final = 3
 ACTOR_RETRY_KIND_DEFAULT: Final[FiniteRetryKind] = "transient"
 
 
-class WorkflowActor:
+_P = ParamSpec("_P")
+_R = TypeVar("_R", covariant=True)
+
+
+class WorkflowActor(Generic[_P, _R]):  # noqa: UP046  # Why: module TypeVar/ParamSpec keeps get_type_hints resolvable on 3.12/3.14; PEP 695 class params break it.
     """The workflow actor handle: preserves ``__name__``/``__doc__``, is
     DIRECTLY callable for unit tests (``await fetch(ctx, params)``), and
     carries the placement + retry + wiring metadata the compile and the
@@ -127,7 +142,7 @@ class WorkflowActor:
 
     def __init__(
         self,
-        fn: Callable[..., Awaitable[object]],
+        fn: Callable[Concatenate[StepContext, _P], Awaitable[_R]],
         *,
         name: str,
         queue: str,
@@ -142,7 +157,7 @@ class WorkflowActor:
         capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
         start_to_close: timedelta | None = None,
     ) -> None:
-        self._fn = fn
+        self._fn: Callable[..., Awaitable[_R]] = fn
         self.name = name
         self.queue = queue
         from taskq.workflows._policy import declared_retry_kind
@@ -189,16 +204,19 @@ class WorkflowActor:
         self.capacity_owner = capacity_owner
 
     @property
-    def fn(self) -> Callable[..., Awaitable[object]]:
+    def fn(self) -> Callable[Concatenate[StepContext, _P], Awaitable[_R]]:
         return self._fn
 
-    # Callable-preserving: the direct (unit-test) call has the body's own
-    # signature — (ctx, *data). The wiring never calls this; it goes
-    # through the recorder's verbs (wf.step(...)), which resolve bodies
-    # from the definition registry.
-    async def __call__(self, ctx: object, /, *args: object) -> object:
+    # Callable-preserving for the awaited result: the runtime call is
+    # positional-only (ctx, *data) and rejects keyword arguments; argument
+    # types stay erased to object while the return type R is preserved.
+    # The wiring verbs resolve bodies from the definition registry rather
+    # than invoking this directly.
+    async def __call__(self, ctx: StepContext, /, *args: object) -> _R:
         return await self._fn(ctx, *args)
 
+    # Forwards the wrapped function's attributes (__name__, __doc__, stamps);
+    # only the known actor API is typed.
     def __getattr__(self, attr: str) -> object:
         return getattr(self._fn, attr)
 
@@ -480,14 +498,14 @@ class WorkflowApp:
         # declaration. Default False: no declaration = the env's own arm,
         # today's behavior byte-identically.
         self.queues_strict = queues_strict
-        self._workflows: dict[str, WorkflowSymbol[Any]] = {}
+        self._workflows: dict[str, WorkflowSymbol[object]] = {}
         #: Per-app memo for symbol resolution (``compile_workflow_symbol``),
         #: keyed weakly by builder function so repeated ``spawn_flow(symbol)``
         #: calls reuse the compiled graph in O(1) while ``app.get(name)`` keeps
         #: its deliberate fresh compile semantics.
-        self._compiled_symbols: weakref.WeakKeyDictionary[WorkflowSymbol[Any], CompiledWorkflow] = (
-            weakref.WeakKeyDictionary()
-        )
+        self._compiled_symbols: weakref.WeakKeyDictionary[
+            WorkflowSymbol[object], CompiledWorkflow
+        ] = weakref.WeakKeyDictionary()
         #: The app's declared queue universe (the workflow actors'
         #: queues — validate's W2 rule reads the compiled projection;
         #: the fail-fast's fix).
@@ -503,9 +521,9 @@ class WorkflowApp:
         register_app(self)
 
     @overload
-    def actor(
+    def actor[**P, R](
         self,
-        fn: Callable[..., Awaitable[object]],
+        fn: Callable[Concatenate[StepContext, P], Awaitable[R]],
         /,
         *,
         name: str | None = None,
@@ -520,10 +538,10 @@ class WorkflowApp:
         priority: int | None = None,
         capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
         start_to_close: timedelta | None = None,
-    ) -> WorkflowActor: ...
+    ) -> WorkflowActor[P, R]: ...
 
     @overload
-    def actor(
+    def actor[**P, R](
         self,
         fn: None = None,
         /,
@@ -540,11 +558,11 @@ class WorkflowApp:
         priority: int | None = None,
         capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
         start_to_close: timedelta | None = None,
-    ) -> Callable[[Callable[..., Awaitable[object]]], WorkflowActor]: ...
+    ) -> Callable[[Callable[Concatenate[StepContext, P], Awaitable[R]]], WorkflowActor[P, R]]: ...
 
-    def actor(
+    def actor[**P, R](
         self,
-        fn: Callable[..., Awaitable[object]] | None = None,
+        fn: Callable[Concatenate[StepContext, P], Awaitable[R]] | None = None,
         /,
         *,
         name: str | None = None,
@@ -559,7 +577,10 @@ class WorkflowApp:
         priority: int | None = None,
         capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
         start_to_close: timedelta | None = None,
-    ) -> WorkflowActor | Callable[[Callable[..., Awaitable[object]]], WorkflowActor]:
+    ) -> (
+        WorkflowActor[P, R]
+        | Callable[[Callable[Concatenate[StepContext, P], Awaitable[R]]], WorkflowActor[P, R]]
+    ):
         """``@app.actor`` is the workflow step decorator: it registers the
         body into the workflow definition registry and projects the
         actor-config carrier.
@@ -611,7 +632,9 @@ class WorkflowApp:
         cohort's ``actor_config`` row, and the one-capacity-per-actor rule
         refuses two different declarations for one actor name."""
 
-        def decorate(body: Callable[..., Awaitable[object]]) -> WorkflowActor:
+        def decorate(
+            body: Callable[Concatenate[StepContext, P], Awaitable[R]],
+        ) -> WorkflowActor[P, R]:
             from taskq.workflows.api._graph import reservation_names
 
             actor_name = name or body.__name__
@@ -1107,7 +1130,7 @@ class WorkflowApp:
         receives this object, never a copy."""
         return self._deps
 
-    def has(self, name: str | WorkflowSymbol[Any]) -> bool:
+    def has(self, name: str | WorkflowSymbol[object]) -> bool:
         """Whether this app declared the workflow: a NAME answers from the
         registry, a decorated SYMBOL only when it is the exact function this
         app registered (a same-named function another app declared is not
@@ -1123,7 +1146,7 @@ class WorkflowApp:
         populate the registry and the cohort set)."""
         return list(self._workflows)
 
-    def get(self, name: str | WorkflowSymbol[Any]) -> CompiledWorkflow:
+    def get(self, name: str | WorkflowSymbol[object]) -> CompiledWorkflow:
         """Compile the named workflow (or the decorated symbol) and put it
         through the registration door: compile, validate, register.
 
@@ -1158,7 +1181,7 @@ class WorkflowApp:
                 self._compiled_symbols[build_fn] = compiled
         return compiled
 
-    def _resolve_symbol(self, symbol: WorkflowSymbol[Any]) -> CompiledWorkflow:
+    def _resolve_symbol(self, symbol: WorkflowSymbol[object]) -> CompiledWorkflow:
         """Return the memoized compile for *symbol* when still active in the
         global compile registry, otherwise compile and register via :meth:`get`."""
         cached: CompiledWorkflow | None = None
@@ -1174,7 +1197,7 @@ class WorkflowApp:
                 pass
         return self.get(symbol)
 
-    def _declared_name(self, workflow: str | WorkflowSymbol[Any]) -> str:
+    def _declared_name(self, workflow: str | WorkflowSymbol[object]) -> str:
         """The name this app declared *workflow* under. A name passes
         through (existence is the compile's own refusal); a decorated symbol
         must be the exact function registered HERE."""
