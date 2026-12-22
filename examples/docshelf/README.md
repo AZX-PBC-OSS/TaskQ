@@ -37,6 +37,9 @@ docker run -d --name docshelf-pg -e POSTGRES_PASSWORD=taskq -e POSTGRES_DB=taskq
 export TASKQ_PG_DSN=postgresql://postgres:taskq@localhost:5804/taskq
 export TASKQ_SCHEMA_NAME=docshelf
 
+# migrate once before starting workers
+uv run taskq migrate up
+
 # a worker (the import IS the workflow registration)
 uv run taskq worker --actors examples.docshelf.worker_entry:ACTORS \
   --queues docshelf-feed,docshelf-cpu,docshelf-extract,docshelf-child,docshelf-summary,docshelf-ledger,docshelf-quarantine,docshelf-digest,docshelf-cron

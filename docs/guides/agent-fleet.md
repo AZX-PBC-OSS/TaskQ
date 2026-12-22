@@ -281,7 +281,7 @@ compare-and-set broadcasts a resolution that clears the card on every
 subscribed stream. No polling, no refresh.
 
 ```bash no-exec - the demo's run command (a long-running server)
-TASKQ_HITL_DEMO=1 TASKQ_PG_DSN=postgresql://... TASKQ_WF_SCHEMA=public \
+TASKQ_HITL_DEMO=1 TASKQ_PG_DSN=postgresql://... TASKQ_WF_SCHEMA=taskq \
   uv run uvicorn examples.deep_research_web:app --port 8088
 ```
 
