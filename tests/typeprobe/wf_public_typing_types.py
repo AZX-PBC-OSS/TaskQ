@@ -149,8 +149,29 @@ def actor_decorator_infers_payload_and_result() -> None:
 
 async def direct_call_preserves_only_the_result_type(ctx: StepContext) -> None:
     assert_type(await bare_actor(ctx, Ingest(doc_id="d")), Report)
+    assert_type(await options_actor(ctx, Ingest(doc_id="d")), Report)
+    assert_type(await zero_arg_actor(ctx), Report)
+    assert_type(await multi_arg_actor(ctx, 1, "one"), Report)
+    assert_type(await non_model_actor(ctx, "d"), Report)
+    assert_type(await deps_actor(ctx, Ingest(doc_id="d"), Deps(label="deps")), Report)
+    assert_type(await config_actor(ctx, Ingest(doc_id="d")), Config)
     assert_type(await bare_actor(ctx, "wrong payload", 42), Report)
     assert_type(await bare_actor(ctx), Report)
+
+
+async def actor_fn_payload_mismatches_are_rejected(ctx: StepContext) -> None:
+    await options_actor.fn(
+        ctx, OtherPayload(other="wrong")
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): options preserve Ingest
+    await multi_arg_actor.fn(
+        ctx, "not an int", 42
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): multi-arg actors preserve each payload
+    await non_model_actor.fn(
+        ctx, Ingest(doc_id="wrong")
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): non-model actors preserve str
+    await deps_actor.fn(
+        ctx, Ingest(doc_id="d"), OtherPayload(other="wrong")
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): deps actors preserve Deps
 
 
 async def direct_call_rejects_keyword_arguments(ctx: StepContext) -> None:
@@ -292,13 +313,9 @@ def build_preserves_actor_result() -> None:
     assert_type(build(wired), Promise[Report])
 
 
-def expects_report_chain_step(value: Step[Any, Report]) -> None:
-    _ = value
-
-
 def chain_step_preserves_actor_result() -> None:
     chain_step = Step(body=bare_actor, outcomes=Report)
-    expects_report_chain_step(chain_step)
+    assert_type(chain_step, Step[object, Report])
 
 
 def wants_config_promise(promise: Promise[Config]) -> None:
@@ -367,6 +384,21 @@ async def raw_payload_body(ctx: StepContext, carry: Carry) -> Report:
     return Report(ref=str(carry.n))
 
 
+@app.actor()
+async def refine_only_actor(ctx: StepContext, carry: Carry) -> Refine[Carry]:
+    return Refine(carry)
+
+
+@app.actor()
+async def unshaped_actor(ctx: StepContext, carry: Carry) -> Any:
+    return Report(ref=str(carry.n))
+
+
+@app.actor()
+async def raw_payload_actor(ctx: StepContext, carry: Carry) -> Report:
+    return Report(ref=str(carry.n))
+
+
 def loop_infers_done_payload() -> None:
     assert_type(loop("done_and_refine", done_and_refine_body), Promise[Report])
     assert_type(loop("done_only", done_only_body), Promise[int])
@@ -387,7 +419,17 @@ def loop_fallback_keeps_unshaped_bodies_clean() -> None:
     refine_only: Promise[object] = loop("refine_only", refine_only_body)
     unshaped: Promise[object] = loop("unshaped", unshaped_body)
     raw_payload: Promise[object] = loop("raw_payload", raw_payload_body)
-    _ = refine_only, unshaped, raw_payload
+    actor_refine_only: Promise[object] = loop("actor_refine_only", refine_only_actor)
+    actor_unshaped: Promise[object] = loop("actor_unshaped", unshaped_actor)
+    actor_raw_payload: Promise[object] = loop("actor_raw_payload", raw_payload_actor)
+    _ = (
+        refine_only,
+        unshaped,
+        raw_payload,
+        actor_refine_only,
+        actor_unshaped,
+        actor_raw_payload,
+    )
 
 
 def loop_result_mismatch_is_rejected() -> None:
