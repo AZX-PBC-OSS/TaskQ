@@ -1451,9 +1451,9 @@ def step[R](
     through the wrapper). Today wiring one erases the promise to
     ``Promise[object]``, and the downstream decoding rides the runtime
     validator; use ``cast`` on the promise at the wiring site when the checker
-    must carry the declared return. Issue ``#1148`` tracks inferring the
-    actor handle's parameters and return through ``WorkflowActor`` so this
-    wiring keeps ``Promise[R]``.
+    must carry the declared return. Inferring the actor handle's parameters
+    and return through ``WorkflowActor`` is planned work so this wiring
+    keeps ``Promise[R]``.
 
     Promise arguments become the node's incoming edges (a fan-in when there
     are several; the join's user body is this node's body, run inside the

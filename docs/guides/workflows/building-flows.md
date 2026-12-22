@@ -61,8 +61,8 @@ compiled.validate()  # returns a tuple of diagnostics; empty here
 
 This builder is annotated `Promise[object]` because `stage_a`, `stage_b`,
 `reduce`, and `tail` are `@app.actor` handles: `WorkflowActor.__call__`
-currently returns `object`, erasing the terminal `Stats`. Issue `#1148` tracks
-the actor-handle inference that will let it declare `Promise[Stats]`.
+currently returns `object`, erasing the terminal `Stats`. The planned
+actor-handle inference will let it declare `Promise[Stats]`.
 
 The reducer declares two `Stats` parameters and receives two decoded parent
 results, in wiring order. Nothing in its body knows it is a join; the second
@@ -189,8 +189,8 @@ def doc_enrich() -> Promise[list[object]]:
 
 `doc_enrich` returns `Promise[list[object]]`: `map_source` preserves the list
 shape, but `enrich` is an `@app.actor` handle whose `__call__` currently
-returns `object`, erasing each mapped `str` to `object`. Issue `#1148` tracks
-inferring the actor handle's parameters and return.
+returns `object`, erasing each mapped `str` to `object`. Inferring the actor
+handle's parameters and return is planned work.
 
 The checks at `app.get(...)`:
 
@@ -294,15 +294,15 @@ The workflow builder's type is `WorkflowSymbol[R]` — `Callable[[], Promise[R]]
 `build` carry `R` from a plain-function body's return annotation. An
 `@app.actor` handle is the current exception: `WorkflowActor.__call__` returns
 `object`, so a builder wiring one erases the body's result to `object` (and a
-mapped result to `list[object]`). Issue `#1148` tracks inferring the handle's
-parameters and return; until it lands, the actor-handle examples keep those
+mapped result to `list[object]`). Inferring the handle's parameters and
+return is planned work; until it lands, the actor-handle examples keep those
 wide result types and the table below records the wide boundaries that are not
 the builder's type.
 
 | Boundary | Annotation | Why it stays wide |
 | --- | --- | --- |
 | Flow input | `StepContext.input: object` | Runtime-decoded input JSON; no declared input model; validate with `Model.model_validate(ctx.input)`. |
-| Substep | `substep(...) -> Any` | Replay returns decoded ledger JSON; the first run is `fn`'s result; validate a model if needed. Issue `#1148` narrows the return annotation to `object`. |
+| Substep | `substep(...) -> Any` | Replay returns decoded ledger JSON; the first run is `fn`'s result; validate a model if needed. The return annotation narrows to `object` in planned work. |
 | Progress data | `dict[str, object] \| None` | Arbitrary optional JSON validated by `progress_schema=`; runtime requires a dict. |
 | Decision data | `Mapping[str, object] \| BaseModel \| None` | Redacted JSON/model detail, normalized to bounded jsonb. |
 | `for_each` callback | `Callable[[T], Awaitable[object]]` | Callback result is awaited and discarded; item type `T` is preserved in `ItemOutcomes[T]`. |
@@ -310,7 +310,7 @@ the builder's type.
 | Wiring arguments | `step(*args: object)` | Bodies receive decoded data, not handles; `validate()` owns payload compatibility (`E5`/`E15`). |
 | Compiled graph | `CompiledWorkflow` unparameterized; `app.get(str)` | A name/shared-registry mutable graph has no static terminal type; pass a typed `WorkflowSymbol[R]` if needed. |
 | Run / runner result | `WorkflowRunResult.result: object \| None`; `FlowRunner.result(...) -> object` | JSONB-decoded result; models become dicts, not rehydrated; validate with `Model.model_validate(...)`. |
-| Loop terminal | `Promise[Any]` | `loop` returns `Promise[Any]` today; issue `#1148` adds `Done[R]` inference. |
+| Loop terminal | `Promise[Any]` | `loop` returns `Promise[Any]` today; `Done[R]` inference is planned work. |
 
 Wired arguments are erased to `object` at the `step()` call, because a value
 may be a promise or plain data. That is why a producer/consumer mismatch is not
@@ -576,8 +576,8 @@ asyncio.run(main())
 
 Both builders return `Promise[object]` because the wired bodies
 (`sub_investigate`, `investigate`) are `@app.actor` handles whose `__call__`
-currently returns `object`; issue `#1148` tracks the inference that will
-preserve `SubReport` and `Digest`.
+currently returns `object`; the planned inference will preserve `SubReport`
+and `Digest`.
 
 The wait is a closed union, so the checker forces you to handle failure,
 cancellation, and expiry.
@@ -678,7 +678,7 @@ app.get("drafting")
 
 The builder declares `Promise[Any]` because `loop(...)` returns `Promise[Any]`
 today; the body's `Done[Draft] | Refine[Draft]` contract is still typed, and
-issue `#1148` adds `Done[R]` inference to `loop` so the terminal can name
+the planned `Done[R]` inference for `loop` will let the terminal name
 `Promise[Draft]`.
 
 | Argument | Meaning |

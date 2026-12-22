@@ -1,6 +1,6 @@
 """The flow API — the authoring surface over the DAG engine.
 
-The public surface, behind ``taskq[flows]`` (the import law: ``import
+The public surface, behind ``taskq-py[flows]`` (the import law: ``import
 taskq`` never imports this package). The wiring:
 
     from taskq.workflows import WorkflowApp, gather, step
@@ -31,7 +31,7 @@ and ``_runner_exit`` (typed early-exit + manual resume).
 The package import rule and layout: ``import taskq`` never imports this
 package. The only sanctioned
 entry is a direct ``import taskq.workflows`` (or a submodule) by a caller
-that opted into the ``taskq[flows]`` extra. Nothing under ``src/taskq/``
+that opted into the ``taskq-py[flows]`` extra. Nothing under ``src/taskq/``
 outside this package may import ``taskq.workflows`` at module scope; the
 import-discipline pin rejects a violation. The engine is core-deps-only
 (tors, asyncpg, uuid_utils, all base dependencies); the ``flows`` extra

@@ -251,8 +251,8 @@ def doc_ingest() -> Promise[PublishReport]:
 ```
 
 The shipped `examples/workflows.py` still annotates this builder
-`Promise[object]` until issue `#1148` sweeps `examples/`; the wiring's terminal
-is `PublishReport`.
+`Promise[object]` until `examples/` is swept to narrower types; the wiring's
+terminal is `PublishReport`.
 
 The map attaches to the source node, and its finalize forks the children, so
 the item count is a runtime fact: a source returning 7 items creates 7 child
@@ -272,7 +272,8 @@ def doc_screen_router() -> Promise[None]:
 ```
 
 The wiring's terminal is `Promise[None]` from `chain_source(...)`; the shipped
-`examples/workflows.py` keeps `Promise[object]` here until issue `#1148`.
+`examples/workflows.py` keeps `Promise[object]` here until `examples/` is
+swept to narrower types.
 
 When the bound is hit, the failure order is deliberate: observability degrades
 first, correctness never. A page wider than the bound is refused outright. A

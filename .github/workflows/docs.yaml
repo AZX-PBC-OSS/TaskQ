@@ -7,21 +7,35 @@ on:
       - "docs/**"
       - "src/taskq/**"
       - "mkdocs.yml"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "scripts/griffe_sphinx_roles.py"
+      - ".github/actions/setup-uv-env/action.yml"
       - ".github/workflows/docs.yaml"
   pull_request:
     paths:
       - "docs/**"
       - "src/taskq/**"
       - "mkdocs.yml"
+      - "pyproject.toml"
+      - "uv.lock"
+      - "scripts/griffe_sphinx_roles.py"
+      - ".github/actions/setup-uv-env/action.yml"
       - ".github/workflows/docs.yaml"
   workflow_dispatch:
 
 permissions:
   contents: read
 
+# Production runs (push or manual dispatch on main) stay serialized in the
+# `pages` group with cancel-in-progress disabled, so a deployment is never
+# evicted mid-flight. Every other ref that reaches this workflow (pull
+# requests, manual dispatches away from main) lands in its own per-ref group
+# with cancel-in-progress enabled, so refreshing a PR replaces its own stale
+# run without touching the queued production deployment.
 concurrency:
-  group: "pages"
-  cancel-in-progress: false
+  group: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main' && 'pages' || format('pages-ref-{0}', github.ref) }}
+  cancel-in-progress: ${{ !((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main') }}
 
 jobs:
   build:
@@ -52,7 +66,7 @@ jobs:
 
   deploy:
     needs: build
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

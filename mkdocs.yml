@@ -50,6 +50,15 @@ plugins:
           paths: [src]
           options:
             docstring_style: google
+            # Docstrings quote reST inline roles (:class:`...`, :meth:`~...`)
+            # inside Google-style prose; the Google parser passes the role
+            # prefix through verbatim, which renders as literal :class: text.
+            # The normalizer rewrites each role to plain Markdown inline code
+            # at load time, so unqualified, private, and third-party names
+            # stay readable instead of failing the strict build the way an
+            # unresolved cross-reference would.
+            extensions:
+              - scripts/griffe_sphinx_roles.py:SphinxRoleNormalizer
             show_source: true
             show_signature_annotations: true
             separate_signature: true

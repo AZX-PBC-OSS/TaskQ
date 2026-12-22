@@ -396,8 +396,9 @@ The state channel answers "where is this node now". The stream channel answers
 "what did it report along the way"; the state channel keeps no history.
 
 Declaring `step(body, ..., progress_schema=Page)` validates every `data`
-payload against that model, and a wrong payload raises `ProgressRefusedError`
-inside the body. On a map source the declaration reaches the children.
+payload against that model, and a wrong payload raises `TypeError` inside the
+body (the internal `ProgressRefusedError` is a `TypeError` subclass). On a
+map source the declaration reaches the children.
 
 The engine also projects node start and terminal events into the same stream
 with `class='auto'`, next to the body's `class='user'` emissions, so one

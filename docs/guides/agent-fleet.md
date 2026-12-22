@@ -212,9 +212,9 @@ def deep_research() -> Promise[Any]:
 ```
 
 The declared `Promise[Any]` is the loop's current terminal boundary: `loop(...)`
-returns `Promise[Any]` until issue `#1148` adds `Done[R]` inference, and the
-shipped `examples/deep_research.py` keeps its own `Promise[object]` annotation
-until that issue sweeps `examples/`.
+returns `Promise[Any]` until `Done[R]` inference lands, and the shipped
+`examples/deep_research.py` keeps its own `Promise[object]` annotation until
+`examples/` is swept to the narrower types.
 
 | Wall | Value | What it stops |
 | --- | --- | --- |

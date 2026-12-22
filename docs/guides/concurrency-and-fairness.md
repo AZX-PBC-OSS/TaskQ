@@ -296,8 +296,10 @@ while a static bucket still caps the whole integration.
 
 Use `KeyedReservationRef.typed(Model, base_name=..., key_fn=..., slots=..., lease=...)`
 for type checking against the model. `key_fn` receives the validated model and
-must return a non-empty string; validation failures surface as
-`PayloadValidationError`, not a limiter fault. Every key from one ref shares the
+must return a non-empty string (at most 255 characters from the allowed set
+`[A-Za-z0-9_\-.:]`); a payload that fails model validation surfaces as
+`PayloadValidationError`, while an invalid `key_fn` return raises `ValueError`.
+Neither is a limiter fault. Every key from one ref shares the
 declared `slots` and `lease`; use a separate ref when keys need different caps.
 
 Keyed reservation names are payload-derived, so the claim-time damper cannot

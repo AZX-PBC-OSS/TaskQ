@@ -1,4 +1,4 @@
-.PHONY: help install env test test-fast test-e2e test-system test-otel clean-e2e test-cov lint format type-check dead-code clean build css lint-js security docs docs-serve bench bench-save bench-check bench-profile bench-matrix bench-stall test-contended soak-contended
+.PHONY: help install env test test-fast test-e2e test-system test-otel clean-e2e test-docs-examples test-cov lint format type-check dead-code clean build css lint-js security docs docs-serve bench bench-save bench-check bench-profile bench-matrix bench-stall test-contended soak-contended
 
 help:
 	@echo "Available commands:"
@@ -153,8 +153,10 @@ test-system: env
 # package, a per-example PG schema, and the shared Redis container. Opt-in
 # via the env var the module gates on (TASKQ_DOCS_EXAMPLES=1), Docker
 # required. See tests/test_docs_examples.py for the fence-tag convention.
+# The recipe sets the env var and runs both docs gate files, mirroring the
+# docs lane in .github/workflows/ci.yaml.
 test-docs-examples: env
-	$(UVRUN) pytest -m docs_examples
+	TASKQ_DOCS_EXAMPLES=1 $(UVRUN) pytest tests/test_docs_examples.py tests/test_docs_no_exec_apis.py --fail-on-skip --timeout=300
 
 # Manual cleanup of e2e Docker strays and legacy pre-upgrade repo-root
 # `dist-e2e-*` wheel directories: stale test containers and pid-suffixed

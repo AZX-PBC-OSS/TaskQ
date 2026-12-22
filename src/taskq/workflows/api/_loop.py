@@ -323,8 +323,8 @@ def loop(
     once per iteration (in the atomic advance and cap statement), and the
     control union consumed with the residual machinery. The returned
     ``Promise[Any]`` is the loop's terminal boundary today, not the workflow
-    builder's type; issue ``#1148`` adds ``Done[R]`` inference so a typed
-    body's loop keeps its payload type.
+    builder's type; the planned ``Done[R]`` inference will let a typed
+    body's loop keep its payload type.
 
     *body* receives ``(ctx, carry)`` and returns ``Done(payload)`` or
     ``Refine(feedback)``. A body whose union has an unconsumed member fails the

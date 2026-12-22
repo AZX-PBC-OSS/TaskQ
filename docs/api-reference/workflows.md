@@ -57,8 +57,8 @@ print(compiled.mermaid())
 
 The builder returns `Promise[object]` because both wired bodies are
 `@app.actor` handles: `WorkflowActor.__call__` currently returns `object`, so
-the handle erases `Report` and `dict[str, int]` at the wiring. Issue `#1148`
-tracks inferring the actor handle's parameters and return; once it lands, the
+the handle erases `Report` and `dict[str, int]` at the wiring. Inferring the
+actor handle's parameters and return is planned work; once it lands, the
 same flow declares `Promise[dict[str, int]]`.
 
 `Promise[T]` is the wiring. A promise consumed downstream becomes an edge, and a
@@ -269,8 +269,9 @@ cover the origin dispositions, resume contracts, and observation latency.
 ### The dependency binding (`deps=` / `deps_factory=`) {#the-dependency-binding-deps-deps_factory}
 
 `WorkflowApp`, `FlowRunner`, and `run` share one binding door: a static
-`deps=` instance or a lazy `deps_factory=` with optional teardown and
-generation rotation. The [Building flows guide](../guides/workflows/building-flows.md)
+`deps=` instance or a lazy `deps_factory=` with optional teardown.
+`deps_generation` (generation rotation) is accepted by `WorkflowApp` and
+`FlowRunner` only, not by `run()`. The [Building flows guide](../guides/workflows/building-flows.md)
 covers the selection table, teardown-owner precedence, lifecycle, and rotation.
 
 ## Streaming Chains & Execution Policy {#streaming-chains-execution-policy}

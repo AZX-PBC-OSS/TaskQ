@@ -636,8 +636,8 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         with the ``__truncated__`` marker (the truncation shape) and validated
         against the node's declared payload schema when one is given
         (``step(body, ..., progress_schema=Model)``, the gate-declaration
-        pattern). A wrong shape is refused with
-        :class:`taskq.workflows.ProgressRefusedError`.
+        pattern). A wrong shape is refused with a ``TypeError``, raised by the
+        internal ``ProgressRefusedError`` subclass.
 
         Progress is best-effort by construction: observability degrades first,
         never correctness. The call updates an in-memory buffer latest-wins and
