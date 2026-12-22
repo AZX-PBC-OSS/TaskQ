@@ -37,7 +37,7 @@ import asyncio
 import contextlib
 import json
 import signal
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Any, cast
@@ -60,6 +60,7 @@ from taskq.settings import WorkerSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.health import unique_health_sock_path
+from taskq.testing.otel import counter_value, setup_meter
 from taskq.testing.pg import reset_schema
 from taskq.worker import _bootstrap
 from taskq.worker import leader as leader_mod
@@ -78,6 +79,11 @@ from taskq.workflows import (
     step,
 )
 from taskq.workflows._effects import run_terminal_binding_template
+from tests._heartbeat_budget import (
+    STATE_HEARTBEAT_COMMAND_TIMEOUT_S,
+    STATE_HEARTBEAT_LOCK_LEASE_S,
+    assert_state_heartbeat_budget,
+)
 from tests.test_heartbeat_integration import _is_liveness_only, _PerBeatStatementRecorder
 
 pytestmark = pytest.mark.integration
@@ -88,11 +94,10 @@ _ALPHA_ACTOR = "assembly_alpha"
 _BETA_ACTOR = "assembly_beta"
 _ACTOR_FOR_QUEUE = {_ALPHA_QUEUE: _ALPHA_ACTOR, _BETA_QUEUE: _BETA_ACTOR}
 
-# The fleet's cadence. Every bound below is derived from these, so the
-# scenarios' windows are the workers' own timing rather than house numbers.
+# The fleet's cadence. Heartbeat command timeout and lock lease come from the
+# shared state-asserting budget; every bound below is derived from these, so
+# the scenarios' windows are the workers' own timing rather than house numbers.
 _HEARTBEAT_INTERVAL = 0.5
-_HEARTBEAT_COMMAND_TIMEOUT = 0.5
-_LOCK_LEASE = 5.0
 _SWEEP_INTERVAL = 1.0
 _WATCHDOG_CHECK_INTERVAL = 0.1
 _WORKER_STOP_TIMEOUT = 60.0
@@ -122,6 +127,12 @@ _IDLE_SWEEP_STATEMENT_BUDGET = 40
 # whole pytest process instead of a failed check. Twenty-two beats at 0.5s is
 # eleven seconds.
 _IDLE_BEATS = 22
+# One settled observation needs a full reconcile aging period to begin plus
+# the window itself; the second period covers a transient failed beat that
+# restarts the observation.
+_IDLE_WINDOW_TIMEOUT = (
+    2 * STATE_HEARTBEAT_LOCK_LEASE_S + 2 * _IDLE_BEATS * _HEARTBEAT_INTERVAL + 30.0
+)
 
 # Scenario 2 holds its actor across the observations instead of racing a fixed
 # sleep against the heartbeat and progress loops. Other scenarios leave the
@@ -192,8 +203,8 @@ def _worker_settings(
         "worker_label": f"assembled-{queue}",
         "max_concurrency": "2",
         "heartbeat_interval": str(_HEARTBEAT_INTERVAL),
-        "heartbeat_command_timeout": str(_HEARTBEAT_COMMAND_TIMEOUT),
-        "lock_lease": str(_LOCK_LEASE),
+        "heartbeat_command_timeout": str(STATE_HEARTBEAT_COMMAND_TIMEOUT_S),
+        "lock_lease": str(STATE_HEARTBEAT_LOCK_LEASE_S),
         "leader_lease": "2.0",
         # Bounded inside the leader loops' staleness budget (the boot
         # validator requires the timeout plus a 1.0s period to fit).
@@ -481,6 +492,15 @@ class _IdleBeatObservation:
     window_seconds: float
 
 
+@dataclass(frozen=True, slots=True)
+class _SettledIdleWindow:
+    """A failure-free span of idle heartbeat beats and its ``loop_idle`` windows."""
+
+    observed_idle: dict[UUID, dict[datetime, _IdleBeatObservation]]
+    completed_beats: dict[str, list[list[str]]]
+    heartbeat_misses: int
+
+
 async def _worker_heartbeats(
     fleet: _AssembledFleet,
 ) -> dict[UUID, tuple[datetime, _IdleBeatObservation | None]]:
@@ -508,45 +528,99 @@ async def _worker_heartbeats(
     return out
 
 
-async def _await_idle_beats(
-    fleet: _AssembledFleet, beats: int
-) -> dict[UUID, dict[datetime, _IdleBeatObservation]]:
-    """Wait until every worker's liveness write has landed *beats* times, collecting
-    every distinct committed ``loop_idle`` window observed across that span.
+async def _await_settled_idle_window(
+    fleet: _AssembledFleet,
+    recorders: Mapping[str, _PerBeatStatementRecorder],
+    *,
+    beats: int,
+    heartbeat_misses: Callable[[], int],
+) -> _SettledIdleWindow:
+    """Wait for a failure-free span of *beats* consecutive liveness-only beats.
 
-    The workers' own server-timestamped ``last_seen_at`` is both the clock and the
-    deduplication key. Polling at half ``_HEARTBEAT_INTERVAL`` observes every
-    committed beat without double-counting and avoids saturating the shared
-    event loop and Postgres with 100 Hz queries while measuring whether that
-    loop is idle.
+    A failed tick or a beat that ran job DML restarts the observation, so a
+    transient failure's correct re-arm window is waited out instead of being
+    mistaken for an idle-skip defect. ``loop_idle`` windows are collected from
+    the same settled span, aligned to its first acquired beat.
     """
-    window = timedelta(seconds=beats * _HEARTBEAT_INTERVAL)
     initial = await _worker_heartbeats(fleet)
-    baseline = {worker_id: seen_at for worker_id, (seen_at, _) in initial.items()}
-    assert set(baseline) == {worker.worker_id for worker in fleet.workers}, (
+    assert set(initial) == {runtime.worker_id for runtime in fleet.workers}, (
         "fixture broken: the workers rows are not the ones this fleet booted"
     )
     observed: dict[UUID, dict[datetime, _IdleBeatObservation]] = {
-        worker.worker_id: {} for worker in fleet.workers
+        runtime.worker_id: {} for runtime in fleet.workers
     }
+    window_start: dict[str, int] = {}
+    boundary_target: dict[str, int] = {}
+    baseline_seen_at: dict[UUID, datetime] = {}
+    waiting_boundary = True
+    miss_baseline = heartbeat_misses()
+
+    def _restart(misses: int) -> None:
+        nonlocal miss_baseline, waiting_boundary
+        for label, recorder in recorders.items():
+            window_start[label] = len(recorder.beats)
+            boundary_target[label] = len(recorder.beats) + 1
+        for windows in observed.values():
+            windows.clear()
+        miss_baseline = misses
+        waiting_boundary = True
+
+    _restart(miss_baseline)
+    sealed: _SettledIdleWindow | None = None
 
     async def _advanced() -> bool:
-        latest = await _worker_heartbeats(fleet)
+        nonlocal baseline_seen_at, sealed, waiting_boundary
+        if waiting_boundary:
+            if not all(
+                len(recorders[label].beats) >= boundary_target[label] for label in recorders
+            ):
+                return False
+            latest = await _worker_heartbeats(fleet)
+            misses = heartbeat_misses()
+            if misses != miss_baseline:
+                _restart(misses)
+                return False
+            baseline_seen_at = {worker_id: seen_at for worker_id, (seen_at, _) in latest.items()}
+            waiting_boundary = False
+        else:
+            latest = await _worker_heartbeats(fleet)
+            misses = heartbeat_misses()
+            if misses != miss_baseline:
+                _restart(misses)
+                return False
+
+        completed = {label: recorder.beats[:-1] for label, recorder in recorders.items()}
+        for label, completed_beats in completed.items():
+            start = window_start[label]
+            candidate = completed_beats[start : start + beats]
+            if any(not _is_liveness_only(beat) for beat in candidate):
+                _restart(misses)
+                return False
+
         for worker_id, (seen_at, idle) in latest.items():
-            if worker_id in observed and seen_at > baseline[worker_id] and idle is not None:
+            if worker_id in observed and seen_at > baseline_seen_at[worker_id] and idle is not None:
                 observed[worker_id][seen_at] = idle
-        return all(
-            latest[worker_id][0] - started_at >= window
-            for worker_id, started_at in baseline.items()
-        )
+
+        if all(len(completed[label]) >= window_start[label] + beats for label in recorders):
+            sealed = _SettledIdleWindow(
+                observed_idle={worker_id: dict(windows) for worker_id, windows in observed.items()},
+                completed_beats={
+                    label: list(completed[label][window_start[label] : window_start[label] + beats])
+                    for label in recorders
+                },
+                heartbeat_misses=misses - miss_baseline,
+            )
+            return True
+        return False
 
     await wait_for_condition(
         _advanced,
-        description=f"{beats} idle heartbeat beats on every worker",
-        timeout=window.total_seconds() * 4 + 30.0,
+        description=f"{beats} consecutive liveness-only idle heartbeat beats on every worker",
+        timeout=_IDLE_WINDOW_TIMEOUT,
         poll_interval=_HEARTBEAT_INTERVAL / 2,
     )
-    return observed
+    assert sealed is not None
+    return sealed
 
 
 async def _loop_idle_window(
@@ -565,6 +639,7 @@ async def _loop_idle_window(
 
 async def test_idle_fleet_keeps_parked_follower_loops_healthy(
     module_pg_schema: ModulePgSchema,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """An idle fleet parks its follower loops without tripping detector 2.
 
@@ -575,9 +650,12 @@ async def test_idle_fleet_keeps_parked_follower_loops_healthy(
     subscription - is still healthy: no registered loop is stale, and the
     leadership gate holds while the leader owns the one subscription it should.
     """
+    reader = setup_meter(monkeypatch)
     async with _open_fleet(module_pg_schema) as fleet:
         leader = fleet.leader()
         follower = fleet.follower()
+        for runtime in fleet.workers:
+            assert_state_heartbeat_budget(runtime.deps)
 
         recorders = {
             runtime.label: _PerBeatStatementRecorder(runtime.deps.heartbeat_pool)
@@ -586,28 +664,26 @@ async def test_idle_fleet_keeps_parked_follower_loops_healthy(
         for runtime in fleet.workers:
             runtime.deps.heartbeat_pool = recorders[runtime.label]  # type: ignore[assignment]  # Why: the proxy is a drop-in acquire() surface; the tick uses nothing else on a pool.
 
-        # Wait out each worker's startup reconciliation window (lock_lease)
-        # before sampling the steady-state idle beats.
-        for runtime in fleet.workers:
-            await _await_liveness_only_beats(recorders[runtime.label], 2)
-        settled_beats = {
-            runtime.label: len(recorders[runtime.label].beats) for runtime in fleet.workers
-        }
+        window = await _await_settled_idle_window(
+            fleet,
+            recorders,
+            beats=_IDLE_BEATS,
+            heartbeat_misses=lambda: counter_value(reader, "taskq.heartbeat.misses"),
+        )
+        assert window.heartbeat_misses == 0, (
+            f"the fleet recorded {window.heartbeat_misses} failed heartbeat ticks across the "
+            "settled idle observation window"
+        )
 
-        observed_idle = await _await_idle_beats(fleet, _IDLE_BEATS)
-
         for runtime in fleet.workers:
-            completed_beats = recorders[runtime.label].beats[settled_beats[runtime.label] : -1]
-            assert len(completed_beats) >= _IDLE_BEATS // 2, (
+            completed_beats = window.completed_beats[runtime.label]
+            assert len(completed_beats) == _IDLE_BEATS, (
                 f"{runtime.label} recorded only {len(completed_beats)} completed heartbeat beats "
                 f"across the {_IDLE_BEATS}-beat idle window"
             )
             assert all(_is_liveness_only(beat) for beat in completed_beats), (
                 f"{runtime.label} ran non-liveness job DML on an idle heartbeat beat: "
                 f"{[b for b in completed_beats if not _is_liveness_only(b)]}"
-            )
-            assert runtime.deps.heartbeat_failures == 0, (
-                f"{runtime.label} recorded failed heartbeat beats while idle"
             )
             stale = runtime.deps.liveness.stale()
             assert stale == [], (
@@ -625,7 +701,7 @@ async def test_idle_fleet_keeps_parked_follower_loops_healthy(
             )
             assert idle["window_seconds"] > 0.0
 
-            windows = observed_idle[runtime.worker_id]
+            windows = window.observed_idle[runtime.worker_id]
             assert len(windows) >= _IDLE_BEATS // 2, (
                 f"{runtime.label} published only {len(windows)} distinct loop_idle windows "
                 f"across the {_IDLE_BEATS}-beat idle span"
