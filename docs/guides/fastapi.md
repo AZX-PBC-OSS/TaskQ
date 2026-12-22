@@ -228,6 +228,14 @@ duplicating entries. The `finally` restores `app.router.routes`,
 `app.openapi_schema`, and the client state even when startup fails partway
 through, so a failed boot cannot leave routes pointing at a closed client.
 
+An app factory that builds more than one FastAPI app in a process can compile
+the admin route table once with `compile_admin_router()` and call
+`AdminBlueprint.bind()` inside each app's lifespan instead of calling
+`create_router()` per app. Binding returns a fresh `AdminBundle` for the app's
+own settings, pools, and session verifier while sharing the frozen compiled
+router. See
+[Compile once and bind per app](admin-ui/configuration-and-embedding.md#compile-once-and-bind-per-app).
+
 ## What each piece owns
 
 `client=` is the admin lifecycle. `create_router(client=tq, ...)` reads the

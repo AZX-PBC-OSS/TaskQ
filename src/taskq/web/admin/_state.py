@@ -21,6 +21,8 @@ The other half of that contract is the key inventory below
 legacy fallback applies exactly when none of the wiring markers is present.
 """
 
+import asyncio
+from dataclasses import dataclass, field
 from typing import Any
 
 import asyncpg
@@ -30,11 +32,13 @@ from taskq.constants import DEFAULT_ADMIN_ACQUIRE_TIMEOUT
 from taskq.exceptions import ClientNotOpenError
 from taskq.settings import TaskQSettings
 from taskq.web._readiness import AdminPoolUnavailableError
+from taskq.web._stream_broker import ResolverKind
 
 __all__ = [
     "AdminPoolUnavailableError",
     "admin_pool_ready",
     "dedicated_stream_pool",
+    "get_or_create_admin_runtime_state",
     "is_namespaced_admin_state",
     "resolve_live_admin_acquire_timeout",
     "resolve_live_backend",
@@ -76,6 +80,7 @@ _ADMIN_STATE_ATTRS: tuple[str, ...] = (
     "taskq_rate_limit_registry",
     "taskq_redis_client",
     "taskq_redis_health_cache",
+    "taskq_runtime_state",
     "taskq_schema",
     "taskq_session_verifier",
     "taskq_settings",
@@ -84,6 +89,61 @@ _ADMIN_STATE_ATTRS: tuple[str, ...] = (
     "taskq_workflow_app",
     "taskq_workflows_enabled",
 )
+
+
+@dataclass(slots=True)
+class _AdminRuntimeState:
+    """One admin app's mutable runtime latches and nested progress SSE budget.
+
+    Owned by ``app.state.taskq_runtime_state`` rather than a router class or a
+    route closure, so a router shared across apps keeps each app's cookie
+    warning latch, progress warning latches, run-now fire-policy disclosure
+    latches, and stream budget isolated. The state outlives repeated setup and
+    bundle replacement within one app lifespan, and teardown removes it so the
+    next lifespan starts fresh.
+    """
+
+    cookie_scheme_mismatch_warned: bool = False
+    progress_degraded_mode_logged: bool = False
+    progress_not_reinvocable_logged: set[ResolverKind] = field(
+        default_factory=lambda: set[ResolverKind]()
+    )
+    #: The (kind, actor) pairs whose run-now fire-policy disclosure already
+    #: fired for this app: each gap warns once per app, never per request.
+    fire_policy_gaps_warned: set[tuple[str, str]] = field(
+        default_factory=lambda: set[tuple[str, str]]()
+    )
+    progress_sse_budget: tuple[int, asyncio.Semaphore] | None = None
+
+    def progress_sse_semaphore(self, limit: int) -> asyncio.Semaphore:
+        """Return this app's progress SSE semaphore for *limit*.
+
+        The same limit reuses the existing semaphore so live streams and new
+        streams share one admission budget. A replacement bundle publishing a
+        different limit installs a fresh semaphore for subsequent streams;
+        streams already holding leases keep and release them on the old one.
+        """
+        budget = self.progress_sse_budget
+        if budget is not None and budget[0] == limit:
+            return budget[1]
+        semaphore = asyncio.Semaphore(limit)
+        self.progress_sse_budget = (limit, semaphore)
+        return semaphore
+
+
+def get_or_create_admin_runtime_state(state: Any) -> _AdminRuntimeState:
+    """Return the admin runtime state on *state*, attaching one lazily if absent.
+
+    Lazy creation serves legacy manual wiring that never calls
+    ``setup_admin_state``. It writes only ``taskq_runtime_state`` and therefore
+    never flips :func:`is_namespaced_admin_state`.
+    """
+    runtime: Any = getattr(state, "taskq_runtime_state", None)
+    if isinstance(runtime, _AdminRuntimeState):
+        return runtime
+    runtime = _AdminRuntimeState()
+    state.taskq_runtime_state = runtime
+    return runtime
 
 
 def resolve_state_attr(state: Any, namespaced: str, legacy: str) -> Any:
@@ -144,8 +204,9 @@ def resolve_live_pg_pool(state: Any) -> asyncpg.Pool:
     if pool is None:
         raise AdminPoolUnavailableError(
             "no PostgreSQL pool is bound to this admin UI: pass pg_pool to "
-            "create_router, or bind it in setup_admin_state(app, bundle, "
-            "pg_pool=...) before serving admin requests."
+            "create_router or AdminBlueprint.bind, or bind it in "
+            "setup_admin_state(app, bundle, pg_pool=...) before serving "
+            "admin requests."
         )
     return pool
 

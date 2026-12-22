@@ -2,7 +2,7 @@
 # Cross-version benchmark matrix: run the A/B suite under Python 3.12/3.13/3.14.
 #
 # For each version, creates a uv venv under .bench-matrix/ (gitignored),
-# installs taskq editable plus the profiling extras, runs
+# installs taskq editable with FastAPI plus the profiling extras, runs
 # benchmarks/run_bench.py --json, and collects every result JSON into
 # benchmarks/results/matrix-<ts>/. Ends with a compact bench x version
 # summary table of median A-side ns/op.
@@ -65,7 +65,7 @@ for ver in $VERSIONS; do
         echo "  SKIP py$ver: no interpreter at $venv_dir" >&2
         continue
     fi
-    if ! uv pip install --python "$PYBIN" -e "$REPO_ROOT" py-spy pyinstrument; then
+    if ! uv pip install --python "$PYBIN" -e "$REPO_ROOT[fastapi]" py-spy pyinstrument; then
         echo "  SKIP py$ver: install failed" >&2
         continue
     fi

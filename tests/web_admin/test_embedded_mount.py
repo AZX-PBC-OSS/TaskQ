@@ -59,8 +59,10 @@ from taskq.dlq import DeadLetterEntry, RedriveBatchResult
 from taskq.settings import TaskQSettings
 from taskq.web._sse_limit import acquire_pool_listen_slot
 from taskq.web.admin import (
+    AdminBlueprint,
     AdminBundle,
     AdminPoolUnavailableError,
+    compile_admin_router,
     create_router,
     get_base_path,
     get_csrf_token,
@@ -80,6 +82,7 @@ from taskq.web.admin._factory import (  # pyright: ignore[reportPrivateUsage]  #
 )
 from taskq.web.admin._state import (  # pyright: ignore[reportPrivateUsage]  # Why: the live-resolution leaf is the contract these tests pin; it is not a public surface.
     _ADMIN_STATE_ATTRS,
+    is_namespaced_admin_state,
     resolve_live_backend,
 )
 from taskq.web.progress import create_router as create_progress_router
@@ -411,6 +414,9 @@ async def test_legacy_manual_wiring_keeps_each_app_redis_verdict(
     """Two hand-wired hosts in one process keep their own Redis verdict for
     HTML renders and ``/sse/mode``, each probing at most once per TTL."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    # Keep the cache-reuse assertion independent of whole-suite host load;
+    # the cache unit tests own expiry behavior.
+    monkeypatch.setattr("taskq.web.admin._factory._CACHE_TTL", 3600.0)
     healthy = RedisProbe(reachable=True)
     broken = RedisProbe(reachable=False)
     app_a, _bundle_a = legacy_wired_admin_app(
@@ -719,6 +725,92 @@ def test_setup_publishes_exactly_the_canonical_state_inventory(
     setup_admin_state(app, deferred_bundle(), pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
 
     assert app.state.admin_writes == set(_ADMIN_STATE_ATTRS) - {"taskq_listen_budget"}
+
+
+def test_setup_adopts_existing_runtime_state_across_repeated_setup_and_bundle_replacement(
+    stub_pool: _StubPool,
+) -> None:
+    """The app's runtime state survives repeated setup and bundle replacement.
+
+    Cookie and progress warning latches belong to the app, not the bundle: a
+    replaced bundle keeps them so a warning is not repeated, and the progress
+    SSE semaphore stays the same while the limit is unchanged.
+    """
+    app = FastAPI()
+    bundle = deferred_bundle()
+    setup_admin_state(app, bundle, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    runtime = app.state.taskq_runtime_state
+    runtime.cookie_scheme_mismatch_warned = True
+    runtime.progress_degraded_mode_logged = True
+    runtime.progress_not_reinvocable_logged.add("pg_pool")
+    semaphore = runtime.progress_sse_semaphore(2)
+
+    setup_admin_state(app, bundle)
+    assert app.state.taskq_runtime_state is runtime
+    assert runtime.cookie_scheme_mismatch_warned is True
+    assert runtime.progress_degraded_mode_logged is True
+    assert runtime.progress_not_reinvocable_logged == {"pg_pool"}
+    assert runtime.progress_sse_semaphore(2) is semaphore
+
+    replacement = deferred_bundle()
+    setup_admin_state(app, replacement, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    assert app.state.taskq_runtime_state is runtime
+    assert runtime.cookie_scheme_mismatch_warned is True
+    assert runtime.progress_degraded_mode_logged is True
+    assert runtime.progress_not_reinvocable_logged == {"pg_pool"}
+    assert runtime.progress_sse_semaphore(2) is semaphore
+
+
+def test_teardown_removes_runtime_state_and_next_setup_starts_fresh(
+    stub_pool: _StubPool,
+) -> None:
+    """Teardown drops the runtime state so the next lifespan starts clean."""
+    app = FastAPI()
+    bundle = deferred_bundle()
+    setup_admin_state(app, bundle, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    first = app.state.taskq_runtime_state
+    first.cookie_scheme_mismatch_warned = True
+    first.progress_degraded_mode_logged = True
+    first.progress_not_reinvocable_logged.add("redis_client")
+    old_semaphore = first.progress_sse_semaphore(2)
+
+    teardown_admin_state(app)
+
+    assert not hasattr(app.state, "taskq_runtime_state")
+    setup_admin_state(app, bundle, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    fresh = app.state.taskq_runtime_state
+    assert fresh is not first
+    assert fresh.cookie_scheme_mismatch_warned is False
+    assert fresh.progress_degraded_mode_logged is False
+    assert fresh.progress_not_reinvocable_logged == set()
+    assert fresh.progress_sse_semaphore(2) is not old_semaphore
+
+
+def test_legacy_manual_wiring_lazily_attaches_runtime_state_without_namespacing(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """A lazy runtime attach must not look like namespaced TaskQ wiring."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
+    app, _bundle = legacy_wired_admin_app(
+        _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        schema="taskq",
+        base_path="/legacy",
+    )
+
+    response = TestClient(app).get("https://testserver/legacy/queues")
+
+    assert response.status_code == 200
+    runtime = app.state.taskq_runtime_state
+    assert runtime.cookie_scheme_mismatch_warned is True
+    assert is_namespaced_admin_state(app.state) is False
+    events = [
+        event
+        for event in structlog_capture
+        if event.get("event") == "admin-ui-cookie-scheme-mismatch"
+    ]
+    assert len(events) == 1
 
 
 async def test_teardown_removes_every_state_binding_and_invalidates_the_caches(
@@ -1330,8 +1422,8 @@ async def test_closed_client_fails_closed_across_the_admin_surfaces(
             assert progress.json() == {"detail": "postgres_unavailable"}
             assert progress.headers["retry-after"] == "2"
 
-    assert _admin_outage_logs(structlog_capture), (
-        "a closed client must leave the operator the same outage trace a dead database does"
+    assert len(_admin_outage_logs(structlog_capture)) == 4, (
+        "each closed-client request must leave the same outage trace a dead database does"
     )
 
 
@@ -3077,14 +3169,19 @@ def test_host_delegation_survives_the_server_boot_order(
 
 @asynccontextmanager
 async def _embedded_host(
-    *, backend: Any, redis_client: Any, host_marker: str
+    *,
+    backend: Any,
+    redis_client: Any,
+    host_marker: str,
+    blueprint: AdminBlueprint | None = None,
 ) -> AsyncGenerator[tuple[FastAPI, AdminBundle]]:
     """A host app with the admin mounted in a server's boot order, its
     lifespan live for the duration of the block.
 
     Yields the host and the bundle it serves, so a test can seed the
     bundle's caches the way a long-lived process would carry them; the
-    lifespan runs its teardown when the block exits.
+    lifespan runs its teardown when the block exits. A shared *blueprint*
+    is bound per host instead of calling ``create_router``.
     """
     app = FastAPI()
 
@@ -3112,12 +3209,19 @@ async def _embedded_host(
                 "app.__call__ before this body runs, so the stack is built "
                 "before setup_admin_state registers anything"
             )
-            bundle = create_router(
-                _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
-                base_path="/admin",
-                backend=backend,
-                redis_client=redis_client,
-            )
+            if blueprint is None:
+                bundle = create_router(
+                    _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+                    base_path="/admin",
+                    backend=backend,
+                    redis_client=redis_client,
+                )
+            else:
+                bundle = blueprint.bind(
+                    _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+                    backend=backend,
+                    redis_client=redis_client,
+                )
             setup_admin_state(application, bundle)
             application.include_router(bundle.router, prefix="/admin")
             bundles.append(bundle)
@@ -3130,8 +3234,10 @@ async def _embedded_host(
         yield app, bundles[0]
 
 
+@pytest.mark.parametrize("assembly", ["legacy", "shared-blueprint"])
 async def test_two_embedded_hosts_keep_their_own_handlers_caches_and_ages(
     monkeypatch: pytest.MonkeyPatch,
+    assembly: str,
 ) -> None:
     """Two embedded hosts in one process stay isolated end to end.
 
@@ -3139,19 +3245,35 @@ async def test_two_embedded_hosts_keep_their_own_handlers_caches_and_ages(
     app's pages render the age its own measured clock offset implies; and a
     healthy Redis on host A beside an unreachable Redis on host B reports
     real-time and polling-degraded on both the HTML badge and ``/sse/mode``,
-    with one probe per app for the whole TTL window.
+    with one probe per app for the whole TTL window. The same contract runs
+    for the legacy factory assembly and for one shared blueprint bound per
+    host.
     """
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    # Cache reuse must not depend on a loaded host finishing two requests
+    # within five seconds; expiry itself is covered by the cache unit tests.
+    monkeypatch.setattr("taskq.web.admin._factory._CACHE_TTL", 3600.0)
     entered_at = datetime.now(UTC) - timedelta(seconds=5)
     healthy = RedisProbe(reachable=True)
     broken = RedisProbe(reachable=False)
+    blueprint = (
+        compile_admin_router(enable_workflows=True, base_path="/admin")
+        if assembly == "shared-blueprint"
+        else None
+    )
 
     async with (
         _embedded_host(
-            backend=_ledger_entries_backend(entered_at), redis_client=healthy, host_marker="host-a"
+            backend=_ledger_entries_backend(entered_at),
+            redis_client=healthy,
+            host_marker="host-a",
+            blueprint=blueprint,
         ) as (host_a, bundle_a),
         _embedded_host(
-            backend=_ledger_entries_backend(entered_at), redis_client=broken, host_marker="host-b"
+            backend=_ledger_entries_backend(entered_at),
+            redis_client=broken,
+            host_marker="host-b",
+            blueprint=blueprint,
         ) as (host_b, bundle_b),
     ):
         # Host A's database clock runs five minutes ahead of A's own clock;

@@ -37,6 +37,7 @@ from taskq.web.admin._auth_redirect import (
     resolve_app_mount_prefix,
 )
 from taskq.web.admin._bounded_read import bounded_read_context
+from taskq.web.admin._state import resolve_live_settings
 
 logger = structlog.get_logger("taskq.web.admin")
 
@@ -109,6 +110,10 @@ class _ExceptionHandlerInstallation:
     registrations remain live in ``app.exception_handlers`` they are composed
     from there at dispatch time; a later setup records any it is about to
     shadow.
+
+    ``frame_ancestors`` is the setup-time framing policy snapshot, used only
+    when a request's app has no live TaskQ settings to resolve; otherwise the
+    wrappers read the live policy on every request.
     """
 
     base_path: str = ""
@@ -240,6 +245,12 @@ def install_admin_error_handlers(
     is still outstanding answers an anonymous caller, so it carries minimal
     chrome: no admin navigation, no sign-out control, and no link back into a
     mount that just refused it.
+
+    *frame_ancestors* is the fallback framing policy snapshot for requests
+    whose app carries no live TaskQ settings. Rendered errors resolve the
+    framing policy from the app's live TaskQ settings on every request, so
+    replacing the settings object updates router-level error responses the
+    same way it updates route responses.
 
     *base_path* is the browser-visible prefix. The prefix the router is mounted
     under inside its own app is resolved lazily and cached on the installation
@@ -542,20 +553,29 @@ def _delegating_handler(
     The wrapper reads the active mount and renderers off *installation* at
     dispatch time rather than closing over them, so a repeated
     ``setup_admin_state`` call moves the mount and swaps the renderers
-    without reinstalling a thing. Inside the mount the admin's surface renders
-    (see :func:`render_admin_error`); outside it the request belongs to the
-    host: dispatch exactly as Starlette's ``ExceptionMiddleware`` would have
-    against the host's own handlers, and re-raise when nothing matches.
-    Re-raising carries no logging or other side effect on purpose - Starlette
-    wraps both the route and the middleware level, so this function runs
-    twice on that path, and only the admin branch may render or log.
+    without reinstalling a thing. Framing resolves from the app's live TaskQ
+    settings on every request, falling back to the installation's setup-time
+    snapshot only when no live settings exist. Inside the mount the admin's
+    surface renders (see :func:`render_admin_error`); outside it the request
+    belongs to the host: dispatch exactly as Starlette's
+    ``ExceptionMiddleware`` would have against the host's own handlers, and
+    re-raise when nothing matches. Re-raising carries no logging or other side
+    effect on purpose - Starlette wraps both the route and the middleware
+    level, so this function runs twice on that path, and only the admin branch
+    may render or log.
     """
 
     async def handler(request: Request, exc: Exception) -> Response:
         if _is_admin_request(request, installation):
             rendered = await render_admin_error(request, exc)
             if rendered is not None:
-                apply_framing_headers(rendered, frame_ancestors=installation.frame_ancestors)
+                settings = resolve_live_settings(request.app.state)
+                frame_ancestors = (
+                    settings.admin_ui_frame_ancestors
+                    if settings is not None
+                    else installation.frame_ancestors
+                )
+                apply_framing_headers(rendered, frame_ancestors=frame_ancestors)
                 apply_dynamic_cache_control(rendered)
                 return rendered
         prior = _host_handler_for(_effective_host_handlers(app, installation), exc)

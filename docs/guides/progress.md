@@ -443,9 +443,9 @@ parameters, or exactly one `request: Request` parameter with no default and no
 `Annotated` metadata, sync or async. A resolver with a nested `Depends`, a yield body, an
 injected header, or extra parameters is never re-invoked after the response starts; the
 stream keeps the handle it resolved, logs `progress-stream-resolver-not-reinvocable`
-once per router per resource kind, and ends at its next broker or database error so the
-browser reconnects. An `app.dependency_overrides` entry is honored and participates in
-the check.
+once per standalone progress router or admin app per resource kind, and ends at its
+next broker or database error so the browser reconnects. An `app.dependency_overrides`
+entry is honored and participates in the check.
 
 A publish that lands while a stream is resubscribing is not replayed: the next keepalive
 tick reconciles the job's durable row, so a dropped terminal publish still ends a
@@ -464,7 +464,7 @@ single-job stream, and tree mode does the same through its reconciliation read.
 | `authorize_job` | `JobAuthorizer \| None` | `None` | Async per-job authorization hook, `(Request, UUID) -> bool`. Validated at construction (must be an `async def` callable, including bound methods, `functools.partial`, or a callable object with `async def __call__`). Runs at handler entry on both endpoints before any Redis or Postgres work, and re-runs on live streams on a heartbeat cadence. Does not replace `auth_dependency`. |
 | `session_verifier` | `Callable[[Request], Awaitable[bool]] \| None` | `None` | Async session re-check before every streamed event and at every keepalive; a `False` or raising result ends the stream. When omitted, the router derives it from the attribute taskq's `create_auth_dependency` / `token_auth` attach; a custom dependency without it warns `progress-stream-no-session-verifier` and streams authenticate once at subscribe. |
 | `sse_heartbeat_interval` | `timedelta` | `timedelta(seconds=15)` | Keepalive interval. It is also the session and per-job re-check cadence, capped at 60 s, so a revoked grant ends a quiet stream within 60 s. |
-| `max_sse_connections` | `int \| None` | The settings' `progress_max_sse_connections` (default 50) | Concurrent streams this router serves; further connections get 429. Each router owns its own budget. |
+| `max_sse_connections` | `int \| None` | The settings' `progress_max_sse_connections` (default 50) | Concurrent streams this router serves; further connections get 429. Each standalone progress router or admin app owns its own budget. |
 | `resolve_pg_pool` | `Callable[..., asyncpg.Pool \| Awaitable[...] \| None] \| None` | `None` | Per-request pool resolver used instead of `pg_pool`. A FastAPI dependency with zero parameters or `request: Request`. Reporting no pool (`None`, or `AdminPoolUnavailableError`) answers `503` with `Retry-After: 2`. Rejected with `client=`. |
 | `pool_readiness` | `Callable[[Request], bool] \| None` | `None` | Cheap synchronous liveness check for an already-started stream. Rejected with `client=`. |
 | `resolve_schema` | `Callable[[Request], str] \| None` | `None` | Per-request schema resolver, so replacing a mounted bundle moves nested reads onto the replacement's schema. Rejected with `client=`. |

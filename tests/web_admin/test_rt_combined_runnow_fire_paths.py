@@ -40,8 +40,9 @@ from taskq._ids import new_uuid
 from taskq.actor import ActorRef, actor
 from taskq.exceptions import SingletonCollisionError
 from taskq.retry import RetryPolicy
+from taskq.settings import TaskQSettings
 from taskq.testing.actor import EmptyPayload
-from taskq.web.admin import create_router, setup_admin_state
+from taskq.web.admin import compile_admin_router, create_router, setup_admin_state
 
 from . import StubBackend, StubConnection, StubPool, StubRecord, _stub_job_row
 from ._fixtures import legacy_wired_admin_app
@@ -348,7 +349,7 @@ def test_run_now_missing_actor_in_policy_mapping_warns_once_and_still_enqueues(
 ) -> None:
     """A supplied mapping that omits this actor is a per-actor gap the
     stored row cannot cover: exactly one ``schedule-run-missing-fire-policy``
-    event per (router, actor) discloses it while the fire still lands on the
+    event per (app, actor) discloses it while the fire still lands on the
     stored row alone -- a re-trigger must not re-log the same disclosure."""
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     schedule_row, actor_config_row = _run_now_rows()
@@ -381,9 +382,17 @@ def test_run_now_missing_actor_in_policy_mapping_warns_once_and_still_enqueues(
     assert second.status_code == 303  # pyright: ignore[reportUnknownMemberType]
 
     events = [e for e in structlog_capture if e.get("event") == "schedule-run-missing-fire-policy"]
-    assert len(events) == 1, "the same (router, actor) gap warns once, not per request"
+    assert len(events) == 1, "the same (app, actor) gap warns once, not per request"
     assert events[0].get("actor") == "cleanup"
     assert "stored priority and tags still apply" in str(events[0].get("detail", ""))
+    remedy = str(events[0].get("remedy", ""))
+    assert "create_router(actor_fire_policies=...)" in remedy, (
+        "the remedy names the legacy factory's parameter"
+    )
+    assert "bind(actor_fire_policies=...)" in remedy, (
+        "the remedy names the blueprint bind's parameter too: a compiled "
+        "router accepts actor fire policies at bind, not at compile"
+    )
     assert len(backend.enqueue_calls) == 2, "the fire proceeds either way"
 
 
@@ -547,7 +556,7 @@ def test_two_routers_keep_independent_run_now_warn_once_state(
     monkeypatch: pytest.MonkeyPatch,
     structlog_capture: list[dict[str, Any]],
 ) -> None:
-    """The warn-once state is per router, never module-global: two routers
+    """The warn-once state is per app, never module-global: two routers
     in one process each disclose the same missing actor once -- the second
     router's disclosure must not be silenced by the first router's, nor may
     one router's second fire re-log its own."""
@@ -580,8 +589,70 @@ def test_two_routers_keep_independent_run_now_warn_once_state(
 
     events = [e for e in structlog_capture if e.get("event") == "schedule-run-missing-fire-policy"]
     assert len(events) == 2, (
-        "one disclosure per router: router A's second fire is silent, router "
+        "one disclosure per app: router A's second fire is silent, router "
         "B's first fire is not swallowed by router A's state"
+    )
+
+
+def test_two_bound_apps_on_shared_blueprint_keep_independent_run_now_warn_once_state(
+    structlog_capture: list[dict[str, Any]],
+) -> None:
+    """Apps sharing one compiled blueprint keep independent run-now warn-once
+    latches: app A's disclosure suppresses repeats on app A only, never app B's
+    first equivalent missing-policy fire."""
+    dev_settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_ENVIRONMENT": "dev",
+            "TASKQ_ADMIN_ACTIONS_ENABLED": "true",
+            "TASKQ_ADMIN_UI_SECURE_COOKIES": "false",
+        }
+    )
+    schedule_row, actor_config_row = _run_now_rows()
+    conn_a = StubConnection()
+    conn_a.fetchrow = _scripted_fetchrow(  # type: ignore[method-assign]
+        [schedule_row, actor_config_row, schedule_row, actor_config_row]
+    )
+    conn_b = StubConnection()
+    conn_b.fetchrow = _scripted_fetchrow(  # type: ignore[method-assign]
+        [schedule_row, actor_config_row, schedule_row, actor_config_row]
+    )
+
+    blueprint = compile_admin_router(enable_workflows=True)
+    bundle_a = blueprint.bind(
+        _ScriptedPool(conn_a),
+        backend=StubBackend(job_row=_stub_job_row(new_uuid())),
+        actor_fire_policies={"some_other_actor": ActorFirePolicy()},
+        settings=dev_settings,
+    )
+    bundle_b = blueprint.bind(
+        _ScriptedPool(conn_b),
+        backend=StubBackend(job_row=_stub_job_row(new_uuid())),
+        actor_fire_policies={"some_other_actor": ActorFirePolicy()},
+        settings=dev_settings,
+    )
+    assert bundle_a.router is bundle_b.router
+
+    app_a = FastAPI()
+    setup_admin_state(app_a, bundle_a)
+    app_a.include_router(bundle_a.router)
+    app_b = FastAPI()
+    setup_admin_state(app_b, bundle_b)
+    app_b.include_router(bundle_b.router)
+
+    with TestClient(app_a) as client_a, TestClient(app_b) as client_b:
+        for client in (client_a, client_a, client_b, client_b):
+            resp = client.post(
+                f"/schedules/{new_uuid()}/run",
+                data={"csrf_token": _get_csrf_token(client)},
+                follow_redirects=False,
+            )
+            assert resp.status_code == 303  # pyright: ignore[reportUnknownMemberType]
+
+    events = [e for e in structlog_capture if e.get("event") == "schedule-run-missing-fire-policy"]
+    assert len(events) == 2, (
+        "one disclosure per bound app: app A's second fire is silent, app B's "
+        "first fire is not swallowed by app A's shared closure latch, and app "
+        "B's second fire is silent"
     )
 
 

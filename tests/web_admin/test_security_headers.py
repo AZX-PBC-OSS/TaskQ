@@ -31,7 +31,14 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from taskq.web.admin import AdminBundle
 
 from . import StubPool
-from ._fixtures import STRICT_CSP_ROUTE_URLS
+from ._fixtures import STRICT_CSP_ROUTE_URLS, make_admin_client_factory
+
+
+@pytest.fixture(params=["legacy", "shared-blueprint"])
+def make_app(request: pytest.FixtureRequest, stub_pool: StubPool) -> Callable[..., TestClient]:
+    """The admin test app assembled through ``create_router`` and through one
+    shared ``compile_admin_router`` blueprint bound per app."""
+    return make_admin_client_factory(assembly=request.param, default_pool=stub_pool)
 
 
 def _set_cookie(client: TestClient, path: str, name: str) -> str:
@@ -921,3 +928,274 @@ def test_static_assets_use_the_configured_same_origin_framing_policy(
     for response in (served, revalidated, missing):
         assert response.headers["x-frame-options"] == "SAMEORIGIN"
         assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'self'"]
+
+
+# ── State-backed policy resolution and per-app latches ─────────────────
+
+
+def test_routes_without_taskq_settings_fail_closed_to_default_security_policy() -> None:
+    """With no TaskQ settings on app.state, static and dynamic routes refuse
+    framing and mint Secure cookies by default, ignoring a foreign host
+    app.state.settings object."""
+    from fastapi import APIRouter, HTTPException
+    from fastapi.responses import JSONResponse
+
+    from taskq.web.admin import create_router
+    from taskq.web.admin._factory import _CsrfRoute  # pyright: ignore[reportPrivateUsage]  # Why: the static route class is this test's unit under test.
+
+    class _ForeignHostSettings:
+        admin_ui_frame_ancestors = "self"
+        admin_ui_secure_cookies = False
+
+    bundle = create_router(StubPool())
+    dynamic_router = APIRouter(route_class=_CsrfRoute)
+
+    @dynamic_router.get("/allowed")
+    def allowed() -> JSONResponse:  # pyright: ignore[reportUnusedFunction]  # Why: registered through the FastAPI decorator.
+        return JSONResponse({"ok": True})
+
+    @dynamic_router.get("/refuse")
+    def refuse() -> None:  # pyright: ignore[reportUnusedFunction]  # Why: registered through the FastAPI decorator.
+        raise HTTPException(
+            status_code=403,
+            detail="refused",
+            headers={"Content-Security-Policy": "script-src 'self'"},
+        )
+
+    app = FastAPI()
+    app.state.settings = _ForeignHostSettings()
+    app.include_router(bundle.router)
+    app.include_router(dynamic_router)
+    client = TestClient(app)
+
+    ok = client.get("/allowed")
+    assert ok.status_code == 200
+    assert ok.headers["x-frame-options"] == "DENY"
+    assert ok.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+    cookie = next(
+        line for line in ok.headers.get_list("set-cookie") if line.startswith("taskq_csrf_token=")
+    )
+    lowered = cookie.lower()
+    assert "secure" in lowered and "httponly" in lowered and "samesite=strict" in lowered
+
+    static = client.get("/static/no-such-asset.css")
+    assert static.status_code == 404
+    assert static.headers["x-frame-options"] == "DENY"
+    assert static.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+
+    refused = client.get("/refuse")
+    assert refused.status_code == 403
+    assert refused.headers["x-frame-options"] == "DENY"
+    policies = refused.headers.get_list("content-security-policy")
+    assert any("script-src 'self'" in policy for policy in policies)
+    assert any("frame-ancestors 'none'" in policy for policy in policies)
+
+
+def test_legacy_taskq_settings_on_app_state_drive_framing_and_cookie_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A legacy TaskQSettings instance on app.state.settings stays live input."""
+    from taskq.settings import TaskQSettings
+
+    from ._fixtures import legacy_wired_admin_app
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_ENVIRONMENT": "dev",
+            "TASKQ_ADMIN_UI_FRAME_ANCESTORS": "self",
+            "TASKQ_ADMIN_UI_SECURE_COOKIES": "true",
+        }
+    )
+    app, _bundle = legacy_wired_admin_app(
+        StubPool(), schema="taskq", base_path="/legacy", settings=settings
+    )
+
+    response = TestClient(app).get("http://testserver/legacy/queues")
+
+    assert response.status_code == 200
+    assert response.headers["x-frame-options"] == "SAMEORIGIN"
+    assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'self'"]
+    cookie = next(
+        line
+        for line in response.headers.get_list("set-cookie")
+        if line.startswith("taskq_csrf_token=")
+    )
+    assert "secure" in cookie.lower()
+
+
+def test_shared_router_resolves_security_policy_from_each_app() -> None:
+    """One router serves each app's live framing and cookie policy."""
+    from taskq.settings import TaskQSettings
+    from taskq.web.admin import create_router, setup_admin_state
+
+    bundle = create_router(StubPool())
+    apps: list[FastAPI] = []
+    for frame_ancestors, secure_cookies in (("self", True), ("none", False)):
+        app = FastAPI()
+        setup_admin_state(app, bundle)
+        app.state.taskq_settings = TaskQSettings.load_from_dict(
+            {
+                "TASKQ_ENVIRONMENT": "dev",
+                "TASKQ_ADMIN_UI_FRAME_ANCESTORS": frame_ancestors,
+                "TASKQ_ADMIN_UI_SECURE_COOKIES": str(secure_cookies).lower(),
+            }
+        )
+        app.include_router(bundle.router)
+        apps.append(app)
+
+    responses = [TestClient(app).get("/queues") for app in apps]
+    static_responses = [TestClient(app).get("/static/admin.css") for app in apps]
+    router_errors = [
+        [
+            TestClient(app).request(method, path, headers={"Accept": "text/html"})
+            for method, path in (("GET", "/no-such-page"), ("PUT", "/queues"))
+        ]
+        for app in apps
+    ]
+
+    assert [response.status_code for response in responses] == [200, 200]
+    assert responses[0].headers["x-frame-options"] == "SAMEORIGIN"
+    assert responses[0].headers["content-security-policy"] == "frame-ancestors 'self'"
+    assert "Secure" in responses[0].headers["set-cookie"]
+    assert responses[1].headers["x-frame-options"] == "DENY"
+    assert responses[1].headers["content-security-policy"] == "frame-ancestors 'none'"
+    assert "Secure" not in responses[1].headers["set-cookie"]
+    assert [response.status_code for response in static_responses] == [200, 200]
+    assert [response.headers["x-frame-options"] for response in static_responses] == [
+        "SAMEORIGIN",
+        "DENY",
+    ]
+    assert [[response.status_code for response in pair] for pair in router_errors] == [
+        [404, 405],
+        [404, 405],
+    ]
+    assert [
+        [response.headers["x-frame-options"] for response in pair] for pair in router_errors
+    ] == [["SAMEORIGIN", "SAMEORIGIN"], ["DENY", "DENY"]]
+    assert [
+        [response.headers["content-security-policy"] for response in pair] for pair in router_errors
+    ] == [
+        ["frame-ancestors 'self'", "frame-ancestors 'self'"],
+        ["frame-ancestors 'none'", "frame-ancestors 'none'"],
+    ]
+
+
+def test_live_framing_policy_tightening_reaches_pages_and_router_errors(
+    make_app: Callable[..., TestClient],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Replacing live settings tightens pages, 404 and 405 responses together."""
+    from taskq.settings import TaskQSettings
+
+    monkeypatch.setenv("TASKQ_ADMIN_UI_FRAME_ANCESTORS", "self")
+    client = make_app()
+    app = client.app
+    assert isinstance(app, FastAPI)
+    app.state.taskq_settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_ENVIRONMENT": "dev",
+            "TASKQ_ADMIN_UI_FRAME_ANCESTORS": "none",
+        }
+    )
+
+    page = client.get("/queues")
+    not_found = client.request("GET", "/no-such-page", headers={"Accept": "text/html"})
+    method_not_allowed = client.request("PUT", "/queues", headers={"Accept": "text/html"})
+
+    assert page.status_code == 200
+    assert not_found.status_code == 404
+    assert method_not_allowed.status_code == 405
+    for response in (page, not_found, method_not_allowed):
+        assert response.headers["x-frame-options"] == "DENY"
+        assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]
+    for response in (not_found, method_not_allowed):
+        assert response.headers["content-type"].startswith("text/html")
+
+
+def test_scheme_mismatch_warning_latches_once_per_app(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """Two apps keep independent scheme mismatch latches despite one static class."""
+    from taskq.web.admin import create_router, setup_admin_state
+
+    monkeypatch.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
+    bundle = create_router(StubPool())
+    apps: list[FastAPI] = []
+    for _ in range(2):
+        app = FastAPI()
+        setup_admin_state(app, bundle)
+        app.include_router(bundle.router)
+        apps.append(app)
+
+    for app in apps:
+        client = TestClient(app)
+        for _ in range(2):
+            assert client.get("https://testserver/queues").status_code == 200
+
+    events = [
+        event
+        for event in structlog_capture
+        if event.get("event") == "admin-ui-cookie-scheme-mismatch"
+    ]
+    assert len(events) == 2
+    runtimes = [app.state.taskq_runtime_state for app in apps]
+    assert runtimes[0] is not runtimes[1]
+    assert all(runtime.cookie_scheme_mismatch_warned for runtime in runtimes)
+
+
+def test_nested_progress_responses_and_exceptions_carry_admin_framing(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Nested progress responses and propagated HTTP exceptions stay unframeable."""
+    from taskq.settings import TaskQSettings
+
+    from ._fixtures import legacy_wired_admin_app
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    job_id = "00000000-0000-0000-0000-000000000001"
+    settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_ENVIRONMENT": "dev",
+            "TASKQ_ADMIN_UI_FRAME_ANCESTORS": "self",
+            "TASKQ_ADMIN_UI_SECURE_COOKIES": "false",
+        }
+    )
+    pool = StubPool()
+    pool.scripts["SELECT progress_state, progress_seq, status"] = [
+        {"status": "running", "progress_seq": 4, "progress_state": {"step": 1}}
+    ]
+    app, _bundle = legacy_wired_admin_app(
+        pool, schema="taskq", base_path="/legacy", settings=settings
+    )
+    client = TestClient(app)
+    url = f"/legacy/jobs/api/job/{job_id}/state"
+
+    ok = client.get(url)
+    assert ok.status_code == 200
+    assert ok.headers["x-frame-options"] == "SAMEORIGIN"
+    assert ok.headers.get_list("content-security-policy") == ["frame-ancestors 'self'"]
+
+    pool.scripts["SELECT progress_state, progress_seq, status"] = None
+    missing = client.get(url)
+    assert missing.status_code == 404
+    assert missing.headers["x-frame-options"] == "SAMEORIGIN"
+    assert missing.headers.get_list("content-security-policy") == ["frame-ancestors 'self'"]
+
+
+def test_nested_progress_pool_readiness_errors_carry_fail_closed_framing() -> None:
+    """A pool-readiness refusal before setup keeps the default framing policy."""
+    from taskq.web.admin import create_router
+
+    bundle = create_router(base_path="/admin")
+    app = FastAPI()
+    app.include_router(bundle.router, prefix="/admin")
+    job_id = "00000000-0000-0000-0000-000000000001"
+
+    response = TestClient(app).get(f"/admin/jobs/api/job/{job_id}/state")
+
+    assert response.status_code == 503
+    assert response.json() == {"detail": "postgres_unavailable"}
+    assert response.headers["x-frame-options"] == "DENY"
+    assert response.headers.get_list("content-security-policy") == ["frame-ancestors 'none'"]

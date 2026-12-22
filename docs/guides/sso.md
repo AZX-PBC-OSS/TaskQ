@@ -410,7 +410,8 @@ revocation.
 
 Streams built with TaskQ's own `create_auth_dependency` or `token_auth` get the
 re-check automatically. A host supplying its own `auth_dependency` must pass
-`session_verifier` to `create_router` explicitly. Without it, the stream
+`session_verifier` to `create_router` (or `AdminBlueprint.bind(...)` for a
+compiled blueprint) explicitly. Without it, the stream
 authenticates once, and the routers log `admin-sse-no-session-verifier` and
 `progress-stream-no-session-verifier` at startup.
 

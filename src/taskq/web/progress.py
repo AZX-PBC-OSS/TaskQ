@@ -47,7 +47,8 @@ Design notes
   resolver that FastAPI cannot re-invoke safely (nested ``Depends``, a yield
   dependency, extra parameters) is not called mid-stream:
   the stream keeps the handle its request resolved and logs
-  ``progress-stream-resolver-not-reinvocable`` once per router.
+  ``progress-stream-resolver-not-reinvocable`` once per standalone router or
+  admin app.
 - Standalone ``client=`` wiring: a host that already holds a ``TaskQ`` client
   passes it instead of the pool, Redis client, readiness check, and schema.
   The router reads the client's live handles per request and per keepalive and
@@ -1856,38 +1857,7 @@ def create_router(
             f"object with async def __call__), got {type(authorize_job).__name__}"
         )
 
-    if auth_dependency is None:
-        if not resolved_settings.is_dev_environment and resolved_settings.progress_require_auth:
-            raise RuntimeError(
-                "progress router requires auth_dependency in non-dev environments "
-                "(set TASKQ_PROGRESS_REQUIRE_AUTH=false when loading the router settings "
-                "to disable)"
-            )
-        # Why this warning sits outside the environment test that governs the
-        # RuntimeError above: a dev-labeled process is the only configuration
-        # that actually serves an unauthenticated progress router, so it is
-        # the one that most needs a log line. Keeping the warning inside the
-        # non-dev branch meant the silent case was the dangerous one.
-        suppressed_by = (
-            "TASKQ_ENVIRONMENT is a dev environment, so the fail-closed startup check did not run"
-            if resolved_settings.is_dev_environment
-            else "TASKQ_PROGRESS_REQUIRE_AUTH is false, so the fail-closed "
-            "startup check was suppressed"
-        )
-        logger.warning(
-            "progress-router-no-auth",
-            environment=resolved_settings.environment,
-            detail=(
-                "the progress router is being served with no authentication: "
-                f"{suppressed_by}. The SSE stream and per-job state endpoints "
-                "are reachable by anyone who can reach this port, and each "
-                "stream holds a Redis pubsub subscription and an asyncio task "
-                "for as long as the client stays connected. Pass "
-                "auth_dependency to create_router, or set TASKQ_ENVIRONMENT "
-                "to the real environment when loading the router settings so "
-                "startup fails closed."
-            ),
-        )
+    _enforce_progress_auth_gate(resolved_settings, auth_dependency)
 
     # Resource wiring is validated after the auth gate, because an app served
     # to anonymous callers is the more serious mistake and gets reported first.
@@ -1911,14 +1881,6 @@ def create_router(
         resolve_redis_client = client_redis_resolver(client)
         pool_readiness = client_pool_readiness(client)
 
-    router_kwargs: dict[str, Any] = {
-        "tags": ["progress"],
-        "route_class": route_class,
-        "include_in_schema": include_in_schema,
-    }
-    if auth_dependency is not None:
-        router_kwargs["dependencies"] = [Depends(auth_dependency)]
-
     # Checked after the auth gate, so a router that also fails closed on
     # authentication reports that first: an app left open is the more
     # serious mistake. One of the two pool sources must exist, but a deferred
@@ -1930,6 +1892,178 @@ def create_router(
             "have nothing to read without a PostgreSQL pool"
         )
 
+    # Session re-check derivation : prefer the explicit parameter, fall
+    # back to the attribute the taskq auth dependencies attach to the callable
+    # they return. An auth dependency without a re-check cannot be safely
+    # re-invoked by us (it may need FastAPI dependency injection), so the
+    # honest fallback is a loud warning, not a silent best-effort call.
+    if session_verifier is None and auth_dependency is not None:
+        derived: Any = getattr(auth_dependency, "session_verifier", None)
+        session_verifier = cast("Callable[[Request], Awaitable[bool]] | None", derived)
+    if auth_dependency is not None and session_verifier is None:
+        _warn_progress_no_session_verifier()
+
+    if max_sse_connections is None:
+        max_sse_connections = resolved_settings.progress_max_sse_connections
+    # One budget per router, not one per process: the cap comes from this
+    # mount's resolved settings, so two mounts are two configurations and a
+    # saturated one-permit mount must not refuse another mount's first
+    # stream. A process-wide registry keyed by (family, limit) could not
+    # tell those mounts apart without leaking an entry per router, and the
+    # admin SSE routes keep their own deliberate process-wide budget.
+    _sse_budget = asyncio.Semaphore(max_sse_connections)
+    _acquire_timeout = resolved_settings.admin_acquire_timeout
+    # The degraded-mode log fires once per router, not per request: the
+    # first stream a misconfigured portal refuses names the condition,
+    # every later 503 is the same fact (a per-request warning is a log
+    # flood that gets filtered out, which is the same as being silent).
+    _degraded_mode_logged = False
+    # Same once-per-router discipline for wiring that cannot follow a live
+    # rotation: one line per resource kind, on the first stream that would
+    # have needed it, rather than one per SSE connection.
+    _not_reinvocable_logged: set[ResolverKind] = set()
+
+    def _resolve_acquire_timeout(_request: Request) -> float:
+        return _acquire_timeout
+
+    def _resolve_session_verifier(
+        _request: Request,
+    ) -> Callable[[Request], Awaitable[bool]] | None:
+        return session_verifier
+
+    def _resolve_sse_budget(_request: Request) -> asyncio.Semaphore:
+        return _sse_budget
+
+    def _mark_degraded_mode_logged(_request: Request) -> bool:
+        nonlocal _degraded_mode_logged
+        if _degraded_mode_logged:
+            return False
+        _degraded_mode_logged = True
+        return True
+
+    def _mark_not_reinvocable_logged(_request: Request, kind: ResolverKind) -> bool:
+        if kind in _not_reinvocable_logged:
+            return False
+        _not_reinvocable_logged.add(kind)
+        return True
+
+    return _build_progress_router(
+        pg_pool=pg_pool,
+        redis_client=redis_client,
+        effective_schema=effective_schema,
+        auth_dependency=auth_dependency,
+        authorize_job=authorize_job,
+        sse_heartbeat_interval=sse_heartbeat_interval,
+        resolve_pg_pool=resolve_pg_pool,
+        pool_readiness=pool_readiness,
+        resolve_schema=resolve_schema,
+        resolve_redis_client=resolve_redis_client,
+        include_in_schema=include_in_schema,
+        route_class=route_class,
+        resolve_acquire_timeout=_resolve_acquire_timeout,
+        resolve_session_verifier=_resolve_session_verifier,
+        resolve_sse_budget=_resolve_sse_budget,
+        mark_degraded_mode_logged=_mark_degraded_mode_logged,
+        mark_not_reinvocable_logged=_mark_not_reinvocable_logged,
+        frame_http_exception=None,
+    )
+
+
+def _enforce_progress_auth_gate(
+    resolved_settings: TaskQSettings,
+    auth_dependency: Callable[..., Any] | None,
+) -> None:
+    """Refuse an unauthenticated progress router outside the dev carve-out."""
+    if auth_dependency is not None:
+        return
+    if not resolved_settings.is_dev_environment and resolved_settings.progress_require_auth:
+        raise RuntimeError(
+            "progress router requires auth_dependency in non-dev environments "
+            "(set TASKQ_PROGRESS_REQUIRE_AUTH=false when loading the router settings "
+            "to disable)"
+        )
+    # Why this warning sits outside the environment test that governs the
+    # RuntimeError above: a dev-labeled process is the only configuration
+    # that actually serves an unauthenticated progress router, so it is
+    # the one that most needs a log line. Keeping the warning inside the
+    # non-dev branch meant the silent case was the dangerous one.
+    suppressed_by = (
+        "TASKQ_ENVIRONMENT is a dev environment, so the fail-closed startup check did not run"
+        if resolved_settings.is_dev_environment
+        else "TASKQ_PROGRESS_REQUIRE_AUTH is false, so the fail-closed startup check was suppressed"
+    )
+    logger.warning(
+        "progress-router-no-auth",
+        environment=resolved_settings.environment,
+        detail=(
+            "the progress router is being served with no authentication: "
+            f"{suppressed_by}. The SSE stream and per-job state endpoints "
+            "are reachable by anyone who can reach this port, and each "
+            "stream holds a Redis pubsub subscription and an asyncio task "
+            "for as long as the client stays connected. Pass "
+            "auth_dependency to create_router, or to compile_admin_router "
+            "when this stream comes from the admin UI's embedded progress "
+            "routes, or set TASKQ_ENVIRONMENT to the real environment "
+            "when loading the router settings so startup fails closed."
+        ),
+    )
+
+
+def _warn_progress_no_session_verifier() -> None:
+    """Warn that a third-party auth dependency carries no SSE re-check."""
+    logger.warning(
+        "progress-stream-no-session-verifier",
+        detail=(
+            "auth_dependency exposes no session_verifier re-check, so SSE "
+            "streams authenticate once at subscribe and will keep "
+            "delivering frames after a session is revoked. Pass a "
+            "session_verifier to create_router, or to "
+            "AdminBlueprint.bind(...) when these routes are the admin "
+            "UI's embedded progress routes, or build the dependency "
+            "with taskq's create_auth_dependency/token_auth, which "
+            "attach one."
+        ),
+    )
+
+
+def _build_progress_router(
+    *,
+    pg_pool: asyncpg.Pool | None,
+    redis_client: Any,
+    effective_schema: str | None,
+    auth_dependency: Callable[..., Any] | None,
+    authorize_job: JobAuthorizer | None,
+    sse_heartbeat_interval: timedelta,
+    resolve_pg_pool: Callable[..., Any] | None,
+    pool_readiness: Callable[[Request], bool] | None,
+    resolve_schema: Callable[[Request], str] | None,
+    resolve_redis_client: Callable[..., Any] | None,
+    include_in_schema: bool,
+    route_class: type[HeadForGetRoute],
+    resolve_acquire_timeout: Callable[[Request], float],
+    resolve_session_verifier: Callable[[Request], Callable[[Request], Awaitable[bool]] | None],
+    resolve_sse_budget: Callable[[Request], asyncio.Semaphore],
+    mark_degraded_mode_logged: Callable[[Request], bool],
+    mark_not_reinvocable_logged: Callable[[Request, ResolverKind], bool],
+    frame_http_exception: Callable[[Request, HTTPException], None] | None,
+) -> APIRouter:
+    """Build the progress router from resolved inputs and per-request runtime hooks.
+
+    The public ``create_router`` passes closure-backed hooks reproducing its
+    per-router runtime. The admin mount passes hooks that resolve each app's
+    mutable runtime from ``request.app.state``, so one router serves isolated
+    apps without capturing per-app settings, latches, or semaphores. The admin
+    also supplies ``frame_http_exception`` for pool-readiness errors translated
+    after its route wrapper has unwound; standalone routes need no such hook.
+    """
+    router_kwargs: dict[str, Any] = {
+        "tags": ["progress"],
+        "route_class": route_class,
+        "include_in_schema": include_in_schema,
+    }
+    if auth_dependency is not None:
+        router_kwargs["dependencies"] = [Depends(auth_dependency)]
+
     class _PoolReadinessRoute(route_class):
         """Translate pool readiness failures without wrapping FastAPI dependencies."""
 
@@ -1940,33 +2074,15 @@ def create_router(
                 try:
                     return await original_handler(request)
                 except AdminPoolUnavailableError as exc:
-                    raise _postgres_unavailable() from exc
+                    translated = _postgres_unavailable()
+                    if frame_http_exception is not None:
+                        frame_http_exception(request, translated)
+                    raise translated from exc
 
             return translate_pool_readiness
 
     router_kwargs["route_class"] = _PoolReadinessRoute
     router = APIRouter(**router_kwargs)
-
-    # Session re-check derivation : prefer the explicit parameter, fall
-    # back to the attribute the taskq auth dependencies attach to the callable
-    # they return. An auth dependency without a re-check cannot be safely
-    # re-invoked by us (it may need FastAPI dependency injection), so the
-    # honest fallback is a loud warning, not a silent best-effort call.
-    if session_verifier is None and auth_dependency is not None:
-        derived: Any = getattr(auth_dependency, "session_verifier", None)
-        session_verifier = cast("Callable[[Request], Awaitable[bool]] | None", derived)
-    if auth_dependency is not None and session_verifier is None:
-        logger.warning(
-            "progress-stream-no-session-verifier",
-            detail=(
-                "auth_dependency exposes no session_verifier re-check, so SSE "
-                "streams authenticate once at subscribe and will keep "
-                "delivering frames after a session is revoked. Pass a "
-                "session_verifier to create_router, or build the dependency "
-                "with taskq's create_auth_dependency/token_auth, which attach "
-                "one."
-            ),
-        )
 
     _heartbeat_secs = sse_heartbeat_interval.total_seconds()
     # Why the cap: the keepalive tick is the revocation bound  -- the
@@ -1991,18 +2107,6 @@ def create_router(
                 "frames."
             ),
         )
-    _acquire_timeout = resolved_settings.admin_acquire_timeout
-
-    # The degraded-mode log fires once per router, not per request: the
-    # first stream a misconfigured portal refuses names the condition,
-    # every later 503 is the same fact (a per-request warning is a log
-    # flood that gets filtered out, which is the same as being silent).
-    _degraded_mode_logged = False
-
-    # Same once-per-router discipline for wiring that cannot follow a live
-    # rotation: one line per resource kind, on the first stream that would
-    # have needed it, rather than one per SSE connection.
-    _not_reinvocable_logged: set[ResolverKind] = set()
 
     def _constructed_redis() -> Any:
         return redis_client
@@ -2011,6 +2115,10 @@ def create_router(
         return pg_pool
 
     def _constructed_schema() -> str:
+        if effective_schema is None:
+            raise RuntimeError(
+                "progress router was built without resolve_schema or effective_schema"
+            )
         return effective_schema
 
     _resolve_pool: Callable[..., Any] = (
@@ -2023,14 +2131,17 @@ def create_router(
     def _get_schema(resolved: str = Depends(_resolve_schema)) -> str:
         return require_schema(resolved)
 
-    def _get_pool(pool: asyncpg.Pool | None = Depends(_resolve_pool)) -> BoundedPool:
+    def _get_pool(
+        request: Request,
+        pool: asyncpg.Pool | None = Depends(_resolve_pool),
+    ) -> BoundedPool:
         # Every checkout below is bounded (TASKQ_ADMIN_ACQUIRE_TIMEOUT): a
         # pool with nothing to give answers 503 instead of hanging the
         # request and every request behind it. A resolver that reports no
         # pool is the same outage to the caller, so it answers the same 503.
         if pool is None:
             raise _postgres_unavailable()
-        return BoundedPool(pool, acquire_timeout=_acquire_timeout, role="progress")
+        return BoundedPool(pool, acquire_timeout=resolve_acquire_timeout(request), role="progress")
 
     def _stream_pool_readiness(request: Request) -> Callable[[], bool] | None:
         readiness = pool_readiness
@@ -2045,11 +2156,10 @@ def create_router(
 
         return _ready
 
-    def _warn_resolver_not_reinvocable(kind: ResolverKind) -> None:
-        """Report, once per router per resource kind, wiring that cannot rotate mid-stream."""
-        if kind in _not_reinvocable_logged:
+    def _warn_resolver_not_reinvocable(request: Request, kind: ResolverKind) -> None:
+        """Report wiring that cannot rotate mid-stream through the configured latch."""
+        if not mark_not_reinvocable_logged(request, kind):
             return
-        _not_reinvocable_logged.add(kind)
         logger.warning(
             "progress-stream-resolver-not-reinvocable",
             resolver_kind=kind,
@@ -2069,7 +2179,7 @@ def create_router(
             return None
         bound = bind_stream_resolver(request, resolve_redis_client)
         if bound is None:
-            _warn_resolver_not_reinvocable("redis_client")
+            _warn_resolver_not_reinvocable(request, "redis_client")
         return bound
 
     def _stream_pool_resolver(
@@ -2086,7 +2196,7 @@ def create_router(
         bound = bind_stream_resolver(request, resolve_pg_pool)
         if bound is None:
             if resolve_pg_pool is not None:
-                _warn_resolver_not_reinvocable("pg_pool")
+                _warn_resolver_not_reinvocable(request, "pg_pool")
 
             async def _static() -> BoundedPool | None:
                 return fallback
@@ -2100,22 +2210,15 @@ def create_router(
                 return None
             if pool is None:
                 return None
-            return BoundedPool(pool, acquire_timeout=_acquire_timeout, role="progress")
+            return BoundedPool(
+                pool, acquire_timeout=resolve_acquire_timeout(request), role="progress"
+            )
 
         return _live
 
     _get_redis: Callable[..., Any] = (
         resolve_redis_client if resolve_redis_client is not None else _constructed_redis
     )
-    if max_sse_connections is None:
-        max_sse_connections = resolved_settings.progress_max_sse_connections
-    # One budget per router, not one per process: the cap comes from this
-    # mount's resolved settings, so two mounts are two configurations and a
-    # saturated one-permit mount must not refuse another mount's first
-    # stream. A process-wide registry keyed by (family, limit) could not
-    # tell those mounts apart without leaking an entry per router, and the
-    # admin SSE routes keep their own deliberate process-wide budget.
-    _sse_budget = asyncio.Semaphore(max_sse_connections)
 
     # ----------------------------------------------------------------
     # SSE endpoint
@@ -2162,7 +2265,7 @@ def create_router(
         returned ``None`` before handler entry or pool acquisition timed out),
         job authorization timed out, or Redis not configured/unavailable.
         """
-        nonlocal _degraded_mode_logged
+        session_verifier = resolve_session_verifier(request)
         last_authorized_at: float | None = None
         if authorize_job is not None:
             await _authorize_job_request(
@@ -2208,9 +2311,8 @@ def create_router(
             # One-time degraded-mode log (the operator-side companion of
             # the factory's ``admin-ui-no-redis-client`` startup warning):
             # this 503 is what puts the browser into polling mode, so the
-            # log names it. Once per router; see the flag above.
-            if not _degraded_mode_logged:
-                _degraded_mode_logged = True
+            # log names it. The configured latch prevents a per-request flood.
+            if mark_degraded_mode_logged(request):
                 logger.warning(
                     "progress-stream-polling-degraded",
                     detail=(
@@ -2219,8 +2321,10 @@ def create_router(
                         "dashboard falls back to polling the per-job state "
                         "endpoint. Configure Redis on the wired TaskQ client "
                         "(without enable_redis=False) or pass a Redis client "
-                        "to create_router to enable live SSE progress; no "
-                        "action is needed if Postgres-only polling is intended"
+                        "to create_router, AdminBlueprint.bind(...), or "
+                        "setup_admin_state(...) to enable live SSE progress; "
+                        "no action is needed if Postgres-only polling is "
+                        "intended"
                     ),
                 )
             return _OrjsonJSONResponse(  # pyright: ignore[reportReturnType]  # Why: FastAPI accepts any Response subclass here; the JSON response is returned for the 503 before SSE upgrade.
@@ -2233,7 +2337,9 @@ def create_router(
         # unauthorized request or unconfigured Redis does not consume a slot)
         # and before any pubsub subscription is created, so a rejected
         # connection allocates nothing.
-        sse_slot_semaphore = await acquire_sse_permit(_sse_budget, topic="progress-stream")
+        sse_slot_semaphore = await acquire_sse_permit(
+            resolve_sse_budget(request), topic="progress-stream"
+        )
         # One idempotent owner for the permit and the gauge: whichever exit
         # reaches release first -- this handler's except-arm before a
         # response exists, the streaming generator's finally, or the managed

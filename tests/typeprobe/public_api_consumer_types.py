@@ -16,6 +16,7 @@ from uuid import UUID
 
 import asyncpg
 import structlog
+from fastapi import Request
 from pydantic import BaseModel
 
 from taskq import (
@@ -100,8 +101,10 @@ from taskq.timescale import (
 )
 from taskq.types import ArchiveExpiryResult, PruneResult
 from taskq.web.admin import (
+    AdminBlueprint,
     AdminBundle,
     AdminPoolUnavailableError,
+    compile_admin_router,
     create_router,
     setup_admin_state,
     teardown_admin_state,
@@ -284,6 +287,69 @@ def bind_the_admin_pool_override_at_readiness(
     """Readiness accepts the same pairing: the client owns the lifecycle and
     mutations, the pool serves every admin read."""
     setup_admin_state(app, bundle, client=client, pg_pool=render_pool)
+
+
+async def grant_the_admin_sse_session(request: Request) -> bool:
+    """A host session verifier with the documented SSE re-check shape."""
+    return True
+
+
+def compile_and_bind_the_admin_blueprint(
+    pool: asyncpg.Pool,
+    stream_pool: asyncpg.Pool,
+    request_dependency: Callable[..., Any],
+    settings: TaskQSettings,
+) -> tuple[AdminBlueprint, AdminBundle, bool]:
+    """The compile-once/bind-per-app API types from its documented import path."""
+    blueprint: AdminBlueprint = compile_admin_router(
+        enable_workflows=True,
+        auth_dependency=request_dependency,
+        base_path="/admin",
+        include_in_schema=False,
+        redirect_bare_prefix=True,
+    )
+    auth_required: bool = blueprint.auth_required
+    bundle: AdminBundle = blueprint.bind(
+        pool,
+        schema="taskq",
+        redis_client=None,
+        backend=None,
+        rate_limit_registry=None,
+        actor_fire_policies=None,
+        session_verifier=grant_the_admin_sse_session,
+        workflow_app=None,
+        login_url="/login",
+        login_next_param="next",
+        home_url="/home",
+        client=None,
+        stream_pool=stream_pool,
+        settings=settings,
+    )
+    return blueprint, bundle, auth_required
+
+
+def refuse_compiling_without_the_explicit_workflow_boolean() -> None:
+    """The workflow surface is a compile-time choice, never read from settings."""
+    compile_admin_router()  # MUST_ERROR(reportCallIssue, missing-argument): enable_workflows is required
+
+
+def refuse_compiling_with_a_positional_workflow_boolean() -> None:
+    """Every compile-time parameter is keyword-only."""
+    compile_admin_router(
+        True
+    )  # MUST_ERROR(reportCallIssue, too-many-positional-arguments): enable_workflows is keyword-only
+
+
+def refuse_reading_a_public_router_off_a_blueprint(blueprint: AdminBlueprint) -> object:
+    """The router stays private: bind() returns the mountable AdminBundle."""
+    return blueprint.router  # MUST_ERROR(reportAttributeAccessIssue, missing-attribute): a blueprint exposes no public router
+
+
+def refuse_passing_a_blueprint_to_create_router(blueprint: AdminBlueprint) -> AdminBundle:
+    """create_router accepts no blueprint= parameter."""
+    return create_router(
+        blueprint=blueprint
+    )  # MUST_ERROR(reportCallIssue, unknown-argument): blueprint= is not a create_router parameter
 
 
 def operational_read_dtos_resolve_to_one_class_on_every_import_path(
