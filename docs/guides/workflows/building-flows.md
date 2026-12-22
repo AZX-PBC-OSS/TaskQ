@@ -289,9 +289,10 @@ questions.
 | Can a consumer's parameter be checked at all (not `Any` or `dict`)? | `validate()` | At compile, and at worker boot |
 | Is every produced value consumed or explicitly sunk? | `validate()` | At compile, and at worker boot |
 
-The workflow builder's type is `WorkflowSymbol[R]` — `Callable[[], Promise[R]]`
-— not `Callable[[], object]`. `step`, `map_source`, `route`, `gather`, and
-`build` carry `R` from a plain-function body's return annotation. An
+The workflow builder's type is `WorkflowSymbol[R]`, which is
+`Callable[[], Promise[R]]`, not `Callable[[], object]`. `step`,
+`map_source`, `route`, `gather`, and `build` carry `R` from a
+plain-function body's return annotation. An
 `@app.actor` handle is the current exception: `WorkflowActor.__call__` returns
 `object`, so a builder wiring one erases the body's result to `object` (and a
 mapped result to `list[object]`). Inferring the handle's parameters and
