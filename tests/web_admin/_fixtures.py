@@ -24,6 +24,7 @@ served pages.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import re
@@ -723,6 +724,115 @@ async def refresh_insights_live_workers(
             "WHERE id = ANY($1::uuid[])",
             list(worker_ids),
         )
+
+
+# ── Nested progress doubles ──────────────────────────────────────────────
+
+
+class _ProgressPubSub:
+    """redis-py PubSub double for the nested progress bridge.
+
+    Records the subscribed channel and fires ``subscribed``, so a test can
+    observe that a stream holds its admission permit before driving the next
+    request against the same mount. ``get_message`` blocks for the caller's own
+    bound, as a real broker read does, so a served stream suspends instead of
+    spinning the event loop while it holds its slot.
+    """
+
+    def __init__(self) -> None:
+        self.subscribed_channels: list[str | bytes] = []
+        self.subscribed = asyncio.Event()
+        self._queued: list[dict[str, Any]] = []
+        self._message_ready = asyncio.Event()
+
+    def queue_message(self, data: str) -> None:
+        """Deliver one Redis message payload to the next ``get_message`` call."""
+        self._queued.append({"type": "message", "data": data})
+        self._message_ready.set()
+
+    async def subscribe(self, channel: str | bytes) -> None:
+        self.subscribed_channels.append(channel)
+        self.subscribed.set()
+
+    async def get_message(
+        self,
+        *,
+        ignore_subscribe_messages: bool = True,
+        timeout: float = 0,  # noqa: ASYNC109  # Why: mirrors redis-py PubSub.get_message's signature.
+    ) -> dict[str, Any] | None:
+        if not self._queued:
+            with contextlib.suppress(TimeoutError):
+                await asyncio.wait_for(self._message_ready.wait(), timeout=timeout)
+        if not self._queued:
+            return None
+        message = self._queued.pop(0)
+        if not self._queued:
+            self._message_ready.clear()
+        return message
+
+    async def unsubscribe(self, channel: str | bytes) -> None:
+        return None
+
+    async def aclose(self) -> None:
+        return None
+
+
+class _ProgressRedis:
+    """Redis client double whose ``pubsub()`` answers one ``_ProgressPubSub``."""
+
+    def __init__(self) -> None:
+        self.pubsub_instance = _ProgressPubSub()
+
+    def pubsub(self) -> _ProgressPubSub:
+        return self.pubsub_instance
+
+
+class _TimeoutRecordingPool(_StubPool):
+    """A render-capable pool that records every bounded checkout timeout."""
+
+    def __init__(self, *, progress_seq: int = 1) -> None:
+        super().__init__(
+            scripts={
+                **RENDER_ONLY_SCRIPTS,
+                "SELECT progress_state, progress_seq, status": [
+                    {
+                        "status": "running",
+                        "progress_seq": progress_seq,
+                        "progress_state": {"step": progress_seq},
+                    }
+                ],
+            }
+        )
+        self.acquire_timeouts: list[float | None] = []
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        self.acquire_timeouts.append(timeout)
+        return super().acquire(timeout=timeout)
+
+
+_PROGRESS_JOB_ID = UUID("00000000-0000-0000-0000-000000000001")
+
+
+def _scripted_progress_pool(schema: str, *, progress_seq: int) -> _StubPool:
+    """A pool answering one schema's progress read plus the render tier's pages.
+
+    The progress statement is scripted with its schema qualifier, so a router
+    serving another app's schema fails loudly instead of quietly answering this
+    row. The fleet console's own reads are the shared render-tier scripts, so
+    each app's ``GET /`` renders its empty fleet without inventing rows.
+    """
+    return _StubPool(
+        scripts={
+            **RENDER_ONLY_SCRIPTS,
+            f'"{schema}".jobs WHERE id = $1': _StubRecord(
+                {
+                    "status": "running",
+                    "progress_seq": progress_seq,
+                    "progress_state": {"step": progress_seq},
+                }
+            ),
+        }
+    )
 
 
 def legacy_wired_admin_app(

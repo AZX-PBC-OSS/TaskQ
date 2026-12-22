@@ -65,11 +65,15 @@ def bench_target(name: str) -> Callable[[], Any]:
         return bh.bench_job_row_decode
     if name == "retry":
         return bh.bench_retry_policy
+    if name == "admin":
+        return bh.bench_admin_router
     if name == "di":
         # The per-job di solve is the dispatch hot path; introspection is its
         # dominant ingredient, so profile both.
         return lambda: (bh.bench_di_solver(), bh.bench_di_introspection_only())
-    raise SystemExit(f"unknown bench {name!r}; choices: jsonb, decode, cron, rows, retry, di")
+    raise SystemExit(
+        f"unknown bench {name!r}; choices: jsonb, decode, cron, rows, retry, di, admin"
+    )
 
 
 def profile_cprofile(name: str, target: Callable[[], Any], top: int) -> str:
@@ -145,7 +149,7 @@ def main() -> int:
         "bench",
         nargs="?",
         default="di",
-        help="named bench: jsonb|decode|cron|rows|retry|di (default: di; ignored by gil-sampler)",
+        help="named bench: jsonb|decode|cron|rows|retry|di|admin (default: di; ignored by gil-sampler)",
     )
     parser.add_argument(
         "--engine", default="cprofile", choices=["cprofile", "pyinstrument", "gil-sampler"]

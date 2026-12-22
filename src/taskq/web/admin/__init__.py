@@ -7,7 +7,9 @@ from taskq._fire_policy import ActorFirePolicy, ActorFirePolicyLike, project_act
 from taskq.constants import UI_POOL_MAX
 from taskq.web._readiness import AdminPoolUnavailableError
 from taskq.web.admin._factory import (
+    AdminBlueprint,
     AdminBundle,
+    compile_admin_router,
     create_router,
     get_base_path,
     get_csrf_token,
@@ -28,8 +30,10 @@ __all__ = [
     "UI_POOL_MAX",
     "ActorFirePolicy",
     "ActorFirePolicyLike",
+    "AdminBlueprint",
     "AdminBundle",
     "AdminPoolUnavailableError",
+    "compile_admin_router",
     "create_router",
     "get_base_path",
     "get_csrf_token",

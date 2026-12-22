@@ -823,6 +823,122 @@ def bench_evict_keyed() -> list[ABResult]:
     ]
 
 
+# ── Bench 8: admin router assembly (compile-once vs full factory) ────
+
+
+def bench_admin_router() -> list[ABResult]:
+    """A: precompiled blueprint.bind() + include_router.
+    B: full create_router() factory + include_router.
+
+    Orientation: A is the precompiled path and lower is better; a bind that
+    regresses toward factory cost moves the A median up and trips the gate.
+    """
+    from fastapi import FastAPI
+    from fastapi.routing import APIRoute, iter_route_contexts
+
+    from taskq.settings import TaskQSettings
+    from taskq.web.admin import compile_admin_router, create_router
+
+    def _auth() -> None:
+        return None
+
+    async def _verify(_request: object) -> bool:
+        return True
+
+    settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_ENVIRONMENT": "dev",
+            "TASKQ_SCHEMA_NAME": "taskq",
+            "TASKQ_ADMIN_UI_SECURE_COOKIES": "false",
+        }
+    )
+
+    def _fingerprint(router: object) -> list[tuple[str, tuple[str, ...], str, bool]]:
+        rows: list[tuple[str, tuple[str, ...], str, bool]] = []
+        routes = getattr(router, "routes", ())
+        for route in routes:
+            if isinstance(route, APIRoute):
+                rows.append(
+                    (
+                        route.path,
+                        tuple(sorted(route.methods or ())),
+                        route.name or "",
+                        route.include_in_schema,
+                    )
+                )
+            else:
+                for context in iter_route_contexts((route,)):
+                    rows.append(
+                        (
+                            context.path,
+                            tuple(sorted(context.methods or ())),
+                            context.name or "",
+                            context.include_in_schema,
+                        )
+                    )
+        return rows
+
+    results: list[ABResult] = []
+    for workflows in (True, False):
+        blueprint = compile_admin_router(
+            enable_workflows=workflows,
+            auth_dependency=_auth,
+            base_path="/admin",
+            redirect_bare_prefix=True,
+        )
+
+        def a(compiled: Any = blueprint) -> object:
+            bundle = compiled.bind(settings=settings, session_verifier=_verify)
+            app = FastAPI()
+            app.include_router(bundle.router, prefix="/admin")
+            return app
+
+        def b(workflows_enabled: bool = workflows) -> object:
+            bundle = create_router(
+                enable_workflows=workflows_enabled,
+                auth_dependency=_auth,
+                base_path="/admin",
+                redirect_bare_prefix=True,
+                settings=settings,
+                session_verifier=_verify,
+            )
+            app = FastAPI()
+            app.include_router(bundle.router, prefix="/admin")
+            return app
+
+        first = blueprint.bind(settings=settings, session_verifier=_verify)
+        second = blueprint.bind(settings=settings, session_verifier=_verify)
+        factory_bundle = create_router(
+            enable_workflows=workflows,
+            auth_dependency=_auth,
+            base_path="/admin",
+            redirect_bare_prefix=True,
+            settings=settings,
+            session_verifier=_verify,
+        )
+        fingerprint = _fingerprint(first.router)
+        correct = (
+            fingerprint == _fingerprint(second.router) == _fingerprint(factory_bundle.router)
+            and first.router is second.router
+            and first.templates is not second.templates
+            and first.db_clock_offset is not second.db_clock_offset
+            and first.redis_health_cache is not second.redis_health_cache
+            and first.fleet_snapshot_memo is not second.fleet_snapshot_memo
+        )
+        results.append(
+            ab_bench(
+                f"admin_assembly[workflows-{'on' if workflows else 'off'}] A=precompiled B=factory",
+                a,
+                b,
+                batch=1,
+                batches=7,
+                correct=correct,
+                note="A = precompiled blueprint.bind + include; B = full create_router factory; lower A is desired",
+            )
+        )
+    return results
+
+
 # ── Event-loop stall probe ───────────────────────────────────────────
 
 
@@ -906,6 +1022,7 @@ def run_profile(which: str) -> None:
     import pstats
 
     benches = {
+        "admin": lambda: bench_admin_router(),
         "jsonb": lambda: bench_jsonb(),
         "decode": lambda: bench_decode_jsonb(),
         "cron": lambda: bench_cron(),
@@ -931,10 +1048,12 @@ def run_profile(which: str) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument(
-        "--only", default="", help="comma-separated subset: di,jsonb,decode,cron,rows,retry,evict"
+        "--only",
+        default="",
+        help="comma-separated subset: di,jsonb,decode,cron,rows,retry,evict,admin",
     )
     parser.add_argument(
-        "--profile", default="", help="cProfile one bench: jsonb|decode|cron|rows|retry"
+        "--profile", default="", help="cProfile one bench: jsonb|decode|cron|rows|retry|admin"
     )
     parser.add_argument("--stall", action="store_true", help="run event-loop stall probes")
     args = parser.parse_args()
@@ -961,6 +1080,7 @@ def main() -> None:
         "rows",
         "retry",
         "evict",
+        "admin",
     }
     if "di" in wanted:
         results.append(bench_di_solver())
@@ -978,6 +1098,8 @@ def main() -> None:
         results.extend(bench_retry_policy())
     if "evict" in wanted:
         results.extend(bench_evict_keyed())
+    if "admin" in wanted:
+        results.extend(bench_admin_router())
 
     print(f"\nPython {sys.version.split()[0]} - A/B results (interleaved, median ns/op)")
     report(results)

@@ -93,7 +93,12 @@ collide.
 ### Custom CSRF-protected routes
 
 `get_csrf_token` and `validate_csrf` are public. Register custom routes on
-`bundle.router` before mounting it:
+`bundle.router` before mounting it when the bundle comes from `create_router()`.
+A bundle from `AdminBlueprint.bind()` shares a frozen router, so register
+independent host routes on a separate `APIRouter` and mount that alongside the
+admin router instead. Use `create_router()` when a custom route needs the
+admin's own authentication, framing, and CSRF-cookie policy; a separate router
+uses the host's policy instead.
 
 ```python no-exec - needs a live pool and a running server
 from contextlib import asynccontextmanager
@@ -441,6 +446,99 @@ Two admin apps in one process, each with its own settings and
 The SSO sub-configs stay environment-backed even when the router's settings are
 programmatic. Pass an `OIDCAuthConfig` or `SAMLAuthConfig` factory directly for
 programmatic SSO (see [SSO](../sso.md)).
+
+## Compile once and bind per app
+
+`compile_admin_router()` separates the structural route table from per-app
+state. It compiles one frozen `AdminRouter` from seven compile-time
+parameters, reads no `TaskQSettings` or environment variable, and emits no
+startup warnings. `AdminBlueprint.bind()` then allocates one app's isolated
+state from fourteen bind-time parameters without rerunning discovery, route
+registration, or progress router construction.
+
+The compile-time parameters decide which routes exist and how they are shaped:
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `enable_workflows` | required `bool` | workflow surface switch; compilation never reads settings, so state it explicitly |
+| `auth_dependency` | `None` | FastAPI dependency on every dynamic route |
+| `dependencies` | `None` | post-auth `Depends` or `Security` entries, validated at compile time |
+| `extra_form_fields` | `None` | host field names tolerated on the strict bulk forms |
+| `base_path` | `""` | browser-visible mount prefix |
+| `include_in_schema` | `False` | whether admin and nested progress routes appear in `/openapi.json` |
+| `redirect_bare_prefix` | `False` | redirect `{base_path}` to `{base_path}/` |
+
+The bind-time parameters are the same fourteen runtime parameters
+`create_router()` accepts:
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `pg_pool` | `None` | admin primary pool for reads and pool-mediated writes |
+| `schema` | client schema or settings `schema_name` | schema the admin serves |
+| `redis_client` | `None` | live progress and rate-limit Redis client |
+| `backend` | `None` | pre-built backend for mutations |
+| `rate_limit_registry` | `None` | registry the rate-limit pages read |
+| `actor_fire_policies` | `None` | per-actor fire defaults for run-now |
+| `session_verifier` | `None` | async re-check for long-lived SSE streams |
+| `workflow_app` | `None` | mounted `WorkflowApp` for typed actions; refused when `enable_workflows=False` |
+| `login_url` | `None` | host login route for pre-auth redirects |
+| `login_next_param` | `"next"` | query parameter carrying the return path |
+| `home_url` | `None` | host home page for the access-denied page |
+| `client` | `None` | serve from a `TaskQ` client |
+| `stream_pool` | `None` | dedicated pool for `LISTEN` connections |
+| `settings` | `None` | loaded `TaskQSettings` or a field mapping |
+
+```python no-exec - needs live pools and a host auth dependency
+from fastapi import FastAPI
+
+from taskq.web.admin import compile_admin_router, setup_admin_state, teardown_admin_state
+
+blueprint = compile_admin_router(
+    enable_workflows=True,
+    auth_dependency=require_operator,
+    base_path="/admin",
+)
+
+first_bundle = blueprint.bind(pg_pool=first_pool, settings=first_settings)
+second_bundle = blueprint.bind(pg_pool=second_pool, settings=second_settings)
+
+first_app = FastAPI()
+setup_admin_state(first_app, first_bundle)
+first_app.include_router(first_bundle.router, prefix="/admin")
+
+second_app = FastAPI()
+setup_admin_state(second_app, second_bundle)
+second_app.include_router(second_bundle.router, prefix="/admin")
+```
+
+Rules for the compiled blueprint:
+
+- **The router is private and frozen.** `AdminBlueprint` exposes no public
+  `router` attribute: a caller obtains the mountable router only from
+  `bind()`, which has already enforced the bind-time validations and auth
+  gates. Once compiled, `add_api_route()`, route decorators, and
+  `include_router()` on the shared router raise `RuntimeError` with the
+  remedies: register host routes on a separate `APIRouter`, or use
+  `create_router()` for an app-local mutable router.
+  `app.include_router(bundle.router, prefix=...)` remains supported, and
+  `create_router()` still returns an unfrozen router.
+- **Compilation does not gate; binding does.** Under a production
+  environment, `compile_admin_router(auth_dependency=None)` succeeds by
+  itself, while `bind()` raises the fail-closed admin or progress auth
+  `RuntimeError` unless the bound settings suppress that gate. A suppressed
+  gate or a dev environment logs the admin and progress no-auth warnings at
+  bind time.
+- **Each bind is isolated and repeatable.** Every `bind()` allocates fresh
+  templates, clock offset, Redis health cache, fleet snapshot memo, and
+  bundle warning latches. The mutable per-app runtime latches and nested
+  progress SSE budget live on `app.state.taskq_runtime_state`; repeated setup
+  and bundle replacement adopt the same runtime within one app lifespan, and
+  `teardown_admin_state()` removes it for the next lifespan. Any number of
+  apps can bind the same blueprint.
+- **Bound settings cannot change structure.** The `enable_workflows`
+  compile-time choice governs every bundle; a bound
+  `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED` does not add or remove routes, and
+  `workflow_app` is refused when the blueprint disabled the workflow surface.
 
 ## Subpaths and reverse proxies
 

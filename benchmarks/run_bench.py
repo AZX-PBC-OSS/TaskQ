@@ -64,7 +64,7 @@ sys.path.insert(0, str(_BENCH_DIR))
 # for testing compare() without a working taskq import.
 
 #: The full A/B suite, mirroring bench_hotspots.main()'s dispatch exactly.
-BENCH_GROUP_NAMES = ("di", "jsonb", "decode", "cron", "rows", "retry", "evict")
+BENCH_GROUP_NAMES = ("di", "jsonb", "decode", "cron", "rows", "retry", "evict", "admin")
 
 
 def _bench_groups() -> dict[str, Any]:
@@ -84,6 +84,7 @@ def _bench_groups() -> dict[str, Any]:
         "rows": bh.bench_job_row_decode,
         "retry": bh.bench_retry_policy,
         "evict": bh.bench_evict_keyed,
+        "admin": bh.bench_admin_router,
     }
 
 
@@ -339,7 +340,9 @@ def main() -> int:
         epilog=__doc__,
     )
     parser.add_argument(
-        "--only", default="", help="comma-separated subset: di,jsonb,decode,cron,rows,retry,evict"
+        "--only",
+        default="",
+        help="comma-separated subset: di,jsonb,decode,cron,rows,retry,evict,admin",
     )
     parser.add_argument("--stall", action="store_true", help="also run event-loop stall probes")
     parser.add_argument(

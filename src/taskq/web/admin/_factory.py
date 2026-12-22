@@ -11,7 +11,7 @@ import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
@@ -411,9 +411,9 @@ _CACHES_NOT_PUBLISHED: str = (
 
 
 def _app_caches_dependency(
-    clock_offset: _DbClockOffset,
-    health_cache: _RedisHealthCache,
-    fleet_snapshot_memo: FleetSnapshotMemo,
+    clock_offset: _DbClockOffset | None,
+    health_cache: _RedisHealthCache | None,
+    fleet_snapshot_memo: FleetSnapshotMemo | None,
     workflows_enabled: bool,
 ) -> Callable[..., Awaitable[None]]:
     """Build the router-level dependency that scopes one app's UI caches.
@@ -424,7 +424,10 @@ def _app_caches_dependency(
     ``setup_admin_state`` calls may rebuild those objects under an
     already-included router, so the published set takes precedence; legacy
     manual wiring has no published set and uses the constructing bundle's
-    objects. Read methods then keep the clock offset fresh for the
+    objects. A router compiled by :func:`compile_admin_router` passes ``None``
+    fallbacks, so its routes capture no per-app cache: a request before setup
+    leaves the cache slots empty (the readers fail closed) and skips the clock
+    probe. Read methods then keep the clock offset fresh for the
     (synchronous) filter; the Redis verdict is resolved on demand where it is
     rendered, and the fleet memo is reused where a snapshot is taken.
 
@@ -478,7 +481,7 @@ def _app_caches_dependency(
         request.state.taskq_db_clock_offset = request_offset
         request.state.taskq_redis_health_cache = request_health
         request.state.taskq_fleet_snapshot_memo = request_memo
-        if pool is None or request.method not in {"GET", "HEAD"}:
+        if pool is None or request_offset is None or request.method not in {"GET", "HEAD"}:
             return
         await refresh_db_clock_offset(request_offset, pool)
 
@@ -1057,6 +1060,28 @@ class AdminRouter(APIRouter):
         self.workflows_enabled = workflows_enabled
         self.index_route_name = index_route_name
         self.extra_form_fields = extra_form_fields
+        self._frozen = False
+
+    def _freeze(self) -> None:
+        """Refuse any later route registration on this compiled router."""
+        self._frozen = True
+
+    def _refuse_when_frozen(self) -> None:
+        if self._frozen:
+            raise RuntimeError(
+                "this admin router was compiled once by compile_admin_router() and "
+                "is shared read-only across bound apps: register host routes on a "
+                "separate APIRouter, or use create_router() for an app-local "
+                "mutable router"
+            )
+
+    def add_api_route(self, path: str, endpoint: Callable[..., Any], **kwargs: Any) -> None:
+        self._refuse_when_frozen()
+        super().add_api_route(path, endpoint, **kwargs)
+
+    def include_router(self, router: APIRouter, **kwargs: Any) -> None:
+        self._refuse_when_frozen()
+        super().include_router(router, **kwargs)
 
 
 @dataclass
@@ -2099,6 +2124,565 @@ def _admin_progress_session_verifier(
     return _resolve
 
 
+def _resolve_bind_settings(
+    settings: TaskQSettings | Mapping[str, str | None] | None,
+    *,
+    schema: str | None,
+    client: "TaskQ | None",
+) -> TaskQSettings:
+    """Resolve the settings one factory call or blueprint bind serves from."""
+    settings_to_resolve = settings
+    if isinstance(settings, Mapping) and (schema is not None or client is not None):
+        # The explicit or client schema wins before the unused mapping and
+        # ambient values are validated, matching the other factory surfaces.
+        mapping_settings = dict(settings)
+        mapping_settings["schema_name"] = None
+        settings_to_resolve = mapping_settings
+    return resolve_router_settings(settings_to_resolve)
+
+
+def _enforce_admin_auth_gate(
+    resolved_settings: TaskQSettings,
+    auth_dependency: Callable[..., Any] | None,
+) -> None:
+    """Refuse an unauthenticated admin router outside the dev carve-out."""
+    if auth_dependency is not None:
+        return
+    is_dev_env = resolved_settings.is_dev_environment
+    if not is_dev_env and resolved_settings.admin_ui_require_auth:
+        raise RuntimeError(
+            "admin UI requires auth_dependency in non-dev environments "
+            "(set TASKQ_ADMIN_UI_REQUIRE_AUTH=false when loading the router settings "
+            "to disable)"
+        )
+    # Why this warning sits outside the environment test that governs the
+    # RuntimeError above: a dev-labeled process is the only configuration
+    # that actually serves an unauthenticated admin UI, so it is the one
+    # that most needs a log line. Keeping the warning inside the non-dev
+    # branch meant the silent case was the dangerous one.
+    suppressed_by = (
+        "TASKQ_ENVIRONMENT is a dev environment, so the fail-closed startup check did not run"
+        if is_dev_env
+        else "TASKQ_ADMIN_UI_REQUIRE_AUTH is false, so the fail-closed startup check was suppressed"
+    )
+    logger.warning(
+        "admin-ui-no-auth",
+        environment=resolved_settings.environment,
+        detail=(
+            "admin UI is being served with no authentication: "
+            f"{suppressed_by}. Every admin route is reachable by anyone "
+            "who can reach this port. This is unsafe if the process is "
+            "actually serving production traffic: a production "
+            "deployment mislabeled as dev disables this check and the "
+            "health/metrics token check (TASKQ_HEALTH_REQUIRE_TOKEN) at "
+            "the same time. Pass auth_dependency to create_router, or "
+            "set TASKQ_ENVIRONMENT to the real environment when loading "
+            "the router settings so startup fails closed."
+        ),
+    )
+
+
+def _resolve_session_verifier(
+    auth_dependency: Callable[..., Any] | None,
+    session_verifier: Callable[[Request], Awaitable[bool]] | None,
+) -> Callable[[Request], Awaitable[bool]] | None:
+    """Resolve the explicit or auth-derived SSE session re-check."""
+    if session_verifier is None and auth_dependency is not None:
+        derived_verifier: Any = getattr(auth_dependency, "session_verifier", None)
+        session_verifier = cast("Callable[[Request], Awaitable[bool]] | None", derived_verifier)
+    return session_verifier
+
+
+def _warn_missing_session_verifier(
+    auth_dependency: Callable[..., Any] | None,
+    session_verifier: Callable[[Request], Awaitable[bool]] | None,
+) -> None:
+    """Warn once per factory call or blueprint bind when auth has no SSE re-check."""
+    if auth_dependency is None or session_verifier is not None:
+        return
+    logger.warning(
+        "admin-sse-no-session-verifier",
+        detail=(
+            "auth_dependency exposes no session_verifier re-check, so the "
+            "admin SSE streams authenticate once at subscribe and keep "
+            "delivering frames after a session is revoked. Pass "
+            "a session_verifier to create_router, or build the "
+            "dependency with taskq's create_auth_dependency/token_auth, "
+            "which attach one."
+        ),
+    )
+    from taskq.web.progress import (  # pyright: ignore[reportPrivateUsage]  # Why: sharing the progress router's one session-verifier warning wording keeps standalone and embedded mounts honest together.
+        _warn_progress_no_session_verifier,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    _warn_progress_no_session_verifier()
+
+
+def _build_templates(
+    *,
+    settings: TaskQSettings,
+    base_path: str,
+    workflows_enabled: bool,
+    clock_offset: _DbClockOffset,
+) -> Environment:
+    """Build one app's Jinja2 environment bound to its settings and clock offset."""
+    env = Environment(
+        autoescape=True,
+        loader=PackageLoader("taskq.web", "templates"),
+    )
+    env.globals["base_path"] = base_path  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; str is valid.
+    env.globals["workflows_enabled"] = workflows_enabled  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; bool is valid.
+    poll_interval_ms = int(settings.admin_ui_polling_interval_seconds * 1000)
+    env.globals["poll_interval_ms"] = poll_interval_ms  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; int is valid.
+    # Why a callable rather than a plain value: the token is per request (the
+    # auth dependency arms it from the live sso session cookie), so it cannot
+    # be baked into the environment at startup. The chrome calls it to decide
+    # whether the Sign out control renders at all.
+    env.globals["sso_logout_token"] = current_sso_logout_token  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; a zero-arg callable is valid.
+    # One source for the disabled-actions banner text: the same string the
+    # mutation routes' 403 detail carries (require_actions_enabled), so a
+    # page and a refusal never tell two different stories about the knob.
+    env.globals["admin_actions_banner"] = _ACTIONS_DISABLED_DETAIL  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; str is valid.
+    env.globals["dlq_redrive_banner"] = _DLQ_REDRIVE_DISABLED_DETAIL  # pyright: ignore[reportArgumentType]  # Why: same as above; str is a valid template global.
+    # The status colors' single source (see _constants.STATUS_CHIP_CLASSES):
+    # the server renders badges from it and the page emits it as the JSON
+    # blob admin.js derives its maps from.
+    env.globals["status_chip_classes"] = STATUS_CHIP_CLASSES  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals.
+    env.globals["status_text_classes"] = STATUS_TEXT_CLASSES  # pyright: ignore[reportArgumentType]  # Why: same as above.
+    env.globals["badge_chip_base"] = BADGE_CHIP_BASE  # pyright: ignore[reportArgumentType]  # Why: same as above.
+    # Bound to this bundle's clock offset: the filter is synchronous and cannot
+    # query, so it renders ages from the offset the router-level dependency
+    # keeps fresh - the same instance, never a second copy.
+    env.filters["time_ago"] = partial(_time_ago, offset=clock_offset)
+    env.filters["iso_attr"] = _iso_attr
+    return env
+
+
+def _allocate_admin_caches() -> tuple[_DbClockOffset, _RedisHealthCache, FleetSnapshotMemo]:
+    """Allocate one bundle's per-app caches."""
+    # One memo per bundle, like the two caches above: a snapshot is a per-app
+    # measurement, and its entries hold the pool they were read through.
+    return _DbClockOffset(), _RedisHealthCache(), FleetSnapshotMemo(clock=time.monotonic)
+
+
+def _compile_router_surface(
+    *,
+    auth_dependency: Callable[..., Any] | None,
+    host_dependencies: Sequence[params.Depends],
+    extra_form_fields: frozenset[str],
+    base_path: str,
+    workflows_enabled: bool,
+    include_in_schema: bool,
+    redirect_bare_prefix: bool,
+    fallback_clock_offset: _DbClockOffset | None,
+    fallback_health_cache: _RedisHealthCache | None,
+    fallback_fleet_snapshot_memo: FleetSnapshotMemo | None,
+    captured_session_verifier: Callable[[Request], Awaitable[bool]] | None,
+) -> AdminRouter:
+    """Compile one structural admin route table from its compile-time inputs.
+
+    ``create_router`` and ``compile_admin_router`` both build their route table
+    here, so route order, paths, methods, names, and schema inclusion cannot
+    drift between the factory and a blueprint. The fallback caches and captured
+    verifier serve ``create_router``'s legacy manual wiring; a blueprint passes
+    ``None`` for all four so no compiled route holds a per-app closure.
+    """
+    from taskq.web.progress import (  # pyright: ignore[reportPrivateUsage]  # Why: the admin mount wires the shared progress builder with state-backed hooks.
+        _build_progress_router,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    # Why a mount-stable name rather than the function's own: a host route
+    # named "index" (the conventional name for "/") would otherwise answer
+    # ``url_path_for`` first. Rebuilding a bundle for the same mount and route
+    # surface keeps the name, so its already-mounted router remains the
+    # resolution source. Route names are app-scoped, so equal base paths in
+    # separate apps do not collide. The fleet console registers its ``GET /``
+    # under this name, so it is resolved before the route modules run.
+    index_route_name = _admin_index_route_name(base_path, workflows_enabled)
+
+    # Built without dependencies on purpose: FastAPI snapshots the router's
+    # dependency list onto each route as it is added, so the two routes
+    # registered next keep none. A static asset is what an unauthenticated
+    # 401/403 error page needs in order to render at all, and it carries no
+    # CSRF token: running the dependencies above on it leaves the error page
+    # unable to load its own stylesheet and mints a cookie beside
+    # ``Cache-Control: public``. The bare-prefix redirect is the same kind of
+    # answer - it moves a browser one trailing slash and reads nothing - so it
+    # must not authenticate, run a host guard, or check out a connection
+    # either. Everything registered after the extend below inherits them,
+    # custom host routes included.
+    router = AdminRouter(
+        workflows_enabled=workflows_enabled,
+        index_route_name=index_route_name,
+        extra_form_fields=extra_form_fields,
+        route_class=_CsrfRoute,
+        include_in_schema=include_in_schema,
+    )
+    # One class for both dependency-free routes: framing is the whole policy
+    # either of them carries, and `_static.register` documents the same reason.
+    _static.register(
+        router,
+        _STATIC_DIR,
+        route_class=_FramingHeadersRoute,
+    )
+    if redirect_bare_prefix and base_path:
+        _register_bare_prefix_redirect(
+            router,
+            safe_prefix=_validate_redirect_base_path(base_path),
+            route_class=_FramingHeadersRoute,
+        )
+    # Why router-level: the relative-time filter is synchronous and cannot
+    # query, so the app-to-database clock offset it needs has to be refreshed
+    # by something that can. Admin pages serve timestamps, so the
+    # dependency belongs on the router rather than being repeated per page --
+    # and repeating it per page is how one page would end up telling a
+    # different story about staleness than the next. Read requests reuse each
+    # measurement for _CLOCK_OFFSET_TTL instead of querying on every request.
+    #
+    # The same dependency publishes the bundle's cache instances on the
+    # request, so a route handler resolves exactly the objects the filter and
+    # the badge read, and two apps mounted in one process never share them.
+    #
+    # The principal capture sits first (where the bare auth dependency used
+    # to be): it wraps that same dependency, keeps it running before every
+    # dynamic route, and stores its return value on request.state.principal so
+    # the mutation routes can attribute their audit rows. It also marks
+    # ``request.state._taskq_auth_passed`` once the auth stage completes, which
+    # is what the error handlers read to choose minimal chrome for a refusal
+    # shown to a caller who never got through authentication.
+    router.dependencies.extend(
+        [
+            Depends(_capture_principal_dependency(auth_dependency)),
+            # The host's post-auth dependencies, exactly where they belong:
+            # after authentication (a failure here renders authenticated
+            # chrome, because ``_taskq_auth_passed`` is already set) and before
+            # the caches (so a guard refuses before any pool checkout).
+            # Registered after the two dependency-free routes above, the
+            # spliced entries never run for ``/static/*`` or the bare-prefix
+            # redirect.
+            *host_dependencies,
+            Depends(
+                _app_caches_dependency(
+                    fallback_clock_offset,
+                    fallback_health_cache,
+                    fallback_fleet_snapshot_memo,
+                    workflows_enabled,
+                )
+            ),
+        ]
+    )
+
+    _discover_and_register(router)
+
+    # The admin UI's realtime.js connects to the nested progress routes for
+    # live progress streaming. Mount at /jobs so the paths become
+    #   /jobs/api/job/{job_id}/progress/stream   (SSE)
+    #   /jobs/api/job/{job_id}/state             (poll-state JSON)
+    #
+    # The nested progress routes enforce the same configuration contract as
+    # the standalone progress factory, but resolve every mutable per-app
+    # value from the request's app state through hooks: one admin router can
+    # then serve multiple isolated apps without sharing latches, budgets, or
+    # captured settings. The legacy non-namespaced captured-verifier fallback
+    # keeps manual wiring without setup_admin_state working.
+    progress_router = _build_progress_router(
+        pg_pool=None,
+        redis_client=None,
+        effective_schema=None,
+        auth_dependency=auth_dependency,
+        authorize_job=None,
+        sse_heartbeat_interval=timedelta(seconds=15),
+        resolve_pg_pool=get_pg_pool,
+        pool_readiness=_is_admin_pool_ready,
+        resolve_schema=get_schema,
+        resolve_redis_client=get_redis_client,
+        include_in_schema=include_in_schema,
+        # The progress routes share the admin mount, so they share its error
+        # boundary and add the admin framing policy: a host handler for a more
+        # specific exception class must not answer an admin progress request
+        # before the admin's surface, and every response stays unframeable.
+        route_class=_FramingHeadersRoute,
+        resolve_acquire_timeout=_admin_progress_acquire_timeout,
+        resolve_session_verifier=_admin_progress_session_verifier(captured_session_verifier),
+        resolve_sse_budget=_admin_progress_sse_budget,
+        mark_degraded_mode_logged=_mark_admin_progress_degraded_mode_logged,
+        mark_not_reinvocable_logged=_mark_admin_progress_not_reinvocable_logged,
+        frame_http_exception=_frame_admin_progress_http_exception,
+    )
+    router.include_router(
+        progress_router,
+        prefix="/jobs",
+        include_in_schema=include_in_schema,
+    )
+    return router
+
+
+def _bind_admin_bundle(
+    *,
+    router: AdminRouter,
+    auth_dependency: Callable[..., Any] | None,
+    workflows_enabled: bool,
+    base_path: str,
+    settings: TaskQSettings,
+    pg_pool: asyncpg.Pool | None,
+    schema: str | None,
+    redis_client: Any | None,
+    backend: Backend | None,
+    rate_limit_registry: RateLimitRegistry | None,
+    actor_fire_policies: Mapping[str, ActorFirePolicyLike] | None,
+    session_verifier: Callable[[Request], Awaitable[bool]] | None,
+    workflow_app: Any,
+    login_url: str | None,
+    login_next_param: str | None,
+    home_url: str | None,
+    client: "TaskQ | None",
+    stream_pool: asyncpg.Pool | None,
+    clock_offset: _DbClockOffset,
+    health_cache: _RedisHealthCache,
+    fleet_snapshot_memo: FleetSnapshotMemo,
+    where: str,
+) -> AdminBundle:
+    """Validate the bind-time inputs and allocate one app's isolated bundle.
+
+    Shared by ``create_router`` and ``AdminBlueprint.bind`` so the 14 bind-time
+    parameters enforce the same schema, client, backend, redirect, stream-pool,
+    workflow, and fail-closed auth contracts on both paths.
+    """
+    if not workflows_enabled and workflow_app is not None:
+        raise ValueError(
+            "enable_workflows=False (or TASKQ_ADMIN_UI_WORKFLOWS_ENABLED=false) "
+            "removes the workflow admin surface, but workflow_app was supplied: "
+            "an app whose pages and action routes are never registered can never "
+            "be reached. Pass workflow_app only when the workflow surface is enabled."
+        )
+    resolved_schema = _resolve_wiring_schema(schema, client, settings.schema_name)
+    _reject_client_resource_conflicts(
+        client=client,
+        backend=backend,
+        redis_client=redis_client,
+        where=where,
+    )
+    _reject_backend_schema_mismatch(backend, resolved_schema, where=where)
+    # Refused here, before a request exists: a value that is not a safe
+    # same-origin path is the host's configuration bug, and the error handlers
+    # would otherwise turn it into an open redirect aimed at the host's own
+    # users. The handlers re-validate for their own fail-closed boundary.
+    AuthRedirects.validated(
+        login_url=login_url,
+        login_next_param=login_next_param,
+        home_url=home_url,
+        base_path=base_path,
+    )
+    normalized_stream_pool = stream_pool
+    if (
+        normalized_stream_pool is not None
+        and pg_pool is not None
+        and normalized_stream_pool is pg_pool
+    ):
+        # A "dedicated" pool that is the primary pool is shared mode under
+        # another name: normalize so the LISTEN budget (and every consumer's
+        # dedicated flag) reads one normalized value.
+        normalized_stream_pool = None
+    _enforce_admin_auth_gate(settings, auth_dependency)
+    from taskq.web.progress import (  # pyright: ignore[reportPrivateUsage]  # Why: the admin mount wires the shared progress router's fail-closed auth gate.
+        _enforce_progress_auth_gate,  # pyright: ignore[reportPrivateUsage]
+    )
+
+    _enforce_progress_auth_gate(settings, auth_dependency)
+    _warn_missing_session_verifier(auth_dependency, session_verifier)
+    env = _build_templates(
+        settings=settings,
+        base_path=base_path,
+        workflows_enabled=workflows_enabled,
+        clock_offset=clock_offset,
+    )
+    bundle = AdminBundle(
+        router=router,
+        templates=env,
+        pg_pool=pg_pool,
+        schema=resolved_schema,
+        redis_client=redis_client,
+        settings=settings,
+        base_path=base_path,
+        index_route_name=router.index_route_name,
+        db_clock_offset=clock_offset,
+        redis_health_cache=health_cache,
+        fleet_snapshot_memo=fleet_snapshot_memo,
+        backend=backend,
+        rate_limit_registry=rate_limit_registry,
+        actor_fire_policies=actor_fire_policies,
+        session_verifier=session_verifier,
+        workflows_enabled=workflows_enabled,
+        workflow_app=workflow_app,
+        client=client,
+        stream_pool=normalized_stream_pool,
+        auth_required=auth_dependency is not None,
+        login_url=login_url,
+        login_next_param=login_next_param,
+        home_url=home_url,
+    )
+    # An eager backend can disclose here without touching a client's live
+    # resources. Deferred and client backends disclose at readiness instead.
+    _warn_if_actor_fire_policies_unwired(bundle, backend_configured=backend is not None)
+    return bundle
+
+
+@dataclass(frozen=True)
+class AdminBlueprint:
+    """A compiled admin route table that binds isolated per-app state.
+
+    Build one with :func:`compile_admin_router` from the seven compile-time
+    parameters, then call :meth:`bind` once per app to allocate that app's
+    settings, templates, caches, and auth bindings from the fourteen bind-time
+    parameters. Every bind returns a fresh :class:`AdminBundle` whose ``router``
+    is this blueprint's one frozen :class:`AdminRouter`, so any number of apps
+    in one process can share the compiled route table while keeping their
+    per-app state isolated on ``app.state``.
+
+    The router is private: a caller cannot obtain a mountable router without
+    passing through :meth:`bind`, which enforces the fail-closed admin and
+    progress auth gates and validates every runtime input. The router is
+    frozen, so an accidental ``@bundle.router.get(...)`` cannot add routes
+    shared across apps; register host routes on a separate ``APIRouter``, or
+    use :func:`create_router` for an app-local mutable router.
+
+    ``auth_required`` reports whether the blueprint carries an
+    ``auth_dependency``. ``workflows_enabled``, ``base_path``,
+    ``index_route_name``, ``include_in_schema``, ``redirect_bare_prefix``, and
+    ``extra_form_fields`` expose the structural choices the route table fixed
+    at compile time.
+    """
+
+    _router: AdminRouter = field(repr=False, compare=False)
+    _auth_dependency: Callable[..., Any] | None = field(repr=False, compare=False)
+    base_path: str
+    workflows_enabled: bool
+    index_route_name: str
+    include_in_schema: bool
+    redirect_bare_prefix: bool
+    extra_form_fields: frozenset[str]
+
+    @property
+    def auth_required(self) -> bool:
+        """Whether this blueprint's route table requires authentication."""
+        return self._auth_dependency is not None
+
+    def bind(
+        self,
+        pg_pool: asyncpg.Pool | None = None,
+        *,
+        schema: str | None = None,
+        redis_client: Any | None = None,
+        backend: Backend | None = None,
+        rate_limit_registry: RateLimitRegistry | None = None,
+        actor_fire_policies: Mapping[str, ActorFirePolicyLike] | None = None,
+        session_verifier: Callable[[Request], Awaitable[bool]] | None = None,
+        workflow_app: Any = None,
+        login_url: str | None = None,
+        login_next_param: str | None = "next",
+        home_url: str | None = None,
+        client: "TaskQ | None" = None,
+        stream_pool: asyncpg.Pool | None = None,
+        settings: TaskQSettings | Mapping[str, str | None] | None = None,
+    ) -> AdminBundle:
+        """Allocate one app's isolated bundle from this shared route table.
+
+        Accepts the same fourteen runtime parameters as :func:`create_router`
+        and enforces the same validations, fail-closed admin and progress auth
+        gates, session verifier derivation and warnings, and workflow surface
+        refusal. Each call allocates fresh templates, clock offset, Redis health
+        cache, fleet snapshot memo, and bundle warning latches; the blueprint
+        itself never mutates and needs no mount or setup here.
+        """
+        resolved_settings = _resolve_bind_settings(settings, schema=schema, client=client)
+        resolved_verifier = _resolve_session_verifier(self._auth_dependency, session_verifier)
+        clock_offset, health_cache, fleet_snapshot_memo = _allocate_admin_caches()
+        return _bind_admin_bundle(
+            router=self._router,
+            auth_dependency=self._auth_dependency,
+            workflows_enabled=self.workflows_enabled,
+            base_path=self.base_path,
+            settings=resolved_settings,
+            pg_pool=pg_pool,
+            schema=schema,
+            redis_client=redis_client,
+            backend=backend,
+            rate_limit_registry=rate_limit_registry,
+            actor_fire_policies=actor_fire_policies,
+            session_verifier=resolved_verifier,
+            workflow_app=workflow_app,
+            login_url=login_url,
+            login_next_param=login_next_param,
+            home_url=home_url,
+            client=client,
+            stream_pool=stream_pool,
+            clock_offset=clock_offset,
+            health_cache=health_cache,
+            fleet_snapshot_memo=fleet_snapshot_memo,
+            where="AdminBlueprint.bind",
+        )
+
+
+def compile_admin_router(
+    *,
+    enable_workflows: bool,
+    auth_dependency: Callable[..., Any] | None = None,
+    dependencies: Sequence[params.Depends] | None = None,
+    extra_form_fields: Iterable[str] | None = None,
+    base_path: str = "",
+    include_in_schema: bool = False,
+    redirect_bare_prefix: bool = False,
+) -> AdminBlueprint:
+    """Compile the admin route table once from its structural parameters.
+
+    The seven keyword-only parameters are the structural choices that decide
+    which routes exist and how they are shaped: ``enable_workflows`` is
+    required because compilation never reads settings or the environment, so
+    the workflow surface must be stated explicitly. ``auth_dependency``,
+    ``dependencies``, ``extra_form_fields``, ``base_path``,
+    ``include_in_schema``, and ``redirect_bare_prefix`` match the parameters of
+    the same name on :func:`create_router`.
+
+    Compilation reads no :class:`~taskq.settings.TaskQSettings` and no
+    environment variable, emits no startup warning, and does not run the admin
+    or progress auth gates. The returned :class:`AdminBlueprint` is frozen and
+    lets any number of apps call :meth:`AdminBlueprint.bind` to allocate their
+    own isolated state cheaply.
+
+    ``dependencies`` entries must be ``fastapi.Depends(...)`` or
+    ``fastapi.Security(...)``; ``extra_form_fields`` names are validated with
+    the same field-name contract as ``create_router``; and
+    ``redirect_bare_prefix=True`` with a non-empty ``base_path`` validates the
+    prefix as a safe relative same-origin path.
+    """
+    host_dependencies = _validated_post_auth_dependencies(dependencies)
+    resolved_extra_form_fields = _validated_extra_form_fields(extra_form_fields)
+    router = _compile_router_surface(
+        auth_dependency=auth_dependency,
+        host_dependencies=host_dependencies,
+        extra_form_fields=resolved_extra_form_fields,
+        base_path=base_path,
+        workflows_enabled=enable_workflows,
+        include_in_schema=include_in_schema,
+        redirect_bare_prefix=redirect_bare_prefix,
+        fallback_clock_offset=None,
+        fallback_health_cache=None,
+        fallback_fleet_snapshot_memo=None,
+        captured_session_verifier=None,
+    )
+    router._freeze()  # pyright: ignore[reportPrivateUsage]  # Why: this module owns the freeze guard compiled blueprints carry.
+    return AdminBlueprint(
+        _router=router,
+        _auth_dependency=auth_dependency,
+        base_path=base_path,
+        workflows_enabled=enable_workflows,
+        index_route_name=router.index_route_name,
+        include_in_schema=include_in_schema,
+        redirect_bare_prefix=redirect_bare_prefix,
+        extra_form_fields=resolved_extra_form_fields,
+    )
+
+
 def create_router(
     pg_pool: asyncpg.Pool | None = None,
     *,
@@ -2132,6 +2716,11 @@ def create_router(
     lifespan to populate those keys, then mount ``bundle.router`` at your
     chosen prefix via ``app.include_router``.
 
+    A host that builds several admin apps in one process can compile the route
+    table once with :func:`compile_admin_router` and call
+    :meth:`AdminBlueprint.bind` once per app instead of calling this factory
+    for each app.
+
     ``pg_pool`` may be omitted: a host whose pool only exists inside its
     lifespan, or that would rather serve from a :class:`TaskQ` client, builds
     the router before anything is open and binds the live resources in
@@ -2161,7 +2750,7 @@ def create_router(
     so they cannot consume the primary pool's capacity. A dedicated pool may
     use its whole ``max_size`` for LISTEN streams; the shared primary pool
     keeps half of its ``max_size`` for page renders. It may be combined with
-    ``client``, and TaskQ never closes it — it belongs to the host. Passing
+    ``client``, and TaskQ never closes it; it belongs to the host. Passing
     the primary pool itself (``stream_pool is pg_pool``) normalizes to shared
     mode. Naming the client's own pool while a distinct ``pg_pool`` override
     serves the pages is refused by ``setup_admin_state``: the client's
@@ -2343,14 +2932,7 @@ def create_router(
     ``login_next_param``. Without them the mount renders its own refusal page;
     they only matter to a mount that authenticates (``auth_dependency``).
     """
-    settings_to_resolve = settings
-    if isinstance(settings, Mapping) and (schema is not None or client is not None):
-        # The explicit or client schema wins before the unused mapping and
-        # ambient values are validated, matching the other factory surfaces.
-        mapping_settings = dict(settings)
-        mapping_settings["schema_name"] = None
-        settings_to_resolve = mapping_settings
-    resolved_settings = resolve_router_settings(settings_to_resolve)
+    resolved_settings = _resolve_bind_settings(settings, schema=schema, client=client)
     # One resolved answer for the whole surface. An explicit ``enable_workflows``
     # wins over the settings field, so an embedded host can switch the workflow
     # UI off without touching the environment cascade; every consumer below
@@ -2361,31 +2943,6 @@ def create_router(
         if enable_workflows is None
         else enable_workflows
     )
-    if not workflows_enabled and workflow_app is not None:
-        raise ValueError(
-            "enable_workflows=False (or TASKQ_ADMIN_UI_WORKFLOWS_ENABLED=false) "
-            "removes the workflow admin surface, but workflow_app was supplied: "
-            "an app whose pages and action routes are never registered can never "
-            "be reached. Pass workflow_app only when the workflow surface is enabled."
-        )
-    resolved_schema = _resolve_wiring_schema(schema, client, resolved_settings.schema_name)
-    _reject_client_resource_conflicts(
-        client=client,
-        backend=backend,
-        redis_client=redis_client,
-        where="create_router",
-    )
-    _reject_backend_schema_mismatch(backend, resolved_schema, where="create_router")
-    # Refused here, before a request exists: a value that is not a safe
-    # same-origin path is the host's configuration bug, and the error handlers
-    # would otherwise turn it into an open redirect aimed at the host's own
-    # users. The handlers re-validate for their own fail-closed boundary.
-    AuthRedirects.validated(
-        login_url=login_url,
-        login_next_param=login_next_param,
-        home_url=home_url,
-        base_path=base_path,
-    )
     # Refused here, before a request exists: a non-Depends entry is the host's
     # configuration bug, and at routing time it would surface as a confusing
     # dependency-resolution error instead of this constructor failure.
@@ -2394,273 +2951,45 @@ def create_router(
     # single-character names, and an invalid declaration would silently widen
     # the strict allowlists.
     resolved_extra_form_fields = _validated_extra_form_fields(extra_form_fields)
-
-    normalized_stream_pool = stream_pool
-    if (
-        normalized_stream_pool is not None
-        and pg_pool is not None
-        and normalized_stream_pool is pg_pool
-    ):
-        # A "dedicated" pool that is the primary pool is shared mode under
-        # another name: normalize so the LISTEN budget (and every consumer's
-        # dedicated flag) reads one normalized value.
-        normalized_stream_pool = None
-
-    # Session re-check derivation : prefer the explicit parameter, fall
-    # back to the attribute the taskq auth dependencies attach. An auth
-    # dependency without a re-check cannot be safely re-invoked by us (it may
-    # need FastAPI dependency injection), so the fallback is no re-check --
-    # the same subscribe-once model the router-level Depends alone gives.
-    if session_verifier is None and auth_dependency is not None:
-        derived_verifier: Any = getattr(auth_dependency, "session_verifier", None)
-        session_verifier = cast("Callable[[Request], Awaitable[bool]] | None", derived_verifier)
-    if auth_dependency is not None and session_verifier is None:
-        # Same loud warning the progress router emits: a third-party auth
-        # dependency (one built without taskq's create_auth_dependency /
-        # token_auth) carries no session_verifier attribute, and the honest
-        # fallback is streams that authenticate once -- which must be a
-        # startup warning, not a silent best-effort call. Once per router:
-        # this runs in create_router, before any stream exists.
-        logger.warning(
-            "admin-sse-no-session-verifier",
-            detail=(
-                "auth_dependency exposes no session_verifier re-check, so the "
-                "admin SSE streams authenticate once at subscribe and keep "
-                "delivering frames after a session is revoked. Pass "
-                "a session_verifier to create_router, or build the "
-                "dependency with taskq's create_auth_dependency/token_auth, "
-                "which attach one."
-            ),
-        )
-
-    env = Environment(
-        autoescape=True,
-        loader=PackageLoader("taskq.web", "templates"),
-    )
-    clock_offset = _DbClockOffset()
-    health_cache = _RedisHealthCache()
-    # One memo per bundle, like the two caches above: a snapshot is a per-app
-    # measurement, and its entries hold the pool they were read through.
-    fleet_snapshot_memo = FleetSnapshotMemo(clock=time.monotonic)
-    env.globals["base_path"] = base_path  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; str is valid.
-    env.globals["workflows_enabled"] = workflows_enabled  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; bool is valid.
-    poll_interval_ms = int(resolved_settings.admin_ui_polling_interval_seconds * 1000)
-    env.globals["poll_interval_ms"] = poll_interval_ms  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; int is valid.
-    # Why a callable rather than a plain value: the token is per request (the
-    # auth dependency arms it from the live sso session cookie), so it cannot
-    # be baked into the environment at startup. The chrome calls it to decide
-    # whether the Sign out control renders at all.
-    env.globals["sso_logout_token"] = current_sso_logout_token  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; a zero-arg callable is valid.
-    # One source for the disabled-actions banner text: the same string the
-    # mutation routes' 403 detail carries (require_actions_enabled), so a
-    # page and a refusal never tell two different stories about the knob.
-    env.globals["admin_actions_banner"] = _ACTIONS_DISABLED_DETAIL  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals; str is valid.
-    env.globals["dlq_redrive_banner"] = _DLQ_REDRIVE_DISABLED_DETAIL  # pyright: ignore[reportArgumentType]  # Why: same as above; str is a valid template global.
-    # The status colors' single source (see _constants.STATUS_CHIP_CLASSES):
-    # the server renders badges from it and the page emits it as the JSON
-    # blob admin.js derives its maps from.
-    env.globals["status_chip_classes"] = STATUS_CHIP_CLASSES  # pyright: ignore[reportArgumentType]  # Why: Jinja2 Environment.globals accepts arbitrary values for template globals.
-    env.globals["status_text_classes"] = STATUS_TEXT_CLASSES  # pyright: ignore[reportArgumentType]  # Why: same as above.
-    env.globals["badge_chip_base"] = BADGE_CHIP_BASE  # pyright: ignore[reportArgumentType]  # Why: same as above.
-    # Bound to this bundle's clock offset: the filter is synchronous and cannot
-    # query, so it renders ages from the offset the router-level dependency
-    # keeps fresh - the same instance, never a second copy.
-    env.filters["time_ago"] = partial(_time_ago, offset=clock_offset)
-    env.filters["iso_attr"] = _iso_attr
-
-    # Why router-level: the relative-time filter is synchronous and cannot
-    # query, so the app-to-database clock offset it needs has to be refreshed
-    # by something that can. Admin pages serve timestamps, so the
-    # dependency belongs on the router rather than being repeated per page --
-    # and repeating it per page is how one page would end up telling a
-    # different story about staleness than the next. Read requests reuse each
-    # measurement for _CLOCK_OFFSET_TTL instead of querying on every request.
-    #
-    # The same dependency publishes this bundle's cache instances on the
-    # request, so a route handler resolves exactly the objects the filter and
-    # the badge read, and two apps mounted in one process never share them.
-    #
-    # The principal capture sits first (where the bare auth dependency used
-    # to be): it wraps that same dependency, keeps it running before every
-    # dynamic route, and stores its return value on request.state.principal so
-    # the mutation routes can attribute their audit rows. It also marks
-    # ``request.state._taskq_auth_passed`` once the auth stage completes, which
-    # is what the error handlers read to choose minimal chrome for a refusal
-    # shown to a caller who never got through authentication.
-    router_dependencies: list[Any] = [
-        Depends(_capture_principal_dependency(auth_dependency)),
-        # The host's post-auth dependencies, exactly where they belong: after
-        # authentication (a failure here renders authenticated chrome, because
-        # ``_taskq_auth_passed`` is already set) and before the caches (so a
-        # guard refuses before any pool checkout). Registered after the two
-        # dependency-free routes below, the spliced entries never run for
-        # ``/static/*`` or the bare-prefix redirect.
-        *host_dependencies,
-        Depends(
-            _app_caches_dependency(
-                clock_offset, health_cache, fleet_snapshot_memo, workflows_enabled
-            )
-        ),
-    ]
-
-    # Why a mount-stable name rather than the function's own: a host route
-    # named "index" (the conventional name for "/") would otherwise answer
-    # ``url_path_for`` first. Rebuilding a bundle for the same mount and route
-    # surface keeps the name, so its already-mounted router remains the
-    # resolution source. Route names are app-scoped, so equal base paths in
-    # separate apps do not collide. The fleet console registers its ``GET /``
-    # under this name, so it is resolved before the route modules run.
-    index_route_name = _admin_index_route_name(base_path, workflows_enabled)
-
-    # Built without dependencies on purpose: FastAPI snapshots the router's
-    # dependency list onto each route as it is added, so the two routes
-    # registered next keep none. A static asset is what an unauthenticated
-    # 401/403 error page needs in order to render at all, and it carries no
-    # CSRF token: running the dependencies above on it leaves the error page
-    # unable to load its own stylesheet and mints a cookie beside
-    # ``Cache-Control: public``. The bare-prefix redirect is the same kind of
-    # answer - it moves a browser one trailing slash and reads nothing - so it
-    # must not authenticate, run a host guard, or check out a connection
-    # either. Everything registered after the extend below inherits them,
-    # custom host routes included.
-    router = AdminRouter(
-        workflows_enabled=workflows_enabled,
-        index_route_name=index_route_name,
-        extra_form_fields=resolved_extra_form_fields,
-        route_class=_CsrfRoute,
-        include_in_schema=include_in_schema,
-    )
-    # One class for both dependency-free routes: framing is the whole policy
-    # either of them carries, and `_static.register` documents the same reason.
-    _static.register(
-        router,
-        _STATIC_DIR,
-        route_class=_FramingHeadersRoute,
-    )
-    if redirect_bare_prefix and base_path:
-        _register_bare_prefix_redirect(
-            router,
-            safe_prefix=_validate_redirect_base_path(base_path),
-            route_class=_FramingHeadersRoute,
-        )
-    router.dependencies.extend(router_dependencies)
-
-    if auth_dependency is None:
-        is_dev_env = resolved_settings.is_dev_environment
-        if not is_dev_env and resolved_settings.admin_ui_require_auth:
-            raise RuntimeError(
-                "admin UI requires auth_dependency in non-dev environments "
-                "(set TASKQ_ADMIN_UI_REQUIRE_AUTH=false when loading the router settings "
-                "to disable)"
-            )
-        # Why this warning sits outside the environment test that governs the
-        # RuntimeError above: a dev-labeled process is the only configuration
-        # that actually serves an unauthenticated admin UI, so it is the one
-        # that most needs a log line. Keeping the warning inside the non-dev
-        # branch meant the silent case was the dangerous one.
-        suppressed_by = (
-            "TASKQ_ENVIRONMENT is a dev environment, so the fail-closed startup check did not run"
-            if is_dev_env
-            else "TASKQ_ADMIN_UI_REQUIRE_AUTH is false, so the fail-closed "
-            "startup check was suppressed"
-        )
-        logger.warning(
-            "admin-ui-no-auth",
-            environment=resolved_settings.environment,
-            detail=(
-                "admin UI is being served with no authentication: "
-                f"{suppressed_by}. Every admin route is reachable by anyone "
-                "who can reach this port. This is unsafe if the process is "
-                "actually serving production traffic: a production "
-                "deployment mislabeled as dev disables this check and the "
-                "health/metrics token check (TASKQ_HEALTH_REQUIRE_TOKEN) at "
-                "the same time. Pass auth_dependency to create_router, or "
-                "set TASKQ_ENVIRONMENT to the real environment when loading "
-                "the router settings so startup fails closed."
-            ),
-        )
-
-    _discover_and_register(router)
-
-    # ── Progress SSE / poll-state routes ────────────────────────────────
-    # The admin UI's realtime.js connects to these endpoints for live
-    # progress streaming.  Mount at /jobs so the paths become
-    #   /jobs/api/job/{job_id}/progress/stream   (SSE)
-    #   /jobs/api/job/{job_id}/state             (poll-state JSON)
-    from taskq.web.progress import (  # pyright: ignore[reportPrivateUsage]  # Why: the admin mount wires the shared progress builder with state-backed hooks.
-        _build_progress_router,  # pyright: ignore[reportPrivateUsage]
-        _enforce_progress_auth_gate,  # pyright: ignore[reportPrivateUsage]
-        _warn_progress_no_session_verifier,  # pyright: ignore[reportPrivateUsage]
-    )
-
-    # The nested progress routes enforce the same configuration contract as
-    # the standalone progress factory, but resolve every mutable per-app
-    # value from the request's app state through hooks: one admin router can
-    # then serve multiple isolated apps without sharing latches, budgets, or
-    # captured settings. The legacy non-namespaced captured-verifier fallback
-    # keeps manual wiring without setup_admin_state working.
-    _enforce_progress_auth_gate(resolved_settings, auth_dependency)
-    if auth_dependency is not None and session_verifier is None:
-        _warn_progress_no_session_verifier()
-    progress_router = _build_progress_router(
-        pg_pool=pg_pool,
-        redis_client=redis_client,
-        effective_schema=resolved_schema,
+    resolved_session_verifier = _resolve_session_verifier(auth_dependency, session_verifier)
+    clock_offset, health_cache, fleet_snapshot_memo = _allocate_admin_caches()
+    router = _compile_router_surface(
         auth_dependency=auth_dependency,
-        authorize_job=None,
-        sse_heartbeat_interval=timedelta(seconds=15),
-        resolve_pg_pool=get_pg_pool,
-        pool_readiness=_is_admin_pool_ready,
-        resolve_schema=get_schema,
-        resolve_redis_client=get_redis_client,
-        include_in_schema=include_in_schema,
-        # The progress routes share the admin mount, so they share its error
-        # boundary and add the admin framing policy: a host handler for a more
-        # specific exception class must not answer an admin progress request
-        # before the admin's surface, and every response stays unframeable.
-        route_class=_FramingHeadersRoute,
-        resolve_acquire_timeout=_admin_progress_acquire_timeout,
-        resolve_session_verifier=_admin_progress_session_verifier(session_verifier),
-        resolve_sse_budget=_admin_progress_sse_budget,
-        mark_degraded_mode_logged=_mark_admin_progress_degraded_mode_logged,
-        mark_not_reinvocable_logged=_mark_admin_progress_not_reinvocable_logged,
-        frame_http_exception=_frame_admin_progress_http_exception,
-    )
-    router.include_router(
-        progress_router,
-        prefix="/jobs",
-        include_in_schema=include_in_schema,
-    )
-
-    bundle = AdminBundle(
-        router=router,
-        templates=env,
-        pg_pool=pg_pool,
-        schema=resolved_schema,
-        redis_client=redis_client,
-        settings=resolved_settings,
+        host_dependencies=host_dependencies,
+        extra_form_fields=resolved_extra_form_fields,
         base_path=base_path,
-        index_route_name=index_route_name,
-        db_clock_offset=clock_offset,
-        redis_health_cache=health_cache,
-        fleet_snapshot_memo=fleet_snapshot_memo,
+        workflows_enabled=workflows_enabled,
+        include_in_schema=include_in_schema,
+        redirect_bare_prefix=redirect_bare_prefix,
+        fallback_clock_offset=clock_offset,
+        fallback_health_cache=health_cache,
+        fallback_fleet_snapshot_memo=fleet_snapshot_memo,
+        captured_session_verifier=resolved_session_verifier,
+    )
+    return _bind_admin_bundle(
+        router=router,
+        auth_dependency=auth_dependency,
+        workflows_enabled=workflows_enabled,
+        base_path=base_path,
+        settings=resolved_settings,
+        pg_pool=pg_pool,
+        schema=schema,
+        redis_client=redis_client,
         backend=backend,
         rate_limit_registry=rate_limit_registry,
         actor_fire_policies=actor_fire_policies,
-        session_verifier=session_verifier,
-        workflows_enabled=workflows_enabled,
+        session_verifier=resolved_session_verifier,
         workflow_app=workflow_app,
-        client=client,
-        stream_pool=normalized_stream_pool,
-        auth_required=auth_dependency is not None,
         login_url=login_url,
         login_next_param=login_next_param,
         home_url=home_url,
+        client=client,
+        stream_pool=stream_pool,
+        clock_offset=clock_offset,
+        health_cache=health_cache,
+        fleet_snapshot_memo=fleet_snapshot_memo,
+        where="create_router",
     )
-    # An eager backend can disclose here without touching a client's live
-    # resources. Deferred and client backends disclose at readiness instead.
-    _warn_if_actor_fire_policies_unwired(bundle, backend_configured=backend is not None)
-    return bundle
 
 
 def _discover_and_register(

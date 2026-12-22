@@ -85,6 +85,13 @@ For the full parameter table, lifespan wiring, dedicated pools, and CSRF
 details, see
 [Configuration and embedding](admin-ui/configuration-and-embedding.md).
 
+When one process builds several admin apps, such as a multi-tenant host or a
+test suite with many app factories, compile the route table once with
+`compile_admin_router()` and call `AdminBlueprint.bind()` for each app. Binding
+reuses the frozen shared router while keeping each app's settings, templates,
+caches, warning latches, and nested progress stream budget isolated. See
+[Compile once and bind per app](admin-ui/configuration-and-embedding.md#compile-once-and-bind-per-app).
+
 ## Fleet overview and main views
 
 All `GET` routes are read-only. Pages render HTML; routes under `/api/` answer

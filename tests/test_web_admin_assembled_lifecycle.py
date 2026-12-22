@@ -34,14 +34,17 @@ from taskq.actor import actor
 from taskq.constants import progress_channel
 from taskq.migrate import apply_pending
 from taskq.progress import ProgressEvent
+from taskq.settings import TaskQSettings
 from taskq.testing.assertions import wait_for_condition
 from taskq.web.admin import (
     AdminBundle,
+    compile_admin_router,
     create_router,
     get_csrf_token,
     get_pg_pool,
     get_redis_client,
     setup_admin_state,
+    teardown_admin_state,
     validate_csrf,
 )
 from taskq.web.progress import create_router as create_progress_router
@@ -1795,3 +1798,88 @@ async def test_holds_feed_rebackfills_after_primary_rotation(
 
         hold.set()
         assert await asyncio.wait_for(drive, timeout=10.0) == 200
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_shared_blueprint_bound_apps_keep_isolated_real_service_lifecycles(
+    pool: asyncpg.Pool, pg_dsn: str, redis_url: str
+) -> None:
+    """Two apps bound from one compiled blueprint keep isolated settings and
+    lifespans against real PostgreSQL and Redis, and tearing one down leaves
+    the other serving."""
+    blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
+    first_client, _ = _rotating_client(pg_dsn, redis_url=redis_url)
+    second_client, _ = _rotating_client(pg_dsn, redis_url=redis_url)
+    first_settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_ENVIRONMENT": "dev",
+            "TASKQ_SCHEMA_NAME": _SCHEMA_LABEL,
+            "TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS": "7.5",
+        }
+    )
+    second_settings = TaskQSettings.load_from_dict(
+        {
+            "TASKQ_ENVIRONMENT": "dev",
+            "TASKQ_SCHEMA_NAME": _SCHEMA_LABEL,
+            "TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS": "1.5",
+        }
+    )
+    first_bundle = blueprint.bind(client=first_client, settings=first_settings)
+    second_bundle = blueprint.bind(client=second_client, settings=second_settings)
+    assert first_bundle.router is second_bundle.router
+
+    def assembled_app(bundle: AdminBundle, tq: TaskQ) -> FastAPI:
+        app = FastAPI()
+        app.include_router(bundle.router, prefix="/admin")
+
+        @asynccontextmanager
+        async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
+            await tq.open()
+            try:
+                setup_admin_state(application, bundle)
+                yield
+            finally:
+                try:
+                    await tq.close()
+                finally:
+                    teardown_admin_state(application)
+
+        app.router.lifespan_context = lifespan
+        return app
+
+    first_app = assembled_app(first_bundle, first_client)
+    second_app = assembled_app(second_bundle, second_client)
+    first_lifespan = live_lifespan(first_app)
+    second_lifespan = live_lifespan(second_app)
+    first_closed = False
+    await first_lifespan.__aenter__()
+    await second_lifespan.__aenter__()
+    try:
+        async with (
+            _admin_client(first_app) as first_http,
+            _admin_client(second_app) as second_http,
+        ):
+            assert first_app.state.taskq_settings is first_settings
+            assert second_app.state.taskq_settings is second_settings
+            assert first_app.state.taskq_templates.globals["poll_interval_ms"] == 7500
+            assert second_app.state.taskq_templates.globals["poll_interval_ms"] == 1500
+            assert first_app.state.taskq_runtime_state is not second_app.state.taskq_runtime_state
+
+            first_count = await first_http.get("/admin/jobs/count")
+            second_count = await second_http.get("/admin/jobs/count")
+            assert first_count.status_code == 200, first_count.text
+            assert second_count.status_code == 200, second_count.text
+            assert first_count.json() == {"count": 0, "capped": False}
+            assert second_count.json() == {"count": 0, "capped": False}
+
+            await first_lifespan.__aexit__(None, None, None)
+            first_closed = True
+            assert not hasattr(first_app.state, "taskq_runtime_state")
+            still_serving = await second_http.get("/admin/jobs/count")
+            assert still_serving.status_code == 200, still_serving.text
+            assert second_app.state.taskq_runtime_state is not None
+    finally:
+        if not first_closed:
+            await first_lifespan.__aexit__(None, None, None)
+        await second_lifespan.__aexit__(None, None, None)

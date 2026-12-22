@@ -59,8 +59,10 @@ from taskq.dlq import DeadLetterEntry, RedriveBatchResult
 from taskq.settings import TaskQSettings
 from taskq.web._sse_limit import acquire_pool_listen_slot
 from taskq.web.admin import (
+    AdminBlueprint,
     AdminBundle,
     AdminPoolUnavailableError,
+    compile_admin_router,
     create_router,
     get_base_path,
     get_csrf_token,
@@ -3164,14 +3166,19 @@ def test_host_delegation_survives_the_server_boot_order(
 
 @asynccontextmanager
 async def _embedded_host(
-    *, backend: Any, redis_client: Any, host_marker: str
+    *,
+    backend: Any,
+    redis_client: Any,
+    host_marker: str,
+    blueprint: AdminBlueprint | None = None,
 ) -> AsyncGenerator[tuple[FastAPI, AdminBundle]]:
     """A host app with the admin mounted in a server's boot order, its
     lifespan live for the duration of the block.
 
     Yields the host and the bundle it serves, so a test can seed the
     bundle's caches the way a long-lived process would carry them; the
-    lifespan runs its teardown when the block exits.
+    lifespan runs its teardown when the block exits. A shared *blueprint*
+    is bound per host instead of calling ``create_router``.
     """
     app = FastAPI()
 
@@ -3199,12 +3206,19 @@ async def _embedded_host(
                 "app.__call__ before this body runs, so the stack is built "
                 "before setup_admin_state registers anything"
             )
-            bundle = create_router(
-                _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
-                base_path="/admin",
-                backend=backend,
-                redis_client=redis_client,
-            )
+            if blueprint is None:
+                bundle = create_router(
+                    _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+                    base_path="/admin",
+                    backend=backend,
+                    redis_client=redis_client,
+                )
+            else:
+                bundle = blueprint.bind(
+                    _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+                    backend=backend,
+                    redis_client=redis_client,
+                )
             setup_admin_state(application, bundle)
             application.include_router(bundle.router, prefix="/admin")
             bundles.append(bundle)
@@ -3217,8 +3231,10 @@ async def _embedded_host(
         yield app, bundles[0]
 
 
+@pytest.mark.parametrize("assembly", ["legacy", "shared-blueprint"])
 async def test_two_embedded_hosts_keep_their_own_handlers_caches_and_ages(
     monkeypatch: pytest.MonkeyPatch,
+    assembly: str,
 ) -> None:
     """Two embedded hosts in one process stay isolated end to end.
 
@@ -3226,19 +3242,32 @@ async def test_two_embedded_hosts_keep_their_own_handlers_caches_and_ages(
     app's pages render the age its own measured clock offset implies; and a
     healthy Redis on host A beside an unreachable Redis on host B reports
     real-time and polling-degraded on both the HTML badge and ``/sse/mode``,
-    with one probe per app for the whole TTL window.
+    with one probe per app for the whole TTL window. The same contract runs
+    for the legacy factory assembly and for one shared blueprint bound per
+    host.
     """
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     entered_at = datetime.now(UTC) - timedelta(seconds=5)
     healthy = RedisProbe(reachable=True)
     broken = RedisProbe(reachable=False)
+    blueprint = (
+        compile_admin_router(enable_workflows=True, base_path="/admin")
+        if assembly == "shared-blueprint"
+        else None
+    )
 
     async with (
         _embedded_host(
-            backend=_ledger_entries_backend(entered_at), redis_client=healthy, host_marker="host-a"
+            backend=_ledger_entries_backend(entered_at),
+            redis_client=healthy,
+            host_marker="host-a",
+            blueprint=blueprint,
         ) as (host_a, bundle_a),
         _embedded_host(
-            backend=_ledger_entries_backend(entered_at), redis_client=broken, host_marker="host-b"
+            backend=_ledger_entries_backend(entered_at),
+            redis_client=broken,
+            host_marker="host-b",
+            blueprint=blueprint,
         ) as (host_b, bundle_b),
     ):
         # Host A's database clock runs five minutes ahead of A's own clock;

@@ -2027,7 +2027,7 @@ def _build_progress_router(
     *,
     pg_pool: asyncpg.Pool | None,
     redis_client: Any,
-    effective_schema: str,
+    effective_schema: str | None,
     auth_dependency: Callable[..., Any] | None,
     authorize_job: JobAuthorizer | None,
     sse_heartbeat_interval: timedelta,
@@ -2112,6 +2112,10 @@ def _build_progress_router(
         return pg_pool
 
     def _constructed_schema() -> str:
+        if effective_schema is None:
+            raise RuntimeError(
+                "progress router was built without resolve_schema or effective_schema"
+            )
         return effective_schema
 
     _resolve_pool: Callable[..., Any] = (

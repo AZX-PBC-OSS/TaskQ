@@ -123,11 +123,13 @@ matrix (`200`, `201`, `400`, `401`, `403`, `404`, `409`, `413`, `415`, `422`,
 ::: taskq.web.admin
     options:
       members:
+        - AdminBlueprint
         - AdminBundle
         - AdminPoolUnavailableError
         - UI_POOL_MAX
         - ActorFirePolicy
         - ActorFirePolicyLike
+        - compile_admin_router
         - create_router
         - setup_admin_state
         - teardown_admin_state

@@ -24,7 +24,7 @@ Every retained runnable benchmark and its exact command:
 | `batch_reset_hotspot.py` | Per-job failure-counter reset cost on the batch-heavy terminal path plus `pg_stat_statements` share (needs an accessible PostgreSQL) | `uv run --no-sync python benchmarks/batch_reset_hotspot.py --jobs 2000 --batch-size 200` |
 | `hotpath_load.py` | Profiling harness for a real worker under sustained load: worker, client, and orchestrate roles with cProfile, tracemalloc, `pg_stat_statements`, and idle-loop query sampling. Writes `results/hotpath-profile.json` | `uv run --no-sync python benchmarks/hotpath_load.py orchestrate --dsn "$TASKQ_PG_DSN" --schema tq_bench_hotpath --jobs 20000` |
 | `loglevel_comparison.py` | Measures the CPU delta of `TASKQ_LOG_EVENTS_LEVEL=warning` on a real worker draining continuously enqueued jobs. Writes `results/loglevel-cpu-delta.{json,md}` | `uv run --no-sync python benchmarks/loglevel_comparison.py orchestrate --dsn "$TASKQ_PG_DSN" --jobs 4000` |
-| `bench_hotspots.py` | In-process A/B harness (DI solver, JSONB, decode, cron, row decode, retry, keyed eviction) with interleaved batches and correctness assertions | `uv run --no-sync python benchmarks/bench_hotspots.py [--only di,jsonb] [--profile di] [--stall]` |
+| `bench_hotspots.py` | In-process A/B harness (DI solver, JSONB, decode, cron, row decode, retry, keyed eviction, admin router assembly) with interleaved batches and correctness assertions | `uv run --no-sync python benchmarks/bench_hotspots.py [--only di,jsonb,admin] [--profile di] [--stall]` |
 | `run_bench.py` | CLI runner around `bench_hotspots.py`: structured results, saved baselines, JSON output, and local baseline comparison | `uv run --no-sync python benchmarks/run_bench.py [--only di] [--stall] [--json]` |
 | `bench_structlog_ctx.py` | Structlog contextvars, span-context, and per-line render cost with I/O excluded | `uv run --no-sync python benchmarks/bench_structlog_ctx.py [--json]` |
 | `stress_dispatch.py` | Per-job dispatch CPU-path stress without PostgreSQL or network; prints jobs/sec | `uv run --no-sync python benchmarks/stress_dispatch.py` |
@@ -122,6 +122,16 @@ make bench-stall                    # plus event-loop stall probes
 
 Every A/B run writes `results/run-<iso-ts>-<shortsha>.json` (gitignored).
 
+The `admin` group compares full admin router assembly: A is the precompiled
+`compile_admin_router().bind(...)` plus `FastAPI().include_router(...)` path
+and B is the full `create_router(...)` factory plus `include_router(...)`, for
+workflows on and off. Lower A is better, so a reported `speedup` below 1 is
+expected. The correctness assertion checks that both paths produce the same
+route-table fingerprint and that repeated binds allocate distinct per-app
+caches and templates. The blueprint compile itself is one-time setup outside
+the timed region. FastAPI's lazy first-dispatch effective-route materialization
+is also outside the measured assembly work.
+
 ## Save a baseline
 
 ```sh
@@ -163,7 +173,8 @@ BENCH_MATRIX_VERSIONS="3.12 3.14" bash benchmarks/run_matrix.sh   # subset
 ```
 
 Creates one uv venv per version under `.bench-matrix/` (gitignored), installs
-taskq editable, runs `run_bench.py --json` in each, collects the JSONs into
+taskq editable with the `[fastapi]` extra and the profiling tools, runs
+`run_bench.py --json` in each, collects the JSONs into
 `results/matrix-<ts>/`, and prints a bench by version summary of A-side
 medians. Fail-soft: an unavailable interpreter skips that version.
 
@@ -171,7 +182,7 @@ medians. Fail-soft: an unavailable interpreter skips that version.
 
 ```sh
 make bench-profile                            # cProfile the DI bench (default hotspot)
-uv run --no-sync python benchmarks/profile_hotspot.py jsonb    # named bench: jsonb|decode|cron|rows|retry|di
+uv run --no-sync python benchmarks/profile_hotspot.py jsonb    # named bench: jsonb|decode|cron|rows|retry|di|admin
 uv run --no-sync python benchmarks/profile_hotspot.py cron --engine pyinstrument
 uv run --no-sync python benchmarks/profile_hotspot.py --engine gil-sampler
 ```
