@@ -19,30 +19,44 @@ without touching shared module state.
 Why the design is deterministic: the test waits for the isolated
 worker's container to reach ``exited`` before restarting Postgres, so
 the old worker can never heartbeat or sweep again - there is no
-sweep-vs-heartbeat reclaim race. The job's 10 s lock lease expires
-during the ~22 s outage, but no consumer can observe that until PG
-returns; the replacement worker is then the only possible reclaimer.
+sweep-vs-heartbeat reclaim race. The outage lasts only a few seconds
+(local timeline: PG stop -> accepting connections ~3 s), so the job's
+12 s lock lease is still live when PG returns; it expires ~12 s after
+the last good renewal, well before the replacement can act. The
+replacement cannot reclaim until it wins leadership after the isolated
+worker's 40 s leader lease lapses (~50 s after enqueue in the measured
+timeline), and until then no consumer can observe the expired lock.
 During the outage the test-side pool and TaskQ client are equally
 blind, so outage-phase assertions are limited to Docker container
 state.
 
-Lease margin (why 10 s, wider than the fleet's 8 s): the lease IS the
+Lease margin (why 12 s, wider than the fleet's 8 s): the lease IS the
 loop-stall budget for the in-flight 30 s actor. Every 0.5 s heartbeat
 tick re-records ``lock_expires_at = now + lease`` for running jobs, and
 the leader sweep (2 s interval) reclaims any running job whose lock has
 expired - so a transient worker-loop stall longer than the lease
 (under full-tier Docker load) reclaims the LIVE attempt mid-run and
 adds a spurious ``started`` effect, failing the strict == 2 assertion.
-That is exactly the failure signature of both full-tier runs on
-2026-09-03 (passing in isolation), with the pre-widening 3 s lease
-leaving zero margin. 10 s gives a loaded-but-healthy loop 3.3x that
+That is exactly the failure signature of full-tier runs that pass in
+isolation, with the pre-widening 3 s lease leaving zero margin. 12 s
+gives a loaded-but-healthy loop 4.0x that
 zero-margin budget (the fleet's 8 s conveys the same protection at
 2.7x - see the conftest's worker_env comment) while changing nothing
-the test measures: the lease still expires
-inside the ~22 s outage, so the replacement's first sweep reclaims
-attempt 1 exactly as before, and the settings invariants hold
-(lock_lease 10 >= 4 * heartbeat_interval 2; cancellation 1.0 +
-cleanup 1.0 grace < 10).
+the test measures: the lease still expires well before the
+replacement's first sweep (which waits on the 40 s leader lease
+lapse), so the replacement reclaims attempt 1 exactly as before, and
+the settings invariants hold (the 2.0 s command timeout and 0.5 s
+interval put the cascade floor at
+``max(0.5, 2.0) + 4 * (0.5 + 2.0) = 12.0``; cancellation 1.0 + cleanup
+1.0 grace stays far below 12 s).
+
+Heartbeat command budget: the worker env pins the state-asserting
+production budget (2.0 s, from ``tests/_heartbeat_budget.py``) so a
+loaded CI runner or a just-restarted disk-backed PG cannot time out a
+slow tick and self-isolate a healthy replacement before it reclaims.
+The budget bounds a tick's SQL statements, not its pool acquire or
+connect: during a real outage connection errors fail immediately at the
+0.5 s cadence, so isolation still lands at ~2 s.
 
 Timing budget (worst case):
   ~2 s (4 heartbeat failures at the 0.5 s e2e interval; isolate fires on
@@ -68,7 +82,7 @@ from __future__ import annotations
 
 import asyncio
 import time
-from collections.abc import AsyncGenerator, AsyncIterator, Iterator
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Iterator
 from contextlib import asynccontextmanager
 from typing import TYPE_CHECKING, Any, NamedTuple
 
@@ -81,6 +95,7 @@ from taskq.testing._shared_containers import (
     persistent_test_volume,
     skip_test_without_docker,
 )
+from tests._heartbeat_budget import STATE_HEARTBEAT_SETTINGS_OVERRIDES
 from tests.conftest import free_host_port
 
 from ._assertions import (
@@ -121,13 +136,13 @@ pytestmark = [pytest.mark.e2e, pytest.mark.timeout(900)]
 
 # The old single budget (handle.wait(timeout=180) across the whole
 # recovery) was a wall-clock guess about an unbounded environment: a CI
-# Docker-starvation run (35748283472) expired it with the row non-terminal
-# the whole time, and nothing could attribute the 180 s to a phase. The
-# worst case is bounded and narrow: leadership handover (up to ~72 s) +
+# Docker-starvation run expired it with the row non-terminal the whole
+# time, and nothing could attribute the 180 s to a phase. The worst
+# case is bounded and narrow: leadership handover (up to ~72 s) +
 # reclaim + re-dispatch (~13 s) + the actor's 30 s sleep puts the
 # starved worst case at ~180 s - the old wall guessed exactly the bound
-# it sat on, and the red tail (1/5 contended repeats locally, run
-# 35748283472 in CI) is what crossing it looks like. The wait is now
+# it sat on, and the red tail (1/5 contended repeats locally and a CI
+# Docker-starvation run) is what crossing it looks like. The wait is now
 # split into one poll per observable recovery event, each with its own
 # budget derived from the settings that bound that phase (so the test
 # cannot flake on green code) and a failure that names the phase (so a
@@ -354,27 +369,33 @@ def _worker_env(
     chaos_schema: ChaosSchema,
 ) -> dict[str, str]:
     """Standard e2e worker env pointed at the chaos PG, schema, and Dragonfly
-    logical DB, with a lease wide enough for this test's PG-restart timeline.
+    logical DB, with the state-asserting heartbeat budget and a lease wide
+    enough for this test's PG-restart timeline.
 
     TASKQ_MAX_HEARTBEAT_FAILURES is not elevated: the default of 3 with
     the 0.5 s heartbeat interval drives isolate_self within a few seconds
-    of PG loss.
+    of PG loss (connection failures fail immediately, outside the 2.0 s
+    command budget).
 
-    The 10 s lease is deliberately wider than the fleet's 8.0: this test's
-    purpose is PG-restart isolation and replacement recovery, not lease
-    tightness. long_running_job stays in flight for 30 s, and the lease is
-    renewed only on each heartbeat tick, so the lease doubles as the
-    loop-stall budget - at 3.0 s any transient stall (full-tier Docker load)
-    reclaimed the live attempt mid-run and produced a third ``started``
-    effect. 10 s keeps the reclaim path the test asserts on (the lease
-    expires during the ~22 s outage) while making a mid-run stall-reclaim
-    need a >10 s stall. See the module docstring's lease-margin arithmetic.
+    The 12.0 s lock lease is the settings cascade floor for the 2.0 s
+    heartbeat command timeout at the 0.5 s interval:
+    ``max(0.5, 2.0) + 4 * (0.5 + 2.0) = 12.0``. It is deliberately wider
+    than the fleet's 8.0: this test's purpose is PG-restart isolation and
+    replacement recovery, not lease tightness. long_running_job stays in
+    flight for 30 s, and the lease is renewed only on each heartbeat tick,
+    so the lease doubles as the loop-stall budget - at 3.0 s any transient
+    stall (full-tier Docker load) reclaimed the live attempt mid-run and
+    produced a third ``started`` effect. 12 s gives a loaded-but-healthy
+    loop 4.0x that zero-margin budget while still expiring well before the
+    replacement can sweep (it must first win leadership after the 40 s
+    leader lease lapses), so the replacement reclaims attempt 1 exactly as
+    before. See the module docstring's lease-margin arithmetic.
     """
     return build_e2e_worker_env(
         pg_dsn=chaos_pg.network_dsn,
         redis_url=f"{dragonfly.network_url}/{chaos_schema.redis_db}",
         schema_name=chaos_schema.schema_name,
-        TASKQ_LOCK_LEASE="10.0",
+        **STATE_HEARTBEAT_SETTINGS_OVERRIDES,
     )
 
 
@@ -420,6 +441,59 @@ async def chaos_client(chaos_schema: ChaosSchema) -> AsyncIterator[TaskQ]:
 # -- Test --------------------------------------------------------------------
 
 
+async def _guarded_failure_context(
+    failure_context: Callable[[], Awaitable[str]],
+) -> str:
+    """Await a diagnostics dump, reporting its own failure as report text."""
+    try:
+        return await failure_context()
+    except Exception as exc:  # Why: diagnostics must not replace the primary fault.
+        return f"<failure context unavailable: {exc!r}>"
+
+
+async def _check_replacement_claim(
+    worker: E2EWorker,
+    *,
+    started_count: Callable[[], Awaitable[int]],
+    failure_context: Callable[[], Awaitable[str]],
+) -> bool:
+    """Return whether the replacement claimed, or fail fast if it exited."""
+    wrapped = worker.container.get_wrapped_container()
+    await asyncio.to_thread(wrapped.reload)
+    if str(wrapped.status) == "exited":
+        context = await _guarded_failure_context(failure_context)
+        msg = (
+            "RECLAIM phase: the replacement worker exited before "
+            "claiming the re-pended job (self-isolation or crash)\n"
+            f"{context}"
+        )
+        raise RuntimeError(msg)
+    return await started_count() >= 2
+
+
+async def _poll_replacement_claim(
+    worker: E2EWorker,
+    *,
+    started_count: Callable[[], Awaitable[int]],
+    failure_context: Callable[[], Awaitable[str]],
+    timeout: float,  # noqa: ASYNC109  # Why: forwarded to poll_until as a polling deadline, not an asyncio timeout wrapper.
+) -> None:
+    """Drive the fail-fast replacement check through the bounded RECLAIM poll."""
+
+    async def _claim() -> bool:
+        return await _check_replacement_claim(
+            worker,
+            started_count=started_count,
+            failure_context=failure_context,
+        )
+
+    await poll_until(
+        _claim,
+        timeout=timeout,
+        description="replacement worker to claim the re-pended job",
+    )
+
+
 async def test_pg_restart_isolates_worker_and_recovers_on_replacement(
     request: pytest.FixtureRequest,
     chaos_client: TaskQ,
@@ -438,7 +512,7 @@ async def test_pg_restart_isolates_worker_and_recovers_on_replacement(
     container. The worker's heartbeat fails through
     TASKQ_MAX_HEARTBEAT_FAILURES, isolate_self runs (its own bounded
     reconnect fails because PG is down), and the container exits after
-    the termination grace. The only outage-phase assertion is the Docker
+    its shutdown drain. The only outage-phase assertion is the Docker
     container state: every PG reader on the test side is blind.
 
     (b) With PG restarted, a replacement worker (identical env) starts.
@@ -478,7 +552,7 @@ async def test_pg_restart_isolates_worker_and_recovers_on_replacement(
     # -- Wait for the worker to isolate and exit ----------------------------
     # 4 heartbeat failures at the 0.5 s interval (~2 s) trigger
     # isolate_self; its bounded reconnect (5 s) fails against the dead PG,
-    # and the worker shuts down through the 15 s termination grace. PG is
+    # and the worker shuts down through its sibling-loop drain. PG is
     # down, so this is a Docker-only assertion: no test-side SQL here.
     wrapped_worker = chaos_worker.container.get_wrapped_container()
 
@@ -583,10 +657,19 @@ async def test_pg_restart_isolates_worker_and_recovers_on_replacement(
         # claim, so its presence is the first successful claim. This phase
         # waits only for that event, on its own derived budget (_RECLAIM_
         # timeout) - a claim that never lands fails here, naming the phase,
-        # instead of expiring an undifferentiated wall later.
+        # instead of expiring an undifferentiated wall later. A replacement
+        # that crashes or self-isolates and exits fails the phase immediately
+        # with its own logs instead of burning the rest of the 120 s budget.
         async def _replacement_claimed() -> bool:
-            started = await fetch_effects(chaos_pool, schema, run_id, kind="started")
-            return len(started) >= 2
+            async def _started_count() -> int:
+                started = await fetch_effects(chaos_pool, schema, run_id, kind="started")
+                return len(started)
+
+            return await _check_replacement_claim(
+                replacement_worker,
+                started_count=_started_count,
+                failure_context=_replacement_failure_context,
+            )
 
         try:
             await poll_until(
@@ -600,10 +683,11 @@ async def test_pg_restart_isolates_worker_and_recovers_on_replacement(
                 ),
             )
         except TimeoutError:
+            context = await _guarded_failure_context(_replacement_failure_context)
             msg = (
                 f"RECLAIM phase: the replacement worker never claimed the "
                 f"re-pended job within {_RECLAIM_TIMEOUT}s\n"
-                f"{await _replacement_failure_context()}"
+                f"{context}"
             )
             raise RuntimeError(msg) from None
         clock.mark("replacement claim observed (2nd started effect)")
@@ -647,6 +731,85 @@ async def test_pg_restart_isolates_worker_and_recovers_on_replacement(
     assert status == "succeeded"
 
 
+class _ExitedWorkerContainer:
+    """Docker-container double modelling cached inspect state.
+
+    Docker exposes ``Container.status`` from the last inspect: a container
+    that just exited still reports ``running`` until ``reload()`` refreshes
+    it. The double starts ``running`` and transitions to ``exited`` on
+    reload, so the fail-fast check must refresh before reading the status.
+    """
+
+    def __init__(self) -> None:
+        self.status = "running"
+        self.reload_calls = 0
+
+    def get_wrapped_container(self) -> _ExitedWorkerContainer:
+        return self
+
+    def reload(self) -> None:
+        self.reload_calls += 1
+        self.status = "exited"
+
+
+async def test_reclaim_wait_fails_fast_with_logs_when_replacement_exits() -> None:
+    """A dead replacement fails the bounded RECLAIM poll before its timeout
+    and includes the diagnostic payload instead of timing out."""
+    container = _ExitedWorkerContainer()
+    worker = E2EWorker(
+        container=container,  # type: ignore[arg-type]  # Why: Docker boundary double.
+        schema="tpr_reclaim_exit",
+    )
+
+    async def _started_count() -> int:
+        return 1
+
+    async def _failure_context() -> str:
+        return "replacement and isolated worker logs"
+
+    with pytest.raises(RuntimeError, match="replacement worker exited before claiming") as exc:
+        await _poll_replacement_claim(
+            worker,
+            started_count=_started_count,
+            failure_context=_failure_context,
+            timeout=1.0,
+        )
+
+    assert "replacement and isolated worker logs" in str(exc.value)
+    assert container.reload_calls >= 1, (
+        "the fail-fast path must refresh cached Docker container state before reading status"
+    )
+
+
+async def test_reclaim_wait_preserves_worker_exit_when_diagnostics_fail() -> None:
+    """A diagnostics-query failure must not replace the worker-exit fault."""
+    container = _ExitedWorkerContainer()
+    worker = E2EWorker(
+        container=container,  # type: ignore[arg-type]  # Why: Docker boundary double.
+        schema="tpr_reclaim_exit",
+    )
+
+    async def _started_count() -> int:
+        return 1
+
+    async def _failure_context() -> str:
+        raise OSError("PostgreSQL diagnostics unavailable")
+
+    with pytest.raises(RuntimeError, match="replacement worker exited before claiming") as exc:
+        await _poll_replacement_claim(
+            worker,
+            started_count=_started_count,
+            failure_context=_failure_context,
+            timeout=1.0,
+        )
+
+    assert "failure context unavailable" in str(exc.value)
+    assert "PostgreSQL diagnostics unavailable" in str(exc.value)
+    assert container.reload_calls >= 1, (
+        "the fail-fast path must refresh cached Docker container state before reading status"
+    )
+
+
 class _LoadedHeartbeatTx:
     """Minimal transaction double adding bounded per-round-trip latency."""
 
@@ -664,8 +827,8 @@ class _LoadedHeartbeatTx:
 
 
 class _LoadedHeartbeatConn:
-    """Heartbeat connection double modelling loaded-CI / disk-backed PG
-    statement latency (~150 ms across a 6-round-trip tick)."""
+    """Heartbeat connection double adding bounded per-statement latency to
+    model slow heartbeat ticks on a loaded CI runner / disk-backed PG."""
 
     def __init__(self, per_op_s: float) -> None:
         self._per_op_s = per_op_s
@@ -734,9 +897,9 @@ async def test_chaos_worker_env_survives_loaded_runner_heartbeat_latency(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The chaos worker env (validated via dotenvmodel ``WorkerSettings``) must
-    sustain healthy 150 ms heartbeat transactions on a loaded CI runner /
-    disk-backed Postgres without tripping ``heartbeat-tick-budget`` and
-    self-isolating."""
+    sustain a loaded-runner heartbeat tick that exceeds the fleet's 0.5 s
+    blitz budget without tripping ``heartbeat-tick-budget`` and
+    self-isolating; a regression to that blitz budget turns this pin red."""
     import taskq.worker.heartbeat as hb_mod
     from taskq.settings import WorkerSettings
     from taskq.worker.deps import WorkerDeps
@@ -761,10 +924,11 @@ async def test_chaos_worker_env_survives_loaded_runner_heartbeat_latency(
     )
     settings = WorkerSettings.load_from_dict(env)
 
-    # 6 operations per tick (BEGIN + 4 DML/probe statements + COMMIT) at 25 ms
-    # each = 150 ms total tick latency: healthy under the 500 ms heartbeat
-    # interval and well inside the 500 ms e2e fleet command budget.
-    pool = _LoadedHeartbeatPool(per_op_s=0.025)
+    # 6 operations per tick (BEGIN + 4 DML/probe statements + COMMIT) at
+    # 100 ms each = 600 ms total tick latency: above the 500 ms fleet blitz
+    # budget that self-isolated the replacement in CI, inside the 2.0 s
+    # state-asserting command budget this module pins.
+    pool = _LoadedHeartbeatPool(per_op_s=0.1)
     deps = WorkerDeps(
         settings=settings,
         dispatcher_pool=_FakePool(),  # type: ignore[arg-type]  # Why: unused by heartbeat_loop.
@@ -803,7 +967,7 @@ async def test_chaos_worker_env_survives_loaded_runner_heartbeat_latency(
     await asyncio.wait_for(heartbeat_loop(deps, new_uuid(), shutdown), timeout=10.0)
 
     assert not isolate_calls, (
-        f"worker self-isolated on healthy 150 ms heartbeat ticks "
+        f"worker self-isolated on healthy 600 ms heartbeat ticks "
         f"(heartbeat_command_timeout={settings.heartbeat_command_timeout}s, "
         f"failures={deps.heartbeat_failures}, "
         f"terminated_conns={sum(c.terminated for c in pool.conns)})"
@@ -812,5 +976,5 @@ async def test_chaos_worker_env_survives_loaded_runner_heartbeat_latency(
     assert healthy_beats == 4
     assert not any(conn.terminated for conn in pool.conns), (
         "a healthy tick hit the command budget and recovered later; the scenario "
-        "requires every 150 ms transaction to commit without a budget cut"
+        "requires every 600 ms transaction to commit without a budget cut"
     )
