@@ -41,6 +41,7 @@ from taskq.workflows import (
     build,
     map_source,
     run,
+    sink,
     step,
 )
 from tests._wf_fixtures import (
@@ -164,6 +165,32 @@ async def test_join_user_body_cascades_downstream(
     assert await runner.drive(flow_id) == "terminal"
     # The cascade: tail saw the reducer's output (the decoded totals).
     assert await runner.result(flow_id) == {"total": 8}
+
+
+async def test_packaged_run_held_result_does_not_publish_a_partial_answer(
+    wf_conn: asyncpg.Connection, wf_schema: str, wf_pool: asyncpg.Pool
+) -> None:
+    """A held packaged run does not publish its terminal node's partial answer."""
+    app = WorkflowApp()
+
+    @app.workflow("packaged_held_partial_answer")
+    def packaged_held_partial_answer() -> Promise[object]:
+        answer = step(_prepare, Ingest(doc_id="ready"), key="answer")
+        sink(step(_first_timer_pause, key="waiting"))
+        return build(answer)
+
+    outcome = await run(app.get("packaged_held_partial_answer"), wf_pool, wf_schema, until="held")
+
+    answer_row = await wf_conn.fetchrow(
+        f'SELECT status, result FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'answer'",
+        outcome.flow_id,
+    )
+    assert answer_row is not None and answer_row["status"] == "succeeded"
+    raw_result = json.loads(answer_row["result"])
+    assert raw_result["value"] == {"ref": "ready"}
+    assert outcome.outcome == "held"
+    assert outcome.result is None
 
 
 async def test_a_decorated_workflow_symbol_drives_like_the_compiled_graph(

@@ -48,7 +48,7 @@ detail.
 ### Flagship demos
 
 Each flagship demo is a package that runs against real worker processes, not
-mocks. PostgreSQL 18 is the common prerequisite; Redis is called out where a
+mocks. PostgreSQL 18.6 or newer is the common prerequisite; Redis is called out where a
 demo uses it.
 
 #### Actor patterns demo
@@ -60,7 +60,7 @@ retention gaps (`events`), `ctx.for_each` aborts and `@actor(isolate=True)`
 fault isolation (`isolation`), and live `SIGHUP` credential rotation across
 worker pools and background connections (`reload`).
 
-Prerequisites: a reachable PostgreSQL 18 instance, no Redis. The `reload`
+Prerequisites: a reachable PostgreSQL 18.6-or-newer instance, no Redis. The `reload`
 scenario creates and drops two temporary PostgreSQL roles, so its database
 user needs role-creation privileges, and the `isolation` and `reload`
 scenarios need a POSIX platform. Running `--scenario all` covers all five.
@@ -93,7 +93,7 @@ partition inspection (`fairness`), a PostgreSQL-backed keyed `cost_fn` with an
 observable over-capacity refusal (`cost`), and a multi-tenant workflow map
 with a keyed rate limit (`workflow`).
 
-Prerequisites: a reachable PostgreSQL 18 instance, no Redis.
+Prerequisites: a reachable PostgreSQL 18.6-or-newer instance, no Redis.
 
 ```bash
 TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq \
@@ -141,7 +141,7 @@ and diff (`static`), plus a streaming chain with paged emit, caller-owned
 transactions, backpressure, cursor resume, and barrier conservation
 (`streaming`).
 
-Prerequisites: a reachable PostgreSQL 18 instance. A local web sidecar can
+Prerequisites: a reachable PostgreSQL 18.6-or-newer instance. A local web sidecar can
 serve the runs in the admin UI (trusted local development only).
 
 ```bash
@@ -166,7 +166,7 @@ settings-built `TaskQ` client, a dedicated LISTEN pool, the admin UI, the
 progress bridge, versioned enqueue and runs routers, and conditional health
 and metrics routers for a real `WorkerDeps`.
 
-Prerequisites: a reachable PostgreSQL 18 instance, migrated before first use
+Prerequisites: a reachable PostgreSQL 18.6-or-newer instance, migrated before first use
 (`uv run taskq migrate up`). An example worker runs beside the app.
 
 ```bash
@@ -189,7 +189,7 @@ chunk maps, flaky extraction calls, child flows, typed routes, durable
 timers, a cursor, and an admin sidecar. External services are mocked at the
 boundary; the TaskQ machinery is real.
 
-Prerequisites: a reachable PostgreSQL 18 instance and a worker process with
+Prerequisites: a reachable PostgreSQL 18.6-or-newer instance and a worker process with
 the DocShelf queues. The commands below start the container, migrate the
 schema, and start the worker.
 
@@ -218,7 +218,7 @@ A compliance-monitoring pipeline on real Postgres and worker processes:
 batch ingest, flaky enrichment, risk routing, a HITL approval hold with
 escalation, a typed completion report, and a durable reconciliation timer.
 
-Prerequisites: a reachable PostgreSQL 18 instance for the drill suite to
+Prerequisites: a reachable PostgreSQL 18.6-or-newer instance for the drill suite to
 point `LEDGERWATCH_TEST_DSN` at (the example DSN uses localhost:5802).
 
 ```bash
@@ -237,7 +237,7 @@ suite that checks each script's printed evidence against the rows: fan-out
 with a hold, priority split, `max_concurrent`, reservation guard, live
 retention, a retry ladder, and degraded behavior.
 
-Prerequisites: a reachable PostgreSQL 18 instance and Redis.
+Prerequisites: a reachable PostgreSQL 18.6-or-newer instance and Redis.
 
 ```bash
 export TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq

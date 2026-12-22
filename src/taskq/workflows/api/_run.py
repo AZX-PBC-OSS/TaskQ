@@ -53,10 +53,10 @@ __all__ = ["WorkflowRunResult", "run"]
 
 @dataclass(frozen=True, slots=True)
 class WorkflowRunResult:
-    """The packaged run's outcome: the typed claim (the honest verdict),
-    the drive's label, and, when the run reached a terminal verdict, the
-    decoded result (``None`` before it; ``held`` returns what the terminal
-    node has, likely ``None``)."""
+    """The packaged run's outcome: the typed claim, the drive's label, and
+    the decoded result. The result is populated only for a ``terminal``
+    outcome on a workflow with a terminal node; it is always ``None`` for
+    ``held`` and ``max_ticks``."""
 
     claim: RunClaim
     outcome: Literal["terminal", "held", "max_ticks"]
