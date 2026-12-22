@@ -1,7 +1,7 @@
 """Normalize Sphinx inline roles in docstrings to Markdown inline code.
 
 TaskQ's Google-style docstrings quote reST inline roles in their prose
-(``:class:`taskq.Thing````, ``:meth:`~Thing.method````, ...). Griffe's Google
+(`` :class:`taskq.Thing` ``, `` :meth:`~Thing.method` ``, ...). Griffe's Google
 parser passes the ``:role:`` prefix through verbatim, so the rendered API
 reference showed the marker as literal ``:class:`` text instead of a
 readable name. This Griffe extension rewrites every role to plain Markdown
@@ -33,6 +33,8 @@ _ROLE_RE = re.compile(rf":(?:py:)?(?:{_ROLE_NAMES}):`({_ROLE_BODY})`")
 # ``Display <target>``: the target is inside the final angle brackets, and the
 # label may reach the ``<`` with zero spaces (``RetryAfter<...>``).
 _LABEL_RE = re.compile(r"^(?P<label>.*?)\s*<(?P<target>[^<>]*)>\s*$", re.DOTALL)
+# A blank line ends a paragraph, so inline code spans cannot cross it.
+_PARAGRAPH_BREAK_RE = re.compile(r"\n[ \t]*\n")
 
 
 def _render_role(match: re.Match[str]) -> str:
@@ -51,15 +53,75 @@ def _render_role(match: re.Match[str]) -> str:
     return f"`{display}`" if display else match.group(0)
 
 
+def _closing_backticks(
+    text: str,
+    start: int,
+    limit: int,
+    run_length: int,
+) -> int | None:
+    """Return the index just past a matching inline-code closer, if any."""
+    i = start
+    while i < limit:
+        if text[i] != "`":
+            i += 1
+            continue
+        run_end = i
+        while run_end < limit and text[run_end] == "`":
+            run_end += 1
+        if run_end - i == run_length:
+            return run_end
+        i = run_end
+    return None
+
+
+def _normalize_paragraph(text: str) -> str:
+    """Normalize roles in one paragraph while preserving inline code spans."""
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        if text[i] == "`":
+            run_end = i
+            while run_end < len(text) and text[run_end] == "`":
+                run_end += 1
+            close_end = _closing_backticks(text, run_end, len(text), run_end - i)
+            if close_end is not None:
+                out.append(text[i:close_end])
+                i = close_end
+            else:
+                out.append(text[i:run_end])
+                i = run_end
+            continue
+        match = _ROLE_RE.match(text, i) if text[i] == ":" else None
+        if match is not None:
+            out.append(_render_role(match))
+            i = match.end()
+            continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _normalize_prose(text: str) -> str:
+    """Normalize prose paragraphs without letting spans cross a blank line."""
+    out: list[str] = []
+    last = 0
+    for paragraph_break in _PARAGRAPH_BREAK_RE.finditer(text):
+        out.append(_normalize_paragraph(text[last : paragraph_break.start()]))
+        out.append(paragraph_break.group(0))
+        last = paragraph_break.end()
+    out.append(_normalize_paragraph(text[last:]))
+    return "".join(out)
+
+
 def normalize_docstring(text: str) -> str:
-    """Rewrite every Sphinx inline role outside fenced code blocks."""
+    """Rewrite Sphinx roles outside inline code spans and fenced code blocks."""
     out: list[str] = []
     prose: list[str] = []
     fence: str | None = None  # the opening fence marker while inside a block
 
     def flush_prose() -> None:
         if prose:
-            out.append(_ROLE_RE.sub(_render_role, "\n".join(prose)))
+            out.append(_normalize_prose("\n".join(prose)))
             prose.clear()
 
     for line in text.split("\n"):

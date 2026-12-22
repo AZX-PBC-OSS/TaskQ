@@ -136,9 +136,9 @@ diagnostics as a tuple of validation errors, empty when clean, so a doc example
 that claims a zero-warning compile can assert against the return. Error-class
 diagnostics also raise.
 
-The validator ships 31 rules, each registered in its own rule table. Every rule
-is classified, and the governing rule is zero false positives: refusing a valid
-graph is the compile's version of over-rejection.
+The validator ships 31 rules, listed below. Every rule is classified, and the
+governing rule is zero false positives: refusing a valid graph is the compile's
+version of over-rejection.
 
 | Rule | Class | Rejects |
 |---|---|---|

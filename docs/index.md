@@ -171,7 +171,7 @@ Optional extras:
 | `taskq-py[flows]` | nothing (a core-deps-only marker) | The workflows engine, `import taskq.workflows`. The extra is the operator-facing opt-in marker; see [Workflows](guides/workflows.md) |
 | `taskq-py[redis]` | `redis>=8.0.1` | Real-time progress fanout and Redis-backed rate limiters |
 | `taskq-py[otel]` | `opentelemetry-sdk`, `opentelemetry-exporter-otlp`, `opentelemetry-instrumentation` | Configuring OTel providers in code, in-process test utilities |
-| `taskq-py[fastapi]` | `fastapi`, `humanize`, `jinja2`, `sse-starlette`, `starlette`, `uvicorn` | Admin UI, SSE progress bridge, Prometheus metrics router |
+| `taskq-py[fastapi]` | `fastapi`, `humanize`, `jinja2`, `python-multipart`, `sse-starlette`, `starlette`, `uvicorn` | Admin UI, SSE progress bridge, Prometheus metrics router (requires `taskq-py[prometheus]` too) |
 | `taskq-py[prometheus]` | `opentelemetry-exporter-prometheus`, `prometheus-client` | Prometheus metric scrapes |
 | `taskq-py[reload]` | `watchfiles` | Autoreload of workers and the admin UI during development |
 | `taskq-py[oidc]` | `authlib>=1.9.5,<2`, `httpx2`, `itsdangerous` | OIDC single sign-on for the admin UI; see [SSO](guides/sso.md) |

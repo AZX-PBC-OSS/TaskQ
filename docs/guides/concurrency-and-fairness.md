@@ -8,7 +8,7 @@ from the per-process bound to workflow run materialization.
 | Control | What it bounds | Scope | Strict? | Where you set it |
 | --- | --- | --- | --- | --- |
 | `TASKQ_MAX_CONCURRENCY` | Jobs executing inside one worker process | One process | Hard local bound | `TASKQ_MAX_CONCURRENCY` or `taskq worker --max-concurrency`; restart required |
-| `TASKQ_QUEUE_CONCURRENCY_RESERVED` and `TASKQ_QUEUE_CONCURRENCY_WEIGHTS` | How one worker divides its local slots across its subscribed queues | One process | Deterministic local budget | Settings JSON objects, applied at worker startup |
+| `TASKQ_QUEUE_CONCURRENCY_RESERVED` and `TASKQ_QUEUE_CONCURRENCY_WEIGHTS` | How one worker divides its local slots across its subscribed queues | One process | Deterministic local budget | Settings JSON objects or `taskq worker --queue-concurrency-reserved` and `--queue-concurrency-weights`, applied at worker startup |
 | Actor `max_concurrent` | Jobs of one actor running across the fleet | Fleet-wide, per actor | No, best-effort damper | `@actor(max_concurrent=N)` seeds `actor_config`, `taskq actor-config set`, or `capacity_owner="code"` |
 | Queue `max_concurrent` | Jobs from one queue running across the fleet | Fleet-wide, per queue | Yes, leased slots | `taskq queues set-max-concurrent` |
 | Queue `max_concurrent_per_key` | Jobs from one fairness-key partition of a `round_robin` queue running across the fleet | Fleet-wide, per `(queue, key)` partition | Yes, leased slots | `taskq queues set-max-concurrent-per-key` |
@@ -279,7 +279,9 @@ Declaring a reservation inline on an actor needs no separate registration: the
 worker registers it and pre-allocates its slot rows at bootstrap. A registry you
 build yourself must register the reservation and materialize its slots with
 `sync_slots` or `ensure_slots`. Declaring a reservation on the actor also means
-the worker boot reconciles it under `TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY=error`.
+the worker boot reconciles it. `TASKQ_RATE_LIMIT_SYNC_FAILURE_POLICY=error`
+refuses startup if that reconciliation fails; the default `warn` logs the
+failure and proceeds.
 
 For example, declare a `ConcurrencyReservation(name="pdf_render", slots=1, lease=timedelta(minutes=5))` inline in `@actor(reservations=[...])`; the lease must exceed the job's worst-case runtime.
 
