@@ -33,6 +33,7 @@ from taskq.web.admin import (
     AdminBundle,
     create_router,
     get_csrf_token,
+    get_redis_client,
     project_actor_fire_policy,
     setup_admin_state,
     validate_csrf,
@@ -48,7 +49,7 @@ from . import (
     StubRecord,
     _StubPool,
 )
-from ._fixtures import postgres_backend_for_pool
+from ._fixtures import legacy_wired_admin_app, postgres_backend_for_pool
 
 pytestmark = [pytest.mark.fastapi]
 
@@ -1423,6 +1424,29 @@ class _ProgressRedis:
         return self.pubsub_instance
 
 
+class _TimeoutRecordingPool(StubPool):
+    """A render-capable pool that records every bounded checkout timeout."""
+
+    def __init__(self, *, progress_seq: int = 1) -> None:
+        super().__init__(
+            scripts={
+                **RENDER_ONLY_SCRIPTS,
+                "SELECT progress_state, progress_seq, status": [
+                    {
+                        "status": "running",
+                        "progress_seq": progress_seq,
+                        "progress_state": {"step": progress_seq},
+                    }
+                ],
+            }
+        )
+        self.acquire_timeouts: list[float | None] = []
+
+    def acquire(self, *, timeout: float | None = None) -> Any:
+        self.acquire_timeouts.append(timeout)
+        return super().acquire(timeout=timeout)
+
+
 _PROGRESS_JOB_ID = UUID("00000000-0000-0000-0000-000000000001")
 
 
@@ -1479,6 +1503,269 @@ async def test_the_nested_progress_routes_enforce_the_injected_sse_cap(
 
     assert held_status == 200
     assert rejected == 429
+
+
+def test_shared_admin_router_keeps_nested_progress_degraded_latch_per_app(
+    structlog_capture: list[dict[str, Any]],
+) -> None:
+    """One shared router keeps each app's degraded-mode log latch independent."""
+    bundle = create_router(StubPool(), base_path="/admin")  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    apps = []
+    for _ in range(2):
+        app = FastAPI()
+        setup_admin_state(app, bundle)
+        app.include_router(bundle.router, prefix="/admin")
+        apps.append(app)
+    url = f"/admin/jobs/api/job/{_PROGRESS_JOB_ID}/progress/stream"
+
+    for app in apps:
+        client = TestClient(app)
+        for _ in range(2):
+            assert client.get(url).status_code == 503
+
+    events = [
+        event
+        for event in structlog_capture
+        if event.get("event") == "progress-stream-polling-degraded"
+    ]
+    assert len(events) == 2
+    runtimes = [app.state.taskq_runtime_state for app in apps]
+    assert runtimes[0] is not runtimes[1]
+    assert all(runtime.progress_degraded_mode_logged for runtime in runtimes)
+
+
+async def test_shared_admin_router_keeps_resolver_warning_latches_per_app(
+    structlog_capture: list[dict[str, Any]],
+) -> None:
+    """One shared router warns once per app for an ambiguous live resolver."""
+    bundle = create_router(base_path="/admin", settings=_loaded_settings())
+    apps: list[FastAPI] = []
+    for _ in range(2):
+        redis = _ProgressRedis()
+        app = FastAPI()
+        setup_admin_state(
+            app,
+            bundle,
+            pg_pool=_scripted_progress_pool("taskq", progress_seq=5),  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
+            redis_client=redis,  # pyright: ignore[reportArgumentType]  # Why: duck-typed Redis double.
+        )
+        app.include_router(bundle.router, prefix="/admin")
+
+        def make_resolver(redis_client: Any) -> Callable[..., Any]:
+            def resolve_with_default(_unused: str = "") -> Any:
+                return redis_client
+
+            return resolve_with_default
+
+        app.dependency_overrides[get_redis_client] = make_resolver(redis)
+        apps.append(app)
+
+    url = f"/admin/jobs/api/job/{_PROGRESS_JOB_ID}/progress/stream"
+    for app in apps:
+        for _ in range(2):
+            assert await open_sse_stream(app, url) == 200
+
+    events = [
+        event
+        for event in structlog_capture
+        if event.get("event") == "progress-stream-resolver-not-reinvocable"
+    ]
+    assert [event["resolver_kind"] for event in events] == ["redis_client", "redis_client"]
+    assert all(
+        app.state.taskq_runtime_state.progress_not_reinvocable_logged == {"redis_client"}
+        for app in apps
+    )
+
+
+async def test_shared_admin_router_resolves_nested_progress_timeout_and_cap_per_app() -> None:
+    """Timeout and stream cap come from each app's live state, not the bundle."""
+    bundle = create_router(base_path="/admin", settings=_loaded_settings())
+    pool_a = _TimeoutRecordingPool(progress_seq=1)
+    pool_b = _TimeoutRecordingPool(progress_seq=2)
+    redis_a = _ProgressRedis()
+    redis_b = _ProgressRedis()
+    app_a = FastAPI()
+    app_b = FastAPI()
+    setup_admin_state(
+        app_a,
+        bundle,
+        pg_pool=pool_a,  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
+        redis_client=redis_a,  # pyright: ignore[reportArgumentType]  # Why: duck-typed Redis double.
+    )
+    setup_admin_state(
+        app_b,
+        bundle,
+        pg_pool=pool_b,  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
+        redis_client=redis_b,  # pyright: ignore[reportArgumentType]  # Why: duck-typed Redis double.
+    )
+    app_a.include_router(bundle.router, prefix="/admin")
+    app_b.include_router(bundle.router, prefix="/admin")
+    app_a.state.taskq_settings = _loaded_settings(
+        TASKQ_SCHEMA_NAME="taskq",
+        TASKQ_ADMIN_ACQUIRE_TIMEOUT="0.5",
+        TASKQ_PROGRESS_MAX_SSE_CONNECTIONS="1",
+    )
+    app_b.state.taskq_settings = _loaded_settings(
+        TASKQ_SCHEMA_NAME="taskq",
+        TASKQ_ADMIN_ACQUIRE_TIMEOUT="2.5",
+        TASKQ_PROGRESS_MAX_SSE_CONNECTIONS="2",
+    )
+    state_url = f"/admin/jobs/api/job/{_PROGRESS_JOB_ID}/state"
+    stream_url = f"/admin/jobs/api/job/{_PROGRESS_JOB_ID}/progress/stream"
+
+    async with (
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_a), base_url="http://alpha"
+        ) as client_a,
+        httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app_b), base_url="http://beta"
+        ) as client_b,
+    ):
+        state_a = await client_a.get(state_url)
+        state_b = await client_b.get(state_url)
+        assert state_a.status_code == 200, state_a.text
+        assert state_b.status_code == 200, state_b.text
+        assert pool_a.acquire_timeouts
+        assert set(pool_a.acquire_timeouts) == {0.5}
+        assert pool_b.acquire_timeouts
+        assert set(pool_b.acquire_timeouts) == {2.5}
+
+        release_a = asyncio.Event()
+        release_b = asyncio.Event()
+        opened_a = asyncio.Event()
+        opened_b = [asyncio.Event(), asyncio.Event()]
+        held_a = asyncio.create_task(
+            open_sse_stream(app_a, stream_url, hold_until=release_a, opened=opened_a)
+        )
+        held_b = [
+            asyncio.create_task(
+                open_sse_stream(app_b, stream_url, hold_until=release_b, opened=opened)
+            )
+            for opened in opened_b
+        ]
+        try:
+            await asyncio.wait_for(opened_a.wait(), timeout=5.0)
+            for opened in opened_b:
+                await asyncio.wait_for(opened.wait(), timeout=5.0)
+            rejected_a = await open_sse_stream(app_a, stream_url)
+            rejected_b = await open_sse_stream(app_b, stream_url)
+        finally:
+            release_a.set()
+            release_b.set()
+            held_statuses = await asyncio.gather(held_a, *held_b)
+
+    assert held_statuses == [200, 200, 200]
+    assert rejected_a == 429
+    assert rejected_b == 429
+
+
+async def test_replacing_bundle_changes_progress_cap_without_disrupting_active_stream() -> None:
+    """A new cap installs a fresh semaphore while in-flight leases keep the old."""
+    redis_one = _ProgressRedis()
+    bundle_one = create_router(
+        _scripted_progress_pool("taskq", progress_seq=1),  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
+        redis_client=redis_one,  # pyright: ignore[reportArgumentType]  # Why: duck-typed Redis double.
+        base_path="/admin",
+        settings=_loaded_settings(
+            TASKQ_SCHEMA_NAME="taskq", TASKQ_PROGRESS_MAX_SSE_CONNECTIONS="1"
+        ),
+    )
+    app = FastAPI()
+    setup_admin_state(app, bundle_one)
+    app.include_router(bundle_one.router, prefix="/admin")
+    runtime = app.state.taskq_runtime_state
+    stream_url = f"/admin/jobs/api/job/{_PROGRESS_JOB_ID}/progress/stream"
+    release = asyncio.Event()
+    held = asyncio.create_task(open_sse_stream(app, stream_url, hold_until=release))
+    try:
+        await asyncio.wait_for(redis_one.pubsub_instance.subscribed.wait(), timeout=5.0)
+        budget = runtime.progress_sse_budget
+        assert budget is not None and budget[0] == 1
+        old_semaphore = budget[1]
+        assert old_semaphore.locked()
+
+        redis_two = _ProgressRedis()
+        replacement = create_router(
+            _scripted_progress_pool("taskq", progress_seq=2),  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
+            redis_client=redis_two,  # pyright: ignore[reportArgumentType]  # Why: duck-typed Redis double.
+            base_path="/admin",
+            settings=_loaded_settings(
+                TASKQ_SCHEMA_NAME="taskq", TASKQ_PROGRESS_MAX_SSE_CONNECTIONS="2"
+            ),
+        )
+        setup_admin_state(app, replacement)
+
+        new_status = await open_sse_stream(app, stream_url)
+        new_budget = runtime.progress_sse_budget
+        assert new_status == 200
+        assert new_budget is not None and new_budget[0] == 2
+        assert new_budget[1] is not old_semaphore
+        assert old_semaphore.locked()
+    finally:
+        release.set()
+        held_status = await held
+
+    assert held_status == 200
+    assert not old_semaphore.locked()
+
+
+async def test_shared_admin_router_resolves_nested_session_verifier_per_app() -> None:
+    """Each app's published session verifier gates its own nested stream."""
+    bundle = create_router(base_path="/admin", settings=_loaded_settings())
+    app_a = FastAPI()
+    app_b = FastAPI()
+    for app in (app_a, app_b):
+        setup_admin_state(
+            app,
+            bundle,
+            pg_pool=_scripted_progress_pool("taskq", progress_seq=5),  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
+            redis_client=_ProgressRedis(),  # pyright: ignore[reportArgumentType]  # Why: duck-typed Redis double.
+        )
+        app.include_router(bundle.router, prefix="/admin")
+
+    async def _deny(_request: Request) -> bool:
+        return False
+
+    async def _allow(_request: Request) -> bool:
+        return True
+
+    app_a.state.taskq_session_verifier = _deny
+    app_b.state.taskq_session_verifier = _allow
+    url = f"/admin/jobs/api/job/{_PROGRESS_JOB_ID}/progress/stream"
+    frames_a: list[str] = []
+    frames_b: list[str] = []
+
+    status_a = await open_sse_stream(app_a, url, frames=frames_a)
+    status_b = await open_sse_stream(app_b, url, frames=frames_b)
+
+    assert (status_a, status_b) == (200, 200)
+    assert "data:" not in "".join(frames_a)
+    assert "data:" in "".join(frames_b)
+
+
+async def test_legacy_manual_wiring_keeps_captured_verifier_for_nested_progress() -> None:
+    """Non-namespaced manual wiring still falls back to the captured verifier."""
+
+    async def _deny(_request: Request) -> bool:
+        return False
+
+    app, _bundle = legacy_wired_admin_app(
+        _scripted_progress_pool("taskq", progress_seq=5),  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
+        schema="taskq",
+        base_path="/legacy",
+        redis_client=_ProgressRedis(),  # pyright: ignore[reportArgumentType]  # Why: duck-typed Redis double.
+        session_verifier=_deny,
+    )
+    frames: list[str] = []
+
+    status = await open_sse_stream(
+        app,
+        f"/legacy/jobs/api/job/{_PROGRESS_JOB_ID}/progress/stream",
+        frames=frames,
+    )
+
+    assert status == 200
+    assert "data:" not in "".join(frames)
 
 
 def test_an_unloaded_settings_instance_is_refused(stub_pool: _StubPool) -> None:

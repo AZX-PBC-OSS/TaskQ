@@ -80,6 +80,7 @@ from taskq.web.admin._factory import (  # pyright: ignore[reportPrivateUsage]  #
 )
 from taskq.web.admin._state import (  # pyright: ignore[reportPrivateUsage]  # Why: the live-resolution leaf is the contract these tests pin; it is not a public surface.
     _ADMIN_STATE_ATTRS,
+    is_namespaced_admin_state,
     resolve_live_backend,
 )
 from taskq.web.progress import create_router as create_progress_router
@@ -721,6 +722,92 @@ def test_setup_publishes_exactly_the_canonical_state_inventory(
     assert app.state.admin_writes == set(_ADMIN_STATE_ATTRS) - {"taskq_listen_budget"}
 
 
+def test_setup_adopts_existing_runtime_state_across_repeated_setup_and_bundle_replacement(
+    stub_pool: _StubPool,
+) -> None:
+    """The app's runtime state survives repeated setup and bundle replacement.
+
+    Cookie and progress warning latches belong to the app, not the bundle: a
+    replaced bundle keeps them so a warning is not repeated, and the progress
+    SSE semaphore stays the same while the limit is unchanged.
+    """
+    app = FastAPI()
+    bundle = deferred_bundle()
+    setup_admin_state(app, bundle, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    runtime = app.state.taskq_runtime_state
+    runtime.cookie_scheme_mismatch_warned = True
+    runtime.progress_degraded_mode_logged = True
+    runtime.progress_not_reinvocable_logged.add("pg_pool")
+    semaphore = runtime.progress_sse_semaphore(2)
+
+    setup_admin_state(app, bundle)
+    assert app.state.taskq_runtime_state is runtime
+    assert runtime.cookie_scheme_mismatch_warned is True
+    assert runtime.progress_degraded_mode_logged is True
+    assert runtime.progress_not_reinvocable_logged == {"pg_pool"}
+    assert runtime.progress_sse_semaphore(2) is semaphore
+
+    replacement = deferred_bundle()
+    setup_admin_state(app, replacement, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    assert app.state.taskq_runtime_state is runtime
+    assert runtime.cookie_scheme_mismatch_warned is True
+    assert runtime.progress_degraded_mode_logged is True
+    assert runtime.progress_not_reinvocable_logged == {"pg_pool"}
+    assert runtime.progress_sse_semaphore(2) is semaphore
+
+
+def test_teardown_removes_runtime_state_and_next_setup_starts_fresh(
+    stub_pool: _StubPool,
+) -> None:
+    """Teardown drops the runtime state so the next lifespan starts clean."""
+    app = FastAPI()
+    bundle = deferred_bundle()
+    setup_admin_state(app, bundle, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    first = app.state.taskq_runtime_state
+    first.cookie_scheme_mismatch_warned = True
+    first.progress_degraded_mode_logged = True
+    first.progress_not_reinvocable_logged.add("redis_client")
+    old_semaphore = first.progress_sse_semaphore(2)
+
+    teardown_admin_state(app)
+
+    assert not hasattr(app.state, "taskq_runtime_state")
+    setup_admin_state(app, bundle, pg_pool=stub_pool)  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+    fresh = app.state.taskq_runtime_state
+    assert fresh is not first
+    assert fresh.cookie_scheme_mismatch_warned is False
+    assert fresh.progress_degraded_mode_logged is False
+    assert fresh.progress_not_reinvocable_logged == set()
+    assert fresh.progress_sse_semaphore(2) is not old_semaphore
+
+
+def test_legacy_manual_wiring_lazily_attaches_runtime_state_without_namespacing(
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """A lazy runtime attach must not look like namespaced TaskQ wiring."""
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
+    app, _bundle = legacy_wired_admin_app(
+        _StubPool(),  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
+        schema="taskq",
+        base_path="/legacy",
+    )
+
+    response = TestClient(app).get("https://testserver/legacy/queues")
+
+    assert response.status_code == 200
+    runtime = app.state.taskq_runtime_state
+    assert runtime.cookie_scheme_mismatch_warned is True
+    assert is_namespaced_admin_state(app.state) is False
+    events = [
+        event
+        for event in structlog_capture
+        if event.get("event") == "admin-ui-cookie-scheme-mismatch"
+    ]
+    assert len(events) == 1
+
+
 async def test_teardown_removes_every_state_binding_and_invalidates_the_caches(
     stub_pool: _StubPool,
 ) -> None:
@@ -1330,8 +1417,8 @@ async def test_closed_client_fails_closed_across_the_admin_surfaces(
             assert progress.json() == {"detail": "postgres_unavailable"}
             assert progress.headers["retry-after"] == "2"
 
-    assert _admin_outage_logs(structlog_capture), (
-        "a closed client must leave the operator the same outage trace a dead database does"
+    assert len(_admin_outage_logs(structlog_capture)) == 4, (
+        "each closed-client request must leave the same outage trace a dead database does"
     )
 
 

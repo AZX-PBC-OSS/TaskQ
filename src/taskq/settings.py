@@ -73,6 +73,7 @@ from taskq.constants import (
     DEFAULT_MAX_KEYED_RESERVATIONS,
     DEFAULT_MAX_PARTITION_RESERVATIONS,
     DEFAULT_MAX_RETRY_BACKOFF,
+    DEFAULT_PROGRESS_MAX_SSE_CONNECTIONS,
     DEFAULT_PRUNE_BATCH_SIZE,
     DEFAULT_PRUNE_RETENTION,
     DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
@@ -679,11 +680,11 @@ class TaskQSettings(DotEnvConfig):
         "semaphore.",
     )
     progress_max_sse_connections: int = Field(
-        default=50,
+        default=DEFAULT_PROGRESS_MAX_SSE_CONNECTIONS,
         ge=1,
         description="TASKQ_PROGRESS_MAX_SSE_CONNECTIONS. Maximum concurrent "
-        "per-job progress SSE streams each progress router will serve; every "
-        "mounted router enforces its own budget. Each holds a "
+        "per-job progress SSE streams each standalone progress router or admin "
+        "app will serve; each owns its own budget. Each stream holds a "
         "Redis pubsub subscription and an asyncio task for as long as the "
         "client stays connected, so an uncapped endpoint is a resource-"
         "exhaustion surface on the app hosting the pipeline.",

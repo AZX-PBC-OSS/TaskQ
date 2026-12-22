@@ -688,9 +688,10 @@ flow progress falls back to bounded polling.
 With a `session_verifier`, every admin SSE stream re-checks the session before
 its first frame and once per keepalive tick. A revoked session ends the stream.
 
-The nested per-job progress router has its own budget,
-`TASKQ_PROGRESS_MAX_SSE_CONNECTIONS` (50 default), and rejects excess
-connections with `429`. Separate mounts do not consume one another's permits.
+Each admin app's nested per-job progress routes have their own budget,
+`TASKQ_PROGRESS_MAX_SSE_CONNECTIONS` (50 default), and reject excess
+connections with `429`. Separate apps do not consume one another's permits,
+even when they share a router.
 
 ## Error behavior
 

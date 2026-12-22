@@ -504,8 +504,13 @@ route and can replace the header; append rather than assign if you own one.
   `taskq_rate_limit_registry`, `taskq_actor_fire_policies`,
   `taskq_session_verifier`, `taskq_workflow_app`, `taskq_workflows_enabled`,
   `taskq_pool_backend`, `taskq_db_clock_offset`,
-  `taskq_redis_health_cache`, `taskq_fleet_snapshot_memo`, and
-  `taskq_listen_budget`.
+  `taskq_redis_health_cache`, `taskq_fleet_snapshot_memo`,
+  `taskq_runtime_state`, and `taskq_listen_budget`.
+- **Runtime isolation.** `taskq_runtime_state` owns the app's cookie and
+  progress warning latches and its nested progress SSE budget. Repeated setup
+  and bundle replacement adopt the same runtime within one app lifespan;
+  teardown removes it so the next lifespan starts fresh. Two admin apps do not
+  share these latches or stream permits, even when they share a router.
 - **Cache isolation.** `taskq_db_clock_offset`, `taskq_redis_health_cache`, and
   `taskq_fleet_snapshot_memo` are per-app caches. `taskq_fleet_snapshot_memo`
   holds the 5 s single-flight snapshots shared by the fleet console,

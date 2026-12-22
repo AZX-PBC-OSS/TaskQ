@@ -371,7 +371,7 @@ is refused rather than truncated.
 
 | Environment Variable | Field | Type | Default | Bounds / Notes | Description |
 |---|---|---|---|---|---|
-| `TASKQ_PROGRESS_MAX_SSE_CONNECTIONS` | `progress_max_sse_connections` | int | `50` | `>= 1` | Concurrent per-job progress streams each mounted progress router will serve. |
+| `TASKQ_PROGRESS_MAX_SSE_CONNECTIONS` | `progress_max_sse_connections` | int | `50` | `>= 1` | Concurrent per-job progress streams each standalone progress router or admin app will serve. Each owns its own budget. |
 | `TASKQ_PROGRESS_REQUIRE_AUTH` | `progress_require_auth` | bool | `true` | | Fails closed when the progress router is mounted without an auth dependency outside a development environment. |
 | `TASKQ_PROGRESS_COALESCE_INTERVAL` | `progress_coalesce_interval` | float | `0.5` | `>= 0.1`, seconds | Coalesce window before a wake-triggered flush, and between ticks while progress remains unwritten. |
 | `TASKQ_PROGRESS_DATA_MAX_BYTES` | `progress_data_max_bytes` | int | `16384` | `1024` to `1048576`, bytes | Largest serialized progress payload. A larger one raises `ProgressTooLarge`. |

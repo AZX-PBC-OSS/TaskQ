@@ -34,6 +34,7 @@ from taskq.backend._protocol import Backend
 from taskq.backend.postgres import PostgresBackend
 from taskq.constants import (
     _IDENT_RE,  # pyright: ignore[reportPrivateUsage]  # Why: canonical identifier regex; reusing the shared validation pattern rather than redefining it.
+    DEFAULT_PROGRESS_MAX_SSE_CONNECTIONS,
 )
 from taskq.ratelimit.registry import RateLimitRegistry
 from taskq.ratelimit.registry import registry as _rl_singleton
@@ -41,6 +42,7 @@ from taskq.settings import TaskQSettings
 from taskq.web._client_wiring import resolve_client_schema
 from taskq.web._pool import BoundedPool
 from taskq.web._settings import resolve_router_settings
+from taskq.web._stream_broker import ResolverKind
 from taskq.web.admin import _static
 from taskq.web.admin._auth_redirect import AuthRedirects, request_route_path
 from taskq.web.admin._bounded_read import (
@@ -71,6 +73,7 @@ from taskq.web.admin._state import (
     _ADMIN_STATE_ATTRS,  # pyright: ignore[reportPrivateUsage]  # Why: the canonical key inventory this module's setup/teardown pair writes and deletes.
     admin_pool_ready,
     dedicated_stream_pool,
+    get_or_create_admin_runtime_state,
     is_namespaced_admin_state,
     resolve_live_admin_acquire_timeout,
     resolve_live_backend,
@@ -813,6 +816,26 @@ async def require_bulk_cancel_enabled(
         raise HTTPException(status_code=403, detail=_BULK_CANCEL_DISABLED_DETAIL)
 
 
+def _frame_http_exception(exc: StarletteHTTPException, *, frame_ancestors: str) -> None:
+    """Carry framing into the host handler when no admin renderer answers."""
+    headers = {
+        name: value
+        for name, value in (exc.headers or {}).items()
+        if name.lower() != "x-frame-options"
+    }
+    csp, x_frame_options = framing_policy(frame_ancestors)
+    for name in headers:
+        if name.lower() == "content-security-policy":
+            # A dict cannot hold a second CSP field; comma-joining preserves
+            # both policies just as repeated CSP header fields do.
+            headers[name] = f"{headers[name]}, {csp}"
+            break
+    else:
+        headers["Content-Security-Policy"] = csp
+    headers["X-Frame-Options"] = x_frame_options
+    exc.headers = headers
+
+
 class _FramingHeadersRoute(AdminErrorBoundaryRoute):
     """An admin route that refuses to be framed, on every response.
 
@@ -823,14 +846,12 @@ class _FramingHeadersRoute(AdminErrorBoundaryRoute):
     Framing is the policy every response through this route class carries -
     pages, fragments, JSON envelopes, and the static assets an unauthenticated
     error page still has to load - so it lives in the base class rather than in
-    the CSRF-aware class the dynamic routes use. Subclass via
-    :func:`_framing_route_class` to bind the configured value; the class
-    attribute here is the safe default.
+    the CSRF-aware class the dynamic routes use. The policy resolves per
+    request from the app's live TaskQ settings, with the fail-closed ``"none"``
+    default when no TaskQ settings are present.
     """
 
-    frame_ancestors: str = "none"
-
-    def _apply_framing_headers(self, response: Response) -> None:
+    def _apply_framing_headers(self, response: Response, *, frame_ancestors: str) -> None:
         """Refuse framing on every response through this route class.
 
         Both headers, deliberately. ``frame-ancestors`` is the current
@@ -872,37 +893,20 @@ class _FramingHeadersRoute(AdminErrorBoundaryRoute):
         that quietly loses the header, and the directive is inert on a JSON or
         static response.
         """
-        apply_framing_headers(response, frame_ancestors=self.frame_ancestors)
-
-    def _frame_http_exception(self, exc: StarletteHTTPException) -> None:
-        """Carry framing into the host handler when no admin renderer answers."""
-        headers = {
-            name: value
-            for name, value in (exc.headers or {}).items()
-            if name.lower() != "x-frame-options"
-        }
-        csp, x_frame_options = framing_policy(self.frame_ancestors)
-        for name in headers:
-            if name.lower() == "content-security-policy":
-                # A dict cannot hold a second CSP field; comma-joining preserves
-                # both policies just as repeated CSP header fields do.
-                headers[name] = f"{headers[name]}, {csp}"
-                break
-        else:
-            headers["Content-Security-Policy"] = csp
-        headers["X-Frame-Options"] = x_frame_options
-        exc.headers = headers
+        apply_framing_headers(response, frame_ancestors=frame_ancestors)
 
     def get_route_handler(self) -> Callable[..., Any]:
         original_handler = super().get_route_handler()
 
         async def framing_handler(request: Request) -> Response:
+            settings = resolve_live_settings(request.app.state)
+            frame_ancestors = settings.admin_ui_frame_ancestors if settings is not None else "none"
             try:
                 response = await original_handler(request)
             except StarletteHTTPException as exc:
-                self._frame_http_exception(exc)
+                _frame_http_exception(exc, frame_ancestors=frame_ancestors)
                 raise
-            self._apply_framing_headers(response)
+            self._apply_framing_headers(response, frame_ancestors=frame_ancestors)
             return response
 
         return framing_handler
@@ -917,7 +921,7 @@ class _CsrfRoute(_FramingHeadersRoute):
     compares the two values using ``validate_csrf``.
 
     * ``httponly=True`` , prevents XSS-driven token theft
-    * ``secure``        , ``secure_cookies``, a *configured* value; see below
+    * ``secure``        , the app's configured ``secure_cookies``; see below
     * ``samesite=strict``, cookie never sent on cross-site requests
 
     Why ``secure`` is configured rather than derived from
@@ -929,24 +933,22 @@ class _CsrfRoute(_FramingHeadersRoute):
     same connection is the bug. Deployments that want the scheme to be
     observed accurately should run uvicorn with ``--proxy-headers`` so
     ``X-Forwarded-Proto`` is honoured; the warning below fires when the
-    configured value and the observed scheme disagree.
-
-    Subclass via :func:`_csrf_route_class` to bind the configured values;
-    the class attributes here are the safe defaults.
+    configured value and the observed scheme disagree. The policy resolves per
+    request from the app's live TaskQ settings, defaulting to ``True`` when no
+    TaskQ settings are present.
     """
 
-    secure_cookies: bool = True
-    scheme_mismatch_warned: bool = False
-
-    def _warn_on_scheme_mismatch(self, request: Request) -> None:
-        """Warn once when the configured cookie policy contradicts the wire.
+    def _warn_on_scheme_mismatch(self, request: Request, *, secure_cookies: bool) -> None:
+        """Warn once per app when the cookie policy contradicts the wire.
 
         Mirrors the loud ``admin-ui-no-auth`` warning: a misconfiguration that
-        weakens the deployment should not be silent. Once per router, not per
+        weakens the deployment should not be silent. Once per app, not per
         request, a per-request warning is a log flood that gets filtered out,
-        which is the same as being silent.
+        which is the same as being silent. The latch lives on the app's
+        runtime state so a router shared across apps keeps independent
+        warnings.
         """
-        if self.scheme_mismatch_warned or self.secure_cookies:
+        if secure_cookies:
             return
         try:
             scheme = request.url.scheme
@@ -954,11 +956,14 @@ class _CsrfRoute(_FramingHeadersRoute):
             scheme = str(request.scope.get("scheme") or "")
         if scheme != "https":
             return
-        type(self).scheme_mismatch_warned = True
+        runtime = get_or_create_admin_runtime_state(request.app.state)
+        if runtime.cookie_scheme_mismatch_warned:
+            return
+        runtime.cookie_scheme_mismatch_warned = True
         logger.warning(
             "admin-ui-cookie-scheme-mismatch",
             scheme=scheme,
-            secure_cookies=self.secure_cookies,
+            secure_cookies=secure_cookies,
             detail=(
                 "TASKQ_ADMIN_UI_SECURE_COOKIES is false but this request "
                 "arrived over HTTPS, so the admin UI's CSRF cookie is being "
@@ -978,6 +983,8 @@ class _CsrfRoute(_FramingHeadersRoute):
         framing_handler = super().get_route_handler()
 
         async def csrf_aware_handler(request: Request) -> Response:
+            settings = resolve_live_settings(request.app.state)
+            secure_cookies = settings.admin_ui_secure_cookies if settings is not None else True
             token: str | None = None
             if request.method == "GET":
                 token = getattr(request.state, "_csrf_token", None)
@@ -991,7 +998,7 @@ class _CsrfRoute(_FramingHeadersRoute):
             # public directives are replaced with ``no-cache`` so a shared cache
             # cannot store an authenticated response carrying a CSRF cookie.
             apply_dynamic_cache_control(response)
-            self._warn_on_scheme_mismatch(request)
+            self._warn_on_scheme_mismatch(request, secure_cookies=secure_cookies)
             # The cookie is the CSRF token's second half, so it is minted for
             # the response a form is rendered into, and nothing else: a
             # redirect, an error page, or an empty 204 carries no form to
@@ -1006,43 +1013,12 @@ class _CsrfRoute(_FramingHeadersRoute):
                     _CSRF_COOKIE_NAME,
                     token,
                     httponly=True,
-                    secure=self.secure_cookies,
+                    secure=secure_cookies,
                     samesite="strict",
                 )
             return response
 
         return csrf_aware_handler
-
-
-def _framing_route_class(settings: TaskQSettings) -> type[_FramingHeadersRoute]:
-    """Bind the configured framing policy into a route class.
-
-    The same closure-over-settings shape as :func:`_csrf_route_class`, and for
-    the same reason: the admin router is mounted into a *host* application
-    whose state the router does not own, so a security header must not depend
-    on the host remembering to call ``setup_admin_state``.
-    """
-
-    class _ConfiguredFramingRoute(_FramingHeadersRoute):
-        frame_ancestors = settings.admin_ui_frame_ancestors
-
-    return _ConfiguredFramingRoute
-
-
-def _csrf_route_class(settings: TaskQSettings) -> type[_CsrfRoute]:
-    """Bind the configured cookie/framing policy into a route class.
-
-    A closure over settings rather than a read of ``request.app.state``: the
-    admin router is mounted into a *host* application whose state the router
-    does not own, and a security header that depends on the host remembering
-    to call ``setup_admin_state`` is a header that can go missing.
-    """
-
-    class _ConfiguredCsrfRoute(_CsrfRoute):
-        secure_cookies = settings.admin_ui_secure_cookies
-        frame_ancestors = settings.admin_ui_frame_ancestors
-
-    return _ConfiguredCsrfRoute
 
 
 class AdminRouter(APIRouter):
@@ -1782,6 +1758,7 @@ def setup_admin_state(
         bundle, backend_configured=resolved_client is not None or bound_backend is not None
     )
     app.state.taskq_schema = bundle.schema
+    app.state.taskq_runtime_state = get_or_create_admin_runtime_state(app.state)
     app.state.taskq_templates = bundle.templates
     app.state.taskq_settings = bundle.settings
     app.state.taskq_workflows_enabled = bundle.workflows_enabled
@@ -2068,6 +2045,58 @@ def _validated_extra_form_fields(
                 f"whitespace or control characters, got {name!r}"
             )
     return frozenset(names)
+
+
+def _admin_progress_acquire_timeout(request: Request) -> float:
+    return resolve_live_admin_acquire_timeout(request.app.state)
+
+
+def _admin_progress_sse_budget(request: Request) -> asyncio.Semaphore:
+    state = request.app.state
+    runtime = get_or_create_admin_runtime_state(state)
+    settings = resolve_live_settings(state)
+    limit = (
+        settings.progress_max_sse_connections
+        if settings is not None
+        else DEFAULT_PROGRESS_MAX_SSE_CONNECTIONS
+    )
+    return runtime.progress_sse_semaphore(limit)
+
+
+def _mark_admin_progress_degraded_mode_logged(request: Request) -> bool:
+    runtime = get_or_create_admin_runtime_state(request.app.state)
+    if runtime.progress_degraded_mode_logged:
+        return False
+    runtime.progress_degraded_mode_logged = True
+    return True
+
+
+def _mark_admin_progress_not_reinvocable_logged(request: Request, kind: ResolverKind) -> bool:
+    runtime = get_or_create_admin_runtime_state(request.app.state)
+    if kind in runtime.progress_not_reinvocable_logged:
+        return False
+    runtime.progress_not_reinvocable_logged.add(kind)
+    return True
+
+
+def _frame_admin_progress_http_exception(request: Request, exc: HTTPException) -> None:
+    """Frame a pool-readiness exception translated outside the admin route."""
+    settings = resolve_live_settings(request.app.state)
+    frame_ancestors = settings.admin_ui_frame_ancestors if settings is not None else "none"
+    _frame_http_exception(exc, frame_ancestors=frame_ancestors)
+
+
+def _admin_progress_session_verifier(
+    captured_verifier: Callable[[Request], Awaitable[bool]] | None,
+) -> Callable[[Request], Callable[[Request], Awaitable[bool]] | None]:
+    def _resolve(request: Request) -> Callable[[Request], Awaitable[bool]] | None:
+        state = request.app.state
+        if is_namespaced_admin_state(state) or hasattr(state, "taskq_session_verifier"):
+            verifier: Any = getattr(state, "taskq_session_verifier", None)
+            return verifier
+        return captured_verifier
+
+    return _resolve
 
 
 def create_router(
@@ -2498,22 +2527,21 @@ def create_router(
         workflows_enabled=workflows_enabled,
         index_route_name=index_route_name,
         extra_form_fields=resolved_extra_form_fields,
-        route_class=_csrf_route_class(resolved_settings),
+        route_class=_CsrfRoute,
         include_in_schema=include_in_schema,
     )
     # One class for both dependency-free routes: framing is the whole policy
     # either of them carries, and `_static.register` documents the same reason.
-    framing_route_class = _framing_route_class(resolved_settings)
     _static.register(
         router,
         _STATIC_DIR,
-        route_class=framing_route_class,
+        route_class=_FramingHeadersRoute,
     )
     if redirect_bare_prefix and base_path:
         _register_bare_prefix_redirect(
             router,
             safe_prefix=_validate_redirect_base_path(base_path),
-            route_class=framing_route_class,
+            route_class=_FramingHeadersRoute,
         )
     router.dependencies.extend(router_dependencies)
 
@@ -2559,31 +2587,44 @@ def create_router(
     # progress streaming.  Mount at /jobs so the paths become
     #   /jobs/api/job/{job_id}/progress/stream   (SSE)
     #   /jobs/api/job/{job_id}/state             (poll-state JSON)
-    from taskq.web.progress import create_router as _create_progress_router
+    from taskq.web.progress import (  # pyright: ignore[reportPrivateUsage]  # Why: the admin mount wires the shared progress builder with state-backed hooks.
+        _build_progress_router,  # pyright: ignore[reportPrivateUsage]
+        _enforce_progress_auth_gate,  # pyright: ignore[reportPrivateUsage]
+        _warn_progress_no_session_verifier,  # pyright: ignore[reportPrivateUsage]
+    )
 
-    # The pool and Redis client are resolved per request from app.state,
-    # exactly as the admin routes resolve theirs: `taskq ui serve` replaces
-    # the pool on a credential rotation, and a router serving from the pool
-    # it was constructed with would be serving from a closed one.
-    progress_router = _create_progress_router(
-        pg_pool,
-        redis_client,
-        schema=resolved_schema,
+    # The nested progress routes enforce the same configuration contract as
+    # the standalone progress factory, but resolve every mutable per-app
+    # value from the request's app state through hooks: one admin router can
+    # then serve multiple isolated apps without sharing latches, budgets, or
+    # captured settings. The legacy non-namespaced captured-verifier fallback
+    # keeps manual wiring without setup_admin_state working.
+    _enforce_progress_auth_gate(resolved_settings, auth_dependency)
+    if auth_dependency is not None and session_verifier is None:
+        _warn_progress_no_session_verifier()
+    progress_router = _build_progress_router(
+        pg_pool=pg_pool,
+        redis_client=redis_client,
+        effective_schema=resolved_schema,
         auth_dependency=auth_dependency,
+        authorize_job=None,
+        sse_heartbeat_interval=timedelta(seconds=15),
         resolve_pg_pool=get_pg_pool,
         pool_readiness=_is_admin_pool_ready,
         resolve_schema=get_schema,
         resolve_redis_client=get_redis_client,
-        session_verifier=session_verifier,
         include_in_schema=include_in_schema,
-        # The resolved instance, not the environment: the nested routes must
-        # enforce the same configuration as the mount that owns them, and a
-        # second load here would read whatever the ambient environment says.
-        settings=resolved_settings,
         # The progress routes share the admin mount, so they share its error
-        # boundary: a host handler for a more specific exception class must
-        # not answer an admin progress request before the admin's surface.
-        route_class=AdminErrorBoundaryRoute,
+        # boundary and add the admin framing policy: a host handler for a more
+        # specific exception class must not answer an admin progress request
+        # before the admin's surface, and every response stays unframeable.
+        route_class=_FramingHeadersRoute,
+        resolve_acquire_timeout=_admin_progress_acquire_timeout,
+        resolve_session_verifier=_admin_progress_session_verifier(session_verifier),
+        resolve_sse_budget=_admin_progress_sse_budget,
+        mark_degraded_mode_logged=_mark_admin_progress_degraded_mode_logged,
+        mark_not_reinvocable_logged=_mark_admin_progress_not_reinvocable_logged,
+        frame_http_exception=_frame_admin_progress_http_exception,
     )
     router.include_router(
         progress_router,

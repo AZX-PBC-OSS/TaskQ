@@ -573,6 +573,22 @@ def test_redis_unavailable_logs_degraded_mode_once_per_router() -> None:
     )
 
 
+def test_redis_unavailable_degraded_latch_is_per_router() -> None:
+    """Two standalone routers keep independent degraded-mode log latches."""
+    pg_row = _pg_row()
+    _, client_a = _make_app(pg_row, None)
+    _, client_b = _make_app(pg_row, None)
+    url = f"/jobs/api/job/{_JOB_ID}/progress/stream"
+
+    with structlog.testing.capture_logs() as logs:
+        for client in (client_a, client_b):
+            assert client.get(url).status_code == 503
+            assert client.get(url).status_code == 503
+
+    matches = [e for e in logs if e["event"] == "progress-stream-polling-degraded"]
+    assert len(matches) == 2, f"exactly one degraded-mode log per router: {logs}"
+
+
 # ── Conditional poll: the state endpoint's ETag is the progress seq ──
 
 
