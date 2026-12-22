@@ -17,19 +17,20 @@ Four attacks:
    refuses the inherited client pool, the worker reports
    ``fork-detected-in-worker-process``, and the next job still succeeds -
    the parent is not punished for its child's fork.
-4. The subprocess cousin's dark side: a process that spawns a long-lived
-   child with ``close_fds=False`` and dies - the child's copy of the PG
-   socket keeps the backend alive for a pool that no longer exists (the
-   leak Python's default close_fds prevents).
+4. The subprocess cousin's dark side: a process that marks its PG socket
+   inheritable, spawns a long-lived child with ``close_fds=False``, and
+   dies without closing the connection - the child's copy of the PG socket
+   keeps the backend alive for a pool that no longer exists (the leak
+   Python's default close_fds prevents).
 """
 
 import asyncio
 import contextlib
 import os
 import signal
-import subprocess
 import sys
-import time
+import textwrap
+from pathlib import Path
 from typing import Any
 
 import asyncpg
@@ -41,9 +42,11 @@ from taskq._forkguard import (
     guarded_connection_class,
     install_fork_guard,
 )
+from taskq._ids import new_uuid
 from taskq.actor import ActorRef
 from taskq.migrate import apply_pending
 from taskq.settings import WorkerSettings
+from taskq.testing.assertions import wait_for_condition
 from taskq.testing.fixtures import ModulePgSchema
 from taskq.testing.health import unique_health_sock_path
 from taskq.worker.run import worker_main_async
@@ -387,77 +390,265 @@ async def test_fork_in_a_job_body_refuses_reports_and_keeps_consuming(
 # ── 4: the subprocess cousin's dark side ──────────────────────────────
 
 
-def _pg_backend_count(dsn: str) -> int:
-    async def _count() -> int:
-        conn = await asyncpg.connect(dsn)
-        try:
-            # Scoped to the querying connection's own database: pg_stat_activity
-            # is cluster-wide and the shared container hosts every xdist
-            # worker's per-module database.
-            row = await conn.fetchrow(
-                "SELECT count(*) AS n FROM pg_stat_activity WHERE datname = current_database()"
-            )
-            assert row is not None
-            return int(row["n"])
-        finally:
-            await conn.close()
+# The spawning parent: connect with a unique application_name so the
+# backend count is scoped, mark the PG socket inheritable (Python sockets
+# are non-inheritable by default; close_fds=False alone would pass nothing),
+# spawn a long-lived sleeper, print its pid, and die without conn.close() -
+# a graceful close sends PostgreSQL Terminate and would release the backend
+# even with a duplicate fd. The sleeper's stdio is DEVNULL so it cannot hold
+# the parent's capture pipes open past the parent's exit.
+_FORK_SLEEPER_SCRIPT = textwrap.dedent(
+    """\
+    import asyncio
+    import os
+    import socket
+    import subprocess
+    import sys
+    from urllib.parse import urlparse
 
-    return asyncio.run(_count())
+    dsn, app_name, close_fds_arg = sys.argv[1:4]
+    close_fds = close_fds_arg == "1"
+
+    def find_pg_socket_fd(dsn):
+        parsed = urlparse(dsn)
+        host = parsed.hostname or "localhost"
+        port = parsed.port or 5432
+        allowed_hosts = {host}
+        for info in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+            allowed_hosts.add(info[4][0])
+        fd_dir = "/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"
+        for entry in os.listdir(fd_dir):
+            if not entry.isdigit():
+                continue
+            try:
+                dup = os.dup(int(entry))
+            except OSError:
+                continue
+            sock = None
+            try:
+                sock = socket.socket(fileno=dup)
+                peer = sock.getpeername()
+            except OSError:
+                peer = None
+            finally:
+                if sock is not None:
+                    sock.close()
+                else:
+                    os.close(dup)
+            if (
+                isinstance(peer, tuple)
+                and len(peer) >= 2
+                and peer[0] in allowed_hosts
+                and peer[1] == port
+            ):
+                return int(entry)
+        raise RuntimeError("no PG socket fd found")
+
+    async def main():
+        import asyncpg
+
+        conn = await asyncpg.connect(dsn, server_settings={"application_name": app_name})
+        await conn.fetchval("SELECT 1")
+        os.set_inheritable(find_pg_socket_fd(dsn), True)
+        sleeper = subprocess.Popen(
+            ["sleep", "10"],
+            close_fds=close_fds,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        print(sleeper.pid, flush=True)
+        os._exit(0)
+
+    asyncio.run(main())
+    """
+)
 
 
-def test_close_fds_false_child_holds_the_backend_alive_after_the_parent_dies(
-    pg_dsn: str,
+def _kill_sleeper(pid: int | None) -> None:
+    if pid is None:
+        return
+    with contextlib.suppress(ProcessLookupError):  # pragma: no cover - already gone
+        os.kill(pid, signal.SIGKILL)
+
+
+async def _run_fork_sleeper_arm(pg_dsn: str, *, application_name: str, close_fds: bool) -> int:
+    """Run one parent arm to its abrupt exit; return the spawned sleeper's pid."""
+    proc = await asyncio.create_subprocess_exec(
+        sys.executable,
+        "-c",
+        _FORK_SLEEPER_SCRIPT,
+        pg_dsn,
+        application_name,
+        "1" if close_fds else "0",
+        stdout=asyncio.subprocess.PIPE,
+        stderr=asyncio.subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        async with asyncio.timeout(30):
+            stdout, stderr = await proc.communicate()
+    except BaseException:
+        # Timeout or cancellation must stop the parent's whole process group:
+        # the sleeper may already have been spawned when the parent is killed.
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(proc.pid, signal.SIGKILL)
+        if proc.returncode is None:
+            await proc.wait()
+        raise
+    assert proc.returncode == 0, stderr.decode(encoding="utf-8", errors="replace")
+    return int(stdout.decode().strip())
+
+
+async def _tagged_backend_count(conn: asyncpg.Connection, application_name: str) -> int:
+    """How many other sessions in this module's database carry *application_name*.
+
+    Scoped to the tag and the querying connection's own database: the
+    shared container hosts every xdist worker's database, and the
+    ``pid <> pg_backend_pid()`` guard excludes the counting session itself.
+    """
+    row = await conn.fetchrow(
+        "SELECT count(*) AS n FROM pg_stat_activity "
+        "WHERE datname = current_database() "
+        "AND application_name = $1 "
+        "AND pid <> pg_backend_pid()",
+        application_name,
+    )
+    assert row is not None
+    return int(row["n"])
+
+
+async def _wait_for_tagged_backends(
+    conn: asyncpg.Connection,
+    application_name: str,
+    *,
+    description: str,
+    expected: int,
+    timeout: float = 5.0,  # noqa: ASYNC109  # Why: forwarded to wait_for_condition as a polling deadline, not an asyncio.timeout wrapper.
 ) -> None:
-    """The cousin's real leak, demonstrated: a process that spawns a
-    LONG-LIVED child with close_fds=False and dies leaves its Postgres
-    backend alive in the child - the TCP connection survives inside a
-    process that will never speak the protocol. This is the shape Python's
-    close_fds=True default prevents, and why TaskQ's contract says 'let the
-    default stand'."""
-    # The child script: open a connection, spawn a sleeper with
-    # close_fds=False, exit. The sleeper holds the socket copy.
-    script = (
-        "import asyncpg, subprocess, sys, asyncio\n"
-        f"async def go():\n"
-        f"    conn = await asyncpg.connect({pg_dsn!r})\n"
-        f"    await conn.fetchval('SELECT 1')\n"
-        f"    p = subprocess.Popen(['sleep', '6'], close_fds=False)\n"
-        f"    await conn.close()\n"
-        f"    return p.pid\n"
-        f"sleeper_pid = asyncio.run(go())\n"
-        f"print(sleeper_pid)\n"
+    async def _matches() -> bool:
+        return await _tagged_backend_count(conn, application_name) == expected
+
+    await wait_for_condition(
+        _matches,
+        description=f"{description} (tagged {application_name!r}, expected {expected})",
+        timeout=timeout,
     )
-    proc = subprocess.run(  # noqa: S603  # Why: the script is a pin-local literal, sys.executable the suite's own interpreter.
-        [sys.executable, "-c", script], capture_output=True, text=True, timeout=30
+
+
+async def test_fork_sleeper_arm_cancellation_kills_the_spawned_sleeper(
+    pg_dsn: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Cancelling the parent wait must not orphan an already-spawned sleeper
+    and the PostgreSQL backend held by its inherited descriptor."""
+    marker = tmp_path / "sleeper-ready"
+    # The marker, not the child's delay, synchronizes cancellation after the
+    # sleeper exists; the delay only keeps the direct parent alive until then.
+    delayed_script = _FORK_SLEEPER_SCRIPT.replace(
+        "import sys\n",
+        "import sys\nimport time\nfrom pathlib import Path\n",
+        1,
+    ).replace(
+        "    print(sleeper.pid, flush=True)\n    os._exit(0)",
+        f"    print(sleeper.pid, flush=True)\n"
+        f"    Path({str(marker)!r}).write_text(str(sleeper.pid))\n"
+        "    time.sleep(30)\n"
+        "    os._exit(0)",
     )
-    assert proc.returncode == 0, proc.stderr
-    sleeper_pid = int(proc.stdout.strip())
+    monkeypatch.setattr(sys.modules[__name__], "_FORK_SLEEPER_SCRIPT", delayed_script)
+    suffix = new_uuid().hex[:12]
+    tag = f"fork_cancel_{suffix}"
+    counter_conn = await asyncpg.connect(
+        pg_dsn, server_settings={"application_name": f"fork_count_{suffix}"}
+    )
+    arm = asyncio.create_task(_run_fork_sleeper_arm(pg_dsn, application_name=tag, close_fds=False))
+
+    async def _sleeper_ready() -> bool:
+        if arm.done():
+            await arm
+        return marker.exists()
 
     try:
-        # The spawning parent is dead; the backend lives in the sleeper.
-        alive_with_parent_dead = _pg_backend_count(pg_dsn)
-        assert alive_with_parent_dead >= 1, (
-            "the close_fds=False child did not hold the backend: the leak "
-            "did not reproduce, the pin proves nothing"
+        await wait_for_condition(
+            _sleeper_ready,
+            description="the child script to spawn its sleeper",
+            timeout=10.0,
         )
-        # The contract's other half: the default drops the descriptors. Same
-        # scenario, default close_fds - no sleeper holding anything.
-        script_safe = script.replace("close_fds=False", "close_fds=True")
-        proc_safe = subprocess.run(  # noqa: S603  # Why: same pin-local literal script.
-            [sys.executable, "-c", script_safe], capture_output=True, text=True, timeout=30
-        )
-        assert proc_safe.returncode == 0, proc_safe.stderr
-        time.sleep(0.3)
-        # Only the dead-spawner's backends age out; the safe run leaked none
-        # on top of whatever the first arm still holds.
-        after_safe = _pg_backend_count(pg_dsn)
-        assert after_safe <= alive_with_parent_dead, (
-            "a close_fds=True spawn left a backend behind: Python's default contract regressed"
+        arm.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await arm
+        await _wait_for_tagged_backends(
+            counter_conn,
+            tag,
+            description="cancellation to kill the sleeper and release its PG backend",
+            expected=0,
+            timeout=1.0,
         )
     finally:
-        # The sleeper is scaffolding: kill it, the leaked backend clears.
-        subprocess.run(  # noqa: S603  # Why: teardown scaffolding, fixed argv; pkill is the only way to reach the sleeper's own children.
-            ["/usr/bin/pkill", "-KILL", "-P", str(sleeper_pid)], capture_output=True
+        if not arm.done():
+            arm.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await arm
+        if marker.exists():
+            _kill_sleeper(int(marker.read_text()))
+        await counter_conn.close()
+
+
+async def test_close_fds_false_child_holds_the_backend_alive_after_the_parent_dies(
+    pg_dsn: str,
+) -> None:
+    """The cousin's real leak, demonstrated: a process that marks its PG
+    socket inheritable, spawns a LONG-LIVED child with close_fds=False, and
+    dies without closing the connection leaves its Postgres backend alive in
+    the child - the TCP connection survives inside a process that will never
+    speak the protocol. This is the shape Python's close_fds=True default
+    prevents, and why TaskQ's contract says 'let the default stand'."""
+    suffix = new_uuid().hex[:12]
+    leak_tag = f"fork_leak_{suffix}"
+    control_tag = f"fork_control_{suffix}"
+    counter_conn = await asyncpg.connect(
+        pg_dsn, server_settings={"application_name": f"fork_count_{suffix}"}
+    )
+    leak_sleeper: int | None = None
+    control_sleeper: int | None = None
+    try:
+        # The close_fds=False arm: the parent is dead, and the sleeper is
+        # the only remaining holder of the inherited PG socket.
+        leak_sleeper = await _run_fork_sleeper_arm(
+            pg_dsn, application_name=leak_tag, close_fds=False
         )
-        with contextlib.suppress(ProcessLookupError):  # pragma: no cover - already gone
-            os.kill(sleeper_pid, signal.SIGKILL)
+        await _wait_for_tagged_backends(
+            counter_conn,
+            leak_tag,
+            description="the close_fds=False sleeper to hold the PG backend alive",
+            expected=1,
+        )
+
+        # Killing the sleeper releases the last holder; the backend exits.
+        _kill_sleeper(leak_sleeper)
+        leak_sleeper = None
+        await _wait_for_tagged_backends(
+            counter_conn,
+            leak_tag,
+            description="the leaked PG backend to exit when its last holder dies",
+            expected=0,
+        )
+
+        # The contract's other half: the default close_fds=True drops even an
+        # inheritable descriptor, so the control sleeper holds nothing and no
+        # backend survives the parent's death.
+        control_sleeper = await _run_fork_sleeper_arm(
+            pg_dsn, application_name=control_tag, close_fds=True
+        )
+        await _wait_for_tagged_backends(
+            counter_conn,
+            control_tag,
+            description="the close_fds=True control to leave no PG backend behind",
+            expected=0,
+        )
+    finally:
+        _kill_sleeper(leak_sleeper)
+        _kill_sleeper(control_sleeper)
+        await counter_conn.close()
