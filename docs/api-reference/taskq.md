@@ -53,6 +53,77 @@ root row gets the same bounded, budget-free release. Actor spelling and
 registration checks do not repair it; the stranded-jobs runbook owns the
 restore-or-quarantine recovery.
 
+### Dead letters
+
+Dead-letter parsing helpers fail loudly on vocabulary drift: an unknown
+reason, state, owner kind, or source status raises `ValueError` from the
+corresponding `parse_dead_letter_*` helper, and an invalid cursor raises
+`ValueError` from `decode_dead_letter_cursor`. Redrive refusals are returned
+as a `RedriveOutcome` status (`not_found`, `not_open`, `source_unavailable`,
+`skipped_workflow_owned`, `skipped_batch_member`,
+`skipped_deadline_required`, `skipped_singleton_active`) rather than raised;
+`RedriveOutcome.is_refusal` is true for every status except `redriven`,
+`already_redriven`, and the dry-run preview `would_redrive`. Invalid
+`max_attempts` or a negative `time_budget` raises
+`ValueError` from `validate_redrive_arguments` before any database work. See
+the [Dead letters API reference](dlq.md) and the [Dead letters
+guide](../guides/dead-letters.md).
+
+### Queue partitions
+
+Setting a per-partition cap with `set_queue_max_concurrent_per_key` raises
+`ValueError` when the target queue is absent or not in `round_robin` mode, or
+when the value is a `bool` or outside `1..MAX_QUEUE_MAX_CONCURRENT`; clearing
+the cap on an absent queue is an idempotent no-op. Switching a queue back to
+`strict_fifo` while a per-partition cap is stored also raises `ValueError`,
+and the cap must be cleared first. Invalid `queue_concurrency_reserved` or
+`queue_concurrency_weights` maps raise `QueueCapacityValidationError`, a
+`ValueError` subclass carrying `field_name`. Admission denial at a partition
+budget is not a terminal error: the job reschedules and the denial is counted
+on `taskq.queue.partition_denials` with a `queue-partition-denied` log event.
+See the [Capacity and queue controls API reference](capacity.md) and the
+[Concurrency and fairness guide](../guides/concurrency-and-fairness.md).
+
+### Actor defaults
+
+`TASKQ_ACTOR_DEFAULTS` accepts only `literal` or `stored`; any other value
+fails settings loading, and `validate_actor_defaults_mode` raises `ValueError`
+for the same inputs. Under `stored`, a custom backend without
+`get_actor_snapshots` raises `TypeError` on first use instead of silently
+ignoring stored defaults. Transient or malformed snapshot reads keep the last
+good snapshot, or fall back to the declaration when no snapshot has loaded.
+See the [Settings API reference](settings.md) and the [Clients guide's actor
+defaults section](../guides/jobs-clients.md#actor-defaults-priority-and-tags).
+
+### `JobContext.for_each`
+
+`JobContext.for_each` validates its arguments before the first item:
+`ValueError` for an `on_error` other than `"collect"` or `"raise"`, or for a
+negative `max_failures`, and `TypeError` for an `abort_on` value that is not
+an exception class or a tuple of exception classes. A callback result that is
+not awaitable raises `TypeError` when encountered, because `for_each` never
+offloads synchronous work to a thread. Ordinary item exceptions are collected
+unless `on_error="raise"` or the `max_failures` bound is exceeded, in which
+case the pass re-raises. `asyncio.CancelledError` and the control-flow signals
+`Snooze`, `RetryAfter`, and `ReservationUnavailable` always propagate, as do
+exceptions matching `abort_on`; a pass that raises returns no tally. See the
+[Job context API reference](context.md) and the [Actors guide's per-item fault
+isolation section](../guides/actors.md#per-item-fault-isolation-ctxfor_each).
+
+### Process isolation
+
+Decorating with `isolate=True` rejects a non-bool value with `TypeError` and
+rejects `async def` handlers, `JobContext` parameters, and DI parameters with
+`ValueError`. At runtime, a child crash raises `IsolatedProcessCrashedError`
+and bypasses custom `retry_classifier` hooks; a child-side exception arrives as
+`IsolatedActorError` carrying the remote class, message, and traceback. An
+oversized request raises `IsolatedPayloadTooLargeError` before anything is
+written to the child, and a result that fails parent-side validation raises
+`IsolatedResultValidationError`; both are non-retryable and both classify as
+the `poison` dead-letter reason. See the [Exceptions API
+reference](exceptions.md) and the [Actors guide's process-isolated sync actors
+section](../guides/actors.md#process-isolated-sync-actors).
+
 The full exception taxonomy is indexed on the [Exceptions API
 reference](exceptions.md). The retry engine's module surface is on the [Retry
 API reference](retry.md).

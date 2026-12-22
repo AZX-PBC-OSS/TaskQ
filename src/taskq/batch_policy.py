@@ -73,4 +73,5 @@ class AbortBatchAfter(BatchFailurePolicy):
         object.__setattr__(self, "failure_threshold", self.consecutive_failures)
 
     def should_abort(self, consecutive_failures: int) -> bool:
+        """Return ``True`` when *consecutive_failures* reaches the threshold."""
         return consecutive_failures >= self.consecutive_failures

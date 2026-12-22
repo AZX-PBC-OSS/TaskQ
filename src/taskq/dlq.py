@@ -117,6 +117,7 @@ still unresolved.
 """
 
 DEAD_LETTER_STATES: Final[frozenset[str]] = frozenset(get_args(DeadLetterState.__value__))
+"""Runtime membership set of :data:`DeadLetterState`."""
 
 type DeadLetterOwnerKind = Literal["vanilla", "workflow_node"]
 """Who owns the failed row.
@@ -128,6 +129,7 @@ operator can see it.
 """
 
 DEAD_LETTER_OWNER_KINDS: Final[frozenset[str]] = frozenset(get_args(DeadLetterOwnerKind.__value__))
+"""Runtime membership set of :data:`DeadLetterOwnerKind`."""
 
 type DeadLetterSourceStatus = Literal["failed", "crashed"]
 """The only terminal statuses that create an entry."""
@@ -135,6 +137,7 @@ type DeadLetterSourceStatus = Literal["failed", "crashed"]
 DEAD_LETTER_SOURCE_STATUSES: Final[frozenset[str]] = frozenset(
     get_args(DeadLetterSourceStatus.__value__)
 )
+"""Runtime membership set of :data:`DeadLetterSourceStatus`."""
 
 type RedriveStatus = Literal[
     "redriven",
@@ -148,7 +151,12 @@ type RedriveStatus = Literal[
     "skipped_deadline_required",
     "skipped_singleton_active",
 ]
+"""Outcome of one dead-letter redrive attempt.
 
+``redriven`` and ``already_redriven`` are the successful outcomes,
+``would_redrive`` is a bulk dry-run preview, and every other status is a
+refusal that leaves the source job and the episode unchanged.
+"""
 REDRIVE_METADATA_STRIP_KEYS: Final[tuple[str, ...]] = (
     "batch_id",
     "wf_emit_reservation",
@@ -210,14 +218,29 @@ def parse_dead_letter_reason(value: str) -> DeadLetterReason:
 
 
 def parse_dead_letter_state(value: str) -> DeadLetterState:
+    """Narrow a stored episode state to :data:`DeadLetterState`.
+
+    Raises:
+        ValueError: The value is outside the persisted vocabulary.
+    """
     return _parse_closed(value, DEAD_LETTER_STATES, "dead-letter state")  # type: ignore[return-value]  # Why: the membership check above proves the Literal value.
 
 
 def parse_dead_letter_owner_kind(value: str) -> DeadLetterOwnerKind:
+    """Narrow a stored owner kind to :data:`DeadLetterOwnerKind`.
+
+    Raises:
+        ValueError: The value is outside the persisted vocabulary.
+    """
     return _parse_closed(value, DEAD_LETTER_OWNER_KINDS, "dead-letter owner kind")  # type: ignore[return-value]  # Why: the membership check above proves the Literal value.
 
 
 def parse_dead_letter_source_status(value: str) -> DeadLetterSourceStatus:
+    """Narrow a stored source status to :data:`DeadLetterSourceStatus`.
+
+    Raises:
+        ValueError: The value is outside the persisted vocabulary.
+    """
     return _parse_closed(value, DEAD_LETTER_SOURCE_STATUSES, "dead-letter source status")  # type: ignore[return-value]  # Why: the membership check above proves the Literal value.
 
 
@@ -306,6 +329,7 @@ class DeadLetterEntry:
     entered_at: datetime
     state: DeadLetterState
     request_id: UUID | None = None
+    """Caller idempotency token; its repeated redrive returns ``already_redriven``."""
     redriven_job_id: UUID | None = None
     closed_at: datetime | None = None
     closed_by: str | None = None
@@ -561,4 +585,5 @@ class DiscardBatchResult:
 
     @property
     def discarded(self) -> int:
+        """Number of dead-letter entries closed or previewed for discard."""
         return len(self.dead_letter_ids)

@@ -185,8 +185,14 @@ nav:
       - Reliability & Storage: architecture/reliability-and-storage.md
   - API Reference:
       - Package Overview: api-reference/taskq.md
+      - Settings: api-reference/settings.md
       - Actor: api-reference/actor.md
       - Client: api-reference/client.md
+      - Job Context: api-reference/context.md
+      - Batch: api-reference/batch.md
+      - Dead Letters: api-reference/dlq.md
+      - Capacity & Queues: api-reference/capacity.md
+      - Job Inspection: api-reference/inspection.md
       - Lifecycle Events: api-reference/events.md
       - Workflows (Flow API): api-reference/workflows.md
       - Exceptions: api-reference/exceptions.md
@@ -196,6 +202,8 @@ nav:
       - Dependency Injection: api-reference/di.md
       - Web: api-reference/web.md
       - Observability: api-reference/obs.md
+      - Operational Insights: api-reference/insights.md
+      - Operations: api-reference/operations.md
       - Progress: api-reference/progress.md
       - Testing: api-reference/testing.md
       - Migrations: api-reference/migrate.md

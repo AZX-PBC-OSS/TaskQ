@@ -149,46 +149,39 @@ __all__ = [
 ]
 
 
-#: The version of the SQL contract this module's ``fetch_*`` functions are
-#: pinned to: the function set, each function's keyword-only parameter
-#: names and defaults, and every statement's return-row column names and
-#: Postgres types (``tests/test_insights_contract.py`` asserts all three
-#: against the live statements).  A dynamic worker-scaling operator may
-#: build its queries directly on this surface, so a signature or row-shape
-#: change is a breaking change and must bump this version — a bump that
-#: the contract test refuses to accept silently (it asserts the constant
-#: equals the version the test itself documents).  Additive changes (a new
-#: function, a new column appended at the end of a row) do not bump the
-#: major version on their own, but a column removed, renamed, retyped or
-#: reordered before an operator's read does.
 INSIGHTS_CONTRACT_VERSION: int = 1
+"""Version of this module's documented SQL contract.
 
+Covers the ``fetch_*`` function set, each function's keyword-only parameter
+names and defaults, and every statement's return-row column names and
+Postgres types. A signature or row-shape change that breaks a caller reading
+these queries directly must bump this version; additive changes do not.
+"""
 
-#: The window selector's closed set — the named ranges every windowed
-#: statement in this module accepts, as the interval each resolves to.
-#: The caller binds the timedelta as ``$n::interval``.  "All-time" is
-#: deliberately absent: on hypertables all-time is the archive
-#: retention, and an operator asking for it should see that floor in
-#: the docs, not a silently-shrinking aggregate.
 INSIGHTS_WINDOWS: dict[str, timedelta] = {
     "1h": timedelta(hours=1),
     "6h": timedelta(hours=6),
     "24h": timedelta(hours=24),
     "7d": timedelta(days=7),
 }
+"""The closed set of window selectors and the interval each resolves to.
 
+The caller binds the timedelta as ``$n::interval``. There is no all-time
+selector: on hypertables all-time is the archive retention floor, which the
+insights guide documents rather than hides behind a shrinking aggregate.
+"""
 
-#: The default failure-trend bucket per named window, as the interval each
-#: bucket spans.  A closed map rather than a caller's choice: the trend is a
-#: sparkline over the same 2 x window the summary compares, so the bucket
-#: sizes are picked to keep the series between 24 and 28 points at every
-#: preset (readable at a glance, one SQL round trip, no thinning in the UI).
 INSIGHTS_TREND_BUCKETS: dict[str, timedelta] = {
     "1h": timedelta(minutes=5),
     "6h": timedelta(minutes=30),
     "24h": timedelta(hours=2),
     "7d": timedelta(hours=12),
 }
+"""The failure-trend bucket size for each named window.
+
+The trend spans the same twice-window range as the failure summary, so each
+bucket size keeps the series between 24 and 28 points without thinning in SQL.
+"""
 
 
 def _require_ident(schema: str) -> str:

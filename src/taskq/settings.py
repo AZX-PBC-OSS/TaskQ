@@ -180,6 +180,7 @@ class OIDCSettings(DotEnvConfig):
 
     @property
     def allowed_groups_set(self) -> frozenset[str]:
+        """The allowlisted group names parsed into a set."""
         return _parse_groups(self.allowed_groups)
 
 
@@ -242,6 +243,7 @@ class SAMLSettings(DotEnvConfig):
 
     @property
     def allowed_groups_set(self) -> frozenset[str]:
+        """The allowlisted group names parsed into a set."""
         return _parse_groups(self.allowed_groups)
 
 

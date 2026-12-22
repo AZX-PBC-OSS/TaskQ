@@ -140,6 +140,7 @@ _record_failed_counter: Counter = get_meter().create_counter(
 # value is explicit rather than NULL so a reader never confuses "no auth
 # configured" with a row someone failed to attribute.
 ANONYMOUS_SUBJECT: str = "anonymous"
+"""The subject recorded when the admin UI runs without an auth dependency."""
 
 # The principal_subject column's shape bound. The router accepts any auth
 # dependency a host passes, and its return value is untyped
@@ -151,6 +152,7 @@ ANONYMOUS_SUBJECT: str = "anonymous"
 # form's ``maxlength`` on its reason input -- the other free-text field
 # this module writes.
 SUBJECT_MAX_LENGTH: int = 512
+"""Maximum stored length of the audit trail's principal subject."""
 
 # Control-character escapes for the subject: the same log-frame discipline
 # ops.py applies to caller-controlled log fields, applied at the audit
@@ -197,6 +199,7 @@ def _bound_subject(subject: str) -> str:
 #: path (the engine's cancel, the admin shim, the backend-mediated safe path)
 #: inherits it.
 REASON_MAX_LENGTH: int = 512
+"""Maximum stored length of the audit reason, including any truncation marker."""
 
 
 def bound_reason(reason: str | None, limit: int = REASON_MAX_LENGTH) -> str | None:
@@ -374,31 +377,55 @@ def _warn_typed_subject_credential_shaped(subject: str) -> None:
 # the unit tests pin the routes to exactly these strings.
 
 ACTION_JOB_CANCEL: str = "job.cancel"
+"""Audit action for cancelling a single job."""
 ACTION_JOB_RETRY: str = "job.retry"
+"""Audit action for retrying a single job."""
 ACTION_JOB_SNOOZE: str = "job.snooze"
+"""Audit action for snoozing a job."""
 ACTION_JOB_BULK_CANCEL: str = "job.bulk_cancel"
+"""Audit action for a filtered bulk cancel."""
 ACTION_SCHEDULE_ENABLE: str = "schedule.enable"
+"""Audit action for enabling a schedule."""
 ACTION_SCHEDULE_DISABLE: str = "schedule.disable"
+"""Audit action for disabling a schedule."""
 ACTION_SCHEDULE_SKIP: str = "schedule.skip"
+"""Audit action for skipping a schedule occurrence."""
 ACTION_SCHEDULE_RUN: str = "schedule.run"
+"""Audit action for running a schedule now."""
 ACTION_ACTOR_DEREGISTER: str = "actor.deregister"
+"""Audit action for deregistering an actor."""
 ACTION_QUEUE_PAUSE: str = "queue.pause"
+"""Audit action for pausing a queue."""
 ACTION_QUEUE_RESUME: str = "queue.resume"
+"""Audit action for resuming a queue."""
 ACTION_QUEUE_SET_MAX_CONCURRENT: str = "queue.set_max_concurrent"
+"""Audit action for setting or clearing a queue concurrency cap."""
 ACTION_QUEUE_SET_MAX_CONCURRENT_PER_KEY: str = "queue.set_max_concurrent_per_key"
+"""Audit action for setting or clearing a queue per-partition cap."""
 ACTION_RATE_LIMIT_RESET: str = "rate_limit.reset"
+"""Audit action for resetting a rate-limit bucket."""
 ACTION_DLQ_REDRIVE: str = "dlq.redrive"
+"""Audit action for redriving dead-letter entries."""
 ACTION_DLQ_DISCARD: str = "dlq.discard"
+"""Audit action for discarding dead-letter entries."""
 
 TARGET_TYPE_JOB: str = "job"
-#: A filtered SET of jobs, not one row: a bulk mutation records one summary
-#: row against this target, whose ``target_id`` names the predicate.
+"""Audit target type for one job row."""
 TARGET_TYPE_JOB_SET: str = "job_set"
+"""Audit target type for a filtered set of jobs recorded by one summary row.
+
+The bulk mutation's ``target_id`` carries the predicate it applied.
+"""
 TARGET_TYPE_SCHEDULE: str = "schedule"
+"""Audit target type for a schedule row."""
 TARGET_TYPE_ACTOR: str = "actor"
+"""Audit target type for an actor configuration row."""
 TARGET_TYPE_QUEUE: str = "queue"
+"""Audit target type for a queue row."""
 TARGET_TYPE_RATE_LIMIT_BUCKET: str = "rate_limit_bucket"
+"""Audit target type for a rate-limit bucket."""
 TARGET_TYPE_DEAD_LETTER: str = "dead_letter"
+"""Audit target type for a dead-letter episode."""
 
 _INSERT_SQL = (
     'INSERT INTO "{schema}".admin_audit '
