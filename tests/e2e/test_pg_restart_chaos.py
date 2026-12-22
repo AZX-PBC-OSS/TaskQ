@@ -37,9 +37,9 @@ the leader sweep (2 s interval) reclaims any running job whose lock has
 expired - so a transient worker-loop stall longer than the lease
 (under full-tier Docker load) reclaims the LIVE attempt mid-run and
 adds a spurious ``started`` effect, failing the strict == 2 assertion.
-That is exactly the failure signature of both full-tier runs on
-2026-09-03 (passing in isolation), with the pre-widening 3 s lease
-leaving zero margin. 12 s gives a loaded-but-healthy loop 4.0x that
+That is exactly the failure signature of full-tier runs that pass in
+isolation, with the pre-widening 3 s lease leaving zero margin. 12 s
+gives a loaded-but-healthy loop 4.0x that
 zero-margin budget (the fleet's 8 s conveys the same protection at
 2.7x - see the conftest's worker_env comment) while changing nothing
 the test measures: the lease still expires well before the
@@ -95,10 +95,7 @@ from taskq.testing._shared_containers import (
     persistent_test_volume,
     skip_test_without_docker,
 )
-from tests._heartbeat_budget import (
-    STATE_HEARTBEAT_COMMAND_TIMEOUT_S,
-    STATE_HEARTBEAT_LOCK_LEASE_S,
-)
+from tests._heartbeat_budget import STATE_HEARTBEAT_SETTINGS_OVERRIDES
 from tests.conftest import free_host_port
 
 from ._assertions import (
@@ -139,13 +136,13 @@ pytestmark = [pytest.mark.e2e, pytest.mark.timeout(900)]
 
 # The old single budget (handle.wait(timeout=180) across the whole
 # recovery) was a wall-clock guess about an unbounded environment: a CI
-# Docker-starvation run (35748283472) expired it with the row non-terminal
-# the whole time, and nothing could attribute the 180 s to a phase. The
-# worst case is bounded and narrow: leadership handover (up to ~72 s) +
+# Docker-starvation run expired it with the row non-terminal the whole
+# time, and nothing could attribute the 180 s to a phase. The worst
+# case is bounded and narrow: leadership handover (up to ~72 s) +
 # reclaim + re-dispatch (~13 s) + the actor's 30 s sleep puts the
 # starved worst case at ~180 s - the old wall guessed exactly the bound
-# it sat on, and the red tail (1/5 contended repeats locally, run
-# 35748283472 in CI) is what crossing it looks like. The wait is now
+# it sat on, and the red tail (1/5 contended repeats locally and a CI
+# Docker-starvation run) is what crossing it looks like. The wait is now
 # split into one poll per observable recovery event, each with its own
 # budget derived from the settings that bound that phase (so the test
 # cannot flake on green code) and a failure that names the phase (so a
@@ -398,8 +395,7 @@ def _worker_env(
         pg_dsn=chaos_pg.network_dsn,
         redis_url=f"{dragonfly.network_url}/{chaos_schema.redis_db}",
         schema_name=chaos_schema.schema_name,
-        TASKQ_HEARTBEAT_COMMAND_TIMEOUT=str(STATE_HEARTBEAT_COMMAND_TIMEOUT_S),
-        TASKQ_LOCK_LEASE=str(STATE_HEARTBEAT_LOCK_LEASE_S),
+        **STATE_HEARTBEAT_SETTINGS_OVERRIDES,
     )
 
 
@@ -445,6 +441,16 @@ async def chaos_client(chaos_schema: ChaosSchema) -> AsyncIterator[TaskQ]:
 # -- Test --------------------------------------------------------------------
 
 
+async def _guarded_failure_context(
+    failure_context: Callable[[], Awaitable[str]],
+) -> str:
+    """Await a diagnostics dump, reporting its own failure as report text."""
+    try:
+        return await failure_context()
+    except Exception as exc:  # Why: diagnostics must not replace the primary fault.
+        return f"<failure context unavailable: {exc!r}>"
+
+
 async def _check_replacement_claim(
     worker: E2EWorker,
     *,
@@ -455,10 +461,7 @@ async def _check_replacement_claim(
     wrapped = worker.container.get_wrapped_container()
     await asyncio.to_thread(wrapped.reload)
     if str(wrapped.status) == "exited":
-        try:
-            context = await failure_context()
-        except Exception as exc:  # Why: diagnostics must not replace the worker-exit fault.
-            context = f"<failure context unavailable: {exc!r}>"
+        context = await _guarded_failure_context(failure_context)
         msg = (
             "RECLAIM phase: the replacement worker exited before "
             "claiming the re-pended job (self-isolation or crash)\n"
@@ -466,6 +469,29 @@ async def _check_replacement_claim(
         )
         raise RuntimeError(msg)
     return await started_count() >= 2
+
+
+async def _poll_replacement_claim(
+    worker: E2EWorker,
+    *,
+    started_count: Callable[[], Awaitable[int]],
+    failure_context: Callable[[], Awaitable[str]],
+    timeout: float,  # noqa: ASYNC109  # Why: forwarded to poll_until as a polling deadline, not an asyncio timeout wrapper.
+) -> None:
+    """Drive the fail-fast replacement check through the bounded RECLAIM poll."""
+
+    async def _claim() -> bool:
+        return await _check_replacement_claim(
+            worker,
+            started_count=started_count,
+            failure_context=failure_context,
+        )
+
+    await poll_until(
+        _claim,
+        timeout=timeout,
+        description="replacement worker to claim the re-pended job",
+    )
 
 
 async def test_pg_restart_isolates_worker_and_recovers_on_replacement(
@@ -657,10 +683,11 @@ async def test_pg_restart_isolates_worker_and_recovers_on_replacement(
                 ),
             )
         except TimeoutError:
+            context = await _guarded_failure_context(_replacement_failure_context)
             msg = (
                 f"RECLAIM phase: the replacement worker never claimed the "
                 f"re-pended job within {_RECLAIM_TIMEOUT}s\n"
-                f"{await _replacement_failure_context()}"
+                f"{context}"
             )
             raise RuntimeError(msg) from None
         clock.mark("replacement claim observed (2nd started effect)")
@@ -705,49 +732,60 @@ async def test_pg_restart_isolates_worker_and_recovers_on_replacement(
 
 
 class _ExitedWorkerContainer:
-    """Docker-container double whose wrapped state is already exited."""
+    """Docker-container double modelling cached inspect state.
 
-    status = "exited"
+    Docker exposes ``Container.status`` from the last inspect: a container
+    that just exited still reports ``running`` until ``reload()`` refreshes
+    it. The double starts ``running`` and transitions to ``exited`` on
+    reload, so the fail-fast check must refresh before reading the status.
+    """
+
+    def __init__(self) -> None:
+        self.status = "running"
+        self.reload_calls = 0
 
     def get_wrapped_container(self) -> _ExitedWorkerContainer:
         return self
 
     def reload(self) -> None:
-        return None
+        self.reload_calls += 1
+        self.status = "exited"
 
 
 async def test_reclaim_wait_fails_fast_with_logs_when_replacement_exits() -> None:
-    """A dead replacement fails the RECLAIM poll before its timeout and
-    includes the diagnostic payload instead of querying for another claim."""
+    """A dead replacement fails the bounded RECLAIM poll before its timeout
+    and includes the diagnostic payload instead of timing out."""
+    container = _ExitedWorkerContainer()
     worker = E2EWorker(
-        container=_ExitedWorkerContainer(),  # type: ignore[arg-type]  # Why: Docker boundary double.
+        container=container,  # type: ignore[arg-type]  # Why: Docker boundary double.
         schema="tpr_reclaim_exit",
     )
-    started_calls = 0
 
     async def _started_count() -> int:
-        nonlocal started_calls
-        started_calls += 1
         return 1
 
     async def _failure_context() -> str:
         return "replacement and isolated worker logs"
 
     with pytest.raises(RuntimeError, match="replacement worker exited before claiming") as exc:
-        await _check_replacement_claim(
+        await _poll_replacement_claim(
             worker,
             started_count=_started_count,
             failure_context=_failure_context,
+            timeout=1.0,
         )
 
     assert "replacement and isolated worker logs" in str(exc.value)
-    assert started_calls == 0
+    assert container.reload_calls >= 1, (
+        "the fail-fast path must refresh cached Docker container state before reading status"
+    )
 
 
 async def test_reclaim_wait_preserves_worker_exit_when_diagnostics_fail() -> None:
     """A diagnostics-query failure must not replace the worker-exit fault."""
+    container = _ExitedWorkerContainer()
     worker = E2EWorker(
-        container=_ExitedWorkerContainer(),  # type: ignore[arg-type]  # Why: Docker boundary double.
+        container=container,  # type: ignore[arg-type]  # Why: Docker boundary double.
         schema="tpr_reclaim_exit",
     )
 
@@ -758,14 +796,18 @@ async def test_reclaim_wait_preserves_worker_exit_when_diagnostics_fail() -> Non
         raise OSError("PostgreSQL diagnostics unavailable")
 
     with pytest.raises(RuntimeError, match="replacement worker exited before claiming") as exc:
-        await _check_replacement_claim(
+        await _poll_replacement_claim(
             worker,
             started_count=_started_count,
             failure_context=_failure_context,
+            timeout=1.0,
         )
 
     assert "failure context unavailable" in str(exc.value)
     assert "PostgreSQL diagnostics unavailable" in str(exc.value)
+    assert container.reload_calls >= 1, (
+        "the fail-fast path must refresh cached Docker container state before reading status"
+    )
 
 
 class _LoadedHeartbeatTx:

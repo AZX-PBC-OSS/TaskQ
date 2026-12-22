@@ -395,8 +395,11 @@ async def test_fork_in_a_job_body_refuses_reports_and_keeps_consuming(
 # are non-inheritable by default; close_fds=False alone would pass nothing),
 # spawn a long-lived sleeper, print its pid, and die without conn.close() -
 # a graceful close sends PostgreSQL Terminate and would release the backend
-# even with a duplicate fd. The sleeper's stdio is DEVNULL so it cannot hold
-# the parent's capture pipes open past the parent's exit.
+# even with a duplicate fd. When a marker path is supplied, the parent
+# publishes the sleeper pid atomically and stays alive for the requested
+# hold duration so a cancelling caller can tear the process group down. The
+# sleeper's stdio is DEVNULL so it cannot hold the parent's capture pipes
+# open past the parent's exit.
 _FORK_SLEEPER_SCRIPT = textwrap.dedent(
     """\
     import asyncio
@@ -404,10 +407,14 @@ _FORK_SLEEPER_SCRIPT = textwrap.dedent(
     import socket
     import subprocess
     import sys
+    import time
+    from pathlib import Path
     from urllib.parse import urlparse
 
-    dsn, app_name, close_fds_arg = sys.argv[1:4]
+    dsn, app_name, close_fds_arg, marker_arg, parent_hold_arg, sleeper_lifetime_arg = sys.argv[1:7]
     close_fds = close_fds_arg == "1"
+    parent_hold_s = float(parent_hold_arg)
+    sleeper_lifetime_s = float(sleeper_lifetime_arg)
 
     def find_pg_socket_fd(dsn):
         parsed = urlparse(dsn)
@@ -451,18 +458,46 @@ _FORK_SLEEPER_SCRIPT = textwrap.dedent(
         await conn.fetchval("SELECT 1")
         os.set_inheritable(find_pg_socket_fd(dsn), True)
         sleeper = subprocess.Popen(
-            ["sleep", "10"],
+            ["sleep", str(sleeper_lifetime_s)],
             close_fds=close_fds,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         print(sleeper.pid, flush=True)
+        if marker_arg:
+            marker = Path(marker_arg)
+            staged = marker.with_name(f".{marker.name}.{os.getpid()}.tmp")
+            staged.write_text(str(sleeper.pid))
+            os.replace(staged, marker)
+        if parent_hold_s > 0:
+            time.sleep(parent_hold_s)
         os._exit(0)
 
     asyncio.run(main())
     """
 )
+
+# The cancellation arm's parent stays alive far longer than the 10 s
+# readiness budget so cancellation, not a race against parent exit, owns the
+# teardown; the sleeper lifetime outlasts every arm budget (30 s launch, 10 s
+# readiness, 5 s backend polls) while explicit kill/killpg cleanup owns it.
+_CANCELLATION_PARENT_HOLD_S = 30.0
+_SLEEPER_LIFETIME_S = 60.0
+
+
+def _read_marker_pid(marker: Path) -> int | None:
+    """Return the sleeper PID published in *marker*, or None until complete."""
+    try:
+        raw = marker.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+    try:
+        pid = int(raw)
+    except ValueError:
+        return None
+    # pid_t is a signed 32-bit integer; reject anything os.kill would reject.
+    return pid if 0 < pid <= 2**31 - 1 else None
 
 
 def _kill_sleeper(pid: int | None) -> None:
@@ -472,8 +507,22 @@ def _kill_sleeper(pid: int | None) -> None:
         os.kill(pid, signal.SIGKILL)
 
 
-async def _run_fork_sleeper_arm(pg_dsn: str, *, application_name: str, close_fds: bool) -> int:
-    """Run one parent arm to its abrupt exit; return the spawned sleeper's pid."""
+async def _run_fork_sleeper_arm(
+    pg_dsn: str,
+    *,
+    application_name: str,
+    close_fds: bool,
+    marker: Path | None = None,
+    parent_hold_s: float = 0.0,
+    sleeper_lifetime_s: float = _SLEEPER_LIFETIME_S,
+) -> int:
+    """Run one parent arm to its abrupt exit; return the spawned sleeper's pid.
+
+    When *marker* is given, the parent publishes the sleeper pid atomically
+    there and stays alive for *parent_hold_s* before exiting; the sleeper
+    itself lives for *sleeper_lifetime_s* with explicit teardown owning
+    cleanup.
+    """
     proc = await asyncio.create_subprocess_exec(
         sys.executable,
         "-c",
@@ -481,6 +530,9 @@ async def _run_fork_sleeper_arm(pg_dsn: str, *, application_name: str, close_fds
         pg_dsn,
         application_name,
         "1" if close_fds else "0",
+        str(marker) if marker is not None else "",
+        str(parent_hold_s),
+        str(sleeper_lifetime_s),
         stdout=asyncio.subprocess.PIPE,
         stderr=asyncio.subprocess.PIPE,
         start_new_session=True,
@@ -539,42 +591,41 @@ async def _wait_for_tagged_backends(
 async def test_fork_sleeper_arm_cancellation_kills_the_spawned_sleeper(
     pg_dsn: str,
     tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Cancelling the parent wait must not orphan an already-spawned sleeper
     and the PostgreSQL backend held by its inherited descriptor."""
     marker = tmp_path / "sleeper-ready"
-    # The marker, not the child's delay, synchronizes cancellation after the
-    # sleeper exists; the delay only keeps the direct parent alive until then.
-    delayed_script = _FORK_SLEEPER_SCRIPT.replace(
-        "import sys\n",
-        "import sys\nimport time\nfrom pathlib import Path\n",
-        1,
-    ).replace(
-        "    print(sleeper.pid, flush=True)\n    os._exit(0)",
-        f"    print(sleeper.pid, flush=True)\n"
-        f"    Path({str(marker)!r}).write_text(str(sleeper.pid))\n"
-        "    time.sleep(30)\n"
-        "    os._exit(0)",
-    )
-    monkeypatch.setattr(sys.modules[__name__], "_FORK_SLEEPER_SCRIPT", delayed_script)
     suffix = new_uuid().hex[:12]
     tag = f"fork_cancel_{suffix}"
     counter_conn = await asyncpg.connect(
         pg_dsn, server_settings={"application_name": f"fork_count_{suffix}"}
     )
-    arm = asyncio.create_task(_run_fork_sleeper_arm(pg_dsn, application_name=tag, close_fds=False))
+    arm = asyncio.create_task(
+        _run_fork_sleeper_arm(
+            pg_dsn,
+            application_name=tag,
+            close_fds=False,
+            marker=marker,
+            parent_hold_s=_CANCELLATION_PARENT_HOLD_S,
+        )
+    )
 
     async def _sleeper_ready() -> bool:
         if arm.done():
             await arm
-        return marker.exists()
+        return _read_marker_pid(marker) is not None
 
     try:
         await wait_for_condition(
             _sleeper_ready,
-            description="the child script to spawn its sleeper",
+            description="the child script to publish a readable sleeper pid marker",
             timeout=10.0,
+        )
+        await _wait_for_tagged_backends(
+            counter_conn,
+            tag,
+            description="the live parent arm to hold its tagged PG backend",
+            expected=1,
         )
         arm.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -584,16 +635,19 @@ async def test_fork_sleeper_arm_cancellation_kills_the_spawned_sleeper(
             tag,
             description="cancellation to kill the sleeper and release its PG backend",
             expected=0,
-            timeout=1.0,
         )
     finally:
-        if not arm.done():
-            arm.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await arm
-        if marker.exists():
-            _kill_sleeper(int(marker.read_text()))
-        await counter_conn.close()
+        try:
+            marker_pid = _read_marker_pid(marker)
+            if not arm.done():
+                arm.cancel()
+            completed_pid: int | None = None
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                completed_pid = await arm
+            _kill_sleeper(marker_pid)
+            _kill_sleeper(completed_pid)
+        finally:
+            await counter_conn.close()
 
 
 async def test_close_fds_false_child_holds_the_backend_alive_after_the_parent_dies(
