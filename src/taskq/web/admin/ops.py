@@ -72,6 +72,7 @@ from taskq.web.admin._factory import (
     validate_csrf,
 )
 from taskq.web.admin._pool_backend import AdminMutationBackend
+from taskq.web.admin._state import get_or_create_admin_runtime_state
 
 logger = structlog.get_logger("taskq.web.admin.ops")
 
@@ -308,15 +309,6 @@ async def _fetch_redis_rl_state(
 
 def register(router: APIRouter) -> None:
     """Attach schedules, rate-limits, and reservations routes to *router*."""
-
-    # Per-router run-now fire-policy disclosures: each (kind, actor) pair
-    # warns once for this router, never per request, so an operator
-    # re-triggering a schedule never re-logs the same gap. Router-scoped
-    # closure state, never module state: two routers in one process keep
-    # independent disclosures. Bounded by construction -- both entries for
-    # a given actor require an actor_config row the handler already
-    # fetched.
-    fire_policy_gaps_warned: set[tuple[str, str]] = set()
 
     @router.get("/schedules", response_class=HTMLResponse)
     async def schedules_page(  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator; pyright cannot see the route registration.
@@ -633,6 +625,17 @@ def register(router: APIRouter) -> None:
                 ),
             )
             policy = fire_policies.get(actor) if fire_policies is not None else None
+            # Per-app run-now fire-policy disclosures: each (kind, actor) pair
+            # warns once for the app serving this request, never per request,
+            # so an operator re-triggering a schedule never re-logs the same
+            # gap. The latch lives on the app's runtime state rather than this
+            # router's closure, so apps sharing one compiled router keep
+            # independent disclosures. Bounded by construction -- both entries
+            # for a given actor require an actor_config row the handler
+            # already fetched.
+            fire_policy_gaps_warned = get_or_create_admin_runtime_state(
+                request.app.state
+            ).fire_policy_gaps_warned
             if policy is None:
                 mapping_otherwise_unannounced = fire_policies is not None or not hasattr(
                     request.app.state, "taskq_actor_fire_policies"
@@ -655,7 +658,8 @@ def register(router: APIRouter) -> None:
                         ),
                         remedy=(
                             "project the actor's declaration into the "
-                            "mapping: create_router(actor_fire_policies=...)"
+                            "mapping: create_router(actor_fire_policies=...) "
+                            "or AdminBlueprint.bind(actor_fire_policies=...)"
                         ),
                     )
             else:

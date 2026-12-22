@@ -1536,3 +1536,74 @@ def test_importing_the_testing_package_loads_no_driver_or_optional_extra() -> No
     assert completed.returncode == 0, completed.stderr
     leaked = completed.stdout.split()
     assert leaked == [], f"importing taskq.testing pulled optional dependencies: {leaked}"
+
+
+def test_importing_taskq_does_not_pull_the_fastapi_extra() -> None:
+    """The top-level package must stay importable without ``taskq[fastapi]``."""
+    script = textwrap.dedent(
+        """
+        import sys
+
+        import taskq
+
+        print("leaked" if "fastapi" in sys.modules else "clean")
+        """
+    )
+    completed = subprocess.run(  # noqa: S603  # Why: fixed argv, no shell - this file's own literal import script on the current interpreter; no untrusted input.
+        [sys.executable, "-c", script],
+        capture_output=True,
+        text=True,
+        timeout=120,
+        cwd=Path(__file__).resolve().parents[1] / "src",
+        check=False,
+    )
+    assert completed.returncode == 0, completed.stderr
+    assert completed.stdout.strip() == "clean", (
+        f"importing taskq pulled fastapi: {completed.stdout}"
+    )
+
+
+# -- Admin compile/bind surface --
+
+_ADMIN_EXPORTS = [
+    "UI_POOL_MAX",
+    "ActorFirePolicy",
+    "ActorFirePolicyLike",
+    "AdminBlueprint",
+    "AdminBundle",
+    "AdminPoolUnavailableError",
+    "compile_admin_router",
+    "create_router",
+    "get_base_path",
+    "get_csrf_token",
+    "get_pg_pool",
+    "get_principal",
+    "get_redis_client",
+    "get_schema",
+    "get_settings",
+    "get_stream_pool",
+    "get_templates",
+    "get_workflow_app",
+    "project_actor_fire_policy",
+    "setup_admin_state",
+    "teardown_admin_state",
+    "validate_csrf",
+]
+
+
+def test_admin_public_surface_exports_only_the_compiled_blueprint_additions() -> None:
+    """``taskq.web.admin.__all__`` carries ``AdminBlueprint`` and
+    ``compile_admin_router``, alphabetical, with no other public additions."""
+    pytest.importorskip("fastapi")
+    pytest.importorskip("jinja2")
+
+    import taskq.web.admin as admin_mod
+    from taskq.web.admin import _factory  # pyright: ignore[reportPrivateUsage]  # Why: identity is what the export promises, and the definition lives in the private factory module.
+
+    assert admin_mod.__all__ == _ADMIN_EXPORTS
+    assert len(admin_mod.__all__) == len(set(admin_mod.__all__))
+    assert admin_mod.AdminBlueprint is _factory.AdminBlueprint
+    assert admin_mod.compile_admin_router is _factory.compile_admin_router
+    for name in ("AdminBlueprint", "compile_admin_router"):
+        assert not hasattr(taskq, name), name
+        assert name not in taskq.__all__, name

@@ -24,7 +24,7 @@ Every retained runnable benchmark and its exact command:
 | `batch_reset_hotspot.py` | Per-job failure-counter reset cost on the batch-heavy terminal path plus `pg_stat_statements` share (needs an accessible PostgreSQL) | `uv run --no-sync python benchmarks/batch_reset_hotspot.py --jobs 2000 --batch-size 200` |
 | `hotpath_load.py` | Profiling harness for a real worker under sustained load: worker, client, and orchestrate roles with cProfile, tracemalloc, `pg_stat_statements`, and idle-loop query sampling. Writes `results/hotpath-profile.json` | `uv run --no-sync python benchmarks/hotpath_load.py orchestrate --dsn "$TASKQ_PG_DSN" --schema tq_bench_hotpath --jobs 20000` |
 | `loglevel_comparison.py` | Measures the CPU delta of `TASKQ_LOG_EVENTS_LEVEL=warning` on a real worker draining continuously enqueued jobs. Writes `results/loglevel-cpu-delta.{json,md}` | `uv run --no-sync python benchmarks/loglevel_comparison.py orchestrate --dsn "$TASKQ_PG_DSN" --jobs 4000` |
-| `bench_hotspots.py` | In-process A/B harness (DI solver, JSONB, decode, cron, row decode, retry, keyed eviction) with interleaved batches and correctness assertions | `uv run --no-sync python benchmarks/bench_hotspots.py [--only di,jsonb] [--profile di] [--stall]` |
+| `bench_hotspots.py` | In-process A/B harness (DI solver, JSONB, decode, cron, row decode, retry, keyed eviction, admin router marginal bind+include) with interleaved batches and correctness assertions | `uv run --no-sync python benchmarks/bench_hotspots.py [--only di,jsonb,admin] [--profile di] [--stall]` |
 | `run_bench.py` | CLI runner around `bench_hotspots.py`: structured results, saved baselines, JSON output, and local baseline comparison | `uv run --no-sync python benchmarks/run_bench.py [--only di] [--stall] [--json]` |
 | `bench_structlog_ctx.py` | Structlog contextvars, span-context, and per-line render cost with I/O excluded | `uv run --no-sync python benchmarks/bench_structlog_ctx.py [--json]` |
 | `stress_dispatch.py` | Per-job dispatch CPU-path stress without PostgreSQL or network; prints jobs/sec | `uv run --no-sync python benchmarks/stress_dispatch.py` |
@@ -122,6 +122,18 @@ make bench-stall                    # plus event-loop stall probes
 
 Every A/B run writes `results/run-<iso-ts>-<shortsha>.json` (gitignored).
 
+The `admin` group compares the marginal bind+include cost of adding one app
+to an admin mount: A is `AdminBlueprint.bind(...)` on an already-compiled
+blueprint plus `FastAPI().include_router(...)`, and B is the full
+`create_router(...)` factory plus `include_router(...)`, for workflows on and
+off. The one-time blueprint compile and any `setup_admin_state(...)` call sit
+outside the timed region, so the ratio is not total first-boot assembly.
+Lower A is better, so a reported `speedup` below 1 is expected. The
+correctness assertion checks that both paths produce the same route-table
+fingerprint and that repeated binds allocate distinct per-app caches and
+templates. FastAPI's lazy first-dispatch effective-route materialization is
+also outside the measured assembly work.
+
 ## Save a baseline
 
 ```sh
@@ -129,9 +141,18 @@ make bench-save    # or: uv run --no-sync python benchmarks/run_bench.py --save-
 ```
 
 Writes `results/baseline.json` (canonical, tracked) and
-`results/baseline-<pyver>-<shortsha>.json` (untracked copy). Re-save after
-landing an intentional perf change and commit the refreshed `baseline.json` in
-the same change.
+`results/baseline-<pyver>-<shortsha>.json` (untracked copy).
+
+Git metadata comes from the checkout containing `run_bench.py`, regardless
+of the caller's working directory. The save is gated: it refuses (exit 2,
+reasons on stderr, no baseline written) when Git cannot identify a commit,
+the working tree is dirty, `--only` selected a subset of the suite, any bench
+reports `correct: false`, or any bench's A-side spread exceeds 50% - medians
+that unstable cannot serve as the comparison reference. The run's history
+file is still written either way.
+So the workflow is: land the code change first, then run `make bench-save`
+on the clean committed tree, and commit the refreshed `baseline.json` as
+its own follow-up commit.
 
 ## Local regression comparison
 
@@ -149,11 +170,11 @@ comparison for the engineer running it, not a CI gate. The rule:
   (default 1.20x) and more than `--min-abs-delta` (default 100 ns/op).
   Requiring both conditions keeps sub-microsecond benches from flip-flopping
   on timer jitter.
-- IMPROVED is symmetric; NEW and MISSING benches are reported but do not fail
-  the comparison.
-- A correctness mismatch (`correct=False` in either run) is MISMATCH and fails
-  the comparison, because a variant that stopped being output-identical is
-  worse than a slow one.
+- IMPROVED is symmetric; NEW and MISSING benches are reported and do not fail
+  the comparison, but only when a NEW bench is correct.
+- A correctness mismatch (`correct=False` in either run, including a NEW
+  bench) is MISMATCH and fails the comparison, because a variant that stopped
+  being output-identical is worse than a slow one.
 
 ## Cross-version matrix
 
@@ -163,7 +184,8 @@ BENCH_MATRIX_VERSIONS="3.12 3.14" bash benchmarks/run_matrix.sh   # subset
 ```
 
 Creates one uv venv per version under `.bench-matrix/` (gitignored), installs
-taskq editable, runs `run_bench.py --json` in each, collects the JSONs into
+taskq editable with the `[fastapi]` extra and the profiling tools, runs
+`run_bench.py --json` in each, collects the JSONs into
 `results/matrix-<ts>/`, and prints a bench by version summary of A-side
 medians. Fail-soft: an unavailable interpreter skips that version.
 
@@ -171,7 +193,7 @@ medians. Fail-soft: an unavailable interpreter skips that version.
 
 ```sh
 make bench-profile                            # cProfile the DI bench (default hotspot)
-uv run --no-sync python benchmarks/profile_hotspot.py jsonb    # named bench: jsonb|decode|cron|rows|retry|di
+uv run --no-sync python benchmarks/profile_hotspot.py jsonb    # named bench: jsonb|decode|cron|rows|retry|di|admin
 uv run --no-sync python benchmarks/profile_hotspot.py cron --engine pyinstrument
 uv run --no-sync python benchmarks/profile_hotspot.py --engine gil-sampler
 ```
@@ -191,8 +213,8 @@ benchmarks/stress_dispatch.py`.
 ## Adding a new A/B bench
 
 Write it in `bench_hotspots.py` following the house rules, then register it in
-both `bench_hotspots.main()`'s dispatch and `run_bench.py`'s `BENCH_GROUPS` so
-the runner and local comparison see it:
+both `bench_hotspots.main()`'s dispatch and `run_bench.py`'s `BENCH_GROUP_NAMES`
+and `_bench_groups()` so the runner and local comparison see it:
 
 1. **Interleaved batches, always.** Measure A and B in alternating batches
    (`ab_bench()` does this) so thermal and frequency drift cancel; never run
@@ -207,7 +229,8 @@ the runner and local comparison see it:
    too small and timer resolution dominates; too large and interleaving stops
    canceling drift. Use `batch=1` (plus `batches`) for naturally batched work
    like 1000-row decodes; 200 to 500 for ns to microsecond-scale primitives.
-   Keep `batches` at 5 to 7 because the median needs odd counts.
+   Keep `batches` odd: 5 to 7 suits most groups, while a noisy single-op
+   assembly benchmark can use more to tighten its median.
 
 ## Results file schema
 
@@ -229,6 +252,7 @@ Written by `run_bench.py` to `results/run-*.json` and `results/baseline*.json`:
       "b_ns": 987.6,         // B-side median ns/op (the variant)
       "speedup": 3.25,       // a_ns / b_ns
       "correct": true,       // B provably output-identical to A
+      "a_spread": 0.07,      // (max-min)/median of A's batches; a save is refused above 0.50
       "note": ""             // harness annotation, travels to all tables
     }
   ],

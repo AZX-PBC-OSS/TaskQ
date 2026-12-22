@@ -73,6 +73,7 @@ from taskq.constants import (
     DEFAULT_MAX_KEYED_RESERVATIONS,
     DEFAULT_MAX_PARTITION_RESERVATIONS,
     DEFAULT_MAX_RETRY_BACKOFF,
+    DEFAULT_PROGRESS_MAX_SSE_CONNECTIONS,
     DEFAULT_PRUNE_BATCH_SIZE,
     DEFAULT_PRUNE_RETENTION,
     DEFAULT_SCHEDULE_DRAIN_STATEMENT_TIMEOUT_MS,
@@ -679,14 +680,18 @@ class TaskQSettings(DotEnvConfig):
         "semaphore.",
     )
     progress_max_sse_connections: int = Field(
-        default=50,
+        default=DEFAULT_PROGRESS_MAX_SSE_CONNECTIONS,
         ge=1,
         description="TASKQ_PROGRESS_MAX_SSE_CONNECTIONS. Maximum concurrent "
-        "per-job progress SSE streams each progress router will serve; every "
-        "mounted router enforces its own budget. Each holds a "
+        "per-job progress SSE streams each standalone progress router or admin "
+        "app will serve; each owns its own budget. Each stream holds a "
         "Redis pubsub subscription and an asyncio task for as long as the "
         "client stays connected, so an uncapped endpoint is a resource-"
-        "exhaustion surface on the app hosting the pipeline.",
+        "exhaustion surface on the app hosting the pipeline. Changing the "
+        "limit by replacing an app's admin bundle installs a fresh budget "
+        "for new streams while in-flight streams finish and release on the "
+        "old one, so old and new streams can briefly overlap during the "
+        "change.",
     )
     progress_require_auth: bool = Field(
         default=True,
@@ -833,7 +838,11 @@ class TaskQSettings(DotEnvConfig):
         "feed all answer 404, and the pages that name a workflow run render "
         "its id without a link. Workflow-row safety guards are unaffected: a "
         "workflow-owned job still refuses the generic cancel/retry/redrive "
-        "verbs. Set it for deployments that use TaskQ as a job queue only.",
+        "verbs. This switch governs create_router() and taskq ui serve; a "
+        "router built with compile_admin_router fixes its workflow surface "
+        "at compile time from the required enable_workflows parameter, and "
+        "bound settings cannot add or remove routes there. Set it for "
+        "deployments that use TaskQ as a job queue only.",
     )
     admin_ui_frame_ancestors: str = Field(
         default="none",

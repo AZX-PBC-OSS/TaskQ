@@ -15,7 +15,13 @@ Every run that executes benches also appends a history file
 ``benchmarks/results/run-<iso-ts>-<shortsha>.json`` (gitignored).
 
 Exit codes for ``--check``: 0 clean, 1 regression or correctness mismatch,
-2 missing or unusable baseline.
+2 missing or unusable baseline. ``--save-baseline`` also exits 2 when its
+validation gate refuses the run: a missing Git commit sha, a dirty working
+tree, an ``--only`` subset, any result with ``correct`` false, or any A-side
+``a_spread`` missing or above 50% - the baseline is the gate's reference, so it must record a clean
+committed sha, the full suite, and benches whose own samples were stable
+enough to compare medians against. The run's history file is still written;
+only the baseline is withheld.
 
 Pure stdlib, cross-platform (macOS/Linux/Windows), Python 3.12+.
 
@@ -44,13 +50,14 @@ import argparse
 import contextlib
 import io
 import json
+import math
 import platform
 import re
 import subprocess
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 if TYPE_CHECKING:
     import bench_hotspots as bh
@@ -64,7 +71,7 @@ sys.path.insert(0, str(_BENCH_DIR))
 # for testing compare() without a working taskq import.
 
 #: The full A/B suite, mirroring bench_hotspots.main()'s dispatch exactly.
-BENCH_GROUP_NAMES = ("di", "jsonb", "decode", "cron", "rows", "retry", "evict")
+BENCH_GROUP_NAMES = ("di", "jsonb", "decode", "cron", "rows", "retry", "evict", "admin")
 
 
 def _bench_groups() -> dict[str, Any]:
@@ -84,6 +91,7 @@ def _bench_groups() -> dict[str, Any]:
         "rows": bh.bench_job_row_decode,
         "retry": bh.bench_retry_policy,
         "evict": bh.bench_evict_keyed,
+        "admin": bh.bench_admin_router,
     }
 
 
@@ -99,18 +107,27 @@ _STALL_LINE = re.compile(
 # ── Environment metadata (portable, fail-soft) ────────────────────────
 
 
-def _run(cmd: list[str]) -> str:
+def _run(cmd: list[str], *, cwd: Path | None = None) -> str | None:
+    """Return stdout on success, or ``None`` when the command cannot answer."""
     try:
         # S603: cmd is a fixed git query built in this module - no untrusted input.
-        proc = subprocess.run(cmd, capture_output=True, text=True, check=False)  # noqa: S603
+        proc = subprocess.run(  # noqa: S603
+            cmd, capture_output=True, text=True, check=False, cwd=cwd
+        )
     except OSError:
-        return ""
-    return proc.stdout.strip() if proc.returncode == 0 else ""
+        return None
+    return proc.stdout.strip() if proc.returncode == 0 else None
 
 
 def git_metadata() -> tuple[str, bool]:
-    sha = _run(["git", "rev-parse", "HEAD"])
-    dirty = bool(_run(["git", "status", "--porcelain"]))
+    """Return HEAD and dirty state for the checkout containing this script.
+
+    A failed status check is conservatively dirty: without a successful
+    answer, the save gate cannot certify that the measured tree is clean.
+    """
+    sha = _run(["git", "rev-parse", "HEAD"], cwd=_BENCH_DIR) or ""
+    status = _run(["git", "status", "--porcelain"], cwd=_BENCH_DIR)
+    dirty = True if status is None else bool(status)
     return sha, dirty
 
 
@@ -194,6 +211,7 @@ def collect(only: str, stall: bool) -> dict[str, Any]:
                 "b_ns": r.b_ns_per_op,
                 "speedup": r.speedup,
                 "correct": r.correct,
+                "a_spread": r.a_spread,
                 "note": r.note,
             }
         )
@@ -221,6 +239,116 @@ def write_history(doc: dict[str, Any]) -> Path:
     return path
 
 
+# ── Baseline save gate ─────────────────────────────────────────────────
+
+
+def validate_baseline_doc(doc: dict[str, Any], *, max_a_spread: float = 0.50) -> list[str]:
+    """Return every reason *doc* must not become the canonical baseline.
+
+    An empty list means the document is baseline material: a commit sha, a
+    clean tree (``git_dirty`` false), at least one result, every result
+    correct, and every A-side spread present, finite, numeric, and within
+    *max_a_spread*. The
+    spread bound exists because the gate compares medians of interleaved
+    batches: a bench whose own samples swing wider than 50% has medians
+    that can move that much between two clean runs, so saving it would
+    bake noise in as the regression reference.
+    """
+    reasons: list[str] = []
+    sha: object = doc.get("git_sha")
+    if not isinstance(sha, str) or not sha.strip():
+        reasons.append(
+            "the run has no Git commit sha: run from a committed checkout "
+            "so the baseline records the code it measures"
+        )
+    if doc.get("git_dirty") is not False:
+        reasons.append(
+            "the working tree is dirty or its cleanliness is unrecorded "
+            "(git_dirty must be false): commit the code first, then re-run "
+            "on the clean tree so the baseline records the sha it measures"
+        )
+    results: object = doc.get("results", [])
+    if not isinstance(results, list) or not results:
+        reasons.append("the run produced no results")
+        return reasons
+    for raw_row in cast("list[object]", results):
+        if not isinstance(raw_row, dict):
+            reasons.append(f"a result row is not an object: {raw_row!r}")
+            continue
+        row = cast("dict[str, Any]", raw_row)
+        name = str(row.get("name", "<unnamed>"))
+        if not row.get("correct"):
+            reasons.append(f"{name}: B is not output-identical to A (correct is false)")
+        spread: object = row.get("a_spread")
+        if not isinstance(spread, (int, float)) or isinstance(spread, bool):
+            reasons.append(f"{name}: a_spread is missing or non-numeric ({spread!r})")
+        elif not math.isfinite(spread):
+            reasons.append(
+                f"{name}: a_spread is not finite ({spread!r}); re-run on a quieter machine"
+            )
+        elif spread > max_a_spread:
+            reasons.append(
+                f"{name}: A-side spread {spread:.0%} exceeds the {max_a_spread:.0%} "
+                "baseline bound; re-run on a quieter machine"
+            )
+    return reasons
+
+
+def baseline_rejection_reasons(
+    doc: dict[str, Any], only: str, *, max_a_spread: float = 0.50
+) -> list[str]:
+    """Why a run of *only* producing *doc* must not be saved as the baseline."""
+    reasons: list[str] = []
+    wanted = {s.strip() for s in only.split(",") if s.strip()}
+    if wanted and wanted != set(BENCH_GROUP_NAMES):
+        reasons.append(
+            f"--only {only} covers a subset of the suite; the canonical "
+            "baseline must be a full run so no bench silently drops out of "
+            "the gate"
+        )
+    reasons.extend(validate_baseline_doc(doc, max_a_spread=max_a_spread))
+    return reasons
+
+
+def write_baseline(doc: dict[str, Any], results_dir: Path) -> tuple[Path, Path]:
+    """Write the canonical baseline and its versioned copy; return both paths."""
+    results_dir.mkdir(parents=True, exist_ok=True)
+    pyver = f"py{sys.version_info.major}{sys.version_info.minor}"
+    sha = str(doc.get("git_sha") or "nogit")[:7]
+    versioned = results_dir / f"baseline-{pyver}-{sha}.json"
+    canonical = results_dir / "baseline.json"
+    for path in (versioned, canonical):
+        path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
+    return canonical, versioned
+
+
+def save_baseline(
+    doc: dict[str, Any], only: str, *, results_dir: Path, announce: bool = True
+) -> int:
+    """Run ``--save-baseline``'s validation gate and write step.
+
+    Returns 0 when the baseline was written and 2 when the gate refused it,
+    printing each refusal reason to stderr. ``main`` delegates here so the
+    refusal contract - specific reasons, neither baseline file written -
+    is one seam the suite can drive on synthetic documents without running
+    benches.
+    """
+    reasons = baseline_rejection_reasons(doc, only)
+    if reasons:
+        print("error: refusing to save the canonical baseline:", file=sys.stderr)
+        for reason in reasons:
+            print(f"  - {reason}", file=sys.stderr)
+        print(
+            "the run's history file was still written; fix the causes and re-run --save-baseline",
+            file=sys.stderr,
+        )
+        return 2
+    canonical, versioned = write_baseline(doc, results_dir)
+    if announce:
+        print(f"baseline: {canonical} (copy: {versioned.name})")
+    return 0
+
+
 # ── Comparison ────────────────────────────────────────────────────────
 
 
@@ -232,12 +360,13 @@ def compare(
 ) -> tuple[list[dict[str, Any]], bool]:
     """Merge on bench name; returns (rows, failed). See module docstring for the rule.
 
-    Verdicts that never fail the gate: NEW (bench absent from the baseline)
-    and MISSING (bench absent from the current run). NEW is inevitable for a
-    freshly added bench; MISSING keeps ``--only`` subset checks viable. A
-    full run that dropped a bench therefore passes the gate with a MISSING
-    row in the table - the suite itself is code-owned, so that shows up in
-    review rather than in the exit code.
+    Verdicts that never fail the gate: NEW (a correct bench absent from the
+    baseline) and MISSING (bench absent from the current run). NEW is
+    inevitable for a freshly added correct bench; MISSING keeps ``--only``
+    subset checks viable. A full run that dropped a bench therefore passes
+    the gate with a MISSING row in the table - the suite itself is
+    code-owned, so that shows up in review rather than in the exit code. An
+    incorrect NEW row is MISMATCH and fails, like an incorrect matched row.
     """
     base_by_name = {r["name"]: r for r in baseline.get("results", [])}
     rows: list[dict[str, Any]] = []
@@ -252,11 +381,17 @@ def compare(
             "verdict": "NEW",
         }
         base = base_by_name.pop(name, None)
+        if base is not None:
+            row["baseline_ns"] = base["a_ns"]
+        if not cur.get("correct"):
+            row["verdict"] = "MISMATCH"
+            failed = True
+            rows.append(row)
+            continue
         if base is None:
             rows.append(row)
             continue
-        row["baseline_ns"] = base["a_ns"]
-        if base["a_ns"] > 0 and cur["a_ns"] > 0 and cur["correct"] and base.get("correct", True):
+        if base["a_ns"] > 0 and cur["a_ns"] > 0 and base.get("correct", True):
             ratio = cur["a_ns"] / base["a_ns"]
             abs_delta = cur["a_ns"] - base["a_ns"]
             row["delta_pct"] = (ratio - 1) * 100
@@ -339,7 +474,9 @@ def main() -> int:
         epilog=__doc__,
     )
     parser.add_argument(
-        "--only", default="", help="comma-separated subset: di,jsonb,decode,cron,rows,retry,evict"
+        "--only",
+        default="",
+        help="comma-separated subset: di,jsonb,decode,cron,rows,retry,evict,admin",
     )
     parser.add_argument("--stall", action="store_true", help="also run event-loop stall probes")
     parser.add_argument(
@@ -386,15 +523,7 @@ def main() -> int:
         print(f"\nhistory: {history_path}")
 
     if args.save_baseline:
-        _RESULTS_DIR.mkdir(parents=True, exist_ok=True)
-        pyver = f"py{sys.version_info.major}{sys.version_info.minor}"
-        sha = str(doc["git_sha"])[:7] or "nogit"
-        versioned = _RESULTS_DIR / f"baseline-{pyver}-{sha}.json"
-        canonical = _RESULTS_DIR / "baseline.json"
-        for path in (versioned, canonical):
-            path.write_text(json.dumps(doc, indent=2) + "\n", encoding="utf-8")
-        if not args.json:
-            print(f"baseline: {canonical} (copy: {versioned.name})")
+        return save_baseline(doc, args.only, results_dir=_RESULTS_DIR, announce=not args.json)
 
     if args.check is not None:
         baseline_path = Path(args.check) if args.check else _RESULTS_DIR / "baseline.json"
@@ -414,12 +543,13 @@ def main() -> int:
                 # table renderer, not in compare.
                 print_check_table(rows, args.threshold, args.min_abs_delta)
                 print(f"baseline: {baseline_path}")
-        except (ValueError, KeyError, TypeError) as exc:
-            # ValueError covers JSONDecodeError (and UnicodeDecodeError): a
-            # corrupt or wrong-shaped baseline cannot be distinguished from
-            # a missing one, so it takes the same exit code instead of an
-            # uncaught traceback whose accidental exit 1 would masquerade
-            # as a regression verdict.
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            # ValueError covers JSONDecodeError (and UnicodeDecodeError), and
+            # OSError covers an unreadable baseline: a corrupt, wrong-shaped,
+            # or unreadable baseline cannot be distinguished from a missing
+            # one, so it takes the same exit code instead of an uncaught
+            # traceback whose accidental exit 1 would masquerade as a
+            # regression verdict.
             print(f"error: baseline unusable: {baseline_path}: {exc}", file=sys.stderr)
             return 2
         return 1 if failed else 0

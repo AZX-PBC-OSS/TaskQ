@@ -61,7 +61,7 @@ host resolver is only re-invoked when its own shape permits it.
 """
 
 type ResolverKind = Literal["pg_pool", "redis_client"]
-"""The live resources a stream re-resolves; each warns once per router."""
+"""The live resources a stream re-resolves, with warning cadence set by its runtime hooks."""
 
 type _RotationTrigger = Literal["between_reads", "mid_read_error"]
 """Why a stream followed a Redis rotation: seen before a read, or raised by one."""

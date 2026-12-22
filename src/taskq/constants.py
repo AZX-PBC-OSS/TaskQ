@@ -43,6 +43,7 @@ __all__ = [
     "DEFAULT_MAX_KEYED_RESERVATIONS",
     "DEFAULT_MAX_PARTITION_RESERVATIONS",
     "DEFAULT_MAX_RETRY_BACKOFF",
+    "DEFAULT_PROGRESS_MAX_SSE_CONNECTIONS",
     "DEFAULT_PRUNE_BATCH_SIZE",
     "DEFAULT_PRUNE_RETENTION",
     "DEFAULT_PRUNE_STATEMENT_TIMEOUT_MS",
@@ -520,6 +521,15 @@ The effective value is ``TaskQSettings.admin_acquire_timeout``
 (``TASKQ_ADMIN_ACQUIRE_TIMEOUT``); this constant is that setting's default and
 the finite fallback used when no settings object is bound on ``app.state``
 (for example, a direct or hand-wired SAML replay store).
+"""
+
+DEFAULT_PROGRESS_MAX_SSE_CONNECTIONS: Final[int] = 50
+"""Default per-job progress SSE cap for one standalone router or admin app.
+
+The effective value is ``TaskQSettings.progress_max_sse_connections``
+(``TASKQ_PROGRESS_MAX_SSE_CONNECTIONS``); this constant is that setting's
+default and the fail-closed fallback used when no settings object is bound on
+``app.state``.
 """
 
 DEFAULT_CRON_PAYLOAD_FACTORY_TIMEOUT: Final[float] = 5.0

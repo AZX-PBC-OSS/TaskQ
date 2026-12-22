@@ -35,7 +35,7 @@ The settings you are most likely to touch:
 | `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` | `false` | enables dead-letter redrive |
 | `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` | `false` | enables the review-then-cancel bulk flow |
 | `TASKQ_ADMIN_BULK_CANCEL_MAX` | `500` | maximum rows one bulk cancel may write (1 to 10000) |
-| `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED` | `true` | set to `false` to remove the whole workflow surface |
+| `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED` | `true` | set to `false` to remove the whole workflow surface (governs `create_router()` and `taskq ui serve`; a `compile_admin_router(enable_workflows=...)` blueprint fixes its surface at compile time and bound settings cannot change it) |
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `true` | fail closed when no auth dependency is configured |
 | `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | global SSE connection cap |
 | `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `5.0` | seconds to wait for a pool checkout or Redis read |
@@ -84,6 +84,13 @@ rendered.
 For the full parameter table, lifespan wiring, dedicated pools, and CSRF
 details, see
 [Configuration and embedding](admin-ui/configuration-and-embedding.md).
+
+When one process builds several admin apps, such as a multi-tenant host or a
+test suite with many app factories, compile the route table once with
+`compile_admin_router()` and call `AdminBlueprint.bind()` for each app. Binding
+reuses the frozen shared router while keeping each app's settings, templates,
+caches, warning latches, and nested progress stream budget isolated. See
+[Compile once and bind per app](admin-ui/configuration-and-embedding.md#compile-once-and-bind-per-app).
 
 ## Fleet overview and main views
 
@@ -688,9 +695,10 @@ flow progress falls back to bounded polling.
 With a `session_verifier`, every admin SSE stream re-checks the session before
 its first frame and once per keepalive tick. A revoked session ends the stream.
 
-The nested per-job progress router has its own budget,
-`TASKQ_PROGRESS_MAX_SSE_CONNECTIONS` (50 default), and rejects excess
-connections with `429`. Separate mounts do not consume one another's permits.
+Each admin app's nested per-job progress routes have their own budget,
+`TASKQ_PROGRESS_MAX_SSE_CONNECTIONS` (50 default), and reject excess
+connections with `429`. Separate apps do not consume one another's permits,
+even when they share a router.
 
 ## Error behavior
 

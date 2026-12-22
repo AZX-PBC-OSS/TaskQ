@@ -93,7 +93,12 @@ collide.
 ### Custom CSRF-protected routes
 
 `get_csrf_token` and `validate_csrf` are public. Register custom routes on
-`bundle.router` before mounting it:
+`bundle.router` before mounting it when the bundle comes from `create_router()`.
+A bundle from `AdminBlueprint.bind()` shares a frozen router, so register
+independent host routes on a separate `APIRouter` and mount that alongside the
+admin router instead. Use `create_router()` when a custom route needs the
+admin's own authentication, framing, and CSRF-cookie policy; a separate router
+uses the host's policy instead.
 
 ```python no-exec - needs a live pool and a running server
 from contextlib import asynccontextmanager
@@ -442,6 +447,121 @@ The SSO sub-configs stay environment-backed even when the router's settings are
 programmatic. Pass an `OIDCAuthConfig` or `SAMLAuthConfig` factory directly for
 programmatic SSO (see [SSO](../sso.md)).
 
+## Compile once and bind per app
+
+`compile_admin_router()` separates the structural route table from per-app
+state. It compiles one frozen `AdminRouter` from seven compile-time
+parameters, reads no `TaskQSettings` or environment variable, and emits no
+startup warnings. `AdminBlueprint.bind()` then allocates one app's isolated
+state from fourteen bind-time parameters without rerunning discovery, route
+registration, or progress router construction.
+
+The compile-time parameters decide which routes exist and how they are shaped:
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `enable_workflows` | required `bool` | workflow surface switch; compilation never reads settings, so state it explicitly |
+| `auth_dependency` | `None` | FastAPI dependency on every dynamic route |
+| `dependencies` | `None` | post-auth `Depends` or `Security` entries, validated at compile time |
+| `extra_form_fields` | `None` | host field names tolerated on the strict bulk forms |
+| `base_path` | `""` | browser-visible mount prefix |
+| `include_in_schema` | `False` | whether admin and nested progress routes appear in `/openapi.json` |
+| `redirect_bare_prefix` | `False` | redirect `{base_path}` to `{base_path}/` |
+
+The bind-time parameters are the same fourteen runtime parameters
+`create_router()` accepts:
+
+| Parameter | Default | Purpose |
+|---|---|---|
+| `pg_pool` | `None` | admin primary pool for reads and pool-mediated writes |
+| `schema` | client schema or settings `schema_name` | schema the admin serves |
+| `redis_client` | `None` | live progress and rate-limit Redis client |
+| `backend` | `None` | pre-built backend for mutations |
+| `rate_limit_registry` | `None` | registry the rate-limit pages read |
+| `actor_fire_policies` | `None` | per-actor fire defaults for run-now |
+| `session_verifier` | `None` | async re-check for long-lived SSE streams |
+| `workflow_app` | `None` | mounted `WorkflowApp` for typed actions; refused when `enable_workflows=False` |
+| `login_url` | `None` | host login route for pre-auth redirects |
+| `login_next_param` | `"next"` | query parameter carrying the return path |
+| `home_url` | `None` | host home page for the access-denied page |
+| `client` | `None` | serve from a `TaskQ` client |
+| `stream_pool` | `None` | dedicated pool for `LISTEN` connections |
+| `settings` | `None` | loaded `TaskQSettings` or a field mapping |
+
+```python no-exec - needs live pools and a host auth dependency
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from taskq.web.admin import (
+    AdminBundle,
+    compile_admin_router,
+    setup_admin_state,
+    teardown_admin_state,
+)
+
+blueprint = compile_admin_router(
+    enable_workflows=True,
+    auth_dependency=require_operator,
+    base_path="/admin",
+)
+
+
+def admin_app(bundle: AdminBundle) -> FastAPI:
+    """One app bound to the shared blueprint, with its own lifespan."""
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
+        setup_admin_state(app, bundle)
+        try:
+            yield
+        finally:
+            teardown_admin_state(app)
+
+    app = FastAPI(lifespan=lifespan)
+    app.include_router(bundle.router, prefix="/admin")
+    return app
+
+
+first_app = admin_app(blueprint.bind(pg_pool=first_pool, settings=first_settings))
+second_app = admin_app(blueprint.bind(pg_pool=second_pool, settings=second_settings))
+```
+
+Rules for the compiled blueprint:
+
+- **The router is private and frozen.** `AdminBlueprint` exposes no public
+  `router` attribute: a caller obtains the mountable router only from
+  `bind()`, which has already enforced the bind-time validations and auth
+  gates. Once compiled, every public route-registration and lifecycle
+  mutator on the shared router raises `RuntimeError` with the remedies:
+  `add_api_route()`, `include_router()`, `add_route()`,
+  `add_websocket_route()`, `add_api_websocket_route()`, `mount()`,
+  `host()`, `frontend()` (where the installed FastAPI provides it), and
+  `add_event_handler()` - which also covers every HTTP, WebSocket, and
+  event decorator, since they all delegate to those base methods. Register
+  host routes on a separate `APIRouter`, or use `create_router()` for an
+  app-local mutable router.
+  `app.include_router(bundle.router, prefix=...)` remains supported, and
+  `create_router()` still returns an unfrozen router.
+- **Compilation does not gate; binding does.** Under a production
+  environment, `compile_admin_router(auth_dependency=None)` succeeds by
+  itself, while `bind()` raises the fail-closed admin or progress auth
+  `RuntimeError` unless the bound settings suppress that gate. A suppressed
+  gate or a dev environment logs the admin and progress no-auth warnings at
+  bind time.
+- **Each bind is isolated and repeatable.** Every `bind()` allocates fresh
+  templates, clock offset, Redis health cache, fleet snapshot memo, and
+  bundle warning latches. The mutable per-app runtime latches and nested
+  progress SSE budget live on `app.state.taskq_runtime_state`; repeated setup
+  and bundle replacement adopt the same runtime within one app lifespan, and
+  `teardown_admin_state()` removes it for the next lifespan. Any number of
+  apps can bind the same blueprint.
+- **Bound settings cannot change structure.** The `enable_workflows`
+  compile-time choice governs every bundle; a bound
+  `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED` does not add or remove routes, and
+  `workflow_app` is refused when the blueprint disabled the workflow surface.
+
 ## Subpaths and reverse proxies
 
 `base_path` is the browser-visible prefix, not necessarily the router's
@@ -485,17 +605,22 @@ route and can replace the header; append rather than assign if you own one.
 
 ## Customization boundaries
 
-- **Workflow surface.** `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED=false` or
-  `enable_workflows=False` removes the Workflows tab, `/workflows*`,
-  `/api/runs/*`, the flow progress stream, and `/sse/holds`. Those paths answer
-  `404`. Workflow-row cancel, retry, and redrive guards stay in force. Passing
-  `workflow_app` with the surface disabled raises `ValueError`.
+- **Workflow surface.** `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED=false` (or
+  `create_router(enable_workflows=False)`) removes the Workflows tab,
+  `/workflows*`, `/api/runs/*`, the flow progress stream, and `/sse/holds`.
+  Those paths answer `404`. Workflow-row cancel, retry, and redrive guards
+  stay in force. Passing `workflow_app` with the surface disabled raises
+  `ValueError`. A compiled blueprint fixes this surface at compile time
+  (`compile_admin_router(enable_workflows=False)`), and bound settings
+  cannot add or remove routes there.
 - **Bare-prefix redirect.** Covered above.
 - **Public dependencies.** `taskq.web.admin` exports `get_pg_pool`,
   `get_stream_pool`, `get_schema`, `get_settings`, `get_redis_client`,
   `get_templates`, `get_base_path`, `get_principal`, `get_workflow_app`,
-  `get_csrf_token`, and `validate_csrf`. A host route on `bundle.router` reads
-  the same live resources through them.
+  `get_csrf_token`, and `validate_csrf`. A host route on a mutable
+  `create_router()` bundle's `bundle.router` reads the same live resources
+  through them; a compiled blueprint's router is frozen, so its hosts
+  register their routes on a separate `APIRouter` instead.
 - **Host state.** The admin stores resources under `taskq_*` names on
   `app.state`, so it does not clobber `app.state.settings`, `templates`,
   `pg_pool`, or `backend`. The keys it uses include `taskq_pg_pool`,
@@ -504,14 +629,28 @@ route and can replace the header; append rather than assign if you own one.
   `taskq_rate_limit_registry`, `taskq_actor_fire_policies`,
   `taskq_session_verifier`, `taskq_workflow_app`, `taskq_workflows_enabled`,
   `taskq_pool_backend`, `taskq_db_clock_offset`,
-  `taskq_redis_health_cache`, `taskq_fleet_snapshot_memo`, and
-  `taskq_listen_budget`.
+  `taskq_redis_health_cache`, `taskq_fleet_snapshot_memo`,
+  `taskq_runtime_state`, and `taskq_listen_budget`.
+- **Runtime isolation.** `taskq_runtime_state` owns the app's cookie,
+  progress, and run-now fire-policy warning latches and its nested
+  progress SSE budget. Repeated setup and bundle replacement adopt the
+  same runtime within one app lifespan; teardown removes it so the next
+  lifespan starts fresh. Two admin apps do not share these latches or
+  stream permits, even when they share a router. Sharing a legacy
+  `create_router()` bundle across apps isolates these runtime latches and
+  budgets but still shares the bundle's own caches, templates, and
+  polling; use `AdminBlueprint.bind()` per app for full isolation.
 - **Cache isolation.** `taskq_db_clock_offset`, `taskq_redis_health_cache`, and
-  `taskq_fleet_snapshot_memo` are per-app caches. `taskq_fleet_snapshot_memo`
-  holds the 5 s single-flight snapshots shared by the fleet console,
-  `/admin/api/fleet`, and `/admin/insights` (keyed separately per surface,
-  window, and wait grouping). Two admin apps in one process never share another
-  app's clock offset, Redis verdict, or snapshots.
+  `taskq_fleet_snapshot_memo` are owned per `AdminBundle` and published on
+  `app.state` at setup. `taskq_fleet_snapshot_memo` holds the 5 s single-flight
+  snapshots shared by the fleet console, `/admin/api/fleet`, and
+  `/admin/insights` (keyed separately per surface, window, and wait grouping).
+  Apps bound from a blueprint with `AdminBlueprint.bind()` each get distinct
+  caches, so they never share clock offsets, Redis verdicts, or snapshots.
+  A legacy `create_router()` bundle mounted on multiple apps still shares that
+  bundle's caches, and its snapshot memo entries can retain the pool they were
+  read through; see the Runtime isolation caveat above and call
+  `AdminBlueprint.bind()` per app for full isolation.
 
 ## Related documentation
 

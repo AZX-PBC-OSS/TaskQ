@@ -140,3 +140,61 @@ def test_every_router_factory_fails_closed_without_auth_outside_dev(
         factory = discovered[qualname]
         with pytest.raises(RuntimeError, match="auth"):
             _invoke_without_auth(factory, qualname)
+
+
+def test_compiled_admin_blueprint_gates_at_bind_not_at_compile(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """``compile_admin_router`` reads no settings, so it cannot gate; ``bind``
+    carries the fail-closed admin gate for the bound settings."""
+    from taskq.web.admin import compile_admin_router
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "production")
+    blueprint = compile_admin_router(enable_workflows=True)
+
+    with pytest.raises(RuntimeError, match="admin UI requires auth_dependency"):
+        blueprint.bind(_STUB_ARGS["pg_pool"])
+
+
+def test_compiled_admin_blueprint_bind_enforces_the_progress_auth_gate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When only the progress gate requires auth, ``bind`` refuses with the
+    progress router's remedy after the admin gate is suppressed."""
+    from taskq.web.admin import compile_admin_router
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", "production")
+    monkeypatch.setenv("TASKQ_ADMIN_UI_REQUIRE_AUTH", "false")
+    monkeypatch.setenv("TASKQ_PROGRESS_REQUIRE_AUTH", "true")
+    blueprint = compile_admin_router(enable_workflows=True)
+
+    with pytest.raises(RuntimeError, match="progress router requires auth_dependency"):
+        blueprint.bind(_STUB_ARGS["pg_pool"])
+
+
+@pytest.mark.parametrize(
+    ("environment", "suppress"),
+    [("dev", False), ("production", True)],
+    ids=["dev-environment", "suppressed-production"],
+)
+def test_compiled_admin_blueprint_bind_logs_both_no_auth_warnings_when_suppressed(
+    environment: str,
+    suppress: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    structlog_capture: list[dict[str, Any]],
+) -> None:
+    """The gates are the only difference: a bind that is allowed to serve
+    without auth logs both the admin and progress warnings."""
+    from taskq.web.admin import compile_admin_router
+
+    monkeypatch.setenv("TASKQ_ENVIRONMENT", environment)
+    if suppress:
+        monkeypatch.setenv("TASKQ_ADMIN_UI_REQUIRE_AUTH", "false")
+        monkeypatch.setenv("TASKQ_PROGRESS_REQUIRE_AUTH", "false")
+    blueprint = compile_admin_router(enable_workflows=True)
+
+    blueprint.bind(_STUB_ARGS["pg_pool"])
+
+    events = {entry.get("event") for entry in structlog_capture}
+    assert "admin-ui-no-auth" in events
+    assert "progress-router-no-auth" in events
