@@ -53,11 +53,11 @@ class PublishApproval(BaseModel):
     note: str = ""
 
 
-async def enrich_body(ctx: StepContext, params: DocIn) -> dict:
+async def enrich_body(ctx: StepContext, params: DocIn) -> dict[str, str]:
     return {"enrichment": f"enriched({params.doc_id})"}
 
 
-async def review_body(ctx: StepContext, enriched: dict) -> dict:
+async def review_body(ctx: StepContext, enriched: dict[str, str]) -> dict[str, str]:
     # The hold: the slot releases, and a pod restart changes nothing because
     # the approval is a row. The resume delivers the typed payload or Expired.
     outcome = await ctx.wait_signal(PublishApproval, timeout_s=86400.0)
@@ -72,7 +72,7 @@ app = WorkflowApp()
 
 
 @app.workflow("doc_ingest")
-def doc_ingest() -> Promise[object]:
+def doc_ingest() -> Promise[dict[str, str]]:
     enriched = step(enrich_body, DocIn(doc_id="d1"), key="enrich")
     reviewed = step(review_body, enriched, key="review")
     return build(reviewed)

@@ -689,7 +689,7 @@ app = WorkflowApp()
 
 
 @app.workflow("pipeline")
-def pipeline() -> Promise[object]:
+def pipeline() -> Promise[list[str]]:
     docs = step(ingest, ["a", "bb"], key="ingest")
     enriched = map_source(docs, enrich)
     return build(step(publish, enriched, key="publish"))
@@ -737,7 +737,7 @@ app = WorkflowApp()
 
 
 @app.workflow("adder")
-def adder() -> Promise[object]:
+def adder() -> Promise[Total]:
     return build(step(add_body, 20, 22, key="add"))
 
 
@@ -793,7 +793,7 @@ app = WorkflowApp()
 
 
 @app.workflow("approval")
-def approval() -> Promise[object]:
+def approval() -> Promise[str]:
     return build(step(approval_body, key="approve"))
 
 
@@ -838,7 +838,7 @@ app = WorkflowApp()
 
 
 @app.workflow("timer")
-def timer() -> Promise[object]:
+def timer() -> Promise[str]:
     return build(step(timer_body, key="timer"))
 
 
@@ -893,7 +893,7 @@ wait_app = WorkflowApp()
 
 
 @wait_app.workflow("wait")
-def wait_workflow() -> Promise[object]:
+def wait_workflow() -> Promise[str]:
     return build(step(wait_forever_body, key="wait"))
 
 
@@ -901,7 +901,7 @@ fail_app = WorkflowApp()
 
 
 @fail_app.workflow("fail")
-def fail_workflow() -> Promise[object]:
+def fail_workflow() -> Promise[str]:
     return build(step(failing_body, key="fail"))
 
 

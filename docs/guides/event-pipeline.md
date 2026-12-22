@@ -141,7 +141,7 @@ app = WorkflowApp()
 
 
 @app.workflow("screen_router")
-def screen_router() -> Promise[object]:
+def screen_router() -> Promise[None]:
     return build(chain_source(CHAIN, source_body, key="screen_source"))
 
 
@@ -238,7 +238,7 @@ collecting them:
 
 ```python no-exec - excerpt from examples/workflows.py
 @wf_app.workflow("doc_ingest")
-def doc_ingest() -> Promise[object]:
+def doc_ingest() -> Promise[PublishReport]:
     ingested = step(
         ingest_body,
         IngestBatch(doc_ids=list(DEMO_DOCS)),
@@ -249,6 +249,10 @@ def doc_ingest() -> Promise[object]:
     enriched = map_source(ingested, enrich_item, queue="demo-enrich", max_attempts=3)
     ...
 ```
+
+The shipped `examples/workflows.py` still annotates this builder
+`Promise[object]` until `examples/` is swept to narrower types; the wiring's
+terminal is `PublishReport`.
 
 The map attaches to the source node, and its finalize forks the children, so
 the item count is a runtime fact: a source returning 7 items creates 7 child
@@ -263,9 +267,13 @@ down. The shipped answer is a declared per-workflow bound:
 
 ```python no-exec - excerpt: the bound is declared on the workflow
 @wf_app.workflow("doc_screen_router", max_in_flight=6)
-def doc_screen_router() -> Promise[object]:
+def doc_screen_router() -> Promise[None]:
     return build(chain_source(SCREEN_CHAIN, _screen_source_body, key="screen_source"))
 ```
+
+The wiring's terminal is `Promise[None]` from `chain_source(...)`; the shipped
+`examples/workflows.py` keeps `Promise[object]` here until `examples/` is
+swept to narrower types.
 
 When the bound is hit, the failure order is deliberate: observability degrades
 first, correctness never. A page wider than the bound is refused outright. A

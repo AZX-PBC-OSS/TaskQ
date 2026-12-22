@@ -131,8 +131,9 @@ type OmittedReason = Literal[
     "result_expired",
     "not_succeeded",
 ]
+"""Why an upstream parent value was omitted from a resolved I/O view."""
 type TraceKind = Literal["step.created", "step.started", "step.finished", "decision"]
-
+"""The kinds of row in a run's chronological execution trace."""
 #: The bound checkout/pool-acquire default (matches the sibling inspection read seams).
 _DEFAULT_ACQUIRE_TIMEOUT_S: Final[float] = 5.0
 _DEFAULT_WALK_BUDGET: Final[WalkBudget] = WalkBudget()
@@ -808,7 +809,12 @@ class RunReviewer:
         The source root's declared workflow name is resolved against the
         reviewer's ``workflow_app`` before any write transaction opens; an
         absent app or unknown workflow raises
-        :class:`~taskq.workflows.ForkWorkflowMismatchError`.
+        :class:`~taskq.workflows.ForkWorkflowMismatchError`. Requires a
+        terminal source (``succeeded``, ``failed``, or ``cancelled``) and at
+        least one of ``overrides``, ``from_steps``, or an explicit ``input``
+        (with ``UNSET`` as the omission sentinel). See
+        :meth:`FlowRunner.fork_run` and the run review guide for the full
+        contract and typed refusals.
         """
         from taskq.workflows._sql import WorkflowSql
 
@@ -999,7 +1005,11 @@ class RunReviewer:
         cursor: str | None = None,
         limit: int = 50,
     ) -> Page[ForkLink]:
-        """Return one ``(created_at, id)`` keyset page of child forks of *run_id*."""
+        """Return one ``(created_at, id)`` keyset page of child forks of *run_id*.
+
+        Child forks are ordered newest first. ``cursor_for_fork(link)`` anchors
+        the next page on one ``ForkLink``.
+        """
         run = coerce_job_id(run_id, what="run_id")
         after = _parse_fork_cursor(cursor)
         page_limit = validate_limit(limit)
@@ -1040,12 +1050,28 @@ class RunReviewer:
         The compared steps are capped at *max_steps* (the exact total is
         reported through ``total_steps``/``truncated``); rows beyond the cap
         never touch metadata or TOAST, and error text is compared as an md5
-        receipt rather than crossing the wire.
+        receipt rather than crossing the wire. Classification is symmetric
+        across ``(a, b)`` and ``(b, a)``; paired status, error, route, code,
+        and structural-metadata differences are never masked by fork
+        provenance. ``unchanged_seeded`` requires linked copy provenance: a
+        direct copy, a sibling copy of the same source row, or a fork of a
+        fork copying an overridden source.
 
-        When ``value_targets`` is supplied, legacy or hash-mismatched
-        ``"unknown"`` targets resolve through one batched in-PostgreSQL
-        ``a.result = b.result`` comparison bounded by ``max_value_bytes``;
-        result bytes never cross the wire.
+        ``value_status`` uses ``wf_result_hash`` only when both rows carry the
+        same algorithm version. Direct or shared copied-value provenance can
+        establish ``seeded_identical`` even for a legacy source, but differing
+        comparable hashes still report ``different`` when a source was replayed
+        after forking. Other legacy pre-hash rows remain ``unknown``; a legacy
+        row with no stored ``result_size_bytes`` still holds a comparable
+        result, while ``unavailable`` marks a side with no persisted result at
+        all. Matching ``result_size_bytes`` alone never establishes equality.
+
+        When ``value_targets`` is supplied (up to 16), legacy or
+        hash-mismatched ``unknown`` targets resolve through one batched
+        in-PostgreSQL ``a.result = b.result`` comparison bounded by
+        ``max_value_bytes``; legacy rows without a stored size get their exact
+        size computed inside PostgreSQL before the budget is charged, overflow
+        targets report ``too_large``, and result bytes never cross the wire.
         """
         run_a_id = coerce_job_id(run_a, what="run_a")
         run_b_id = coerce_job_id(run_b, what="run_b")
@@ -1185,10 +1211,25 @@ class RunReviewer:
     ) -> StepDiffView:
         """Diff one step's redacted, walk-budgeted presentation views.
 
+        Both step views load exclusively through ``get_step_io_view``, with
+        the built-in redaction, the workflow's ``redact=`` hook, and walk
+        budgeting. The result emits a deterministic list of ``StepDiffOp``
+        path operations (``path``, ``kind``, ``a_value``, ``b_value``) capped
+        at ``max_diff_ops``. ``StepDiffView.truncated`` is true when the
+        operation limit stopped the structural diff, the value walk budget cut
+        one or more inspected values (input, result, capture, or any hydrated
+        upstream), or an upstream parent was omitted by the byte budget or the
+        parent-count limit (``omitted_reason="budget_exceeded"`` or
+        ``"parent_limit"``), so identical bounded prefixes are never reported
+        as full equality. Parents omitted because they never succeeded or
+        their result expired carry no comparable value and do not mark the
+        diff truncated.
+
         *max_total_bytes* bounds the aggregate upstream hydration per side
-        (``None`` leaves it unbounded); parents over the bound are omitted
-        with ``omitted_reason="budget_exceeded"`` and still appear in the
-        structural diff.
+        (``None`` leaves it unbounded); parents over the bound appear with
+        ``omitted_reason="budget_exceeded"`` and remain represented in the
+        structural path diff, which also compares ``has_result`` so a persisted
+        JSON ``null`` and an absent result are never equated.
         """
         run_a_id = coerce_job_id(run_a, what="run_a")
         run_b_id = coerce_job_id(run_b, what="run_b")

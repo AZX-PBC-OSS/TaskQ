@@ -329,6 +329,58 @@ class EmitBackpressure(Exception):  # noqa: N818  # Why: mandated typed control-
     deliberately outside ``Snooze``/``RetryAfter`` and the failure ladder.
     ``backpressure_timeout_s`` at the public emit boundary is diagnostic-only
     compatibility input, never a failure deadline for this control.
+
+    ``@app.workflow(name, ..., max_in_flight=N)`` declares the run's
+    whole-page materialization bound. ``None`` is explicitly unbounded, and
+    the unset default is 1000. Every ``ctx.emit_batch`` call admits its whole
+    page against the run's real rows as they stand at the call: the other
+    live rows plus their valid page-width reservations, with the running
+    source's own row excluded. Every page is checked before the admission
+    lock and again under the run's intent and admission lock, so concurrent
+    emitters of one run cannot both admit past the bound. A TaskQ-owned page
+    makes its first check before opening the write transaction; a ``conn=``
+    page makes it on the caller's existing transaction before the savepoint.
+
+    When the page does not fit, the source runner parks the claimed source:
+    ``status='scheduled'`` with ``scheduled_at`` holding the park instant,
+    which is not a due date (no lease, no worker slot, no heartbeat); the
+    physical attempt is refunded so ``max_attempts`` is never consumed; the
+    current ledger claim rests ``awaited``, never ``failed``; and an exact
+    marker (``metadata.blocking_reason='backpressure'`` plus the typed
+    deferral and the version-1 record) carries the page width, bound,
+    outstanding count, and deferral and wake counters. The body's
+    ``ctx.attempt`` does not move.
+
+    Wake-up combines a threshold-created durable intent with an event-driven
+    drain. Each terminal or park event checks the exact marker once, and only
+    a marker-positive event whose oldest fitting waiter newly fits creates
+    the durable promotion intent, plus its accelerator notification, in the
+    same transaction. The drain is the producing route's own post-commit
+    call, the maintenance leader's notification, leadership or reconnect
+    branches, or the bounded maintenance-interval fallback. It promotes the
+    oldest fitting waiter to ``pending`` under the run's advisory lock,
+    attaches a durable page-width reservation, and removes the marker
+    atomically.
+
+    A reserved replay may present fewer records than its reservation and may
+    not present more. The excess raises ``EmitReservationExceededError`` with
+    nothing written.
+
+    A parked source under a terminal root is never re-armed; an operator
+    cancel terminalizes and fences it. Ordinary body errors still follow
+    their declared retry policy. Diverged cursors and poisoned pages are
+    deterministic failures instead: ``PageDivergedError`` and
+    ``MapIndexExhaustedError`` terminalize on the first attempt without
+    spending retry budget. A committed terminal-root failure after a genuine child
+    failure exhausted its retry policy, while an exact parked source still
+    holds un-emitted work (including the first page when no cursor has
+    committed, since an absent key means zero pages committed), fences the
+    parked source with the durable ``error_class='WorkflowNotDrainingError'``,
+    a string value rather than an importable class.
+
+    The admin surface renders a parked source as scheduled with the
+    backpressure marker, shown as ``deferred (backpressure)`` with the park
+    time and never a next fire, and never as a failure.
     """
 
     def __init__(self, *, page_width: int, bound: int, outstanding: int) -> None:
@@ -354,13 +406,15 @@ class EmitWakeResult:
 class EmitReservationExceededError(Exception):
     """A reserved replay presented a wider page than its reservation granted.
 
-    The excess was never granted: no child, edge, or cursor write has
-    occurred, and the reserved source is terminalized through the named
-    deterministic grant-violation route with its reservation removed. This
-    is not another backpressure park (the reservation's grant is spent
-    fencing the source, not waiting on capacity), and it is never a
-    :class:`PageDivergedError` — the idempotency arbiter did not refuse; a
-    width comparison is not an arbiter collision and never asks an operator
+    The excess was never granted: no child, edge, or cursor write has occurred,
+    and the reserved source is terminalized through the named deterministic
+    grant-violation route. A reserved replay may present fewer records than its
+    reservation granted, never more. The source terminalizes on the first
+    violation without spending retry budget, its reservation removed in the same
+    winning terminal statement. This is not another backpressure park: the
+    reservation's grant is spent fencing the source, not waiting on capacity. It
+    is never a :class:`PageDivergedError`; the idempotency arbiter did not refuse,
+    a width comparison is not an arbiter collision, and it never asks an operator
     to re-sync a cursor.
     """
 

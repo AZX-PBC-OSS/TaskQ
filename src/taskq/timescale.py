@@ -284,13 +284,6 @@ class StorageMode(StrEnum):
     TIMESCALE_TSL = "timescale-tsl"
 
 
-#: The capability consequences per mode, one line each: the same text
-#: ``taskq doctor`` renders as its first finding family and the seed of
-#: the docs' support matrix. Kept beside the detection code so a change
-#: to a mode's capability (an :func:`enable_hypertables` branch moving,
-#: a new Timescale feature being adopted) must touch this dict in the
-#: same commit — the doctor line, the docs matrix, and the behavior
-#: cannot drift apart by edit distance.
 STORAGE_MODE_SUMMARY: dict[StorageMode, str] = {
     StorageMode.TIMESCALE_TSL: (
         "hypertables + columnstore on the archive tables + policy-driven "
@@ -307,6 +300,12 @@ STORAGE_MODE_SUMMARY: dict[StorageMode, str] = {
         "row-level sweeps (bounded batch deletes)"
     ),
 }
+"""One-line capability consequence per storage mode.
+
+``taskq doctor`` renders the same text as its first finding family, and the
+support matrix in the TimescaleDB guide is derived from it, so the doctor
+line, the docs, and the implemented capability change together.
+"""
 
 
 class TimescaleDBUnavailableError(Exception):

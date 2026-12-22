@@ -87,7 +87,9 @@ ledger, so a crash between the two steps is repaired without replaying work.
 The guarantee this gives you: a node body runs at least once — a claim whose
 worker dies is reclaimed and re-run — and database effects written through the
 ledger and the composite arbiter happen exactly once. Make external side
-effects idempotent or route them through `ctx.substep`.
+effects idempotent. `ctx.substep` replays a result only after its terminal
+write commits; a crash after `fn` performs an external effect but before that
+write can repeat the effect on the next attempt.
 
 ### Cancellation is fenced
 
@@ -201,7 +203,7 @@ app = WorkflowApp()
 
 
 @app.workflow("cache_flow")
-def cache_flow() -> Promise[object]:
+def cache_flow() -> Promise[str]:
     report = step(ocr, Doc(doc_id="d1"), key="ocr", cache=True, cache_ttl=3600.0)
     return build(step(consume, report, key="consume"))
 
@@ -274,7 +276,7 @@ class Tenant(BaseModel):
 
 
 async def read_tenant(ctx: StepContext) -> Tenant:
-    return Tenant(tenant_id=ctx.input["tenant_id"])
+    return Tenant.model_validate(ctx.input)
 
 
 async def price_for(ctx: StepContext, tenant: Tenant) -> str:
@@ -285,7 +287,7 @@ app = WorkflowApp()
 
 
 @app.workflow("tenant_cache_flow")
-def tenant_cache_flow() -> Promise[object]:
+def tenant_cache_flow() -> Promise[str]:
     tenant = step(read_tenant, key="tenant")
     return build(step(price_for, tenant, key="price", cache=True, cache_ttl=3600.0))
 
@@ -399,6 +401,11 @@ terminal write plus your own idempotent domain closure; a root status of
 
 ## Run reservations and active-run limits
 
+These are the workflow-level bounds in the
+[Concurrency and fairness](../concurrency-and-fairness.md) decision guide. A node
+`reservations=` bounds that node, while a run-level declaration bounds the whole
+graph or the number of open runs.
+
 `reservations=` on a node bounds that node: the slot is taken at claim and
 returned at terminal. When a whole graph must not overlap another run's graph,
 declare the bound on the workflow instead:
@@ -422,7 +429,7 @@ async def publish(ctx: StepContext, fetched: str) -> str:
 
 
 @app.workflow("tenant_import", run_reservations=(tenant_imports,))
-def tenant_import() -> Promise[object]:
+def tenant_import() -> Promise[str]:
     fetched = step(fetch, key="fetch")
     return build(step(publish, fetched, key="publish"))
 
@@ -438,9 +445,13 @@ the root row, so every later reader sees one set of names.
 The hold belongs to the run, not the worker: the slot row has the run's root
 id and no lease or expiry, so a worker kill, a retry, a human hold, or a timer
 cannot release it. Two runs of a `slots=1` bucket never interleave their
-graphs. The slot is taken when a node is admitted and returned in the
-transaction that terminalises the root; the maintenance sweep
-`wf_run_reservation_reclaim` is the backstop for a crash between the two.
+graphs. The slot is taken when a node is admitted and released when the run
+drains. A root that terminalises with no live graph work releases its seats in
+the same transaction. An operator cancel can terminalise the root while bodies
+are still unwinding; their seats remain held until the last body finishes and
+the post-cancel drain releases them. The maintenance sweep
+`wf_run_reservation_reclaim` is the backstop for a crash between acquisition
+and release.
 
 A run-level bucket that overlaps a bucket the same workflow's nodes acquire is
 refused at compile. A child flow whose reservations intersect a live
@@ -474,7 +485,7 @@ async def ingest(ctx: StepContext) -> dict[str, int]:
 
 
 @app.workflow("tenant_ingest", max_active_runs=2)
-def tenant_ingest() -> Promise[object]:
+def tenant_ingest() -> Promise[dict[str, int]]:
     return build(step(ingest, key="ingest"))
 
 
@@ -513,7 +524,7 @@ async def reconcile(ctx: StepContext) -> dict[str, str]:
 
 
 @app.workflow("account_reconcile", unique_for=timedelta(hours=1))
-def account_reconcile() -> Promise[object]:
+def account_reconcile() -> Promise[dict[str, str]]:
     return build(step(reconcile, key="reconcile"))
 
 
@@ -586,7 +597,7 @@ async def import_rows(ctx: StepContext) -> dict[str, int]:
         body=report, policy=ExecutionPolicy(actor="reports", queue="default")
     ),
 )
-def tenant_import_report() -> Promise[object]:
+def tenant_import_report() -> Promise[dict[str, int]]:
     return build(step(import_rows, key="import"))
 
 

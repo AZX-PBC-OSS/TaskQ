@@ -556,35 +556,35 @@ def _uncovered_handle_terms(arm: RouteArm[object], handle: WorkflowActor) -> lis
 
 
 class WorkflowBuildError(TypeError):
-    """The wiring itself is malformed — refused at compile, before any
-    row exists."""
+    """The wiring itself is malformed: refused at compile, before any row
+    exists."""
 
 
 class Exit[T]:
     """Typed early-exit sentinel: a body returns ``Exit(payload)`` to
-    terminal-succeed the node with a typed result immediately so the workflow's
-    answer is decided and the remaining downstream graph does not run.
+    terminal-succeed the node immediately with a typed result, so the
+    workflow's answer is decided and the remaining downstream graph does not
+    run.
 
-    * the RUNNER UNWRAPS IT: the exited node terminal-succeeds with the
-      Exit's payload as its typed result (a plain ``T`` return is the
-      DATA result — sentinels appear only where the body's control flow
-      says so), and every non-terminal DOWNSTREAM node is marked
-      SKIPPED-WITH-the-RECORD (succeeds with ``{"skipped": true,
-      "exit_from": <node>}`` — the record never lies about the nodes
-      that didn't get to run; absorbing joins fan in the typed skip
-      item, a skip is not an attempt, zero ledger rows). All rows
-      terminal → the derivation reports the workflow COMPLETE.
-    * the LEDGER RECORDS IT: the exited node's own ledger terminal
-      carries the exit marker on the recorded result.
-    * the TYPE SURFACE: a body whose return annotation promises
-      ``Exit[DoneT]`` that returns a bare value (or a bare ``return``)
-      is the checker's MUST_ERROR — the sentinel is the annotation's
-      only valid return; a bare ``T`` return is the data result under a
-      ``T`` annotation.
+    * The runner unwraps it: the exited node terminal-succeeds with the
+      exit's payload as its typed result (a plain ``T`` return is the data
+      result; sentinels appear only where the body's control flow says so).
+      Every non-terminal downstream node is then marked skipped in the record:
+      it succeeds with ``{"skipped": true, "exit_from": <node>}``, so the
+      record never lies about the nodes that did not get to run. Absorbing
+      joins fan in the typed skip item; a skip is not an attempt and has zero
+      ledger rows. All rows terminal means the derivation reports the workflow
+      complete.
+    * The ledger records it: the exited node's own ledger terminal carries the
+      exit marker on the recorded result.
+    * The type surface: a body whose return annotation promises ``Exit[DoneT]``
+      but returns a bare value (or a bare ``return``) is a checker error,
+      because the sentinel is the annotation's only valid return. A bare ``T``
+      return is the data result under a ``T`` annotation.
 
-    An ``Exit`` falling off the graph (returned but never reaching a
-    downstream consumer) is the residual red — E2's rule owns the
-    unconsumed promise; the runner's unwrap owns the reached one."""
+    An ``Exit`` falling off the graph (returned but never reaching a downstream
+    consumer) is a residual error: E2's rule owns the unconsumed promise, while
+    the runner's unwrap owns the reached one."""
 
     __slots__ = ("payload",)
 
@@ -594,16 +594,21 @@ class Exit[T]:
 
 @dataclass(frozen=True, slots=True)
 class RouteArm[R]:
-    """One typed route arm: the arm's body + per-arm placement
-    override (``processA`` on the gpu queue, ``processB`` on the io
-    queue) + per-arm admission terms
-    (``rate_limits=[TokenBucket(...)]``; "5 concurrent" is not
-    "50/min" under varying latency). The generic ``R`` is the arm body's
-    declared return — the route's join promise solves its
-    ``Promise[list[R]]`` to the UNION of the arms' returns (the typed
-    sum). A bare ``Callable`` arm (no placement) is accepted at the verb
-    and normalized to ``RouteArm(body=fn)`` — the placement defaults to
-    the route's own (``queue=``) and the source's actor."""
+    """One typed route arm: the arm's body, a per-arm placement override
+    (``processA`` on the gpu queue, ``processB`` on the io queue), and per-arm
+    admission terms (``rate_limits=[TokenBucket(...)]``; "5 concurrent" is
+    not "50/min" under varying latency). The generic ``R`` is the arm body's
+    declared return, and the route's join promise solves its
+    ``Promise[list[R]]`` to the union of the arms' returns (the typed sum). A
+    bare ``Callable`` arm (no placement) is accepted at the verb and
+    normalized to ``RouteArm(body=fn)``: the placement defaults to the route's
+    own ``queue=`` and the source's actor.
+
+    ``priority=None`` means the arm does not override, so the source node's
+    priority resolution applies; the arm may raise or lower it freely, and
+    the derived join keeps the source's value. ``capacity_owner`` is the
+    arm's own declaration and is never inherited by the other arms or the
+    join."""
 
     body: Callable[..., Awaitable[R]]
     #: ``None`` = the source node's actor (the route carries no actor of
@@ -664,31 +669,28 @@ class RouteArm[R]:
 
 @dataclass(frozen=True, slots=True)
 class GateDecl:
-    """A node's declared HOLD gate (the compile carries it; the hold machinery runs
-    it): the signal type(s) the body waits on, the deadline policy. The
-    declaration is what the Mermaid render's ``[(hold)]`` nodes and the
-    validate warning ("a workflow that waits forever on a human") read —
-    the gate is COMPILE-VISIBLE, not discovered at runtime.
+    """A node's declared hold gate (the compile carries it and the hold
+    machinery runs it): the signal types the body waits on and the deadline
+    policy. The declaration is what the Mermaid render's ``[(hold)]`` nodes
+    and the validate warning ("a workflow that waits forever on a human")
+    read, so the gate is compile-visible rather than discovered at runtime.
 
     Timer-policy semantics: ``on_timeout="fail"`` returns the closed union's
     ``Expired`` value rather than raising; bodies that want a failure raise
     :class:`taskq.exceptions.SignalTimeoutError` when matching ``Expired``.
     Other arms (``resume_with_default`` / ``escalate``) are recorded on the
-    declaration for compile-time surfaces (such as Mermaid) without
-    introducing a second runtime path.
-    vocabulary.
+    declaration for compile-time surfaces such as Mermaid without introducing
+    a second runtime path.
 
-    the DOUBLE-TIMEOUT PRECEDENCE (the law, the timeout is DECLARED in
-    TWO places, each with its own face — the split the teardown round
-    documented and W4 enforces where statically readable):
+    The double-timeout precedence divides the declaration across two places,
+    and W4 enforces it where statically readable:
 
-    * ``GateDecl.timeout_s`` feeds the COMPILE SURFACES only: the
-      Mermaid render's hold-node deadline, W1's eternal-wait warning.
-      It never arms the runtime.
-    * the WAIT SITE's ``ctx.wait_signal(..., timeout_s=…)`` arms the
-      RUNTIME expiry (the hold row's ``expires_at``). When the two
-      disagree, the WAIT'S VALUE WINS on the rows (pinned); keep them
-      equal on purpose."""
+    * ``GateDecl.timeout_s`` feeds the compile surfaces only: the Mermaid
+      render's hold-node deadline and W1's eternal-wait warning. It never arms
+      the runtime.
+    * The wait site's ``ctx.wait_signal(..., timeout_s=...)`` arms the runtime
+      expiry (the hold row's ``expires_at``). When the two disagree, the
+      wait's value wins on the rows, so keep them equal on purpose."""
 
     name: str
     payload_models: tuple[type[BaseModel], ...]
@@ -892,20 +894,19 @@ class NodeDecl:
 class Promise[T_co]:
     """The wiring handle to one node's future result.
 
-    A promise is created only by the recorder (``step`` / ``map`` /
-    ``gather``) — never constructed directly; the data type travels ON the
-    promise (the compile's compatibility rule reads it), never through a
+    A promise is created only by the recorder (``step``, ``map``, or
+    ``gather``), never constructed directly. The data type travels on the
+    promise, where the compile's compatibility rule reads it, never through a
     runtime cast.
 
-    the COVARIANCE (the type-mechanism probes' load-bearing half — proven
-    on the checkers pinned in ``[dependency-groups].typeprobe``): the type parameter appears in no
-    method signature — a promise is only ever READ through (its result
-    flows downstream), never written — so the checkers infer COVARIANCE:
-    ``Promise[Report]`` is a ``Promise[object]``, and a consumer that
-    declares ``Promise[Config]`` REJECTS ``Promise[Report]`` (the
-    contravariant-consumer rejection — the handle-flow compat face). The
-    same covariance is what makes :func:`build`'s ``Promise[Never]``
-    residual slot refuse every real promise.
+    The type parameter is covariant because it appears in no method signature:
+    a promise is only ever read through, with its result flowing downstream,
+    never written. The checkers therefore infer covariance, so
+    ``Promise[Report]`` is a ``Promise[object]``, and a consumer declaring
+    ``Promise[Config]`` rejects ``Promise[Report]`` (the contravariant-consumer
+    rejection, which is the handle-flow compatibility face). The same
+    covariance is what makes :func:`build`'s ``Promise[Never]`` residual slot
+    refuse every real promise.
     """
 
     __slots__ = ("_data_type", "_graph", "_key")
@@ -922,8 +923,8 @@ class Promise[T_co]:
 
     @property
     def graph(self) -> BuildGraph:
-        """The recorder this promise belongs to (the verbs' backlink —
-        public read; the gather resolves its home graph through it)."""
+        """The recorder this promise belongs to (the verbs' public backlink;
+        the gather resolves its home graph through it)."""
         return self._graph
 
     @property
@@ -1441,77 +1442,96 @@ def step[R](
     cache: bool = False,
     cache_ttl: timedelta | float | None = None,
 ) -> Promise[R]:
-    """Wire one node: ``p = step(fetch_body, params)`` — the promise is
-    ``Promise[R]`` where ``R`` is the BODY's declared return (inferred —
-    the mechanism, not a cast: a PLAIN-FUNCTION body annotated
-    ``-> Report`` wires a ``Promise[Report]``). the BOUNDARY (the honest
-    edge of the promise): an ``@app.actor``-wrapped body does not carry
-    the inference — the actor handle's ``__call__`` returns ``object``
-    (the checker cannot see through the wrapper), so wiring one degrades
-    the promise to ``Promise[object]`` and the downstream decoding rides
-    the runtime validator; ``cast`` the promise at the wiring site when
-    the checker must carry the declared return.
+    """Wire one node: ``p = step(fetch_body, params)``. The promise is
+    ``Promise[R]``, where ``R`` is the body's declared return, inferred rather
+    than cast: a plain-function body annotated ``-> Report`` wires a
+    ``Promise[Report]``. The boundary is honest about the promise: an
+    ``@app.actor``-wrapped body does not carry the inference yet because the
+    actor handle's ``__call__`` returns ``object`` (the checker cannot see
+    through the wrapper). Today wiring one erases the promise to
+    ``Promise[object]``, and the downstream decoding rides the runtime
+    validator; use ``cast`` on the promise at the wiring site when the checker
+    must carry the declared return. Inferring the actor handle's parameters
+    and return through ``WorkflowActor`` is planned work so this wiring
+    keeps ``Promise[R]``.
 
-    Promise arguments become the node's incoming edges (the fan-in when
-    there are several — the join's user body IS this node's body, run
-    inside the join's finalize tx with the DECODED parent results); plain
-    arguments ride the node payload. ``skip=`` is the dispatch-time
-    predicate. ``progress_schema=`` is the node's DECLARED
-    progress payload schema (the gate-declaration pattern): the
-    body's ``ctx.progress`` data emissions are validated against it, a
-    wrong shape refused (the declaration is what makes a separate UI
-    render the emission — the context-contract law).
+    Promise arguments become the node's incoming edges (a fan-in when there
+    are several; the join's user body is this node's body, run inside the
+    join's finalize transaction with the decoded parent results), and plain
+    arguments ride the node payload. ``skip=`` is the dispatch-time predicate.
+    ``progress_schema=`` is the node's declared progress payload schema (the
+    gate-declaration pattern): the body's ``ctx.progress`` data emissions are
+    validated against it, and a wrong shape is refused. The declaration is
+    what makes a separate UI render the emission, which is the
+    context-contract rule.
 
-    ``rate_limits=`` is the node's ADMISSION TERMS (the vanilla
-    ``@actor``'s own face): the claim path
-    acquires the buckets through the same registry the vanilla pre-flight
-    reads (a denial snoozes the row budget-free — the queue-concurrency
-    fence's own path); the fork stamps the names onto the child rows so
-    the row carries its own terms.
+    ``rate_limits=`` is the node's admission terms (the vanilla ``@actor``'s
+    own face). The claim path acquires the buckets through the same registry
+    the vanilla pre-flight reads, and a denial snoozes the row budget-free
+    through the queue-concurrency fence's own path. The fork stamps the names
+    onto the child rows so each row carries its own terms.
 
-    ``cache=True`` lets this step's
-    result serve a LATER run over the same body + the same input — the
-    TEMPORAL dedup (the run-key arbiter owns the CONCURRENT one; two
-    concurrent misses both run their bodies). The cache stores on
-    TERMINAL-SUCCEEDED only (a failure never squats the address),
-    delivers a hit through the ordinary finalize (the downstream
-    decodes the same typed shape), and stamps the node row's metadata
-    with the receipt (the address + the producing run's id).
-    ``cache_ttl=`` is the in-DB expiry's seconds (default 24h).
-    DETERMINISM HAZARD, stated plainly: the cache assumes the body
-    is DETERMINISTIC for the same input — a non-deterministic body with
-    ``cache=True`` is the stale truth BY CHOICE (the address promises
-    "same body, same input"; it cannot promise the world stood still).
-    The address
-    covers the body's own source + the WIRED args — a changed HELPER is
-    invisible to the address (bump the body's own source when the
-    closure's truth changes — the documented contract), and the FLOW
-    input (``ctx.input``) never enters it. That scope is why the
-    refusals below exist: a body reading ``ctx.input`` is refused (the
-    flow input differs per run — the cross-tenant leak; a SOURCE node's
-    run input is its only input, so wire the spec IN as data or lift it
-    through an uncached upstream step's wired result), an
-    Exit-returning body is refused (the sentinel never reaches the
-    store), a typed-route source is refused at the route attachment
-    (the hit path cannot rebuild the fork), and an unverifiable body
-    source is refused (the cache cannot hash what it cannot read —
-    without the refusal the step is silently uncached).
+    ``cache=True`` lets this step's result serve a later run over the same
+    body and the same input, which is temporal deduplication (the run-key
+    arbiter owns the concurrent case; two concurrent misses both run their
+    bodies). The cache stores on terminal success only, so a failure never
+    squats the address. It delivers a hit through the ordinary finalize, so
+    the downstream decodes the same typed shape, and it stamps the node row's
+    metadata with the receipt (the address and the producing run's id).
+    ``cache_ttl=`` is the in-database expiry in seconds (default 24h).
+    Determinism hazard, stated plainly: the cache assumes the body is
+    deterministic for the same input. A non-deterministic body with
+    ``cache=True`` is stale by choice, because the address promises "same
+    body, same input" and cannot promise the world stood still. The address
+    covers the body's own source and the wired args. A changed helper is
+    invisible to the address, so bump the body's own source when the closure's
+    truth changes; this is the documented contract. The flow input
+    (``ctx.input``) never enters the address. That scope is why the refusals
+    below exist: a body reading ``ctx.input`` is refused because the flow
+    input differs per run (the cross-tenant leak); a source node's run input
+    is its only input, so wire the spec in as data or lift it through an
+    uncached upstream step's wired result. An exit-returning body is refused
+    because the sentinel never reaches the store; a typed-route source is
+    refused at the route attachment because the hit path cannot rebuild the
+    fork; and an unverifiable body source is refused because the cache cannot
+    hash what it cannot read, and without the refusal the step would be
+    silently uncached.
 
-    TWO FACES (be honest about the boundary): the checker reads the
-    HANDLE flow (R's inference, the promise threading, build's
-    ``Promise[Never]`` residuals — and the ELEMENT law on the handle:
-    ``Promise[list[Word]]`` is not ``Promise[list[str]]``, the covariant
-    promise + the invariant list). The DECODED-payload compat between a
-    producer's declared data type and this body's param types is the
-    validator's face (``validate()``'s ``E5-incompatible-consumer`` —
-    since the engine-faces fix, at the ELEMENT level too: a
-    ``list[Word]`` producer wired into a ``list[str]`` consumer refuses
-    at build) — the bodies take decoded data, not handles, so the wiring
-    call itself is erased to ``object`` and the checker cannot see the
-    edge's payload. A fallback overload cannot rescue a seam it erases:
-    the wire-type walk was probed (the corpus's wiring-site probe) and
-    the permissive ``*args: object`` overload always matched last — the
-    validate-time probe is the mechanism the reads picked."""
+    There are two type faces. The checker reads the handle flow: R's
+    inference, the promise threading, build's ``Promise[Never]`` residuals,
+    and the element rule on the handle (``Promise[list[Word]]`` is not
+    ``Promise[list[str]]``, because the promise is covariant and the list is
+    invariant). The decoded-payload compatibility between a producer's
+    declared data type and this body's parameter types is the validator's
+    face (``validate()``'s ``E5-incompatible-consumer``, at the element level
+    too: a ``list[Word]`` producer wired into a ``list[str]`` consumer is
+    refused at build). The bodies take decoded data, not handles, so the
+    wiring call itself is erased to ``object`` and the checker cannot see the
+    edge's payload; the validate-time check is the mechanism the reads use.
+
+    ``max_attempts=None`` is the unset sentinel: the wired actor handle's
+    declared ``max_attempts`` applies when it declares one, otherwise the
+    default of three attempts. Omitting the argument and passing ``3``
+    explicitly are different declarations, and an explicit step value wins
+    over the handle's. ``retry_kind=`` inherits the handle's declaration
+    when omitted. ``skip=`` is refused on a fan-out source (``map_source``
+    or ``route``) with ``E22-skip-fan-out-source``; return ``[]`` from the
+    source body instead. ``priority=`` sets the claim order for the node's
+    rows in ``jobs.priority``; ``None`` lets the actor's declaration apply,
+    or the column default ``0``. Precedence is the per-call override, then
+    the step's declaration, then the actor's, then the default.
+    ``max_concurrent=`` is the per-round admission damper seeded on the
+    cohort's ``actor_config``, not a strict cap; declare ``reservations=``
+    when the bound must hold. ``reservations=`` accepts
+    ``ConcurrencyReservation`` instances, keyed refs, or registered reservation
+    names. Boot materializes the declared instances' slot rows; a row naming an
+    unregistered reservation parks fail-closed with a loud error.
+    ``result_ttl=`` stamps the node result's in-database TTL in seconds on
+    the succeeded terminal row from the cohort's stored term.
+    ``start_to_close=`` is a per-attempt deadline in
+    ``jobs.start_to_close``. ``max_pending`` is deliberately absent from
+    the workflow surface: the engine's inserts bypass enqueue admission and
+    a claim-side gate would wedge the backlog."""
     graph = active_graph()
     keys, _data = _promise_args(args)
     node_key = key or graph.auto_key(getattr(body, "__name__", "step"))
@@ -1817,56 +1837,53 @@ def map_source[S, R](
     rate_limits: tuple[RateLimitDecl, ...] | list[RateLimitDecl] = (),
     child_driven: bool = False,
 ) -> Promise[list[R]]:
-    """Wire a MAP over *source*'s items: the source's body returns the
-    list; each item runs *body* as a FRESH job (per-item ledger
-    identity); the map's join collects — the flat ``Promise[list[R]]``
-    shape (R INFERRED from the per-item body's declared return — the
-    generic threads through every child body, the mechanism's map face).
-    The map attaches to the SOURCE node (its finalize forks the
-    children — the engine's FORK ATOMICITY); a second map on the same
-    source is refused (a node finalizes once — one fork), and so is a
-    ``skip=`` predicate on that source: the dispatch-time skip never
-    spawns the fork, so the derived join would never exist (return
-    ``[]`` from the source body when there is nothing to fan out).
+    """Wire a map over *source*'s items: the source's body returns the list,
+    and each item runs *body* as a fresh job with per-item ledger identity. The
+    map's join collects into the flat ``Promise[list[R]]`` shape, with R
+    inferred from the per-item body's declared return (the generic threads
+    through every child body). The map attaches to the source node, whose
+    finalize forks the children under the engine's fork atomicity. A second map
+    on the same source is refused because a node finalizes once and has one
+    fork, and so is a ``skip=`` predicate on that source: the dispatch-time
+    skip never spawns the fork, so the derived join would never exist. Return
+    ``[]`` from the source body when there is nothing to fan out.
 
-    the DICT FORM IS the TYPED ROUTE (the
-    per-element case): ``map_source(src, {A: fn_a, B: fn_b})`` keys the
-    arms by the source's union members' TYPES — each element runs ITS
-    type's arm as a fresh job (the fork stamps the child's placement
-    from the arm's ``RouteArm``), the child rows feed the same derived
-    join (the join-back BY CONSTRUCTION), and the join packs the arms'
-    returns — the typed sum. This lowers through the same attachment the
-    :func:`route` verb spells; the two spellings are one machinery.
-    Totality is the fence at both compile doors (the verb's refusal and
-    the validator's ``E15-route-totality``) plus the runtime loud door
-    (``RouterNotTotal``): the route's keys must cover the union's
-    members EXACTLY.
+    The dict form is the typed route's per-element case:
+    ``map_source(src, {A: fn_a, B: fn_b})`` keys the arms by the source's union
+    member types. Each element runs its type's arm as a fresh job (the fork
+    stamps the child's placement from the arm's ``RouteArm``), the child rows
+    feed the same derived join back by construction, and the join packs the
+    arms' returns into the typed sum. This lowers through the same attachment
+    the :func:`route` verb spells; the two spellings are one machinery.
+    Totality is enforced at both compile doors (the verb's refusal and the
+    validator's ``E15-route-totality``) plus the runtime loud door
+    (``RouterNotTotal``): the route's keys must cover the union's members
+    exactly.
 
-    the JOIN KEY IS DERIVED (the map has no ``key=`` param — the
-    teardown round's removal, documented in the changelog): the engine's
-    fork + the runner address the map join by the SOURCE's own key +
-    ``'.join'`` (the addressing is load-bearing across the fork's
-    atomic write set and the consumption door) — a custom join key
-    cannot be honored without a second addressing scheme. An earlier
-    revision shipped the ``key=`` param as the accept-and-REFUSE seat
-    (every value raised the build error — a param whose only possible
-    outcome is the author's own refusal is a trap, not API); the param
-    is GONE. To name the node, name the SOURCE (``step(source_body,
-    key=…)``) — the join's key follows.
+    The join key is derived: the map has no ``key=`` parameter. The engine's
+    fork and the runner address the map join by the source's own key plus
+    ``'.join'``, and that addressing is load-bearing across the fork's atomic
+    write set and the consumption door, so a custom join key cannot be honored
+    without a second addressing scheme. To name the node, name the source
+    (``step(source_body, key=...)``) and the join's key follows.
 
-    ``aggregate=`` is the map's DECLARED READ-SIDE aggregate: a PURE fn
-    over the children's decoded result rows, evaluated AT READ TIME by
-    the public aggregation reader
-    (:func:`taskq.workflows.read_map_aggregate`, answering as
-    :class:`taskq.workflows.AggregateRead`) — never a blocking fan-in (the
-    dataflow-only fence: the join node is for DATAFLOW; a
-    progress question is answered at read, unblocked, mid-flight).
+    ``aggregate=`` is the map's declared read-side aggregate: a pure function
+    over the children's decoded result rows, evaluated at read time by the
+    public aggregation reader (:func:`taskq.workflows.read_map_aggregate`,
+    answering as :class:`taskq.workflows.AggregateRead`), never a blocking
+    fan-in. The join node is for dataflow; a progress question is answered at
+    read, unblocked, mid-flight.
 
-    ``rate_limits=`` is the CHILDREN's admission terms (the admission terms — the
-    plain map's face): the fork stamps the names onto every child row;
-    the typed route's dict form carries the per-arm buckets on the
-    ``RouteArm``s instead (a route-level ``rate_limits=`` would lie about
-    which arm pays which bucket)."""
+    ``rate_limits=`` is the children's admission terms (the plain map's face):
+    the fork stamps the names onto every child row. The typed route's dict form
+    carries the per-arm buckets on the ``RouteArm`` objects instead, because a
+    route-level ``rate_limits=`` would lie about which arm pays which bucket.
+
+    ``on_failure=`` defaults to ``"fail_closed"``; ``"collect"`` absorbs
+    failed children as ``FailureInfo`` items on the join.
+    ``child_driven=True`` lets the join count terminal children from the edge
+    ledger instead of the fan-in bound, for maps past
+    ``MAX_FAN_IN_PER_JOIN``."""
     # Validate before the mapping overload lowers into _attach_route: that
     # branch returns below, so a cost-bearing ref here would otherwise bypass
     # this declaration door entirely.
@@ -2337,67 +2354,66 @@ def route[S, R](
     aggregate: Callable[[list[Any]], object] | None = None,
     child_driven: bool = False,
 ) -> Promise[list[R]]:
-    """Wire a TYPED ROUTE over *source*'s items (the graph-DSL's
-    face of the type-tagged Route): the source's body returns the
-    elements' list (``list[ImageItem | AudioItem]``), and *arms* keys the
-    union MEMBERS' types to the arm bodies — each element runs ITS type's
-    arm as a FRESH job (per-item ledger identity, the fork's child row
-    NAMING its arm: ``<source>.item:<module.qualname>``), the children
-    feed the derived ``<source>.join`` (joined back by construction),
-    and the join packs the arms' returns VERBATIM — the TYPED SUM
-    (``Promise[list[R]]``, R solved to the union of the arms' returns).
-    VERBATIM means one join element per child, the arm's return as-is:
-    an arm returning ``Report`` packs ``list[Report]``; an arm returning
-    ``list[RowOutcome]`` packs that LIST as one element (the shape
-    NESTS — the join is ``list[list[RowOutcome]]`` there, and the
-    consumer's annotation must declare the nesting or the decode dies
-    loudly). Flatten in the arm itself (return the items' unpacked sum)
-    when a flat list is wanted.
+    """Wire a typed route over *source*'s items (the graph DSL's face of the
+    type-tagged Route): the source's body returns the elements' list
+    (``list[ImageItem | AudioItem]``), and *arms* keys the union member types
+    to the arm bodies. Each element runs its type's arm as a fresh job with
+    per-item ledger identity, and the fork's child row names its arm:
+    ``<source>.item:<module.qualname>``. The children feed the derived
+    ``<source>.join``, joined back by construction, and the join packs the
+    arms' returns verbatim into the typed sum (``Promise[list[R]]``, with R
+    solved to the union of the arms' returns). Verbatim means one join element
+    per child, with the arm's return as-is: an arm returning ``Report`` packs
+    ``list[Report]``, and an arm returning ``list[RowOutcome]`` packs that list
+    as one element (the shape nests, so the join is
+    ``list[list[RowOutcome]]`` and the consumer's annotation must declare the
+    nesting or the decode fails loudly). Flatten the nested join in a
+    downstream consumer when a flat list is wanted.
 
-    An arm spelled
-    ``RouteArm(body=process_image, queue="gpu")`` stamps ITS children's
-    actor/queue — ``processA`` on the gpu queue, ``processB`` on the io
-    queue, the ROWS the receipt. A bare ``Callable`` arm defaults to the
-    route's own ``queue=`` and the source's actor. The PER-ARM ADMISSION
-    TERMS (the admission terms) ride the same shape: ``RouteArm(rate_limits=[...])``
+    An arm spelled ``RouteArm(body=process_image, queue="gpu")`` stamps its
+    children's actor and queue (``processA`` on the gpu queue, ``processB`` on
+    the io queue), and the rows are the receipt. A bare ``Callable`` arm
+    defaults to the route's own ``queue=`` and the source's actor. Per-arm
+    admission terms ride the same shape: ``RouteArm(rate_limits=[...])``
     stamps the arm's own token buckets onto its children's rows.
 
-    The arm body's declared param type IS
-    the decode's target — the jsonb element re-validates into the arm's
-    model (the typed boundary), a mis-declared arm dies LOUDLY in the
-    coercion, and a duck-typed arm (``dict``/unannotated/``Any``) is
-    refused at build (``E15-route-totality`` — the duck-shaped hole is
-    the exact face the route closes).
+    The arm body's declared parameter type is the decode's target: the jsonb
+    element re-validates into the arm's model at the typed boundary, a
+    mis-declared arm fails loudly in the coercion, and a duck-typed arm
+    (``dict``, unannotated, or ``Any``) is refused at build with
+    ``E15-route-totality``.
 
-    Totality is enforced at three boundaries: the wiring verb refuses a
-    non-total route (missing/unknown members, NAMED) before any row
-    exists; the validator's ``E15-route-totality`` re-proves the fence
-    from the compiled graph (checker-independently — the compiled graph
-    is public, mutable data); and the RUNTIME door — an element whose
-    type has no arm (the body that lied about its union), or a source
-    return that is not the declared ``list[...]`` at all (a forgotten
-    ``return``, a bare model instead of ``[model]``) — raises
-    :class:`taskq.workflows.RouterNotTotal`: the source terminal-FAILS
-    with ``error_class='RouterNotTotal'``, nothing routes, the run
-    FAILS. The skip-silent shape is DEAD: the stringly ``skip=``
-    predicate face (a decoded-dict predicate that can drop an element
-    from every arm and terminalize succeeded-having-routed-nothing) is
-    deprecated for dispatch — teach the typed route.
+    Totality is enforced at three boundaries. The wiring verb refuses a
+    non-total route before any row exists (missing or unknown members are
+    named). The validator's ``E15-route-totality`` re-validates the fence from
+    the compiled graph independently of the checker, because the compiled
+    graph is public mutable data. The runtime door raises
+    :class:`taskq.workflows.RouterNotTotal` for an element whose type has no
+    arm (a body that lied about its union) or a source return that is not the
+    declared ``list[...]`` at all (a forgotten ``return`` or a bare model
+    instead of ``[model]``): the source terminal-fails with
+    ``error_class='RouterNotTotal'``, nothing routes, and the run fails. The
+    stringly ``skip=`` predicate face is deprecated for dispatch because a
+    decoded-dict predicate can drop an element from every arm and terminalize
+    succeeded-having-routed-nothing; use the typed route.
 
-    ``map_source(src, {A: fn_a, B: fn_b})`` is this verb's dict form —
-    the same lowering (the per-element case at the map face).
+    ``map_source(src, {A: fn_a, B: fn_b})`` is this verb's dict form with the
+    same lowering for the per-element case at the map face.
 
-    the FAN-IN BOUND'S ESCAPE (``child_driven=True`` — the docshelf
-    adoption team's F6): a route/map over a corpus past
-    :data:`MAX_FAN_IN_PER_JOIN` is REFUSED
-    (:class:`taskq.workflows.FanInBoundExceededError`) — the escape is
-    the CHILD-DRIVEN join shape, declared here at the wiring (the
-    escape was reachable only through the raw ``JoinSpec`` before; the
-    verb is the authoring face): the fire counts its terminal children
-    FROM the EDGE LEDGER, never the per-joined-row counter cache, and
-    the choice is recorded on the joined node's
-    ``metadata.join_shape='child_driven'``. Prefer PARTITIONING the map
-    over the escape (the guide's fan-in section prices both)."""
+    ``child_driven=True`` is the escape from the fan-in bound. A route or map
+    over an input past :data:`MAX_FAN_IN_PER_JOIN` is refused with
+    :class:`taskq.workflows.FanInBoundExceededError`; the child-driven join
+    shape is declared here at the wiring, and the fire counts its terminal
+    children from the edge ledger rather than the per-joined-row counter
+    cache. The choice is recorded on the joined node's
+    ``metadata.join_shape='child_driven'``. Prefer partitioning the map over
+    the escape; the guide's fan-in section compares both.
+
+    ``aggregate=`` is recorded on the workflow definition and evaluated at
+    read time without writing, through
+    ``read_map_aggregate(pool, wsql, flow_id, parent_id)``. The router takes a
+    list source; a single-value ``Promise[A | B]`` is refused at build because
+    the chain step's in-body ``Route`` is the single-value routing face."""
     return cast(
         "Promise[list[R]]",
         _attach_route(
@@ -2416,14 +2432,16 @@ def route[S, R](
 def gather[R](
     promises: list[Promise[R]], *, on_failure: EdgeFailurePolicy = "fail_closed"
 ) -> Promise[list[R]]:
-    """The ALL-upstream join: ``gather([pa, pb]) → Promise[list[R]]`` —
-    the flat shape, the ELEMENT TYPE PRESERVED (a homogeneous gather over
-    ``Promise[Report]``s is a ``Promise[list[Report]]`` — the generic's
-    join face; a heterogeneous list upcasts to ``Promise[object]``
-    elements and the join degrades to ``Promise[list[object]]``
-    honestly). The join's default body packs the decoded parents; a
-    consumer of the gather's promise is the join's downstream (a NORMAL
-    step)."""
+    """The all-upstream join: ``gather([pa, pb]) → Promise[list[R]]``, the
+    flat shape with the element type preserved. A homogeneous gather over
+    ``Promise[Report]`` values is a ``Promise[list[Report]]`` (the generic's
+    join face); a heterogeneous gather infers the union of its element types,
+    so ``Report`` and ``Config`` promises join to
+    ``Promise[list[Report | Config]]``. Upcast the list at the call site
+    (``mixed: list[Promise[object]] = [p_report, p_config]``) when you want
+    ``Promise[list[object]]``. The join's default body packs the decoded
+    parents, and a consumer of the gather's promise is the join's downstream
+    (a normal step). ``gather([])`` is refused at the verb."""
     if not promises:
         raise WorkflowBuildError(
             "gather([]) is the stranded invisible join — a join over zero "
@@ -2492,6 +2510,13 @@ def chain_source(
     Source terms resolve only from this call, the source handle, and the
     compatibility kwargs; ``Chain.default_policy`` belongs to record leaves
     and is deliberately not inherited by the source.
+
+    ``source_body`` is a paged generator, and each ``ctx.emit_batch`` yield
+    is one page's emit transaction. The chain's step rows exist only from
+    the emit onward, and the runner routes them from the compiled chain
+    rather than as graph nodes. Only a compiled chain source owns
+    ``ctx.emit_batch``. ``ctx.cursor`` reads that source's committed checkpoint,
+    and the page capacity bound is the workflow's ``max_in_flight`` declaration.
     """
     graph = active_graph()
     node_key = key or chain.name
@@ -2585,7 +2610,7 @@ def chain_barrier(
     barrier is born with its own reserved dependency, so the source to
     barrier relation must never be counted as a join parent). Everything
     downstream of the barrier is stamped as post-barrier at create, and the
-    emit-capacity observation exempts those rows' dependency waits — an armed
+    emit-capacity observation exempts those rows' dependency waits: an armed
     barrier behind a full-capacity page must not deadlock its own chain.
 
     ``actor=None`` / ``queue=None`` inherit the source node's RESOLVED
@@ -2594,7 +2619,39 @@ def chain_barrier(
 
     Fail-closed in this shape: the barrier reports a summary only when every
     record has a terminal verdict, so there is no ``on_failure`` collection
-    mode to declare.
+    mode to declare. If the source fails, crashes, or poisons a page, or any
+    emitted record's chain step fails, in-flight siblings drain without a
+    peer-cancel storm. The barrier is fenced ``failed_parent``, the run fails
+    with ``UnabsorbedNodeFailure`` on the root, and downstream steps do not
+    run. For partial-success workflows, route degraded records to a fallback
+    step inside the chain, or query the chain rows directly.
+
+    The summary carries ``source_key``, ``emitted_records``,
+    ``succeeded_records``, ``failed_records``, ``cancelled_records``, and
+    ``cursor`` (the source's final committed checkpoint). The conservation
+    identity ``emitted == succeeded + failed + cancelled`` holds exactly,
+    and a record with both a failed and a succeeded hop counts once, in
+    ``failed_records``. The barrier body verifies conservation, zero live
+    records, and one group per emitted record before returning, and fails
+    on any discrepancy.
+
+    The barrier waits for every emitted record's chain steps to reach a
+    terminal state, including steps parked in ``ctx.wait_signal`` or
+    ``ctx.wait_until`` and awaited ``ctx.spawn_flow(...).wait()`` child
+    flows. It does not wait for detached fire-and-forget ``spawn_flow``
+    children or for asynchronous terminal effects declared with
+    ``RetrySpec(on_exhaustion=...)``.
+
+    The barrier is created armed (``deps_pending=1``,
+    ``metadata.blocking_reason='chain_barrier'``) with no ``wf_edge`` from
+    the source. The engine releases it reactively in the finalizing
+    transaction of the last branch, or of the source itself when zero
+    records were emitted, with one ``wf_join_fire`` row, and the workflow
+    sweep heals any missed release. Operator retry re-arms a
+    ``failed_parent`` or ``flow_dead`` barrier, and run cancellation fences
+    it like any waiting row. Build-time refusals: a non-``chain_source``
+    parent, a second barrier on the same source, a cross-graph source, and a
+    downstream consumer incompatible with ``ChainBarrierSummary``.
     """
     graph = active_graph()
     node_key = f"{source.key}.barrier"
@@ -2676,24 +2733,23 @@ def chain_barrier(
 
 
 def sink(*dropped: Promise[object]) -> None:
-    """Explicit fire-and-forget: the dropped promises are RECORDED in the
-    compiled metadata — never silent (produced-never-consumed rejects the
-    ones nobody declared)."""
+    """Explicit fire-and-forget: the dropped promises are recorded in the
+    compiled metadata, never silent (produced-never-consumed rejects the ones
+    nobody declared)."""
     graph = active_graph()
     graph.sunk = (*graph.sunk, *(p.key for p in dropped))
 
 
 def build[R](result: Promise[R], *residuals: Promise[Never]) -> Promise[R]:
-    """The terminal completeness point: names the workflow's RESULT and
-    accounts for every residual promise. the STATIC LAW (the
-    type-mechanism probes' terminal half): the residual slot is
-    ``Promise[Never]`` — a handle whose body produces NOTHING (annotated
-    ``-> NoReturn``). :class:`Promise` is covariant, so every REAL
-    promise (``Promise[Report]``, ... ) is REJECTED in the slot — an
-    unconsumed data handle passed to ``build`` is the CHECKER's error,
-    the same shape validate's ``E2-produced-never-consumed`` rejects at
-    build (the two faces, one law). At runtime the residuals are
-    recorded so the produced-never-consumed rule never flags them."""
+    """The terminal completeness point: it names the workflow's result and
+    accounts for every residual promise. The residual slot is
+    ``Promise[Never]``, a handle whose body produces nothing (annotated
+    ``-> NoReturn``). :class:`Promise` is covariant, so every real promise
+    (``Promise[Report]``, and so on) is rejected in the slot: an unconsumed
+    data handle passed to ``build`` is a checker error, the same shape
+    validate's ``E2-produced-never-consumed`` rejects at build (two faces of
+    one rule). At runtime the residuals are recorded so the
+    produced-never-consumed rule never flags them."""
     graph = active_graph()
     graph.sunk = (*graph.sunk, *(p.key for p in residuals))
     graph.terminal = result.key

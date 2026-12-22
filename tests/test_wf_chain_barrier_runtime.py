@@ -436,7 +436,9 @@ async def test_failed_chain_step_fences_then_operator_retry_reopens_barrier(
     assert sorted(r["status"] for r in _by(rows, "leaf")) == ["failed", "succeeded"]
     assert await _fires(wf_conn, wf_schema, barrier["id"]) == 0
     assert _by(rows, _COMMIT)[0]["status"] == "pending"
-    assert _by(rows, "__flow__")[0]["status"] == "failed"
+    root = _by(rows, "__flow__")[0]
+    assert root["status"] == "failed"
+    assert root["error_class"] == "UnabsorbedNodeFailure"
 
     poisoned.clear()
     assert (
@@ -452,6 +454,42 @@ async def test_failed_chain_step_fences_then_operator_retry_reopens_barrier(
     summary = _summary(_by(rows, _COMMIT)[0])
     assert (summary["emitted_records"], summary["succeeded_records"]) == (2, 2)
     assert _by(rows, "__flow__")[0]["status"] == "succeeded"
+
+
+async def test_failed_source_drains_emitted_siblings_and_fences_barrier(
+    wf_pool: asyncpg.Pool, wf_schema: str, wf_conn: asyncpg.Connection
+) -> None:
+    """A source failure fences the barrier without cancelling emitted work."""
+    chain = _chain("barrier-source-failure")
+
+    async def fail_after_page(ctx: StepContext) -> None:
+        items = [
+            chain_start(chain, {"index": index}, map_index=index, trace_id=f"s-{index}")
+            for index in range(2)
+        ]
+        await ctx.emit_batch(items, cursor={"page": 0})
+        raise RuntimeError("source failed after its page committed")
+
+    app = WorkflowApp()
+
+    @app.workflow("barrier_source_failure")
+    def flow() -> Promise[dict[str, object]]:
+        src = chain_source(chain, fail_after_page, key="src", policy=_ONE_SHOT)
+        return build(step(_commit, chain_barrier(src), key=_COMMIT))
+
+    runner = FlowRunner(app.get("barrier_source_failure"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id, tick=0.0, max_ticks=200) == "terminal"
+
+    rows = await _rows(wf_conn, wf_schema, flow_id)
+    assert _by(rows, "src")[0]["error_class"] == "RuntimeError"
+    assert [row["status"] for row in _by(rows, "leaf")] == ["succeeded", "succeeded"]
+    barrier = _by(rows, _BARRIER)[0]
+    assert barrier["status"] == "pending"
+    assert barrier["metadata"]["blocking_reason"] == "failed_parent"
+    assert _by(rows, _COMMIT)[0]["status"] == "pending"
+    root = _by(rows, "__flow__")[0]
+    assert (root["status"], root["error_class"]) == ("failed", "UnabsorbedNodeFailure")
 
 
 async def test_loop_composition_keeps_barrier_armed_across_iterations(

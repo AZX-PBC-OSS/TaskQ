@@ -186,17 +186,13 @@ FAILURE_POLICIES: Final[tuple[str, ...]] = ("fail_closed", "collect", "maybe")
 
 class FanInBoundExceededError(ValueError):
     """The fork's fan-in past :data:`MAX_FAN_IN_PER_JOIN` (the typed
-    bound): the exceeded bound is the NAMED refusal, the
-    message carrying the ``child_driven`` escape so the remedy is
-    reachable from the refusal's own text.
+    bound): the exceeded bound is the named refusal, and the message carries
+    the ``child_driven`` escape so the remedy is reachable from the refusal's
+    own text.
 
-    A DETERMINISTIC authoring failure
-    (:func:`taskq.workflows.api._runner_ladder.is_deterministic_authoring_failure`'s
-    class tuple): re-running cannot shrink the corpus — the retry ladder
-    never burns; the node terminal-fails on the first attempt with this
-    class on the record. (The pre-fix raise was the raw ``ValueError``
-    OUTSIDE the ladder's try — the reclaim re-crashed it forever, the
-    remedy unreachable.)"""
+    This is a deterministic authoring failure: re-running cannot shrink the
+    input, so the retry ladder does not burn. The node terminal-fails on the
+    first attempt with this class on the record."""
 
 
 def validate_fork(fork: ForkSpec) -> None:

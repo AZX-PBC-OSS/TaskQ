@@ -75,7 +75,12 @@ type TerminalEffectReason = Literal[
 
 
 class ExhaustionEvent(BaseModel):
-    """Validated input delivered by one ordinary after-terminal effect job."""
+    """Validated input delivered by one ordinary after-terminal effect job.
+
+    The model carries the flow, workflow, and node keys, ``map_index``, the
+    claim attempt, the positive durable ``run_epoch``, trace, the current
+    record, ``ErrorInfo``, and the terminal reason.
+    """
 
     model_config = ConfigDict(frozen=True)
 
@@ -106,8 +111,14 @@ class RunTerminalEvent(BaseModel):
     ``jobs.started_at`` stays NULL for it). ``error`` is the root's terminal
     cause (``None`` for a clean success). ``failed_node_key`` is the newest
     ordinary failure-class member (``failed`` / ``crashed`` / ``abandoned``)
-    and ``terminal_node_key`` the newest member that reached a terminal state
-    — both ``None`` for a run with no node rows.
+    and ``terminal_node_key`` the newest member that reached a terminal state;
+    both are ``None`` for a run with no node rows. ``run_key`` is the run's key
+    and ``identity_key`` is the create's identity when supplied. ``run_epoch``
+    is the incarnation's epoch; a manual retry opens a new one, so each
+    incarnation delivers its own event. ``trace_id`` is the root's trace when
+    it has one. ``outcome`` is a ``RunTerminalOutcome``: ``"succeeded"``,
+    ``"failed"``, or ``"cancelled"``. ``finished_at`` is the run's terminal
+    stamp.
     """
 
     model_config = ConfigDict(frozen=True)
@@ -127,7 +138,12 @@ class RunTerminalEvent(BaseModel):
 
 
 class RetryDeferralBudgetExceeded(RuntimeError):  # noqa: N818 — established budget-exhaustion vocabulary
-    """A bounded advertised/non-consuming retry sequence reached its limit."""
+    """A bounded advertised/non-consuming retry sequence reached its limit.
+
+    This is the terminal for a non-consuming classification bounded by
+    ``RetrySpec.non_consuming_limit``. It never advances the source's logical
+    failure ordinal and never consumes ``max_attempts``.
+    """
 
 
 class _PolicyUnset:
@@ -196,6 +212,15 @@ class WorkflowRetryOverride(RetryOverride):
     This additive subclass does not alter vanilla ``Retry``/``RetryDecision`` or
     vanilla ``RetryOverride`` consumers.  A non-consuming decision must carry
     its advertised delay and may not attempt to override the terminal kind.
+
+    A workflow retry override may advertise ``delay=...`` and
+    ``consume_budget=False`` without changing the vanilla ``Retry``,
+    ``RetryDecision``, or ``RetryOverride`` types. Such classifications require
+    a positive finite ``RetrySpec.non_consuming_limit`` and increment the
+    durable ``metadata.wf_retry.non_consuming_count`` under the existing claim
+    fence. The limit has its own terminal ``RetryDeferralBudgetExceeded`` and
+    never advances a source's logical failure ordinal or consumes
+    ``max_attempts``.
     """
 
     consume_budget: bool = True
@@ -260,6 +285,15 @@ class RetrySpec:
     return ``WorkflowRetryOverride(consume_budget=False, delay=...)``; because
     that is possible for every custom hook, such a spec requires the separate
     positive finite ``non_consuming_limit`` at declaration time.
+
+    ``RetrySpec`` wraps the shared validated ``RetryPolicy``. Its typed
+    exception map supports subclass precedence, with the most specific class
+    winning, and a mapped ``None`` selects the default policy rather than
+    falling through. New workflow policies reject ``time_budget`` and
+    ``indefinite`` with actionable validation, while saved legacy rows are not
+    reinterpreted; generic legacy ``Snooze`` and non-consuming ``RetryAfter``
+    remain compatibility behavior. ``on_exhaustion=`` is the only place a
+    terminal effect is declared, and retry configuration never implies one.
     """
 
     policy: RetryPolicy = field(default_factory=RetryPolicy)
@@ -396,7 +430,11 @@ class FiniteReservationCohort:
 
     Boot materializes exactly these concrete reservations. Emit/fork verifies
     the payload-derived name against this set instead of minting arbitrary new
-    provider capacity for each record identity.
+    provider capacity for each record identity. The key function decides each
+    concrete name deterministically, emit and fork refuse names outside the
+    finite set, and worker boot registers and materializes exactly those slot
+    rows. Per-record slot creation with arbitrary cardinality, or identity
+    derived from a process hash or modulo, is not a supported policy.
     """
 
     ref: KeyedReservationRef
@@ -442,7 +480,29 @@ class FiniteReservationCohort:
 
 @dataclass(frozen=True, slots=True)
 class ExecutionPolicy:
-    """An immutable execution-policy layer for a source or chain target."""
+    """An immutable execution-policy layer for a source or chain target.
+
+    ``Step[Record, Outcome]`` keeps its body's record and outcome types and
+    accepts ``policy=ExecutionPolicy(...)``. ``Chain(default_policy=...)``
+    supplies record-leaf defaults, and a source's
+    ``chain_source(policy=...)`` remains its own declaration. ``None`` means
+    inherit at every layer, and ``CLEAR_POLICY`` is the explicit clearing
+    sentinel. Equivalent redeclarations are accepted; contradictory ones raise
+    ``WorkflowPolicyError`` (``E21-execution-policy``) before any row exists.
+
+    Placement uses strings, reservations and rate limits reuse their existing
+    declarations, capacity ownership is the existing ``CapacityOwner``,
+    priority and ``start_to_close`` use their existing domains, and retry is a
+    ``RetrySpec``. The policy has no terminal-effect callback field: declare a
+    terminal effect only through
+    ``RetrySpec(on_exhaustion=TerminalEffect(...))``.
+
+    ``Step.outcomes`` still accepts the enum or type-union route vocabulary.
+    The ``Chain.steps`` container is heterogeneous by design, and each step
+    carries its own record and outcome typing. The full precedence, retry,
+    strict-reservation, capacity-owner, deadline, legacy-default, and
+    failure-boundary rules are in the workflows guide.
+    """
 
     actor: PolicyTerm[str] = _UNSET
     queue: PolicyTerm[str] = _UNSET
@@ -512,9 +572,32 @@ class TerminalEffect:
     The body receives ``(StepContext, ExhaustionEvent)`` for ``on_exhaustion``
     or ``(StepContext, RunTerminalEvent)`` for ``on_terminal``, plus the standard
     optional dependency tail. Intent creation and queue materialization are
-    idempotent; callback/HTTP execution remains at-least-once. Only guarded
-    same-database application work can complete-once through its own atomic
-    marker/effects transaction.
+    idempotent.
+
+    The effect's independent policy explicitly names its handler actor and
+    queue and may carry ordinary bounded retry, admission, deadline, and
+    priority terms.
+
+    A policy-owned terminal commits the failed node, the current attempt
+    ledger, and one stable effect intent atomically, and exactly one ordinary
+    effect job materializes through the physical idempotency keys. The effect
+    runs with ordinary bounded retry after its own node's ``failed`` terminal
+    and may execute after the run root is already ``failed`` or ``cancelled``.
+    Root maintenance derives root status from graph node rows and may derive
+    ``failed`` while the durable effect intent is still undelivered, so a
+    terminal root does not prove the effect has run.
+
+    The stable effect key guarantees one durable intent and one ordinary
+    effect-job materialization, while callback execution and external effects
+    are at-least-once rather than exactly-once. An operator cancel that commits
+    first terminalizes the root ``cancelled``, and a committed intent survives
+    it and then runs on that cancelled root. Cancellation before the winning
+    terminal prevents the intent. Missing handlers stay visibly unclaimed.
+    Same-database, completed-once domain settlement requires the application's
+    own marker and its effects in one transaction; the engine never claims
+    exactly-once execution for arbitrary or external work. These guarded flows
+    require the capability, run-epoch, and intent ``pre`` migrations and capable
+    fleet workers; direct execution refuses them.
     """
 
     body: Callable[..., Awaitable[object]]

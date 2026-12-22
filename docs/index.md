@@ -168,9 +168,10 @@ Optional extras:
 
 | Extra | Adds | When to use it |
 | --- | --- | --- |
+| `taskq-py[flows]` | nothing (a core-deps-only marker) | The workflows engine, `import taskq.workflows`. The extra is the operator-facing opt-in marker; see [Workflows](guides/workflows.md) |
 | `taskq-py[redis]` | `redis>=8.0.1` | Real-time progress fanout and Redis-backed rate limiters |
 | `taskq-py[otel]` | `opentelemetry-sdk`, `opentelemetry-exporter-otlp`, `opentelemetry-instrumentation` | Configuring OTel providers in code, in-process test utilities |
-| `taskq-py[fastapi]` | `fastapi`, `humanize`, `jinja2`, `sse-starlette`, `starlette`, `uvicorn` | Admin UI, SSE progress bridge, Prometheus metrics router |
+| `taskq-py[fastapi]` | `fastapi`, `humanize`, `jinja2`, `python-multipart`, `sse-starlette`, `starlette`, `uvicorn` | Admin UI, SSE progress bridge, Prometheus metrics router (requires `taskq-py[prometheus]` too) |
 | `taskq-py[prometheus]` | `opentelemetry-exporter-prometheus`, `prometheus-client` | Prometheus metric scrapes |
 | `taskq-py[reload]` | `watchfiles` | Autoreload of workers and the admin UI during development |
 | `taskq-py[oidc]` | `authlib>=1.9.5,<2`, `httpx2`, `itsdangerous` | OIDC single sign-on for the admin UI; see [SSO](guides/sso.md) |
@@ -207,8 +208,10 @@ pip install "taskq-py[redis,otel,fastapi,prometheus]"
 
     ---
 
-    `asyncio` and `asyncpg` throughout, with no thread pool or sync wrapper on
-    the hot path.
+    `asyncio` and `asyncpg` throughout. Enqueue, dispatch, and async actors
+    never leave the event loop. A plain `def` actor runs on a worker thread
+    through `asyncio.to_thread`, so a blocking call does not stall dispatch,
+    and `isolate=True` moves it into a child process entirely.
 
 -   :material-shield-key:{ .lg .middle } **Types end to end**
 
@@ -293,6 +296,75 @@ pip install "taskq-py[redis,otel,fastapi,prometheus]"
     Run several worker processes from one supervisor with a shared heartbeat,
     crash restart, health checks, and graceful shutdown.
 
+-   :material-account-tree:{ .lg .middle } **TaskQFlow**
+
+    ---
+
+    Author durable DAG workflows as typed Python functions: fan-out and
+    reduce, branches, bounded loops, child flows, durable timers, HITL
+    approval holds, and streaming chains. Opt in with the `flows` extra. See
+    [Workflows](guides/workflows.md).
+
+-   :material-email:{ .lg .middle } **DLQ & redrive**
+
+    ---
+
+    Terminal `failed` and `crashed` non-root jobs land in a dead-letter queue
+    with a typed reason. Triage from the CLI, the client, or the admin UI,
+    then redrive eligible entries as fresh clone jobs or discard them. See
+    [Dead letters](guides/dead-letters.md).
+
+-   :material-radar:{ .lg .middle } **Lifecycle events**
+
+    ---
+
+    `watch_events()` tails the job event log as a resumable async iterator.
+    Persist a cursor, deduplicate redelivered events, and get a loud
+    `EventRetentionGapError` instead of a silent gap when retention has passed
+    your cursor. See [Lifecycle events](guides/lifecycle-events.md).
+
+-   :material-balance:{ .lg .middle } **Tenant fairness**
+
+    ---
+
+    `max_concurrent_per_key` caps concurrency per fairness key on a
+    `round_robin` queue, so one noisy tenant cannot starve the others while
+    the fleet keeps busy. See [Concurrency and
+    fairness](guides/concurrency-and-fairness.md#queue-max_concurrent_per_key).
+
+-   :material-memory:{ .lg .middle } **Process isolation**
+
+    ---
+
+    `@actor(isolate=True)` runs a sync actor in a pre-warmed child process, so
+    a GIL-bound loop or a hard crash cannot take the worker down with it. See
+    [Process-isolated sync actors](guides/actors.md#process-isolated-sync-actors).
+
+-   :material-autorenew:{ .lg .middle } **Credential hot reload**
+
+    ---
+
+    Rotate database credentials without a restart. Managed identity providers
+    refresh on a lease-aware schedule, a `SIGHUP` rotates factory-backed worker
+    pools in place, and `reload_credentials()` rotates a TaskQ-owned client
+    pool. See [Managed identities](guides/managed-identities.md#token-refresh-and-reload).
+
+-   :material-translate:{ .lg .middle } **Language-neutral enqueue**
+
+    ---
+
+    Producers in any language POST jobs to an HTTP router, conventionally
+    mounted at `/v1`, with bearer auth, idempotency keys, and trace
+    propagation. See [The enqueue contract](guides/enqueue-contract.md).
+
+-   :material-call-split:{ .lg .middle } **Run review, fork, and diff**
+
+    ---
+
+    Inspect a workflow run step by step, fork a terminal run with replacement
+    inputs or step results, and diff the two runs to see what changed. See
+    [Run review and lineage](guides/run-review-and-lineage.md).
+
 </div>
 
 ## Reference
@@ -301,4 +373,4 @@ pip install "taskq-py[redis,otel,fastapi,prometheus]"
 - [Architecture](architecture.md): dispatch SQL, leader election, and storage.
 - [CLI](guides/cli.md): every `taskq` command.
 - [Changelog](changelog.md): user-visible changes by release.
-- [Fleet demo](https://github.com/AZX-PBC-OSS/taskq/blob/main/examples/fleet_demo/README.md): the end-to-end demo on real containers.
+- [Fleet demo](https://github.com/AZX-PBC-OSS/TaskQ/blob/main/examples/fleet_demo/README.md): the end-to-end demo on real containers.

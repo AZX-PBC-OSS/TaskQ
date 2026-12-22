@@ -458,11 +458,25 @@ def _read_code_version(target: object) -> _BodyCodeVersion:
 
 
 class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
-    """The API's runner: create, drive, read. One engine, many surfaces —
-    every durable workflow fact is a row; the runner owns its local deps
+    """The API's runner: create, drive, read. One engine, many surfaces:
+    every durable workflow fact is a row, and the runner owns its local deps
     resolution and child-runner lifecycle. Concern modules (loop driver,
     retry ladder, early exit, chain finalize, deferral) compose in as
-    mixins."""
+    mixins.
+
+    ``FlowRunner(compiled, pool, schema)`` is the reference worker and the
+    test and demo driver. ``compiled`` is a ``CompiledWorkflow`` (returned by
+    ``app.get(...)``) or a builder decorated with ``@app.workflow``; a symbol
+    compiles through the app that declared it.
+
+    The dispatch contract: fleet bodies resolve from the registered
+    definition, while a direct run of an unregistered compiled graph uses the
+    graph's own node bodies. A per-call body map is never accepted. The claim
+    is fenced, the finalize uses the engine's two-transaction form, and a body
+    exception climbs the retry ladder with no terminal written on attempt
+    failures, with ``retry_kind`` routing (``"permanent"`` takes no ladder)
+    and per-node ``max_attempts``.
+    """
 
     def __init__(
         self,
@@ -661,19 +675,19 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         await self.aclose()
 
     async def aclose(self) -> None:
-        """Release what the direct door created: the lazily resolved deps
-        (ONE teardown attempt, a no-op when nothing resolved or when already
-        closed) and every child runner this runner built during a drive (each
-        owns its own resolution, so each closes its own instance).
+        """Release what the direct door created: the lazily resolved deps (one
+        teardown attempt, a no-op when nothing resolved or when already closed)
+        and every child runner this runner built during a drive (each owns its
+        own resolution, so each closes its own instance).
 
         A resolution the runner did not mint (the worker-hosted door's shared,
-        worker-scoped one) is NOT closed here: its owner releases it at worker
-        shutdown, and closing it from one runner would tear it down under
-        every body still sharing it.
+        worker-scoped one) is not closed here: its owner releases it at worker
+        shutdown, and closing it from one runner would tear it down under every
+        body still sharing it.
 
-        Callers dispose deterministically with ``async with FlowRunner(…)``
-        or ``await runner.aclose()``; the packaged ``run(…)`` does it for
-        them. Teardown after the drive — never mid-body. Every owner is
+        Callers dispose deterministically with ``async with FlowRunner(...)``
+        or ``await runner.aclose()``; the packaged ``run(...)`` does it for
+        them. Teardown runs after the drive, never mid-body. Every owner is
         attempted even when an earlier child's release fails."""
         async with AsyncExitStack() as cleanup:
             if self._deps_resolver is not None and self._owns_deps_resolution:
@@ -703,143 +717,135 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         _inherited_reservation_lineage: bool = False,
         _checkout_operation: str | None = None,
     ) -> RunClaim:
-        """Create the run: the flow root (its payload CARRIES the input) + every
-        non-map node upfront (the join-wait rows among
-         them, edges declared in the same call). The map joins are
-         runtime-spawned by their source's fork (the engine's FORK
-         ATOMICITY) — the wiring's downstream consumers ride the join's
-         declared consumers (the outbox).
+        """Create the run: the flow root (its payload carries the input) plus
+        every non-map node upfront, including the join-wait rows, with edges
+        declared in the same call. The map joins are runtime-spawned by their
+        source's fork (the engine's fork atomicity), and the wiring's
+        downstream consumers ride the join's declared consumers (the outbox).
 
-         The create's atomicity (the fork-atomicity rule at creation
-         granularity): the ROOT INSERT rides the same transaction as the
-         static nodes + edges + ROOT_START. Committing the root ALONE
-         (its own acquire) with the wiring in a second
-         transaction — a kill in between strands the ORPHAN ROOT
-         (pending, ZERO nodes): a root the maintenance derivation can
-         never develop (its rollup INNER-JOINS the node rows — a nodeless
-         root never derives, never terminalizes, never prunes) and one
-         that SQUATS the RUN KEY (the retry's arbiter conflict answered
-         ``created=False`` and the nodes never landed — ``drive()`` ran to
-         ``max_ticks``). One transaction makes the orphan UNREPRESENTABLE
-         (the create-time face of the fleet-crash guard's own law — the
-         dispatch's visibility is bounded to the WHOLE wiring, and now to
-         the root that owns it).
+        The create's atomicity follows the fork-atomicity rule at creation
+        granularity: the root insert rides the same transaction as the static
+        nodes, edges, and root start. Committing the root alone (its own
+        acquire) with the wiring in a second transaction would let a kill in
+        between strand the orphan root (pending with zero nodes). Such a root
+        can never develop through the maintenance derivation, because the
+        rollup inner-joins the node rows, so a nodeless root never derives,
+        never terminalizes, and never prunes; it also squats the run key (the
+        retry's arbiter conflict answered ``created=False`` and the nodes never
+        landed, so ``drive()`` ran to ``max_ticks``). One transaction makes the
+        orphan unrepresentable, matching the fleet-crash guard's rule that
+        dispatch visibility is bounded to the whole wiring and now to the root
+        that owns it.
 
-         The
-         TYPED :class:`RunClaim` returns — ``created`` /
-         ``existing-running`` / ``existing-terminal`` (the
-         :attr:`RunClaim.kind` verdict) — never a bare id the caller
-         cannot read a status off.
+        The typed :class:`RunClaim` returns ``created``,
+        ``existing-running``, or ``existing-terminal`` (the
+        :attr:`RunClaim.kind` verdict), never a bare id the caller cannot read
+        a status off.
 
-         An arbiter
-         conflict over a PENDING run with ZERO node rows is the orphan's
-         one remaining signature (the pre-fix debris) — the nodes
-         re-insert and the root starts IN the same TRANSACTION (the retry
-         completes; the killed create's key is finished, not squatted). A
-         conflict over anything else is the run-key-arbiter contract: the EXISTING run,
-         never a second silent run, and a terminal run's key is never
-         re-fired. the REAP BELT: the census-grace arm
-         (:func:`taskq.workflows._sweep.reap_nodeless_roots`) reaps any
-         orphan that could ever exist (a future statement-order
-         regression's debris) past the grace.
+        An arbiter conflict over a pending run with zero node rows is the
+        orphan's one remaining signature. The nodes re-insert and the root
+        starts in the same transaction, so the retry completes and the killed
+        create's key is finished rather than squatted. A conflict over anything
+        else follows the run-key arbiter contract: the existing run, never a
+        second silent run, and a terminal run's key is never re-fired. The
+        census-grace arm (:func:`taskq.workflows._sweep.reap_nodeless_roots`)
+        reaps any orphan past the grace.
 
-         *root_metadata_extra* rides the same create transaction (the
-         child root's parent pointers land ATOMICALLY with the root —
-         never a post-create UPDATE that would re-open the orphan window
-         this seam closed). ``None`` (the default) = the shipped shape
-         byte-identical. The engine-owned root keys are REFUSED
-         (:data:`taskq.workflows._root_metadata.RESERVED_ROOT_METADATA_KEYS`):
-         ``wf_priority`` (owned by the ``priority=`` argument —
-         domain-checked, and the leg every post-create reader resolves),
-         ``run_reservations`` (resolved here from the workflow's own
-         declaration against the run's input and canonicalized),
-         ``flow_id``/``workflow``, ``root_job_id``, the barrier and
-         terminal-effect markers, the reservation lineage stamp, and the
-         run-level terminal hook's keys. A caller-written
-         value would be skipped by the validation that produced the real
-         one and split the run into two cohorts — this create's rows at
-         one setting, every later reader at another.
+        *root_metadata_extra* rides the same create transaction (the child
+        root's parent pointers land atomically with the root, never in a
+        post-create update that would reopen the orphan window this seam
+        closed). ``None`` (the default) keeps the existing shape. The
+        engine-owned root keys are refused
+        (:data:`taskq.workflows._root_metadata.RESERVED_ROOT_METADATA_KEYS`):
+        ``wf_priority`` (owned by the ``priority=`` argument, domain-checked,
+        and the leg every post-create reader resolves), ``run_reservations``
+        (resolved here from the workflow's own declaration against the run's
+        input and canonicalized), ``flow_id``/``workflow``, ``root_job_id``,
+        the barrier and terminal-effect markers, the reservation lineage stamp,
+        and the run-level terminal hook's keys. A caller-written value would be
+        skipped by the validation that produced the real one and split the run
+        into two cohorts: this create's rows at one setting and every later
+        reader at another.
 
-         *_required_worker_schema* is the engine's private floor door (the
-         guarded-create seam and ``ctx.spawn_flow``), and
-         *_inherited_reservation_lineage* is the spawn's own claim that an
-         ANCESTOR declares run-scoped strict reservations (this run's own
-         declaration is read here, never passed in). The lineage is stamped on
-         the root because the floor is a maximum and cannot say whether
-         reservations are part of it — a fact a descendant's spawn still needs
-         after retention archives the ancestor that declared the reservation.
+        *_required_worker_schema* is the engine's private floor door (the
+        guarded-create seam and ``ctx.spawn_flow``), and
+        *_inherited_reservation_lineage* is the spawn's own claim that an
+        ancestor declares run-scoped strict reservations (this run's own
+        declaration is read here, never passed in). The lineage is stamped on
+        the root because the floor is a maximum and cannot say whether
+        reservations are part of it, a fact a descendant's spawn still needs
+        after retention archives the ancestor that declared the reservation.
 
-         *_checkout_operation* names this create's seat in a machinery
-         timeout's message, so a spawn's child create and a direct create are
-         told apart in the operator's log.
+        *_checkout_operation* names this create's seat in a machinery timeout's
+        message, so a spawn's child create and a direct create are told apart
+        in the operator's log.
 
-         *max_active_runs* TIGHTENS the workflow's declared
-         ``max_active_runs=`` cap for this create (higher values raise
-         ``ValueError``; ``None`` inherits the declaration). ``None``
-         everywhere = unbounded, the shipped shape: no admission lock and
-         no count. A capped create serializes with the workflow's other
-         producers on an advisory lock, adopts an already-committed
-         explicit run key lock-free (``dedup_reason="run_key"``), and
-         refuses a fresh run at the cap with
-         :class:`~taskq.exceptions.MaxActiveRunsExceededError`, holding the
-         lock across the batched static graph insert and the root start so
-         the lock-hold window stays a few milliseconds on a wide graph.
-         *max_active_runs_lock_timeout_ms* bounds the wait for that lock;
-         expiry raises :class:`~taskq.exceptions.MaxActiveRunsLockTimeoutError`.
-         Both refusals are ``BackpressureError`` subclasses, counted on
-         ``taskq.backpressure.errors``.
+        *max_active_runs* tightens the workflow's declared
+        ``max_active_runs=`` cap for this create (higher values raise
+        ``ValueError``; ``None`` inherits the declaration). ``None`` everywhere
+        means unbounded: no admission lock and no count. A capped create
+        serializes with the workflow's other producers on an advisory lock,
+        adopts an already-committed explicit run key lock-free
+        (``dedup_reason="run_key"``), and refuses a fresh run at the cap with
+        :class:`~taskq.exceptions.MaxActiveRunsExceededError`, holding the lock
+        across the batched static graph insert and the root start so the
+        lock-hold window stays a few milliseconds on a wide graph.
+        *max_active_runs_lock_timeout_ms* bounds the wait for that lock, and
+        expiry raises
+        :class:`~taskq.exceptions.MaxActiveRunsLockTimeoutError`. Both refusals
+        are ``BackpressureError`` subclasses counted on
+        ``taskq.backpressure.errors``.
 
-         *identity_key* names the business entity this run belongs to — the
-         durable identity a ``unique_for`` window dedupes on (stored on the
-         root's ``jobs.identity_key``). ``None`` = no identity declared.
+        *identity_key* names the business entity this run belongs to, the
+        durable identity a ``unique_for`` window dedupes on (stored on the
+        root's ``jobs.identity_key``). ``None`` means no identity declared.
 
-         *unique_for* is the windowed-dedupe window for this create, overriding
-         the workflow's ``unique_for=`` declaration (either direction — the
-         window is this create's own question, not a workflow-wide invariant).
-         With an *identity_key* the create serializes on the identity's
-         advisory lock, re-checks an explicit run key, then asks for the newest
-         run of that identity created inside the window in *unique_states*
-         (default: the workflow's declaration, itself ``DEFAULT_UNIQUE_STATES``).
-         A committed ``pending`` root is never the window's answer, whatever the
-         match set contains: a pending workflow root is the interrupted-create
-         signature (its node pass never committed), so the window skips it and
-         the create proceeds, the same rule ``adopt_committed_run`` applies to
-         explicit run keys.
-         A match returns that run as
-         ``RunClaim(created=False, dedup_reason="unique_for")`` WITHOUT taking
-         the capacity lock, so a dedupe hit is never refused by a full
-         ``max_active_runs`` window; a miss proceeds to capacity and creates.
-         An explicit *run_key* ALWAYS outranks the window: when both match, the
-         run key's run is returned (``dedup_reason="run_key"``); when it names an
-         interrupted create (a pending nodeless root) the retry completes that
-         root and the window is not consulted.
-         *unique_for_lock_timeout_ms* bounds the wait for the identity lock and
-         expiry raises :class:`~taskq.exceptions.UniqueForLockTimeoutError` —
-         deliberately not a ``BackpressureError`` and not counted as backpressure,
-         because identity contention is not a capacity signal; the retry usually
-         dedupes against the winner.
+        *unique_for* is the windowed-dedupe window for this create, overriding
+        the workflow's ``unique_for=`` declaration in either direction because
+        the window is this create's own question, not a workflow-wide
+        invariant. With an *identity_key*, the create serializes on the
+        identity's advisory lock, re-checks an explicit run key, then asks for
+        the newest run of that identity created inside the window in
+        *unique_states* (defaulting to the workflow's declaration, itself
+        ``DEFAULT_UNIQUE_STATES``). A committed ``pending`` root is never the
+        window's answer, whatever the match set contains: a pending workflow
+        root is the interrupted-create signature (its node pass never
+        committed), so the window skips it and the create proceeds, the same
+        rule ``adopt_committed_run`` applies to explicit run keys. A match
+        returns that run as
+        ``RunClaim(created=False, dedup_reason="unique_for")`` without taking
+        the capacity lock, so a dedupe hit is never refused by a full
+        ``max_active_runs`` window; a miss proceeds to capacity and creates. An
+        explicit *run_key* always outranks the window: when both match, the run
+        key's run is returned (``dedup_reason="run_key"``), and when it names
+        an interrupted create (a pending nodeless root) the retry completes
+        that root and the window is not consulted.
+        *unique_for_lock_timeout_ms* bounds the wait for the identity lock, and
+        expiry raises
+        :class:`~taskq.exceptions.UniqueForLockTimeoutError`, deliberately not
+        a ``BackpressureError`` and not counted as backpressure because identity
+        contention is not a capacity signal; the retry usually dedupes against
+        the winner.
 
-         A window without an *identity_key* enforces nothing: it warns once per
-         runner (``workflow_unique_for_ignored``) and the create proceeds exactly
-         as an undeclared workflow would. That includes a workflow-declared window
-         reached through ``ctx.spawn_flow``, which names its child run by a
-         deterministic spawn key and carries no identity.
+        A window without an *identity_key* enforces nothing: it warns once per
+        runner (``workflow_unique_for_ignored``) and the create proceeds exactly
+        as an undeclared workflow would. That includes a workflow-declared
+        window reached through ``ctx.spawn_flow``, which names its child run by
+        a deterministic spawn key and carries no identity.
 
-         the PER-CALL PRIORITY OVERRIDE (the priority surface — the
-         run's ordering law): *priority* is the run's explicit override —
-         every row this create materializes (the static nodes) lands at
-         the value in the ``jobs.priority`` column, and the ROOT's
-         metadata stamps it (``wf_priority``) so EVERY later reader
-         resolves the same override for rows materialized later — the
-         fleet door's fork builds (the map/route children a worker forks
-         mid-run), the adopt read, and ``drive``/``tick`` on any runner
-         handle (each resolves the driven run's own stamp). The law's
-         precedence: this override > the step's declaration > the actor
-         handle's > the column default. ``None`` (the default) = no
-         override — the declarations (or the column default) speak, the
-         pre-fix byte-identical shape. The domain is the smallint column's
-         (``check_priority_domain`` — the same refusal at every layer that
-         accepts a priority).
+        *priority* is the per-call override, the run's ordering law. Every row
+        this create materializes (the static nodes) lands at the value in the
+        ``jobs.priority`` column, and the root's metadata stamps it
+        (``wf_priority``) so every later reader resolves the same override for
+        rows materialized later: the fleet door's fork builds (the map and
+        route children a worker forks mid-run), the adopt read, and
+        ``drive``/``tick`` on any runner handle (each resolves the driven run's
+        own stamp). Precedence is this override, then the step's declaration,
+        then the actor handle's declaration, then the column default. ``None``
+        (the default) means no override, so the declarations or the column
+        default speak. The domain is the smallint column's domain, and
+        ``check_priority_domain`` applies the same refusal at every layer that
+        accepts a priority.
         """
         from taskq.constants import check_priority_domain
         from taskq.workflows.api._graph import WorkflowBuildError
@@ -1201,6 +1207,29 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         run input without reusing ``None`` as the omission sentinel. The
         source run is never mutated. See :mod:`taskq.workflows.fork` for the
         acceptance rules and typed refusals.
+
+        The source must be terminal (``succeeded``, ``failed``, or
+        ``cancelled``; failed runs are accepted deliberately so a failed run is
+        recoverable by overriding the failed step with a corrected value or
+        re-running from it), and the call requires at least one of
+        ``overrides``, ``from_steps``, or an explicit ``input`` (with ``UNSET``
+        as the omission sentinel). ``key`` and ``run_key`` are aliases; a
+        disagreement raises ``ValueError``. Reusing a run key with the same
+        canonical request hash adopts the existing fork; a different request
+        raises ``ForkRequestConflictError``.
+
+        Override values are validated against the compile-time
+        ``NodeDecl.result_type`` before any write transaction opens, including
+        ``Done`` payload types inferred for whole-node ``loop`` overrides;
+        ``Exit(...)`` sentinels are refused. ``input=`` replacement re-runs
+        parentless and ``ctx.input``-reading nodes with the new input.
+        ``bypass_cache=True`` stamps fresh downstream rows with
+        ``metadata.wf_bypass_cache = true`` so they skip warm
+        ``wf_step_cache`` entries; ``bypass_cache=False`` allows cache hits.
+        For a newly created fork, a supplied principal writes one
+        ``admin_audit`` row (``workflow.fork``), and a best-effort post-commit
+        ``run.forked`` decision event lands on the new run. An idempotent
+        adoption writes neither another audit row nor another decision event.
         """
         return await execute_fork(
             self.compiled,
@@ -1464,45 +1493,57 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         max_ticks: int = 5000,
         execute: bool = True,
     ) -> str:
-        """The driver: dispatch + sweeps until ``until`` —
-        ``"terminal"`` (the flow row is terminal) or ``"held"`` (a node
-        waits on a human / a deadline). BOUNDED: ``max_ticks`` caps the
-        loop (a hang is a defect with no stack trace); the bound is
-        tested by the timeout pins.
+        """The driver: dispatch and sweep until ``until``, which is either
+        ``"terminal"`` (the flow row is terminal) or ``"held"`` (a node waits
+        on a human or a deadline). The drive is bounded: ``max_ticks`` caps the
+        loop, because a hang is a defect with no stack trace.
 
-        ``execute=False`` is the ORCHESTRATION-only drive (the execution
-        verdict's probe-B shape): this process claims and executes
-        NOTHING — the tick runs only the sweep arms (the crash-window
-        heal + the outbox drain) and the flow's WORK is executed by the
-        fleet's workers through the queue-routed dispatch (the
-        worker-hosted door). The in-process body execution — the
-        dev-loop driver — is the ``execute=True`` default, unchanged.
+        ``execute=False`` is the orchestration-only drive: this process claims
+        and executes nothing, and the tick runs only the sweep arms (the
+        crash-window heal and the outbox drain) while the fleet's workers
+        execute the flow's work through queue-routed dispatch. The in-process
+        body execution (the development-loop driver) is the ``execute=True``
+        default.
 
         Each new runner drive performs one initial flow backfill before the
-        first tick so a crashed predecessor's committed but undrained intent
-        is reconciled from live rows rather than elapsed time.
+        first tick so a crashed predecessor's committed but undrained intent is
+        reconciled from live rows rather than elapsed time.
 
         The poll interval is adaptive: an iteration that ran a node costs no
-        wait at all and resets the next wait to ``tick``; each consecutive
-        idle iteration doubles the wait up to ``max(tick,
-        _IDLE_POLL_CEILING_S)``. That spacing IS the maintenance sweeps'
-        cadence — they ride :meth:`tick`, one pass per iteration — so an idle
-        waiting flow pays a handful of round trips a second instead of 50 Hz,
-        while running a node returns it to ``tick`` immediately. The sweeps are
-        estate-wide, so their row counts do not testify about THIS flow (a
-        busy sibling would pin every waiter at ``tick``); work a sweep creates
-        for this run is claimed on the next pass, one ceiling later at worst.
-        A zero ``tick`` is the caller's explicit no-wait and stays a hot loop.
-        ``max_ticks`` counts ITERATIONS, so an idle drive's give-up arrives
-        later in wall clock than the old fixed poll's (≈0.25 s per idle pass
-        instead of ≈0.02 s): a run that holds must be driven ``until="held"``,
-        never a bare terminal drive past it.
+        wait at all and resets the next wait to ``tick``; each consecutive idle
+        iteration doubles the wait up to ``max(tick, _IDLE_POLL_CEILING_S)``.
+        That spacing is the maintenance sweeps' cadence because they ride
+        :meth:`tick`, one pass per iteration, so an idle waiting flow pays a
+        handful of round trips a second instead of 50 Hz, while running a node
+        returns it to ``tick`` immediately. The sweeps are estate-wide, so
+        their row counts do not testify about this flow (a busy sibling would
+        pin every waiter at ``tick``); work a sweep creates for this run is
+        claimed on the next pass, one ceiling later at worst. A zero ``tick``
+        is the caller's explicit no-wait and stays a hot loop. ``max_ticks``
+        counts iterations, so an idle drive's give-up arrives later in wall
+        clock than a fixed short poll (about 0.25 s per idle pass instead of
+        0.02 s): a run that holds must be driven with ``until="held"``, never a
+        bare terminal drive past it.
 
-        The driven run's OWN priority stamp is resolved here, ONCE (one
-        bounded primary-key read), and threaded to every node this drive
-        executes (:meth:`_run_node` → the fork legs). The row is the law:
-        a runner handle can create or adopt several runs and drive any of
-        them, so the stamp never rides handle state."""
+        The driven run's own priority stamp is resolved here once (one bounded
+        primary-key read) and threaded to every node this drive executes
+        (:meth:`_run_node` and the fork legs). The row is the source of truth:
+        a runner handle can create or adopt several runs and drive any of them,
+        so the stamp never rides handle state.
+
+        The returned string is the verdict: ``"terminal"`` when the flow row
+        reached ``succeeded``, ``failed``, or ``cancelled``; ``"held"`` only
+        with ``until="held"`` when a node waits on a human or a deadline; and
+        ``"max_ticks"`` when the tick budget was spent without reaching
+        ``until``. The last is a bounded give-up, not a status. A
+        ``"max_ticks"`` return with rows still ``running`` means the run's work
+        is not moving under this driver. The in-process drive runs no
+        lock-reclaim sweep, which belongs to the worker maintenance leader, so
+        a killed process's ``running`` rows never re-pend through
+        ``drive(execute=True)``; the drive ticks to ``max_ticks`` silently and
+        changes nothing. Resume a crashed run through the fleet path
+        (``execute=False`` plus a real worker), not by re-driving in-process.
+        """
         if execute:
             await self._refuse_guarded_direct_run(flow_id)
         run_priority = await self._run_priority_for(flow_id)
@@ -1556,22 +1597,22 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         _capability_checked: bool = False,
         run_priority: int | _UnsetPriority | None = _UNSET_PRIORITY,
     ) -> bool:
-        """One dispatch pass: claim + run + finalize every claimable node
-        (``execute=True`` — the dev-loop driver); then the sweep arms
-        (the crash-window heal + the outbox drain + the DURABLE TIMER's
-        fire + the hold-stamp reconcile — the dev loop's arms mirror the
-        leader's, so a timer flow completes in-process exactly as it
-        completes on the fleet, and the dead stamp a re-entered wait can
-        leave is healed in-process instead of stranding the run). With
-        ``execute=False`` the sweep arms only — the orchestration-only
-        pass. Returns whether any node ran.
+        """One dispatch pass: claim, run, and finalize every claimable node
+        (``execute=True``, the development-loop driver), then run the sweep
+        arms (the crash-window heal, the outbox drain, the durable timer fire,
+        and the hold-stamp reconcile). The development loop's arms mirror the
+        leader's, so a timer flow completes in-process exactly as it completes
+        on the fleet, and the dead stamp a re-entered wait can leave is healed
+        in-process instead of stranding the run. With ``execute=False`` the
+        sweep arms run only, which is the orchestration-only pass. Returns
+        whether any node ran.
 
         ``run_priority`` is the driven run's resolved priority stamp
-        (:meth:`drive` reads it once and passes it — a resolved ``None``
-        included, so the un-overridden run's ticks pay no repeat read).
-        OMITTING it — a direct ``tick(flow_id)`` — resolves the run's OWN
-        stamp here, so a direct tick can never fork a run's rows at a
-        different level than the run itself carries."""
+        (:meth:`drive` reads it once and passes it, including a resolved
+        ``None``, so the un-overridden run's ticks pay no repeat read).
+        Omitting it in a direct ``tick(flow_id)`` call resolves the run's own
+        stamp here, so a direct tick can never fork a run's rows at a different
+        level than the run itself carries."""
         ran = False
         if execute:
             if not _capability_checked:
@@ -1973,7 +2014,7 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
 
     async def reload_deps(self, *, drain_timeout: float) -> DepsRotation:
         """Rotate this runner's factory-created deps to its binding's current
-        generation — the direct door's explicit reload trigger.
+        generation, the direct door's explicit reload trigger.
 
         The same contract the worker-hosted door upholds: bodies already
         running against the superseded instance get *drain_timeout* to finish
@@ -1985,7 +2026,9 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         declaration of its own. The first owning runner's generation labels
         anchor the report; aggregate drain and failure status ensure a child
         cannot fail silently. Teardown of what the runner minted still happens
-        in :meth:`aclose`.
+        in :meth:`aclose`. The call is refused only when neither the runner
+        nor any drive-created child has a factory binding, or when the
+        runner's resolution is worker-owned.
         """
         resolver = self._deps_resolver
         if resolver is not None and not self._owns_deps_resolution:
@@ -2077,50 +2120,48 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         cancel_state: CancelCarrier | None,
         admission_refusal: Exception | None = None,
     ) -> str:
-        """the WORKER-HOSTED EXECUTION DOOR (the execution verdict's gap-1
-        fix): *row* is a node the FLEET's queue-routed dispatch already
-        claimed (``dispatch_batch`` — the row is ``running``, the attempt
-        incremented, the claim epoch bumped, the lock held by the worker
-        that dispatched it). This door borrows the runner's own machinery
-        — the ledger claim, the emitter, the router, the ladder, the
-        two-transaction finalize — and differs from :meth:`_run_node`
-        only in WHO CLAIMED: no claim CAS runs here (the row is past
-        ``pending``), the ledger claim keys the fleet claim's attempt,
-        and every fence carries the fleet claim's epoch.
+        """The worker-hosted execution door. *row* is a node the fleet's
+        queue-routed dispatch already claimed through ``dispatch_batch``: the
+        row is ``running``, the attempt was incremented, the claim epoch was
+        bumped, and the lock is held by the worker that dispatched it. This
+        door borrows the runner's own machinery (the ledger claim, the emitter,
+        the router, the ladder, and the two-transaction finalize) and differs
+        from :meth:`_run_node` only in who claimed the row: no claim CAS runs
+        here because the row is past ``pending``, the ledger claim keys the
+        fleet claim's attempt, and every fence carries the fleet claim's epoch.
 
-        *row* is the claimed node's read model: ``id`` / ``step_key`` /
-        ``map_index`` / ``payload`` / ``trace_id`` / ``start_to_close`` —
-        the fields the tail consumes (the worker's intercept reads them
-        off the claimed row plus one bounded read of the step key and
-        map index; the deadline's resolution reads the row's own
-        declared bound off the same decode).
+        *row* is the claimed node's read model: ``id``, ``step_key``,
+        ``map_index``, ``payload``, ``trace_id``, and ``start_to_close``, the
+        fields the tail consumes. The worker's intercept reads them off the
+        claimed row plus one bounded read of the step key and map index, and
+        the deadline's resolution reads the row's own declared bound off the
+        same decode.
 
-        ``run_priority`` is the RUN's per-call override (the wf-priority
-        fix), resolved by the CALLER from the root's metadata stamp
-        (``execute_flow_job``'s bounded read — the same round trip the
-        workflow-name stamp rides): the fork builds this door performs
-        resolve it as the law's first level. ``None`` = no override (the
-        declarations — or the column default — speak).
+        ``run_priority`` is the run's per-call override, resolved by the caller
+        from the root's metadata stamp (``execute_flow_job``'s bounded read, the
+        same round trip the workflow-name stamp rides). The fork builds this
+        door performs resolve it as the first precedence level. ``None`` means
+        no override, so the declarations or the column default speak.
 
-        ``flow_input`` is the run's declared input, likewise resolved by
-        the CALLER from that same bounded read (the root row's payload) so
-        the step's ``ctx.input`` costs no second round trip. The default
+        ``flow_input`` is the run's declared input, likewise resolved by the
+        caller from that same bounded read (the root row's payload) so the
+        step's ``ctx.input`` costs no second round trip. The default
         :data:`FLOW_INPUT_UNREAD` says this caller did not read it (the
-        in-process driver, a direct caller): the context then reads the
+        in-process driver or a direct caller), and the context then reads the
         root row itself.
 
-        ``cancel_state`` is the attempt's LIVE cancel carrier — the
-        dispatch's own ``JobContext``, registered in ``deps.active_jobs``
-        before this door was entered, so the shutdown orchestrator and the
-        cancel controller mutate exactly the state this attempt's bodies
-        observe. ``None`` = a direct/unit caller driving the tail without
-        one (each context gets a fresh unset event at ``CancelOrigin.NONE``).
+        ``cancel_state`` is the attempt's live cancel carrier: the dispatch's
+        own ``JobContext``, registered in ``deps.active_jobs`` before this door
+        was entered, so the shutdown orchestrator and the cancel controller
+        mutate exactly the state this attempt's bodies observe. ``None`` means
+        a direct or unit caller is driving the tail without one, and each
+        context gets a fresh unset event at ``CancelOrigin.NONE``.
 
-        The worker's heartbeat renews the fleet claim's lease
-        for as long as the body runs (the row is ``running`` and locked
-        by this worker); a lapsed lease re-claimed by a peer fences THIS
-        attempt's terminal out (the CAS) — the same at-least-once
-        boundary the ledger states everywhere else.
+        The worker's heartbeat renews the fleet claim's lease for as long as
+        the body runs (the row is ``running`` and locked by this worker). A
+        lapsed lease re-claimed by a peer fences this attempt's terminal out at
+        the CAS, the same at-least-once boundary the ledger states everywhere
+        else.
         """
         from taskq.workflows.ledger import claim_step_ledger_if_live
 
@@ -3423,21 +3464,20 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
         reason: str | None = None,
         principal: Any = None,
     ) -> int:
-        """The cancel: one transaction per run — the flow
-        flip is the linearization point; every non-terminal node + held
-        signal resolves in the same snapshot; running children take the
-        existing two-phase cooperative cancel; terminal rows untouched;
-        IDEMPOTENT (cancel twice = one cancel — a terminal root updates
-        nothing). Auditability: "who cancelled this" is a ROW, not a
-        log line.
+        """The cancel: one transaction per run. The flow flip is the
+        linearization point; every non-terminal node and held signal resolves
+        in the same snapshot; running children take the existing two-phase
+        cooperative cancel; terminal rows are untouched. It is idempotent,
+        because cancelling twice is one cancel and a terminal root updates
+        nothing. Auditability comes from a row, not a log line: who cancelled
+        this is recorded.
 
-        the CASCADE IS the ROWS' own (the same walk
-        the id-addressed verb carries): the worklist walk, never Python
-        recursion (a 1200-deep cascade cancels clean), and the children
-        are read from the ROWS' crash-safe ``parent_flow_id`` direction
-        first (the receipts the accelerator, the rows the law — the
-        crash between create and receipt-write no longer orphans a
-        child from the cascade)."""
+        The cascade follows the rows using the same worklist walk as the
+        id-addressed verb, never Python recursion, so a 1200-deep cascade
+        cancels cleanly. Children are read from the rows' crash-safe
+        ``parent_flow_id`` direction first: the receipts are the accelerator
+        and the rows are the source of truth, so a crash between create and
+        receipt write no longer orphans a child from the cascade."""
         from taskq.workflows.api._runner_exit import cancel_cascade
 
         return await cancel_cascade(
@@ -3898,21 +3938,19 @@ class FlowRunner(ChainOps, ExitOps, LadderOps, LoopOps, DeferOps):
     # ── reads ────────────────────────────────────────────────────────
 
     async def result(self, flow_id: JobId) -> object:
-        """The flow's answer: the terminal node's result,
-        DECODED — never a raw jsonb string. ``None`` before the terminal
-        node finalizes.
+        """The flow's answer: the terminal node's result, decoded, never a
+        raw jsonb string. It is ``None`` before the terminal node finalizes.
 
-        the VERDICT'S SOURCE IS the RUN'S STATUS, not the terminal
-        node's row: the terminal row supplies the payload only. A run
-        whose terminal step succeeded while a sibling branch failed or
-        was cancelled is a FAILED/CANCELLED run — the read raises the
-        typed verdict, never a plausible result. the FAILURE and CANCEL
-        FACES: a FAILED run's read raises the typed
-        :class:`WorkflowRunError` carrying the failing node row's error
-        class + message; a CANCELLED run's read raises the typed
-        :class:`WorkflowRunCancelledError` (the same family) carrying
-        the terminal status and the cancel reason — the run's first
-        question (WHAT ended it, and why) answered AT the read face."""
+        The verdict's source is the run's status, not the terminal node's row;
+        the terminal row supplies the payload only. A run whose terminal step
+        succeeded while a sibling branch failed or was cancelled is a failed or
+        cancelled run, so the read raises the typed verdict rather than a
+        plausible result. On the failure and cancel faces, a failed run's read
+        raises the typed :class:`WorkflowRunError` carrying the failing node
+        row's error class and message, and a cancelled run's read raises the
+        typed :class:`WorkflowRunCancelledError` (the same family) carrying the
+        terminal status and the cancel reason. The read face answers what ended
+        the run and why."""
         terminal = self.compiled.terminal
         if terminal is None:
             raise WorkflowRunError(

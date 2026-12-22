@@ -288,11 +288,11 @@ def resolve_payload_fit(
 
 @dataclass(frozen=True, slots=True)
 class DeliveryResult:
-    """The typed delivery verdict the deliverer SEES (deliver-no-drop):
-    ``delivered`` (the resume fired), ``no-op`` (already resolved — the
-    CAS lost to an earlier deliver: exactly-once), ``refused`` (the
-    payload validated but nothing resumable is there — the hold
-    SURVIVES on a refused delivery's stale-epoch arm)."""
+    """The typed delivery verdict the deliverer sees (deliver-no-drop):
+    ``delivered`` means the resume fired; ``no-op`` means already resolved
+    (the CAS lost to an earlier deliver, so the effect is exactly-once);
+    ``refused`` means the payload validated but nothing resumable is there,
+    and the hold survives on a refused delivery's stale-epoch arm."""
 
     status: Literal["delivered", "no-op", "refused"]
     reason: str | None = None
@@ -1533,12 +1533,21 @@ class HoldContext:
 
 
 class HitlClient:
-    """``client.hitl`` — the programmatic enumeration + resolution:
-    ``list(run=…)`` (ALL pending holds,
-    distinctly), ``get(hold_id)`` (the id IS the reply handle),
-    ``resolve(hold_id, decision)`` (typed through the bound gate's door;
-    idempotent per the statemachine — an already-resolved hold is the
-    DEFINED no-op)."""
+    """``client.hitl``, the programmatic enumeration and resolution surface:
+    ``list(run=...)`` (all pending holds, distinctly), ``get(hold_id)`` (the
+    id is the reply handle), and ``resolve(hold_id, decision)`` (typed through
+    the bound gate's door; idempotent per the state machine, where an
+    already-resolved hold is the defined no-op).
+
+    ``list(run=..., flow_id=...)`` lists every pending hold for one run,
+    including map siblings. ``get(hold_id)`` returns one hold's full context
+    or ``None`` when the id is unknown. ``resolve(hold_id, decision, reason=...,
+    principal=...)`` validates the payload against the declared models before
+    delivering it. ``abandon(hold_id, reason=..., principal=...)`` fails the
+    wait closed as ``Expired`` without an answer. ``redact=`` is the read-side
+    document hook: it receives the whole decoded hold payload after the
+    built-in chain has masked it and returns the document to render.
+    """
 
     def __init__(
         self,
@@ -1546,19 +1555,16 @@ class HitlClient:
         schema: str,
         redact: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ) -> None:
-        """The read face's constructor — one schema convention (the
-        teardown round's fix): POSITIONAL, the majority the siblings
-        carry (``FlowRunner(compiled, pool, schema)``,
-        ``run(flow, pool, schema)``). The class is unreleased — the
-        convention is fixed before it ships; keyword call sites
-        (``HitlClient(pool, schema=…)``) keep working, the
-        positional-tolerant seat accepts both.
+        """The read face's constructor uses one schema convention: the first
+        two arguments are positional, matching the sibling doors
+        (``FlowRunner(compiled, pool, schema)`` and ``run(flow, pool, schema)``).
+        Keyword call sites such as ``HitlClient(pool, schema=...)`` also work.
 
-        ``redact`` is the READ-SIDE document hook: it receives the whole
+        ``redact`` is the read-side document hook: it receives the whole
         decoded hold payload after the built-in chain has masked it, and
-        returns the document to render. It is not the per-value string
-        hook ``@app.workflow(redact=…)`` declares; that one runs on each
-        string value in the hold context before the row persists."""
+        returns the document to render. It is not the per-value string hook
+        ``@app.workflow(redact=...)`` declares; that one runs on each string
+        value in the hold context before the row persists."""
         self._pool = pool
         self._schema = schema
         self._redact = redact
@@ -1566,19 +1572,16 @@ class HitlClient:
     async def list(
         self, run: JobId | str | None = None, *, flow_id: JobId | str | None = None
     ) -> list[HoldContext]:
-        """The pending holds for one run — a run with MULTIPLE
-        concurrent holds lists ALL of them distinctly; the multi-
-        workflow property: the filter is BY RUN, resolves never cross.
-        Map siblings included: two map items of one
-        source holding on one signal name are TWO rows — the hold
-        identity carries the map index, each sibling's hold is
-        addressable (its own ``hold_id``) and resolvable
-        INDIVIDUALLY. ``run=`` and ``flow_id=`` name the same id (the
-        run identity's one mapping); ``run=`` is the canonical
-        spelling, a disagreement between the two spellings is refused
-        naming both, and a spelling that does not even parse as the id
-        lands in that same named refusal — one refusal at every alias
-        pair."""
+        """The pending holds for one run. A run with multiple concurrent holds
+        lists all of them distinctly, and the filter is by run, so resolves
+        never cross. Map siblings are included: two map items of one source
+        holding on one signal name are two rows, the hold identity carries the
+        map index, and each sibling's hold is addressable by its own
+        ``hold_id`` and resolvable individually. ``run=`` and ``flow_id=`` name
+        the same id; ``run=`` is the canonical spelling. A disagreement between
+        the two spellings is refused naming both, and a spelling that does not
+        parse as the id lands in that same named refusal, so every alias pair
+        gets one refusal."""
         run_id = run if run is not None else flow_id
         if run_id is None:
             raise TypeError("list(): name the run — list(run=<run id>)")
@@ -1602,9 +1605,9 @@ class HitlClient:
         return [self._context(r) for r in rows]
 
     async def get(self, hold_id: JobId | str) -> HoldContext | None:
-        """One hold's full context; the id is the reply handle (its
-        accepted spellings bind through the id's canonical form — the
-        list door's own rule)."""
+        """One hold's full context; the id is the reply handle. Its accepted
+        spellings bind through the id's canonical form, the same rule the list
+        door uses."""
         bound_id = _as_hold_id(hold_id)
         async with self._pool.acquire() as conn:
             row = await conn.fetchrow(_render(_GET_SQL, self._schema), bound_id)
@@ -1618,27 +1621,21 @@ class HitlClient:
         reason: str | None = None,
         principal: Any = None,
     ) -> DeliveryResult:
-        """The reply (by id — one hold addressed): the decision payload
-        validates through the hold's DECLARED models at the RUNTIME
-        boundary — BY SHAPE, before the CAS: a bad
-        payload is the TYPED ``refused``, the hold SURVIVES, nothing is
-        consumed, and the refusal is AUDITED (the operator sees WHY).
-        The transition + the AUDIT + the KNOCK share one transaction
-        whose linearization point is the DELIVER CAS ITSELF (a
-        guard-tx ordered before the CAS would write
-        both under concurrency): the loser matches no rows and writes NOTHING — 0
-        audit rows, 0 knocks for a lost race. An
-        already-resolved hold is the DEFINED no-op (the idempotence
-        pin).
+        """The reply by id, addressing one hold. The decision payload validates
+        through the hold's declared models at the runtime boundary, by shape,
+        before the CAS. A bad payload is the typed ``refused`` result, the hold
+        survives, nothing is consumed, and the refusal is audited so the
+        operator sees why. The transition, the audit, and the knock share one
+        transaction whose linearization point is the deliver CAS itself (a
+        guard transaction ordered before the CAS would write both under
+        concurrency). The loser matches no rows and writes nothing: zero audit
+        rows and zero knocks for a lost race. An already-resolved hold is the
+        defined no-op, which is the idempotence guarantee.
 
-        A
-        CHILD-JOIN hold (signal ``__child__:…``) is not operator-
-        resolvable — its resolver is the CHILD'S TERMINAL (the wake
-        arm's own CAS). The pre-fix face DELIVERED on a matching
-        payload, the parent's body re-executed, the live child
-        re-held: the no-op bounce wearing a 200. The typed refusal now
-        teaches where the resolution actually lives; the hold
-        SURVIVES."""
+        A child-join hold (signal ``__child__:...``) is not operator-
+        resolvable: its resolver is the child's terminal, using the wake arm's
+        own CAS. The typed refusal teaches where the resolution lives, and the
+        hold survives."""
         from taskq.audit import record_admin_action
 
         # every leg speaks the canonical id (the held-row read, the
@@ -1795,42 +1792,39 @@ class HitlClient:
         reason: str | None = None,
         principal: Any = None,
     ) -> DeliveryResult:
-        """The operator door on a held signal (by id — one hold
-        addressed).
+        """The operator door on a held signal by id, addressing one hold.
 
-        The write: the row's ``'held' → 'abandoned'`` CAS, the door
-        marker (``abandoned_by='operator'``) and the operator's *reason*
-        (under ``abandon_reason``) merged onto the row's existing payload
-        jsonb — the declared context keys, the wait's own
-        ``reason``/``tool``/``args`` among them, survive the merge. the
-        state is the one defined ``abandoned`` state; the door is the
-        difference.
+        The write is the row's ``'held'`` to ``'abandoned'`` CAS. The door
+        marker (``abandoned_by='operator'``) and the operator's *reason* (under
+        ``abandon_reason``) are merged onto the row's existing payload jsonb,
+        so the declared context keys, including the wait's own
+        ``reason``/``tool``/``args``, survive the merge. The state is the one
+        defined ``abandoned`` state; the door is the difference.
 
-        The verdict: the resumed wait returns the closed union's
-        ``Expired`` member carrying ``abandoned_by="operator"`` — the
-        body fail-closes, or raises
-        :class:`taskq.exceptions.SignalAbandonedError` itself off the
-        member (the machinery never raises it). the transition, the
-        audit and the knock share one transaction whose linearization
-        point is the abandon CAS; the loser matches no rows and writes
-        nothing. the lock order is the resolve door's own — the held
-        node's job row FOR UPDATE first, then the wf_signals CAS (never
-        the reverse; the cancel tx takes jobs → wf_signals too).
+        The verdict: the resumed wait returns the closed union's ``Expired``
+        member carrying ``abandoned_by="operator"``. The body fail-closes, or
+        raises :class:`taskq.exceptions.SignalAbandonedError` itself off the
+        member (the machinery never raises it). The transition, the audit, and
+        the knock share one transaction whose linearization point is the
+        abandon CAS. The loser matches no rows and writes nothing. The lock
+        order matches the resolve door: the held node's job row is locked FOR
+        UPDATE first, then the wf_signals CAS, never the reverse, because the
+        cancel transaction also takes jobs then wf_signals.
 
-        A hold under the reserved ``__timer__`` prefix is refused: the
-        clock is its only resolver (the timer wait site has no abandoned
-        arm — a deadline pass there is the wake, never the fail-close).
-        the refused abandon moves no state; the hold survives. child-join
-        holds are allowed: an abandon is a stop-wait, not a verdict —
-        the parent fail-closes while the child keeps running (cancel the
-        child flow separately if the child's work must stop too).
+        A hold under the reserved ``__timer__`` prefix is refused: the clock is
+        its only resolver, and the timer wait site has no abandoned arm because
+        a deadline pass there is the wake, never the fail-close. The refused
+        abandon moves no state and the hold survives. Child-join holds are
+        allowed: an abandon is a stop-wait, not a verdict, so the parent
+        fail-closes while the child keeps running (cancel the child flow
+        separately if the child's work must stop too).
 
-        The idempotence (the verdict mapping): a second abandon of an
-        operator-abandoned hold is the defined ``no-op``; a delivered,
-        cancelled, or sweep-abandoned hold refuses the abandon (the
-        marker-less row reads as the timeout door); a missing id refuses
-        the same way. the ``delivered`` result's resume consumes no
-        ladder attempts (the resume-not-retry law)."""
+        Idempotence by verdict: a second abandon of an operator-abandoned hold
+        is the defined ``no-op``. A delivered, cancelled, or sweep-abandoned
+        hold refuses the abandon (the marker-less row reads as the timeout
+        door), and a missing id refuses the same way. The ``delivered``
+        result's resume consumes no ladder attempts; this is the
+        resume-not-retry rule."""
         from taskq.audit import record_admin_action
 
         # every leg speaks the canonical id (the held-row read, the

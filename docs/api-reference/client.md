@@ -1,7 +1,8 @@
 # Client
 
 `TaskQ`, `JobsClient`, `TaskQClient`, `JobHandle`, `NotFinished`,
-`CancelResult`, `ActorsClient`, `parent_tags`, and
+`CancelResult`, `ActorsClient`, `SubJobEnqueuer`, `BackpressureSnapshot`,
+`QueueBackpressure`, `BulkCancelResult`, `parent_tags`, and
 `worst_case_client_close_timeout`.
 
 `NotFinished` is the frozen outcome `JobHandle.poll_result()` returns for a
@@ -58,6 +59,15 @@ confirmed. See the [exceptions reference](exceptions.md).
 worst_case_client_close_timeout`). See the [Clients guide's close-sizing
 section](../guides/jobs-clients.md).
 
+`SubJobEnqueuer` is the enqueue surface handed to an actor body as `ctx.jobs`.
+`BackpressureSnapshot` and its per-queue entry `QueueBackpressure` are the
+typed result of `backpressure()` and `SubJobEnqueuer.backpressure()`.
+`BulkCancelResult` is the structured outcome of `cancel_where()`.
+
+`JobsClient.get_job_tree()`, `list_children()`, and `list_decisions()`
+delegate to `JobInspector`. The [Job inspection API reference](inspection.md)
+renders the inspector contract and its return carriers.
+
 ::: taskq.client._protocol
 
 ::: taskq.client._taskq
@@ -71,3 +81,11 @@ section](../guides/jobs-clients.md).
 ::: taskq.client.parent_tags
 
 ::: taskq.client.worst_case_client_close_timeout
+
+::: taskq.client.SubJobEnqueuer
+
+::: taskq.client.BackpressureSnapshot
+
+::: taskq.client.QueueBackpressure
+
+::: taskq.client.BulkCancelResult

@@ -20,6 +20,7 @@ class Unset:
 
 
 UNSET: Final = Unset()
+"""The shared sentinel for an omitted declaration, distinct from an explicit ``None``."""
 
 MAX_ACTOR_RETENTION_DAYS: Final[int] = timedelta.max.days
 """Maximum supported ``actor_config.metadata.retention_days`` value."""
@@ -44,9 +45,12 @@ drift logs. The ``queue`` assignment stays operator-owned under both owners.
 """
 
 CAPACITY_OWNER_OPERATOR: Final[CapacityOwner] = "operator"
+"""The default capacity owner: the stored row wins once it exists."""
 CAPACITY_OWNER_CODE: Final[CapacityOwner] = "code"
+"""The opt-in capacity owner: code declarations converge on every worker boot."""
 _CAPACITY_OWNERS: Final[tuple[str, ...]] = (CAPACITY_OWNER_OPERATOR, CAPACITY_OWNER_CODE)
 CAPACITY_FIELDS: Final[tuple[str, ...]] = ("max_concurrent", "max_pending", "result_ttl")
+"""The actor capacity columns governed by :data:`CapacityOwner`."""
 
 #: The fourteen declared ``actor_config`` columns in statement/bind order,
 #: omitting server-stamped ``updated_at`` and dispatch-maintained
@@ -111,7 +115,7 @@ SELECT actor, max_concurrent, max_pending, queue, result_ttl, metadata::jsonb,
 
 
 def encode_actor_tags_json(tags: tuple[str, ...] | None) -> str | None:
-    """The JSON text ``ACTOR_CONFIG_INSERT_SELECT_SQL`` binds for one actor's tags.
+    """The JSON text the shared actor-config upsert binds for one actor's tags.
 
     The single encoder both the worker boot sync and the test seeding hand to
     the shared statement, so the transit format cannot drift between them.

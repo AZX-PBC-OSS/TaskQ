@@ -137,22 +137,13 @@ defaults renewal runs on every beat; the savings start around a 70 s lease.
 
 ## Concurrency: process, actor, queue, fleet
 
-Five different settings are called concurrency. Choosing the wrong one is the
-most common misconfiguration.
-
-| Setting | Scope | Behavior |
-|---|---|---|
-| `TASKQ_MAX_CONCURRENCY` | one worker process | hard bound on simultaneously executing jobs (default 8). Use `TASKQ_QUEUE_CONCURRENCY_RESERVED` or `TASKQ_QUEUE_CONCURRENCY_WEIGHTS` to reserve per-queue slots or weight sharing. |
-| `@actor(max_concurrent=N)` | actor, fleet-wide | best-effort damper, not a hard cap. Live-tunable with `taskq actor-config set`. `0` is drain mode: no jobs of this actor dispatch. |
-| `taskq queues set-max-concurrent` | queue, fleet-wide | strict leased-slot cap. A shrink or clear marks surplus running jobs as draining, and a worker that has not refreshed still honors the stored rows. |
-| `ConcurrencyReservation` | bucket, fleet-wide, cross-actor | strict leased slots. The only strict mechanism that can serialize two different actors, for example around one thread-unsafe library. |
-| `@actor(singleton=True)` | actor, fleet-wide | at most one active job; a second enqueue raises `SingletonCollisionError`. |
-
-`max_concurrent` is a damper because dispatch reads the running count once per
-round before locking rows. Two replicas dispatching at once can each admit up
-to the cap. For memory- or GPU-bound actors, use a strict leased-slot cap
-instead. A reservation's lease must exceed the actor's worst runtime; a slot
-whose lease expires is acquirable by the next job.
+Concurrency is bounded independently at the worker process, queue, actor, and
+shared-resource layers. The settings are not interchangeable: queue caps and
+reservations are strict leased slots, while actor `max_concurrent` is a
+best-effort damper. Use the canonical
+[Concurrency and fairness](concurrency-and-fairness.md) guide to choose a
+control, and the sections below for operational signals, capacity ownership,
+queue pausing, starvation, and thread safety.
 
 ### When to add workers: saturation, not depth
 
@@ -483,28 +474,16 @@ exception class, and stays queryable until retention prunes it.
 ### The dead-letter queue
 
 Every transition into terminal `failed` or `crashed`, except a workflow run's
-`__flow__` root, opens an episode in `{schema}.dead_letter_entries`. The
-episode references the source job and records its actor, queue, error class,
-and a reason: `poison`, `deadline_exceeded`, `crashed`, `non_retryable`,
-`retries_exhausted`, or `failed`. The payload and traceback stay in the job
-row.
+`__flow__` root, opens an episode in `{schema}.dead_letter_entries`. The episode
+is a reference to the source job and records its actor, queue, error class, and
+structural reason. The [Dead letters](dead-letters.md) guide covers capture,
+reason precedence, `vanilla` versus `workflow_node` ownership, triage, redrive
+clone semantics and source exclusion, discard, and pruning.
 
-Work the queue with:
-
-```bash
-taskq dlq list --reason retries_exhausted --limit 50
-taskq dlq redrive <dead_letter_id> --max-attempts 5 --time-budget 2h
-taskq dlq discard <dead_letter_id> --reason-text "provider contract retired"
-```
-
-A redrive queues a fresh clone of the source job and leaves the source
-terminal. While the episode is `redriven`, retrying the source is refused, so
-the same work cannot be pending twice. Workflow-owned nodes, batch members,
-indefinite rows past their deadline, and active singletons refuse redrive and
-name the command that owns them.
-
-Closed episodes are pruned after `TASKQ_DLQ_CLOSED_RETENTION_PERIOD` (90 days
-by default). An open episode is never age-deleted.
+Start with `taskq dlq list`, inspect one episode with `taskq dlq show`, and work
+the queue with `taskq dlq redrive` or `taskq dlq discard`. The
+[CLI reference](cli.md#dead-letters) lists every flag, and the
+[Admin UI](admin-ui.md#dead-letters) exposes the same operations.
 
 Two terminal states mean infrastructure, not your code:
 
@@ -533,7 +512,8 @@ The job reschedules at `now + retry_after` in the limiter's clock domain, the
 slot is freed, and no retry budget is spent. A denial writes no attempt or
 event rows; contention is carried by `rate_limit_blocked_count` on the job
 row, and `metadata.awaiting` names the bucket. A denial never terminally fails
-a job; only `schedule_to_close` ends it.
+a job by itself; `schedule_to_close` can still expire and fail it through the
+ordinary deadline path, and an operator cancel can still terminalise it.
 
 Three "come back later" signals:
 
@@ -666,6 +646,8 @@ to fix a fleet-wide condition is the mistake these sections exist to prevent.
 
 ## Related documentation
 
+- [Concurrency and fairness](concurrency-and-fairness.md): choosing worker, queue, actor, and workflow bounds.
+- [Dead letters](dead-letters.md): capture, triage, redrive, discard, and pruning.
 - [Deployment](deployment.md): health checks, graceful shutdown, migrations, and
   platform recipes.
 - [Configuration](configuration.md): the settings behind every knob here.

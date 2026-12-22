@@ -66,15 +66,14 @@ __all__ = ["CtxTimerOps", "TimerWake"]
 
 
 class TimerWake(BaseModel):
-    """
-    the wake carries the timer's identity (``key`` — the caller's name
-    or ``""`` for the anonymous timer), the SCHEDULED instant (the
-    deadline the body asked for — the hold row's ``expires_at``, read
-    back from the row at fire time), the FIRED-AT instant (the sweep
-    pass's DB clock — at-or-after ``scheduled`` by construction: the
-    at-least face's receipt), and the resolver's mark
-    (``fired_by='timer'`` — the clock resolved this hold; a human never
-    did, the payload schema's strict fit refuses any other delivery)."""
+    """The wake carries the timer's identity (``key``, the caller's name or
+    ``""`` for the anonymous timer), the scheduled instant (the deadline the
+    body asked for, the hold row's ``expires_at`` read back from the row at
+    fire time), the fired-at instant (the sweep pass's DB clock, at or after
+    ``scheduled`` by construction, which is the at-least face's receipt), and
+    the resolver's mark (``fired_by='timer'``, because the clock resolved this
+    hold and a human never did; the payload schema's strict fit refuses any
+    other delivery)."""
 
     key: str
     scheduled: datetime
@@ -83,11 +82,10 @@ class TimerWake(BaseModel):
 
     @property
     def lateness_s(self) -> float:
-        """``fired_at - scheduled`` in
-        seconds — zero when the sweep's pass landed exactly on the
-        deadline, positive by the sweep-interval + failover gap it
-        actually cost. The docs' law ("never promise a precise
-        instant") is this number, on every wake."""
+        """``fired_at - scheduled`` in seconds: zero when the sweep's pass
+        landed exactly on the deadline, positive by the sweep interval and
+        failover gap it actually cost. This is the documented wait accuracy
+        on every wake: never promise a precise instant."""
         return (self.fired_at - self.scheduled).total_seconds()
 
 
@@ -138,66 +136,60 @@ class CtxTimerOps(WaitHost):
         *,
         key: str | None = None,
     ) -> TimerWake:
-        """Hold until the clock says *when* —
-        ``await ctx.wait_until(when, key="remind")``. The body's node
-        takes the HELD REPRESENTATION (the slot is released — no lease,
-        no claim, no attempt burned; a LOOP node's budget pauses), the
-        hold row stands (``wf_signals`` under the reserved
-        ``__timer__`` signal prefix), and the SWEEP's timer arm fires
-        the wake at the first pass at-or-after the deadline: the clock
-        itself resolves the hold (``fired_by='timer'``) with its own
-        receipt, the node re-claims, and the BODY RESUMES.
+        """Hold until the clock says *when*:
+        ``await ctx.wait_until(when, key="remind")``. The body's node takes
+        the held representation (the slot is released, so there is no lease,
+        no claim, and no attempt burned, and a loop node's budget pauses). The
+        hold row stands in ``wf_signals`` under the reserved ``__timer__``
+        signal prefix, and the sweep's timer arm fires the wake at the first
+        pass at or after the deadline. The clock itself resolves the hold
+        (``fired_by='timer'``) with its own receipt, the node re-claims, and
+        the body resumes.
 
-        INVERTED FACE (vs ``wait_signal``'s expiry): a deadline
-        pass here is the WAKE, never the fail-close — the continuation
-        is the timer's point. There is no ``Expired`` arm and no
-        automatic re-arm: the hold fires exactly once, the wake is the
-        consumed answer (a replay/retry re-consumes it from the answer
-        queue — the operator's re-run never re-sleeps).
+        This face is inverted compared with ``wait_signal``'s expiry: a
+        deadline pass here is the wake, never the fail-close, because
+        continuation is the timer's point. There is no ``Expired`` arm and no
+        automatic re-arm. The hold fires exactly once, and the wake is the
+        consumed answer (a replay or retry re-consumes it from the answer
+        queue, so the operator's re-run never re-sleeps).
 
-        *when* is a :class:`~datetime.datetime` (the absolute instant)
-        or a *float* of seconds (the DB clock owns the base — the
-        estate's clock doctrine; the row's ``expires_at`` is that
-        clock's reading).
+        *when* is a :class:`~datetime.datetime` (the absolute instant) or a
+        *float* of seconds (the DB clock owns the base, and the row's
+        ``expires_at`` is that clock's reading).
 
-        the NAIVE-DATETIME LAW (read this before you pass a bare
-        datetime): a NAIVE datetime — no ``tzinfo`` — is interpreted as
-        UTC. The coercion is silent (``when.replace(tzinfo=UTC)``): no
-        error, no local-zone reading — ``17:00`` naive means ``17:00
-        UTC``, not your server's 17:00. the DB never re-bases the
-        instant: the row's ``expires_at`` is exactly the coerced value,
-        the wake fires at that UTC instant, and the wake's ``scheduled``
-        stamp reads it back unchanged. Pass a tz-AWARE datetime
-        (``datetime.now(timezone.utc) + timedelta(...)``) to mean what
-        you said; a naive one is accepted for continuity and READS AS
-        UTC.
+        A naive datetime without ``tzinfo`` is interpreted as UTC. The
+        coercion is silent (``when.replace(tzinfo=UTC)``): there is no error
+        and no local-zone reading, so ``17:00`` naive means ``17:00 UTC``, not
+        your server's 17:00. The DB never re-bases the instant: the row's
+        ``expires_at`` is exactly the coerced value, the wake fires at that UTC
+        instant, and the wake's ``scheduled`` stamp reads it back unchanged.
+        Pass a timezone-aware datetime
+        (``datetime.now(timezone.utc) + timedelta(...)``) to mean what you
+        said; a naive one is accepted for continuity and reads as UTC.
 
-        *key* names the timer (the wake's ``key``; the timer's queue is
-        THIS site's own — the reserved name filters it — and the
-        timer's cursor counts its own consumptions under its own
-        per-site key scoped to the executing claim, never a key shared
-        with the body's signal waits: a body may wait on the clock and
-        then on a human, and the human's delivered answer reaches ITS
-        site). The LOOP kind keeps
-        the iteration counter as the cursor — the loop's
-        one-wait-per-iteration shape law reads both the same way. A
-        key beginning with the reserved ``__timer__`` prefix is the
-        typed E27 refusal (the reserved namespace is the clock's own —
-        no caller names a timer inside it).
+        *key* names the timer (the wake's ``key``). The timer's queue belongs
+        to this site, filtered by the reserved name, and the timer's cursor
+        counts its own consumptions under its own per-site key scoped to the
+        executing claim, never a key shared with the body's signal waits: a
+        body may wait on the clock and then on a human, and the human's
+        delivered answer reaches its own site. The loop kind keeps the
+        iteration counter as the cursor, so the loop's
+        one-wait-per-iteration shape reads both the same way. A key beginning
+        with the reserved ``__timer__`` prefix is the typed E27 refusal, since
+        the reserved namespace is the clock's own and no caller names a timer
+        inside it.
 
-        A worker death mid-wait
-        is invisible to the timer — the hold row's expiry arms the
-        successor's sweep, the wake fires, the body resumes (the
-        re-execution doctrine: from the top; the pre-timer substeps
-        replay). the CANCEL INTERPLAY: the flow's cancel cascades the
-        held timer row to ``cancelled`` — the hold dies with the flow,
-        the wake never fires (the sweep arm only resolves 'held' rows).
+        A worker death mid-wait is invisible to the timer: the hold row's
+        expiry arms the successor's sweep, the wake fires, and the body
+        resumes from the top, with pre-timer substeps replaying. If the flow
+        is cancelled, the held timer row cascades to ``cancelled``, so the hold
+        dies with the flow and the wake never fires (the sweep arm only
+        resolves held rows).
 
-        ``HitlClient.list()`` never
-        enumerates it (the reserved prefix), the expiry arm never
-        abandons it, and the resolve boundary's strict schema fit
-        refuses any hand-delivered payload — the clock is the only
-        resolver this hold takes."""
+        ``HitlClient.list()`` never enumerates the timer because of the
+        reserved prefix, the expiry arm never abandons it, and the resolve
+        boundary's strict schema fit refuses any hand-delivered payload. The
+        clock is the only resolver this hold accepts."""
         from taskq.workflows.api._hitl import (
             TIMER_SIGNAL_PREFIX,
             TIMER_WAKE_SCHEMA_NAME,

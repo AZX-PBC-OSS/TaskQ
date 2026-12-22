@@ -182,8 +182,9 @@ health pool and forward the signal to every child.
 
 ## Token refresh and reload
 
-Token refresh is automatic. asyncpg calls the password callable on every new
-connection, so established sessions and new connections both stay valid.
+Token refresh is automatic for new physical connections. asyncpg calls the
+password callable whenever it opens one, so pool growth and replacement
+connections authenticate with a fresh credential without a pool rebuild.
 
 Per-connection refresh cannot:
 
@@ -205,6 +206,15 @@ pkill -HUP -f 'taskq worker'
 ```
 
 In a container where `taskq worker` is PID 1, `kill -HUP 1` does the same.
+
+The cadence comes from `taskq.auth.ReloadSchedule`. A `configured=` interval
+(the `TASKQ_RELOAD_INTERVAL` value, or the client's `reload_interval=`) is an
+explicit interval and wins by default. `cap_by_lease=True` turns it into a
+ceiling: a dynamic username/password pair whose granted lease is shorter than
+the configured interval tightens the cadence to half that lease
+(`LEASE_RELOAD_FRACTION`), and a later longer grant relaxes it back up.
+`build_worker_connections` shares
+one schedule across every Postgres factory it builds.
 
 What a reload does:
 
@@ -340,7 +350,11 @@ Use `WorkerConnections` when you need per-role factories instead of one
 provider for everything:
 
 ```python no-exec - illustrative wiring, dsn and provider are deployment values
-from taskq import make_pg_pool_factory, make_redis_client_factory
+from taskq import (
+    make_dedicated_conn_factory,
+    make_pg_pool_factory,
+    make_redis_client_factory,
+)
 from taskq.worker import WorkerConnections, worker_main
 
 connections = WorkerConnections(
@@ -398,9 +412,11 @@ await tq.reload_credentials()
 it and closes the old pool with a bounded drain. The backend, `tq.actors`, and
 `stream()` polling all move to the new pool.
 
-A username-bearing pair rotates automatically at `reload_interval=` or half the
-granted lease TTL. A failure leaves the live pool serving and retries next
-tick.
+A dynamic username/password pair rotates automatically: on `reload_interval=`
+(or a schedule's `configured=` interval), otherwise at half the granted lease
+TTL. A
+schedule with `cap_by_lease=True` takes the shorter of the two. A failure
+leaves the live pool serving and retries next tick.
 
 For more control, pass `pool_factory=`:
 
@@ -458,23 +474,49 @@ from taskq.web.admin import create_router, setup_admin_state, teardown_admin_sta
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
-    settings = TaskQSettings.load()
-    tq = TaskQ(settings=settings, pg_provider=provider, redis_provider=provider)
-    bundle = create_router(client=tq, settings=settings, auth_dependency=require_operator)
+    tq: TaskQ | None = None
     try:
+        settings = TaskQSettings.load()
+        tq = TaskQ(
+            settings=settings,
+            pg_provider=provider,
+            redis_provider=provider if settings.redis_url is not None else None,
+        )
+        bundle = create_router(client=tq, settings=settings, auth_dependency=require_operator)
         await tq.open()
         setup_admin_state(app, bundle)
         yield
     finally:
         try:
-            await tq.close()
+            if tq is not None:
+                await tq.close()
         finally:
-            teardown_admin_state(app)
-            await provider.aclose()
+            try:
+                teardown_admin_state(app)
+            finally:
+                await provider.aclose()
 ```
 
 See [FastAPI integration](fastapi.md) and [Admin UI](admin-ui.md) for the full
-lifespan and pool wiring.
+lifespan and pool wiring. The complete runnable AAD worker and web scaffold is
+[`examples/fastapi_app/aad.py`](https://github.com/AZX-PBC-OSS/TaskQ/blob/main/examples/fastapi_app/aad.py).
+
+## Worked examples
+
+- [Actor patterns demo](https://github.com/AZX-PBC-OSS/TaskQ/tree/main/examples/actor_patterns_demo):
+  the `reload` scenario provisions two temporary PostgreSQL roles, rotates a
+  credential file, and proves in-place worker, leader, monitor, and cron
+  rotation plus `TaskQ.reload_credentials()` and
+  `ReloadSchedule(cap_by_lease=True)`. Run it with
+  `uv run --no-sync python -m examples.actor_patterns_demo --scenario reload`
+  against a reachable PostgreSQL instance.
+- [FastAPI AAD scaffold](https://github.com/AZX-PBC-OSS/TaskQ/blob/main/examples/fastapi_app/aad.py):
+  a complete worker and web app built on `EntraIdProvider` and lease-capped
+  `ReloadSchedule` instances. The worker's `build_worker_connections` shares one
+  schedule across its Postgres connection roles; the separate web client applies
+  the same cadence policy.
+- [FastAPI example README](https://github.com/AZX-PBC-OSS/TaskQ/blob/main/examples/fastapi_app/README.md):
+  the host assembly and environment variables around that scaffold.
 
 ## Related documentation
 

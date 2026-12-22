@@ -68,7 +68,7 @@ from taskq.testing.actor import FakeBackend, as_backend
 from taskq.testing.clock import FakeClock
 from taskq.worker.deps import ReloadGate, WorkerDeps
 from taskq.worker.queue_ops import set_queue_max_concurrent
-from taskq.worker.run import _dispatch_flow_job, _flow_rate_limit_gate
+from taskq.worker.run import _dispatch_flow_job, _flow_rate_limit_gate, _snooze_flow_denial
 from taskq.workflows import (
     FlowRunner,
     GateDecl,
@@ -242,6 +242,68 @@ async def test_the_deny_is_observable_and_names_the_bucket(
     assert gate.denied.bucket_name == cap
     assert gate.acquired == []
     assert denials == ["postgres"]
+
+
+async def test_flow_denial_tallies_the_job_row(wf_schema: str, wf_pool: asyncpg.Pool) -> None:
+    """A denied workflow claim refunds its attempt, counts the capacity denial,
+    and names the denied bucket on the row without charging a snooze."""
+    clock = FakeClock(_START)
+    registry = await _capped_registry("deny-row", 1, clock, wf_schema, wf_pool)
+    cap = queue_concurrency_reservation_name(_queue("deny-row"))
+    holder = await registry.acquire_for_actor(
+        rate_limits=(),
+        reservations=[cap],
+        job_id=new_job_id(),
+        worker_id=CAPABLE_WORKER,
+        pg_pool=wf_pool,
+    )
+    assert holder
+
+    app = WorkflowApp()
+
+    @app.workflow("rate_limit_denial_flow")
+    def rate_limit_denial_flow() -> Promise[object]:
+        async def work(ctx: StepContext) -> object:
+            return Report(ref="unused")
+
+        return build(step(work, key="work", queue=_queue("deny-row")))
+
+    runner = FlowRunner(app.get("rate_limit_denial_flow"), wf_pool, wf_schema)
+    flow_id = (await runner.create_flow()).flow_id
+    node = await wf_pool.fetchrow(
+        f"SELECT id, payload FROM \"{wf_schema}\".jobs WHERE step_key = 'work' "  # noqa: S608  # Why: the schema identifier is the fixture's own (module_pg_schema); asyncpg cannot bind identifiers as parameters.
+        "AND (metadata->>'flow_id')::uuid = $1",
+        flow_id,
+    )
+    assert node is not None
+    await wf_pool.execute(
+        f"UPDATE \"{wf_schema}\".jobs SET status = 'running', attempt = 1, "  # noqa: S608  # Why: the schema identifier is the fixture's own (module_pg_schema); asyncpg cannot bind identifiers as parameters.
+        "claim_epoch = 1, locked_by_worker = $2, "
+        "lock_expires_at = now() + interval '60 seconds' WHERE id = $1",
+        node["id"],
+        CAPABLE_WORKER,
+    )
+    payload = json.loads(node["payload"]) if isinstance(node["payload"], str) else node["payload"]
+    job = _flow_job("deny-row", JobId(flow_id), JobId(node["id"]), payload)
+    deps = _deps(wf_pool, wf_schema)
+    gate = await _flow_rate_limit_gate(registry, clock, job, CAPABLE_WORKER, deps, job_log=JOB_LOG)
+    assert gate.denied is not None
+
+    await _snooze_flow_denial(_backend(deps), job, CAPABLE_WORKER, deps, gate)
+
+    row = await wf_pool.fetchrow(
+        f"SELECT status::text AS status, attempt, snooze_count, rate_limit_blocked_count, metadata "  # noqa: S608  # Why: the schema identifier is the fixture's own (module_pg_schema); asyncpg cannot bind identifiers as parameters.
+        f'FROM "{wf_schema}".jobs WHERE id = $1',
+        node["id"],
+    )
+    assert row is not None
+    assert row["status"] == "scheduled"
+    assert row["attempt"] == 0
+    assert row["snooze_count"] == 0
+    assert row["rate_limit_blocked_count"] == 1
+    metadata = json.loads(row["metadata"]) if isinstance(row["metadata"], str) else row["metadata"]
+    assert metadata["released_reason"] == "flow-rate-limit-denied"
+    assert metadata["released_bucket"] == cap
 
 
 async def test_the_cadence_one_slot_never_bursts(wf_schema: str, wf_pool: asyncpg.Pool) -> None:

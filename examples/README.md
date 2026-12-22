@@ -156,6 +156,10 @@ stays available for human runs.
 ```bash
 TASKQ_PG_DSN=postgresql://postgres:taskq@localhost:5804/taskq \
 TASKQ_SCHEMA_NAME=docshelf \
+  uv run taskq migrate up
+
+TASKQ_PG_DSN=postgresql://postgres:taskq@localhost:5804/taskq \
+TASKQ_SCHEMA_NAME=docshelf \
   uv run taskq worker --actors examples.docshelf.worker_entry:ACTORS \
   --queues docshelf-feed,docshelf-cpu,docshelf-extract,docshelf-child,docshelf-summary,docshelf-ledger,docshelf-quarantine,docshelf-digest,docshelf-cron
 
@@ -264,8 +268,8 @@ matrix and Redis extra leg).
 | File | What it demonstrates | How to run or use | CI coverage |
 |---|---|---|---|
 | `deep_research.py` | A bounded loop with a `ContinueApproval` hold and fail-closed expiry | Library module: import `dr_app` into a host app or worker and `await trigger_deep_research(pool, schema, topic=...)` | Pinned by `tests/test_wf_hitl_pubsub_pins.py` (full test matrix) |
-| `deep_research_web.py` | Hosting app approval board over SSE with per-run authorization | `TASKQ_HITL_DEMO=1 TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq uv run uvicorn examples.deep_research_web:app --port 8088` | Pinned by `tests/test_wf_hitl_web_demo.py` (full test matrix) |
-| `doc_mime_route.py` | Typed mime route, per-arm queue placement, and the chunk fan-in barrier | `TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq uv run python examples/doc_mime_route.py` | Pinned by `tests/test_wf_typed_route_pins.py` (full test matrix) |
+| `deep_research_web.py` | Hosting app approval board over SSE with per-run authorization | `TASKQ_HITL_DEMO=1 TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq TASKQ_WF_SCHEMA=taskq uv run uvicorn examples.deep_research_web:app --port 8088` | Pinned by `tests/test_wf_hitl_web_demo.py` (full test matrix) |
+| `doc_mime_route.py` | Typed mime route, per-arm queue placement, and the chunk fan-in barrier | `TASKQ_PG_DSN=postgresql://taskq:taskq@localhost:5432/taskq TASKQ_PG_SCHEMA=taskq uv run python examples/doc_mime_route.py` | Pinned by `tests/test_wf_typed_route_pins.py` (full test matrix) |
 | `workflows.py` | The doc-ingest workflow behind the trigger app and admin sidecar | Mounted by `app.py` and `admin_app.py` | Pinned by `tests/test_wf_demo_legs.py` (full test matrix) and `tests/test_wf_attack_demo.py` (full test matrix, FastAPI extra/cross legs, and `load-sensitive` lane) |
 
 ## Utilities and standalone scripts

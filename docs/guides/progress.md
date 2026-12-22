@@ -780,7 +780,7 @@ async def fetch(ctx: StepContext, params: Ingest) -> list[int]:
     return [0, 1, 2]
 
 
-async def ocr_item(ctx: StepContext, value: int) -> dict:
+async def ocr_item(ctx: StepContext, value: int) -> dict[str, int]:
     await ctx.progress(((value + 1) * 100) // 3, f"ocr {value}")
     return {"page": value}
 
@@ -789,7 +789,7 @@ app = WorkflowApp()
 
 
 @app.workflow("progress_identity_demo")
-def demo() -> Promise[object]:
+def demo() -> Promise[list[dict[str, int]]]:
     source = step(fetch, Ingest(), key="ocr_source")
     return build(map_source(source, ocr_item))
 

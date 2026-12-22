@@ -161,6 +161,43 @@ that add routes to `bundle.router`:
         - require_actions_enabled
         - require_dlq_redrive_enabled
 
+## Admin UI authentication
+
+`taskq.web.admin.auth` holds the SSO session core and the OIDC and SAML
+provider factories used by the admin router. The [SSO guide](../guides/sso.md)
+covers provider configuration, group allowlists, sessions, and mounting.
+
+::: taskq.web.admin.auth
+    options:
+      members:
+        - AuthBundle
+        - IdentityClaims
+        - OIDCAuthConfig
+        - OIDCTokenContext
+        - SAMLAuthConfig
+        - SessionManager
+        - create_auth_dependency
+        - create_oidc_auth
+        - create_saml_auth
+        - create_session_verifier
+        - logout_csrf_token
+        - token_auth
+
+## Prometheus metrics bridge
+
+`taskq.contrib.prometheus` serves the OTel-to-Prometheus bridge for the admin
+health metrics endpoint and standalone scrapes. The [Observability
+guide](../guides/observability.md#prometheus-from-the-admin-process) covers
+provider wiring and scrape configuration, and the [FastAPI
+guide](../guides/fastapi.md#serve-worker-health-and-metrics-only-with-real-workerdeps)
+shows the mounted router in the example app.
+
+::: taskq.contrib.prometheus
+    options:
+      members:
+        - create_metrics_router
+        - ensure_prometheus_meter_provider
+
 ## Health router
 
 ::: taskq.web.health

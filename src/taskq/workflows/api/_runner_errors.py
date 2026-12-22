@@ -49,14 +49,14 @@ _SEAT_DISPOSITION: Final[dict[str, str]] = {
 
 
 class WorkflowRunError(RuntimeError):
-    """The run cannot proceed — the graph is not registered, or the flow
-    row is missing (a caller bug, refused loudly).
+    """The run cannot proceed: the graph is not registered, or the flow row
+    is missing (a caller bug, refused loudly).
 
-    ``claim_verdict`` rides the packaged ``run()``'s replay face: when a
-    terminal run's key is replayed, the prior run's re-raised error
-    carries the claim's verdict (``"existing-terminal"``) — the handler
-    reads the refusal as the replay, not a fresh failure. ``None`` (the
-    default) on every raise that is not the replay face."""
+    ``claim_verdict`` rides the packaged ``run()``'s replay face. When a
+    terminal run's key is replayed, the prior run's re-raised error carries
+    the claim's verdict (``"existing-terminal"``), so the handler reads the
+    refusal as the replay, not a fresh failure. It is ``None`` (the default)
+    on every raise that is not the replay face."""
 
     claim_verdict: str | None = None
 
@@ -72,16 +72,23 @@ class RunReservationAncestorConflictError(WorkflowRunError):
       run-level reservations, every static reservation its nodes, arms, chains
       and effects declare, and the keyed and finite buckets its create-time
       rows resolve from the spawn input).
-    * the fleet admission gate raises it for a bucket the spawn could not see —
-      a keyed reservation a child resolves from its own input at execution time
-      — once a live snapshot proves the ancestor chain WAITING on that child
-      holds every slot of it (``ancestors`` names them).
+    * the fleet admission gate raises it for a bucket the spawn could not see,
+      a keyed reservation a child resolves from its own input at execution
+      time, once a live snapshot proves the ancestor chain waiting on that
+      child holds every slot of it (``ancestors`` names them).
 
-    DETERMINISTIC BY CONSTRUCTION (registered in
-    :func:`_deterministic_classes`): re-running cannot give the child a
-    disjoint bucket on the same ancestor chain, so the retry ladder never burns
-    its budget and an endless snooze loop would be the alternative. The remedy:
-    give the child a disjoint bucket, or spawn it outside the guarded run."""
+    This is deterministic by construction: re-running cannot give the child a
+    disjoint bucket on the same ancestor chain, so the retry ladder never
+    burns its budget and an endless snooze loop would be the alternative. The
+    remedy is to give the child a disjoint bucket or spawn it outside the
+    guarded run. It has two paths but one class.
+
+    In the runtime case the child's node fails on its first attempt with
+    ``snooze_count`` still 0 and no retry budget spent, and the child run
+    terminalizes failed, which wakes the waiting parent's join with
+    ``ChildFailed``. The walk is full-depth and cycle-safe. A fire-and-forget
+    spawn, a bounded or expired wait, a terminal ancestor, or a non-ancestor
+    slot holder are ordinary contention."""
 
     def __init__(
         self,
@@ -123,13 +130,13 @@ class RunReservationAncestorConflictError(WorkflowRunError):
 
 
 class WorkflowRunCancelledError(WorkflowRunError):
-    """A CANCELLED run's read raises this — the same family as the
-    failed run's read (existing ``except WorkflowRunError`` clauses
-    catch it). Carries the terminal ``status`` ("cancelled") and the
-    cancel ``reason`` the cancel verb recorded on the root row — the
-    cancelled run's first question (was it cancelled, and why) answered
-    AT the read face, never the empty read that made cancelled and
-    not-yet-terminal indistinguishable."""
+    """A cancelled run's read raises this in the same family as the failed
+    run's read (existing ``except WorkflowRunError`` clauses catch it). It
+    carries the terminal ``status`` ("cancelled") and the cancel ``reason``
+    the cancel verb recorded on the root row. The cancelled run's first
+    question, whether it was cancelled and why, is answered at the read face,
+    never by the empty read that made cancelled and not-yet-terminal
+    indistinguishable."""
 
     def __init__(self, flow_id: object, reason: str | None) -> None:
         self.status = "cancelled"
@@ -171,40 +178,45 @@ class VanishedNodeError(WorkflowRunError):
 
 
 class DuplicateSubstepError(WorkflowRunError):
-    """One node execution issued ``ctx.substep(name, ...)`` while a call
-    with the same name was still running in it (#743). Both calls would
-    claim one ledger row, and the second claim's re-stamp drops the first
-    call's record. Every retry re-runs the same body, so the refusal is
-    DETERMINISTIC: uncaught, the node fails on its first attempt with this
-    class on the record (a loop body exhausts the loop as a body failure,
-    the class named in its message). Concurrent substeps need distinct
-    names. Fix the collision rather than retrying the node: the running
-    call is not cancelled, so a retry can run its effect again while the
-    first call is still inside ``fn``."""
+    """One node execution issued ``ctx.substep(name, ...)`` while a call with
+    the same name was still running in it. Both calls would claim one ledger
+    row, and the second claim's re-stamp drops the first call's record. Every
+    retry re-runs the same body, so the refusal is deterministic: uncaught,
+    the node fails on its first attempt with this class on the record (a loop
+    body exhausts the loop as a body failure, the class named in its message).
+    Concurrent substeps need distinct names. Fix the collision rather than
+    retrying the node: the running call is not cancelled, so a retry can run
+    its effect again while the first call is still inside ``fn``."""
 
 
 class EmitOutsideChainSourceError(WorkflowRunError):
-    """A body that is NOT a compiled ``chain_source`` reached the emit face:
+    """A body that is not a compiled ``chain_source`` reached the emit face:
     ``ctx.emit_batch`` ran in it, or an ``EmitBackpressure`` reached the
     runner's park door from it (directly, or as a leaf of an
-    ``ExceptionGroup`` / ``__cause__`` chain).
+    ``ExceptionGroup`` or ``__cause__`` chain).
 
-    DETERMINISTIC BY CONSTRUCTION (registered in
-    :func:`_deterministic_classes`): only a ``chain_source`` node enters the
-    durable logical-attempt carrier domain
+    This is deterministic by construction: only a ``chain_source`` node
+    enters the durable logical-attempt carrier domain
     (``metadata.wf_source_logical_attempt``) and the emit-capacity
-    accounting. The backpressure park refunds the row to ``attempt = 0``;
-    a ``chain_source`` restores its logical ordinal on the next claim, so
-    the replay keeps its ``call:1..attempt`` wait-answer window. Any other
-    node kind re-claims at ``attempt = 1`` with no such carrier, so answers
-    already delivered at attempt >= 2 fall outside that window — the park
-    would silently drop them and mint duplicate holds, and under open
-    capacity it would promote the row straight back into an unbounded
-    claim-park loop instead. No retry, re-run, or later tick can change
-    what the node was compiled as, so the ladder's retry budget is never
-    spent on it: the node terminal-FAILS on its first attempt with this
-    class on the record. The remedy is in the message: move the emit into a
-    ``chain_source(...)`` body, or stop raising ``EmitBackpressure`` here."""
+    accounting. The backpressure park refunds the row to ``attempt = 0``, and
+    a ``chain_source`` restores its logical ordinal on the next claim, so the
+    replay keeps its ``call:1..attempt`` wait-answer window. Any other node
+    kind re-claims at ``attempt = 1`` with no such carrier, so answers
+    already delivered at attempt >= 2 fall outside that window. The park
+    would silently drop them and mint duplicate holds, and under open capacity
+    it would promote the row straight back into an unbounded claim-park loop
+    instead. No retry, re-run, or later tick can change what the node was
+    compiled as, so the ladder's retry budget is never spent on it: the node
+    terminal-fails on its first attempt with this class on the record. The
+    remedy is in the message: move the emit into a ``chain_source(...)``
+    body, or stop raising ``EmitBackpressure`` here.
+
+    No emit child, edge, or cursor is written and nothing parks. Another
+    deterministic authoring failure in the same exception tree can take
+    precedence on the terminal record. A ``loop`` body carries no claim view,
+    so ``ctx.emit_batch`` there raises ``WorkflowRunError`` before reaching the
+    emit surface, and a raised ``EmitBackpressure`` exhausts the loop as a body
+    failure whose record names ``EmitOutsideChainSourceError``."""
 
     def __init__(self, step_key: str, *, cause: BaseException | None = None) -> None:
         self.step_key = step_key
@@ -221,8 +233,9 @@ class EmitOutsideChainSourceError(WorkflowRunError):
 
 
 class EmitTransactionError(WorkflowRunError):
-    """The connection passed to ``ctx.emit_batch(conn=…)`` / ``ctx.cursor(conn=…)``
-    cannot carry the emit's checkpoint, so nothing was attempted.
+    """The connection passed to ``ctx.emit_batch(conn=...)`` or
+    ``ctx.cursor(conn=...)`` cannot carry the emit's checkpoint, so nothing
+    was attempted.
 
     The caller-owned emit joins the CALLER's transaction: its preflight must
     prove, before any lock or write, that the connection is an ``asyncpg``
@@ -231,15 +244,14 @@ class EmitTransactionError(WorkflowRunError):
     database. A wrapper (a SQLAlchemy ``AsyncConnection``, an ORM session
     connection), an autocommit connection, a snapshot-isolation or read-only
     transaction, a closed connection and a wrong-database connection are all
-    refused here — writing the page into another database, or making capacity
+    refused here: writing the page into another database, or making capacity
     and claim-fence decisions from a stale snapshot, would be silent data
     loss, not an error.
 
-    DETERMINISTIC BY CONSTRUCTION (registered in
-    :func:`_deterministic_classes`): no retry, re-run, or later tick can turn
-    a wrapper into an ``asyncpg`` connection, widen an isolation level, or
-    move a connection to another database, so the ladder's retry budget is
-    never spent — and it is never a capacity park. The node terminal-FAILS on
+    This is deterministic by construction: no retry, re-run, or later tick can
+    turn a wrapper into an ``asyncpg`` connection, widen an isolation level,
+    or move a connection to another database, so the ladder's retry budget is
+    never spent and it is never a capacity park. The node terminal-fails on
     the attempt with this class on the record and the remedy in the message.
     A connection that merely cannot ANSWER the preflight (a transport fault, an
     already-aborted caller transaction) is deliberately not dressed as this
@@ -363,10 +375,10 @@ class ChainBarrierConservationError(WorkflowRunError):
     The barrier is fail-closed: its whole contract is that the summary handed
     downstream accounts for every emitted record exactly once, so a chain that
     does not reconcile fails the barrier instead of reporting an accounting
-    that does not add up. DETERMINISTIC BY CONSTRUCTION (registered in
-    ``_deterministic_classes``): the rows are the record, and re-running the
-    body reads the same rows — the ladder's retry budget is never spent on it.
-    The message names the violated conservation fact and the source key."""
+    that does not add up. This is deterministic by construction: the rows are
+    the record, and re-running the body reads the same rows, so the ladder's
+    retry budget is never spent on it. The message names the violated
+    conservation fact and the source key."""
 
 
 class WorkflowRootMissingError(WorkflowRunError):

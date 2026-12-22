@@ -179,13 +179,13 @@ class DepsFactory:
 
 @dataclasses.dataclass(frozen=True)
 class DepsRotation:
-    """What one generation rotation did — the doors' telemetry input.
+    """What one generation rotation did: the doors' telemetry input.
 
     ``generation`` is the generation that is CURRENT after the call (the same
     value as ``previous_generation`` when nothing rotated). ``drained`` is
     ``False`` when the drained generation's in-flight holders outlived the
     caller's bound (the superseded generation on a rotation, the live one on
-    an unchanged-generation reload): a rotation's release still ran (a stuck
+    an unchanged-generation reload). A rotation's release still ran (a stuck
     body must not keep old-credential sessions open indefinitely) and the
     stuck body's later unwind is the ordinary failure path. ``error`` carries
     the superseded

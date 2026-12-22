@@ -212,7 +212,7 @@ async def review_body(ctx: StepContext, req: ReviewRequest) -> ReviewVerdict:
             return EscalatedTxn(kind="escalated", txn_id=txn_id)
 
 
-async def report_body(ctx: StepContext, verdicts: list[RoutingVerdict]) -> dict:
+async def report_body(ctx: StepContext, verdicts: list[RoutingVerdict]) -> dict[str, list[str]]:
     _ = ctx
     seen = {v.txn_id for v in verdicts}
     return {
@@ -242,7 +242,7 @@ def wire(app: WorkflowApp) -> None:
     _APPS["review"] = app
 
     @app.workflow("ledger_watch")
-    def ledger_watch() -> Promise[object]:
+    def ledger_watch() -> Promise[dict[str, list[str]]]:
         ingested = step(ingest_body, _BATCH, key="ingest")
         enriched = map_source(ingested, enrich_item, max_attempts=3)
         branch = step(branch_body, enriched, key="branch")
@@ -256,7 +256,7 @@ def wire(app: WorkflowApp) -> None:
         return build(step(report_body, routed, key="report"))
 
     @app.workflow("txn_review")
-    def txn_review() -> Promise[object]:
+    def txn_review() -> Promise[ReviewVerdict]:
         return build(
             step(
                 review_body,

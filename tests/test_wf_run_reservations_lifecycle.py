@@ -40,6 +40,7 @@ from taskq.workflows import (
     loop,
     step,
 )
+from taskq.workflows._capability import RUN_TERMINAL_HOOK_SCHEMA
 from taskq.workflows._childflow import (
     _ANCESTOR_CHAIN_SQL,  # pyright: ignore[reportPrivateUsage]  # Why: regression pin on malformed jsonb ancestor stamps.
 )
@@ -838,6 +839,7 @@ async def test_a_hooked_run_frees_its_reservation_and_delivers_its_hook(
     )
     runner = FlowRunner(app.get(name), wf_pool, wf_schema)
     claim = await runner.create_flow()
+    assert claim.required_worker_schema == RUN_TERMINAL_HOOK_SCHEMA
     worker_id = await _register_capable_worker(wf_pool, wf_schema, pg_dsn)
     await _seed_actor_config(wf_conn, wf_schema)
     try:

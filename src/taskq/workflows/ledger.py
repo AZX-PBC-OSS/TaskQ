@@ -186,20 +186,19 @@ class LedgerClaim:
 
 @dataclass(frozen=True, slots=True)
 class RunClaim:
-    """The run-key arbiter's outcome: ``created`` rows are THIS caller's new
-    run; a conflicting caller gets the EXISTING run's id + status — never a
+    """The run-key arbiter's outcome: ``created`` rows are this caller's new
+    run; a conflicting caller gets the existing run's id and status, never a
     second silent run.
 
-    The claim surface is honest: the
-    verdict carries ``status`` — a bare id would leave the caller unable
-    to tell 'already running' from 'already failed' without
-    a second query, and a FAILED run's key would replay as a silent 202. The
-    typed verdict is :attr:`kind`: ``created`` (THIS caller's run),
-    ``existing-running`` (the live run's id — idempotent replay), or
-    ``existing-terminal`` (the REFUSED-TO-REUSE verdict, stated LOUDLY:
-    a terminal run's key is never silently re-fired — the re-run is the
-    caller's documented choice, a NEW key, and the claim carries the
-    prior run's id + status so the caller can act on it).
+    The claim surface is honest: the verdict carries ``status``, because a bare
+    id would leave the caller unable to tell 'already running' from 'already
+    failed' without a second query, and a failed run's key would replay as a
+    silent 202. The typed verdict is :attr:`kind`: ``created`` (this caller's
+    run), ``existing-running`` (the live run's id, meaning idempotent replay),
+    or ``existing-terminal`` (the refused-to-reuse verdict, stated loudly). A
+    terminal run's key is never silently re-fired: the re-run is the caller's
+    documented choice with a new key, and the claim carries the prior run's id
+    and status so the caller can act on it.
     """
 
     flow_id: JobId

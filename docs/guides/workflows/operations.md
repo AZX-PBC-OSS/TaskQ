@@ -68,6 +68,10 @@ def ingest_flow() -> Promise[object]:
 ACTORS = {}
 ```
 
+The builder returns `Promise[object]` because `extract` is an `@app.actor`
+handle whose `__call__` currently returns `object`; inferring the actor
+handle's parameters and return is planned work.
+
 ```bash
 taskq worker --actors myapp.workflows:ACTORS
 ```

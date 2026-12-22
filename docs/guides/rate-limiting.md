@@ -11,6 +11,10 @@ jobs hold a shared resource at once.
 | `SlidingWindow` | Throughput over a rolling window | Per-minute or per-hour limits (`"log"` is a hard `<= limit` ceiling; deployed GCRA admits up to `limit + 1` at a window boundary) |
 | `ConcurrencyReservation` | Slot-based concurrency | Limiting how many jobs run at once |
 
+This page covers the primitives, registry, and configuration in detail. For the
+decision across worker processes, queues, actors, reservations, rate limits, and
+workflow bounds, see [Concurrency and fairness](concurrency-and-fairness.md).
+
 ## Prerequisites
 
 - Redis backends need the `taskq-py[redis]` extra (`uv sync --extra redis`).
@@ -641,7 +645,7 @@ app = WorkflowApp()
 
 
 @app.workflow("step_rate_limit_demo")
-def demo() -> Promise[object]:
+def demo() -> Promise[list[Report]]:
     source = step(split, Ingest(), key="split", rate_limits=[llm_bucket])
     return build(
         route(
@@ -691,12 +695,14 @@ How the buckets reach the rows:
   source's children ride the source row's resolved names, and a route branch's keyed
   reservation is refused. The runnable demonstration is `examples/tenant_fairness_demo/`.
 
-**The denial receipt lives on vanilla rows only.** The job row's
-`rate_limit_blocked_count` column is bumped on the vanilla pre-flight denial path. A
-workflow row's flow-dispatch denial writes no column: the throttled cadence is proven
-by the rows' `started_at` timestamps, the `taskq.ratelimit.denials` counter, and the
-`dispatch-flow-rate-limit-denied` log event. An operator grepping workflow rows for
-denial counts finds zeros.
+**The denial receipt lives on the job row and in telemetry.** Both the vanilla
+pre-flight path and the workflow flow-dispatch path increment
+`rate_limit_blocked_count`. A vanilla row names the bucket in `metadata.awaiting`;
+a workflow row names it in `metadata.released_bucket` beside
+`metadata.released_reason="flow-rate-limit-denied"`. The throttled cadence is also
+visible through the rows' `started_at` timestamps and the
+`taskq.ratelimit.denials` counter; workflow denials emit
+`dispatch-flow-rate-limit-denied`.
 
 ---
 
@@ -1400,7 +1406,7 @@ that many tokens are charged. `cost_fn` must return a finite number `>= 0`; a `b
 non-numeric, `nan`/`inf`, or negative value raises `RateLimitCostError`
 (non-retryable) without leaking payload values. A cost above the bucket's `capacity`
 can never be admitted and raises `RateLimitCostExceededError` (non-retryable, carrying
-`bucket_name`, `requested`, and `capacity`) before any state changes; earlier
+`bucket_name`, `requested`, and `capacity`) before token state changes; earlier
 acquisitions in the same composition roll back.
 
 Variable cost is an `@actor` dispatch feature. A ref with `cost_fn` declared on a
@@ -1676,6 +1682,7 @@ incorrectly.
 
 ## See also
 
+- [Concurrency and fairness](concurrency-and-fairness.md): the decision guide for every concurrency and fairness control
 - [Actors](actors.md): `@actor` decorator, concurrency controls
 - [Workers](workers.md): queue caps, per-queue capacity budgets, boot guards
 - [Retries](retries.md): rate-limit-aware retry classification

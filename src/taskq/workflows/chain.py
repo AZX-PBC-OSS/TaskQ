@@ -85,6 +85,7 @@ __all__ = [
 #: The chain's terminal route: a body outcome that ends the record's
 #: chain (the step's finalize carries no fork — the chain ends here).
 DONE = "__done__"
+"""The terminal route target: a step outcome that ends the record's chain."""
 
 
 class ChainBarrierSummary(BaseModel):
@@ -134,21 +135,20 @@ def outcome_tag(outcome: object) -> str:
 
 
 class RouterNotTotal(Exception):
-    """An outcome arrived at a route with no arm for it. the LOUD REFUSAL:
-    the runner converts this to a terminal-FAILED finalize carrying
-    ``error_class='RouterNotTotal'`` — the record names the defect; the
-    record's chain visibly dies instead of silently dropping. (With a
-    total route declared over the body's outcome enum this is
-    unreachable unless the body lied about its type — exactly the defect
-    the door exists to name.)
+    """An outcome arrived at a route with no arm for it. This is a loud
+    refusal: the runner converts it to a terminal-failed finalize carrying
+    ``error_class='RouterNotTotal'``, so the record names the defect and the
+    record's chain visibly dies instead of silently dropping. With a total
+    route declared over the body's outcome enum this is unreachable unless
+    the body lied about its type, which is exactly the defect the door exists
+    to name.
 
-    The GRAPH route (``route(source, arms)``) raises the same class for
-    both of its runtime shape lies: a source return that is not the
-    declared ``list[...]`` at all (``None`` from a forgotten ``return``,
-    a bare model instead of ``[model]``), and an element whose type has
-    no arm. Either is a deterministic authoring failure — the source
-    terminal-fails on the first attempt with the retry ladder unburned,
-    and nothing routes."""
+    The graph route (``route(source, arms)``) raises the same class for both
+    of its runtime shape lies: a source return that is not the declared
+    ``list[...]`` at all (``None`` from a forgotten ``return``, or a bare
+    model instead of ``[model]``), and an element whose type has no arm.
+    Either is a deterministic authoring failure: the source terminal-fails on
+    the first attempt without burning the retry ladder, and nothing routes."""
 
 
 class _EngineRouterNotTotal(RouterNotTotal):
@@ -168,25 +168,23 @@ class Route:
     """The conditional edge map for one chain step: outcome → next step
     (a step key of the chain, or :data:`DONE`).
 
-    TWO dispatch vocabularies (the type-tagged route — the routing
-    proof's fix — beside the original enum face):
+    There are two dispatch vocabularies, an enum face and a type-tagged face:
 
-    * the ENUM FACE: the keys are the members of the step body's outcome
-      enum — the LITERAL TAG (the member's ``.value`` string) is the
-      dispatch key; the record rides the row's payload VERBATIM.
-    * the TYPE-TAGGED FACE: the keys are the member TYPES of the step
-      body's payload UNION (``Step.outcomes=Summary | Unreadable``) —
-      the body returns the union ELEMENT itself and the router
-      dispatches on the element's runtime TYPE; on a type-tagged arm the
-      ELEMENT IS the RECORD (the arm's body declares its arm's type —
-      the narrowed arms in the editor — and the typed boundary
-      re-validates the round-trip, so a mis-routed element dies LOUDLY
-      in the coercion).
+    * the enum face: the keys are the members of the step body's outcome
+      enum. The literal tag (the member's ``.value`` string) is the dispatch
+      key, and the record rides the row's payload verbatim.
+    * the type-tagged face: the keys are the member types of the step body's
+      payload union (``Step.outcomes=Summary | Unreadable``). The body
+      returns the union element itself and the router dispatches on the
+      element's runtime type. On a type-tagged arm the element is the record:
+      the arm's body declares its arm's type (the narrowed arms in the
+      editor), and the typed boundary re-validates the round trip so a
+      mis-routed element fails loudly in the coercion.
 
-    Both faces are declared total — validated by :class:`Chain` at
-    declaration (over the enum's members, or the union's member types);
-    the runtime door (:meth:`next_step`) raises the loud refusal for an
-    outcome with no arm, never a silent ``None``."""
+    Both faces are declared total and validated by :class:`Chain` at
+    declaration (over the enum's members, or the union's member types). The
+    runtime door (:meth:`next_step`) raises the loud refusal for an outcome
+    with no arm, never a silent ``None``."""
 
     __slots__ = ("_routes",)
 
@@ -205,10 +203,10 @@ class Route:
         self, outcomes: type[enum.Enum] | types.UnionType | type[object], step_key: str
     ) -> None:
         """The declaration-time totality check (the Chain's door): the
-        route's keys must be EXACTLY the outcome vocabulary's members —
-        the enum's members on the enum face, the union's member TYPES on
-        the type-tagged face. A route that drops an outcome would
-        silently strand the record's chain."""
+        route's keys must be exactly the outcome vocabulary's members, the
+        enum's members on the enum face or the union's member types on the
+        type-tagged face. A route that drops an outcome would silently strand
+        the record's chain."""
         if isinstance(outcomes, types.UnionType):
             arms = get_args(outcomes)
             members = {type_tag(m) for m in arms}
@@ -230,8 +228,8 @@ class Route:
             )
 
     def targets(self) -> set[str | None]:
-        """The route's arms' VALUES (the Chain's declaration check reads
-        them — never the private map)."""
+        """The route's arm values. The Chain's declaration check reads these
+        rather than the private map."""
         return set(self._routes.values())
 
     def arm_tags(self) -> tuple[str, ...]:
@@ -239,9 +237,9 @@ class Route:
         return tuple(self._routes)
 
     def next_step(self, outcome: str) -> str | None:
-        """The runtime door — the route's arm for *outcome*, or ``None``
-        for DONE. Raises the LOUD refusal (never a silent drop) when the
-        outcome has no arm."""
+        """The runtime door: the route's arm for *outcome*, or ``None`` for
+        DONE. Raises the loud refusal (never a silent drop) when the outcome
+        has no arm."""
         try:
             return self._routes[outcome]
         except KeyError:
@@ -258,17 +256,17 @@ class Route:
 
 @dataclass(frozen=True, slots=True)
 class Step[RecordT, OutcomeT]:
-    """One chain step: the body, the body's typed outcome vocabulary, the
-    route over it. The body signature: ``body(ctx, item) -> Outcome`` —
-    the item is the record riding the row (the chain's steps share the
-    record's identity through it); the route is ``None`` for a step the
-    author declared terminal.
+    """One chain step: the body, the body's typed outcome vocabulary, and the
+    route over it. The body signature is ``body(ctx, item) -> Outcome``. The
+    item is the record riding the row, and the chain's steps share the
+    record's identity through it. The route is ``None`` for a step the author
+    declared terminal.
 
-    The outcome vocabulary (``outcomes``) is EITHER the body's outcome
-    ENUM (the literal-tag face: the body returns the enum member, the
-    record rides verbatim) or the body's payload UNION — the member
-    TYPES key the type-tagged route (the body returns the union ELEMENT
-    itself; on a type-tagged arm the element IS the record)."""
+    The outcome vocabulary (``outcomes``) is either the body's outcome enum
+    (the literal-tag face: the body returns the enum member and the record
+    rides verbatim) or the body's payload union. The member types key the
+    type-tagged route, where the body returns the union element itself and
+    on a type-tagged arm the element is the record."""
 
     body: Callable[[StepContext, RecordT], Awaitable[OutcomeT]] | WorkflowActor
     outcomes: type[enum.Enum] | types.UnionType | type[object]
@@ -280,7 +278,13 @@ class Step[RecordT, OutcomeT]:
 class Chain:
     """The chain declared once, instantiated per record (each emit inserts
     the start step's row; each step's finalize forks the route's next
-    step). ``start`` names the entry step key."""
+    step). ``start`` names the entry step key.
+
+    ``default_policy=`` supplies the record-leaf ``ExecutionPolicy`` defaults
+    for steps that do not declare their own. A ``chain_source`` resolves its
+    own policy from its arguments and handle and deliberately does not inherit
+    ``default_policy``. ``Chain.steps`` is heterogeneous by design; each
+    ``Step`` carries its own record and outcome typing."""
 
     name: str
     start: str
@@ -374,29 +378,23 @@ class Chain:
         map_index: int | None,
         run_priority: int | None = None,
     ) -> ChildSpec | None:
-        """The router's decision for one step's outcome — the fork's child
-        spec (or ``None`` = the chain ends here). Raises
+        """The router's decision for one step's outcome: the fork's child
+        spec, or ``None`` when the chain ends here. Raises
         :class:`RouterNotTotal` loudly when the outcome has no arm.
 
-        A non-enum, non-str outcome is a union
-        ELEMENT — its runtime type is the dispatch key, and on its arm
-        the ELEMENT IS the RECORD (the child's ``wf_item`` is the
-        element, jsonb-encoded; the arm's body declares its arm's type
-        and the typed boundary re-validates).
+        A non-enum, non-string outcome is a union element. Its runtime type is
+        the dispatch key, and on its arm the element is the record: the
+        child's ``wf_item`` is the element, jsonb-encoded, and the arm's body
+        declares its arm's type while the typed boundary re-validates.
 
-        the PER-RECORD IDENTITY RIDES map_index (the refuted-claim
-        discipline): the certified fork's idempotency key and the
-        step-ledger's arbiter both discriminate siblings by it — the
-        record's index rides every row of its chain, and the child
-        carries it forward. Without it, two records' children of one step
-        collide onto one row (the measured 198 UniqueViolations).
+        Per-record identity rides ``map_index``. The certified fork's
+        idempotency key and the step ledger's arbiter both discriminate
+        siblings by it, so the record's index rides every row of its chain and
+        the child carries it forward. Without it, two records' children of one
+        step collide onto one row.
 
-        the TRACE IS the FORK'S own DOOR (the accept-and-ignore hunt's
-        fix): ``next_child`` once accepted ``trace_id=`` and consumed
-        nothing — the trace actually propagates through
-        :func:`chain_fork`'s ``trace_id=`` (the caller passes both legs
-        the same row value). The decorative kwarg is GONE; the fork's
-        door is the trace's only home."""
+        Trace propagation belongs to :func:`chain_fork`'s ``trace_id=``
+        argument, where the caller passes both legs the same row value."""
         step = self.steps[step_key]
         if step.route is None:
             return None
@@ -444,11 +442,11 @@ def chain_start(
     trace_id: str,
     run_priority: int | None = None,
 ) -> EmitChild:
-    """One record's chain START (the emit's child spec): the chain's entry
-    step, the record riding the row's payload under the item key (every
-    chain step's body receives it — the fork carries the payload
-    verbatim), the record's identity stamped at emit (the refuted-claim
-    discipline — map_index + trace_id are REQUIRED here)."""
+    """One record's chain start (the emit's child spec): the chain's entry
+    step. The record rides the row's payload under the item key, which every
+    chain step's body receives because the fork carries the payload verbatim.
+    The record's identity is stamped at emit, so ``map_index`` and
+    ``trace_id`` are required here."""
     target = chain.resolved_policy(
         chain.start,
         payload_values=(item,),
@@ -476,10 +474,10 @@ def chain_fork(
     max_attempts: int = 3,
     retry_kind: FiniteRetryKind = "transient",
 ) -> ForkSpec | None:
-    """The fork a chain step's finalize carries: AT MOST one child (no
-    fan-in, no join — the route rides the certified fork-at-finalize
-    machinery), the record's trace riding to it. ``None`` = the chain
-    ends here (the finalize carries no fork).
+    """The fork a chain step's finalize carries: at most one child (no
+    fan-in and no join; the route rides the certified fork-at-finalize
+    machinery), with the record's trace riding to it. ``None`` means the chain
+    ends here and the finalize carries no fork.
 
     The kind is validated before the ``child is None`` early return: the
     chain's terminal fork still declares a kind, and a declaration door that

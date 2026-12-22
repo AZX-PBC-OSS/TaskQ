@@ -138,9 +138,9 @@ class HoldCreated(BaseModel):
 
 
 class HoldResolved(BaseModel):
-    """A hold was ANSWERED through the typed door: ``verdict_kind`` is
-    the payload model the boundary validated against (the verdict's
-    DECLARED kind — never the verdict's content)."""
+    """A hold was answered through the typed door: ``verdict_kind`` is the
+    payload model the boundary validated against (the verdict's declared
+    kind, never the verdict's content)."""
 
     event: Literal["hold_resolved"] = "hold_resolved"
     hold_id: str
@@ -149,16 +149,16 @@ class HoldResolved(BaseModel):
 
 
 class HoldExpired(BaseModel):
-    """A hold landed in the defined ``abandoned`` state — whichever door
-    wrote it: the sweep (the deadline passed the DB clock) or the
-    operator's abandon (``HitlClient.abandon``). ``abandoned_by`` names
-    the door (``"timeout"`` — the sweep's broadcast; ``"operator"`` —
-    the abandon door's). The wait's outcome is the closed union's
-    ``Expired`` member, not an exception: the body matches ``case
-    Expired():`` (the fail-close arm the checker forces; a body that
-    wants the failure raises ``SignalTimeoutError`` — or, for the
-    operator door, ``SignalAbandonedError`` — itself off the member,
-    which carries the same door; the machinery never raises)."""
+    """A hold landed in the defined ``abandoned`` state, whichever door wrote
+    it: the sweep (the deadline passed the DB clock) or the operator's
+    abandon (``HitlClient.abandon``). ``abandoned_by`` names the door
+    (``"timeout"`` for the sweep's broadcast, ``"operator"`` for the abandon
+    door). The wait's outcome is the closed union's ``Expired`` member, not an
+    exception: the body matches ``case Expired():`` (the fail-close arm the
+    checker forces; a body that wants the failure raises
+    ``SignalTimeoutError``, or ``SignalAbandonedError`` for the operator door,
+    itself off the member, which carries the same door; the machinery never
+    raises)."""
 
     event: Literal["hold_expired"] = "hold_expired"
     hold_id: str
@@ -169,17 +169,15 @@ class HoldExpired(BaseModel):
 
 
 class Backfilled(BaseModel):
-    """the RECONNECT-RECONCILE SNAPSHOT (the fourth union member —
-    the reconcile event's contract): emitted after every (re)backfill, carrying
-    the OPEN hold ids the ROWS witness right now (this schema's still-
-    ``held`` rows). The consumer drops any open card the snapshot
-    disowns — a hold resolved or expired during a listener outage never
-    announces its own death, so the snapshot is the only witness; the
-    same reconcile is the death of the STALE events (a ghost
-    ``HoldCreated`` replayed from the pre-outage history announces a
-    hold the rows have moved past — its card cannot survive the
-    snapshot; the reconcile contract). The ``holds(run=…)`` filter passes this member
-    through: every consumer reconciles its own cards against it."""
+    """The reconnect reconcile snapshot (the fourth union member): emitted
+    after every re-backfill, carrying the open hold ids the rows witness right
+    now (this schema's still-``held`` rows). The consumer drops any open card
+    the snapshot disowns. A hold resolved or expired during a listener outage
+    never announces its own death, so the snapshot is the only witness. The
+    same reconcile removes stale events: a ghost ``HoldCreated`` replayed from
+    pre-outage history announces a hold the rows have moved past, and its card
+    cannot survive the snapshot. The ``holds(run=...)`` filter passes this
+    member through, so every consumer reconciles its own cards against it."""
 
     event: Literal["backfilled"] = "backfilled"
     open_hold_ids: list[str]
@@ -191,6 +189,7 @@ class Backfilled(BaseModel):
 HoldEvent = Annotated[
     HoldCreated | HoldResolved | HoldExpired | Backfilled, Field(discriminator="event")
 ]
+"""The discriminated union of typed hold listener events."""
 
 
 class HitlListener(_BroadcastListener[HoldEvent]):
@@ -206,17 +205,16 @@ class HitlListener(_BroadcastListener[HoldEvent]):
     ...             case HoldExpired(): ...
     ...             case Backfilled(): ...  # the reconcile: drop cards not in open_hold_ids
 
-    one dedicated connection from the pool for the stream's life
-    (LISTEN is session-scoped — a pooled round-robin would UNLISTEN on
-    every release; see the module docstring's PgBouncer landmine);
-    automatic reconnect with the admin feed's backoff discipline; the
-    backfill re-runs on every (re)connect and each backfill ends with
-    the :class:`Backfilled` reconcile snapshot. The plain ``async for
-    event in listener`` (or ``listener.events()``) is the unfiltered
-    typed stream; :meth:`holds` filters to one run; :meth:`frames` is
-    the SSE face's keepalive form (yields ``None`` on the keepalive
-    tick). every subscriber gets its own queue and its own end sentinel
-    — the fan-out, never a partition."""
+    It uses one dedicated connection from the pool for the stream's life
+    (LISTEN is session-scoped, and a pooled round-robin connection would
+    UNLISTEN on every release), with automatic reconnect using the admin
+    feed's backoff discipline. The backfill re-runs on every reconnect and each
+    backfill ends with the :class:`Backfilled` reconcile snapshot. The plain
+    ``async for event in listener`` (or ``listener.events()``) is the
+    unfiltered typed stream; :meth:`holds` filters to one run; :meth:`frames`
+    is the SSE face's keepalive form (yields ``None`` on the keepalive tick).
+    Every subscriber gets its own queue and its own end sentinel: the fan-out,
+    never a partition."""
 
     _log = logger
     _task_name = "taskq-hitl-listener"
@@ -263,34 +261,31 @@ class HitlListener(_BroadcastListener[HoldEvent]):
     # ── the surfaces ─────────────────────────────────────────────────
 
     def __aiter__(self) -> AsyncGenerator[HoldEvent, None]:
-        """``async for event
-        in listener:`` — the typed stream directly; no ``.events()``
-        lookup between the author and the events. The keepalive form
-        stays on :meth:`frames` (the SSE face's)."""
+        """``async for event in listener:`` gives the typed stream directly,
+        with no ``.events()`` lookup between the author and the events. The
+        keepalive form stays on :meth:`frames` (the SSE face's)."""
         return self.events()
 
     async def events(self) -> AsyncGenerator[HoldEvent, None]:
-        """NAMED FORM of the same surface: ``async for event in
-        listener.events():`` — every yield is a :data:`HoldEvent` (the
-        keepalive sentinel is filtered out; a direct consumer just
-        awaits)."""
+        """Named form of the same surface:
+        ``async for event in listener.events():``. Every yield is a
+        :data:`HoldEvent`; the keepalive sentinel is filtered out, so a direct
+        consumer just awaits."""
         async for event in self._iterate(None):
             if event is not None:
                 yield event
 
     async def holds(self, run: JobId | str) -> AsyncGenerator[HoldEvent, None]:
-        """One run's events —
-        ``listener.holds(run=flow_id)`` — the approval stream for one
-        flow, typed. The id binds through its canonical form (the same
-        spelling the list/get doors accept — a braced or uppercase
-        spelling yields this run's holds); a spelling that does not
-        even parse as the id fails loud at the stream's setup — the
-        list doors' named-refusal class, never a silent empty stream.
-        The unfiltered stream still flows (the raw tail's
-        surface: every schema-routed event reaches it). The
-        :class:`Backfilled` reconcile passes every run's filter (it
-        carries no ``run_id`` — the snapshot is the SCHEMA's open-hold
-        set, and every consumer reconciles its own cards against it)."""
+        """One run's events via ``listener.holds(run=flow_id)``: the typed
+        approval stream for one flow. The id binds through its canonical form
+        (the same spelling the list and get doors accept, so a braced or
+        uppercase spelling yields this run's holds). A spelling that does not
+        parse as the id fails loudly at stream setup with the list doors'
+        named refusal, never a silent empty stream. The unfiltered stream still
+        flows (every schema-routed event reaches it). The :class:`Backfilled`
+        reconcile passes every run's filter: it carries no ``run_id``, because
+        the snapshot is the schema's open-hold set, and every consumer
+        reconciles its own cards against it."""
         run_id = str(_as_hold_id(run))
         async for event in self._iterate(None):
             if event is None:
@@ -299,9 +294,8 @@ class HitlListener(_BroadcastListener[HoldEvent]):
                 yield event
 
     async def frames(self) -> AsyncGenerator[HoldEvent | None, None]:
-        """Typed events + ``None`` keepalives (the
-        admin feed's own discipline — a quiet stream must still say
-        something, or the proxies eat it)."""
+        """Typed events plus ``None`` keepalives. The admin feed's discipline
+        keeps a quiet stream saying something so proxies do not drop it."""
         async for event in self._iterate(self._keepalive):
             yield event
 

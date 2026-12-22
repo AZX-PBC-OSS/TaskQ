@@ -61,7 +61,7 @@ app = WorkflowApp()
 
 
 @app.workflow("mini_research")
-def mini_research() -> Promise[object]:
+def mini_research() -> Promise[str]:
     return build(step(research_body, Research(topic="notify-broadcasts"), key="research"))
 
 
@@ -198,7 +198,7 @@ CONTINUE_GATE = GateDecl(
 
 
 @dr_app.workflow("deep_research")
-def deep_research() -> Promise[object]:
+def deep_research() -> Promise[Any]:
     research = loop(
         "research",
         research_iteration,
@@ -210,6 +210,11 @@ def deep_research() -> Promise[object]:
     )
     return build(research)
 ```
+
+The declared `Promise[Any]` is the loop's current terminal boundary: `loop(...)`
+returns `Promise[Any]` until `Done[R]` inference lands, and the shipped
+`examples/deep_research.py` keeps its own `Promise[object]` annotation until
+`examples/` is swept to the narrower types.
 
 | Wall | Value | What it stops |
 | --- | --- | --- |
@@ -281,7 +286,7 @@ compare-and-set broadcasts a resolution that clears the card on every
 subscribed stream. No polling, no refresh.
 
 ```bash no-exec - the demo's run command (a long-running server)
-TASKQ_HITL_DEMO=1 TASKQ_PG_DSN=postgresql://... TASKQ_WF_SCHEMA=public \
+TASKQ_HITL_DEMO=1 TASKQ_PG_DSN=postgresql://... TASKQ_WF_SCHEMA=taskq \
   uv run uvicorn examples.deep_research_web:app --port 8088
 ```
 

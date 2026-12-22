@@ -18,21 +18,37 @@ schema, a worker, Redis) are tagged `no-exec`; the rest run on their own.
 
 ## 1. Choose the right unit of work
 
-TaskQ offers several ways to get work done. They differ in how much the library does
-for you, how retries are counted, and how much per-item visibility you keep. Pick the
-smallest one that meets the retry and visibility needs of the work.
+TaskQ offers four shapes for getting work done: a single actor call, a batch of
+independent jobs, `ctx.for_each()` inside one job, and TaskQFlow (the workflow
+engine in `taskq.workflows`). They differ in how much the library does for you,
+how retries are counted, and how much per-item visibility you keep. Pick the
+smallest shape that meets the retry and visibility needs of the work.
 
-| Your situation | Use | What to watch |
-|---|---|---|
-| One unit of work with a typed result and its own retry budget | `@actor` plus `tq.enqueue()` | One job row per call. A retry re-runs the whole body. |
-| Up to 1,000 independent items that belong together | `tq.enqueue_batch()` | 1,000-item cap. `unique_for` is not applied on batch paths. |
-| A lazy or very large input, inserted incrementally | `tq.enqueue_batch_streaming()` | Chunks commit separately unless you pass `failure_policy` or `finalizer`. |
-| Tens of thousands of rows where throughput matters more than dedupe | `tq.enqueue_batch_fast()` | COPY insert. Returns a count, no handles. One duplicate idempotency key aborts the call. |
-| Sequential work over items inside one job, partial success allowed | `ctx.for_each()` | No concurrency. A raised pass re-runs every item. |
-| Multi-step pipeline with dependencies, per-step retries, joins, or human approval | `WorkflowApp` from `taskq.workflows` | More concepts: definitions, step ledger, run reservations. |
-| Repeating work on a clock | `cron()` | One job per fire. Fan-out is the fired actor's job. |
+| Your situation | Use | What it gives you | What to watch |
+|---|---|---|---|
+| One unit of work with a typed result and its own retry budget | `@actor` plus `tq.enqueue()` | One job row per call with dependency injection, rate limits, reservations, and retries | A retry re-runs the whole body. |
+| Many independent items that share one deadline and one report | `tq.enqueue_batch()` | Up to 1,000 jobs with a handle per item and an optional batch failure policy | 1,000-item cap. `unique_for` is not applied on batch paths. |
+| A lazy or very large input, inserted incrementally | `tq.enqueue_batch_streaming()` | Paged inserts that commit per chunk, or one atomic unit when `failure_policy` or `finalizer` is set | Chunks commit separately unless you pass `failure_policy` or `finalizer`. |
+| Tens of thousands of rows where throughput matters more than dedupe | `tq.enqueue_batch_fast()` | COPY insert with the lowest enqueue overhead | Returns a count, no handles. One duplicate idempotency key aborts the call. |
+| Sequential work over items inside one job, partial success allowed | `ctx.for_each()` | Per-item failure isolation and an `ItemOutcomes` summary without extra job rows | No concurrency or thread offload. A raised pass re-runs every item. |
+| Dependent stages, runtime-sized fan-out and reduce, per-step retries, joins, waits, or human approval | TaskQFlow: `WorkflowApp` and `@app.workflow` in `taskq.workflows` | Typed steps as ordinary job rows, a step ledger, signals, timers, child flows, and run-level admission | More concepts: workflow declarations, run keys, and run reservations. |
+| Repeating work on a clock | `cron()` | One job per fire | Fan-out is the fired actor's job. |
 
 Start with a single actor. Most applications never need more than the first row.
+The graduation path is deliberate:
+
+- **Actor to batch.** Move to `enqueue_batch()` or `enqueue_batch_streaming()`
+  when one logical request produces many independent jobs that must retry and
+  report progress separately.
+- **Batch to `ctx.for_each()`.** Use `ctx.for_each()` only when the items are
+  meaningful only together inside one job and sequential partial success is
+  acceptable. It does not parallelise items or give them separate retry
+  budgets.
+- **Anything to TaskQFlow.** Graduate to `taskq.workflows` when stages depend
+  on each other, the fan-out width is a runtime fact that must join back, a
+  step needs its own queue or retry budget, or the work must wait for a human
+  or a durable timer. The [Workflows guide](../guides/workflows.md) covers the
+  declaration model.
 
 ```python
 from uuid import UUID
@@ -63,9 +79,7 @@ if __name__ == "__main__":
     print(render_document.name, render_document.queue)
 ```
 
-Escalate to a batch when many items share one deadline and one report, and to
-`ctx.for_each` when the items are only meaningful together. The two batch call sites
-look like this:
+The two batch call sites look like this:
 
 ```python no-exec - needs a migrated schema and an enqueuing client
 from taskq import EnqueueItem
@@ -162,7 +176,7 @@ many jobs exist at all.
 | Problem | Tool | Applies to |
 |---|---|---|
 | The same enqueue arrives twice | `idempotency_key` (plus `idempotency_scope`) | Single enqueue and `enqueue_batch` items; the fast path aborts on a duplicate |
-| At most one job per business entity inside a time window | `unique_for` on the actor plus `identity_key` at enqueue | Single `enqueue()` only |
+| At most one job per business entity inside a time window | `unique_for` on the actor plus `identity_key` at enqueue | Single `enqueue()` and the autonomous plain `ctx.jobs.enqueue_batch()` fallback |
 | At most one active job for an actor | `@actor(singleton=True)` | Every insert path, enforced by a unique index |
 
 Deduplicate the enqueue with a key derived from the business event:
@@ -204,9 +218,12 @@ handle = await tq.enqueue(
 ```
 
 `unique_for` is evaluated before `max_pending`, and a hit returns the existing
-handle without counting against capacity. It is not applied on any batch path: two
-batch items with the same `(actor, identity_key)` both insert, and dispatch admits
-only one of them at a time (best effort, as the tradeoff below explains).
+handle without counting against capacity. Client batch methods and connection-backed
+or managed `ctx.jobs.enqueue_batch()` calls skip it: two batch items with the same
+`(actor, identity_key)` both insert, and dispatch admits only one of them at a time
+(best effort, as the tradeoff below explains). A plain `ctx.jobs.enqueue_batch()`
+with no connection is the exception: its autonomous per-item fallback evaluates
+`unique_for`.
 
 Survive a duplicate run by making the side effect idempotent at the provider, keyed
 by the business identifier rather than by the job:
@@ -319,11 +336,11 @@ async def ingest_document(payload: IngestPayload) -> None: ...
     - Keyed reservations are bounded by `TASKQ_MAX_KEYED_RESERVATIONS`, also per
       process.
 
-## 5. Call rate-limited APIs and LLM providers
+## 5. Call rate-limited external APIs
 
-Rate limits belong at the edge of the work, before the expensive call. TaskQ offers
-two layers: admission control declared on the actor, and an explicit acquire inside
-the body.
+Rate limits belong at the edge of the work, before the expensive external call.
+TaskQ offers two layers: admission control declared on the actor, and an explicit
+acquire inside the body.
 
 Declare the limits on the actor. The worker acquires every declared bucket and
 reservation before it runs the body, and a denial reschedules the job without
@@ -344,55 +361,55 @@ from taskq.ratelimit import (
 )
 
 
-class SummarizePayload(BaseModel):
+class CallPayload(BaseModel):
     tenant_id: str
-    document_id: str
-    max_output_tokens: int
+    request_id: str
+    max_units: int
 
 
 @actor(
-    queue="llm",
+    queue="external",
     retry=RetryPolicy(kind="indefinite", time_budget=timedelta(hours=6)),
     rate_limits=[
-        TokenBucket("llm-input-tokens", capacity=200_000, refill_per_second=2_000),
+        TokenBucket("api-units", capacity=200_000, refill_per_second=2_000),
         SlidingWindow(
-            "vendor-per-minute",
+            "api-calls-per-minute",
             limit=60,
             window=timedelta(minutes=1),
             backend="postgres",
         ),
         KeyedRateLimitRef.typed(
-            SummarizePayload,
-            base_name="tenant-llm-tokens",
+            CallPayload,
+            base_name="tenant-api-units",
             key_fn=lambda p: p.tenant_id,
             capacity=100_000,
             refill_per_second=1_000,
-            cost_fn=lambda p: p.max_output_tokens,
+            cost_fn=lambda p: p.max_units,
         ),
     ],
     reservations=[
-        ConcurrencyReservation("llm-engine", slots=4, lease=timedelta(minutes=2)),
+        ConcurrencyReservation("api-engine", slots=4, lease=timedelta(minutes=2)),
         KeyedReservationRef.typed(
-            SummarizePayload,
-            base_name="tenant-llm-slots",
+            CallPayload,
+            base_name="tenant-api-slots",
             key_fn=lambda p: p.tenant_id,
             slots=2,
             lease=timedelta(minutes=5),
         ),
     ],
 )
-async def summarize(payload: SummarizePayload, ctx: JobContext[SummarizePayload]) -> None:
-    ctx.log.info("summarize", tenant=payload.tenant_id, document=payload.document_id)
+async def call_api(payload: CallPayload, ctx: JobContext[CallPayload]) -> None:
+    ctx.log.info("call_api", tenant=payload.tenant_id, request=payload.request_id)
 
 
 if __name__ == "__main__":
-    print(summarize.name, len(summarize.rate_limits), len(summarize.reservations))
+    print(call_api.name, len(call_api.rate_limits), len(call_api.reservations))
 ```
 
-`cost_fn` derives the token cost from the validated payload, so a 400-token summary
-and a 40,000-token summary charge their own buckets. The default cost is one token.
-A cost larger than the bucket's capacity can never be admitted, so keep the capacity
-at or above your largest single job.
+`cost_fn` derives the unit cost from the validated payload, so a request declaring
+400 units and one declaring 40,000 units charge their own buckets. The default cost
+is one unit. A cost larger than the bucket's capacity can never be admitted, so keep
+the capacity at or above your largest single job.
 
 A denial is not a failure. The worker snoozes the job, refunds the attempt, and
 increments `rate_limit_blocked_count` on the row. Nothing is charged to
@@ -413,19 +430,19 @@ from taskq.ratelimit import RateLimitRegistry
 from taskq.settings import WorkerSettings
 
 
-@actor(queue="llm")
-async def embed_document(
-    payload: EmbedPayload,
-    ctx: JobContext[EmbedPayload],
+@actor(queue="external")
+async def send_batch(
+    payload: BatchPayload,
+    ctx: JobContext[BatchPayload],
     *,
     limits: RateLimitRegistry,
     settings: WorkerSettings,
     redis: redis_async.Redis,
 ) -> None:
-    batch = plan_embedding_batches(payload)  # cost depends on the input
+    batch = plan_batches(payload)  # cost depends on the input
     async with limits.acquire(
-        "llm-input-tokens",
-        count=batch.token_count,
+        "api-units",
+        count=batch.units,
         settings=settings,
         redis_client=redis,
     ) as decision:
@@ -445,13 +462,13 @@ from taskq import RetryPolicy, actor, make_rate_limit_aware_classifier
 
 
 @actor(
-    queue="vendor",
+    queue="external",
     retry=RetryPolicy(max_attempts=8),
     # transient: bounded retries, the server's delay honored inside the budget.
     retry_classifier=make_rate_limit_aware_classifier(claim_kind="transient"),
 )
-async def call_vendor_api(payload: VendorPayload) -> VendorResult:
-    return await vendor.post(payload)  # a 429 propagates to the classifier
+async def call_partner_api(payload: PartnerPayload) -> PartnerResult:
+    return await partner.post(payload)  # a 429 propagates to the classifier
 ```
 
 !!! warning "Tradeoffs"
@@ -740,12 +757,132 @@ window can deduplicate an on-demand sync against the scheduled one.
     the next fire. Keep the trigger's work to one query plus the enqueues and put the
     real work in the children.
 
+## 10. Triage jobs that exhaust their retries
+
+A non-root job that reaches terminal `failed` or `crashed` opens a dead-letter
+episode, with the structural reason (`poison`, `deadline_exceeded`, `crashed`,
+`non_retryable`, `retries_exhausted`, or `failed`) and scalar references to the
+source job. Nothing about the payload is copied; the `jobs` row stays the source
+of truth.
+
+Page open episodes with `list_dead_letters()` and read their bounded depth and
+age with `dead_letter_summary()`. Inspect the source row with
+`get_row(entry.source_job_id)`, then either redrive the
+episode with `redrive_dead_letter()` (or `redrive_dead_letters()` for a page) to
+create a fresh clone, or close it with `discard_dead_letters()`. Redrive leaves
+the source row terminal and unchanged. A `workflow_node` episode is recorded for
+visibility but is never redriven through the dead-letter surface; retry it
+through the workflow engine with `taskq flows retry <flow_id> <step_key>`.
+
+The canonical guide covers reason precedence, owner kinds, bulk redrive, discard,
+pruning, the CLI and Admin UI surfaces, and metrics: [Dead letters](../guides/dead-letters.md).
+The [actor patterns demo](https://github.com/AZX-PBC-OSS/TaskQ/tree/main/examples/actor_patterns_demo)
+with `--scenario dlq` exercises capture, redrive, source refusal, and discard
+against live PostgreSQL.
+
+## 11. Use stored actor defaults and tune capacity
+
+Worker startup syncs each actor's declared `priority` and `tags` into its
+`actor_config` row. By default (`TASKQ_ACTOR_DEFAULTS=literal`) producer enqueues
+use the declaration. Set `TASKQ_ACTOR_DEFAULTS=stored` to let a non-NULL stored
+`default_priority` and `actor_tags` win instead, while an explicit per-call
+`priority=` or `tags=` still takes precedence. Tag groups are unioned rather than
+replaced: the selected actor default group leads, then inherited parent tags on a
+single `SubJobEnqueuer.enqueue()`, then the per-call tags.
+
+Inspect drift and read the active values:
+
+```bash
+taskq actor-config diff --actors myapp.actors:registry
+taskq actor-config get send_email
+taskq actor-config set send_email --max-concurrent 4
+```
+
+`taskq actor-config set` changes capacity fields only. `default_priority` and
+`actor_tags` are code-owned and converge from the decorator at the next worker
+boot, and producers under `stored` read them through the same TTL-bounded cache
+as `max_pending` (5 seconds by default). See
+[Actor defaults: priority and tags](../guides/jobs-clients.md#actor-defaults-priority-and-tags)
+for the full resolution table, and run
+`uv run --no-sync python -m examples.actor_patterns_demo --scenario defaults`
+for a live walkthrough.
+
+## 12. Choose the execution mode: `async def`, `def`, or `isolate=True`
+
+| Handler | Runs where | Cancel behaviour | Use for |
+|---|---|---|---|
+| `async def` | Worker event loop | Unwinds at the next await; a shutdown interruption releases `pending` after the unwind | I/O-bound work, `JobContext` access, and DI dependencies |
+| `def` | `asyncio.to_thread()` in the worker process | Cooperative: poll `ctx.should_abort()`; a thread cannot be interrupted | Short blocking calls that must not stop the event loop |
+| `def` with `@actor(isolate=True)` | Pre-warmed `spawn` child process pool | The slot's process group gets `SIGTERM`, then `SIGKILL`, on cancel or deadline | CPU-bound pure Python or GIL-holding extensions |
+
+`isolate=True` rejects `async def` handlers, `JobContext` parameters, and DI
+parameters at decoration time; the handler must be an importable module-level
+function, and isolation requires POSIX. A child crash surfaces as
+`IsolatedProcessCrashedError`, which bypasses custom retry classifiers and
+follows the actor's static `RetryPolicy`. Size the child pool with
+`TASKQ_ISOLATE_POOL_SIZE` against your container memory limit. See
+[Process-isolated sync actors](../guides/actors.md#process-isolated-sync-actors)
+and [Sync actors](../guides/actors.md#sync-actors).
+
+## 13. Rotate credentials without restarting
+
+A process holding a managed-identity or short-lived credential keeps serving when
+the credential changes if its resources are factory-backed. The worker rotates
+every factory-backed pool, connection, and Redis client on `SIGHUP`, on
+`TASKQ_RELOAD_INTERVAL`, or programmatically through `deps.request_reload()`; an
+embedded `TaskQ` client exposes `await tq.reload_credentials()`. A running leader
+rotates its leader, monitor, and cron connections in place, so it keeps the lease
+and is not demoted.
+
+`ReloadSchedule(configured=..., cap_by_lease=True)` makes the configured interval
+a ceiling: a dynamic username/password pair whose granted lease is shorter
+tightens the cadence, and a later longer grant relaxes it back up. Caller-owned
+resources passed as `pool=`, `redis_client=`, `notify_conn=`, or `leader_conn=`
+are never swapped, because
+rotating means closing.
+
+The ownership rules, providers, and CLI reference live in
+[Managed identities and connection hooks](../guides/managed-identities.md). Run
+the [actor patterns demo](https://github.com/AZX-PBC-OSS/TaskQ/tree/main/examples/actor_patterns_demo)
+with `--scenario reload` for a live two-role PostgreSQL rotation, and see
+[`examples/fastapi_app/aad.py`](https://github.com/AZX-PBC-OSS/TaskQ/blob/main/examples/fastapi_app/aad.py)
+for a worker whose Postgres connection roles share one lease-capped
+`ReloadSchedule` and a web client that applies the same cadence policy through
+Entra ID.
+
+## 14. Enqueue from a service that is not Python
+
+Producers written in TypeScript, Go, Rust, or another language feed the same
+`jobs` table and need no Python worker code. Two surfaces exist:
+
+- **HTTP enqueue router.** Mount
+  `taskq.web.enqueue.create_router(client=..., actors=[...])` under your chosen
+  prefix (the FastAPI example uses `/v1`), and callers `POST /jobs` with
+  `{"actor": ..., "payload": ...}`. The router validates payloads against the
+  actor's model, enforces admission limits, and serves
+  `GET /actors/{actor}/schema` for client codegen. `TASKQ_ENQUEUE_TOKEN` guards
+  it outside dev.
+- **Raw SQL contract.** When HTTP is not available between producer and host,
+  `taskq.contracts` packages versioned statements, `core_insert_v1.sql` and
+  `lookup_idempotency_v1.sql`, that a non-Python service executes against
+  PostgreSQL directly.
+
+The wire contract, authentication rules, idempotency sequence, status matrix, and
+codegen examples live in [Language-neutral enqueue](../guides/enqueue-contract.md).
+The `examples/fastapi_app` app mounts the HTTP router under `/v1` with its own
+bearer token.
+
 ## Where to go next
 
 - [Actors](../guides/actors.md): decorator options, handler signatures, DI.
 - [Jobs and clients](../guides/jobs-clients.md): enqueue contract, idempotency order, read APIs.
 - [Rate limiting](../guides/rate-limiting.md): every primitive, backend, and composition rule.
 - [Retries](../guides/retries.md): policies, classifiers, and control-flow exceptions.
+- [Dead letters](../guides/dead-letters.md): capture, triage, redrive, discard, and pruning.
+- [Concurrency and fairness](../guides/concurrency-and-fairness.md): every limit and reservation control in one decision guide.
+- [Managed identities](../guides/managed-identities.md): credential providers, rotation, and ownership.
+- [Language-neutral enqueue](../guides/enqueue-contract.md): the HTTP and raw SQL producer contracts.
+- [Workflows](../guides/workflows.md): TaskQFlow declarations, fan-out, and run review.
 - [Progress](../guides/progress.md): SSE wiring, authorization, and the browser client.
 - [Lifecycle events](../guides/lifecycle-events.md): cursors, filters, and a webhook recipe.
 - [Cron scheduling](../guides/cron.md): expressions, timezones, and per-property schedules.

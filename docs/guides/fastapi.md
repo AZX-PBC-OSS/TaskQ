@@ -2,8 +2,9 @@
 
 This guide shows how to run TaskQ inside a FastAPI application: one app
 factory, one lifespan that owns every connection, the admin and progress
-mounts, and the single client accessor your own routes use. It also covers
-the two testing tiers that prove the setup.
+mounts, the versioned `/v1` enqueue and runs routers, optional worker health
+and metrics routes, and the single client accessor your own routes use. It also
+covers the two testing tiers that prove the setup.
 
 The runnable reference is `examples/fastapi_app/`. Each mounted surface has
 its own reference page:
@@ -14,6 +15,8 @@ its own reference page:
   per-job authorization.
 - [Language-neutral enqueue](enqueue-contract.md) for the HTTP enqueue
   router's wire contract and the packaged raw SQL contract.
+- [Run review and lineage](run-review-and-lineage.md) for the `/v1` runs
+  router, fork and diff endpoints, and its authorization hooks.
 - [SSO](sso.md) for OIDC and SAML session auth.
 - [Testing](testing.md) for `InMemoryBackend`, `FakeClock`, and fixtures.
 
@@ -21,37 +24,61 @@ its own reference page:
 
 Build the app in a factory, never as a module-level `FastAPI()`. The factory
 performs no I/O, so the app imports and tests without a database. The
-lifespan opens the client, the dedicated LISTEN pool, and both routers, then
-closes them in reverse order.
+lifespan opens the client, the dedicated LISTEN pool, and every router, then
+closes them in reverse order. The example below mirrors
+`examples/fastapi_app/main.py`: `/v1` carries the enqueue and runs routers, and
+the worker health and metrics routers appear only when a real `WorkerDeps` is
+supplied.
 
 ```python no-exec - needs live PostgreSQL and Redis plus host auth helpers
 import asyncio
-from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, Callable, Sequence
+from contextlib import AbstractAsyncContextManager, asynccontextmanager
+from typing import TYPE_CHECKING, Any, cast
 
 import asyncpg
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
+from starlette.routing import BaseRoute
 
 from myapp.actors import process_item
-from myapp.auth import authorize_tenant_job, require_operator
+from myapp.auth import (
+    DEMO_TENANT,
+    authorize_list_runs,
+    authorize_run,
+    authorize_tenant_job,
+    build_surface_auth,
+)
 from myapp.routes import router
-from taskq import TaskQ, project_actor_fire_policy
+from myapp.workflows import workflow_app
+from taskq import TaskQ, TaskQClient, project_actor_fire_policy
 from taskq.connections import pool_lifecycle_kwargs, pool_size_kwargs
+from taskq.obs import get_logger
 from taskq.settings import TaskQSettings
 from taskq.web.admin import create_router as create_admin_router
 from taskq.web.admin import setup_admin_state, teardown_admin_state
+from taskq.web.enqueue import create_router as create_enqueue_router
 from taskq.web.progress import create_router as create_progress_router
+from taskq.web.runs import create_router as create_runs_router
+
+if TYPE_CHECKING:
+    from taskq.worker.deps import WorkerDeps
 
 ADMIN_BASE_PATH = "/admin"
+PROGRESS_BASE_PATH = "/progress"
+API_BASE_PATH = "/v1"
+HEALTH_BASE_PATH = "/jobs/health"
 POOL_CLOSE_TIMEOUT_SECS = 5.0
+
+logger = get_logger("myapp.fastapi")
 
 
 async def close_pool_bounded(pool: asyncpg.Pool) -> None:
     try:
         async with asyncio.timeout(POOL_CLOSE_TIMEOUT_SECS):
             await pool.close()
-    except TimeoutError:
+    except (TimeoutError, asyncio.CancelledError):
         pool.terminate()
+        raise
 
 
 def resolve_pg_pool(request: Request) -> asyncpg.Pool:
@@ -62,64 +89,144 @@ def resolve_redis_client(request: Request) -> object:
     return request.app.state.tq.redis_client
 
 
-@asynccontextmanager
-async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
-    settings = TaskQSettings.load()
-    tq = TaskQ(settings=settings)
-    stream_pool: asyncpg.Pool | None = None
-    try:
-        await tq.open()
-        app.state.tq = tq
+class _TenantStampedClient:
+    def __init__(self, client: TaskQ) -> None:
+        self._client = client
 
-        # LISTEN connections are session-scoped, so this pool uses the direct
-        # DSN and its size is the admin's LISTEN budget.
-        stream_pool = await asyncpg.create_pool(
-            str(settings.resolved_pg_dsn_direct),
-            **pool_lifecycle_kwargs(settings),
-            **pool_size_kwargs(1, settings.admin_max_sse_connections, min_size=0),
-        )
+    async def enqueue(self, *args: Any, **kwargs: Any) -> Any:
+        metadata = dict(kwargs.get("metadata") or {})
+        metadata["tenant"] = DEMO_TENANT
+        kwargs["metadata"] = metadata
+        return await self._client.enqueue(*args, **kwargs)
 
-        bundle = create_admin_router(
-            client=tq,
-            settings=settings,
-            stream_pool=stream_pool,
-            auth_dependency=require_operator,
-            base_path=ADMIN_BASE_PATH,
-            login_url="/login",
-            home_url="/",
-            actor_fire_policies={process_item.name: project_actor_fire_policy(process_item)},
-        )
-        progress_router = create_progress_router(
-            resolve_pg_pool=resolve_pg_pool,
-            resolve_redis_client=resolve_redis_client,
-            settings=settings,
-            auth_dependency=require_operator,
-            authorize_job=authorize_tenant_job,
-        )
-        setup_admin_state(app, bundle)
-        app.include_router(bundle.router, prefix=ADMIN_BASE_PATH)
-        app.include_router(progress_router, prefix="/progress")
-        yield
-    finally:
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+
+def lifespan_for(
+    worker_deps: "WorkerDeps | None",
+    base_routes: Sequence[BaseRoute],
+) -> Callable[[FastAPI], AbstractAsyncContextManager[None]]:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI) -> AsyncGenerator[None]:
+        settings = TaskQSettings.load()
+        surface_auth = build_surface_auth(settings, health_mounted=worker_deps is not None)
+        tq = TaskQ(settings=settings)
+        stream_pool: asyncpg.Pool | None = None
         try:
-            await tq.close()
+            await tq.open()
+            app.state.tq = tq
+
+            # LISTEN connections are session-scoped, so this pool uses the direct
+            # DSN and its size is the admin's LISTEN budget.
+            stream_pool = await asyncpg.create_pool(
+                str(settings.resolved_pg_dsn_direct),
+                **pool_lifecycle_kwargs(settings),
+                **pool_size_kwargs(1, settings.admin_max_sse_connections, min_size=0),
+            )
+            admin_bundle = create_admin_router(
+                client=tq,
+                settings=settings,
+                stream_pool=stream_pool,
+                auth_dependency=surface_auth.admin,
+                base_path=ADMIN_BASE_PATH,
+                login_url="/login",
+                home_url="/",
+                actor_fire_policies={process_item.name: project_actor_fire_policy(process_item)},
+                workflow_app=workflow_app,
+            )
+            progress_router = create_progress_router(
+                resolve_pg_pool=resolve_pg_pool,
+                resolve_redis_client=resolve_redis_client,
+                settings=settings,
+                auth_dependency=surface_auth.admin,
+                authorize_job=authorize_tenant_job,
+            )
+            enqueue_client = cast(TaskQClient, _TenantStampedClient(tq))
+            enqueue_router = create_enqueue_router(
+                client=enqueue_client,
+                actors=[process_item],
+                settings=settings,
+            )
+            runs_router = create_runs_router(
+                resolve_pg_pool=resolve_pg_pool,
+                settings=settings,
+                workflow_app=workflow_app,
+                auth_dependency=surface_auth.runs,
+                authorize_run=authorize_run,
+                authorize_list_runs=authorize_list_runs,
+                allow_forks=True,
+            )
+            health_router = None
+            metrics_router = None
+            health_dependencies = []
+            if worker_deps is not None:
+                from taskq.contrib.prometheus import create_metrics_router
+                from taskq.web.health import create_health_router
+
+                health_router = create_health_router(worker_deps)
+                metrics_router = create_metrics_router(worker_deps)
+                if surface_auth.health:
+                    health_dependencies.append(Depends(surface_auth.health))
+                else:
+                    logger.warning(
+                        "health-router-no-auth",
+                        environment=settings.environment,
+                        detail=(
+                            "health and metrics are unauthenticated; set "
+                            "TASKQ_HEALTH_TOKEN or restrict them to a trusted network"
+                        ),
+                    )
+
+            # Include only after every constructor succeeded, so a failed router
+            # build cannot leave partially mounted routes behind.
+            app.router.routes[:] = base_routes
+            app.include_router(admin_bundle.router, prefix=ADMIN_BASE_PATH)
+            app.include_router(progress_router, prefix=PROGRESS_BASE_PATH)
+            app.include_router(enqueue_router, prefix=API_BASE_PATH)
+            app.include_router(runs_router, prefix=API_BASE_PATH)
+            if health_router is not None and metrics_router is not None:
+                app.include_router(health_router, dependencies=health_dependencies)
+                app.include_router(
+                    metrics_router,
+                    prefix=HEALTH_BASE_PATH,
+                    dependencies=health_dependencies,
+                )
+            app.openapi_schema = None
+            setup_admin_state(app, admin_bundle)
+            yield
         finally:
             try:
-                if stream_pool is not None:
-                    await close_pool_bounded(stream_pool)
+                await tq.close()
             finally:
-                teardown_admin_state(app)
+                try:
+                    if stream_pool is not None:
+                        await close_pool_bounded(stream_pool)
+                finally:
+                    try:
+                        teardown_admin_state(app)
+                    finally:
+                        app.router.routes[:] = base_routes
+                        app.openapi_schema = None
+                        if hasattr(app.state, "tq"):
+                            delattr(app.state, "tq")
+
+    return lifespan
 
 
-def create_app() -> FastAPI:
-    app = FastAPI(lifespan=lifespan)
+def create_app(*, worker_deps: "WorkerDeps | None" = None) -> FastAPI:
+    base_routes: list[BaseRoute] = []
+    app = FastAPI(lifespan=lifespan_for(worker_deps, base_routes))
     app.include_router(router)
+    base_routes.extend(app.router.routes)
     return app
 ```
 
-Mount the routers once per app. If a host or test enters the same app's
-lifespan again, rebuild and set up the admin bundle again but do not include
-its routes a second time.
+Mount the routers through the lifespan as shown. The captured base routes let a
+second boot rebuild every surface from fresh settings and tokens without
+duplicating entries. The `finally` restores `app.router.routes`,
+`app.openapi_schema`, and the client state even when startup fails partway
+through, so a failed boot cannot leave routes pointing at a closed client.
 
 ## What each piece owns
 
@@ -152,9 +259,110 @@ The admin router already carries a progress router under
 `{base_path}/jobs`. Mount the standalone progress router only when your own
 users need per-job progress outside `/admin`.
 
-Both factories fail closed outside dev. They raise `RuntimeError` when
-`auth_dependency` is missing unless the matching `*_require_auth` setting is
-explicitly disabled. Pass your host dependency from day one.
+The admin and progress factories fail closed outside dev. They raise
+`RuntimeError` when `auth_dependency` is missing unless the matching
+`*_require_auth` setting is explicitly disabled. Pass your host dependency from
+day one.
+
+## Mount the versioned enqueue and runs routers
+
+`taskq.web.enqueue.create_router` and `taskq.web.runs.create_router` are
+standalone routers that own no prefix; the example mounts both under `/v1`.
+
+```python no-exec - excerpt of the lifespan wiring, names bound by the first example
+from taskq.web.enqueue import create_router as create_enqueue_router
+from taskq.web.runs import create_router as create_runs_router
+
+enqueue_router = create_enqueue_router(
+    client=enqueue_client,
+    actors=[process_item],
+    settings=settings,
+)
+runs_router = create_runs_router(
+    resolve_pg_pool=resolve_pg_pool,
+    settings=settings,
+    workflow_app=workflow_app,
+    auth_dependency=surface_auth.runs,
+    authorize_run=authorize_run,
+    authorize_list_runs=authorize_list_runs,
+    allow_forks=True,
+)
+```
+
+- **Enqueue router.** Serves `POST /v1/jobs` and
+  `GET /v1/actors/{actor}/schema`. The actor registry you pass defines payload
+  validation and the published schema. The router consumes
+  `settings.enqueue_token` itself (`TASKQ_ENQUEUE_TOKEN`), so the example
+  does not pass it a competing `auth_dependency`. The example wraps the
+  client in `_TenantStampedClient` so every HTTP-enqueued job carries the
+  server-owned demo tenant and passes the progress bridge's authorization
+  check. See [Language-neutral enqueue](enqueue-contract.md).
+- **Runs router.** Serves run review, step I/O, decisions, diffs, actor
+  lineage, and fork mutations. `allow_forks=True` enables
+  `POST /v1/runs/{run_id}/forks` when a `workflow_app` is supplied, and the
+  example requires an `Idempotency-Key` header on that route. Both
+  `authorize_run` and `authorize_list_runs` are wired from day one;
+  `GET /v1/runs` fails closed with `403` when `authorize_run` is configured
+  without a listing hook. The demo
+  owns one tenant, so its `TASKQ_RUNS_TOKEN` authorizes every run; a
+  multi-tenant host replaces those callbacks with per-run tenant checks. See
+  [Run review and lineage](run-review-and-lineage.md#embedding-the-runs-json-router).
+
+## Serve worker health and metrics only with real `WorkerDeps`
+
+The example's `create_app(worker_deps=...)` mounts worker health and metrics
+routes only when it is handed a real `WorkerDeps`. A producer-only app passes
+nothing and never fabricates one, so `/jobs/health/live`,
+`/jobs/health/ready`, and `/jobs/health/metrics` answer `404`.
+
+```python no-exec - needs live PostgreSQL and the worker's own settings
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI
+
+from examples.fastapi_app.main import create_app
+from taskq.settings import WorkerSettings
+from taskq.worker.deps import open_worker_deps
+
+
+@asynccontextmanager
+async def worker_attached_app(settings: WorkerSettings) -> AsyncIterator[FastAPI]:
+    async with open_worker_deps(settings) as deps:
+        yield create_app(worker_deps=deps)
+```
+
+With `worker_deps` attached, `create_health_router(worker_deps)` mounts at the
+root (`/jobs/health/live`, `/jobs/health/ready`) and
+`create_metrics_router(worker_deps)` mounts under the `/jobs/health` prefix
+(`/jobs/health/metrics`). Both share the `TASKQ_HEALTH_TOKEN` bearer gate. The
+metrics router lazily imports `taskq.contrib.prometheus`, so a producer-only
+deployment without the `taskq-py[prometheus]` extra still imports and runs.
+Outside dev, a mounted health surface without a token fails closed at startup
+unless `TASKQ_HEALTH_REQUIRE_TOKEN` is explicitly disabled.
+
+## Keep one bearer credential per surface
+
+`examples/fastapi_app/access.py` resolves one bearer token per HTTP surface
+group and refuses a shared credential:
+
+| Token | Guards |
+| --- | --- |
+| `TASKQ_DEMO_AUTH_TOKEN` | Admin UI (`/admin`) and the progress bridge (`/progress`) |
+| `TASKQ_ENQUEUE_TOKEN` | The `/v1` enqueue router, and the AAD scaffold's `/enqueue` route |
+| `TASKQ_RUNS_TOKEN` | The `/v1` runs router |
+| `TASKQ_HEALTH_TOKEN` | The worker health and metrics routes when `worker_deps` is mounted |
+
+`build_surface_auth(settings, health_mounted=...)` raises `RuntimeError` when
+two tokens for mounted surfaces collide, so a leak of one credential cannot open
+another surface. Outside a development environment every mounted surface whose
+matching require-auth setting is enabled (`TASKQ_ADMIN_UI_REQUIRE_AUTH`,
+`TASKQ_PROGRESS_REQUIRE_AUTH`, `TASKQ_ENQUEUE_REQUIRE_AUTH`,
+`TASKQ_RUNS_REQUIRE_AUTH`, `TASKQ_HEALTH_REQUIRE_TOKEN`) fails closed when its
+token is missing. `TASKQ_ENVIRONMENT=dev` permits missing tokens for local
+development and logs the unauthenticated surfaces. The AAD scaffold in
+`examples/fastapi_app/aad.py` applies the same fail-closed rule to its
+`/enqueue` route with `TASKQ_ENQUEUE_TOKEN`.
 
 ## Give the admin its own render pool
 
@@ -165,8 +373,9 @@ database and schema as the client.
 
 ```python no-exec - needs live PostgreSQL and Redis, reuses helpers from the first example
 import asyncpg
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import asynccontextmanager
+from typing import Any
 
 from fastapi import FastAPI
 
@@ -174,6 +383,15 @@ from taskq import TaskQ
 from taskq.connections import pool_lifecycle_kwargs, pool_size_kwargs
 from taskq.settings import TaskQSettings
 from taskq.web.admin import create_router, setup_admin_state, teardown_admin_state
+from taskq.web.admin.auth import token_auth
+
+
+def resolve_admin_auth() -> Callable[..., Any] | None:
+    # This listing mounts only the admin bundle, so it reads only the admin
+    # and progress token instead of validating the unmounted enqueue, runs,
+    # and health surfaces.
+    token = TaskQSettings.resolve_cascade_value("TASKQ_DEMO_AUTH_TOKEN")
+    return token_auth(token, field_name="TASKQ_DEMO_AUTH_TOKEN") if token else None
 
 
 def create_app(settings: TaskQSettings) -> FastAPI:
@@ -181,7 +399,7 @@ def create_app(settings: TaskQSettings) -> FastAPI:
     bundle = create_router(
         client=tq,
         settings=settings,
-        auth_dependency=require_operator,
+        auth_dependency=resolve_admin_auth(),
         base_path=ADMIN_BASE_PATH,
     )
 
@@ -211,9 +429,11 @@ def create_app(settings: TaskQSettings) -> FastAPI:
                     if stream_pool is not None:
                         await close_pool_bounded(stream_pool)
                 finally:
-                    if render_pool is not None:
-                        await close_pool_bounded(render_pool)
-                    teardown_admin_state(app)
+                    try:
+                        if render_pool is not None:
+                            await close_pool_bounded(render_pool)
+                    finally:
+                        teardown_admin_state(app)
 
     app = FastAPI(lifespan=lifespan)
     app.include_router(bundle.router, prefix=ADMIN_BASE_PATH)
@@ -408,9 +628,10 @@ documented in [Testing](testing.md).
 ## Integration tests against real PostgreSQL
 
 The integration tier drives the production lifespan: settings load, the
-client opens, the LISTEN pool and both mounts bind, and a real worker runs
-what the HTTP API enqueues. Give each test a freshly cloned, migrated
-database.
+client opens, the LISTEN pool and every mounted surface bind, and a real worker
+runs what the HTTP API enqueues. Give each test a freshly cloned, migrated
+database. Set a distinct bearer token for every surface group so the auth
+gates are exercised even in the dev-tier environment.
 
 ```python no-exec - needs Docker, a template-cloned database, and live Redis
 import pytest
@@ -419,16 +640,23 @@ from examples.fastapi_app.main import create_app
 
 
 @pytest.fixture
-async def example_app(dsn: str, redis_url: str, monkeypatch: pytest.MonkeyPatch):
+async def example_db(dsn: str, redis_url: str, monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setenv("TASKQ_PG_DSN", dsn)
     monkeypatch.setenv("TASKQ_SCHEMA_NAME", "taskq")
     monkeypatch.setenv("TASKQ_REDIS_URL", redis_url)
     monkeypatch.setenv("TASKQ_DEMO_AUTH_TOKEN", "test-operator-token")
+    monkeypatch.setenv("TASKQ_ENQUEUE_TOKEN", "test-enqueue-token")
+    monkeypatch.setenv("TASKQ_RUNS_TOKEN", "test-runs-token")
+    monkeypatch.setenv("TASKQ_HEALTH_TOKEN", "test-health-token")
     monkeypatch.setenv("TASKQ_QUEUES", "examples")
     monkeypatch.setenv("TASKQ_ENVIRONMENT", "dev")
     monkeypatch.setenv("TASKQ_ADMIN_ACTIONS_ENABLED", "true")
     monkeypatch.setenv("TASKQ_ADMIN_UI_SECURE_COOKIES", "false")
+    return dsn
 
+
+@pytest.fixture
+async def example_app(example_db: str):
     app = create_app()
     async with app.router.lifespan_context(app):
         yield app
@@ -498,6 +726,94 @@ async def test_http_enqueue_runs_on_a_live_worker(example_app) -> None:
 Keep the worker's lifetime inside the test body. A worker left running across
 the call boundary keeps creating waiter tasks that the suite's leaked-task
 guard reports.
+
+The `/v1` enqueue router accepts only its own token and stamps the demo tenant
+on every job it creates, and the runs router accepts only the runs token:
+
+```python no-exec - needs the fixture above
+from uuid import UUID
+
+import httpx
+
+from examples.fastapi_app.access import DEMO_TENANT
+
+
+async def test_v1_routers_use_their_own_tokens(example_app) -> None:
+    admin_headers = {"Authorization": "Bearer test-operator-token"}
+    enqueue_headers = {"Authorization": "Bearer test-enqueue-token"}
+    runs_headers = {"Authorization": "Bearer test-runs-token"}
+    health_headers = {"Authorization": "Bearer test-health-token"}
+    body = {
+        "actor": "process_item",
+        "payload": {"name": "via-v1", "steps": 1},
+        "metadata": {"tenant": "tenant-b", "request_id": "request-1"},
+    }
+
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=example_app), base_url="http://test"
+    ) as http:
+        assert (await http.post("/v1/jobs", json=body)).status_code == 401
+        for wrong_headers in (admin_headers, runs_headers, health_headers):
+            denied = await http.post("/v1/jobs", json=body, headers=wrong_headers)
+            assert denied.status_code == 401
+        created = await http.post("/v1/jobs", json=body, headers=enqueue_headers)
+        assert created.status_code == 201
+        assert created.json()["actor"] == "process_item"
+        assert created.json()["queue"] == "examples"
+        job_id = created.json()["job_id"]
+        row = await example_app.state.tq.get_row(UUID(job_id))
+        assert row is not None
+        assert row.metadata["tenant"] == DEMO_TENANT
+        assert row.metadata["request_id"] == "request-1"
+        progress = await http.get(f"/progress/api/job/{job_id}/state", headers=admin_headers)
+        assert progress.status_code == 200
+
+        assert (await http.get("/v1/runs")).status_code == 401
+        for wrong_headers in (admin_headers, enqueue_headers, health_headers):
+            denied = await http.get("/v1/runs", headers=wrong_headers)
+            assert denied.status_code == 401
+        listed = await http.get("/v1/runs", headers=runs_headers)
+        assert listed.status_code == 200
+        assert listed.json()["items"] == []
+```
+
+A producer-only app mounts no health or metrics routes. Building the app with a
+real `WorkerDeps` adds both behind the health token:
+
+```python no-exec - needs the example_db fixture above and the prometheus extra
+import httpx
+from taskq.settings import WorkerSettings
+from taskq.testing.health import unique_health_sock_path
+from taskq.worker.deps import open_worker_deps
+
+
+async def test_worker_deps_mode_mounts_health_and_metrics(example_db: str) -> None:
+    pytest.importorskip("opentelemetry.exporter.prometheus")
+    settings = WorkerSettings.load_from_dict(
+        {
+            "pg_dsn": example_db,
+            "schema_name": "taskq",
+            "health_socket_path": unique_health_sock_path("fastapi_example_health"),
+        }
+    )
+    async with open_worker_deps(settings) as deps:
+        app = create_app(worker_deps=deps)
+        async with app.router.lifespan_context(app):
+            headers = {"Authorization": "Bearer test-health-token"}
+            wrong_headers = {"Authorization": "Bearer test-operator-token"}
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as http:
+                assert (await http.get("/jobs/health/live")).status_code == 401
+                denied = await http.get("/jobs/health/live", headers=wrong_headers)
+                assert denied.status_code == 401
+                live = await http.get("/jobs/health/live", headers=headers)
+                assert live.status_code == 200
+                metrics = await http.get("/jobs/health/metrics", headers=headers)
+                assert metrics.status_code == 200
+```
+
+Fresh `create_app()` without `worker_deps` answers `404` on those three paths.
 
 The admin's CSRF gate is separate from the actions gate. The mount sets the
 `taskq_csrf_token` cookie only on a `2xx` GET. A POST without the form token
@@ -603,8 +919,14 @@ and SSE slot release.
   closes in its `finally`.
 - `teardown_admin_state(app)` is last, synchronous, and paired with
   `setup_admin_state`.
-- Both router mounts receive `auth_dependency`, or their `*_require_auth`
-  setting is an explicit, reviewed decision.
+- Both the admin and progress mounts receive `auth_dependency`, and the
+  enqueue, runs, and mounted health surfaces enforce their own distinct bearer
+  tokens, or their `*_require_auth` setting is an explicit, reviewed decision.
+- The `/v1` enqueue router mounts with the actor registry for its actor
+  schemas, and the `/v1` runs router mounts with `workflow_app`, both run
+  authorizers, and `allow_forks=True`.
+- Worker health and metrics mount only when a real `WorkerDeps` is supplied;
+  a producer-only app fabricates none.
 - Your own job routes enforce host authentication and per-job ownership on
   enqueue, read, and cancel.
 - The dedicated `stream_pool` uses the direct DSN, is sized with

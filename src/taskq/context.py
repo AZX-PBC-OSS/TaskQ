@@ -60,7 +60,7 @@ class CancelOrigin(IntEnum):
 
     NONE    , no cancel has been signalled.
     OPERATOR, the row's ``cancel_requested_at`` was observed (the heartbeat
-               cancel poll), or the orchestrator's escalation probe found
+               cancel poll), or the orchestrator's escalation check found
                the row already under an operator cancel.
     SHUTDOWN, the shutdown orchestration (SIGTERM / drain monitor) asked.
     """
@@ -308,6 +308,7 @@ class JobContext[P: BaseModel]:
     # backend's terminal writes fence on this epoch beside attempt; the
     # shutdown release threads it from here.
     claim_epoch: int
+    """Non-saturating claim identity for this attempt, fenced beside ``attempt``."""
     worker_id: UUID
     payload: P
     jobs: SubJobEnqueuer
@@ -355,6 +356,7 @@ class JobContext[P: BaseModel]:
 
     @property
     def cancellation_requested(self) -> bool:
+        """Whether cancellation has been requested for this attempt."""
         return self.cancel_event.is_set()
 
     def _live_redis_client(self) -> redis_async.Redis | None:  # type: ignore[type-arg]  # Why: redis-py stubs expose Redis as an unparameterised generic; type arg cannot be supplied without a stubs update.
@@ -596,6 +598,11 @@ class JobContext[P: BaseModel]:
         )
 
     def check_cancelled(self) -> None:
+        """Raise :class:`asyncio.CancelledError` when cancellation was requested.
+
+        A cooperative check for async actor code between cancellable steps;
+        sync actors poll :meth:`should_abort` instead.
+        """
         if self.cancel_event.is_set():
             raise asyncio.CancelledError
 

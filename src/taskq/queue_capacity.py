@@ -45,6 +45,7 @@ __all__ = [
 ]
 
 type BudgetedPassStage = Literal["pass1", "pass2"]
+"""Which pass of a budgeted worker dispatch round a claim belongs to."""
 
 
 class QueueCapacityValidationError(ValueError):
