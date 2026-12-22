@@ -13,8 +13,8 @@ from __future__ import annotations
 import asyncio
 import json
 import uuid
-from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
-from contextlib import asynccontextmanager
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping
+from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import UTC, datetime, timedelta
 from typing import Annotated, Any
 
@@ -25,7 +25,9 @@ from pydantic import BaseModel
 
 pytest.importorskip("fastapi", reason="requires taskq[fastapi]")
 import pytest_asyncio
-from fastapi import Depends, FastAPI
+from fastapi import Depends, FastAPI, Request
+from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.responses import PlainTextResponse
 
 from taskq import TaskQ
 from taskq._ids import new_base62, new_job_id, new_uuid
@@ -47,6 +49,7 @@ from taskq.web.admin import (
     teardown_admin_state,
     validate_csrf,
 )
+from taskq.web.admin._state import _ADMIN_STATE_ATTRS  # pyright: ignore[reportPrivateUsage]  # Why: teardown's canonical state inventory is the contract under test.
 from taskq.web.progress import create_router as create_progress_router
 from tests._sse_asgi import (
     abort_before_first_chunk as _abort_before_first_admin_chunk,
@@ -57,6 +60,7 @@ from tests._sse_asgi import (
 from tests._sse_asgi import (
     parse_sse_frames as _parse_sse_frames,
 )
+from tests._sse_asgi import settled_sse_shutdown_watcher
 from tests.web_admin._fixtures import live_lifespan
 
 pytestmark = [pytest.mark.fastapi, pytest.mark.integration]
@@ -91,12 +95,16 @@ async def pool(pg_dsn: str) -> AsyncIterator[asyncpg.Pool]:
 
 
 async def _seed_running_job(
-    conn: asyncpg.Connection, *, queue: str, worker_id: uuid.UUID
+    conn: asyncpg.Connection,
+    *,
+    queue: str,
+    worker_id: uuid.UUID,
+    schema: str = _SCHEMA_LABEL,
 ) -> uuid.UUID:
     jid = new_job_id()
     expires_at = datetime.now(UTC) + timedelta(seconds=60)
     await conn.execute(
-        f"""INSERT INTO {_SCHEMA_LABEL}.jobs (
+        f"""INSERT INTO {schema}.jobs (
             id, actor, queue, payload, max_attempts, retry_kind,
             status, priority, attempt, scheduled_at, schedule_to_close,
             locked_by_worker, lock_expires_at, started_at, last_heartbeat_at
@@ -127,6 +135,7 @@ async def _assembled_actor(_payload: _AssembledPayload) -> None:
 def _rotating_client(
     pg_dsn: str,
     *,
+    schema: str = _SCHEMA_LABEL,
     max_size: int = 2,
     redis_url: str | None = None,
     redis_client: Any | None = None,
@@ -143,7 +152,7 @@ def _rotating_client(
 
     client = TaskQ(
         pool_factory=_build_pool,
-        schema=_SCHEMA_LABEL,
+        schema=schema,
         redis_url=redis_url,
         redis_client=redis_client,
         redis_factory=redis_factory,
@@ -201,6 +210,68 @@ async def _admin_client(
         transport=httpx.ASGITransport(app=app), base_url=base_url
     ) as client:
         yield client
+
+
+@asynccontextmanager
+async def _migrated_schema(pg_dsn: str, schema: str) -> AsyncGenerator[None]:
+    """Create a migrated throwaway schema and drop it on every exit."""
+    setup = await asyncpg.connect(pg_dsn)
+    try:
+        await setup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        await apply_pending(setup, schema=schema)
+    finally:
+        await setup.close()
+    try:
+        yield
+    finally:
+        cleanup = await asyncpg.connect(pg_dsn)
+        try:
+            await cleanup.execute(f'DROP SCHEMA IF EXISTS "{schema}" CASCADE')
+        finally:
+            await cleanup.close()
+
+
+def _blueprint_admin_app(
+    bundle: AdminBundle,
+    tq: TaskQ,
+    *,
+    host_handlers: Mapping[Any, Any] | None = None,
+    host_routes: Callable[[FastAPI], None] | None = None,
+) -> FastAPI:
+    """Mount one blueprint-bound app whose lifespan owns the client and admin wiring."""
+    app = FastAPI()
+    if host_handlers is not None:
+        for exc_type, handler in host_handlers.items():
+            app.add_exception_handler(exc_type, handler)
+    if host_routes is not None:
+        host_routes(app)
+    app.include_router(bundle.router, prefix=bundle.base_path)
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
+        await tq.open()
+        try:
+            setup_admin_state(application, bundle)
+            yield
+        finally:
+            try:
+                await tq.close()
+            finally:
+                teardown_admin_state(application)
+
+    app.router.lifespan_context = lifespan
+    return app
+
+
+def _app_settings(schema: str, **values: str) -> TaskQSettings:
+    """A loaded dev settings instance for one app schema."""
+    return TaskQSettings.load_from_dict(
+        {
+            "TASKQ_ENVIRONMENT": "dev",
+            "TASKQ_SCHEMA_NAME": schema,
+            **values,
+        }
+    )
 
 
 @pytest.mark.asyncio
@@ -268,12 +339,17 @@ async def test_client_wired_admin_serves_the_assembled_host_from_real_services(
             await supplied_redis.aclose()
 
 
-async def _seed_progress_job(pool: asyncpg.Pool, *, progress_seq: int) -> uuid.UUID:
+async def _seed_progress_job(
+    pool: asyncpg.Pool,
+    *,
+    progress_seq: int,
+    schema: str = _SCHEMA_LABEL,
+) -> uuid.UUID:
     """One running job carrying a progress snapshot the nested router serves."""
     async with pool.acquire() as conn:
-        job_id = await _seed_running_job(conn, queue="default", worker_id=new_uuid())
+        job_id = await _seed_running_job(conn, queue="default", worker_id=new_uuid(), schema=schema)
         await conn.execute(
-            f"UPDATE {_SCHEMA_LABEL}.jobs SET progress_seq = $2, progress_state = $3::jsonb "  # noqa: S608  # Why: fixture-owned schema identifier; values are $N-bound.
+            f"UPDATE {schema}.jobs SET progress_seq = $2, progress_state = $3::jsonb "  # noqa: S608  # Why: fixture-owned schema identifier; values are $N-bound.
             "WHERE id = $1",
             job_id,
             progress_seq,
@@ -289,11 +365,12 @@ async def _set_job_progress(
     progress_seq: int,
     status: str,
     progress_state: dict[str, object],
+    schema: str = _SCHEMA_LABEL,
 ) -> None:
     """Move one seeded job's durable row, the way a consumer's flush would."""
     async with pool.acquire() as conn:
         await conn.execute(
-            f"UPDATE {_SCHEMA_LABEL}.jobs SET status = $2, progress_seq = $3, "  # noqa: S608  # Why: fixture-owned schema identifier; values are $N-bound.
+            f"UPDATE {schema}.jobs SET status = $2, progress_seq = $3, "  # noqa: S608  # Why: fixture-owned schema identifier; values are $N-bound.
             "progress_state = $4::jsonb WHERE id = $1",
             job_id,
             status,
@@ -1802,84 +1879,680 @@ async def test_holds_feed_rebackfills_after_primary_rotation(
 
 @pytest.mark.asyncio
 @pytest.mark.redis
-async def test_shared_blueprint_bound_apps_keep_isolated_real_service_lifecycles(
-    pool: asyncpg.Pool, pg_dsn: str, redis_url: str
+async def test_shared_blueprint_bound_apps_serve_isolated_live_data_headers_and_mutations(
+    pg_dsn: str, redis_url: str
 ) -> None:
-    """Two apps bound from one compiled blueprint keep isolated settings and
-    lifespans against real PostgreSQL and Redis, and tearing one down leaves
-    the other serving."""
+    """One compiled blueprint bound to two apps with separate clients, schemas,
+    and settings serves each app's own live data, framing, cookies, and mutations."""
     blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
-    first_client, _ = _rotating_client(pg_dsn, redis_url=redis_url)
-    second_client, _ = _rotating_client(pg_dsn, redis_url=redis_url)
-    first_settings = TaskQSettings.load_from_dict(
-        {
-            "TASKQ_ENVIRONMENT": "dev",
-            "TASKQ_SCHEMA_NAME": _SCHEMA_LABEL,
-            "TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS": "7.5",
-        }
-    )
-    second_settings = TaskQSettings.load_from_dict(
-        {
-            "TASKQ_ENVIRONMENT": "dev",
-            "TASKQ_SCHEMA_NAME": _SCHEMA_LABEL,
-            "TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS": "1.5",
-        }
-    )
-    first_bundle = blueprint.bind(client=first_client, settings=first_settings)
-    second_bundle = blueprint.bind(client=second_client, settings=second_settings)
-    assert first_bundle.router is second_bundle.router
+    first_schema = f"{_SCHEMA_LABEL}_data_a"
+    second_schema = f"{_SCHEMA_LABEL}_data_b"
+    async with _migrated_schema(pg_dsn, first_schema), _migrated_schema(pg_dsn, second_schema):
+        first_client, _ = _rotating_client(
+            pg_dsn, schema=first_schema, max_size=4, redis_url=redis_url
+        )
+        second_client, _ = _rotating_client(
+            pg_dsn, schema=second_schema, max_size=4, redis_url=redis_url
+        )
+        first_settings = _app_settings(
+            first_schema,
+            TASKQ_ADMIN_ACTIONS_ENABLED="true",
+            TASKQ_ADMIN_UI_FRAME_ANCESTORS="self",
+            TASKQ_ADMIN_UI_SECURE_COOKIES="true",
+            TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS="7.5",
+        )
+        second_settings = _app_settings(
+            second_schema,
+            TASKQ_ADMIN_ACTIONS_ENABLED="true",
+            TASKQ_ADMIN_UI_FRAME_ANCESTORS="none",
+            TASKQ_ADMIN_UI_SECURE_COOKIES="false",
+            TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS="1.5",
+        )
+        first_bundle = blueprint.bind(client=first_client, settings=first_settings)
+        second_bundle = blueprint.bind(client=second_client, settings=second_settings)
+        assert first_bundle.router is second_bundle.router
+        first_app = _blueprint_admin_app(first_bundle, first_client)
+        second_app = _blueprint_admin_app(second_bundle, second_client)
 
-    def assembled_app(bundle: AdminBundle, tq: TaskQ) -> FastAPI:
-        app = FastAPI()
-        app.include_router(bundle.router, prefix="/admin")
-
-        @asynccontextmanager
-        async def lifespan(application: FastAPI) -> AsyncGenerator[None]:
-            await tq.open()
-            try:
-                setup_admin_state(application, bundle)
-                yield
-            finally:
-                try:
-                    await tq.close()
-                finally:
-                    teardown_admin_state(application)
-
-        app.router.lifespan_context = lifespan
-        return app
-
-    first_app = assembled_app(first_bundle, first_client)
-    second_app = assembled_app(second_bundle, second_client)
-    first_lifespan = live_lifespan(first_app)
-    second_lifespan = live_lifespan(second_app)
-    first_closed = False
-    await first_lifespan.__aenter__()
-    await second_lifespan.__aenter__()
-    try:
         async with (
-            _admin_client(first_app) as first_http,
-            _admin_client(second_app) as second_http,
+            live_lifespan(first_app),
+            live_lifespan(second_app),
+            _admin_client(first_app, base_url="https://alpha") as first_http,
+            _admin_client(second_app, base_url="http://beta") as second_http,
         ):
-            assert first_app.state.taskq_settings is first_settings
-            assert second_app.state.taskq_settings is second_settings
+            assert await first_client.ping_redis() is True
+            assert await second_client.ping_redis() is True
             assert first_app.state.taskq_templates.globals["poll_interval_ms"] == 7500
             assert second_app.state.taskq_templates.globals["poll_interval_ms"] == 1500
-            assert first_app.state.taskq_runtime_state is not second_app.state.taskq_runtime_state
+
+            async with first_client.pg_pool.acquire() as conn:
+                first_job = await _seed_running_job(
+                    conn, queue="alpha", worker_id=new_uuid(), schema=first_schema
+                )
+            async with second_client.pg_pool.acquire() as conn:
+                second_job = await _seed_running_job(
+                    conn, queue="beta", worker_id=new_uuid(), schema=second_schema
+                )
+                second_other_job = await _seed_running_job(
+                    conn, queue="beta", worker_id=new_uuid(), schema=second_schema
+                )
 
             first_count = await first_http.get("/admin/jobs/count")
             second_count = await second_http.get("/admin/jobs/count")
             assert first_count.status_code == 200, first_count.text
             assert second_count.status_code == 200, second_count.text
-            assert first_count.json() == {"count": 0, "capped": False}
-            assert second_count.json() == {"count": 0, "capped": False}
+            assert first_count.json() == {"count": 1, "capped": False}
+            assert second_count.json() == {"count": 2, "capped": False}
+            assert (await first_http.get(f"/admin/jobs/{first_job}")).status_code == 200
+            assert (await first_http.get(f"/admin/jobs/{second_job}")).status_code == 404
+            assert (await second_http.get(f"/admin/jobs/{first_job}")).status_code == 404
+            assert (await second_http.get(f"/admin/jobs/{second_job}")).status_code == 200
 
-            await first_lifespan.__aexit__(None, None, None)
-            first_closed = True
-            assert not hasattr(first_app.state, "taskq_runtime_state")
-            still_serving = await second_http.get("/admin/jobs/count")
-            assert still_serving.status_code == 200, still_serving.text
-            assert second_app.state.taskq_runtime_state is not None
-    finally:
-        if not first_closed:
-            await first_lifespan.__aexit__(None, None, None)
-        await second_lifespan.__aexit__(None, None, None)
+            first_page = await first_http.get("/admin/queues")
+            second_page = await second_http.get("/admin/queues")
+            assert first_page.status_code == 200, first_page.text[:200]
+            assert second_page.status_code == 200, second_page.text[:200]
+            assert first_page.headers["x-frame-options"] == "SAMEORIGIN"
+            assert first_page.headers["content-security-policy"] == "frame-ancestors 'self'"
+            assert second_page.headers["x-frame-options"] == "DENY"
+            assert second_page.headers["content-security-policy"] == "frame-ancestors 'none'"
+
+            def csrf_cookie_attributes(response: httpx.Response) -> list[str]:
+                line = next(
+                    cookie
+                    for cookie in response.headers.get_list("set-cookie")
+                    if cookie.lower().startswith("taskq_csrf_token=")
+                )
+                return [part.strip().lower() for part in line.split(";")]
+
+            assert "secure" in csrf_cookie_attributes(first_page)
+            assert "secure" not in csrf_cookie_attributes(second_page)
+
+            first_token = first_http.cookies.get("taskq_csrf_token")
+            assert first_token
+            first_cancel = await first_http.post(
+                f"/admin/jobs/{first_job}/cancel",
+                data={"csrf_token": first_token, "reason": "first app only"},
+                follow_redirects=False,
+            )
+            assert first_cancel.status_code == 303, first_cancel.text[:200]
+            async with first_client.pg_pool.acquire() as first_conn:
+                first_stamped = await first_conn.fetchval(
+                    f"SELECT cancel_requested_at FROM {first_schema}.jobs WHERE id = $1",  # noqa: S608  # Why: fixture-owned schema identifier; the job id is $1-bound.
+                    first_job,
+                )
+            async with second_client.pg_pool.acquire() as second_conn:
+                second_untouched = await second_conn.fetchval(
+                    f"SELECT cancel_requested_at FROM {second_schema}.jobs WHERE id = $1",  # noqa: S608  # Why: fixture-owned schema identifier; the job id is $1-bound.
+                    second_job,
+                )
+                second_other_untouched = await second_conn.fetchval(
+                    f"SELECT cancel_requested_at FROM {second_schema}.jobs WHERE id = $1",  # noqa: S608  # Why: fixture-owned schema identifier; the job id is $1-bound.
+                    second_other_job,
+                )
+            assert first_stamped is not None
+            assert second_untouched is None
+            assert second_other_untouched is None
+
+            cross_cancel = await first_http.post(
+                f"/admin/jobs/{second_job}/cancel",
+                data={"csrf_token": first_token, "reason": "cross app"},
+                follow_redirects=False,
+            )
+            assert cross_cancel.status_code == 404
+            second_token = second_http.cookies.get("taskq_csrf_token")
+            assert second_token
+            second_cancel = await second_http.post(
+                f"/admin/jobs/{second_job}/cancel",
+                data={"csrf_token": second_token, "reason": "second app only"},
+                follow_redirects=False,
+            )
+            assert second_cancel.status_code == 303, second_cancel.text[:200]
+            async with second_client.pg_pool.acquire() as second_conn:
+                second_stamped = await second_conn.fetchval(
+                    f"SELECT cancel_requested_at FROM {second_schema}.jobs WHERE id = $1",  # noqa: S608  # Why: fixture-owned schema identifier; the job id is $1-bound.
+                    second_job,
+                )
+                second_other_still = await second_conn.fetchval(
+                    f"SELECT cancel_requested_at FROM {second_schema}.jobs WHERE id = $1",  # noqa: S608  # Why: fixture-owned schema identifier; the job id is $1-bound.
+                    second_other_job,
+                )
+            assert second_stamped is not None
+            assert second_other_still is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_shared_blueprint_nested_progress_streams_keep_independent_budgets_and_revocation(
+    pg_dsn: str, redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each bound app enforces its own nested progress cap and verifier against
+    real PostgreSQL and Redis, releasing permits on close, abort, and revocation."""
+    _configure_fast_progress_heartbeat(monkeypatch, cap_secs=0.1)
+    blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
+    first_schema = f"{_SCHEMA_LABEL}_sse_a"
+    second_schema = f"{_SCHEMA_LABEL}_sse_b"
+    allow_first = {"value": True}
+
+    async def first_verifier(_request: Request) -> bool:
+        return allow_first["value"]
+
+    async def second_verifier(_request: Request) -> bool:
+        return True
+
+    async with _migrated_schema(pg_dsn, first_schema), _migrated_schema(pg_dsn, second_schema):
+        first_client, _ = _rotating_client(
+            pg_dsn, schema=first_schema, max_size=4, redis_url=redis_url
+        )
+        second_client, _ = _rotating_client(
+            pg_dsn, schema=second_schema, max_size=4, redis_url=redis_url
+        )
+        first_bundle = blueprint.bind(
+            client=first_client,
+            session_verifier=first_verifier,
+            settings=_app_settings(first_schema, TASKQ_PROGRESS_MAX_SSE_CONNECTIONS="1"),
+        )
+        second_bundle = blueprint.bind(
+            client=second_client,
+            session_verifier=second_verifier,
+            settings=_app_settings(second_schema, TASKQ_PROGRESS_MAX_SSE_CONNECTIONS="2"),
+        )
+        first_app = _blueprint_admin_app(first_bundle, first_client)
+        second_app = _blueprint_admin_app(second_bundle, second_client)
+
+        holds: list[asyncio.Event] = []
+        drives: list[asyncio.Task[int]] = []
+        try:
+            async with (
+                live_lifespan(first_app),
+                live_lifespan(second_app),
+                settled_sse_shutdown_watcher(),
+            ):
+                first_job = await _seed_progress_job(
+                    first_client.pg_pool, progress_seq=1, schema=first_schema
+                )
+                second_job = await _seed_progress_job(
+                    second_client.pg_pool, progress_seq=1, schema=second_schema
+                )
+                first_path = f"/admin/jobs/api/job/{first_job}/progress/stream"
+                second_path = f"/admin/jobs/api/job/{second_job}/progress/stream"
+
+                first_hold = asyncio.Event()
+                first_opened = asyncio.Event()
+                holds.append(first_hold)
+                first_drive = asyncio.create_task(
+                    _drive_admin_stream(
+                        first_app,
+                        first_path,
+                        hold_until=first_hold,
+                        opened=first_opened,
+                        timeout=60.0,
+                        settle_watcher=False,
+                    )
+                )
+                drives.append(first_drive)
+                await asyncio.wait_for(first_opened.wait(), timeout=5.0)
+                assert (
+                    await _drive_admin_stream(
+                        first_app, first_path, timeout=5.0, settle_watcher=False
+                    )
+                    == 429
+                )
+
+                second_holds = [asyncio.Event(), asyncio.Event()]
+                second_opened = [asyncio.Event(), asyncio.Event()]
+                holds.extend(second_holds)
+                second_drives = [
+                    asyncio.create_task(
+                        _drive_admin_stream(
+                            second_app,
+                            second_path,
+                            hold_until=second_holds[index],
+                            opened=second_opened[index],
+                            timeout=60.0,
+                            settle_watcher=False,
+                        )
+                    )
+                    for index in range(2)
+                ]
+                drives.extend(second_drives)
+                for opened in second_opened:
+                    await asyncio.wait_for(opened.wait(), timeout=5.0)
+                assert (
+                    await _drive_admin_stream(
+                        second_app, second_path, timeout=5.0, settle_watcher=False
+                    )
+                    == 429
+                )
+
+                first_hold.set()
+                assert await asyncio.wait_for(first_drive, timeout=10.0) == 200
+                assert (
+                    await _drive_admin_stream(
+                        first_app, first_path, timeout=10.0, settle_watcher=False
+                    )
+                    == 200
+                )
+                await _abort_before_first_admin_chunk(first_app, first_path, settle_watcher=False)
+                assert (
+                    await _drive_admin_stream(
+                        first_app, first_path, timeout=10.0, settle_watcher=False
+                    )
+                    == 200
+                )
+
+                for hold in second_holds:
+                    hold.set()
+                assert await asyncio.wait_for(asyncio.gather(*second_drives), timeout=10.0) == [
+                    200,
+                    200,
+                ]
+
+                first_frames: list[str] = []
+                second_frames: list[str] = []
+                live_holds = [asyncio.Event(), asyncio.Event()]
+                live_opened = [asyncio.Event(), asyncio.Event()]
+                holds.extend(live_holds)
+                live_first = asyncio.create_task(
+                    _drive_admin_stream(
+                        first_app,
+                        first_path,
+                        hold_until=live_holds[0],
+                        opened=live_opened[0],
+                        frames=first_frames,
+                        timeout=60.0,
+                        settle_watcher=False,
+                    )
+                )
+                live_second = asyncio.create_task(
+                    _drive_admin_stream(
+                        second_app,
+                        second_path,
+                        hold_until=live_holds[1],
+                        opened=live_opened[1],
+                        frames=second_frames,
+                        timeout=60.0,
+                        settle_watcher=False,
+                    )
+                )
+                drives.extend([live_first, live_second])
+                for opened in live_opened:
+                    await asyncio.wait_for(opened.wait(), timeout=5.0)
+
+                await _publish_progress(
+                    first_client.redis_client,
+                    channel=progress_channel(first_schema, first_job),
+                    job_id=first_job,
+                    seq=2,
+                )
+                await _publish_progress(
+                    second_client.redis_client,
+                    channel=progress_channel(second_schema, second_job),
+                    job_id=second_job,
+                    seq=2,
+                )
+                await wait_for_condition(
+                    lambda: any('"seq":2' in frame for frame in first_frames),
+                    description="the first app's nested stream received a live Redis event",
+                    timeout=15.0,
+                )
+                await wait_for_condition(
+                    lambda: any('"seq":2' in frame for frame in second_frames),
+                    description="the second app's nested stream received a live Redis event",
+                    timeout=15.0,
+                )
+
+                allow_first["value"] = False
+                assert await asyncio.wait_for(live_first, timeout=10.0) == 200
+                assert not live_second.done()
+                await _publish_progress(
+                    second_client.redis_client,
+                    channel=progress_channel(second_schema, second_job),
+                    job_id=second_job,
+                    seq=3,
+                )
+                await wait_for_condition(
+                    lambda: any('"seq":3' in frame for frame in second_frames),
+                    description="the second app's stream kept receiving live Redis events after revocation",
+                    timeout=15.0,
+                )
+
+                revoked_frames: list[str] = []
+                assert (
+                    await _drive_admin_stream(
+                        first_app,
+                        first_path,
+                        frames=revoked_frames,
+                        timeout=5.0,
+                        settle_watcher=False,
+                    )
+                    == 200
+                )
+                assert "data:" not in "".join(revoked_frames)
+                live_holds[1].set()
+                assert await asyncio.wait_for(live_second, timeout=10.0) == 200
+        finally:
+            for hold in holds:
+                hold.set()
+            for drive in drives:
+                if not drive.done():
+                    drive.cancel()
+            await asyncio.gather(*drives, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.redis
+async def test_shared_blueprint_bound_apps_rotate_streams_and_teardown_independently(
+    pg_dsn: str, redis_url: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """One blueprinted app rotates its pools and live stream, tears every admin
+    state key and host handler down, and re-enters a lifespan while its sibling
+    bound to the same router keeps serving and streaming on its own resources."""
+    import taskq.client._taskq as taskq_client_module
+
+    monkeypatch.setattr(taskq_client_module, "CLOSE_TIMEOUT_SECS", 0.2)
+    _configure_fast_progress_heartbeat(monkeypatch, cap_secs=0.1)
+    blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
+    first_schema = f"{_SCHEMA_LABEL}_life_a"
+    second_schema = f"{_SCHEMA_LABEL}_life_b"
+    async with _migrated_schema(pg_dsn, first_schema), _migrated_schema(pg_dsn, second_schema):
+        first_redis_clients: list[Any] = []
+        second_redis_clients: list[Any] = []
+        first_client, first_pools = _rotating_client(
+            pg_dsn,
+            schema=first_schema,
+            max_size=4,
+            redis_factory=_recording_redis_factory(redis_url, first_redis_clients),
+        )
+        second_client, second_pools = _rotating_client(
+            pg_dsn,
+            schema=second_schema,
+            max_size=4,
+            redis_factory=_recording_redis_factory(redis_url, second_redis_clients),
+        )
+        first_settings = _app_settings(
+            first_schema,
+            TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS="7.5",
+            TASKQ_ADMIN_UI_SECURE_COOKIES="false",
+        )
+        second_settings = _app_settings(
+            second_schema,
+            TASKQ_ADMIN_UI_POLLING_INTERVAL_SECONDS="1.5",
+            TASKQ_ADMIN_UI_SECURE_COOKIES="false",
+        )
+        first_bundle = blueprint.bind(client=first_client, settings=first_settings)
+        second_bundle = blueprint.bind(client=second_client, settings=second_settings)
+        assert first_bundle.router is second_bundle.router
+
+        def host_http_handler(_request: Request, exc: StarletteHTTPException) -> PlainTextResponse:
+            return PlainTextResponse("host handler", status_code=exc.status_code)
+
+        def register_host_route(app: FastAPI) -> None:
+            @app.get("/host-teapot")
+            def host_teapot() -> None:  # pyright: ignore[reportUnusedFunction]  # Why: registered via FastAPI decorator.
+                raise StarletteHTTPException(status_code=418, detail="teapot")
+
+        first_app = _blueprint_admin_app(
+            first_bundle,
+            first_client,
+            host_handlers={StarletteHTTPException: host_http_handler},
+            host_routes=register_host_route,
+        )
+        second_app = _blueprint_admin_app(second_bundle, second_client)
+        host_handlers_before = dict(first_app.exception_handlers)
+        assert host_handlers_before[StarletteHTTPException] is host_http_handler
+
+        second_scope = AsyncExitStack()
+        first_scope: AsyncExitStack | None = None
+        first_scope_again: AsyncExitStack | None = None
+        sse_scope: AsyncExitStack | None = None
+        first_hold: asyncio.Event | None = None
+        second_hold: asyncio.Event | None = None
+        first_stream: asyncio.Task[int] | None = None
+        second_stream: asyncio.Task[int] | None = None
+        try:
+            await second_scope.enter_async_context(live_lifespan(second_app))
+            async with (
+                _admin_client(first_app) as first_http,
+                _admin_client(second_app) as second_http,
+            ):
+                first_scope = AsyncExitStack()
+                await first_scope.enter_async_context(live_lifespan(first_app))
+                sse_scope = AsyncExitStack()
+                await sse_scope.enter_async_context(settled_sse_shutdown_watcher())
+
+                assert first_app.state.taskq_settings is first_settings
+                assert second_app.state.taskq_settings is second_settings
+                assert first_app.state.taskq_schema == first_schema
+                assert second_app.state.taskq_schema == second_schema
+                assert first_app.state.taskq_templates.globals["poll_interval_ms"] == 7500
+                assert second_app.state.taskq_templates.globals["poll_interval_ms"] == 1500
+                first_runtime = first_app.state.taskq_runtime_state
+                second_runtime = second_app.state.taskq_runtime_state
+                assert first_runtime is not second_runtime
+                assert first_app.exception_handlers[StarletteHTTPException] is not host_http_handler
+
+                first_job = await _seed_progress_job(
+                    first_client.pg_pool, progress_seq=1, schema=first_schema
+                )
+                second_job = await _seed_progress_job(
+                    second_client.pg_pool, progress_seq=1, schema=second_schema
+                )
+                first_path = f"/admin/jobs/api/job/{first_job}/progress/stream"
+                second_path = f"/admin/jobs/api/job/{second_job}/progress/stream"
+                first_state = await first_http.get(f"/admin/jobs/api/job/{first_job}/state")
+                second_state = await second_http.get(f"/admin/jobs/api/job/{second_job}/state")
+                assert first_state.status_code == 200
+                assert second_state.status_code == 200
+                assert first_state.json()["progress_seq"] == 1
+                assert second_state.json()["progress_seq"] == 1
+
+                first_frames: list[str] = []
+                second_frames: list[str] = []
+                first_hold = asyncio.Event()
+                second_hold = asyncio.Event()
+                first_opened = asyncio.Event()
+                second_opened = asyncio.Event()
+                first_stream = asyncio.create_task(
+                    _drive_admin_stream(
+                        first_app,
+                        first_path,
+                        hold_until=first_hold,
+                        opened=first_opened,
+                        frames=first_frames,
+                        timeout=60.0,
+                        settle_watcher=False,
+                    )
+                )
+                second_stream = asyncio.create_task(
+                    _drive_admin_stream(
+                        second_app,
+                        second_path,
+                        hold_until=second_hold,
+                        opened=second_opened,
+                        frames=second_frames,
+                        timeout=60.0,
+                        settle_watcher=False,
+                    )
+                )
+                await asyncio.wait_for(first_opened.wait(), timeout=5.0)
+                await asyncio.wait_for(second_opened.wait(), timeout=5.0)
+
+                retired_first_pool = first_pools[0]
+                retired_first_redis = first_client.redis_client
+                retired_second_pool = second_pools[0]
+                retired_second_redis = second_client.redis_client
+                assert retired_first_redis is not None
+                assert retired_second_redis is not None
+
+                await first_client.reload_credentials()
+
+                assert retired_first_pool.is_closing()
+                assert first_client.pg_pool is first_pools[1]
+                assert first_client.redis_client is not retired_first_redis
+                assert first_redis_clients == [retired_first_redis, first_client.redis_client]
+                assert not retired_second_pool.is_closing()
+                assert second_client.pg_pool is retired_second_pool
+                assert second_client.redis_client is retired_second_redis
+                assert second_redis_clients == [retired_second_redis]
+
+                await _set_job_progress(
+                    first_pools[1],
+                    first_job,
+                    progress_seq=2,
+                    status="running",
+                    progress_state={"step": 2},
+                    schema=first_schema,
+                )
+                rotated_first_state = await first_http.get(f"/admin/jobs/api/job/{first_job}/state")
+                assert rotated_first_state.status_code == 200
+                assert rotated_first_state.json()["progress_seq"] == 2
+                unchanged_second_state = await second_http.get(
+                    f"/admin/jobs/api/job/{second_job}/state"
+                )
+                assert unchanged_second_state.status_code == 200
+                assert unchanged_second_state.json()["progress_seq"] == 1
+
+                keepalives = _keepalive_count(first_frames)
+                await _wait_for_rotated_subscription(
+                    first_frames,
+                    settled=keepalives,
+                    description="the first app's open stream resubscribed on its replacement Redis handle",
+                )
+                await _publish_progress(
+                    first_client.redis_client,
+                    channel=progress_channel(first_schema, first_job),
+                    job_id=first_job,
+                    seq=3,
+                )
+                await wait_for_condition(
+                    lambda: any('"seq":3' in frame for frame in first_frames),
+                    description="the rotated first stream delivered a replacement Redis event",
+                    timeout=15.0,
+                )
+                await _set_job_progress(
+                    first_pools[1],
+                    first_job,
+                    progress_seq=4,
+                    status="running",
+                    progress_state={"step": 4},
+                    schema=first_schema,
+                )
+                await wait_for_condition(
+                    lambda: any(
+                        frame.get("event") == "progress"
+                        and json.loads(frame.get("data", "null")) == {"step": 4}
+                        for frame in _event_frames(first_frames)
+                    ),
+                    description="the rotated first stream reconciled through the replacement PostgreSQL pool",
+                    timeout=15.0,
+                )
+
+                assert not second_stream.done()
+                await _publish_progress(
+                    second_client.redis_client,
+                    channel=progress_channel(second_schema, second_job),
+                    job_id=second_job,
+                    seq=2,
+                )
+                await wait_for_condition(
+                    lambda: any('"seq":2' in frame for frame in second_frames),
+                    description="the second app's stream stayed on its own live Redis resources",
+                    timeout=15.0,
+                )
+                assert not retired_second_pool.is_closing()
+                assert second_client.redis_client is retired_second_redis
+
+                first_hold.set()
+                assert await asyncio.wait_for(first_stream, timeout=10.0) == 200
+
+                assert first_scope is not None
+                await first_scope.aclose()
+                first_scope = None
+                assert not [attr for attr in _ADMIN_STATE_ATTRS if hasattr(first_app.state, attr)]
+                assert not hasattr(first_app.state, "taskq_runtime_state")
+                assert first_app.exception_handlers == host_handlers_before
+                assert first_app.exception_handlers[StarletteHTTPException] is host_http_handler
+                assert first_pools[1].is_closing()
+
+                teapot = await first_http.get("/host-teapot")
+                assert teapot.status_code == 418
+                assert teapot.text == "host handler"
+
+                assert second_app.state.taskq_runtime_state is second_runtime
+                assert (await second_http.get("/admin/jobs/count")).status_code == 200
+                assert not second_stream.done()
+                await _publish_progress(
+                    second_client.redis_client,
+                    channel=progress_channel(second_schema, second_job),
+                    job_id=second_job,
+                    seq=3,
+                )
+                await wait_for_condition(
+                    lambda: any('"seq":3' in frame for frame in second_frames),
+                    description="the second app kept streaming through the first app's teardown",
+                    timeout=15.0,
+                )
+
+                first_scope_again = AsyncExitStack()
+                await first_scope_again.enter_async_context(live_lifespan(first_app))
+                assert hasattr(first_app.state, "taskq_runtime_state")
+                assert first_app.state.taskq_runtime_state is not first_runtime
+                assert first_app.state.taskq_settings is first_settings
+                assert first_app.state.taskq_schema == first_schema
+                assert first_app.state.taskq_templates.globals["poll_interval_ms"] == 7500
+                assert first_app.exception_handlers[StarletteHTTPException] is not host_http_handler
+                assert len(first_pools) == 3
+                assert first_client.pg_pool is first_pools[2]
+                assert not first_pools[2].is_closing()
+                assert len(first_redis_clients) == 3
+                assert first_client.redis_client is first_redis_clients[2]
+                reopened_state = await first_http.get(f"/admin/jobs/api/job/{first_job}/state")
+                assert reopened_state.status_code == 200
+                assert reopened_state.json()["progress_seq"] == 4
+                assert (await first_http.get("/admin/jobs/count")).json() == {
+                    "count": 1,
+                    "capped": False,
+                }
+                assert (
+                    await _drive_admin_stream(
+                        first_app, first_path, timeout=10.0, settle_watcher=False
+                    )
+                    == 200
+                )
+
+                assert second_app.state.taskq_runtime_state is second_runtime
+                assert not second_stream.done()
+                await _publish_progress(
+                    second_client.redis_client,
+                    channel=progress_channel(second_schema, second_job),
+                    job_id=second_job,
+                    seq=4,
+                )
+                await wait_for_condition(
+                    lambda: any('"seq":4' in frame for frame in second_frames),
+                    description="the second app kept streaming through the first app's lifespan re-entry",
+                    timeout=15.0,
+                )
+
+                second_hold.set()
+                assert await asyncio.wait_for(second_stream, timeout=10.0) == 200
+                second_stream = None
+        finally:
+            if first_hold is not None:
+                first_hold.set()
+            if second_hold is not None:
+                second_hold.set()
+            for stream in (first_stream, second_stream):
+                if stream is not None and not stream.done():
+                    stream.cancel()
+                    await asyncio.gather(stream, return_exceptions=True)
+            if sse_scope is not None:
+                await sse_scope.aclose()
+            if first_scope is not None:
+                await first_scope.aclose()
+            if first_scope_again is not None:
+                await first_scope_again.aclose()
+            await second_scope.aclose()
+            await first_client.close()
+            await second_client.close()

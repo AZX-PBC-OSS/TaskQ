@@ -10,9 +10,11 @@ for the application-exit signal and otherwise never ends (upstream's
 cooperative-shutdown design). A test that drives a real SSE response
 through ASGI on the module event loop mints it; no test holds the task
 reference, and the conftest leak guard correctly counts an unended
-watcher as a leaked task. The drive that minted it ends it, inside the
-call — never a teardown-time classifier, which would have to track the
-library's private implementation to recognize the task.
+watcher as a leaked task. By default the drive that minted it ends it
+inside the call. Concurrent drives opt out and share one outer
+``settled_sse_shutdown_watcher`` scope so one drive cannot broadcast the
+process-wide exit signal to its siblings. Neither shape needs a
+teardown-time classifier tracking the library's private implementation.
 
 The supported lifecycle is the library's public application-exit
 contract: ``AppStatus.should_exit``, the attribute the library's own
@@ -179,6 +181,7 @@ async def open_sse_stream(
     opened: asyncio.Event | None = None,
     frames: list[str] | None = None,
     timeout: float = 10.0,  # noqa: ASYNC109  # Why: the bound is the drive's span, not an awaited operation's timeout.
+    settle_watcher: bool = True,
 ) -> int:
     """Drive one ASGI request on a streaming route, returning its HTTP status.
 
@@ -187,8 +190,10 @@ async def open_sse_stream(
     hang-up). ``opened`` fires on the first status or body message, ``frames``
     collects the body chunks, and ``method`` drives the HEAD short-circuit.
     ``timeout`` bounds a drive the test never releases, so a regression cannot
-    park the suite forever. The shutdown watcher each drive mints is settled on
-    every exit.
+    park the suite forever. By default the shutdown watcher each drive mints
+    is settled on every exit. When ``settle_watcher`` is false, the caller
+    settles it once under an outer ``settled_sse_shutdown_watcher`` scope so
+    concurrent drives do not broadcast the process-wide exit signal to each other.
     """
     loop = asyncio.get_running_loop()
     deadline = loop.time() + timeout
@@ -229,7 +234,10 @@ async def open_sse_stream(
         if not message.get("more_body", False) or hold_until is None:
             disconnect.set()
 
-    async with settled_sse_shutdown_watcher():
+    if settle_watcher:
+        async with settled_sse_shutdown_watcher():
+            await app(_asgi_http_scope(path, method=method), receive, send)
+    else:
         await app(_asgi_http_scope(path, method=method), receive, send)
     return status
 
@@ -255,8 +263,12 @@ def _is_expected_disconnect(exc: BaseException) -> bool:
     return False
 
 
-async def abort_before_first_chunk(app: Any, path: str) -> None:
-    """Drive an ASGI GET whose client disconnects before the first body chunk."""
+async def abort_before_first_chunk(app: Any, path: str, *, settle_watcher: bool = True) -> None:
+    """Drive an ASGI GET whose client disconnects before the first body chunk.
+
+    ``settle_watcher`` matches :func:`open_sse_stream`: false leaves the shared
+    watcher to the caller's outer ``settled_sse_shutdown_watcher`` scope.
+    """
     first_receive = True
 
     async def receive() -> dict[str, Any]:
@@ -270,7 +282,10 @@ async def abort_before_first_chunk(app: Any, path: str) -> None:
         raise _ClientDisconnectError("client disconnected")
 
     try:
-        async with settled_sse_shutdown_watcher():
+        if settle_watcher:
+            async with settled_sse_shutdown_watcher():
+                await app(_asgi_http_scope(path), receive, send)
+        else:
             await app(_asgi_http_scope(path), receive, send)
     except (_ClientDisconnectError, ClientDisconnect):
         return
