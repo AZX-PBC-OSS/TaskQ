@@ -93,7 +93,7 @@ app = WorkflowApp()
 
 
 @app.workflow("doc_pipeline")
-def doc_pipeline() -> Promise[object]:
+def doc_pipeline() -> Promise[Report]:
     ingested = step(ingest_body, key="ingest")  # a node with no wired parents
     enriched = map_source(ingested, enrich_item)  # one child per doc; join at ingest.join
     return build(step(publish_body, enriched, key="publish"))
@@ -141,8 +141,10 @@ claim=created outcome=terminal result={'published': ['doc-1', 'doc-2', 'doc-3', 
    returned the typed claim, the outcome, and the decoded result.
 
 Change the input list and the published list changes with it. That is the
-whole loop: typed values in, a typed result out, every step a row you can
-query afterwards.
+whole loop: typed values in, a validated result out, every step a row you can
+query afterwards. The builder carries `Report` through `Promise[Report]`; the
+run result itself is JSONB-decoded at the boundary, which is why the example
+validates `outcome.result` with `Report.model_validate(...)`.
 
 `@app.workflow("doc_pipeline")` is one of five forms: bare `@app.workflow`
 (which takes the builder's own `__name__`), `@app.workflow()`,
@@ -190,7 +192,7 @@ still resumes.
 
 | Verb | What it declares |
 | --- | --- |
-| `step(body, *args, key=...)` | One node. Wired `*args` are its parents; the promise's type comes from the body's return annotation. |
+| `step(body, *args, key=...)` | One node. Wired `*args` are its parents; the promise's type comes from the body's return annotation (an `@app.actor` handle currently erases it to `object`). |
 | `build(result)` | The terminal node of the graph, plus a static check that every produced value is either consumed or explicitly sunk. |
 | `sink(promise)` | Fire-and-forget: the node still runs and is still recorded, but nothing consumes its result. |
 | `map_source(source, body, ...)` | Fan out over the source's list, one child job per item, and collect the results at `<source-key>.join`. |

@@ -55,6 +55,12 @@ compiled.validate()
 print(compiled.mermaid())
 ```
 
+The builder returns `Promise[object]` because both wired bodies are
+`@app.actor` handles: `WorkflowActor.__call__` currently returns `object`, so
+the handle erases `Report` and `dict[str, int]` at the wiring. Issue `#1148`
+tracks inferring the actor handle's parameters and return; once it lands, the
+same flow declares `Promise[dict[str, int]]`.
+
 `Promise[T]` is the wiring. A promise consumed downstream becomes an edge, and a
 call with several promise arguments is the fan-in join whose user body is that
 node's body. Plain types travel as data. Nothing about the tree is stored: the

@@ -131,7 +131,7 @@ app = WorkflowApp()
 
 
 @app.workflow("t_doubler")
-def doubler() -> Promise[object]:
+def doubler() -> Promise[Quote]:
     return build(step(double_body, 21, key="double"))
 
 

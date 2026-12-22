@@ -12,7 +12,8 @@ taskq`` never imports this package). The wiring:
 
     @app.workflow("doc_ingest")
     def doc_ingest() -> Promise[object]:
-        fetched = step(fetch, Ingest(doc_id="d1"))   # Promise[Report]
+        # The @app.actor handle currently erases Report to object.
+        fetched = step(fetch, Ingest(doc_id="d1"))   # Promise[object] today
         both = gather([fetched])                      # the ALL-upstream join
         return build(consume(both))                   # the completeness point
 

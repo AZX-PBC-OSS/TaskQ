@@ -645,7 +645,7 @@ app = WorkflowApp()
 
 
 @app.workflow("step_rate_limit_demo")
-def demo() -> Promise[object]:
+def demo() -> Promise[list[Report]]:
     source = step(split, Ingest(), key="split", rate_limits=[llm_bucket])
     return build(
         route(

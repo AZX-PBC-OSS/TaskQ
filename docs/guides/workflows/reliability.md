@@ -203,7 +203,7 @@ app = WorkflowApp()
 
 
 @app.workflow("cache_flow")
-def cache_flow() -> Promise[object]:
+def cache_flow() -> Promise[str]:
     report = step(ocr, Doc(doc_id="d1"), key="ocr", cache=True, cache_ttl=3600.0)
     return build(step(consume, report, key="consume"))
 
@@ -276,7 +276,7 @@ class Tenant(BaseModel):
 
 
 async def read_tenant(ctx: StepContext) -> Tenant:
-    return Tenant(tenant_id=ctx.input["tenant_id"])
+    return Tenant.model_validate(ctx.input)
 
 
 async def price_for(ctx: StepContext, tenant: Tenant) -> str:
@@ -287,7 +287,7 @@ app = WorkflowApp()
 
 
 @app.workflow("tenant_cache_flow")
-def tenant_cache_flow() -> Promise[object]:
+def tenant_cache_flow() -> Promise[str]:
     tenant = step(read_tenant, key="tenant")
     return build(step(price_for, tenant, key="price", cache=True, cache_ttl=3600.0))
 
@@ -429,7 +429,7 @@ async def publish(ctx: StepContext, fetched: str) -> str:
 
 
 @app.workflow("tenant_import", run_reservations=(tenant_imports,))
-def tenant_import() -> Promise[object]:
+def tenant_import() -> Promise[str]:
     fetched = step(fetch, key="fetch")
     return build(step(publish, fetched, key="publish"))
 
@@ -485,7 +485,7 @@ async def ingest(ctx: StepContext) -> dict[str, int]:
 
 
 @app.workflow("tenant_ingest", max_active_runs=2)
-def tenant_ingest() -> Promise[object]:
+def tenant_ingest() -> Promise[dict[str, int]]:
     return build(step(ingest, key="ingest"))
 
 
@@ -524,7 +524,7 @@ async def reconcile(ctx: StepContext) -> dict[str, str]:
 
 
 @app.workflow("account_reconcile", unique_for=timedelta(hours=1))
-def account_reconcile() -> Promise[object]:
+def account_reconcile() -> Promise[dict[str, str]]:
     return build(step(reconcile, key="reconcile"))
 
 
@@ -597,7 +597,7 @@ async def import_rows(ctx: StepContext) -> dict[str, int]:
         body=report, policy=ExecutionPolicy(actor="reports", queue="default")
     ),
 )
-def tenant_import_report() -> Promise[object]:
+def tenant_import_report() -> Promise[dict[str, int]]:
     return build(step(import_rows, key="import"))
 
 

@@ -59,6 +59,11 @@ compiled = app.get("doc_ingest")
 compiled.validate()  # returns a tuple of diagnostics; empty here
 ```
 
+This builder is annotated `Promise[object]` because `stage_a`, `stage_b`,
+`reduce`, and `tail` are `@app.actor` handles: `WorkflowActor.__call__`
+currently returns `object`, erasing the terminal `Stats`. Issue `#1148` tracks
+the actor-handle inference that will let it declare `Promise[Stats]`.
+
 The reducer declares two `Stats` parameters and receives two decoded parent
 results, in wiring order. Nothing in its body knows it is a join; the second
 promise argument is what made it one.
@@ -176,11 +181,16 @@ async def enrich(ctx: StepContext, doc_id: str, deps: EnrichDeps) -> str:
 
 
 @app.workflow("doc_enrich")
-def doc_enrich() -> Promise[object]:
+def doc_enrich() -> Promise[list[object]]:
     ingested = step(list_docs, key="ingest")
     enriched = map_source(ingested, enrich)  # map children get the same instance
     return build(enriched)
 ```
+
+`doc_enrich` returns `Promise[list[object]]`: `map_source` preserves the list
+shape, but `enrich` is an `@app.actor` handle whose `__call__` currently
+returns `object`, erasing each mapped `str` to `object`. Issue `#1148` tracks
+inferring the actor handle's parameters and return.
 
 The checks at `app.get(...)`:
 
@@ -279,6 +289,29 @@ questions.
 | Can a consumer's parameter be checked at all (not `Any` or `dict`)? | `validate()` | At compile, and at worker boot |
 | Is every produced value consumed or explicitly sunk? | `validate()` | At compile, and at worker boot |
 
+The workflow builder's type is `WorkflowSymbol[R]` — `Callable[[], Promise[R]]`
+— not `Callable[[], object]`. `step`, `map_source`, `route`, `gather`, and
+`build` carry `R` from a plain-function body's return annotation. An
+`@app.actor` handle is the current exception: `WorkflowActor.__call__` returns
+`object`, so a builder wiring one erases the body's result to `object` (and a
+mapped result to `list[object]`). Issue `#1148` tracks inferring the handle's
+parameters and return; until it lands, the actor-handle examples keep those
+wide result types and the table below records the wide boundaries that are not
+the builder's type.
+
+| Boundary | Annotation | Why it stays wide |
+| --- | --- | --- |
+| Flow input | `StepContext.input: object` | Runtime-decoded input JSON; no declared input model; validate with `Model.model_validate(ctx.input)`. |
+| Substep | `substep(...) -> Any` | Replay returns decoded ledger JSON; the first run is `fn`'s result; validate a model if needed. Issue `#1148` narrows the return annotation to `object`. |
+| Progress data | `dict[str, object] \| None` | Arbitrary optional JSON validated by `progress_schema=`; runtime requires a dict. |
+| Decision data | `Mapping[str, object] \| BaseModel \| None` | Redacted JSON/model detail, normalized to bounded jsonb. |
+| `for_each` callback | `Callable[[T], Awaitable[object]]` | Callback result is awaited and discarded; item type `T` is preserved in `ItemOutcomes[T]`. |
+| Handle attribute forwarding | `WorkflowActor.__getattr__ -> object` | Forwards wrapped-function attributes (`__name__`, `__doc__`, stamps); only the known API is typed. |
+| Wiring arguments | `step(*args: object)` | Bodies receive decoded data, not handles; `validate()` owns payload compatibility (`E5`/`E15`). |
+| Compiled graph | `CompiledWorkflow` unparameterized; `app.get(str)` | A name/shared-registry mutable graph has no static terminal type; pass a typed `WorkflowSymbol[R]` if needed. |
+| Run / runner result | `WorkflowRunResult.result: object \| None`; `FlowRunner.result(...) -> object` | JSONB-decoded result; models become dicts, not rehydrated; validate with `Model.model_validate(...)`. |
+| Loop terminal | `Promise[Any]` | `loop` returns `Promise[Any]` today; issue `#1148` adds `Done[R]` inference. |
+
 Wired arguments are erased to `object` at the `step()` call, because a value
 may be a promise or plain data. That is why a producer/consumer mismatch is not
 a checker error at the wiring line, and why `validate()` exists: it sees the
@@ -318,11 +351,17 @@ from taskq.workflows import Promise, map_source, step
 
 
 @app.workflow("scored_rows")  # app: the application's WorkflowApp
-def scored_rows() -> Promise[object]:
+def scored_rows() -> Promise[list[object]]:
     rows = step(list_rows, key="rows")  # Promise[list[Row]]
     scores = map_source(rows, score, queue="cpu", max_attempts=5)
     return build(scores)
 ```
+
+`scored_rows` uses the wide `Promise[list[object]]` here because its bodies
+(`list_rows`, `score`) live in the application, not in this excerpt, so the
+mapped element type is not visible; the list shape is still explicit. In the
+application, replace `object` with `score`'s declared result `R`, giving
+`Promise[list[R]]`.
 
 `map_source` takes no `key=`: naming the node means naming the source. Its
 `max_attempts` is stamped on every child row, so each child gets its own
@@ -535,6 +574,11 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
+Both builders return `Promise[object]` because the wired bodies
+(`sub_investigate`, `investigate`) are `@app.actor` handles whose `__call__`
+currently returns `object`; issue `#1148` tracks the inference that will
+preserve `SubReport` and `Digest`.
+
 The wait is a closed union, so the checker forces you to handle failure,
 cancellation, and expiry.
 
@@ -594,6 +638,8 @@ silently re-running the child's side effects.
 once per iteration.
 
 ```python no-exec - excerpt: the loop body and its declaration
+from typing import Any
+
 from pydantic import BaseModel
 
 from taskq.workflows import Done, Promise, Refine, StepContext, WorkflowApp, build, loop
@@ -614,7 +660,7 @@ async def improve(ctx: StepContext, carry: Draft) -> Done[Draft] | Refine[Draft]
 
 
 @app.workflow("drafting")
-def drafting() -> Promise[object]:
+def drafting() -> Promise[Any]:
     return build(
         loop(
             "improve",
@@ -629,6 +675,11 @@ def drafting() -> Promise[object]:
 
 app.get("drafting")
 ```
+
+The builder declares `Promise[Any]` because `loop(...)` returns `Promise[Any]`
+today; the body's `Done[Draft] | Refine[Draft]` contract is still typed, and
+issue `#1148` adds `Done[R]` inference to `loop` so the terminal can name
+`Promise[Draft]`.
 
 | Argument | Meaning |
 | --- | --- |

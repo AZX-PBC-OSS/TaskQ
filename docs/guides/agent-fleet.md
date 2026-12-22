@@ -61,7 +61,7 @@ app = WorkflowApp()
 
 
 @app.workflow("mini_research")
-def mini_research() -> Promise[object]:
+def mini_research() -> Promise[str]:
     return build(step(research_body, Research(topic="notify-broadcasts"), key="research"))
 
 
@@ -198,7 +198,7 @@ CONTINUE_GATE = GateDecl(
 
 
 @dr_app.workflow("deep_research")
-def deep_research() -> Promise[object]:
+def deep_research() -> Promise[Any]:
     research = loop(
         "research",
         research_iteration,
@@ -210,6 +210,11 @@ def deep_research() -> Promise[object]:
     )
     return build(research)
 ```
+
+The declared `Promise[Any]` is the loop's current terminal boundary: `loop(...)`
+returns `Promise[Any]` until issue `#1148` adds `Done[R]` inference, and the
+shipped `examples/deep_research.py` keeps its own `Promise[object]` annotation
+until that issue sweeps `examples/`.
 
 | Wall | Value | What it stops |
 | --- | --- | --- |

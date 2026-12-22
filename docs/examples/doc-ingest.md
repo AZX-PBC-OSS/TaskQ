@@ -66,6 +66,7 @@ The example exercises nine parts of the authoring surface in one workflow:
 import asyncio
 from typing import assert_never
 
+import asyncpg
 from pydantic import BaseModel
 
 from taskq.settings import TaskQSettings
@@ -278,7 +279,7 @@ REVIEW_GATE = GateDecl(
 
 
 @app.workflow("doc_ingest")
-def doc_ingest() -> Promise[object]:
+def doc_ingest() -> Promise[PublishReport]:
     ingested = step(ingest_body, IngestBatch(doc_ids=_BATCH), key="ingest")
     # Shape 4 — the ITEM LADDER's knob, named where the ladder lives:
     # `max_attempts` on the map (each child re-runs ALONE up to this
@@ -323,7 +324,7 @@ def doc_ingest() -> Promise[object]:
 # prevented by construction — the second call returns the FIRST run's id.
 
 
-async def run_nightly_refresh(schema: str, pool: object, slot: str) -> str:
+async def run_nightly_refresh(schema: str, pool: asyncpg.Pool, slot: str) -> str:
     """The nightly cron's arm: key = <flow>:<slot-timestamp> — run-level
     idempotency demonstrated (the same slot twice → one run). The
     caller's input IS the corpus (the body reads `ctx.input`)."""
@@ -350,8 +351,6 @@ async def run_nightly_refresh(schema: str, pool: object, slot: str) -> str:
 
 
 async def main() -> None:
-    import asyncpg
-
     from taskq.migrate import apply_pending
 
     # The prerequisites (the block at the top of this page): a Postgres DSN

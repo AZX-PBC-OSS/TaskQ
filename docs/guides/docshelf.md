@@ -84,7 +84,7 @@ app = WorkflowApp()
 
 
 @app.workflow("docshelf_mini")
-def docshelf_mini() -> Promise[object]:
+def docshelf_mini() -> Promise[Shelf]:
     docs = step(feed, key="feed")
     extracted = map_source(docs, extract_doc)
     return build(step(aggregate, extracted, key="aggregate"))
@@ -132,7 +132,7 @@ mock directly.
 | The cross-run cache | `step(reprocess_doc, ..., cache=True)` | The hit row names the producing run, and the API is not called again |
 | The durable timer | `cron(...)` plus the tick actor | The fire happens no earlier than `next_fire_at` |
 | The durable cursor | `advance_cursor`'s GREATEST update | Only the increment is reprocessed; the cursor never rewinds |
-| The typed result | `FlowRunner.result(...)` decoding a `ShelfDigest` | Every scenario's final assertion |
+| The typed result | `FlowRunner.result(...)` decoded JSONB validated as a `ShelfDigest` | Every scenario's final assertion |
 
 ## Child flows in full
 

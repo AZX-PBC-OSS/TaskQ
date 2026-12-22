@@ -64,7 +64,7 @@ app = WorkflowApp()
 
 
 @app.workflow("doc_pipeline")
-def doc_pipeline() -> Promise[object]:
+def doc_pipeline() -> Promise[Report]:
     ingested = step(ingest_body, Batch(), key="ingest")
     enriched = map_source(ingested, enrich_item)  # the join: ingest.join
     return build(step(publish_body, enriched, key="publish"))

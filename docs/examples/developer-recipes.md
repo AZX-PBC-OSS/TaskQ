@@ -499,7 +499,7 @@ app = WorkflowApp()
         policy=ExecutionPolicy(actor="wf-audit", queue="reports"),
     ),
 )
-def publish_docs() -> Promise[object]:
+def publish_docs() -> Promise[Report]:
     docs: Promise[list[str]] = step(read_batch, Batch(doc_ids=["doc-1", "doc-2"]), key="batch")
     extracted: Promise[list[Extracted]] = map_source(docs, extract, on_failure="collect")
     approval: Promise[Approval] = step(review, extracted, key="review", gates=(REVIEW_GATE,))
@@ -549,7 +549,7 @@ asyncio.run(main())
 
 What to notice:
 
-- `step(...)` returns a `Promise[T]` inferred from the body's return annotation. Passing a promise as an argument to another `step` creates the dependency edge.
+- `step(...)` returns a `Promise[T]` inferred from a plain body's return annotation. Passing a promise as an argument to another `step` creates the dependency edge. An `@app.actor` handle currently erases `T` to `object`; see [Typing and build-time validation](../guides/workflows/building-flows.md#typing-and-build-time-validation).
 - `map_source(docs, extract)` forks one child job per item. The derived join collects the results as `list[Extracted]`. With `on_failure="collect"`, successful items reach the reduce step and the failed items are recorded on the join row.
 - `review` holds on a typed `Approval`. `ctx.wait_signal()` returns the decision or `Expired`, and the `match` handles both. The timeout at the wait site sets the runtime deadline; `GateDecl.timeout_s` feeds compile-time checks and diagrams, so keep them equal.
 - `HitlClient.list(run=...)` returns one entry per pending hold. `resolve()` validates the payload against the gate's declared models, then resumes the node.

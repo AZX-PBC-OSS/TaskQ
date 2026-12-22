@@ -58,7 +58,7 @@ app = WorkflowApp()
 
 
 @app.workflow("mini_research")
-def mini_research() -> Promise[object]:
+def mini_research() -> Promise[str]:
     return build(step(research_body, Research(topic="notify-broadcasts"), key="research"))
 
 
@@ -307,7 +307,7 @@ class FollowUp(BaseModel):
 
 
 @app.workflow("reminder_flow")
-def reminder_flow() -> Promise[object]:
+def reminder_flow() -> Promise[str]:
     return build(step(remind_body, FollowUp(ticket="T-1"), key="remind"))
 
 

@@ -1446,12 +1446,14 @@ def step[R](
     ``Promise[R]``, where ``R`` is the body's declared return, inferred rather
     than cast: a plain-function body annotated ``-> Report`` wires a
     ``Promise[Report]``. The boundary is honest about the promise: an
-    ``@app.actor``-wrapped body does not carry the inference because the actor
-    handle's ``__call__`` returns ``object`` (the checker cannot see through
-    the wrapper). Wiring one degrades the promise to ``Promise[object]`` and
-    the downstream decoding rides the runtime validator; use ``cast`` on the
-    promise at the wiring site when the checker must carry the declared
-    return.
+    ``@app.actor``-wrapped body does not carry the inference yet because the
+    actor handle's ``__call__`` returns ``object`` (the checker cannot see
+    through the wrapper). Today wiring one erases the promise to
+    ``Promise[object]``, and the downstream decoding rides the runtime
+    validator; use ``cast`` on the promise at the wiring site when the checker
+    must carry the declared return. Issue ``#1148`` tracks inferring the
+    actor handle's parameters and return through ``WorkflowActor`` so this
+    wiring keeps ``Promise[R]``.
 
     Promise arguments become the node's incoming edges (a fan-in when there
     are several; the join's user body is this node's body, run inside the
@@ -2433,11 +2435,13 @@ def gather[R](
     """The all-upstream join: ``gather([pa, pb]) → Promise[list[R]]``, the
     flat shape with the element type preserved. A homogeneous gather over
     ``Promise[Report]`` values is a ``Promise[list[Report]]`` (the generic's
-    join face); a heterogeneous list upcasts to ``Promise[object]`` elements
-    and the join degrades honestly to ``Promise[list[object]]``. The join's
-    default body packs the decoded parents, and a consumer of the gather's
-    promise is the join's downstream (a normal step). ``gather([])`` is refused
-    at the verb."""
+    join face); a heterogeneous gather infers the union of its element types,
+    so ``Report`` and ``Config`` promises join to
+    ``Promise[list[Report | Config]]``. Upcast the list at the call site
+    (``mixed: list[Promise[object]] = [p_report, p_config]``) when you want
+    ``Promise[list[object]]``. The join's default body packs the decoded
+    parents, and a consumer of the gather's promise is the join's downstream
+    (a normal step). ``gather([])`` is refused at the verb."""
     if not promises:
         raise WorkflowBuildError(
             "gather([]) is the stranded invisible join — a join over zero "
