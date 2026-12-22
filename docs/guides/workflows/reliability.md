@@ -87,7 +87,9 @@ ledger, so a crash between the two steps is repaired without replaying work.
 The guarantee this gives you: a node body runs at least once — a claim whose
 worker dies is reclaimed and re-run — and database effects written through the
 ledger and the composite arbiter happen exactly once. Make external side
-effects idempotent or route them through `ctx.substep`.
+effects idempotent. `ctx.substep` replays a result only after its terminal
+write commits; a crash after `fn` performs an external effect but before that
+write can repeat the effect on the next attempt.
 
 ### Cancellation is fenced
 

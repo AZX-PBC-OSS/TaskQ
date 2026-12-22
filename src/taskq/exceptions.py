@@ -379,9 +379,9 @@ class MaxActiveRunsExceededError(BackpressureError):
     """Raised when a workflow's declared ``max_active_runs`` cap is full.
 
     A workflow root cap bounds every non-terminal run of that workflow
-    (``pending``, ``scheduled``, ``running``) — including HITL-held and
-    backpressure-parked runs, which is why the cap cannot reuse the
-    vanilla ``max_pending`` semantics (that count excludes ``running``).
+    (``pending``, ``scheduled``, ``running``), including HITL-held and
+    backpressure-parked runs. This is why the cap cannot reuse the
+    vanilla ``max_pending`` semantics, since that count excludes ``running``.
     The refusal is backpressure, not failure: the caller decides to retry
     later or shed load, and a parent step adopting a child flow turns it
     into a ``Snooze`` instead of spending retry budget.
@@ -415,7 +415,7 @@ class MaxActiveRunsLockTimeoutError(BackpressureError):
     active-run admission exceeded its budget.
 
     Distinct from :class:`MaxActiveRunsExceededError`: the cap was never
-    observed — this create lost the race to even run the count, waiting
+    observed because this create lost the race to even run the count, waiting
     behind other producers of the same workflow on its
     ``taskq:wf:max_active_runs:<schema>:<workflow>`` lock until the budget
     expired. The caller's correct response is the same as for a cap

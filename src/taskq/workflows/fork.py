@@ -144,11 +144,14 @@ FORK_PLAN_MAX_BYTES: Final[int] = 256 * 1024 * 1024
 #: always clamped below the outer deadline so a single stuck statement fails
 #: first with its own reason.
 FORK_WRITE_TIMEOUT_SECONDS: Final[float] = 30.0
+"""Default outer deadline in seconds for each fork preflight or write phase (30 seconds)."""
 FORK_STATEMENT_TIMEOUT_MS: Final[int] = 15_000
+"""Default per-statement ceiling in milliseconds for one fork phase (15 seconds)."""
 
 #: The source-root statuses a fork accepts; the Admin fork affordance
 #: reads the same set so the advertised door matches the enforced one.
 FORK_TERMINAL_STATUSES: Final[frozenset[str]] = frozenset({"succeeded", "failed", "cancelled"})
+"""The source-root statuses a fork accepts."""
 _DERIVED_ITEM_MARKER: Final[str] = ".item"
 _CHAIN_TARGET_KINDS: Final[frozenset[str]] = frozenset({"chain_source", "chain_barrier"})
 _COPIED_METADATA_KEYS: Final[tuple[str, ...]] = (
@@ -306,7 +309,24 @@ class ForkTimeoutError(WorkflowForkError):
     Deliberately a plain :class:`WorkflowForkError` subclass and not a
     ``TimeoutError``/``OSError`` subclass: the web outage handlers classify
     those as a generic database outage, while a fork timeout is a typed,
-    retryable refusal naming the source run and which bound fired.
+    retryable refusal naming the source run and which bound fired. The web
+    surfaces answer it as a typed, retryable refusal (HTTP 504 with
+    ``Retry-After: 2``).
+
+    ``timeout_s`` records the bound that was applied. At the defaults, 4 s lock
+    wait < 5 s pool bound < 15 s statement ceiling < 30 s deadline. A custom
+    pool with a tighter ``command_timeout`` can pre-empt the lock wait and
+    report ``statement_timeout`` instead. The effective per-statement ceiling
+    a statement actually faces is
+    ``min(FORK_STATEMENT_TIMEOUT_MS, write_timeout, the pool's command_timeout)``;
+    a tighter pool ``command_timeout`` firing first reports
+    ``reason="statement_timeout"`` with the measured wait. The
+    ``workflow-fork-timeout`` warning, the
+    ``taskq.workflow.fork.timeouts`` counter, and the
+    ``taskq.workflow.fork.duration_seconds`` histogram (recorded from one
+    ``finally`` around the whole lifecycle, covering pre-write reads,
+    adoptions, validation refusals, and the write, under ``outcome``) make the
+    failure and replay paths visible.
     """
 
     def __init__(
@@ -346,7 +366,14 @@ class ForkTimeoutError(WorkflowForkError):
 
 @dataclass(frozen=True, slots=True)
 class ForkRunResult:
-    """The created (or idempotently adopted) forked run and its node partition."""
+    """The created (or idempotently adopted) forked run and its node partition.
+
+    ``claim`` is the ``RunClaim`` for the new or idempotently adopted run;
+    ``source_run_id`` is the source the fork derives from; ``seeded_steps``
+    lists every seeded node (copied and overridden); ``overridden_steps``
+    lists the overridden node keys; and ``pending_steps`` lists the fresh
+    downstream node keys ready for workers.
+    """
 
     claim: RunClaim
     source_run_id: JobId

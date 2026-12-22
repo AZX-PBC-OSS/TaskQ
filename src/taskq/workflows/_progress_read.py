@@ -161,12 +161,12 @@ def display_key(step_key: object, map_index: object) -> str | None:
 
 
 def keyed_display(display: dict[str, dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    """The KEYED VIEW over a display (:func:`run_display` /
-    :func:`rebuild_display`'s product): the step_key'd dict —
-    ``{"ocr_node": {"pct": 45, ...}}`` — the consumer's render without
+    """The keyed view over a display (:func:`run_display` /
+    :func:`rebuild_display`'s product): the step_key'd dict,
+    ``{"ocr_node": {"pct": 45, ...}}``, for the consumer's render without
     the out-of-band ledger join. The values are the same entry dicts the
-    uuid view holds (one display, two keyings — never a second model);
-    entries the ledger has not named (``display_key`` → ``None``) are
+    uuid view holds (one display, two keyings, never a second model).
+    Entries the ledger has not named (``display_key`` returns ``None``) are
     omitted, never invented."""
     keyed: dict[str, dict[str, Any]] = {}
     for entry in display.values():
@@ -251,14 +251,14 @@ def rebuild_display(
 async def run_display(
     pool: CheckoutPool, wsql: WorkflowSql, flow_id: JobId
 ) -> dict[str, dict[str, Any]]:
-    """The run explorer's display READ (the connect shape): the LEDGER +
-    the STATE channel — the replayed tail applies on top via
-    :func:`rebuild_display` as the SSE delivers it. the DISPLAY'S STATE IS
-    LEDGER-DERIVED AT every CONNECT (the ledger-wins law) — a stale progress row
-    costs freshness, never the state. the DISPLAY'S IDENTITY IS the
-    ROW'S own: every entry carries ``step_key`` +
-    ``map_index`` off the ledger read; the keyed view
-    (:func:`keyed_display`) renders it name-first."""
+    """The run explorer's display read (the connect shape): the ledger and
+    the state channel, with the replayed tail applied on top via
+    :func:`rebuild_display` as the SSE delivers it. The display's state is
+    ledger-derived at every connect (the ledger-wins law), so a stale
+    progress row costs freshness, never the state. The display's identity is
+    the row's own: every entry carries ``step_key`` and ``map_index`` from
+    the ledger read, and the keyed view (:func:`keyed_display`) renders it
+    name-first."""
     async with pool.acquire() as conn:
         ledger_rows = await conn.fetch(wsql.workflow_nodes, flow_id)
         state_rows = await conn.fetch(wsql.progress_state_read_run, flow_id)
@@ -319,6 +319,10 @@ async def read_map_aggregate(
 
     ``read_ms`` measures the elapsed database fetch, row filtering, and
     envelope decoding; ``fn_ms`` measures the synchronous *fn* call alone.
+    ``pool`` takes the same checkout surface ``run_display`` does: a bare
+    ``asyncpg.Pool`` or a bounded adapter. The read writes nothing: progress
+    aggregation is observation, never a blocking node, and the join node
+    exists for dataflow.
     """
     from taskq.workflows.api._runner_codec import decode_result, truncation_marker
     from taskq.workflows.api._runner_errors import WorkflowResultDetailUnavailableError

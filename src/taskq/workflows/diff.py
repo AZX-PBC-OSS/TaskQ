@@ -51,6 +51,7 @@ type StructuralStatus = Literal[
     "metadata_changed",
     "unchanged",
 ]
+"""Structural comparison axis for one compared step in a run diff."""
 type ValueStatus = Literal[
     "seeded_identical",
     "equal",
@@ -59,6 +60,7 @@ type ValueStatus = Literal[
     "unavailable",
     "too_large",
 ]
+"""Result-value comparison axis for one compared step in a run diff."""
 STRUCTURAL_STATUS_ORDER: Final[tuple[StructuralStatus, ...]] = cast(
     "tuple[StructuralStatus, ...]",
     get_args(StructuralStatus.__value__),
@@ -68,6 +70,7 @@ VALUE_STATUS_ORDER: Final[tuple[ValueStatus, ...]] = cast(
     get_args(ValueStatus.__value__),
 )
 type StepDiffOpKind = Literal["added", "removed", "changed"]
+"""The kind of one structural path operation in a bounded deep step diff."""
 type ClassifiedStep = tuple[DiffRow | None, DiffRow | None, StructuralStatus, ValueStatus]
 type _DiffLeaf = str | int | float | bool | None
 
@@ -82,7 +85,13 @@ _TRUNCATING_OMISSIONS: Final[frozenset[str]] = frozenset({"budget_exceeded", "pa
 
 @dataclass(frozen=True, slots=True)
 class ForkLink:
-    """One child fork of a source run, projected without payload/result reads."""
+    """One child fork of a source run, projected without payload/result reads.
+
+    Carries ``run_id``, ``forked_from_run_id``, ``workflow``, ``status``,
+    ``created_at``, ``finished_at``, ``overridden_steps``, ``from_steps``,
+    ``input_replaced``, and ``reason`` (redacted at the library boundary like
+    every sibling presentation DTO), with no payload or result reads.
+    """
 
     run_id: JobId
     forked_from_run_id: JobId
@@ -98,7 +107,14 @@ class ForkLink:
 
 @dataclass(frozen=True, slots=True)
 class StepDiff:
-    """One ``(step_key, map_index)`` entry in a run-level two-axis diff."""
+    """One ``(step_key, map_index)`` entry in a run-level two-axis diff.
+
+    Carries the step identity, optional ``a_job_id``/``b_job_id`` and
+    ``a_status``/``b_status``, a ``structural_status`` on the structural axis,
+    and a ``value_status`` on the value axis. Classification is symmetric
+    across ``(a, b)`` and ``(b, a)``; paired status, error, route, code, and
+    structural-metadata differences are never masked by fork provenance.
+    """
 
     step_key: str
     map_index: int | None
@@ -146,7 +162,16 @@ class StepDiffOp:
 
 @dataclass(frozen=True, slots=True)
 class StepDiffView:
-    """Both redacted step views plus their bounded path diff."""
+    """Both redacted step views plus their bounded path diff.
+
+    Carries ``run_a``, ``run_b``, ``target``, both redacted views ``a`` and
+    ``b``, the deterministic ``StepDiffOp`` list ``ops``, and truncation
+    flags. ``truncated`` is true when the operation limit stopped the
+    structural diff, the value walk budget cut one or more inspected values,
+    or an upstream parent was omitted by the byte budget or parent-count limit.
+    A persisted JSON ``null`` result and an absent result compare as different
+    because ``has_result`` participates in the path diff.
+    """
 
     run_a: JobId
     run_b: JobId

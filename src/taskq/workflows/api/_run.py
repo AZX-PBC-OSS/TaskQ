@@ -54,9 +54,9 @@ __all__ = ["WorkflowRunResult", "run"]
 @dataclass(frozen=True, slots=True)
 class WorkflowRunResult:
     """The packaged run's outcome: the typed claim (the honest verdict),
-    the drive's label, and — when the run reached a terminal verdict —
-    the DECODED result (``None`` before it; ``held`` returns what the
-    terminal node has, likely ``None``)."""
+    the drive's label, and, when the run reached a terminal verdict, the
+    decoded result (``None`` before it; ``held`` returns what the terminal
+    node has, likely ``None``)."""
 
     claim: RunClaim
     outcome: Literal["terminal", "held", "max_ticks"]
@@ -64,13 +64,13 @@ class WorkflowRunResult:
 
     @property
     def flow_id(self) -> JobId:
-        """The run's id (the claim's own — the one-name law)."""
+        """The run's id (the claim's own id)."""
         return self.claim.flow_id
 
     @property
     def status(self) -> str:
-        """The run's status AT CLAIM TIME (the row is the truth — a live
-        run's status moves; the admin page and the ledger own it)."""
+        """The run's status at claim time. A live run's status moves; the
+        admin page and the ledger own it."""
         return self.claim.status
 
 
@@ -98,82 +98,79 @@ async def run(
     cancel_state: CancelCarrier | None = None,
     prefer_sql: bool | None = None,
 ) -> WorkflowRunResult:
-    """Create the run (the typed claim — *key* is the
-    run key, the G2 arbiter's rememberer), drive it to ``until``
-    (``"terminal"`` by default; ``"held"`` stops at the human gate), and
-    return the claim + the drive's outcome + the decoded result.
+    """Create the run, drive it to ``until`` (``"terminal"`` by default;
+    ``"held"`` stops at the human gate), and return the claim, the drive's
+    outcome, and the decoded result.
 
-    *flow* is the COMPILED workflow (``app.get(name)`` — the compile is
-    deterministic and registers the bodies it carries) OR the builder
-    ``@app.workflow`` decorated, which compiles through the app that declared
-    it (the same registration door). ``execute=True``
-    (the default) runs the bodies in THIS process (the dev loop's
-    driver); ``execute=False`` is the orchestration-only pass — the
+    *key* is the run key. *flow* is the compiled workflow (``app.get(name)``;
+    the compile is deterministic and registers the bodies it carries) or the
+    builder decorated with ``@app.workflow``, which compiles through the app
+    that declared it (the same registration door). ``execute=True`` (the
+    default) runs the bodies in this process, which is the development-loop
+    driver; ``execute=False`` is the orchestration-only pass, where the
     fleet's workers execute the rows through the queue.
 
-    *deps* is the DEPS SEAM'S binding (the DI capability): ``None`` (the
-    default) rides the compiled's own binding — the app's one instance,
-    bound at ``WorkflowApp(deps=…)``; an explicit *deps* is the direct
-    door's override (the runner-side binding upgrades the validation's
-    view — the E12 contract reads the effective binding). *deps_factory*
-    (with its optional *deps_teardown*) is the same door's LAZY arm: the
-    factory runs on this call's event loop at the first body execution and
-    is torn down when this call returns — on the success and the failure
-    path alike (the runner is an async context manager for exactly this).
-    *deps* and *deps_factory* together are refused.
+    *deps* is the dependency-seam binding: ``None`` (the default) rides the
+    compiled workflow's own binding, the app's one instance bound at
+    ``WorkflowApp(deps=...)``. An explicit *deps* is the direct door's
+    override (the runner-side binding upgrades the validation's view, and the
+    E12 contract reads the effective binding). *deps_factory* (with its
+    optional *deps_teardown*) is the same door's lazy arm: the factory runs
+    on this call's event loop at the first body execution and is torn down
+    when this call returns, on the success and failure paths alike (the
+    runner is an async context manager for exactly this). *deps* and
+    *deps_factory* together are refused.
 
-    This door is the RUN span's owner (``run {workflow}``
-    — a root linked to the ambient trace, ended at the drive's stop;
-    the contract and the attribute set in ``workflows/_obs.py``). The
-    in-process drive's step executions are the span's children; a
-    fleet-driven run's steps are the workers' own per-process roots,
-    correlated by the ``taskq.flow_id`` attribute. Telemetry off → no
-    spans, the run unchanged.
+    This door owns the run span (``run {workflow}``, a root linked to the
+    ambient trace and ended at the drive's stop; the contract and attribute
+    set live in ``workflows/_obs.py``). The in-process drive's step
+    executions are the span's children; a fleet-driven run's steps are the
+    workers' own per-process roots, correlated by the ``taskq.flow_id``
+    attribute. With telemetry off there are no spans and the run is
+    unchanged.
 
-    *priority* is the PER-CALL OVERRIDE (the priority surface — the
-    enqueue-time face the vanilla ``enqueue(priority=…)`` always had):
-    the run's rows land at the value in the ``jobs.priority`` column —
-    the dispatch claim's ``priority DESC`` (the same ORDER BY the
-    vanilla rows obey) then serves an interactive run ahead of a deep
-    default-0 backlog. The law's precedence: this override > the step's
-    declaration > the actor handle's > the column default. ``None``
-    (the default) = no override — the pre-fix byte-identical shape.
-    The domain is the smallint column's (``check_priority_domain`` — the
-    same refusal at every layer that accepts a priority).
+    *priority* is the per-call override, the enqueue-time surface the vanilla
+    ``enqueue(priority=...)`` always had. The run's rows land at this value in
+    the ``jobs.priority`` column, and the dispatch claim's ``priority DESC``
+    (the same ORDER BY the vanilla rows obey) then serves an interactive run
+    ahead of a deep default-0 backlog. Precedence is this override, then the
+    step's declaration, then the actor handle's declaration, then the column
+    default. ``None`` (the default) means no override. The domain is the
+    smallint column's domain (``check_priority_domain`` applies the same
+    refusal at every layer that accepts a priority).
 
-    *cancel_state* is the DIRECT DOOR's live cancel carrier (see
-    :mod:`taskq.workflows.api._ctx_cancel`): pass a ``CancelState`` to
-    signal the bodies this call drives, or leave it ``None`` and every
-    context carries a fresh unset event at ``CancelOrigin.NONE``.
+    *cancel_state* is the direct door's live cancel carrier (see
+    :mod:`taskq.workflows.api._ctx_cancel`): pass a ``CancelState`` to signal
+    the bodies this call drives, or leave it ``None`` and every context
+    carries a fresh unset event at ``CancelOrigin.NONE``.
 
-    *max_active_runs* tightens the workflow's declared run cap for this
-    one run (it can never raise it — that is a ``ValueError``), and
+    *max_active_runs* tightens the workflow's declared run cap for this one
+    run; it can never raise it, and a higher value raises ``ValueError``.
     *max_active_runs_lock_timeout_ms* bounds the wait for the workflow's
     admission lock. A fresh run refused at the cap raises
     :class:`~taskq.exceptions.MaxActiveRunsExceededError` before any body
     executes; see :meth:`FlowRunner.create_flow`.
 
     *identity_key*, *unique_for*, *unique_states* and
-    *unique_for_lock_timeout_ms* are the windowed-dedupe terms, forwarded
-    to :meth:`FlowRunner.create_flow` unchanged: a run of the same
-    identity created inside the window is returned instead of being
-    created twice, and ``claim.dedup_reason`` says which rule answered
-    (``"run_key"`` outranks ``"unique_for"``). A committed ``pending``
-    workflow root is never the window's answer: it is the interrupted-create
-    signature (its node pass never committed), so the window skips it and the
-    create proceeds.
+    *unique_for_lock_timeout_ms* are the windowed-dedupe terms, forwarded to
+    :meth:`FlowRunner.create_flow` unchanged. A run of the same identity
+    created inside the window is returned instead of being created twice, and
+    ``claim.dedup_reason`` says which rule answered (``"run_key"`` outranks
+    ``"unique_for"``). A committed ``pending`` workflow root is never the
+    window's answer: it is the interrupted-create signature (its node pass
+    never committed), so the window skips it and the create proceeds.
 
     *prefer_sql* declares whether *pool* reaches a transaction-mode pooler.
     ``None`` (default) keeps the PG 18 floor render safe behind a pooler;
     pass ``prefer_sql=False`` on a known direct PG 19 pool to use
     ``ON CONFLICT DO SELECT``. See :class:`taskq.workflows._sql.WorkflowSql`.
 
-    This door builds no claim lease, so it is a dev/in-process driver: a body
-    that emits with ``conn=`` (``ctx.emit_batch(conn=...)``) is refused here,
-    because the caller-owned cursor checkpoint re-stamps that lease. A
-    ``ctx.cursor(conn=...)`` read writes nothing and remains available. Run an
-    emitting workflow under a fleet worker, or drive it with an explicit
-    ``FlowRunner(..., lock_lease=...)``.
+    This door builds no claim lease, so it is a development and in-process
+    driver: a body that emits with ``conn=`` (``ctx.emit_batch(conn=...)``)
+    is refused here, because the caller-owned cursor checkpoint re-stamps that
+    lease. A ``ctx.cursor(conn=...)`` read writes nothing and remains
+    available. Run an emitting workflow under a fleet worker, or drive it with
+    an explicit ``FlowRunner(..., lock_lease=...)``.
     """
     from taskq.constants import check_priority_domain
 

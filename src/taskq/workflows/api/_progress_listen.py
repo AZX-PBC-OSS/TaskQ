@@ -85,10 +85,10 @@ _QUEUE_MAXSIZE = DEFAULT_QUEUE_MAXSIZE
 
 
 class ProgressUpdated(BaseModel):
-    """One node's progress MOVED (or the snapshot announces it): the
-    pointer's fields + the BACKFILL's own pct/message (a live knock
-    carries none — the row is the truth, the consumer reads the
-    stream/state; the backfill has already paid the read)."""
+    """One node's progress moved (or the snapshot announces it): the
+    pointer's fields plus the backfill's own pct and message. A live knock
+    carries neither, because the row is the truth and the consumer reads the
+    stream or state; the backfill has already paid the read."""
 
     event: Literal["progress_updated"] = "progress_updated"
     flow_id: str
@@ -114,6 +114,7 @@ class ProgressBackfilled(BaseModel):
 #: The typed event union (the discriminated kind): the backfill leg + the
 #: live knocks.
 ProgressEvent = Annotated[ProgressUpdated | ProgressBackfilled, Field(discriminator="event")]
+"""The discriminated union of typed progress listener events."""
 
 
 class ProgressListener(_BroadcastListener[ProgressEvent]):
@@ -127,13 +128,13 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
     ...             case ProgressUpdated(): ...
     ...             case ProgressBackfilled(): ...
 
-    one dedicated connection from the pool for the stream's life (LISTEN
-    is session-scoped — see the module docstring's PgBouncer landmine);
-    automatic reconnect with the admin feed's backoff discipline; the
-    backfill re-runs on every (re)connect and each backfill ends with
-    one :class:`ProgressBackfilled` reconcile snapshot. every subscriber
-    gets its own queue and its own end sentinel — the fan-out, never a
-    partition. :meth:`wait` is the SSE face's knock-wait (the push
+    It uses one dedicated connection from the pool for the stream's life
+    (LISTEN is session-scoped, and a pooled round-robin connection would
+    UNLISTEN on every release), with automatic reconnect using the admin
+    feed's backoff discipline. The backfill re-runs on every reconnect and each
+    backfill ends with one :class:`ProgressBackfilled` reconcile snapshot.
+    Every subscriber gets its own queue and its own end sentinel: the fan-out,
+    never a partition. :meth:`wait` is the SSE face's knock-wait (the push
     primary's own primitive; the poll tick is the belt)."""
 
     _log = logger
@@ -210,8 +211,7 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
     # ── the surfaces ─────────────────────────────────────────────────
 
     def __aiter__(self) -> AsyncGenerator[ProgressEvent, None]:
-        """``async for event
-        in listener:`` — the typed stream directly."""
+        """``async for event in listener:`` gives the typed stream directly."""
         return self.updates()
 
     async def updates(self) -> AsyncGenerator[ProgressEvent, None]:
@@ -229,11 +229,10 @@ class ProgressListener(_BroadcastListener[ProgressEvent]):
             yield event
 
     async def wait(self, timeout: float) -> bool:  # noqa: ASYNC109  # Why: a `timeout` parameter is the point — the SSE face passes its poll interval as the belt bound, not an enclosing asyncio.timeout scope; the repo's established wait-helper shape.
-        """``True`` = an
-        event arrived (a replay read is owed — the push primary);
-        ``False`` = the belt's timeout (the poll tick — the fallback).
-        One listener, one stream: a second concurrent waiter shares the
-        knock (the face's documented shape)."""
+        """``True`` means an event arrived and a replay read is owed (the push
+        primary). ``False`` means the belt's timeout (the poll tick, the
+        fallback). One listener has one stream: a second concurrent waiter
+        shares the knock, the face's documented shape."""
         if self._knock.is_set():
             self._knock.clear()
             return True

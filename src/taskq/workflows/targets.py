@@ -124,6 +124,7 @@ class StepTarget:
 
 
 type StepTargetLike = str | tuple[str, int] | StepTarget
+"""A step target accepted by the review and fork doors: a step key, a ``(step_key, map_index)`` tuple, or a ``StepTarget``."""
 
 
 @dataclass(frozen=True, slots=True)

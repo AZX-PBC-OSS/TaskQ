@@ -2921,6 +2921,7 @@ async def test_fork_run_key_idempotency_and_conflict(
         source_id,
         overrides={"left": ForkReport(n=4)},
         run_key="fork-idem",
+        principal="operator-alice",
     )
     await wf_conn.execute(
         f'UPDATE "{wf_schema}".jobs SET result = NULL WHERE '
@@ -2931,9 +2932,30 @@ async def test_fork_run_key_idempotency_and_conflict(
         source_id,
         overrides={"left": ForkReport(n=4)},
         run_key="fork-idem",
+        principal="operator-alice",
     )
     assert duplicate.claim.created is False
     assert duplicate.claim.flow_id == first.claim.flow_id
+    assert (
+        int(
+            await wf_conn.fetchval(
+                f'SELECT count(*) FROM "{wf_schema}".admin_audit '
+                "WHERE action = 'workflow.fork' AND target_id = $1",
+                str(source_id),
+            )
+        )
+        == 1
+    )
+    assert (
+        int(
+            await wf_conn.fetchval(
+                f'SELECT count(*) FROM "{wf_schema}".job_events '
+                "WHERE job_id = $1 AND kind = 'decision' AND detail->>'name' = 'run.forked'",
+                first.claim.flow_id,
+            )
+        )
+        == 1
+    )
     duration_points = histogram_points(reader, "taskq.workflow.fork.duration_seconds")
     assert [point.attributes for point in duration_points] == [
         {"outcome": "created"},

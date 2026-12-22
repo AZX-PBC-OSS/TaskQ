@@ -81,7 +81,15 @@ class CancelState:
     BEFORE it sets the event: a body woken by
     :meth:`~taskq.workflows.api._ctx_cancel.CancelOps.wait_cancelled`
     therefore always reads a coherent state (the origin it wakes with is
-    the one that signalled it).
+    the one that signalled it). ``request_cancel`` is repeatable, refuses
+    ``CancelOrigin.NONE``, and never downgrades an operator origin to a later
+    shutdown signal.
+
+    Direct injection is an observation interface, not the durable operator
+    verb: it does not flip the run root, write a cancel request, or invoke
+    the worker's shutdown release. An embedder that needs the operator's
+    terminal verdict must call ``cancel_workflow_run`` for the durable request
+    and signal the context to wake the direct body.
     """
 
     __slots__ = ("_event", "_origin", "_principal", "_reason")
@@ -188,9 +196,10 @@ class CancelOps(CancelHost):
 
         Read-only by contract: await it (``await ctx.cancel_event.wait()``,
         or hand it to ``asyncio.wait``/``TaskGroup``) but never set it. The
-        writers are the designated owners — the worker's cancel controller and
-        shutdown orchestration on the fleet path, ``CancelState.request_cancel``
-        on the direct door — and they stamp the origin before the event. A
+        writers are the designated owners: the worker's cancel controller and
+        shutdown orchestration on the fleet path, and
+        ``CancelState.request_cancel`` on the direct door. They stamp the origin
+        before the event. A
         body-set event bypasses them and leaves the attempt cancelled by
         nobody, which :attr:`cancel_origin` and :meth:`wait_cancelled` refuse
         with ``RuntimeError`` rather than reporting as a real cancel.
@@ -205,7 +214,7 @@ class CancelOps(CancelHost):
 
     @property
     def cancel_origin(self) -> CancelOrigin:
-        """Who asked for the cancellation — the LIVE origin, so a body
+        """Who asked for the cancellation: the live origin, so a body
         re-reading it after a transition (``NONE → SHUTDOWN → OPERATOR``)
         sees the current asker, not the one from construction time.
 
@@ -221,7 +230,8 @@ class CancelOps(CancelHost):
 
         UNTRUSTED INPUT: operator-supplied free text from outside this
         system. The fleet's durable record is shape-bounded only (control
-        characters escaped, length capped — see :func:`taskq.audit.bound_reason`).
+        characters escaped, length capped; see
+        :func:`taskq.audit.bound_reason`).
         A direct-door ``CancelState`` carries its embedder's values as supplied,
         so that caller owns the equivalent bounds. Neither path output-encodes:
         a consumer rendering into a terminal, a log line or HTML owns escaping.
@@ -234,8 +244,8 @@ class CancelOps(CancelHost):
         cancel metadata is present.
 
         UNTRUSTED INPUT like :attr:`cancel_reason`: shape-bounded on the
-        fleet, embedder-bounded on the direct door, never output-encoded —
-        escape it for the sink that displays it.
+        fleet, embedder-bounded on the direct door, and never output-encoded,
+        so escape it for the sink that displays it.
         """
         return self._cancel.cancel_principal
 

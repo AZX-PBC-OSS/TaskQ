@@ -319,57 +319,80 @@ def loop(
     escalates_to: BodyFn | None = None,
     gates: tuple[GateDecl, ...] = (),
 ) -> Promise[Any]:
-    """Wire a LOOP node: fresh jobs per iteration, the carry advanced
-    exactly once per iteration (in the atomic advance+cap statement),
-    the control union consumed with the residual machinery.
+    """Wire a loop node: fresh jobs per iteration, the carry advanced exactly
+    once per iteration (in the atomic advance and cap statement), and the
+    control union consumed with the residual machinery.
 
     *body* receives ``(ctx, carry)`` and returns ``Done(payload)`` or
-    ``Refine(feedback)`` — a body whose union has an unconsumed member is
-    the Never-residual red (the API's E-rules); a body returning anything
-    else is the shape error at run time.
+    ``Refine(feedback)``. A body whose union has an unconsumed member fails the
+    API's E-rules, and a body returning anything else is the shape error at run
+    time.
 
-    the CARRY'S TYPED SPLIT (the ergonomic tail's fix — one param, two
-    meanings was the conflation): ``initial=`` is the initial carry
-    VALUE (a JSON scalar or a model instance) — the first iteration's
-    ``(ctx, carry)``. ``carry_type=`` is the DECLARED CARRIER-TYPE (the
-    model the body's ``Refine[Feedback]`` must match — the W-rules'
-    subject). When ``initial`` is a model INSTANCE the type is DERIVED
-    from it (the instance carries its own type — no double declaration);
-    an explicit ``carry_type=`` is for the type-only declaration (the
-    initial carry is ``None`` and the body receives ``None`` until its
-    first ``Refine`` commits a carry — the pre-first-carry seed passes
-    the contract unvalidated, while every COMMITTED carry is validated
-    at each boundary — the advance, a resume, the memo replay — and a
-    committed ``None`` against a declared model/dict is the loud
-    ``LoopCarryContractError``, never a silent pass) or an
-    honest override. A dict/list carry declares no model — the type
-    check is skipped, never guessed (the old silent no-check is the
-    named gap this split closes: the two meanings resolved by distant
-    isinstance branches were a dict carry passing UNCHECKED).
+    The carry has a typed split. ``initial=`` is the initial carry value (a
+    JSON scalar or a model instance), which is the first iteration's
+    ``(ctx, carry)``. ``carry_type=`` is the declared carrier type, the model
+    the body's ``Refine[Feedback]`` must match (the W-rules' subject). When
+    ``initial`` is a model instance the type is derived from it, so there is no
+    double declaration. An explicit ``carry_type=`` is for the type-only
+    declaration: the initial carry is ``None`` and the body receives ``None``
+    until its first ``Refine`` commits a carry. The pre-first-carry seed passes
+    the contract unvalidated, while every committed carry is validated at each
+    boundary (the advance, a resume, and the memo replay), and a committed
+    ``None`` against a declared model or dict is the loud
+    ``LoopCarryContractError``, never a silent pass. A dict or list carry
+    declares no model, so the type check is skipped rather than guessed.
 
-    ``until=`` is awaited per iteration (``Callable[[], Awaitable[bool]]``).
-    A synchronous wrapper returning an awaitable is valid and awaited; a
-    bare synchronous predicate returning a non-awaitable (such as
-    ``lambda: True``) is invalid and fails the loop with ``TypeError``.
-    ``max_iterations`` and ``budget_s`` are two different walls; unset
-    ``until`` with both unset triggers the validation warning.
+    ``until=`` is awaited per iteration (``Callable[[], Awaitable[bool]]``). A
+    synchronous wrapper returning an awaitable is valid and awaited; a bare
+    synchronous predicate returning a non-awaitable (such as ``lambda: True``)
+    is invalid and fails the loop with ``TypeError``. ``max_iterations`` and
+    ``budget_s`` are two different walls; an unset ``until`` with both unset
+    triggers the validation warning.
 
-    ``gates=`` declares the body's HOLD gates (the hold gate's addition — the
-    typed door's compile visibility): a mid-loop ``wait_signal`` the
-    body makes is INVISIBLE to the admin's resolve/deliver doors unless
-    the gate is DECLARED on the node — the same law the step wiring's
-    ``gates=`` keeps.
+    ``gates=`` declares the body's hold gates, making them compile-visible: a
+    mid-loop ``wait_signal`` the body makes is invisible to the admin's resolve
+    and deliver doors unless the gate is declared on the node, the same rule
+    the step wiring's ``gates=`` keeps.
 
-    ``on_exhausted="escalate"`` (the default) ENQUEUES the escalation
-    through the same outbox the fired joins use, addressed to THIS
-    WORKFLOW'S REGISTERED ESCALATION STEP: the
-    step's body is *escalates_to* when declared, the framework's
-    :func:`default_escalation_body` otherwise — registered under
-    ``loop.escalation`` at compile, so the drained consumer job
-    always resolves a body (never the ``loop_escalation``-actor ghost).
-    ``on_exhausted="fail"`` terminal-fails the flow and enqueues
-    NOTHING — the policy is READ by the driver and the sweep, both arms
-    pinned end-to-end."""
+    ``on_exhausted="escalate"`` (the default) enqueues the escalation through
+    the same outbox the fired joins use, addressed to this workflow's
+    registered escalation step. The step's body is *escalates_to* when
+    declared, or the framework's :func:`default_escalation_body` otherwise,
+    registered under ``loop.escalation`` at compile so the drained consumer job
+    always resolves a body. ``on_exhausted="fail"`` terminal-fails the flow and
+    enqueues nothing; both policies are read by the driver and the sweep. The
+    escalation consumer is dispatchable after the flow's terminal, because a
+    flow's death must not orphan its duty to page a human; this is the one
+    workflow row a terminal flow's claim still admits. When ``escalates_to`` is
+    omitted, the framework default warns and records the escalation.
+
+    Each iteration uses fresh jobs, and the iteration-scoped step keys
+    ``<loop>.iter<i>`` keep the idempotency ledger per iteration. A body return
+    that is neither ``Done`` nor ``Refine`` is the typed body error
+    ``LoopBodyShapeError``. The iteration's ledger terminal records it as
+    failed, because a wrong-format return is never laundered into a succeeded
+    row that the memo replay would re-thread as a ``Refine``; the loop then
+    exhausts with the named class and the flow terminalizes.
+
+    Every committed carry is revalidated at each boundary: the advance, a
+    resume, and the memo replay. Because the jsonb round trip is typeless, the
+    driver re-hydrates through the declared type's validator, which may be a
+    pydantic model, a dict subclass, or a JSON-native type. A declared type the
+    jsonb boundary cannot honor raises ``LoopCarryContractError``, and so does a
+    committed ``None`` against a declared model or dict; the pre-first-carry
+    seed is the only ``None`` the contract passes, while a JSON-native declared
+    type keeps the untyped ``None``. The compile-side check is ``E8``.
+
+    ``max_iterations`` bounds total spawns, while ``budget_s`` is the time wall
+    and is paused while the loop holds on a human. Holds are free. Exhaustion
+    is named, never silent: the cap or budget wall terminates the loop into the
+    ``iteration_cap_exhausted`` or ``budget_exhausted`` state, recorded in the
+    metadata's ``iteration_state`` and the typed failure class
+    ``IterationLimitExhausted`` or ``LoopBudgetExhausted``, and the flow
+    terminalizes in the same transaction. The advance and exhaust statements
+    carry the claim identity's fence (worker, attempt, and ``claim_epoch``), so
+    a zombie driver's stale advance or exhaust is refused and a healthy loop is
+    never killed."""
     from taskq.workflows._policy import declared_retry_kind
     from taskq.workflows.api._app import WorkflowActor  # the cycle-break
     from taskq.workflows.api._graph import NodeDecl

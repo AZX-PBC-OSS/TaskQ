@@ -211,25 +211,21 @@ class SignalUnavailableError(RuntimeError):
 
 
 class LoopWaitShapeError(RuntimeError):
-    """E26: a LOOP-kind body's wait site found the iteration cursor past
-    the answer queue — the state a conditional wait mints (some
-    iterations wait, others don't). The loop's answer-queue cursor is
-    the iteration counter (the advance statement's own write), so the
-    mis-aligned state means an earlier iteration's answer is stranded
-    (it can never be consumed again — the cursor indexes answers by
-    iteration), and a retry of a waited iteration would replay the
-    wrong slot (the retry-replay law, silently broken). Before the
-    typed error, the mis-index was silent (the wait minted a fresh
-    hold; the operator was asked again; the stranded answer rotted on
-    the rows) — this error gives the loop-shape rule ("one wait per
-    iteration") its teeth: the named typed failure at the wait site,
-    routed by the loop's failure-class rules exactly as they route the
-    body's own exceptions. The boundary: a body that waits twice in one
-    iteration is indistinguishable at the wait site from a retry (both
-    are cursor < len) — the second wait re-reads the iteration's own
-    answer; this docstring is that shape's only guard. A plain
-    (non-loop) step never sees this rule: its claim-scoped cursor is
-    consumption-ordered, so conditional waits are legal there."""
+    """E26: a loop-kind body's wait site found the iteration cursor past the
+    answer queue, the state a conditional wait mints when some iterations wait
+    and others do not. The loop's answer-queue cursor is the iteration counter
+    (the advance statement's own write), so the mis-aligned state means an
+    earlier iteration's answer is stranded (it can never be consumed again,
+    because the cursor indexes answers by iteration), and a retry of a waited
+    iteration would replay the wrong slot, silently breaking the retry-replay
+    rule. This named typed failure at the wait site gives the loop-shape rule
+    ("one wait per iteration") its teeth, routed by the loop's failure-class
+    rules exactly as they route the body's own exceptions. The boundary: a body
+    that waits twice in one iteration is indistinguishable at the wait site
+    from a retry (both have cursor < len), so the second wait re-reads the
+    iteration's own answer. A plain, non-loop step never sees this rule: its
+    claim-scoped cursor is consumption-ordered, so conditional waits are legal
+    there."""
 
 
 #: E26's code, shared by BOTH wait legs (the human-signal leg in this
@@ -243,22 +239,21 @@ class Expired(BaseModel):
     (abandoned by the sweep) rather than raising an exception, so callers
     handle the closed ``Decision | Expired`` union explicitly.
 
-    ``abandoned_by`` names the door that wrote the abandoned state (the
-    state is one; the doors are two): ``"timeout"`` — the expiry sweep
-    fired past ``expires_at`` (the default; the sweep's rows carry no
-    payload marker) — or ``"operator"`` — the operator abandon door
-    (``HitlClient.abandon`` / ``taskq flows abandon`` / the admin's
-    Abandon) wrote ``abandoned_by='operator'`` on the row's payload.
+    ``abandoned_by`` names the door that wrote the abandoned state (the state
+    is one; the doors are two). ``"timeout"`` means the expiry sweep fired
+    past ``expires_at`` (the default; the sweep's rows carry no payload
+    marker). ``"operator"`` means the operator abandon door
+    (``HitlClient.abandon``, ``taskq flows abandon``, or the admin's Abandon)
+    wrote ``abandoned_by='operator'`` on the row's payload.
 
-    :class:`taskq.exceptions.SignalTimeoutError`
-    stays in the vocabulary for the body that wants the timeout
-    failure — it raises the glossary exception itself off the
-    ``Expired`` member (the machinery never raises it anymore; the
-    exception face cannot be forced, the union face can). The same
-    value-not-machinery law is the operator door's:
-    :class:`taskq.exceptions.SignalAbandonedError` is raised by a body
-    that wants the operator-abandon to be a failure — off this same
-    member when its ``abandoned_by`` reads ``"operator"``."""
+    :class:`taskq.exceptions.SignalTimeoutError` stays in the vocabulary for
+    the body that wants the timeout failure: the body raises that exception
+    itself off the ``Expired`` member, because the machinery never raises it
+    and the exception face cannot be forced while the union face can. The same
+    value-not-machinery rule applies to the operator door:
+    :class:`taskq.exceptions.SignalAbandonedError` is raised by a body that
+    wants the operator abandon to be a failure, off this same member when its
+    ``abandoned_by`` reads ``"operator"``."""
 
     signal: str
     node_key: str
@@ -322,70 +317,63 @@ class CtxWaitOps(WaitHost):
         discriminator: Callable[[dict[str, object]], type[BaseModel]] | None = None,
     ) -> M | Expired:
         """
-        the TUPLE FORM is the typed wait — ``await ctx.wait_signal((Approval,
-        Escalate))``; the single-payload form is the one-member overload.
-        The return is the CLOSED UNION of the declared models joined with
-        :class:`Expired` — ``Decision | Expired`` — and the CHECKER
-        forces the fail-close arm:
+        The tuple form is the typed wait: ``await ctx.wait_signal((Approval,
+        Escalate))``. The single-payload form is the one-member overload. The
+        return is the closed union of the declared models joined with
+        :class:`Expired` (``Decision | Expired``), and the checker forces the
+        fail-close arm:
 
         >>> outcome = await ctx.wait_signal((ContinueApproval,), timeout_s=120.0)
         >>> match outcome:
         ...     case ContinueApproval() as approval: ...
         ...     case Expired(): ...  # the fail-close: finish with what you have
 
-        A body that matches only the decision arm falls through (implicit
-        ``None`` against the body's declared ``Done | Refine`` return — the
-        checker reds it); a body that bare-unwraps reds the attribute
-        (``Expired`` carries no decision fields). The type-probe corpus
-        holds both markers (``tests/typeprobe/wf_wait_expired_negative_types.py``).
+        A body that matches only the decision arm falls through (an implicit
+        ``None`` against the body's declared ``Done | Refine`` return, which
+        the checker rejects), and a body that bare-unwraps fails type checking
+        because ``Expired`` carries no decision fields.
 
-        A body that WANTS the timeout as
-        a FAILURE raises :class:`taskq.exceptions.SignalTimeoutError`
-        ITSELF off the ``Expired`` member — the machinery never raises it
-        (the exception face cannot be forced; the union face can).
+        A body that wants the timeout as a failure raises
+        :class:`taskq.exceptions.SignalTimeoutError` itself off the
+        ``Expired`` member; the machinery never raises it (the exception face
+        cannot be forced while the union face can).
 
-        No unresolved signal row → the node HOLDS (the held
-        representation: pending + the deadline + the signal row as
-        truth; the worker releases — no slot held; a LOOP node's budget
-        PAUSES). A DELIVERED row (the resume) returns the payload.
-        ``timeout=None`` must be EXPLICIT — the bare form is the W1
-        validate warning ("a workflow that waits forever on a human is
-        a support ticket").
+        With no unresolved signal row the node holds (the held
+        representation: pending plus the deadline plus the signal row as truth;
+        the worker releases with no slot held, and a loop node's budget
+        pauses). A delivered row (the resume) returns the payload.
+        ``timeout=None`` must be explicit; the bare form is the W1 validate
+        warning ("a workflow that waits forever on a human is a support
+        ticket").
 
-        the TIMEOUT'S ARM (the union face's runtime half — the
-        declaration's docstring carries the split): THIS ``timeout_s=``
-        arms the RUNTIME deadline (the hold's expiry — the DB-clock
-        wall the sweep fires); a matching ``GateDecl.timeout_s`` on the
-        node feeds the COMPILE surfaces only (the Mermaid face, W1)
-        and never arms the runtime. Where both are statically readable
-        and they disagree, validate() names the drift (W4).
+        This ``timeout_s=`` arms the runtime deadline (the hold's expiry, the
+        DB-clock wall the sweep fires). A matching ``GateDecl.timeout_s`` on the
+        node feeds the compile surfaces only (the Mermaid face and W1) and
+        never arms the runtime. Where both are statically readable and they
+        disagree, ``validate()`` names the drift (W4).
 
-        An
-        ABANDONED hold (the expiry sweep fired on this wait site, no
-        held row stands) RETURNS the :class:`Expired` member — the
-        fail-close arm the checker forces. The re-execution never
-        automatically mints a new epoch — hold → expire → re-hold → ∞
-        is the rejected dragon: the read filters the site's own rows by
-        the call's identity, so every replay of the site lands the
-        same deterministic face (the site's own abandoned row, never a
-        mint); a deliberate re-wait (the body matched the expiry member
-        and waits again) is a new body decision at a new call ordinal —
-        the next call's own site state is empty, so it registers a new
-        hold with a new epoch.
+        An abandoned hold (the expiry sweep fired on this wait site and no held
+        row stands) returns the :class:`Expired` member, the fail-close arm the
+        checker forces. Re-execution never automatically mints a new epoch,
+        rejecting the hold, expire, re-hold loop: the read filters the site's
+        own rows by the call's identity, so every replay of the site lands on
+        the same deterministic face (the site's own abandoned row, never a
+        mint). A deliberate re-wait, where the body matched the expiry member
+        and waits again, is a new body decision at a new call ordinal; the next
+        call's own site state is empty, so it registers a new hold with a new
+        epoch.
 
-        ``discriminator=`` (the shape-keyed resolution's small honest API): when the
-        payload fits MORE than one declared model, the gate's explicit
-        picker resolves the union — its pick must be one of the fitting
-        candidates. Without one, an ambiguous payload is the typed
-        refusal at the deliver boundary.
+        ``discriminator=`` resolves an ambiguous union when the payload fits
+        more than one declared model: the gate's explicit picker must return
+        one of the fitting candidates. Without one, an ambiguous payload is the
+        typed refusal at the deliver boundary.
 
-        the DOUBLE-TIMEOUT PRECEDENCE (the law — both faces declare a
-        timeout): THIS parameter arms the expiry sweep — the hold row's
-        ``expires_at`` is written from THIS ``timeout_s`` (the DB clock
-        plus it). The gate's ``GateDecl(timeout_s=…)`` is the
-        COMPILE-VISIBLE declaration (the Mermaid face, the W1 warning)
-        — never a second runtime clock. Keep them equal on purpose; when
-        they disagree, the WAIT'S VALUE WINS, on the rows."""
+        On the double-timeout precedence, this parameter arms the expiry sweep:
+        the hold row's ``expires_at`` is written from this ``timeout_s`` on the
+        DB clock. The gate's ``GateDecl(timeout_s=...)`` is the compile-visible
+        declaration (the Mermaid face and the W1 warning), never a second
+        runtime clock. Keep them equal on purpose; when they disagree, the
+        wait's value wins on the rows."""
         models: tuple[type[BaseModel], ...] = cast(
             tuple[type[BaseModel], ...],
             signals if isinstance(signals, tuple) else (signals,),

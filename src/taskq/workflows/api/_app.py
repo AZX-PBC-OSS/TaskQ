@@ -67,6 +67,8 @@ __all__ = [
 #: ``FlowRunner`` and ``ctx.spawn_flow`` resolve to the graph the declaring app
 #: registered.
 type WorkflowSymbol[R] = Callable[[], Promise[R]]
+"""The builder returned by ``@app.workflow``, resolving to the graph the
+declaring app registered."""
 
 
 def _require_workflow_name(name: object) -> str:
@@ -228,9 +230,9 @@ class WorkflowActor:
 
 @dataclass(frozen=True, slots=True, weakref_slot=True)
 class CompiledWorkflow:
-    """The compile's product: the spelled graph, lowered-ready — the same
-    module compiles to the same graph, byte-stable (the Mermaid golden's
-    law). Validation and Mermaid are PURE functions of this object.
+    """The compile's product: the spelled graph, prepared for lowering. The
+    same module compiles to the same graph, byte-stable (the Mermaid stability
+    rule). Validation and Mermaid are pure functions of this object.
 
     ``weakref_slot``: the validation verdict memo keys on the graph's
     identity, so a per-request compile leaves no verdict behind."""
@@ -324,19 +326,18 @@ class CompiledWorkflow:
     def is_fan_out_source(self, node_key: str) -> bool:
         """True when this node OWNS a fork in the compiled graph.
 
-        The graph-level spelling of the question the validator's re-proof
+        The graph-level spelling of the question the validator's recheck
         (E22) and the runner's fail-closed guard both ask. A node is a
-        fan-out source either because it still carries the attachment
-        fields (``NodeDecl.is_fan_out_source``) or because the graph
-        carries a derived ``map_join`` node whose parent it is — the
-        second leg is load-bearing: a graph mutated to clear ``map_item``/
-        ``map_arms`` while leaving ``<source>.join`` in ``nodes`` still
-        declares a fork the source owns, and asking only the node-local
-        fields would let the skip path run and strand the consumer on a
-        join that is never born.
+        fan-out source either because it still carries the attachment fields
+        (``NodeDecl.is_fan_out_source``) or because the graph carries a derived
+        ``map_join`` node whose parent it is. The second leg matters: a graph
+        mutated to clear ``map_item``/``map_arms`` while leaving
+        ``<source>.join`` in ``nodes`` still declares a fork the source owns,
+        and asking only the node-local fields would let the skip path run and
+        strand the consumer on a join that is never born.
 
         ``False`` for an unknown key (the caller's row may name a node the
-        compile does not carry — never a refusal, never an exception).
+        compile does not carry, so this is never a refusal or an exception).
         """
         node = self.nodes.get(node_key)
         if node is None:
@@ -352,18 +353,25 @@ class CompiledWorkflow:
         )
 
     def validate(self) -> tuple[WorkflowValidationError, ...]:
-        """The checker-independent validator (the totality refusals) —
-        :mod:`taskq.workflows.api._validate`. Returns the same
-        diagnostics :func:`validate_compiled` returns — the one-pass
-        report (rule → severity → message), empty when clean; the
-        ERRORs also raise."""
+        """The checker-independent validator (the totality refusals). Returns
+        the one-pass report (rule → severity → message), empty when clean; the
+        errors also raise."""
         from taskq.workflows.api._validate import validate_compiled
 
         return validate_compiled(self)
 
     def mermaid(self) -> str:
-        """The compile-time Mermaid emission (byte-stable) —
-        :mod:`taskq.workflows.api._mermaid`."""
+        """The compile-time Mermaid emission (byte-stable).
+
+        ``compiled.mermaid()`` is a pure function of the wiring and is
+        byte-stable. Node formats by kind: a stadium ``([])`` for a
+        map source, a hexagon ``{{}}`` for the collapsed map's join, a
+        rectangle ``[]`` for a plain actor, ``[[...]]`` for the gather join,
+        a diamond ``{}`` for the chain barrier, and ``([(...)])`` for
+        human-in-the-loop hold nodes, rendered with
+        their gate name and timeout policy because the hold gate consumes the
+        same declaration. Edge labels are the promise types. Every compiled
+        node and edge appears in the emission, and nothing else does."""
         from taskq.workflows.api._mermaid import render_mermaid
 
         return render_mermaid(self)
@@ -373,30 +381,69 @@ class WorkflowApp:
     """The authoring surface: one app, many workflows; the definitions'
     registry is shared with the engine (no second registry).
 
-    ``WorkflowApp(deps=…)`` binds one deps instance at the door — the
-    app's bodies that declare the deps parameter (``(ctx, params,
-    deps)``) receive the instance; the compile carries it (E12 checks
-    the bodies' declarations against the binding at build), and every
-    runner door hands the same instance to every body invocation — the
-    step bodies, the map's item children, the loop driver's bodies, the
-    hold-wake's re-execution. The instance is held as ``object`` through
-    the runner — the runner never inspects it; the TYPING is proven at
-    the body's own declaration (the checker verifies the body's
-    ``deps.*`` reads against the declared type) and at build (E12's
-    runtime check of the binding against the declared type).
+    ``WorkflowApp(deps=...)`` binds one deps instance at the door. The app's
+    bodies that declare the deps parameter (``(ctx, params, deps)``) receive
+    the instance; the compile carries it (E12 checks the bodies' declarations
+    against the binding at build), and every runner door hands the same
+    instance to every body invocation: the step bodies, the map's item
+    children, the loop driver's bodies, and the hold-wake's re-execution. The
+    instance is held as ``object`` through the runner because the runner never
+    inspects it. The typing is proven at the body's own declaration (the
+    checker verifies the body's ``deps.*`` reads against the declared type)
+    and at build (E12's runtime check of the binding against the declared
+    type).
 
-    ``WorkflowApp(deps_factory=…)`` is the same door's LAZY arm: the
-    factory is declared here, invoked only on the running event loop at
-    the first body execution, and reused by every body (see
-    :mod:`taskq.workflows.api._deps_factory` for the supported shapes and
-    the single-owner teardown precedence). The two arms are mutually
-    exclusive — a door binds ONE deps instance.
+    ``WorkflowApp(deps_factory=...)`` is the same door's lazy arm: the factory
+    is declared here, invoked only on the running event loop at the first body
+    execution, and reused by every body (see
+    :mod:`taskq.workflows.api._deps_factory` for the supported shapes and the
+    single-owner teardown precedence). The two arms are mutually exclusive: a
+    door binds one deps instance.
 
-    ``WorkflowApp(deps_factory=…, deps_generation=…)`` makes that instance
-    ROTATABLE: the generation source is read when a reload asks, and an
+    ``WorkflowApp(deps_factory=..., deps_generation=...)`` makes that instance
+    rotatable: the generation source is read when a reload asks, and an
     advanced value replaces the instance (the superseded one released once its
-    in-flight bodies finish) so subsequent bodies receive the new
-    generation's instance."""
+    in-flight bodies finish) so subsequent bodies receive the new generation's
+    instance.
+
+    Declaration-site refusals raise ``ValueError`` for ``deps=`` combined with
+    ``deps_factory=``, for ``deps_teardown=`` or ``deps_generation=`` without a
+    ``deps_factory=``, and for an async context-manager or async-generator
+    factory paired with ``deps_teardown=``. A non-callable factory, teardown,
+    or generation argument raises ``TypeError`` at the same boundary. A plain
+    factory that produces an async context manager while ``deps_teardown=`` is
+    also given is refused at resolve time. At rotation, a generation source
+    answering any other type produces a ``TypeError`` through the rotation's
+    error channel, and the current instance keeps serving.
+
+    Each resolved instance has exactly one teardown owner and at most one
+    teardown attempt: an async context-manager or async-generator factory owns
+    it through its exit or finalisation; a plain factory with
+    ``deps_teardown=`` uses the callback, even when the product also has
+    ``aclose()``; a plain factory with no callback uses the product's
+    ``aclose()`` when present, otherwise no teardown. The factory is invoked
+    lazily on the running loop at the first body execution that declares the
+    deps parameter, serialized by an ``asyncio.Lock`` so concurrent first
+    claims run it once. A failing factory caches nothing: the exception
+    propagates to that body and the next claim retries.
+
+    On a worker the factory resolves once per declared binding, worker
+    identity, and event loop, and every workflow of the app on that worker
+    shares the instance; workgroup children and co-resident workers resolve
+    their own, and one worker's teardown never reaches another's. The direct
+    path is per runner, so each drive-created child runner owns its own. On a
+    graceful shutdown or crash unwind, the TaskGroup drains, then every
+    resolved factory-created deps instance is released once with a bounded
+    attempt, then the Postgres role pools close. A hard-killed worker runs no
+    teardown. Every reload (SIGHUP, ``request_reload()``, or scheduled) runs
+    the deps hand-off before any pool swap: the generation is re-read,
+    in-flight bodies drain with a bound, the superseded instance releases
+    once, and cached runners are evicted when the generation advanced.
+    Protection ends at the drain bound: a superseded instance is released
+    anyway, old-pool closure proceeds after its own bounded claim drain, and
+    a body or finalize still running after that point can fail and follows
+    ordinary durable job-failure recovery. Its later unwind runs no second
+    teardown, and the worker emits ``workflow-deps-drain-timeout``."""
 
     def __init__(
         self,
@@ -513,16 +560,56 @@ class WorkflowApp:
         capacity_owner: CapacityOwner = CAPACITY_OWNER_OPERATOR,
         start_to_close: timedelta | None = None,
     ) -> WorkflowActor | Callable[[Callable[..., Awaitable[object]]], WorkflowActor]:
-        """``@app.actor`` — the workflow step decorator: registers the
+        """``@app.actor`` is the workflow step decorator: it registers the
         body into the workflow definition registry and projects the
         actor-config carrier.
-        ``priority=`` is the actor's declared enqueue DEFAULT for its
-        nodes' rows (the vanilla ``@actor(priority=)`` face; the step's
-        own ``priority=`` overrides, the run's per-call overrides both).
-        ``start_to_close=`` is the actor's declared DEADLINE DEFAULT for
-        its nodes' rows (the vanilla ``@actor(start_to_close=)`` face —
-        a timedelta, the positive-domain law shared; the step's own
-        ``start_to_close=`` overrides)."""
+        ``priority=`` is the actor's declared enqueue default for its nodes'
+        rows (the vanilla ``@actor(priority=)`` face; the step's own
+        ``priority=`` overrides, and the run's per-call override overrides
+        both).
+        ``start_to_close=`` is the actor's declared deadline default for its
+        nodes' rows (the vanilla ``@actor(start_to_close=)`` face, a timedelta
+        sharing the positive-domain rule; the step's own ``start_to_close=``
+        overrides).
+
+        ``@app.actor`` is a different decorator from ``taskq.actor``, but it
+        projects into the same registry and config-sync surface. The
+        config-drift checks, the deregistration guards, the admin actors page,
+        and ``TASKQ_QUEUES_STRICT``'s fail-fast all see workflow actors, so
+        there is no second, invisible actor population.
+
+        The capture policy and the redaction hook are workflow-level
+        declarations (``@app.workflow(capture=..., redact=...)``), never per
+        actor: a step's capture rows and error text belong to the run that
+        failed, so the policy is declared once for the workflow rather than
+        per actor handle.
+
+        ``max_concurrent`` is the per-round damper; ``reservations`` declares
+        the strict slots through ``ConcurrencyReservation`` and
+        ``KeyedReservationRef`` entries, whose concrete buckets resolve from
+        the row's payload; ``result_ttl`` is the cohort's in-database
+        result expiry; ``priority`` is the actor's declared claim-order
+        default, overridden by the step and then by the per-call override.
+        ``capacity_owner="operator"``, the default, seeds the stored row once
+        and leaves it operator-owned, so a later literal change logs a
+        mismatch instead of writing. ``"code"`` hands ``result_ttl`` and an
+        explicitly declared ``max_concurrent`` to the declaration, so the boot
+        sync rewrites them from the literal on every boot; a cohort that
+        declares no ``max_concurrent`` projects it as omitted and keeps the
+        stored value. On this handle, ``None`` remains the omitted default,
+        while a chain policy's explicit ``CLEAR_POLICY`` projects a clear to
+        SQL ``NULL``.
+
+        The queue stays operator-owned under both owners. Because
+        ``max_pending`` is not on the workflow surface, workflow cohorts
+        project it as omitted so any stored ``max_pending`` is preserved
+        untouched; on vanilla ``@actor``, explicit ``max_pending=N`` or
+        ``None`` converges under ``capacity_owner="code"``, while an omitted
+        ``max_pending`` preserves stored state. The reason ``max_pending`` is
+        absent here is that the engine's inserts bypass enqueue admission and
+        a claim-side gate would wedge the backlog. The declaration seeds the
+        cohort's ``actor_config`` row, and the one-capacity-per-actor rule
+        refuses two different declarations for one actor name."""
 
         def decorate(body: Callable[..., Awaitable[object]]) -> WorkflowActor:
             from taskq.workflows.api._graph import reservation_names
@@ -660,92 +747,143 @@ class WorkflowApp:
         unique_states: tuple[JobStatus, ...] = DEFAULT_UNIQUE_STATES,
         on_terminal: TerminalEffect | None = None,
     ) -> Callable[[], Promise[R]] | Callable[[Callable[[], Promise[R]]], Callable[[], Promise[R]]]:
-        """``@app.workflow(name, actor=…, queue=…, capture=…, redact=…,
-        max_in_flight=…)`` — the per-workflow declaration (the
-        policies).
+        """``@app.workflow(name, actor=..., queue=..., capture=..., redact=...,
+        max_in_flight=...)`` is the per-workflow declaration (the policies).
 
-        FIVE authoring forms, ONE declaration: the bare ``@app.workflow``
-        (the name defaults to the builder's ``__name__``), ``@app.workflow()``,
-        the legacy ``@app.workflow("name")``, ``@app.workflow(name="name")``
-        and the keyword-only options (``@app.workflow(max_active_runs=5)``).
-        Every form returns the ORIGINAL builder: same function object, same
-        ``__name__``/``__doc__``, so Go-to-Definition and a direct call still
-        reach the author's code, stamped with its registered name
-        (``__wf_name__``) and owning app (``__wf_app__``). Those stamps are
-        what :meth:`get` / :meth:`has` and the symbol-accepting run doors
-        (``run``, ``FlowRunner``, ``ctx.spawn_flow``) resolve, by identity:
-        the symbol is the registered workflow, never a same-named function
-        from another app.
+        There are five authoring forms and one declaration: the bare
+        ``@app.workflow`` (the name defaults to the builder's ``__name__``),
+        ``@app.workflow()``, the legacy ``@app.workflow("name")``,
+        ``@app.workflow(name="name")``, and the keyword-only options
+        (``@app.workflow(max_active_runs=5)``). Every form returns the
+        original builder: same function object, same ``__name__`` and
+        ``__doc__``, so Go-to-Definition and a direct call still reach the
+        author's code, stamped with its registered name (``__wf_name__``) and
+        owning app (``__wf_app__``). Those stamps are what :meth:`get`,
+        :meth:`has`, and the symbol-accepting run doors (``run``,
+        ``FlowRunner``, ``ctx.spawn_flow``) resolve by identity: the symbol is
+        the registered workflow, never a same-named function from another app.
+        ``run`` and ``FlowRunner`` accept a symbol or a ``CompiledWorkflow``
+        (the product of ``app.get(...)``), never a bare string; string names
+        keep working at ``app.get``, ``app.has``, and ``ctx.spawn_flow``.
 
-        The declaration is what the capture writer and every
-        export surface consume; ``redact=fn`` is a PER-VALUE hook, one
-        string in and one string out, that POST-COMPOSES on the default
-        chain's output. It never receives the raw text the chain masked;
-        its own return value persists, so it must preserve those masks and
-        must not introduce sensitive text from elsewhere. The hold's
-        read-side document hook is a different shape and lives on
-        ``HitlClient(redact=...)``, which receives the whole decoded
-        payload document.
+        The declaration is what the capture writer and every export surface
+        consume. ``redact=fn`` is a per-value hook, one string in and one
+        string out, that post-composes on the default chain's output. It never
+        receives the raw text the chain masked; its own return value persists,
+        so it must preserve those masks and must not introduce sensitive text
+        from elsewhere. The hold's read-side document hook is a different shape
+        and lives on ``HitlClient(redact=...)``, which receives the whole
+        decoded payload document.
 
-        ``actor=``/``queue=`` declare the WORKFLOWDEF's own (actor,
-        queue) pair — the address of the rows addressed by the
-        DEFINITION rather than by a node decl: the loop's ESCALATION
-        consumer rows (``escalation_bindings`` reads the definition)
-        and the LOOP NODE's fallback placement (the loop's own rows fall
-        back to the workflow's declared cohort instead of the hardcoded
-        ``("wf", "default")``). The values ride the same one-queue law
-        the node cohorts keep (the projection's conflict refusal — one
-        actor name, one queue; the split placement is expressed with
-        DISTINCT actor names). Unset = the CURRENT values
-        ("workflow"/"default") — no behavior change for non-adopters.
+        The redaction hook signature is ``Callable[[str], str]``. It runs
+        over the run's persisted failure text as well as its hold context: a
+        failed node's ``error_message``, whether on the job row, the ledger
+        terminal, the absorbed fan-in envelope, or the terminal-effect record,
+        passes the chain and then the hook once, with the persisted message
+        and traceback bounds applied after redaction.
+        ``capture_policy="none"`` suppresses the capture row only, never that
+        redaction. If the hook raises while a failure is persisted, the write
+        fails closed: it stores ``[redacted: redaction hook failed]`` and
+        emits the ``workflow-redact-hook-failed`` warning carrying only the
+        hook exception's class, never its message. Finalizers requested as
+        succeeded or cancelled do not invoke the hook and write no capture.
+        The read-side hook, ``HitlClient(pool, schema, redact=...)``, receives
+        the whole decoded hold payload document,
+        ``Callable[[dict[str, Any]], dict[str, Any]]``, after the built-in
+        chain has masked it, and returns the document to render. The same rule
+        applies: the document hook must preserve the built-in masks and must
+        not introduce sensitive text from elsewhere.
 
-        the SIGNATURE TELLS the TRUTH (the type-mechanism round, then the
-        TYPED-DOOR round): the build function is SYNC and PURE
-        (``get``'s docstring — the recorder's verbs never await), and its
-        return IS the terminal promise — so the decorator takes
+        ``actor=`` and ``queue=`` declare the workflow definition's own
+        (actor, queue) pair, the address of the rows addressed by the
+        definition rather than by a node declaration: the loop's escalation
+        consumer rows (``escalation_bindings`` reads the definition) and the
+        loop node's fallback placement (the loop's own rows fall back to the
+        workflow's declared cohort instead of the hardcoded ``("wf",
+        "default")``). The values follow the same one-queue rule the node
+        cohorts keep: the projection refuses a conflict of one actor name with
+        one queue, and split placement is expressed with distinct actor names.
+        Unset keeps the current values ("workflow"/"default"), so non-adopters
+        see no behavior change.
+
+        The signature tells the truth: the build function is sync and pure
+        (see ``get``'s docstring; the recorder's verbs never await), and its
+        return is the terminal promise, so the decorator takes
         ``Callable[[], Promise[R]]``, not ``Callable[[], object]``.
-        :class:`Promise` is COVARIANT, so every ``Promise[X]`` is a
-        ``Promise[object]`` — the whole fleet's builders satisfy the door,
-        R carried intact through the generic (the registry's root keeps
-        the terminal's own type). And the OLD declaration face — a build
-        function annotated ``-> object`` (or left unannotated, or
-        ``async``) — is a STATIC ERROR at the decoration site: the
-        decorator's parameter refuses it (the probe corpus's
-        ``wf_workflow_decl_negative_types.py`` pins the refusal on both
-        checkers). The type story no longer dies at the first line the
-        user writes: the builder's own signature is the typed door.
+        :class:`Promise` is covariant, so every ``Promise[X]`` is a
+        ``Promise[object]``: the whole fleet's builders satisfy the door, with
+        R carried intact through the generic (the registry's root keeps the
+        terminal's own type). A build function annotated ``-> object``, left
+        unannotated, or declared ``async`` is a static error at the decoration
+        site because the decorator's parameter refuses it on type checkers.
 
-        The RUN's admission control
-        — how many non-terminal rows the run may materialize. The emit
-        admits its WHOLE page under the bound; a page that does not fit
-        raises :class:`~taskq.workflows.EmitBackpressure` immediately
-        (no wait, no poll), and the runner PARKS the source — the claim
-        released, the ledger resting at nonterminal ``awaited`` (never a
-        ladder failure) — until a durable promotion intent wakes it when
-        capacity frees. The default is the shipped fence-ON
-        (``EMIT_MAX_IN_FLIGHT_DEFAULT``); ``None`` is the EXPLICIT
-        unbounded (the author takes the dragon).
+        The run's admission control, ``max_in_flight=``, bounds how many
+        non-terminal rows the run may materialize. The emit admits its whole
+        page under the bound; a page that does not fit raises
+        :class:`~taskq.workflows.EmitBackpressure` immediately (no wait, no
+        poll), and the runner parks the source (the claim released and the
+        ledger resting at nonterminal ``awaited``, never a ladder failure)
+        until a durable promotion intent wakes it when capacity frees. The
+        default is the bounded fence (``EMIT_MAX_IN_FLIGHT_DEFAULT``);
+        ``None`` is explicitly unbounded.
 
-        ``run_reservations=`` declares the run's OWN strict-reservation buckets —
-        exclusion scoped to the whole run instead of to one claimed node. A
-        bucket name, a ``ConcurrencyReservation``, a ``KeyedReservationRef``
-        (resolved from the run's input) or a ``FiniteReservationCohort``. The
-        run holds each resolved bucket for as long as it lives, so validation
-        refuses any declaration whose bucket overlaps one the graph's own nodes,
-        route arms, chain steps or terminal effects acquire — that run would
-        wait on a bucket it holds itself. A workflow declaring them requires
-        worker execution schema 3, so a pre-upgrade worker cannot silently
-        ignore the run's exclusion during a rolling deploy.
+        ``run_reservations=`` declares the run's own strict-reservation buckets,
+        with exclusion scoped to the whole run instead of to one claimed node.
+        A bucket can be a name, a ``ConcurrencyReservation``, a
+        ``KeyedReservationRef`` (resolved from the run's input), or a
+        ``FiniteReservationCohort``. The run holds each resolved bucket for as
+        long as it lives, so validation refuses any declaration whose bucket
+        overlaps one the graph's own nodes, route arms, chain steps, or
+        terminal effects acquire, because that run would wait on a bucket it
+        holds itself. A workflow declaring them requires worker execution
+        schema 3, so an older worker cannot silently ignore the run's exclusion
+        during a rolling deploy.
 
-        ``max_active_runs=`` bounds how many NON-TERMINAL runs of this
-        workflow may exist at once (``pending``, ``scheduled`` and
-        ``running`` — a HITL-held or backpressure-parked run still holds its
-        slot). ``None`` is the unbounded default; ``0`` refuses every fresh
-        run. A run whose ``run_key``/child-spawn key already exists is
+        ``create_flow`` resolves the run's reservations once from its input,
+        stamps the sorted concrete names on the root at
+        ``metadata.run_reservations`` (which ``root_metadata_extra`` may not
+        write), and stamps a schema-3 minimum on ``required_worker_schema``.
+        Another guarded declaration, such as ``on_terminal``, raises that floor
+        when it requires a newer worker. The root also
+        carries the engine-owned ``metadata.wf_run_reservation_lineage``,
+        which marks the run as part of a reservation lineage so a spawned
+        descendant inherits the schema-3 minimum even after retention archives
+        the run that declared the reservation.
+
+        A seat is a ``reservation_slots`` row keyed by the run's root id, with
+        no worker lease and no expiry. It is held from the run's first admitted
+        node to its root's terminal, across worker crashes, drains, retry
+        backoff, human holds, and timers. The root-terminalizing paths release
+        it, or the node whose terminal leaves no live work releases it eagerly.
+        The next acquisition steals it when its run is dead, and the maintenance
+        leader's ``wf_run_reservation_reclaim`` sweeps it. Every release honors
+        the cooperative-cancel barrier: the root must be terminal and no
+        reservation-scoped node may still be running under a live lease.
+
+        A run-level bucket that overlaps one the graph's own nodes, route
+        branches, chain steps, or terminal effects acquire is refused at
+        compile with ``E23-run-reservation-overlap``. A child spawned under a
+        live ancestor holding one of its buckets is refused at
+        ``ctx.spawn_flow`` with ``RunReservationAncestorConflictError``. A
+        guarded run is fleet-only: ``FlowRunner.drive(execute=True)`` refuses
+        it with ``WorkflowWorkerCapabilityError``, and a denied waiter parks as
+        a capacity denial on the capped jittered ladder (``1s`` to ``30s``,
+        plus or minus 20 percent) keyed on its row's
+        ``rate_limit_blocked_count``.
+
+        ``max_active_runs=`` bounds how many non-terminal runs of this
+        workflow may exist at once (``pending``, ``scheduled``, and
+        ``running``; a HITL-held or backpressure-parked run still holds its
+        slot). ``None`` is the unbounded default, and ``0`` refuses every fresh
+        run. A run whose ``run_key`` or child-spawn key already exists is
         adopted without consuming capacity. A fresh over-cap create raises
         :class:`~taskq.exceptions.MaxActiveRunsExceededError` (a
-        ``BackpressureError``), which a parent step can turn into
-        ``Snooze`` instead of spending retry budget.
+        ``BackpressureError``), which a parent step can turn into ``Snooze``
+        instead of spending retry budget.
+
+        ``capture_policy=`` and ``capture=`` are two spellings of one policy,
+        defaulting to ``"errors-only"``; declaring both with different values
+        raises ``ValueError``.
 
         ``unique_for=`` declares this workflow's dedupe window: a create
         carrying an ``identity_key`` returns the existing run of the same
@@ -753,27 +891,59 @@ class WorkflowApp:
         creating a burst of duplicates. ``None`` is the undeclared default.
         ``unique_states=`` is the set of run states the window matches
         (default ``DEFAULT_UNIQUE_STATES``: ``pending``, ``scheduled``,
-        ``running`` and ``succeeded``, with ``pending`` always skipped for
-        workflow roots — a completed run keeps its identity for the rest of
-        the window). A committed ``pending`` workflow root is
-        never matched, whatever ``unique_states`` contains: a pending root is
-        the interrupted-create signature (its node pass never committed), so
-        the window skips it and the create proceeds. A window without an
+        ``running``, and ``succeeded``, with ``pending`` always skipped for
+        workflow roots, so a completed run keeps its identity for the rest of
+        the window). A committed ``pending`` workflow root is never matched,
+        whatever ``unique_states`` contains: a pending root is the
+        interrupted-create signature (its node pass never committed), so the
+        window skips it and the create proceeds. A window without an
         ``identity_key`` is a documented no-op that warns once per runner,
-        exactly as in the vanilla enqueue. A positive ``timedelta`` is required, and
-        ``unique_states`` must be a non-empty tuple of known job statuses.
+        exactly as in the vanilla enqueue. A positive ``timedelta`` is
+        required, and ``unique_states`` must be a non-empty tuple of known job
+        statuses. The three producer access paths are among the 01.00.46
+        pre-migration indexes; creates answer correctly without them and scan
+        more.
 
         ``on_terminal=`` declares the run-level terminal hook: an ordinary
         bounded job (a :class:`~taskq.workflows.TerminalEffect`) that receives a
         frozen :class:`~taskq.workflows.RunTerminalEvent` once the run reaches a
         quiescent ``succeeded`` / ``failed`` / ``cancelled`` state. Exactly one
-        intent and one consumer row exist per ``(run, run_epoch)`` — a run
-        reopened by a manual retry is a new incarnation and earns its own
+        intent and one consumer row exist per ``(run, run_epoch)``, because a
+        run reopened by a manual retry is a new incarnation and earns its own
         delivery; the body itself is at-least-once. The hook's own placement
         (actor, queue, rate limits, reservations, retry) must resolve from the
         declaration alone: a payload-keyed rate limit or reservation is refused
         because a run-level hook has no payload to key a bucket from. A
         workflow declaring one requires worker execution schema 4.
+
+        ``create_flow`` stamps the declaration's resolved placement and policy
+        on the run root at ``metadata.wf_on_terminal`` together with a
+        settlement marker, ``metadata.wf_on_terminal_pending``, so a leader can
+        settle a run whose workflow it never compiled. A run settles when its
+        root is terminal and nothing ordinary can still work; post-terminal
+        effect leaves and loop escalation rows are excluded by construction
+        because they run after the run. Settlement writes exactly one intent
+        per ``(flow_id, run_epoch)`` and strips the marker in one statement,
+        and the intent is then drained into the ordinary job.
+
+        Because the hook is per incarnation, a run reopened by
+        ``retry_workflow_node`` settles the epoch it is about to leave before
+        advancing ``run_epoch``, then re-arms the marker on the reopened root,
+        so epoch 1 and epoch 2 each deliver their own event. A reopen that
+        cannot settle the prior epoch, because a peer is still working, is
+        refused rather than abandoning it. An effect-only retry never reopens
+        the run.
+
+        The body, any external I/O, and provider effects are at-least-once. The
+        hook is scoped to its own run, and a run reclaimed or abandoned by the
+        engine still reports the verdict the derivation gave it. Direct in-process
+        execution
+        (``drive(execute=True)`` or ``run(execute=True)``) refuses the guarded
+        run; use capable fleet workers. Retention holds a terminal root whose
+        marker is still set, preserving the root's identity and binding
+        template until the durable intent exists. Node rows are not held, so
+        if retention archives them first the event's node-key fields can be
+        ``None``.
         """
         # The positional slot is the builder (the bare form) or the legacy
         # name; ``name=`` is the keyword spelling of the same declaration. Both
@@ -930,10 +1100,10 @@ class WorkflowApp:
 
     @property
     def deps(self) -> object | None:
-        """The app's STATIC deps instance (``None`` when none is bound —
-        either no binding at all, where a body declaring the deps shape is
-        E12's refusal, or a ``deps_factory=`` binding whose instance exists
-        only on the running loop). The instance: every body invocation
+        """The app's static deps instance (``None`` when none is bound,
+        either because there is no binding at all, where a body declaring the
+        deps shape is E12's refusal, or because a ``deps_factory=`` binding
+        creates its instance only on the running loop). Every body invocation
         receives this object, never a copy."""
         return self._deps
 
@@ -949,20 +1119,19 @@ class WorkflowApp:
 
     def workflow_names(self) -> list[str]:
         """The app's declared workflow names (the boot projection's
-        enumeration face — the projection compiles every declared
-        workflow to populate the registry and the cohort set)."""
+        enumeration face: the projection compiles every declared workflow to
+        populate the registry and the cohort set)."""
         return list(self._workflows)
 
     def get(self, name: str | WorkflowSymbol[Any]) -> CompiledWorkflow:
-        """Compile the NAMED workflow (or the DECORATED SYMBOL) and put it
-        through the REGISTRATION DOOR: compile, validate, register.
+        """Compile the named workflow (or the decorated symbol) and put it
+        through the registration door: compile, validate, register.
 
-        The build function is SYNC and PURE — the wiring is compile-time
-        dataflow spelling (the recorder's verbs); nothing async happens
-        at compile. Its RETURN is the terminal promise (or an explicit
-        ``build(...)`` result). This is the surface a fleet passes
-        through: an invalid graph raises here (the door), never at
-        first claim.
+        The build function is sync and pure: the wiring is compile-time
+        dataflow spelling (the recorder's verbs), and nothing async happens at
+        compile. Its return is the terminal promise (or an explicit
+        ``build(...)`` result). This is the surface a fleet passes through, so
+        an invalid graph raises here at the door, never at first claim.
 
         A symbol resolves on the app whose ``@app.workflow`` declared it, by
         identity: the foreign app's same-named function is the loud ``KeyError``

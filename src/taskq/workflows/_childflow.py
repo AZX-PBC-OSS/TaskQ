@@ -147,36 +147,35 @@ _BARE_DECIMAL_KEY_RE: Final = re.compile(r"[0-9]+")
 
 
 class ChildWorkflowUnknownError(RuntimeError):
-    """``ctx.spawn_flow`` named a workflow the registry does not carry —
-    the typed refusal (the registration door — ``app.get(name)`` — is
-    the only body source).
+    """``ctx.spawn_flow`` named a workflow the registry does not carry. This
+    is the typed refusal (the registration door, ``app.get(name)``, is the only
+    body source).
 
-    Raised directly for an unregistered NAME, and the base of the more
-    specific target refusals, so ``except ChildWorkflowUnknownError:``
-    keeps matching every spawn target refusal."""
+    Raised directly for an unregistered name, and the base of the more
+    specific target refusals, so ``except ChildWorkflowUnknownError:`` keeps
+    matching every spawn target refusal."""
 
 
 class ChildWorkflowNoTerminalError(ChildWorkflowUnknownError):
-    """``ctx.spawn_flow`` named a child workflow that is REGISTERED and
-    compiled in this process but declares no terminal node — the join
-    could never read a result, so the spawn refuses before any child row
-    or spawn cursor is written.
+    """``ctx.spawn_flow`` named a child workflow that is registered and
+    compiled in this process but declares no terminal node. The join could
+    never read a result, so the spawn refuses before any child row or spawn
+    cursor is written.
 
-    A DETERMINISTIC authoring failure (the ladder's own routing): within
-    a process, re-running cannot give the compiled graph a terminal, so
-    the refusal spends no retry budget and writes one failed ledger row
-    (``jobs.attempt`` reads the claim ordinal, which a prior hold's resume
-    increments, so it is not always 1), with this class on the record and
-    no ``on_exhaustion`` effect. During a mixed-version rolling deploy that
-    adds a terminal to a previously terminal-less child, an in-flight
-    parent landing on an older worker fails deterministically without
-    retrying onto a newer worker.
+    This is a deterministic authoring failure: within a process, re-running
+    cannot give the compiled graph a terminal, so the refusal spends no retry
+    budget and writes one failed ledger row (``jobs.attempt`` reads the claim
+    ordinal, which a prior hold's resume increments, so it is not always 1),
+    with this class on the record and no ``on_exhaustion`` effect. During a
+    mixed-version rolling deploy that adds a terminal to a previously
+    terminal-less child, an in-flight parent landing on an older worker fails
+    deterministically without retrying onto a newer worker.
 
-    Distinct from its base :class:`ChildWorkflowUnknownError` because the
-    workflow is neither unknown nor missing — reusing that class would
-    record a registered workflow as unregistered. The remedy: give the
-    child workflow a terminal (return its step promise, or ``build(...)``
-    it) rather than sinking it."""
+    It is distinct from its base :class:`ChildWorkflowUnknownError` because the
+    workflow is neither unknown nor missing, and reusing that class would
+    record a registered workflow as unregistered. The remedy is to give the
+    child workflow a terminal (return its step promise, or ``build(...)`` it)
+    rather than sinking it."""
 
 
 class SpawnTargetNotAWorkflowError(ChildWorkflowUnknownError):
@@ -195,35 +194,32 @@ class SpawnTargetNotAWorkflowError(ChildWorkflowUnknownError):
 
 
 class ChildFlowLostError(RuntimeError):
-    """The retention-respawn fail-close: the
-    parent's resume found a DANGLING child pointer — the parent's row
-    still names a child flow whose rows are GONE (the retention purge's
-    own rule: the purge must walk the parent links first).
+    """The retention-respawn fail-close: the parent's resume found a
+    dangling child pointer, where the parent's row still names a child flow
+    whose rows are gone (the retention purge must walk the parent links
+    first).
 
-    A dangling pointer must fail the run, never respawn: re-minting a
-    fresh child would run the child's side effects (emails, payments)
-    twice while the parent run reads SUCCEEDED — the fabricated-health
-    face. The spawn REFUSES: the dangling pointer is the failure, the run
-    terminal-fails with this class on the record — never a silent
-    respawn. A DETERMINISTIC death (re-running cannot restore the
-    purged rows — the deterministic-authoring-failure ladder's own
-    routing)."""
+    A dangling pointer must fail the run, never respawn: re-minting a fresh
+    child would run the child's side effects (emails, payments) twice while
+    the parent run reads succeeded, which is fabricated health. The spawn
+    refuses: the dangling pointer is the failure, and the run terminal-fails
+    with this class on the record, never a silent respawn. This is a
+    deterministic failure, because re-running cannot restore the purged
+    rows."""
 
 
 class SpawnDepthExceededError(ValueError):
-    """The depth bound (``FanInBoundExceededError``'s
-    sibling): the spawn's ancestor walk (the rows' ``parent_flow_id``
-    links, the cycle detection folded into the same walk) reached the
-    declared max depth — a self-spawning flow cannot mint a
-    generation per sweep tick forever, and a corrupted (cyclic) parent
-    link cannot run the walk forever either.
+    """The depth bound on spawns. The spawn's ancestor walk (the rows'
+    ``parent_flow_id`` links, with cycle detection folded into the same walk)
+    reached the declared max depth, so a self-spawning flow cannot mint a
+    generation per sweep tick forever and a corrupted cyclic parent link
+    cannot run the walk forever either.
 
-    A DETERMINISTIC authoring failure (the ladder's own
-    deterministic-authoring-failure law): re-running cannot shrink the
-    ancestor chain — the retry ladder never burns; the node terminal-fails
-    with this class on the record. The remedy: bound the fan-out (raise
-    ``max_depth=`` at the spawn site, or flatten the recursion into a loop
-    over a ledgered step)."""
+    This is a deterministic authoring failure: re-running cannot shrink the
+    ancestor chain, so the retry ladder never burns and the node terminal-fails
+    with this class on the record. The remedy is to bound the fan-out (raise
+    ``max_depth=`` at the spawn site, or flatten the recursion into a loop over
+    a ledgered step)."""
 
 
 class SpawnResultModelError(TypeError):
@@ -236,29 +232,27 @@ class SpawnResultModelError(TypeError):
 
 
 class ChildResultContractError(ValueError):
-    """The child terminal-SUCCEEDED but its result does not satisfy the
-    parent's declared ``result=`` model — the decode door
-    (``ChildHandle._ok_result``) re-raised pydantic's ``ValidationError``
-    as this class. A DETERMINISTIC authoring failure: the child's terminal
-    row is the truth, so every attempt re-reads the same undecodable
-    result; the retry ladder never burns. The remedy: pass the child's own
-    result model at the spawn site."""
+    """The child terminal-succeeded but its result does not satisfy the
+    parent's declared ``result=`` model. The decode door re-raised pydantic's
+    ``ValidationError`` as this class. This is a deterministic authoring
+    failure: the child's terminal row is the truth, so every attempt re-reads
+    the same undecodable result and the retry ladder never burns. The remedy
+    is to pass the child's own result model at the spawn site."""
 
 
 class SpawnKeyReservedError(ValueError):
-    """``ctx.spawn_flow(key=...)`` named a BARE DECIMAL string (``"0"``,
-    ``"12"``) — a spelling the unkeyed derivation owns as its slot segment.
+    """``ctx.spawn_flow(key=...)`` named a bare decimal string (``"0"``,
+    ``"12"``), a spelling the unkeyed derivation owns as its slot segment.
 
     The keyed run key ``childflow:{flow}:{node}:{key}`` and the unkeyed
     ``childflow:{flow}:{node}:{int(slot)}`` are one string for such a key,
     so it would alias the node's first unkeyed spawn (or a numeric keyed
-    site's) and hand a caller another site's child. A DETERMINISTIC
-    authoring failure (the ladder's routing never burns a retry):
-    re-executing cannot change the key, so the node terminal-fails with
-    this class on the record. ``ValueError``'s subclass, so a caller that
-    only guarded the older refusal shape keeps working. The remedy: give
-    the key an unmistakable shape (``f"item-{i}"``) or drop ``key=`` to use
-    the slot."""
+    site's) and hand a caller another site's child. This is a deterministic
+    authoring failure: re-executing cannot change the key, so the node
+    terminal-fails with this class on the record. It subclasses
+    ``ValueError`` so callers that guarded the earlier refusal shape keep
+    working. The remedy is to give the key an unmistakable shape
+    (``f"item-{i}"``) or drop ``key=`` to use the slot."""
 
 
 #: the ancestor chain the spawn walks is bounded here; a deeper fan-out is the
@@ -266,6 +260,7 @@ class SpawnKeyReservedError(ValueError):
 #: genuinely needs more depth declares ``max_depth=`` — the author's identity,
 #: recorded on the spawn.
 DEFAULT_SPAWN_MAX_DEPTH: Final[int] = 32
+"""Default maximum ancestor-chain depth for ``ctx.spawn_flow`` (32 levels)."""
 
 
 # ── the typed outcome (the closed union's members) ──────────────────────
@@ -273,10 +268,10 @@ DEFAULT_SPAWN_MAX_DEPTH: Final[int] = 32
 
 @dataclass(frozen=True, slots=True)
 class ChildOk[G: BaseModel]:
-    """The child terminal-SUCCEEDED: ``result`` is the child's typed
-    result — decoded from the child's terminal node row (the typed
-    result face at the flow boundary). The members are IN-MEMORY verdicts (never rows —
-    dataclasses, not pydantic: nothing here round-trips the wire)."""
+    """The child terminal-succeeded: ``result`` is the child's typed result,
+    decoded from the child's terminal node row (the typed result face at the
+    flow boundary). The members are in-memory verdicts, never rows: these are
+    dataclasses, not pydantic models, and nothing here round-trips the wire."""
 
     flow_id: str
     result: G
@@ -284,9 +279,10 @@ class ChildOk[G: BaseModel]:
 
 @dataclass(frozen=True, slots=True)
 class ChildFailed:
-    """The child terminal-FAILED (or its rows are gone — the fail-close
-    face). The verdict is a MEMBER, never a raised error: the body's own
-    arm decides (fail the step, substitute, finish with what it has)."""
+    """The child terminal-failed (or its rows are gone, the fail-close face).
+    The verdict is a member, never a raised error: the body's own arm decides
+    whether to fail the step, substitute a value, or finish with what it
+    has."""
 
     flow_id: str
     error_class: str
@@ -304,6 +300,11 @@ class ChildCancelled:
 #: The closed union the checker forces (the ``Decision | Expired``
 #: pattern's sibling).
 type ChildOutcome[G: BaseModel] = ChildOk[G] | ChildFailed | ChildCancelled
+"""The closed child-terminal union in ``ChildHandle.wait()``'s result.
+
+A wait that expires returns :class:`Expired` beside this union, not a fourth
+child-terminal member.
+"""
 
 
 # ── the spawn site's typed host (the same seam _ctx_wait spells) ────────
@@ -345,8 +346,8 @@ class JoinSite:
 
 
 class ChildHandle[G: BaseModel]:
-    """The spawn's receipt: the child flow's id + the JOIN face. The
-    handle is inert data + one method — every fact is a ROW."""
+    """The spawn's receipt: the child flow's id and the join face. The handle
+    is inert data plus one method; every fact is a row."""
 
     __slots__ = ("_result_model", "_site", "_terminal_key", "flow_id")
 
@@ -364,34 +365,31 @@ class ChildHandle[G: BaseModel]:
         self._terminal_key = terminal_key
 
     async def wait(self, *, timeout_s: float | None = None) -> ChildOutcome[G] | Expired:
-        """A terminal child returns the
-        typed member immediately (the row is the truth — the resume's
-        pure row-replay face); a live child registers the join hold and
-        raises :class:`NodeHeldError` (the held representation — the
-        slot released, the ledger 'awaited', never a failed attempt).
+        """A terminal child returns the typed member immediately (the row is
+        the truth and this is the resume's pure row-replay face). A live child
+        registers the join hold and raises :class:`NodeHeldError`, the held
+        representation where the slot is released and the ledger is 'awaited',
+        never a failed attempt.
 
-        ``timeout_s=`` arms the hold's deadline (the DB clock): the
-        expiry sweep abandons the hold, the body resumes, and THIS site
-        returns the :class:`Expired` member once per abandoned row per
-        EXECUTION (the face-marker pattern: the marker is scoped to the
-        executing claim, so a re-claim at a refunded attempt ordinal
-        replays the member instead of minting a second join hold). The
-        slot is one per node row and attempt, not one per child: two
-        expired children observed in one execution share it, so a
-        deliberate re-wait on the FIRST replays ``Expired`` again rather
-        than minting a new hold.
-        ``None`` waits as long as the
-        child lives — safe by the cascade (a cancelled parent cancels
-        its children, so no join outlives its flow).
+        ``timeout_s=`` arms the hold's deadline on the DB clock. The expiry
+        sweep abandons the hold, the body resumes, and this site returns the
+        :class:`Expired` member once per abandoned row per execution (the
+        marker is scoped to the executing claim, so a re-claim at a refunded
+        attempt ordinal replays the member instead of minting a second join
+        hold). The slot is one per node row and attempt, not one per child:
+        two expired children observed in one execution share it, so a
+        deliberate re-wait on the first replays ``Expired`` again rather than
+        minting a new hold. ``None`` waits as long as the child lives, which
+        is safe by the cascade (a cancelled parent cancels its children, so no
+        join outlives its flow).
 
         A succeeded child whose terminal value cannot be read raises
-        :class:`~taskq.workflows.api._runner_errors.WorkflowResultDetailUnavailableError`
-        — the terminal row is missing, or a truncated join's parent
-        detail rows have aged out or been purged. The raise lands inside
-        the calling node's body (so the failure is recorded against the
-        consumer's row, not the child's) and is deterministic: a retry
-        cannot restore the rows, so the ladder does not spend its budget
-        on it."""
+        :class:`~taskq.workflows.api._runner_errors.WorkflowResultDetailUnavailableError`:
+        the terminal row is missing, or a truncated join's parent detail rows
+        have aged out or been purged. The raise lands inside the calling
+        node's body, so the failure is recorded against the consumer's row and
+        not the child's. It is deterministic: a retry cannot restore the rows,
+        so the ladder does not spend its budget on it."""
         site = self._site
         signal_name = f"{CHILD_JOIN_SIGNAL_PREFIX}{self.flow_id}"
         # The checkout is the acquire alone: this block validates the child's
@@ -770,63 +768,61 @@ class CtxSpawnOps(_SpawnHost):
         max_depth: int | None = None,
     ) -> ChildHandle[G]:
         """``handle = await ctx.spawn_flow("child_name",
-        input=…, result=ChildResult)`` — the child is a REAL flow (its
-        own run rows; the create-seam's one-transaction law) and the
-        spawn's run key is the TWO-CLAIMS LAW at the flow level: the
-        retry ADOPTS the same child, never duplicates.
+        input=..., result=ChildResult)`` starts a real child flow with its own
+        run rows, using the create seam's one-transaction law. The spawn's run
+        key is the two-claims law at the flow level: a retry adopts the same
+        child, never duplicates it.
 
-        *name* is the child's registered workflow name OR the builder
-        ``child_app.workflow`` decorated (the typed spelling: a helper taking
-        a ``WorkflowSymbol`` cannot pass a same-named child by accident). A
-        decorated symbol resolves to the name it registered under; anything
-        else that is not a workflow symbol is refused as
+        *name* is the child's registered workflow name or the builder
+        decorated with ``child_app.workflow`` (the typed spelling, so a helper
+        taking a ``WorkflowSymbol`` cannot pass a same-named child by
+        accident). A decorated symbol resolves to the name it registered under;
+        anything else that is not a workflow symbol is refused as
         ``SpawnTargetNotAWorkflowError`` before any row is read or written.
 
-        ``result=`` is the child's typed result contract (type[BaseModel])
-        — the join's hold schema is rendered from it and ``ChildOk.result``
+        ``result=`` is the child's typed result contract (``type[BaseModel]``).
+        The join's hold schema is rendered from it and ``ChildOk.result``
         re-validates into it. A value that is not a pydantic model subclass
-        (bare ``BaseModel`` included), or a model class pydantic cannot
-        render a JSON schema for, is refused with
-        :class:`SpawnResultModelError` before anything is read or written;
-        a child result the declared model cannot decode raises
-        :class:`ChildResultContractError` at the join (deterministic: the
-        retry ladder never burns).
-        The spawn refuses a terminal-less child (the join could never read a
-        result) with :class:`ChildWorkflowNoTerminalError` — a deterministic
-        authoring failure, so the retry ladder never burns and no
-        ``on_exhaustion`` effect fires.
-        ``key=`` overrides the slot (the author's identity, the
-        same key in every loop iteration unless the author puts the
-        iteration in it); the default slot is the per-claim spawn cursor
-        (every execution restarts at slot 0, so a retry or a deferral's
-        re-run adopts; in a loop body the cursor and the run key are per
-        iteration, so a re-run of iteration k adopts k's own children; a
-        map item's cursor is its own row's, and its run key carries the
-        sibling's index). ``key=`` may not be a bare decimal string
-        (``"0"``, ``"12"``): the slot segment of the default run key is
-        exactly that spelling, so a numeric key would alias the node's
-        first unkeyed spawn and hand a caller another site's child — the
-        spawn refuses it instead of minting the collision.
-        ``max_depth=`` raises the spawn's default depth bound
-        (:data:`DEFAULT_SPAWN_MAX_DEPTH`) for a fan-out that genuinely
-        needs it — the bound's typed arm is
-        :class:`SpawnDepthExceededError`.
+        (bare ``BaseModel`` included), or a model class pydantic cannot render
+        a JSON schema for, is refused with :class:`SpawnResultModelError`
+        before anything is read or written. A child result the declared model
+        cannot decode raises :class:`ChildResultContractError` at the join;
+        this is deterministic, so the retry ladder never burns. The spawn
+        refuses a terminal-less child (the join could never read a result)
+        with :class:`ChildWorkflowNoTerminalError`, a deterministic authoring
+        failure, so the retry ladder never burns and no ``on_exhaustion``
+        effect fires.
 
-        The spawn's atomicity face (the gather guard):
-        the default slot's read+write is one atomic claim at the row
-        (an ``UPDATE … RETURNING`` increment), so K CONCURRENT spawns
-        (``asyncio.gather(*[ctx.spawn_flow(...) …])`` — the natural
-        fan-out spelling) take K DISTINCT slots and mint K DISTINCT
-        children — a cursor read/write race would adopt the same slot
-        (run key) for all K spawns, mint one
-        child, and hand every caller tenant-0's verdict wearing K
-        labels (the silent fabricated result). A same-key concurrent
-        spawn ADOPTS the same child (the arbiter's CAS — the run-key
-        claim at the row) and every caller receives THAT child's
-        handle: the shared face, never a fabricated per-caller
-        verdict. A CONCURRENT fan-out that must join STABLY across the
-        resume passes ``key=`` (the slot's allocation order is the
-        scheduler's, the author's identity is the caller's)."""
+        ``key=`` overrides the slot (the author's identity, the same key in
+        every loop iteration unless the author puts the iteration in it). The
+        default slot is the per-claim spawn cursor: every execution restarts
+        at slot 0, so a retry or a deferral's re-run adopts. In a loop body the
+        cursor and the run key are per iteration, so a re-run of iteration k
+        adopts k's own children; a map item's cursor is its own row's, and its
+        run key carries the sibling's index. ``key=`` may not be a bare decimal
+        string (``"0"``, ``"12"``): the slot segment of the default run key is
+        exactly that spelling, so a numeric key would alias the node's first
+        unkeyed spawn and hand a caller another site's child. The spawn
+        refuses it instead of minting the collision.
+
+        ``max_depth=`` raises the spawn's default depth bound
+        (:data:`DEFAULT_SPAWN_MAX_DEPTH`) for a fan-out that genuinely needs
+        it, and the bound's typed arm is :class:`SpawnDepthExceededError`.
+
+        The spawn's atomicity face (the gather guard): the default slot's read
+        and write is one atomic claim at the row (an ``UPDATE ... RETURNING``
+        increment), so K concurrent spawns
+        (``asyncio.gather(*[ctx.spawn_flow(...) ...])``, the natural fan-out
+        spelling) take K distinct slots and mint K distinct children. A cursor
+        read and write race would adopt the same slot (run key) for all K
+        spawns, mint one child, and hand every caller tenant-0's verdict
+        wearing K labels, the silent fabricated result. A same-key concurrent
+        spawn adopts the same child (the arbiter's CAS, the run-key claim at
+        the row) and every caller receives that child's handle: the shared
+        face, never a fabricated per-caller verdict. A concurrent fan-out that
+        must join stably across the resume passes ``key=`` (slot allocation
+        order is the scheduler's, while the author's identity is the
+        caller's)."""
         if isinstance(name, str):
             workflow_name = name
         else:

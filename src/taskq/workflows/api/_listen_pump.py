@@ -456,12 +456,12 @@ class _BroadcastListener[EventT]:
         self._pump = asyncio.create_task(self._pump_loop(), name=self._task_name)
 
     async def stop(self) -> None:
-        """Stop the pump and release the dedicated connection, then end
-        every subscriber with its own sentinel (the teardown is shielded:
-        a cancellation delivered while the pump's own finally releases
-        the LISTEN connection must not strand it against the pool cap).
-        The reaper owns the cancel discipline: the pump's own
-        cancellation is absorbed, the caller's propagates."""
+        """Stop the pump and release the dedicated connection, then end every
+        subscriber with its own sentinel. The teardown is shielded: a
+        cancellation delivered while the pump's own finally releases the
+        LISTEN connection must not strand it against the pool cap. The reaper
+        owns the cancel discipline: the pump's own cancellation is absorbed and
+        the caller's propagates."""
         self._fanout.closing = True
         task, self._pump = self._pump, None
         if task is not None:

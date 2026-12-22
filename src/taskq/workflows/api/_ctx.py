@@ -166,23 +166,21 @@ def build_step_context(
 
 @dataclass(frozen=True, slots=True)
 class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
-    """The body's runtime context: the run's identity + the input (cut
-    #7) + the memoized step runner. Bodies read ``ctx.input`` and run
-    side effects through ``ctx.substep`` (the ledger's replay contract);
-    spawn + join sub-flows through ``ctx.spawn_flow`` (the child
-    flows' face, the join the HITL hold's own shape).
+    """The body's runtime context: the run's identity, the input, and the
+    memoized step runner. Bodies read ``ctx.input`` and run side effects through
+    ``ctx.substep`` (the ledger's replay contract), and spawn and join sub-flows
+    through ``ctx.spawn_flow`` (the child flows' face, using the join the HITL
+    hold uses).
 
-    The two WAIT faces compose in: the HUMAN hold (``ctx.wait_signal``
-    — the HITL machinery) and the DURABLE TIMER (``ctx.wait_until`` —
-    the hold whose resolver is the clock). The CANCELLATION face composes
-    in beside them (``ctx.cancellation_requested``,
-    ``ctx.cancel_origin``, ``await ctx.wait_cancelled()``) — live reads
-    through to the attempt's cancel carrier, never a snapshot.
+    The two wait faces compose in: the human hold (``ctx.wait_signal``, the HITL
+    machinery) and the durable timer (``ctx.wait_until``, the hold whose
+    resolver is the clock). The cancellation face composes in beside them
+    (``ctx.cancellation_requested``, ``ctx.cancel_origin``, and
+    ``await ctx.wait_cancelled()``), with live reads through to the attempt's
+    cancel carrier, never a snapshot.
 
-    A workflow body declares its context as
-    ``ctx: StepContext`` — the checker verifies the body's ``ctx.*``
-    reads against the real surface (users copy examples; the typed
-    context is the story the docs tell)."""
+    A workflow body declares its context as ``ctx: StepContext``, so the
+    checker verifies the body's ``ctx.*`` reads against the real surface."""
 
     flow_id: JobId
     job_id: JobId
@@ -425,18 +423,17 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         return self._runtime.get("hold_epoch")
 
     async def cursor(self, *, conn: ConnLike | None = None) -> dict[str, object]:
-        """Read from
-        THIS source row's own metadata — the emit tx's checkpoint, under
-        the ``emit_cursor`` key. ``{}`` before the first emit; the
-        resume's body re-reads it to continue from the last COMMITTED
-        page (never N-1, never N+1).
+        """Read this source row's own metadata: the emit transaction's
+        checkpoint under the ``emit_cursor`` key. It is ``{}`` before the first
+        emit, and the resume's body re-reads it to continue from the last
+        committed page (never N-1, never N+1).
 
-        ``conn`` reads through a connection the CALLER owns (inside its own
-        open transaction), so a paged body resumes from the pages it has
-        already emitted in that transaction rather than from a separate
-        snapshot that cannot see them. The connection is preflighted exactly
-        as ``emit_batch(conn=...)``'s is — the same refusals, the same
-        :class:`EmitTransactionError` — because a wrong-database read would
+        ``conn`` reads through a connection the caller owns inside its own open
+        transaction, so a paged body resumes from the pages it has already
+        emitted in that transaction rather than from a separate snapshot that
+        cannot see them. The connection is preflighted exactly as
+        ``emit_batch(conn=...)``'s is, with the same refusals and the same
+        :class:`EmitTransactionError`, because a wrong-database read would
         answer ``{}`` ("no page committed") and re-emit page one."""
         from taskq.workflows._emit import (
             EMIT_CURSOR_KEY,
@@ -474,18 +471,128 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         backpressure_timeout_s: float = 30.0,
         conn: ConnLike | None = None,
     ) -> tuple[JobId, ...]:
-        """This page's chain starts +
-        the edges + THIS node's cursor checkpoint, one transaction, while
-        the source stays ``running`` (see ``taskq.workflows._emit`` — the
-        fork-atomicity law at page granularity; a kill at any statement
-        window rolls the whole page back). Each yield of the paged
-        generator body is one ``ctx.emit_batch`` call.
+        """This page's chain starts, the edges, and this node's cursor
+        checkpoint are written in one transaction while the source stays
+        ``running`` (see ``taskq.workflows._emit`` for the fork-atomicity
+        rule at page granularity; a kill at any statement window rolls the
+        whole page back). Each yield of the paged generator body is one
+        ``ctx.emit_batch`` call.
 
-        ``conn`` joins the CALLER's open transaction: the body's own
+        ``conn`` joins the caller's open transaction: the body's own
         application writes and this page then commit or roll back together
-        (``_emit.emit_batch``'s contract — preflight, savepoint, canonical
-        lock order, whole-page poison refusal). A connection this context
+        (``_emit.emit_batch``'s contract: preflight, savepoint, canonical
+        lock order, and whole-page poison refusal). A connection this context
         cannot verify is refused with :class:`taskq.workflows.EmitTransactionError`.
+
+        The caller-owned transaction contract:
+
+        * ``conn`` must be an ``asyncpg.Connection`` or
+          ``asyncpg.pool.PoolConnectionProxy``. Other wrappers, such as
+          SQLAlchemy's ``AsyncConnection``, are refused with
+          ``EmitTransactionError``; unwrap to ``.driver_connection`` or open
+          the transaction on an asyncpg connection or pool.
+        * Before taking any lock or writing, ``emit_batch`` and
+          ``ctx.cursor(conn=...)`` inspect ``conn`` with ``pg_catalog``-qualified
+          reads that a caller-modified ``search_path`` cannot spoof:
+          ``transaction_isolation``, ``transaction_read_only``,
+          ``current_database()``, and ``(pg_control_system()).system_identifier``,
+          together with asyncpg's ``is_closed()`` and ``is_in_transaction()``.
+          Anything other than an asyncpg-owned, open, ``READ COMMITTED``,
+          read-write transaction on the pool's own database and cluster raises
+          ``EmitTransactionError``, a deterministic ``WorkflowRunError``
+          subclass that is never retried and never parked. A raw-SQL ``BEGIN``,
+          meaning a transaction asyncpg did not open, is refused by the managed
+          savepoint, which converts asyncpg's ``InterfaceError``. Roles without
+          ``pg_control_system`` access are refused fail-closed too. Transport
+          and aborted-transaction errors propagate unchanged.
+        * Cluster identity is ``(current_database(), system_identifier)``,
+          resolved once per pool and cached. It is primed before a
+          ``chain_source`` body runs, so the page's own ``conn=`` call resolves
+          it from the cache and performs no pool acquire. If the pool cannot be
+          read, the prime is a logged best-effort miss and never fails the
+          body. A restricted ``pg_control_system`` role is an authoring or
+          configuration error and is refused deterministically with
+          ``EmitTransactionError``, while a saturated pool is transient and
+          raises a ``TimeoutError`` after the one-second bounded checkout; the
+          runner reclaims the attempt without spending its retry budget, so
+          the next claim completes the source once the pool frees a connection.
+          A writable physical clone from ``pg_basebackup`` or PITR keeps the
+          same ``system_identifier``, so this check cannot tell it apart from
+          the primary cluster; point ``conn`` at the pool's own cluster
+          yourself.
+        * Single-task connection ownership: asyncpg keeps one top-level
+          transaction per connection, and a concurrent
+          ``async with conn.transaction()`` silently becomes a nested savepoint
+          whose commit only runs ``RELEASE SAVEPOINT``. TaskQ refuses an
+          overlapping in-flight ``conn=`` call on the same connection, keyed on
+          the connection object, so one connection serves one unit of work at a
+          time. Parallel pages need one connection each.
+        * Savepoint isolation: each ``conn=`` page runs inside
+          ``async with conn.transaction()``, a savepoint within your open
+          transaction. If ``EmitFencedError``, ``PageDivergedError``, or
+          ``MapIndexExhaustedError`` is raised and caught, the savepoint rolls
+          back and committing your outer transaction leaves no leaked children,
+          edges, or cursor changes.
+        * No TaskQ pool acquires after identity priming: every emit and cursor
+          statement runs on ``conn``. The only thing read from the pool is its
+          ``(database, cluster)`` identity, which is cached per pool and primed
+          before a ``chain_source`` body runs. A cold cache can require one
+          bounded identity checkout, as described above.
+        * Whole-page poison refusal: under ``conn=``, any ``map_index`` past
+          the schema's ceiling raises ``MapIndexExhaustedError`` before any
+          write, so a partial page is never committed.
+        * Admission lock ordering: after confirming the page fits, a ``conn=``
+          page takes
+          ``pg_catalog.pg_advisory_xact_lock(hashtext(<flow_id>))`` before
+          touching the source row, on both the reserved-replay and unreserved
+          paths, which prevents lock-order inversion across multi-page
+          transactions. If a locked recheck rejects the page inside its
+          savepoint, rolling back the savepoint releases the lock immediately.
+          An admitted page's ``RELEASE SAVEPOINT`` holds the lock until your
+          outer commit or rollback, serializing sibling emitters and the
+          promotion drain for that run.
+        * Codecs and ``search_path`` safety: JSONB parameters are bound
+          text-first (``::text::jsonb``, ``::text[]::jsonb[]``), so custom
+          ``jsonb`` codecs on your pool cannot corrupt payloads or cursors, and
+          every emit statement is ``pg_catalog``-qualified. The
+          ``INSERT INTO jobs`` also fires the invoker-rights
+          ``notify_job_insert`` trigger under your session's ``search_path``,
+          so keep ``pg_catalog`` reachable and unshadowed; a schema that
+          defines its own ``text`` or ``convert_to`` ahead of ``pg_catalog``
+          breaks the trigger. That misconfiguration is refused deterministically
+          as ``EmitTransactionError`` and rolls the page savepoint back whole.
+        * Lease refresh without session settings: the cursor checkpoint
+          refreshes ``last_heartbeat_at`` and ``lock_expires_at`` from the
+          claim's lease and leaves a one-lease reclaim deferral on commit, so a
+          caller that commits slightly past its emit-time lease is not
+          reclaimed mid-page. TaskQ never issues ``SET LOCAL`` on ``conn``,
+          because such a setting would leak past ``RELEASE SAVEPOINT`` into
+          your outer transaction.
+        * Capacity control still applies: if the page does not fit,
+          ``EmitBackpressure`` is raised with nothing written and your
+          transaction remains usable. Let it escape the caller body: the park,
+          and the resume from the last committed checkpoint, happen only
+          because that control signal reaches the runner. Catching and
+          swallowing it returns your body normally, the source then finalizes
+          ``succeeded`` with its previous cursor, and the refused page is
+          silently omitted from the run.
+        * Keep transactions short: heartbeats renew other jobs with
+          ``SKIP LOCKED``, so holding the source row does not stall sibling
+          renewals on the worker. The source row's own lease cannot be renewed
+          until your transaction commits. Long caller transactions also hold
+          the run's admission lock and, past ``lock_lease``, trigger the
+          ``TaskQRunningLeaseExpired`` alert.
+        * Fleet only: re-stamping the claim lease requires a real lease.
+          ``workflows.run()`` constructs ``FlowRunner`` without
+          ``lock_lease=``, so ``conn=`` emits under it raise
+          ``EmitTransactionError``. Run under a fleet worker or an explicit
+          ``FlowRunner(..., lock_lease=...)``.
+
+        ``backpressure_timeout_s`` is accepted for compatibility and is
+        diagnostic input only: no value turns healthy saturation into a
+        failure. A page whose width alone can never fit under the declared
+        bound raises ``ValueError`` immediately, so shrink the page or raise
+        the bound.
         """
         from taskq.workflows._emit import emit_batch as _emit_batch
 
@@ -521,26 +628,26 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         message: str | None = None,
         data: dict[str, object] | None = None,
     ) -> None:
-        """Report the node's progress —
+        """Report the node's progress:
         ``await ctx.progress(75, "page 3/4", {"page": 3})``.
 
-        TYPED + BOUNDED: ``pct`` is an int 0..100 or None; ``message`` is
-        chars-capped; ``data`` is jsonb, capped with the
-        ``__truncated__`` marker (the truncation shape) and — when the node
-        DECLARED a payload schema (``step(body, ..., progress_schema=
-        Model)``, the gate-declaration pattern) — validated against it, a
-        wrong shape refused with :class:`taskq.workflows.ProgressRefusedError`.
+        The emission is typed and bounded: ``pct`` is an int from 0 to 100 or
+        ``None``; ``message`` is character-capped; ``data`` is jsonb, capped
+        with the ``__truncated__`` marker (the truncation shape) and validated
+        against the node's declared payload schema when one is given
+        (``step(body, ..., progress_schema=Model)``, the gate-declaration
+        pattern). A wrong shape is refused with
+        :class:`taskq.workflows.ProgressRefusedError`.
 
-        BEST-EFFORT BY CONSTRUCTION (decision e — the LAW: observability
-        degrades first, never correctness): the call updates an in-memory
-        buffer latest-wins and arms the cadence flush (~20 deltas/s at
-        the 50 ms cadence); it never awaits the network and never
-        touches the finalize path — the attempt's final flush runs
-        bounded, before the node's finalize transactions. A flush that
-        fails is counted on the record (the emitter's ``write_errors``,
-        the first loss warned); a node whose every flush fails still
-        terminalizes normally. A lost emission costs FRESHNESS; a
-        blocked node costs CORRECTNESS.
+        Progress is best-effort by construction: observability degrades first,
+        never correctness. The call updates an in-memory buffer latest-wins and
+        arms the cadence flush (~20 deltas/s at the 50 ms cadence). It never
+        awaits the network and never touches the finalize path; the attempt's
+        final flush runs bounded before the node's finalize transactions. A
+        flush that fails is counted on the record (the emitter's
+        ``write_errors``, with the first loss warned), and a node whose every
+        flush fails still terminalizes normally. A lost emission costs
+        freshness; a blocked node costs correctness.
         """
         emitter = self._progress
         if emitter is None:
@@ -555,39 +662,38 @@ class StepContext(CtxSpawnOps, CtxWaitOps, CtxTimerOps, CancelOps):
         await emitter.emit(pct, message, data)
 
     async def substep(self, name: str, fn: Any, *args: Any, idempotent: bool = True) -> Any:
-        """Run *fn* once per (calling node execution, loop iteration,
-        name); replay returns the recorded result (the re-execution
-        doctrine's cheap side: pre-wait side effects are substep-ledgered
-        and replay cheap).
+        """Run *fn* once per calling node execution, loop iteration, and name;
+        replay returns the recorded result. Pre-wait side effects are
+        substep-ledgered and replay cheaply.
 
-        The same name in two nodes, two map children, two maps or two
-        loop iterations is a different record. The same name twice in
-        one execution replays a ``succeeded`` record. A re-call after a
-        failed one in the same attempt runs *fn* again and records THAT
-        run's outcome — the claim re-opens the failed row — so a later
-        call, a retry or a hold resume replays a new ``succeeded`` result.
-        If the re-call fails, its newest error replaces the old one and the
-        next invocation runs *fn* again. A call made while one with the same
-        name is still running raises :class:`DuplicateSubstepError` before any SQL (the
-        guard does not cancel the running call). Uncaught,
-        it fails the node on its first attempt; in a loop body the loop
-        exhausts as a body failure whose message names the class.
-        ``idempotent=False`` calls write no row and are exempt.
+        The same name in two nodes, two map children, two maps, or two loop
+        iterations is a different record. The same name twice in one execution
+        replays a ``succeeded`` record. A re-call after a failed one in the
+        same attempt runs *fn* again and records that run's outcome (the claim
+        re-opens the failed row), so a later call, a retry, or a hold resume
+        replays a new ``succeeded`` result. If the re-call fails, its newest
+        error replaces the old one and the next invocation runs *fn* again. A
+        call made while one with the same name is still running raises
+        :class:`DuplicateSubstepError` before any SQL; the guard does not
+        cancel the running call. Uncaught, it fails the node on its first
+        attempt, and in a loop body the loop exhausts as a body failure whose
+        message names the class. ``idempotent=False`` calls write no row and
+        are exempt.
 
-        The connection is never yours, body: the claim and the terminal
-        write each take their own
-        acquisition; between them the body runs with no pool connection
-        held — a hot map fan-out's concurrent substeps are bounded by
-        the workers, never by the execution pool's conn count (holding
-        one connection across *fn* would throttle a 300-child fan-out
-        to the execution pool's finite size).
+        The connection is never yours, body: the claim and the terminal write
+        each take their own acquisition, and between them the body runs with no
+        pool connection held. A hot map fan-out's concurrent substeps are
+        bounded by the workers, never by the execution pool's connection count;
+        holding one connection across *fn* would throttle a 300-child fan-out
+        to the execution pool's finite size.
 
-        The name is ``substep``, not ``step``: the wiring verb
-        ``step()`` already owns that name
-        with DIFFERENT semantics (a graph NODE's declaration vs a node's
-        INNER ledgered effect). The substep is
-        the step-ledger's own vocabulary (``wf_step_ledger`` rows are
-        what make it exactly-once)."""
+        The name is ``substep``, not ``step``: the wiring verb ``step()``
+        already owns that name with different semantics (a graph node's
+        declaration versus a node's inner ledgered effect). The substep is the
+        step ledger's own vocabulary, and ``wf_step_ledger`` rows make committed
+        results replayable. External effects still need their own idempotency:
+        a crash after *fn* performs an effect but before its terminal write can
+        repeat that effect on the next attempt."""
         scope = (
             str(self.job_id)
             if self._loop_iteration is None

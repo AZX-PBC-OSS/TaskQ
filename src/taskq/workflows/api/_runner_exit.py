@@ -205,17 +205,11 @@ class ExitOps(_ExitHost):
         principal: Any = None,
         reason: str | None = None,
     ) -> bool:
-        """The
-        id-addressed verb ``retry_workflow_node`` is the one manual-resume
-        implementation — this module's own parallel re-derivation (a
-        second CAS + closure + audit walk) was dead in production and
-        STALE (it lacked the FOR-UPDATE serialization, the exit-skip
-        re-arm, and the cancelled-run refusal the verb carries —
-        the exact drift a copy invites). The runner's historical call
-        shape stays (the phase-3 pins compose it), riding the verb's
-        law. The import is the LAZY PUBLIC-SEAM form (the routes' own
-        shape) so every caller patches one name. Returns ``True`` when
-        the CAS granted the re-arm (the verb's row count > 0)."""
+        """The id-addressed verb ``retry_workflow_node`` is the single
+        manual-resume implementation. This method delegates to it through a
+        lazy public-seam import, so every caller patches one name. Returns
+        ``True`` when the CAS granted the re-arm (the verb's row count is
+        greater than 0)."""
         from taskq.workflows import retry_workflow_node
 
         granted = await retry_workflow_node(
@@ -470,16 +464,22 @@ async def cancel_workflow_run(
     principal: Any = None,
     acquire_timeout: float | None = None,
 ) -> int:
-    """The cancel: the flow flip is the linearization
-    point; every non-terminal node + held signal resolves in the same
-    snapshot; the CASCADE walks the children ITERATIVELY (the worklist
-    — depth 1200 cancels clean, no RecursionError) from the
-    ROWS' parent links first (the orphan window is closed —
-    the crash-safe direction is the law, the receipts the accelerator).
-    Running children take the existing two-phase cooperative cancel;
-    terminal rows untouched; IDEMPOTENT (cancel twice = one cancel — a
-    terminal root updates nothing). Auditability: "who cancelled
-    this" is a ROW, not a log line.
+    """The cancel: the flow flip is the linearization point; every
+    non-terminal node and held signal resolves in the same snapshot. The
+    cascade walks the children iteratively with a worklist (depth 1200
+    cancels cleanly, with no ``RecursionError``) from the rows' parent links
+    first, so the crash-safe direction is the source of truth and the
+    receipts are the accelerator. Running children take the existing
+    two-phase cooperative cancel; terminal rows are untouched. It is
+    idempotent, because cancelling twice is one cancel and a terminal root
+    updates nothing. Auditability comes from a row, not a log line: who
+    cancelled this is recorded.
+
+    Returns the sum over every run the cascade visited, the root plus each
+    cascaded child, of that run's held signals cancelled plus one. An
+    already-terminal run contributes 0 as the idempotent no-op, so a family
+    of two runs holding 3 and 1 signals returns 6, while a terminal run
+    returns 0.
 
     ``acquire_timeout`` bounds each pool checkout the cancel and its cascade
     make. ``None`` is unbounded on a raw ``asyncpg.Pool`` and inherits a
@@ -505,36 +505,34 @@ async def retry_workflow_node(
     principal: Any = None,
     acquire_timeout: float | None = None,
 ) -> int:
-    """MANUAL RESUME, id-addressed: the ExitOps' own CAS
-    statements for the caller that addresses the run BY ID (no compiled
-    definition to import). A cancelled run REFUSES (the cancel was
-    deliberate — re-opening it is a second decision, not a resume).
-    The row.
+    """Manual resume by run id: the exit operations' own CAS statements
+    for the caller that addresses the run by ID without a compiled
+    definition to import. A cancelled run refuses, because the cancel was
+    deliberate and re-opening it is a second decision, not a resume.
 
     * Root key protection: ``node_key='__flow__'`` matches nothing (guarded
-      in SQL) and returns 0 so the root row is never re-armed by per-node
+      in SQL) and returns 0, so the root row is never re-armed by per-node
       retry; re-running an entire flow requires a new run.
-    * the CANCEL/RETRY SERIALIZATION: the root's status read
-      takes ``FOR UPDATE`` — a cancel committing between the read and
-      the CAS can no longer strand a PENDING node under a CANCELLED
-      root: the refusal is race-free (the read sees the cancel's flip),
-      and a retry that wins the lock serializes the cancel BEHIND its
-      own commit (the cancel's cascade then flips the re-armed node —
-      never a pending row under a cancelled root, the wedged-forever
-      shape).
-    * the EXIT-SKIPPED BRANCHES RE-ARM: the grant re-opens the
-      run's skip-envelope rows (``result @> '{"skipped": true}'`` — the
-      engine's own SKIPPED_RESULT contract, the typed early-exit's
-      downstream mark) — pending, the envelope CLEARED — so the resumed
-      run re-runs the cut-short work the resume promised (the count
-      rides the audit row).
+    * Cancel and retry serialization: the root's status read takes
+      ``FOR UPDATE``, so a cancel committing between the read and the CAS
+      cannot strand a pending node under a cancelled root. The refusal is
+      race-free because the read sees the cancel's flip, and a retry that
+      wins the lock serializes the cancel behind its own commit (the
+      cancel's cascade then flips the re-armed node), never leaving a
+      pending row under a cancelled root.
+    * Exit-skipped branches re-arm: the grant reopens the run's
+      skip-envelope rows (``result @> '{"skipped": true}'``, the engine's
+      own ``SKIPPED_RESULT`` contract and the typed early exit's downstream
+      mark), setting them to pending with the envelope cleared, so the
+      resumed run re-runs the cut-short work the resume promised. The count
+      rides the audit row.
 
-    Returns the number of NODE ROWS the CAS re-armed (0 when nothing
-    was resumable — the node is live, unknown, not terminal-failed, or
-    the run's own root key). the ROW COUNT, not A GRANT BIT: a MAP's failed children share one step key —
-    one key's grant re-arms every failed row of the key at once, and
-    the caller's applied-count counts ROWS (the audit row carries the
-    count beside the key's).
+    Returns the number of node rows the CAS re-armed (0 when nothing was
+    resumable: the node is live, unknown, not terminal-failed, or the run's
+    own root key). This is a row count, not a grant bit: a map's failed
+    children share one step key, so one key's grant re-arms every failed row
+    of the key at once, and the caller's applied count counts rows. The audit
+    row carries the count beside the key's.
 
     ``acquire_timeout`` bounds each pool checkout the retry makes. ``None`` is
     unbounded on a raw ``asyncpg.Pool`` and inherits a default bound only from

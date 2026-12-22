@@ -339,6 +339,52 @@ async def test_r2_the_routed_results_join_addressable(
     assert {str(r["doc_id"]) for r in audios} == {"d2", "d4"}, audios
 
 
+@pytest.mark.integration
+async def test_list_returning_arms_stay_nested_in_the_join(
+    wf_conn: object,
+    wf_schema: str,
+    module_pg_pool: object,
+    wf_sql: object,
+) -> None:
+    """Each arm return is one join element, including a list return."""
+    from taskq.workflows import FlowRunner, RouteArm, WorkflowApp, build, route, step
+
+    async def image_batch(ctx: object, item: ImageItem) -> list[ImageResult]:
+        return [ImageResult(doc_id=item.doc_id, ocr=f"ocr:{item.doc_id}")]
+
+    async def audio_batch(ctx: object, item: AudioItem) -> list[AudioResult]:
+        return [AudioResult(doc_id=item.doc_id, transcript=f"tr:{item.doc_id}")]
+
+    app = WorkflowApp()
+
+    @app.workflow("route_list_returns")
+    def route_list_returns() -> Promise[object]:
+        src = step(media_source, key="media")
+        routed = route(
+            src,
+            {
+                ImageItem: RouteArm(body=image_batch),
+                AudioItem: RouteArm(body=audio_batch),
+            },
+        )
+        return build(routed)
+
+    runner = FlowRunner(app.get("route_list_returns"), module_pg_pool, wf_schema)  # pyright: ignore[reportArgumentType]  # Why: the object-typed fixtures are this module's established convention.
+    flow_id = (await runner.create_flow()).flow_id
+    assert await runner.drive(flow_id) == "terminal"
+
+    join_row = await wf_conn.fetchrow(  # pyright: ignore[reportAttributeAccessIssue]  # Why: the object-typed fixture's runtime shape is asserted here.
+        f'SELECT status FROM "{wf_schema}".jobs '
+        "WHERE (metadata->>'flow_id')::uuid = $1 AND step_key = 'media.join'",
+        flow_id,
+    )
+    assert join_row is not None and join_row["status"] == "succeeded"
+    result = await runner.result(flow_id)
+    assert isinstance(result, list) and len(result) == 4, result
+    assert all(isinstance(entry, list) and len(entry) == 1 for entry in result), result
+    assert {entry[0]["doc_id"] for entry in result} == {"d1", "d2", "d3", "d4"}, result
+
+
 # ── R3: the decoded typed models ─────────────────────────────────────────
 
 
