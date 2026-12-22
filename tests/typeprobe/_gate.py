@@ -20,8 +20,8 @@ pyproject's ``tests`` executionEnvironment sets ``reportArgumentType =
 false``, which would mute the argument-type violations these probes
 verify.
 
-The positive ``StepContext`` probe (``_positive_ctx_probe.py``) runs under
-Pyright and must produce zero errors.
+The positive ``StepContext`` probe (``_positive_ctx_probe.py``) is checked
+by both Pyright and ty and must produce zero errors from either checker.
 
 Run: ``uv run --no-sync python tests/typeprobe/_gate.py`` (the CI
 ``type-probes`` job's single step). Both checkers arrive with the
@@ -400,12 +400,17 @@ def main() -> int:
     total_musts = 0
     failures: list[str] = []
     positive = Path(__file__).parent / "_positive_ctx_probe.py"
-    positive_errors = _pyright_errors(positive)
-    if positive_errors:
-        failures.append(
-            "_positive_ctx_probe.py: the documented StepContext calls must pyright clean; "
-            f"got errors on lines {sorted(positive_errors)}"
-        )
+    positive_pyright_errors = _pyright_errors(positive)
+    positive_ty_errors = _ty_errors(str(positive.relative_to(_REPO_ROOT)))
+    for checker_name, errors, version in (
+        ("pyright", positive_pyright_errors, pyright_version),
+        ("ty", positive_ty_errors, ty_version),
+    ):
+        if errors:
+            failures.append(
+                "_positive_ctx_probe.py: the documented StepContext calls must pass "
+                f"{checker_name} {version} clean; got errors on lines {sorted(errors)}"
+            )
     for corpus_name in _CORPUS:
         probe = Path(__file__).parent / corpus_name
         markers = _must_error_lines(probe.read_text())

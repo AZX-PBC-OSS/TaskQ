@@ -109,6 +109,18 @@ def test_every_childflow_symbol_the_root_reexports_is_in_the_module_all() -> Non
     )
 
 
+def test_childflow_compat_facade_reexports_defining_module_all_by_identity() -> None:
+    """The compatibility facade ``taskq.workflows._childflow`` declares the
+    same ``__all__`` as the defining module, and every re-export is the same
+    object rather than a shadow."""
+    import taskq.workflows._childflow as facade
+    import taskq.workflows.api._childflow as defining
+
+    assert facade.__all__ == defining.__all__
+    for name in defining.__all__:
+        assert getattr(facade, name) is getattr(defining, name), name
+
+
 def test_map_index_schema_error_is_a_top_level_workflow_export() -> None:
     """``MapIndexSchemaError`` is a top-level ``taskq.workflows`` export by the
     same convention: the docs' deployment-error guidance names it, so the

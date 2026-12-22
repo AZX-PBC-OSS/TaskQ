@@ -618,12 +618,13 @@ class RouteArm(Generic[_RouteArmResult]):  # noqa: UP046  # Why: explicit covari
     """One typed route arm: the arm's body, a per-arm placement override
     (``processA`` on the gpu queue, ``processB`` on the io queue), and per-arm
     admission terms (``rate_limits=[TokenBucket(...)]``; "5 concurrent" is
-    not "50/min" under varying latency). The generic ``R`` is the arm body's
-    declared return, and the route's join promise solves its
-    ``Promise[list[R]]`` to the union of the arms' returns (the typed sum). A
-    bare ``Callable`` arm (no placement) is accepted at the verb and
-    normalized to ``RouteArm(body=fn)``: the placement defaults to the route's
-    own ``queue=`` and the source's actor.
+    not "50/min" under varying latency). ``RouteArm`` is covariant in
+    ``_RouteArmResult``, which is the arm body's declared return, and the
+    route's join promise solves ``Promise[list[_RouteArmResult]]`` to the
+    union of the arms' returns (the typed sum). A bare ``Callable`` arm (no
+    placement) is accepted at the verb and normalized to
+    ``RouteArm(body=fn)``: the placement defaults to the route's own
+    ``queue=`` and the source's actor.
 
     ``priority=None`` means the arm does not override, so the source node's
     priority resolution applies; the arm may raise or lower it freely, and
@@ -1579,7 +1580,10 @@ def step[R](
     default of three attempts. Omitting the argument and passing ``3``
     explicitly are different declarations, and an explicit step value wins
     over the handle's. ``retry_kind=`` inherits the handle's declaration
-    when omitted. ``skip=`` is refused on a fan-out source (``map_source``
+    when omitted. Wiring a ``WorkflowActor`` handle inherits its retry,
+    capacity, and row-default terms; placement (``actor=``/``queue=``) stays
+    this step's decision, and the handle's ``name`` and ``queue`` are not
+    inherited. ``skip=`` is refused on a fan-out source (``map_source``
     or ``route``) with ``E22-skip-fan-out-source``; return ``[]`` from the
     source body instead. ``priority=`` sets the claim order for the node's
     rows in ``jobs.priority``; ``None`` lets the actor's declaration apply,

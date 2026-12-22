@@ -325,6 +325,7 @@ def test_main_verifies_each_checker_version_once_across_all_probes(
         for name in corpus
     }
     version_calls: list[list[str]] = []
+    positive_checkers: list[str] = []
 
     def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
         if argv == ["pyright", "--version"]:
@@ -340,6 +341,7 @@ def test_main_verifies_each_checker_version_once_across_all_probes(
         if argv[:2] == ["pyright", "--outputjson"]:
             probe_name = Path(argv[-1]).name
             if probe_name == "_positive_ctx_probe.py":
+                positive_checkers.append("pyright")
                 return subprocess.CompletedProcess(
                     argv, 0, json.dumps({"generalDiagnostics": []}), ""
                 )
@@ -356,6 +358,11 @@ def test_main_verifies_each_checker_version_once_across_all_probes(
             )
         if argv[:2] == ["ty", "check"]:
             probe_name = Path(argv[-1]).name
+            if probe_name == "_positive_ctx_probe.py":
+                positive_checkers.append("ty")
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"runs": [{"results": []}]}), ""
+                )
             results = [
                 {
                     "level": "error",
@@ -373,3 +380,98 @@ def test_main_verifies_each_checker_version_once_across_all_probes(
 
     assert _gate.main() == 0
     assert version_calls == [["pyright", "--version"], ["ty", "--version"]]
+    assert positive_checkers == ["pyright", "ty"]
+
+
+@pytest.mark.parametrize("failing_checker", ["pyright", "ty"])
+def test_main_fails_when_either_checker_flags_the_positive_probe(
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    failing_checker: str,
+) -> None:
+    from tests.typeprobe import _gate
+
+    corpus = _gate._CORPUS[:1]  # pyright: ignore[reportPrivateUsage]  # Why: exercise main() against a real corpus probe.
+    monkeypatch.setattr(_gate, "_CORPUS", corpus)
+    markers_by_name = {
+        name: _gate._must_error_lines((Path(_gate.__file__).parent / name).read_text())  # pyright: ignore[reportPrivateUsage]  # Why: derive valid checker responses for real probe files.
+        for name in corpus
+    }
+
+    def fake_run(argv: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        if argv == ["pyright", "--version"]:
+            return subprocess.CompletedProcess(argv, 0, f"pyright {_gate.PYRIGHT_VERSION}\n", "")
+        if argv == ["ty", "--version"]:
+            return subprocess.CompletedProcess(
+                argv, 0, f"ty {_gate.TY_VERSION} (0942e1bcb 2026-12-17)\n", ""
+            )
+        if argv[:2] == ["pyright", "--outputjson"]:
+            probe_name = Path(argv[-1]).name
+            if probe_name == "_positive_ctx_probe.py":
+                if failing_checker == "pyright":
+                    diagnostics = [
+                        {
+                            "severity": "error",
+                            "rule": "reportArgumentType",
+                            "range": {"start": {"line": 9, "character": 0}},
+                        }
+                    ]
+                    return subprocess.CompletedProcess(
+                        argv, 1, json.dumps({"generalDiagnostics": diagnostics}), ""
+                    )
+                return subprocess.CompletedProcess(
+                    argv, 0, json.dumps({"generalDiagnostics": []}), ""
+                )
+            diagnostics = [
+                {
+                    "severity": "error",
+                    "rule": sorted(rules)[0],
+                    "range": {"start": {"line": min(span) - 1, "character": 0}},
+                }
+                for rules, span in markers_by_name[probe_name]
+            ]
+            return subprocess.CompletedProcess(
+                argv, 1, json.dumps({"generalDiagnostics": diagnostics}), ""
+            )
+        if argv[:2] == ["ty", "check"]:
+            probe_name = Path(argv[-1]).name
+            if probe_name == "_positive_ctx_probe.py":
+                results = (
+                    [
+                        {
+                            "level": "error",
+                            "ruleId": "invalid-argument-type",
+                            "locations": [{"physicalLocation": {"region": {"startLine": 10}}}],
+                        }
+                    ]
+                    if failing_checker == "ty"
+                    else []
+                )
+                return subprocess.CompletedProcess(
+                    argv,
+                    1 if failing_checker == "ty" else 0,
+                    json.dumps({"runs": [{"results": results}]}),
+                    "",
+                )
+            results = [
+                {
+                    "level": "error",
+                    "ruleId": sorted(rules)[0],
+                    "locations": [{"physicalLocation": {"region": {"startLine": min(span)}}}],
+                }
+                for rules, span in markers_by_name[probe_name]
+            ]
+            return subprocess.CompletedProcess(
+                argv, 1, json.dumps({"runs": [{"results": results}]}), ""
+            )
+        raise AssertionError(f"unexpected subprocess command: {argv!r}")
+
+    monkeypatch.setattr(_gate.subprocess, "run", fake_run)
+
+    assert _gate.main() == 1
+    output = capsys.readouterr().out
+    expected_version = _gate.PYRIGHT_VERSION if failing_checker == "pyright" else _gate.TY_VERSION
+    assert (
+        f"_positive_ctx_probe.py: the documented StepContext calls must pass "
+        f"{failing_checker} {expected_version} clean; got errors on lines [10]"
+    ) in output

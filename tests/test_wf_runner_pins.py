@@ -1029,7 +1029,7 @@ async def test_an_idle_drive_backs_off_instead_of_polling_at_fifty_hertz(
     @app.workflow("idle_poll_flow")
     def idle_poll_flow() -> Promise[object]:
         return build(
-            step(_echo, {"value": 1}, key="only")  # type: ignore[reportCallIssue]  # Why: the idle drive runs with execute=False, so this bodyless-context echo is never invoked.
+            step(_echo, {"value": 1}, key="only")  # pyright: ignore[reportCallIssue]  # Why: the idle drive runs with execute=False, so this bodyless-context echo is never invoked.
         )
 
     compiled = app.get("idle_poll_flow")
@@ -1074,7 +1074,7 @@ async def test_an_idle_drive_still_sees_a_finishing_run_promptly(
     @app.workflow("idle_wait_flow")
     def idle_wait_flow() -> Promise[object]:
         return build(
-            step(_echo, {"value": 1}, key="only")  # type: ignore[reportCallIssue]  # Why: the idle drive runs with execute=False, so this bodyless-context echo is never invoked.
+            step(_echo, {"value": 1}, key="only")  # pyright: ignore[reportCallIssue]  # Why: the idle drive runs with execute=False, so this bodyless-context echo is never invoked.
         )
 
     compiled = app.get("idle_wait_flow")

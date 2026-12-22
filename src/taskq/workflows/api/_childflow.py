@@ -5,6 +5,10 @@ HITL machinery's own shape: the wait IS a hold; the child's terminal
 event is the hold's resolver; the wake arm delivers + resumes; the sweep
 belt reaps the orphaned waiter).
 
+Maintainer note: the compatibility facade at
+``src/taskq/workflows/_childflow.py`` carries the same 14-name ``__all__``
+and must stay in sync when adding public child-flow exports.
+
 the SPAWN = the child's ``create_flow`` inside the parent's step — the
 create-seam's one-transaction law respected BY CONSTRUCTION (the child's
 root + static nodes + edges + ROOT_START land in the child create's own

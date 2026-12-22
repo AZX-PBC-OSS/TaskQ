@@ -360,7 +360,7 @@ def test_actor_and_loop_annotations_resolve_for_runtime_reflection() -> None:
     fn_getter = WorkflowActor.fn.fget
     assert fn_getter is not None
 
-    assert isinstance(get_type_hints(WorkflowActor), dict)
+    assert get_type_hints(WorkflowActor) == {}
     init_hints = get_type_hints(WorkflowActor.__init__)
     fn_hints = get_type_hints(fn_getter)
     call_hints = get_type_hints(WorkflowActor.__call__)
@@ -369,8 +369,8 @@ def test_actor_and_loop_annotations_resolve_for_runtime_reflection() -> None:
 
     assert "fn" in init_hints
     assert "return" in fn_hints
-    assert call_hints["ctx"] is StepContext
-    assert "fn" in actor_hints
+    assert StepContext in call_hints.values()
+    assert "return" in actor_hints
     assert "body" in loop_hints
 
     for door in (WorkflowApp.actor, loop):

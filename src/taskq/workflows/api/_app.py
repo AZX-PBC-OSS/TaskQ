@@ -1,16 +1,15 @@
 """The flow API's app surface: ``WorkflowApp`` — the authoring
 entry — ``@app.actor`` / ``@app.workflow``, and the compiled workflow.
 
-``@app.actor`` is a DIFFERENT decorator from ``taskq.actor`` but composes
-with the same machinery: the decorated function is registered into the
-workflow definition registry (the fleet's body source), and
-:meth:`WorkflowActor.actor_config` projects it into the estate's
-``ActorConfig`` carrier so the config-sync, the drift guards, the
-deregistration guards, the admin's actors page and ``TASKQ_QUEUES_STRICT``'s
-fail-fast all SEE workflow actors — no second, invisible actor population.
-The vanilla path is untouched: this decorator adds
-registrations, it never edits an existing one (the byte-identity pin
-holds).
+``@app.actor`` is a different decorator from ``taskq.actor``: it wraps the
+decorated function in a reusable :class:`WorkflowActor` handle carrying its
+retry, capacity, and row-default terms and records the handle's ``queue`` in
+the app's known-queue universe for validation. Wiring a handle into
+``step()`` seeds its terms onto the node, with explicit step arguments taking
+precedence; placement (``actor=``/``queue=``) stays the step's decision. Boot
+projection compiles the workflows and projects ``ActorConfig`` rows from the
+compiled effective placement and folded capacity terms; it does not read
+standalone handles.
 
 Holds are declared with ``GateDecl`` directly in ``step(..., gates=...)``.
 The declaration IS the gate registry: the compile's hold nodes, the
@@ -139,9 +138,10 @@ _R = TypeVar("_R", covariant=True)
 
 class WorkflowActor(Generic[_P, _R]):  # noqa: UP046  # Why: module TypeVar/ParamSpec keeps get_type_hints resolvable on 3.12/3.14; PEP 695 class params break it.
     """The workflow actor handle: preserves ``__name__``/``__doc__``, is
-    DIRECTLY callable for unit tests (``await fetch(ctx, params)``), and
-    carries the placement + retry + wiring metadata the compile and the
-    runner consume."""
+    directly callable for unit tests (``await fetch(ctx, params)``), and
+    carries retry, capacity, and row-default terms seeded onto wired
+    ``step()`` nodes. Its ``name`` and ``queue`` identify the handle and its
+    known-queue entry; placement stays the step's decision."""
 
     def __init__(
         self,
@@ -224,16 +224,16 @@ class WorkflowActor(Generic[_P, _R]):  # noqa: UP046  # Why: module TypeVar/Para
         return getattr(self._fn, attr)
 
     def actor_config(self) -> dict[str, object]:
-        """The actor-config carrier in the projection's own vocabulary: the
-        ``ActorConfig`` field set the config sync and its guards consume,
-        keyed as ``project_workflow_actor_configs`` keys the rows. The
-        mapping carries ``actor``, ``queue``, ``max_concurrent``,
-        ``result_ttl``, ``metadata``, and ``capacity_owner``; the declared
-        name and queue are the placement face. ``reservations`` are
-        materialized separately (``ActorConfig`` has no field for them).
-        ``max_concurrent`` keeps the handle's ``int | None`` authoring
-        spelling: ``None`` is the omitted cap, which the boot projection
-        maps to ``UNSET`` rather than an explicit clear."""
+        """Handle-local snapshot in the ``ActorConfig`` field vocabulary,
+        built from the handle's own ``name``, ``queue``, and capacity
+        attributes. The mapping carries ``actor``, ``queue``,
+        ``max_concurrent``, ``result_ttl``, ``metadata``, and
+        ``capacity_owner``; ``reservations`` are materialized separately
+        (``ActorConfig`` has no field for them). ``max_concurrent`` keeps the
+        handle's ``int | None`` authoring spelling: ``None`` is the omitted
+        cap. Boot projection does not call this helper; it compiles the
+        workflows and projects ``ActorConfig`` rows from the compiled
+        effective placement and folded capacity terms."""
         return {
             "actor": self.name,
             "queue": self.queue,
@@ -579,9 +579,13 @@ class WorkflowApp:
         WorkflowActor[P, R]
         | Callable[[Callable[Concatenate[StepContext, P], Awaitable[R]]], WorkflowActor[P, R]]
     ):
-        """``@app.actor`` is the workflow step decorator: it registers the
-        body into the workflow definition registry and projects the
-        actor-config carrier.
+        """``@app.actor`` wraps a workflow body in a reusable
+        ``WorkflowActor[P, R]`` handle carrying retry, capacity, and
+        row-default terms seeded onto wired ``step()`` nodes (explicit step
+        arguments override), and records the handle's ``queue`` in the app's
+        known-queue universe for validation. Placement (``actor=``/``queue=``)
+        stays the step's decision: the handle's ``name`` and ``queue`` are not
+        inherited.
         ``priority=`` is the actor's declared enqueue default for its nodes'
         rows (the vanilla ``@actor(priority=)`` face; the step's own
         ``priority=`` overrides, and the run's per-call override overrides
@@ -591,11 +595,11 @@ class WorkflowApp:
         sharing the positive-domain rule; the step's own ``start_to_close=``
         overrides).
 
-        ``@app.actor`` is a different decorator from ``taskq.actor``, but it
-        projects into the same registry and config-sync surface. The
-        config-drift checks, the deregistration guards, the admin actors page,
-        and ``TASKQ_QUEUES_STRICT``'s fail-fast all see workflow actors, so
-        there is no second, invisible actor population.
+        ``@app.actor`` is a different decorator from ``taskq.actor``. Boot
+        projection compiles the workflows and projects ``ActorConfig`` rows
+        from the compiled effective placement and folded capacity terms, so
+        the config sync and its guards see workflow actors through that
+        projection rather than at decoration time.
 
         The capture policy and the redaction hook are workflow-level
         declarations (``@app.workflow(capture=..., redact=...)``), never per

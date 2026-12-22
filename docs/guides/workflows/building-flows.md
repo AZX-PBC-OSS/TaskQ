@@ -126,15 +126,19 @@ raises `TypeError` at wiring time, before any row exists.
 
 ### Actors as reusable bodies
 
-`@app.actor(...)` registers a body and records its placement and capacity.
-Wiring that handle with `step()` makes its declared retry and capacity terms
-the node's defaults (`step(extract, "doc-1", key="extract")` picks up the
-handle's `max_attempts=`), and an explicit `step()` argument wins.
+`@app.actor(...)` wraps a body in a reusable `WorkflowActor[P, R]` handle with
+retry, capacity, and row-default terms, and adds the handle's `queue` to the
+app's known queues for validation. Wiring that handle with `step()` makes its
+declared retry and capacity terms the node's defaults
+(`step(extract, "doc-1", key="extract")` picks up the handle's
+`max_attempts=`), and an explicit `step()` argument wins.
 
 The decorator's own defaults (`max_attempts=3`, `retry_kind="transient"`) are
 not declarations: an actor that does not state them leaves the node as an
 unwired body would be. Placement stays the step's decision, so the handle's
-`name` and `queue` do not become the node's actor and queue.
+`name` and `queue` do not become the node's actor and queue. Boot projection
+projects `actor_config` rows from compiled effective placement, not from a
+standalone handle's `name` or `queue`.
 
 ## What a body receives
 

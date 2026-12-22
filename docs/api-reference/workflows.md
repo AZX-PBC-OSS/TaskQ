@@ -128,11 +128,14 @@ and the run-level terminal hook.
 
 ### `@app.actor` {#appactor}
 
-`@app.actor` registers a workflow body and projects into the same actor registry
-and config-sync surface as `taskq.actor`. Its retry and capacity terms seed the
-node's defaults and are overridden by explicit step arguments. The handle's
-`name` and `queue` project the actor's own cohort; they do not become the
-node's actor and queue.
+`@app.actor` wraps a body in a reusable `WorkflowActor[P, R]` handle carrying
+retry, capacity, and row-default terms. Wiring that handle with `step()` seeds
+those terms onto the node, and explicit step arguments override them. The
+handle's `queue` is recorded in the app's known-queue universe for validation.
+Placement (`actor=`/`queue=`) stays the step's decision: the handle's `name`
+and `queue` are not inherited. Boot projection compiles the workflows and
+projects `ActorConfig` rows from the compiled effective placement and folded
+capacity terms.
 An `@app.actor` body is a `WorkflowActor[P, R]` handle, with `P` inferred from
 the parameters after `ctx` and `R` from the body's return annotation; `step`,
 `map_source`, `route`, and `build` preserve `R`. A direct call

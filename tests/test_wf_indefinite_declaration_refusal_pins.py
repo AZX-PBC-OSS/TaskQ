@@ -112,7 +112,7 @@ def test_step_direct_refuses_indefinite_retry_kind() -> None:
     @app.workflow("wf_step_direct_indefinite")
     def _wf() -> Promise[object]:
         return build(
-            step(_plain_body, key="s", retry_kind="indefinite")  # type: ignore[reportCallIssue]  # Why: the pin drives the runtime refusal for an off-vocabulary literal the static door also rejects.
+            step(_plain_body, key="s", retry_kind="indefinite")  # pyright: ignore[reportCallIssue]  # Why: the pin drives the runtime refusal for an off-vocabulary literal the static door also rejects.
         )
 
     with pytest.raises(WorkflowPolicyError) as exc_info:
@@ -134,7 +134,7 @@ def test_step_downstream_of_fanout_refuses_indefinite_at_declaration(fanout: str
             else route(src, {_Item: _item_body})
         )
         return build(
-            step(_consumer_body, joined, key="after", retry_kind="indefinite")  # type: ignore[reportCallIssue]  # Why: the pin drives the runtime refusal for an off-vocabulary literal the static door also rejects.
+            step(_consumer_body, joined, key="after", retry_kind="indefinite")  # pyright: ignore[reportCallIssue]  # Why: the pin drives the runtime refusal for an off-vocabulary literal the static door also rejects.
         )
 
     with pytest.raises(WorkflowPolicyError) as exc_info:
