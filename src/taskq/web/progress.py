@@ -2001,9 +2001,10 @@ def _enforce_progress_auth_gate(
             "are reachable by anyone who can reach this port, and each "
             "stream holds a Redis pubsub subscription and an asyncio task "
             "for as long as the client stays connected. Pass "
-            "auth_dependency to create_router, or set TASKQ_ENVIRONMENT "
-            "to the real environment when loading the router settings so "
-            "startup fails closed."
+            "auth_dependency to create_router, or to compile_admin_router "
+            "when this stream comes from the admin UI's embedded progress "
+            "routes, or set TASKQ_ENVIRONMENT to the real environment "
+            "when loading the router settings so startup fails closed."
         ),
     )
 
@@ -2016,9 +2017,11 @@ def _warn_progress_no_session_verifier() -> None:
             "auth_dependency exposes no session_verifier re-check, so SSE "
             "streams authenticate once at subscribe and will keep "
             "delivering frames after a session is revoked. Pass a "
-            "session_verifier to create_router, or build the dependency "
-            "with taskq's create_auth_dependency/token_auth, which attach "
-            "one."
+            "session_verifier to create_router, or to "
+            "AdminBlueprint.bind(...) when these routes are the admin "
+            "UI's embedded progress routes, or build the dependency "
+            "with taskq's create_auth_dependency/token_auth, which "
+            "attach one."
         ),
     )
 
@@ -2318,8 +2321,10 @@ def _build_progress_router(
                         "dashboard falls back to polling the per-job state "
                         "endpoint. Configure Redis on the wired TaskQ client "
                         "(without enable_redis=False) or pass a Redis client "
-                        "to create_router to enable live SSE progress; no "
-                        "action is needed if Postgres-only polling is intended"
+                        "to create_router, AdminBlueprint.bind(...), or "
+                        "setup_admin_state(...) to enable live SSE progress; "
+                        "no action is needed if Postgres-only polling is "
+                        "intended"
                     ),
                 )
             return _OrjsonJSONResponse(  # pyright: ignore[reportReturnType]  # Why: FastAPI accepts any Response subclass here; the JSON response is returned for the 503 before SSE upgrade.

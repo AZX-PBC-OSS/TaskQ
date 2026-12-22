@@ -487,8 +487,9 @@ def register(router: AdminRouter) -> None:
                     status_code=404,
                     detail=(
                         "the holds feed is disabled on this deployment: its workflow "
-                        "surface is switched off (TASKQ_ADMIN_UI_WORKFLOWS_ENABLED=false "
-                        "or create_router(enable_workflows=False))"
+                        "surface is switched off (TASKQ_ADMIN_UI_WORKFLOWS_ENABLED=false, "
+                        "create_router(enable_workflows=False), or "
+                        "compile_admin_router(enable_workflows=False))"
                     ),
                 )
             raise HTTPException(status_code=400, detail=f"unknown SSE topic: {topic!r}")

@@ -10,7 +10,7 @@ import pkgutil
 import re
 import secrets
 import time
-from collections.abc import Awaitable, Callable, Iterable, Mapping, Sequence
+from collections.abc import Awaitable, Callable, Collection, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -27,7 +27,7 @@ from jinja2 import Environment, PackageLoader
 from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.middleware.gzip import GZipMiddleware as _GZipMiddleware
 from starlette.routing import BaseRoute
-from starlette.types import Receive, Scope, Send
+from starlette.types import ASGIApp, Receive, Scope, Send
 
 from taskq._fire_policy import ActorFirePolicyLike
 from taskq.backend._protocol import Backend
@@ -1046,6 +1046,14 @@ class AdminRouter(APIRouter):
     registers, so the declaration lives on the router rather than on the app's
     ``app.state``: it then holds however the host wires the app (the legacy
     manual ``app.state`` wiring included), and no second mount can replace it.
+
+    After :meth:`_freeze`, every public route-registration and lifecycle
+    mutator (``add_api_route``, ``include_router``, ``add_route``,
+    ``add_websocket_route``, ``add_api_websocket_route``, ``mount``, ``host``,
+    ``frontend`` where the installed FastAPI has it, and
+    ``add_event_handler``) raises :class:`RuntimeError`, so a router compiled
+    once by :func:`compile_admin_router` stays read-only across the apps that
+    share it.
     """
 
     def __init__(
@@ -1082,6 +1090,69 @@ class AdminRouter(APIRouter):
     def include_router(self, router: APIRouter, **kwargs: Any) -> None:
         self._refuse_when_frozen()
         super().include_router(router, **kwargs)
+
+    # The remaining overrides close every other public mutation entry point
+    # FastAPI and Starlette expose on an APIRouter: every HTTP and WebSocket
+    # path-operation decorator delegates to one of the guarded methods above,
+    # so guarding the base mutators (rather than each decorator) covers them
+    # all without duplicating wrapper signatures. `mount` and `host` append
+    # Mount/Host routes straight to `self.routes`, `frontend` serves static
+    # files through `_frontend_routes`/`_low_priority_routes`, and
+    # `add_event_handler` (behind the deprecated `@on_event`) mutates the
+    # `on_startup`/`on_shutdown` lists `APIRouter.include_router` copies onto
+    # every app that later includes this router.
+    def add_route(
+        self,
+        path: str,
+        endpoint: Callable[..., Any],
+        methods: Collection[str] | None = None,
+        name: str | None = None,
+        include_in_schema: bool = True,
+    ) -> None:
+        self._refuse_when_frozen()
+        super().add_route(
+            path, endpoint, methods=methods, name=name, include_in_schema=include_in_schema
+        )
+
+    def add_websocket_route(
+        self,
+        path: str,
+        endpoint: Callable[..., Any],
+        name: str | None = None,
+    ) -> None:
+        self._refuse_when_frozen()
+        super().add_websocket_route(path, endpoint, name=name)
+
+    def add_api_websocket_route(
+        self,
+        path: str,
+        endpoint: Callable[..., Any],
+        name: str | None = None,
+        **kwargs: Any,
+    ) -> None:
+        self._refuse_when_frozen()
+        super().add_api_websocket_route(path, endpoint, name=name, **kwargs)
+
+    def mount(self, path: str, app: ASGIApp, name: str | None = None) -> None:
+        self._refuse_when_frozen()
+        super().mount(path, app, name=name)
+
+    def host(self, host: str, app: ASGIApp, name: str | None = None) -> None:
+        self._refuse_when_frozen()
+        super().host(host, app, name=name)
+
+    def add_event_handler(self, event_type: str, func: Callable[[], Any]) -> None:
+        self._refuse_when_frozen()
+        super().add_event_handler(event_type, func)
+
+    # `frontend` joined APIRouter after this package's FastAPI floor
+    # (>=0.140.0), so the guard exists only where the method does; an older
+    # FastAPI must not gain a frontend method it cannot serve.
+    if hasattr(APIRouter, "frontend"):
+
+        def frontend(self, path: str, **kwargs: Any) -> None:
+            self._refuse_when_frozen()
+            super().frontend(path, **kwargs)
 
 
 @dataclass
@@ -1350,7 +1421,8 @@ def _warn_if_actor_fire_policies_unwired(bundle: AdminBundle, *, backend_configu
             "project the host's actor registry into the router: "
             "create_router(actor_fire_policies={name: "
             "project_actor_fire_policy(ref) for name, ref in "
-            "actors.items()})"
+            "actors.items()}) or AdminBlueprint.bind("
+            "actor_fire_policies={...})"
         ),
     )
 
@@ -1397,7 +1469,8 @@ def _warn_if_redis_unwired(
         remedy = (
             "TaskQ has Redis configured (TASKQ_REDIS_URL is set) but the "
             "admin wiring carries no client: pass it as "
-            "create_router(redis_client=...) or "
+            "create_router(redis_client=...), "
+            "AdminBlueprint.bind(redis_client=...), or "
             "setup_admin_state(app, bundle, redis_client=...), or wire a "
             f"TaskQ client with create_router(client=...); without it {consequence}"
         )
@@ -1533,7 +1606,17 @@ def setup_admin_state(
     refused alongside a client: those are resources it owns.
     Rebinding an already-bound bundle to a *different* pool or client is a
     wiring bug and raises ``ValueError``; installing a different, rebuilt
-    bundle replaces the app's state outright. The one construction-time
+    bundle replaces the app's bundle-owned state - templates, settings,
+    the clock/Redis/fleet caches, error handlers, session verifier, and
+    readiness bindings - while the app's
+    ``app.state.taskq_runtime_state`` is adopted, not replaced: the
+    cookie, progress, and run-now fire-policy warning latches survive
+    bundle replacement, and the nested progress SSE semaphore is reused
+    when the new limit matches or replaced with a fresh one when it
+    changes, in-flight streams finishing and releasing their permits on
+    the old semaphore (so old and new streams can briefly overlap during
+    a limit change). ``teardown_admin_state`` removes the runtime state
+    so the next lifespan starts fresh. The one construction-time
     exception is ``enable_workflows``: changing its resolved value while the
     previous router remains mounted raises ``ValueError`` before any state is
     replaced, because the mounted route table cannot change with the bundle.
@@ -1668,7 +1751,8 @@ def setup_admin_state(
         raise ValueError(
             f"setup_admin_state: the client's schema {resolved_client.schema!r} "
             f"does not match this bundle's schema {bundle.schema!r}; build the "
-            "bundle with create_router(client=...) so both halves agree"
+            "bundle with create_router(client=...) or "
+            "AdminBlueprint.bind(client=...) so both halves agree"
         )
     _reject_client_resource_conflicts(
         client=resolved_client,
@@ -1718,8 +1802,9 @@ def setup_admin_state(
         if resolved_pool is None:
             raise RuntimeError(
                 "setup_admin_state: this bundle has no PostgreSQL pool. Pass "
-                "pg_pool=... here, pass it to create_router, or wire a TaskQ "
-                "client with create_router(client=...); the admin routes have "
+                "pg_pool=... here, pass it to create_router or "
+                "AdminBlueprint.bind, or wire a TaskQ client with "
+                "create_router(client=...); the admin routes have "
                 "nothing to read without one."
             )
         live_pg_pool = resolved_pool
@@ -1772,8 +1857,9 @@ def setup_admin_state(
                 "app.state carries TaskQ values on un-namespaced legacy keys that "
                 "the taskq_* keys now shadow: the admin routes read only the "
                 "taskq_* names, so updates written to the legacy keys from here "
-                "on silently do nothing. Wire the values through create_router(...) "
-                "and setup_admin_state and read app.state.taskq_* instead "
+                "on silently do nothing. Wire the values through create_router(...), "
+                "AdminBlueprint.bind(...), and setup_admin_state and read "
+                "app.state.taskq_* instead "
                 "(docs/guides/upgrading.md has both migration directions)."
             ),
         )
@@ -2175,9 +2261,10 @@ def _enforce_admin_auth_gate(
             "actually serving production traffic: a production "
             "deployment mislabeled as dev disables this check and the "
             "health/metrics token check (TASKQ_HEALTH_REQUIRE_TOKEN) at "
-            "the same time. Pass auth_dependency to create_router, or "
-            "set TASKQ_ENVIRONMENT to the real environment when loading "
-            "the router settings so startup fails closed."
+            "the same time. Pass auth_dependency to create_router or "
+            "compile_admin_router, or set TASKQ_ENVIRONMENT to the real "
+            "environment when loading the router settings so startup "
+            "fails closed."
         ),
     )
 
@@ -2205,10 +2292,10 @@ def _warn_missing_session_verifier(
         detail=(
             "auth_dependency exposes no session_verifier re-check, so the "
             "admin SSE streams authenticate once at subscribe and keep "
-            "delivering frames after a session is revoked. Pass "
-            "a session_verifier to create_router, or build the "
-            "dependency with taskq's create_auth_dependency/token_auth, "
-            "which attach one."
+            "delivering frames after a session is revoked. Pass a "
+            "session_verifier to create_router or "
+            "AdminBlueprint.bind(...), or build the dependency with "
+            "taskq's create_auth_dependency/token_auth, which attach one."
         ),
     )
     from taskq.web.progress import (  # pyright: ignore[reportPrivateUsage]  # Why: sharing the progress router's one session-verifier warning wording keeps standalone and embedded mounts honest together.

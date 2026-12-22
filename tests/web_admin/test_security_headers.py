@@ -13,7 +13,6 @@ an ``HTMLParser`` reads off a real HTTP response - never on source text.
 import json
 from collections.abc import Callable
 from html.parser import HTMLParser
-from typing import Any
 
 import pytest
 
@@ -32,31 +31,14 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 from taskq.web.admin import AdminBundle
 
 from . import StubPool
-from ._fixtures import STRICT_CSP_ROUTE_URLS
+from ._fixtures import STRICT_CSP_ROUTE_URLS, make_admin_client_factory
 
 
 @pytest.fixture(params=["legacy", "shared-blueprint"])
 def make_app(request: pytest.FixtureRequest, stub_pool: StubPool) -> Callable[..., TestClient]:
     """The admin test app assembled through ``create_router`` and through one
     shared ``compile_admin_router`` blueprint bound per app."""
-    from taskq.web.admin import compile_admin_router, create_router, setup_admin_state
-
-    blueprint = (
-        compile_admin_router(enable_workflows=True) if request.param == "shared-blueprint" else None
-    )
-
-    def _factory(*, pool: Any | None = None, **router_kwargs: Any) -> TestClient:
-        used_pool = stub_pool if pool is None else pool
-        if blueprint is None:
-            bundle = create_router(used_pool, **router_kwargs)
-        else:
-            bundle = blueprint.bind(used_pool, **router_kwargs)
-        app = FastAPI()
-        setup_admin_state(app, bundle)
-        app.include_router(bundle.router)
-        return TestClient(app)
-
-    return _factory
+    return make_admin_client_factory(assembly=request.param, default_pool=stub_pool)
 
 
 def _set_cookie(client: TestClient, path: str, name: str) -> str:

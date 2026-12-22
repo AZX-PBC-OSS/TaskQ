@@ -149,7 +149,9 @@ matrix (`200`, `201`, `400`, `401`, `403`, `404`, `409`, `413`, `415`, `422`,
 ### Router dependencies and helpers
 
 Extra dependencies and router types in `taskq.web.admin._factory`, for hosts
-that add routes to `bundle.router`:
+that add routes to a mutable `create_router()` bundle's `bundle.router` (a
+compiled blueprint's router is frozen; its hosts use a separate
+`APIRouter`):
 
 ::: taskq.web.admin._factory
     options:

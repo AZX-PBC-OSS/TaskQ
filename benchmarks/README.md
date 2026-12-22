@@ -24,7 +24,7 @@ Every retained runnable benchmark and its exact command:
 | `batch_reset_hotspot.py` | Per-job failure-counter reset cost on the batch-heavy terminal path plus `pg_stat_statements` share (needs an accessible PostgreSQL) | `uv run --no-sync python benchmarks/batch_reset_hotspot.py --jobs 2000 --batch-size 200` |
 | `hotpath_load.py` | Profiling harness for a real worker under sustained load: worker, client, and orchestrate roles with cProfile, tracemalloc, `pg_stat_statements`, and idle-loop query sampling. Writes `results/hotpath-profile.json` | `uv run --no-sync python benchmarks/hotpath_load.py orchestrate --dsn "$TASKQ_PG_DSN" --schema tq_bench_hotpath --jobs 20000` |
 | `loglevel_comparison.py` | Measures the CPU delta of `TASKQ_LOG_EVENTS_LEVEL=warning` on a real worker draining continuously enqueued jobs. Writes `results/loglevel-cpu-delta.{json,md}` | `uv run --no-sync python benchmarks/loglevel_comparison.py orchestrate --dsn "$TASKQ_PG_DSN" --jobs 4000` |
-| `bench_hotspots.py` | In-process A/B harness (DI solver, JSONB, decode, cron, row decode, retry, keyed eviction, admin router assembly) with interleaved batches and correctness assertions | `uv run --no-sync python benchmarks/bench_hotspots.py [--only di,jsonb,admin] [--profile di] [--stall]` |
+| `bench_hotspots.py` | In-process A/B harness (DI solver, JSONB, decode, cron, row decode, retry, keyed eviction, admin router marginal bind+include) with interleaved batches and correctness assertions | `uv run --no-sync python benchmarks/bench_hotspots.py [--only di,jsonb,admin] [--profile di] [--stall]` |
 | `run_bench.py` | CLI runner around `bench_hotspots.py`: structured results, saved baselines, JSON output, and local baseline comparison | `uv run --no-sync python benchmarks/run_bench.py [--only di] [--stall] [--json]` |
 | `bench_structlog_ctx.py` | Structlog contextvars, span-context, and per-line render cost with I/O excluded | `uv run --no-sync python benchmarks/bench_structlog_ctx.py [--json]` |
 | `stress_dispatch.py` | Per-job dispatch CPU-path stress without PostgreSQL or network; prints jobs/sec | `uv run --no-sync python benchmarks/stress_dispatch.py` |
@@ -122,15 +122,17 @@ make bench-stall                    # plus event-loop stall probes
 
 Every A/B run writes `results/run-<iso-ts>-<shortsha>.json` (gitignored).
 
-The `admin` group compares full admin router assembly: A is the precompiled
-`compile_admin_router().bind(...)` plus `FastAPI().include_router(...)` path
-and B is the full `create_router(...)` factory plus `include_router(...)`, for
-workflows on and off. Lower A is better, so a reported `speedup` below 1 is
-expected. The correctness assertion checks that both paths produce the same
-route-table fingerprint and that repeated binds allocate distinct per-app
-caches and templates. The blueprint compile itself is one-time setup outside
-the timed region. FastAPI's lazy first-dispatch effective-route materialization
-is also outside the measured assembly work.
+The `admin` group compares the marginal bind+include cost of adding one app
+to an admin mount: A is `AdminBlueprint.bind(...)` on an already-compiled
+blueprint plus `FastAPI().include_router(...)`, and B is the full
+`create_router(...)` factory plus `include_router(...)`, for workflows on and
+off. The one-time blueprint compile and any `setup_admin_state(...)` call sit
+outside the timed region, so the ratio is not total first-boot assembly.
+Lower A is better, so a reported `speedup` below 1 is expected. The
+correctness assertion checks that both paths produce the same route-table
+fingerprint and that repeated binds allocate distinct per-app caches and
+templates. FastAPI's lazy first-dispatch effective-route materialization is
+also outside the measured assembly work.
 
 ## Save a baseline
 
@@ -139,9 +141,18 @@ make bench-save    # or: uv run --no-sync python benchmarks/run_bench.py --save-
 ```
 
 Writes `results/baseline.json` (canonical, tracked) and
-`results/baseline-<pyver>-<shortsha>.json` (untracked copy). Re-save after
-landing an intentional perf change and commit the refreshed `baseline.json` in
-the same change.
+`results/baseline-<pyver>-<shortsha>.json` (untracked copy).
+
+Git metadata comes from the checkout containing `run_bench.py`, regardless
+of the caller's working directory. The save is gated: it refuses (exit 2,
+reasons on stderr, no baseline written) when Git cannot identify a commit,
+the working tree is dirty, `--only` selected a subset of the suite, any bench
+reports `correct: false`, or any bench's A-side spread exceeds 50% - medians
+that unstable cannot serve as the comparison reference. The run's history
+file is still written either way.
+So the workflow is: land the code change first, then run `make bench-save`
+on the clean committed tree, and commit the refreshed `baseline.json` as
+its own follow-up commit.
 
 ## Local regression comparison
 
@@ -241,6 +252,7 @@ Written by `run_bench.py` to `results/run-*.json` and `results/baseline*.json`:
       "b_ns": 987.6,         // B-side median ns/op (the variant)
       "speedup": 3.25,       // a_ns / b_ns
       "correct": true,       // B provably output-identical to A
+      "a_spread": 0.07,      // (max-min)/median of A's batches; a save is refused above 0.50
       "note": ""             // harness annotation, travels to all tables
     }
   ],

@@ -97,15 +97,21 @@ class _AdminRuntimeState:
 
     Owned by ``app.state.taskq_runtime_state`` rather than a router class or a
     route closure, so a router shared across apps keeps each app's cookie
-    warning latch, progress warning latches, and stream budget isolated. The
-    state outlives repeated setup and bundle replacement within one app
-    lifespan, and teardown removes it so the next lifespan starts fresh.
+    warning latch, progress warning latches, run-now fire-policy disclosure
+    latches, and stream budget isolated. The state outlives repeated setup and
+    bundle replacement within one app lifespan, and teardown removes it so the
+    next lifespan starts fresh.
     """
 
     cookie_scheme_mismatch_warned: bool = False
     progress_degraded_mode_logged: bool = False
     progress_not_reinvocable_logged: set[ResolverKind] = field(
         default_factory=lambda: set[ResolverKind]()
+    )
+    #: The (kind, actor) pairs whose run-now fire-policy disclosure already
+    #: fired for this app: each gap warns once per app, never per request.
+    fire_policy_gaps_warned: set[tuple[str, str]] = field(
+        default_factory=lambda: set[tuple[str, str]]()
     )
     progress_sse_budget: tuple[int, asyncio.Semaphore] | None = None
 
@@ -198,8 +204,9 @@ def resolve_live_pg_pool(state: Any) -> asyncpg.Pool:
     if pool is None:
         raise AdminPoolUnavailableError(
             "no PostgreSQL pool is bound to this admin UI: pass pg_pool to "
-            "create_router, or bind it in setup_admin_state(app, bundle, "
-            "pg_pool=...) before serving admin requests."
+            "create_router or AdminBlueprint.bind, or bind it in "
+            "setup_admin_state(app, bundle, pg_pool=...) before serving "
+            "admin requests."
         )
     return pool
 

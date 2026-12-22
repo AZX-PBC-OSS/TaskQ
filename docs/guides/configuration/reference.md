@@ -359,7 +359,7 @@ The admin UI has its own bind address, action switches, and safety gates.
 | `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` | `admin_ui_allow_bulk_cancel` | bool | `false` | requires `TASKQ_ADMIN_ACTIONS_ENABLED` | Serves the bulk cancel review page and the write behind it. Both switches must be true. |
 | `TASKQ_ADMIN_BULK_CANCEL_MAX` | `admin_bulk_cancel_max` | int | `500` | `1` to `10000` | Most jobs one bulk cancel may write. A larger target is refused with a 409 before anything is written. |
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `admin_ui_require_auth` | bool | `true` | | Fails closed when the router is mounted without an auth dependency outside a development environment. |
-| `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED` | `admin_ui_workflows_enabled` | bool | `true` | | Set it to false to serve no workflow surface: the Workflows tab, the workflow pages, the run API, and the hold feed all answer 404. |
+| `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED` | `admin_ui_workflows_enabled` | bool | `true` | | Set it to false to serve no workflow surface: the Workflows tab, the workflow pages, the run API, and the hold feed all answer 404. Governs `create_router()` and `taskq ui serve`; a router built with `compile_admin_router(enable_workflows=...)` fixes its workflow surface at compile time, and bound settings cannot add or remove routes there. |
 | `TASKQ_ADMIN_UI_FRAME_ANCESTORS` | `admin_ui_frame_ancestors` | enum | `none` | `none` or `self` | Who may frame admin pages: nobody, or the admin UI's own origin for a host app that embeds it. |
 | `TASKQ_ADMIN_UI_SECURE_COOKIES` | `admin_ui_secure_cookies` | bool | `true` | | Sets the `Secure` flag on the CSRF cookie. It is a configured value because a TLS-terminating edge makes the app see plain HTTP. |
 | `TASKQ_MIGRATE_ON_START` | `migrate_on_start` | bool | `false` | | Applies pending migrations before the admin UI accepts its first request. |
@@ -371,7 +371,7 @@ is refused rather than truncated.
 
 | Environment Variable | Field | Type | Default | Bounds / Notes | Description |
 |---|---|---|---|---|---|
-| `TASKQ_PROGRESS_MAX_SSE_CONNECTIONS` | `progress_max_sse_connections` | int | `50` | `>= 1` | Concurrent per-job progress streams each standalone progress router or admin app will serve. Each owns its own budget. |
+| `TASKQ_PROGRESS_MAX_SSE_CONNECTIONS` | `progress_max_sse_connections` | int | `50` | `>= 1` | Concurrent per-job progress streams each standalone progress router or admin app will serve. Each owns its own budget. Changing it by replacing an admin app's bundle installs a fresh budget for new streams while in-flight streams finish on the old one, so old and new streams can briefly overlap during the change. |
 | `TASKQ_PROGRESS_REQUIRE_AUTH` | `progress_require_auth` | bool | `true` | | Fails closed when the progress router is mounted without an auth dependency outside a development environment. |
 | `TASKQ_PROGRESS_COALESCE_INTERVAL` | `progress_coalesce_interval` | float | `0.5` | `>= 0.1`, seconds | Coalesce window before a wake-triggered flush, and between ticks while progress remains unwritten. |
 | `TASKQ_PROGRESS_DATA_MAX_BYTES` | `progress_data_max_bytes` | int | `16384` | `1024` to `1048576`, bytes | Largest serialized progress payload. A larger one raises `ProgressTooLarge`. |

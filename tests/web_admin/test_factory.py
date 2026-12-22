@@ -54,8 +54,10 @@ from ._fixtures import (
     StubPubSubRedis,
     TimeoutRecordingPool,
     legacy_wired_admin_app,
+    make_admin_client_factory,
     postgres_backend_for_pool,
     scripted_progress_pool,
+    two_apps_sharing_one_admin_router,
 )
 
 pytestmark = [pytest.mark.fastapi]
@@ -69,6 +71,17 @@ def test_create_router_returns_api_router(stub_pool: _StubPool) -> None:
     assert hasattr(bundle.router, "routes")
     route_paths = [getattr(r, "path", None) for r in bundle.router.routes]  # pyright: ignore[reportUnknownVariableType]  # Why: APIRouter.routes is not fully typed; test inspects route shape.
     assert "/" in route_paths
+
+
+@pytest.mark.parametrize("assembly", ["legacy", "shared-blueprint"])
+def test_assembly_aware_client_factory_forwards_structural_inputs(assembly: str) -> None:
+    """Structural kwargs reach the compiler, including set-valued form fields."""
+    make_client = make_admin_client_factory(assembly=assembly, default_pool=StubPool())
+
+    client = make_client(enable_workflows=False, extra_form_fields={"host_marker"})
+
+    assert client.get("/workflows").status_code == 404
+    assert client.get("/queues").status_code == 200
 
 
 # ── TaskQ client wiring at construction ─────────────────────────────────
@@ -1415,17 +1428,14 @@ async def test_the_nested_progress_routes_enforce_the_injected_sse_cap(
     assert rejected == 429
 
 
+@pytest.mark.parametrize("assembly", ["legacy", "shared-blueprint"])
 def test_shared_admin_router_keeps_nested_progress_degraded_latch_per_app(
+    assembly: str,
     structlog_capture: list[dict[str, Any]],
 ) -> None:
-    """One shared router keeps each app's degraded-mode log latch independent."""
-    bundle = create_router(StubPool(), base_path="/admin")  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
-    apps = []
-    for _ in range(2):
-        app = FastAPI()
-        setup_admin_state(app, bundle)
-        app.include_router(bundle.router, prefix="/admin")
-        apps.append(app)
+    """One shared router keeps each app's degraded-mode log latch independent,
+    whether the apps share a legacy bundle or one compiled blueprint."""
+    apps = two_apps_sharing_one_admin_router(assembly=assembly)
     url = f"/admin/jobs/api/job/{PROGRESS_JOB_ID}/progress/stream"
 
     for app in apps:
@@ -1487,39 +1497,33 @@ async def test_shared_admin_router_keeps_resolver_warning_latches_per_app(
     )
 
 
-async def test_shared_admin_router_resolves_nested_progress_timeout_and_cap_per_app() -> None:
-    """Timeout and stream cap come from each app's live state, not the bundle."""
-    bundle = create_router(base_path="/admin", settings=_loaded_settings())
-    pool_a = TimeoutRecordingPool(progress_seq=1)
-    pool_b = TimeoutRecordingPool(progress_seq=2)
-    redis_a = StubPubSubRedis()
-    redis_b = StubPubSubRedis()
-    app_a = FastAPI()
-    app_b = FastAPI()
-    setup_admin_state(
-        app_a,
-        bundle,
-        pg_pool=pool_a,  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
-        redis_client=redis_a,  # pyright: ignore[reportArgumentType]  # Why: duck-typed Redis double.
+@pytest.mark.parametrize("assembly", ["legacy", "shared-blueprint"])
+async def test_shared_admin_router_resolves_nested_progress_timeout_and_cap_per_app(
+    assembly: str,
+) -> None:
+    """Timeout and stream cap come from each app's live state, not the shared
+    bundle or blueprint: each app's own settings drive its acquire bound and
+    admission budget, and a released HEAD request hands its permit straight
+    back."""
+    app_a, app_b = two_apps_sharing_one_admin_router(
+        assembly=assembly,
+        pools=(TimeoutRecordingPool(progress_seq=1), TimeoutRecordingPool(progress_seq=2)),
+        redis_clients=(StubPubSubRedis(), StubPubSubRedis()),
+        settings=(
+            _loaded_settings(
+                TASKQ_SCHEMA_NAME="taskq",
+                TASKQ_ADMIN_ACQUIRE_TIMEOUT="0.5",
+                TASKQ_PROGRESS_MAX_SSE_CONNECTIONS="1",
+            ),
+            _loaded_settings(
+                TASKQ_SCHEMA_NAME="taskq",
+                TASKQ_ADMIN_ACQUIRE_TIMEOUT="2.5",
+                TASKQ_PROGRESS_MAX_SSE_CONNECTIONS="2",
+            ),
+        ),
     )
-    setup_admin_state(
-        app_b,
-        bundle,
-        pg_pool=pool_b,  # pyright: ignore[reportArgumentType]  # Why: duck-typed pool double.
-        redis_client=redis_b,  # pyright: ignore[reportArgumentType]  # Why: duck-typed Redis double.
-    )
-    app_a.include_router(bundle.router, prefix="/admin")
-    app_b.include_router(bundle.router, prefix="/admin")
-    app_a.state.taskq_settings = _loaded_settings(
-        TASKQ_SCHEMA_NAME="taskq",
-        TASKQ_ADMIN_ACQUIRE_TIMEOUT="0.5",
-        TASKQ_PROGRESS_MAX_SSE_CONNECTIONS="1",
-    )
-    app_b.state.taskq_settings = _loaded_settings(
-        TASKQ_SCHEMA_NAME="taskq",
-        TASKQ_ADMIN_ACQUIRE_TIMEOUT="2.5",
-        TASKQ_PROGRESS_MAX_SSE_CONNECTIONS="2",
-    )
+    pool_a = app_a.state.taskq_pg_pool
+    pool_b = app_b.state.taskq_pg_pool
     state_url = f"/admin/jobs/api/job/{PROGRESS_JOB_ID}/state"
     stream_url = f"/admin/jobs/api/job/{PROGRESS_JOB_ID}/progress/stream"
 
@@ -1577,9 +1581,18 @@ async def test_shared_admin_router_resolves_nested_progress_timeout_and_cap_per_
             release_b.set()
             held_statuses = await asyncio.gather(held_a, *held_b)
 
-    assert held_statuses == [200, 200, 200]
-    assert rejected_a == 429
-    assert rejected_b == 429
+        assert held_statuses == [200, 200, 200]
+        assert rejected_a == 429
+        assert rejected_b == 429
+
+        # A HEAD request takes and releases a permit without holding the
+        # stream open; repeated ordinary streams then leave room for one another.
+        head = await open_sse_stream(app_a, stream_url, method="HEAD")
+        assert head == 200
+        first_after_head = await open_sse_stream(app_a, stream_url)
+        assert first_after_head == 200
+        second_after_head = await open_sse_stream(app_a, stream_url)
+        assert second_after_head == 200
 
 
 @pytest.mark.parametrize("assembly", ["legacy", "shared-blueprint"])

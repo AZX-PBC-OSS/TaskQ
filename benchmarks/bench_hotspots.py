@@ -51,16 +51,22 @@ class ABResult:
     b_seconds: float
     speedup: float
     correct: bool
+    #: Relative width of the A-side sample ((max-min)/median): how noisy the
+    #: current-code side's own batches were. A large spread means the medians
+    #: the gate compares sit on unstable samples, so the run is not baseline
+    #: material regardless of the ratio.
+    a_spread: float = 0.0
     note: str = ""
 
 
 def time_callable(fn: Callable[[], object], batch: int, batches: int) -> list[float]:
     """Return per-batch wall times; caller computes stats.
 
-    GC is disabled inside each timed region and a full collection runs
-    between batches, matching timeit's methodology: without this, collection
-    pauses from one side's allocations (the admin factory allocates heavily)
-    land inside the other side's samples and dominate the tail.
+    GC is disabled inside each timed region, as timeit does, and an
+    explicit full gc.collect() runs between batches, which timeit does
+    not: without that collection, pauses from one side's allocations (the
+    admin factory allocates heavily) land inside the other side's samples
+    and dominate the tail.
     """
     times: list[float] = []
     for _ in range(batches):
@@ -111,6 +117,7 @@ def ab_bench(
         b_seconds=b_med / 1e9,
         speedup=a_med / b_med if b_med else 0,
         correct=correct,
+        a_spread=spread,
         note=note + (f" [A spread {spread:.0%}]" if batches >= 5 else ""),
     )
 
@@ -583,29 +590,37 @@ def bench_job_row_decode() -> list[ABResult]:
         parse_cancel_phase,
         parse_retry_kind,
     )
-    from taskq.backend._records import _job_row_from_record, jsonb_to_dict
+    from taskq.backend._records import _job_row_from_record, jsonb_to_dict, jsonb_to_value
 
-    def make_record(i: int) -> FakeRecord:
+    def make_record(i: int, *, dispatch_shaped: bool = False) -> FakeRecord:
+        """One row with every mirrored field distinguishable from its default.
+
+        ``dispatch_shaped`` adds the synthetic ``claimed_routing_queue``
+        column only the dispatch claim's RETURNING projects, so both record
+        shapes the production decoder handles are represented. Every field
+        the decoder transforms carries a non-default value: a variant that
+        silently drops one would fall back to the dataclass default and
+        fail the exact JobRow equality below.
+        """
         ts = datetime(2026, 9, 12, 10, 0, tzinfo=UTC)
-        return FakeRecord(
+        record = FakeRecord(
             id=JobId(str(UUID(int=i, version=4))),
             actor="orders.ship",
             queue="orders",
             identity_key=IdentityKey("ord-1"),
             fairness_key="orders",
-            payload='{"order_id": "x", "amount": 1}',
+            payload=('["order-1", 1]' if i % 2 else '{"order_id": "x", "amount": 1}'),
             payload_schema_ver=1,
-            status="running",
+            status="failed",
             priority=5,
             attempt=1,
-            # The row is mid-claim (status running, attempt 1): the fence
-            # epoch the dispatch claim just bumped to (migration
+            # One completed claim's fence epoch (migration
             # 01.00.18_02_pre_claim_epoch.sql), which _job_row_from_record
             # binds into every JobRow.
             claim_epoch=1,
-            # Fan-out ledger column read on every row decode; an ordinary
-            # row has no parent.
-            parent_id=None,
+            # Fan-out ledger column read on every row decode; a child row
+            # carries a real parent.
+            parent_id=JobId(str(UUID(int=i + 1000, version=4))),
             max_attempts=3,
             retry_kind="transient",
             schedule_to_close=timedelta(hours=1),
@@ -614,34 +629,34 @@ def bench_job_row_decode() -> list[ABResult]:
             created_at=ts,
             scheduled_at=ts,
             started_at=ts,
-            finished_at=None,
+            finished_at=ts + timedelta(minutes=10),
             last_heartbeat_at=ts,
-            locked_by_worker=None,
-            lock_expires_at=None,
-            cancel_requested_at=None,
-            cancel_phase=0,
-            error_class=None,
-            error_message=None,
-            error_traceback=None,
+            locked_by_worker=UUID("00000000-0000-0000-0000-000000000001"),
+            lock_expires_at=ts + timedelta(seconds=30),
+            cancel_requested_at=ts + timedelta(seconds=20),
+            cancel_phase=1,
+            error_class="DeadlineExceeded",
+            error_message="deadline exceeded",
+            error_traceback="Traceback (most recent call last): ...",
             progress_state='{"pct": 10}',
             progress_seq=2,
-            result=None,
-            result_size_bytes=None,
-            result_expires_at=None,
+            result=('"done"' if i % 2 else '{"done": true}'),
+            result_size_bytes=17,
+            result_expires_at=ts + timedelta(hours=1),
             idempotency_key=IdempotencyKey("idem-1"),
             idempotency_scope="job",
             trace_id="a" * 32,
             span_id="b" * 16,
             metadata='{"source": "test"}',
             tags=["t1", "t2"],
-            snooze_count=0,
-            rate_limit_blocked_count=0,
-            interrupt_count=0,
+            snooze_count=2,
+            rate_limit_blocked_count=1,
+            interrupt_count=1,
             retry_base_seconds=1.0,
             retry_cap_seconds=60.0,
-            retry_backoff="exponential",
+            retry_backoff="linear",
             retry_jitter=0.1,
-            assignment_routed=False,
+            assignment_routed=True,
             completed_at=None,
             consecutive_failures=0,
             expected_size=None,
@@ -649,6 +664,9 @@ def bench_job_row_decode() -> list[ABResult]:
             finalizer_job_id=None,
             originating_actor=None,
         )
+        if dispatch_shaped:
+            record["claimed_routing_queue"] = "orders-routed"
+        return record
 
     def b_decode(rec: FakeRecord) -> JobRow:
         payload = rec["payload"]
@@ -657,14 +675,25 @@ def bench_job_row_decode() -> list[ABResult]:
         meta = rec["metadata"]
         raw_identity = rec["identity_key"]
         raw_idem = rec["idempotency_key"]
+        raw_scope = rec["idempotency_scope"]
         tags = rec["tags"]
+        # Claim-scoped: key presence is the discriminator, exactly as in
+        # _job_row_from_record (only the dispatch claim's RETURNING
+        # projects this synthetic column).
+        claimed_routing_queue: str | None = None
+        if "claimed_routing_queue" in rec:
+            claimed_routing_queue = rec["claimed_routing_queue"]
         return JobRow(
             id=JobId(rec["id"]),
             actor=rec["actor"],
             queue=rec["queue"],
             identity_key=IdentityKey(raw_identity) if raw_identity is not None else None,
             fairness_key=rec["fairness_key"],
-            payload=jsonb_to_dict(payload) or {},
+            # payload/result are user-content columns decoded through
+            # jsonb_to_value, never jsonb_to_dict: the NULL payload
+            # normalizes to {} via the identity check, not a truthiness
+            # fold.
+            payload=jsonb_to_value(payload, column="payload") if payload is not None else {},
             payload_schema_ver=rec["payload_schema_ver"],
             status=rec["status"],
             priority=rec["priority"],
@@ -686,33 +715,37 @@ def bench_job_row_decode() -> list[ABResult]:
             error_class=rec["error_class"],
             error_message=rec["error_message"],
             error_traceback=rec["error_traceback"],
-            progress_state=jsonb_to_dict(progress) or {},
+            progress_state=jsonb_to_dict(progress, column="progress_state") or {},
             progress_seq=rec["progress_seq"],
-            result=jsonb_to_dict(result),
+            result=jsonb_to_value(result, column="result"),
             result_size_bytes=rec["result_size_bytes"],
             result_expires_at=rec["result_expires_at"],
             idempotency_key=IdempotencyKey(raw_idem) if raw_idem is not None else None,
-            idempotency_scope=rec["idempotency_scope"],
+            idempotency_scope=raw_scope,
             trace_id=rec["trace_id"],
             span_id=rec["span_id"],
-            metadata=jsonb_to_dict(meta) or {},
+            metadata=jsonb_to_dict(meta, column="metadata") or {},
             tags=tuple(tags) if tags else (),
+            snooze_count=rec["snooze_count"],
+            rate_limit_blocked_count=rec["rate_limit_blocked_count"],
+            interrupt_count=rec["interrupt_count"],
+            retry_base=timedelta(seconds=rec["retry_base_seconds"]),
+            retry_cap=timedelta(seconds=rec["retry_cap_seconds"]),
+            retry_backoff=rec["retry_backoff"],
+            retry_jitter=rec["retry_jitter"],
+            assignment_routed=rec["assignment_routed"],
             claim_epoch=rec["claim_epoch"],
             parent_id=rec["parent_id"],
+            claimed_routing_queue=claimed_routing_queue,
         )
 
-    rows = [make_record(i) for i in range(1000)]
-    a_out = [_job_row_from_record(r) for r in rows[:2]]
-    b_out = [b_decode(r) for r in rows[:2]]
-    ok = all(
-        a.id == b.id
-        and a.payload == b.payload
-        and a.metadata == b.metadata
-        and a.tags == b.tags
-        and a.progress_state == b.progress_state
-        and a.claim_epoch == b.claim_epoch
-        for a, b in zip(a_out, b_out, strict=False)
-    )
+    rows = [make_record(i, dispatch_shaped=(i % 2 == 1)) for i in range(1000)]
+    # A slice covering both record shapes, compared for exact JobRow
+    # equality: a variant that omits or reinterprets any column fails here
+    # instead of agreeing on a six-field subset.
+    a_out = [_job_row_from_record(r) for r in rows[:4]]
+    b_out = [b_decode(r) for r in rows[:4]]
+    ok = len(a_out) == len(b_out) and a_out == b_out
 
     def a_batch() -> object:
         return [_job_row_from_record(r) for r in rows]
@@ -847,11 +880,15 @@ def bench_evict_keyed() -> list[ABResult]:
 
 
 def bench_admin_router() -> list[ABResult]:
-    """A: precompiled blueprint.bind() + include_router.
+    """A: marginal blueprint.bind() + include_router on a precompiled router.
     B: full create_router() factory + include_router.
 
-    Orientation: A is the precompiled path and lower is better; a bind that
-    regresses toward factory cost moves the A median up and trips the gate.
+    A times the marginal cost of binding one more app to an already
+    compiled blueprint (the bind plus the host's include_router): the
+    one-time blueprint compile and any setup_admin_state call sit outside
+    the timed region, so the ratio is not total first-boot assembly. Lower
+    A is still the goal: a bind that regresses toward factory cost moves
+    the A median up and trips the gate.
     """
     from fastapi import FastAPI
     from fastapi.routing import APIRoute, iter_route_contexts
@@ -928,17 +965,8 @@ def bench_admin_router() -> list[ABResult]:
 
         first = blueprint.bind(settings=settings, session_verifier=_verify)
         second = blueprint.bind(settings=settings, session_verifier=_verify)
-        factory_bundle = create_router(
-            enable_workflows=workflows,
-            auth_dependency=_auth,
-            base_path="/admin",
-            redirect_bare_prefix=True,
-            settings=settings,
-            session_verifier=_verify,
-        )
-        fingerprint = _fingerprint(first.router)
         correct = (
-            fingerprint == _fingerprint(second.router) == _fingerprint(factory_bundle.router)
+            _fingerprint(a()) == _fingerprint(b())
             and first.router is second.router
             and first.templates is not second.templates
             and first.db_clock_offset is not second.db_clock_offset
@@ -953,7 +981,10 @@ def bench_admin_router() -> list[ABResult]:
                 batch=1,
                 batches=15,
                 correct=correct,
-                note="A = precompiled blueprint.bind + include; B = full create_router factory; lower A is desired",
+                note="A = marginal bind+include on a precompiled blueprint "
+                "(one-time compile and setup_admin_state outside the timed "
+                "region); B = full create_router factory + include; lower A "
+                "is desired, and the ratio is not total first-boot assembly",
             )
         )
     return results

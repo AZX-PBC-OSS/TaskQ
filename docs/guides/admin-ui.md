@@ -35,7 +35,7 @@ The settings you are most likely to touch:
 | `TASKQ_ADMIN_UI_ALLOW_DLQ_REDRIVE` | `false` | enables dead-letter redrive |
 | `TASKQ_ADMIN_UI_ALLOW_BULK_CANCEL` | `false` | enables the review-then-cancel bulk flow |
 | `TASKQ_ADMIN_BULK_CANCEL_MAX` | `500` | maximum rows one bulk cancel may write (1 to 10000) |
-| `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED` | `true` | set to `false` to remove the whole workflow surface |
+| `TASKQ_ADMIN_UI_WORKFLOWS_ENABLED` | `true` | set to `false` to remove the whole workflow surface (governs `create_router()` and `taskq ui serve`; a `compile_admin_router(enable_workflows=...)` blueprint fixes its surface at compile time and bound settings cannot change it) |
 | `TASKQ_ADMIN_UI_REQUIRE_AUTH` | `true` | fail closed when no auth dependency is configured |
 | `TASKQ_ADMIN_MAX_SSE_CONNECTIONS` | `50` | global SSE connection cap |
 | `TASKQ_ADMIN_ACQUIRE_TIMEOUT` | `5.0` | seconds to wait for a pool checkout or Redis read |

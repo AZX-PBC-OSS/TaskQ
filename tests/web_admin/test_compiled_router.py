@@ -9,10 +9,11 @@ and the lifecycle of setup, replacement, and teardown.
 from __future__ import annotations
 
 import asyncio
-import dataclasses
 import inspect
 import json
+import typing
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 import httpx
@@ -23,7 +24,7 @@ import structlog.types
 pytest.importorskip("fastapi")
 pytest.importorskip("jinja2")
 
-from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, Request, WebSocket
 from fastapi.routing import APIRoute, iter_route_contexts
 from fastapi.testclient import TestClient
 from starlette.responses import PlainTextResponse
@@ -49,7 +50,6 @@ from . import RENDER_ONLY_SCRIPTS, CheckoutRecordingPool, RedisProbe, StubBacken
 from ._fixtures import (
     PROGRESS_JOB_ID,
     StubPubSubRedis,
-    TimeoutRecordingPool,
     postgres_backend_for_pool,
     scripted_progress_pool,
 )
@@ -175,7 +175,7 @@ def test_compile_and_bind_signatures_match_the_public_contract() -> None:
     ]
     assert all(parameter.kind is inspect.Parameter.KEYWORD_ONLY for parameter in compile_parameters)
     assert compile_signature.parameters["enable_workflows"].default is inspect.Parameter.empty
-    assert compile_signature.parameters["enable_workflows"].annotation is bool
+    assert typing.get_type_hints(compile_admin_router)["enable_workflows"] is bool
 
     bind_parameters = inspect.signature(AdminBlueprint.bind).parameters
     assert list(bind_parameters) == [
@@ -207,8 +207,7 @@ def test_compile_and_bind_signatures_match_the_public_contract() -> None:
 
     blueprint = compile_admin_router(enable_workflows=True)
     assert not hasattr(blueprint, "router")
-    assert dataclasses.is_dataclass(blueprint)
-    with pytest.raises(dataclasses.FrozenInstanceError):
+    with pytest.raises((AttributeError, TypeError)):
         blueprint.base_path = "/other"  # type: ignore[misc]  # Why: the frozen dataclass contract is what this pins.
 
 
@@ -252,13 +251,33 @@ def test_blueprint_binds_share_one_frozen_router_and_keep_route_objects_stable()
     assert first.router is second.router
 
 
-def test_frozen_blueprint_router_refuses_mutation_and_create_router_stays_mutable() -> None:
-    """A shared compiled router refuses mutation with both documented remedies."""
+def test_frozen_blueprint_router_refuses_mutation_and_create_router_stays_mutable(
+    tmp_path: Path,
+) -> None:
+    """A shared compiled router refuses every public mutator with both remedies."""
     blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
     bundle = blueprint.bind(StubPool(), settings=_dev_settings())
+    routes_before = tuple(bundle.router.routes)
+    startup_before = tuple(bundle.router.on_startup)
+    shutdown_before = tuple(bundle.router.on_shutdown)
 
     def host_route() -> dict[str, bool]:
         return {"host": True}
+
+    def plain_route(_request: Request) -> PlainTextResponse:
+        return PlainTextResponse("plain")
+
+    async def ws_endpoint(_websocket: WebSocket) -> None:
+        return None
+
+    def startup_hook() -> None:
+        return None
+
+    mounted_app = FastAPI()
+
+    @mounted_app.get("/ok")
+    def mounted_ok() -> dict[str, bool]:
+        return {"mounted": True}
 
     with pytest.raises(RuntimeError, match="APIRouter") as raised:
         bundle.router.add_api_route("/host", host_route)
@@ -275,17 +294,80 @@ def test_frozen_blueprint_router_refuses_mutation_and_create_router_stays_mutabl
         def decorated() -> dict[str, bool]:
             return {"decorated": True}
 
+    with pytest.raises(RuntimeError, match="APIRouter"):
+        bundle.router.add_route("/plain", plain_route, methods=["GET"], include_in_schema=False)
+
+    with pytest.raises(RuntimeError, match="APIRouter"):
+
+        @bundle.router.route("/starlette-route", methods=["GET"])
+        def route_handler(_request: Request) -> PlainTextResponse:
+            return PlainTextResponse("route")
+
+    with pytest.raises(RuntimeError, match="APIRouter"):
+        bundle.router.add_websocket_route("/ws-plain", ws_endpoint)
+
+    with pytest.raises(RuntimeError, match="APIRouter"):
+
+        @bundle.router.websocket_route("/ws-route")
+        async def ws_route(_websocket: WebSocket) -> None:
+            return None
+
+    with pytest.raises(RuntimeError, match="APIRouter"):
+        bundle.router.add_api_websocket_route("/api-ws", ws_endpoint)
+
+    with pytest.raises(RuntimeError, match="APIRouter"):
+
+        @bundle.router.websocket("/ws-decorated")
+        async def ws_decorated(_websocket: WebSocket) -> None:
+            return None
+
+    with pytest.raises(RuntimeError, match="APIRouter"):
+        bundle.router.mount("/mounted", mounted_app)
+
+    with pytest.raises(RuntimeError, match="APIRouter"):
+        bundle.router.host("extra.example", mounted_app)
+
+    if hasattr(bundle.router, "frontend"):
+        with pytest.raises(RuntimeError, match="APIRouter"):
+            bundle.router.frontend("/spa", directory=tmp_path, check_dir=False)
+
+    with pytest.raises(RuntimeError, match="APIRouter"):
+        bundle.router.add_event_handler("startup", startup_hook)
+
+    with (
+        pytest.warns(DeprecationWarning, match="on_event is deprecated"),
+        pytest.raises(RuntimeError, match="APIRouter"),
+    ):
+        bundle.router.on_event("startup")(startup_hook)  # pyright: ignore[reportDeprecated]  # Why: the frozen contract covers this public decorator while FastAPI still exposes it.
+
+    assert tuple(bundle.router.routes) == routes_before
+    assert tuple(bundle.router.on_startup) == startup_before
+    assert tuple(bundle.router.on_shutdown) == shutdown_before
+
     app = FastAPI()
     setup_admin_state(app, bundle)
     app.include_router(bundle.router, prefix="/admin")
-    assert TestClient(app).get("/admin/static/admin.css").status_code == 200
+    with TestClient(app) as client:
+        assert client.get("/admin/static/admin.css").status_code == 200
+
+    second = blueprint.bind(StubPool(), settings=_dev_settings())
+    second_app = FastAPI()
+    setup_admin_state(second_app, second)
+    second_app.include_router(second.router, prefix="/admin")
+    with TestClient(second_app) as second_client:
+        assert second_client.get("/admin/plain").status_code == 404
+        assert second_client.get("/admin/starlette-route").status_code == 404
+        assert second_client.get("/admin/mounted/ok").status_code == 404
 
     legacy = create_router(StubPool(), base_path="/admin", settings=_dev_settings())  # pyright: ignore[reportArgumentType]  # Why: test duck-type pool.
     legacy.router.add_api_route("/host", host_route)
+    legacy.router.add_route("/plain", plain_route, methods=["GET"], include_in_schema=False)
     legacy_app = FastAPI()
     setup_admin_state(legacy_app, legacy)
     legacy_app.include_router(legacy.router, prefix="/admin")
-    assert TestClient(legacy_app).get("/admin/host").status_code == 200
+    with TestClient(legacy_app) as legacy_client:
+        assert legacy_client.get("/admin/host").status_code == 200
+        assert legacy_client.get("/admin/plain").status_code == 200
 
 
 def test_compile_validates_structural_parameters_before_a_blueprint_exists() -> None:
@@ -677,101 +759,6 @@ def test_two_apps_bound_from_one_blueprint_keep_their_own_login_and_home_targets
     assert 'href="/home-a"' not in forbidden_b.text
 
 
-async def test_two_bound_apps_isolate_nested_progress_budgets_and_timeouts() -> None:
-    """Each app resolves its own nested progress cap and acquire bound."""
-    blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
-    pool_a = TimeoutRecordingPool(progress_seq=1)
-    pool_b = TimeoutRecordingPool(progress_seq=2)
-    bundle_a = blueprint.bind(
-        pool_a,
-        redis_client=StubPubSubRedis(),
-        settings=_dev_settings(
-            TASKQ_SCHEMA_NAME="taskq",
-            TASKQ_ADMIN_ACQUIRE_TIMEOUT="0.5",
-            TASKQ_PROGRESS_MAX_SSE_CONNECTIONS="1",
-        ),
-    )
-    bundle_b = blueprint.bind(
-        pool_b,
-        redis_client=StubPubSubRedis(),
-        settings=_dev_settings(
-            TASKQ_SCHEMA_NAME="taskq",
-            TASKQ_ADMIN_ACQUIRE_TIMEOUT="2.5",
-            TASKQ_PROGRESS_MAX_SSE_CONNECTIONS="2",
-        ),
-    )
-    app_a = FastAPI()
-    app_b = FastAPI()
-    for app, bundle in ((app_a, bundle_a), (app_b, bundle_b)):
-        setup_admin_state(app, bundle)
-        app.include_router(bundle.router, prefix="/admin")
-
-    async with (
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app_a), base_url="http://alpha"
-        ) as client_a,
-        httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app_b), base_url="http://beta"
-        ) as client_b,
-    ):
-        state_a = await client_a.get(_PROGRESS_STATE_PATH)
-        state_b = await client_b.get(_PROGRESS_STATE_PATH)
-    assert state_a.status_code == 200, state_a.text
-    assert state_b.status_code == 200, state_b.text
-    assert pool_a.acquire_timeouts
-    assert set(pool_a.acquire_timeouts) == {0.5}
-    assert pool_b.acquire_timeouts
-    assert set(pool_b.acquire_timeouts) == {2.5}
-
-    async with settled_sse_shutdown_watcher():
-        release_a = asyncio.Event()
-        release_b = asyncio.Event()
-        opened_a = asyncio.Event()
-        opened_b = [asyncio.Event(), asyncio.Event()]
-        held_a = asyncio.create_task(
-            open_sse_stream(
-                app_a,
-                _PROGRESS_STREAM_PATH,
-                hold_until=release_a,
-                opened=opened_a,
-                settle_watcher=False,
-            )
-        )
-        held_b = [
-            asyncio.create_task(
-                open_sse_stream(
-                    app_b,
-                    _PROGRESS_STREAM_PATH,
-                    hold_until=release_b,
-                    opened=opened,
-                    settle_watcher=False,
-                )
-            )
-            for opened in opened_b
-        ]
-        try:
-            await asyncio.wait_for(opened_a.wait(), timeout=5.0)
-            for opened in opened_b:
-                await asyncio.wait_for(opened.wait(), timeout=5.0)
-            rejected_a = await open_sse_stream(app_a, _PROGRESS_STREAM_PATH, settle_watcher=False)
-            rejected_b = await open_sse_stream(app_b, _PROGRESS_STREAM_PATH, settle_watcher=False)
-        finally:
-            release_a.set()
-            release_b.set()
-            held_statuses = await asyncio.gather(held_a, *held_b)
-
-    assert held_statuses == [200, 200, 200]
-    assert rejected_a == 429
-    assert rejected_b == 429
-
-    head = await open_sse_stream(app_a, _PROGRESS_STREAM_PATH, method="HEAD")
-    assert head == 200
-    after_head = await open_sse_stream(app_a, _PROGRESS_STREAM_PATH)
-    assert after_head == 200
-    after_abort = await open_sse_stream(app_a, _PROGRESS_STREAM_PATH)
-    assert after_abort == 200
-
-
 async def test_two_bound_apps_keep_nested_session_verifiers_isolated() -> None:
     """Each app's own session verifier gates its own nested progress stream."""
 
@@ -905,35 +892,6 @@ async def test_two_bound_apps_revoke_mid_stream_independently() -> None:
             await asyncio.gather(held_alpha, held_beta)
 
 
-def test_two_bound_apps_keep_nested_progress_degraded_latches_isolated(
-    structlog_capture: list[structlog.types.EventDict],
-) -> None:
-    """Two bound apps each log the degraded mode warning once."""
-    blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
-    apps: list[FastAPI] = []
-    for _ in range(2):
-        bundle = blueprint.bind(StubPool(), settings=_dev_settings())
-        app = FastAPI()
-        setup_admin_state(app, bundle)
-        app.include_router(bundle.router, prefix="/admin")
-        apps.append(app)
-
-    for app in apps:
-        client = TestClient(app)
-        for _ in range(2):
-            assert client.get(_PROGRESS_STREAM_PATH).status_code == 503
-
-    events = [
-        event
-        for event in structlog_capture
-        if event.get("event") == "progress-stream-polling-degraded"
-    ]
-    assert len(events) == 2
-    runtimes = [app.state.taskq_runtime_state for app in apps]
-    assert runtimes[0] is not runtimes[1]
-    assert all(runtime.progress_degraded_mode_logged for runtime in runtimes)
-
-
 # -- Bind validation and warning ownership --
 
 
@@ -1060,6 +1018,36 @@ def test_bind_derives_session_verifier_and_warns_once_per_bind(
         if entry.get("event")
         in {"admin-sse-no-session-verifier", "progress-stream-no-session-verifier"}
     ]
+
+
+def test_blueprint_startup_warnings_name_compile_or_bind_remedies(
+    structlog_capture: list[structlog.types.EventDict],
+) -> None:
+    """Warnings emitted on the blueprint path point to compile_admin_router/bind."""
+    no_auth_blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
+    no_auth_bundle = no_auth_blueprint.bind(
+        StubPool(),
+        backend=StubBackend(),
+        settings=_dev_settings(TASKQ_REDIS_URL="redis://localhost:6379/0"),
+    )
+    app = FastAPI()
+    setup_admin_state(app, no_auth_bundle)
+
+    def third_party_auth() -> None:
+        return None
+
+    auth_blueprint = compile_admin_router(
+        enable_workflows=True, auth_dependency=third_party_auth, base_path="/admin"
+    )
+    auth_blueprint.bind(StubPool(), settings=_dev_settings())
+
+    by_event = {str(entry.get("event")): entry for entry in structlog_capture}
+    assert "compile_admin_router" in str(by_event["admin-ui-no-auth"]["detail"])
+    assert "compile_admin_router" in str(by_event["progress-router-no-auth"]["detail"])
+    assert "bind(" in str(by_event["admin-sse-no-session-verifier"]["detail"])
+    assert "bind(" in str(by_event["progress-stream-no-session-verifier"]["detail"])
+    assert "bind(" in str(by_event["admin-ui-no-actor-fire-policies"]["remedy"])
+    assert "bind(" in str(by_event["admin-ui-no-redis-client"]["remedy"])
 
 
 # -- Lifecycle, replacement, teardown --

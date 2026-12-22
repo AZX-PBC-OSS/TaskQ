@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import inspect
 import json
 import os
 import re
@@ -36,7 +37,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import cache
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, Literal, NoReturn, cast
 from uuid import UUID
 
 import httpx
@@ -51,6 +52,7 @@ if TYPE_CHECKING:
     from fastapi.testclient import TestClient
 
     from taskq.backend.postgres import PostgresBackend
+    from taskq.settings import TaskQSettings
     from taskq.web.admin import AdminBundle
 
 from . import RENDER_ONLY_SCRIPTS
@@ -175,22 +177,134 @@ def make_app(stub_pool: _StubPool) -> Callable[..., Any]:
             client = make_app(auth_dependency=deny)   # with kwargs
             client = make_app(pool=recording_pool)    # a test-specific pool double
     """
+    return make_admin_client_factory(default_pool=stub_pool)
+
+
+#: The two mount styles an admin test client can be assembled through.
+Assembly = Literal["legacy", "shared-blueprint"]
+
+
+def _hashable_kwarg_value(value: object) -> object:
+    """Canonical hashable forms for the structural containers the API accepts."""
+    if isinstance(value, (set, frozenset)):
+        return tuple(sorted(value))
+    if isinstance(value, (list, tuple)):
+        return tuple(value)
+    return value
+
+
+def make_admin_client_factory(
+    *,
+    assembly: Assembly = "legacy",
+    default_pool: Any | None = None,
+) -> Callable[..., Any]:
+    """Build the admin test-client factory for one mount *assembly*.
+
+    ``"legacy"`` forwards every keyword to ``create_router`` exactly as the
+    historical ``make_app`` fixture did. ``"shared-blueprint"`` splits the
+    keywords the way a compile-once host does: those naming
+    ``compile_admin_router`` parameters (with ``enable_workflows=None``,
+    the factory's follow-settings spelling, resolving to ``True`` because a
+    compiled table never reads settings) compile one blueprint per distinct
+    structural combination, and every remaining keyword binds per call -
+    so repeated calls with the same structural keywords share one frozen
+    router while each call gets its own app, bundle, and state. The split
+    reads ``compile_admin_router``'s own signature rather than a hand-kept
+    keyword list, so a parameter moved between compile and bind re-routes
+    here without an edit.
+    """
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
-    from taskq.web.admin import create_router, setup_admin_state
+    from taskq.web.admin import compile_admin_router, create_router, setup_admin_state
 
-    def _factory(*, pool: Any | None = None, **router_kwargs: object) -> TestClient:
-        bundle = create_router(
-            stub_pool if pool is None else pool,
-            **router_kwargs,
-        )
+    def _mounted_client(bundle: AdminBundle) -> TestClient:
         app = FastAPI()
         setup_admin_state(app, bundle)
         app.include_router(bundle.router)
         return TestClient(app)
 
-    return _factory
+    if assembly == "legacy":
+
+        def legacy_factory(*, pool: Any | None = None, **router_kwargs: Any) -> TestClient:
+            bundle = create_router(default_pool if pool is None else pool, **router_kwargs)
+            return _mounted_client(bundle)
+
+        return legacy_factory
+
+    compile_time_names = frozenset(inspect.signature(compile_admin_router).parameters)
+    compiled: dict[tuple[object, ...], Any] = {}
+
+    def blueprint_factory(*, pool: Any | None = None, **router_kwargs: Any) -> TestClient:
+        compile_kwargs = {
+            name: router_kwargs.pop(name) for name in compile_time_names if name in router_kwargs
+        }
+        enable_workflows = compile_kwargs.pop("enable_workflows", None)
+        compile_kwargs["enable_workflows"] = True if enable_workflows is None else enable_workflows
+        key = tuple(
+            sorted((name, _hashable_kwarg_value(value)) for name, value in compile_kwargs.items())
+        )
+        blueprint = compiled.get(key)
+        if blueprint is None:
+            blueprint = compiled[key] = compile_admin_router(**compile_kwargs)
+        bundle = blueprint.bind(default_pool if pool is None else pool, **router_kwargs)
+        return _mounted_client(bundle)
+
+    return blueprint_factory
+
+
+def two_apps_sharing_one_admin_router(
+    *,
+    assembly: Assembly,
+    pools: Sequence[Any] | None = None,
+    redis_clients: Sequence[Any] | None = None,
+    settings: Sequence[TaskQSettings] | None = None,
+) -> list[FastAPI]:
+    """Two apps serving one admin router, assembled the way *assembly* mounts it.
+
+    Both arms share one route table across the two apps - the legacy arm
+    through one ``create_router`` bundle mounted twice, the blueprint arm
+    through one compiled blueprint bound once per app - so a test
+    parameterized over both proves per-app isolation holds on either mount
+    style. ``"legacy"`` builds the bundle pool-less (the deferred shape)
+    and binds each app's pool and Redis as ``setup_admin_state`` readiness
+    overrides; distinct per-app *settings* are assigned onto
+    ``app.state.taskq_settings`` after setup, the legacy mount's only
+    per-app settings mechanism. ``"shared-blueprint"`` passes each app's
+    pool, Redis, and settings straight into ``bind(...)`` and never
+    touches ``app.state.taskq_settings`` after setup, so bind-time
+    settings isolation is what that arm exercises. Omitted *pools* supply
+    a fresh stub pool per app on either arm.
+    """
+    from fastapi import FastAPI
+
+    from taskq.web.admin import compile_admin_router, create_router, setup_admin_state
+
+    app_pools: list[Any] = list(pools) if pools is not None else [_StubPool(), _StubPool()]
+    app_redis: list[Any] = list(redis_clients) if redis_clients is not None else [None, None]
+    app_settings: list[Any] = list(settings) if settings is not None else [None, None]
+
+    apps: list[FastAPI] = []
+    if assembly == "legacy":
+        bundle = create_router(base_path="/admin")
+        for pool, redis in zip(app_pools, app_redis, strict=True):
+            app = FastAPI()
+            setup_admin_state(app, bundle, pg_pool=pool, redis_client=redis)
+            app.include_router(bundle.router, prefix="/admin")
+            apps.append(app)
+        for app, app_setting in zip(apps, app_settings, strict=True):
+            if app_setting is not None:
+                app.state.taskq_settings = app_setting
+        return apps
+
+    blueprint = compile_admin_router(enable_workflows=True, base_path="/admin")
+    for pool, redis, app_setting in zip(app_pools, app_redis, app_settings, strict=True):
+        bundle = blueprint.bind(pool, redis_client=redis, settings=app_setting)
+        app = FastAPI()
+        setup_admin_state(app, bundle)
+        app.include_router(bundle.router, prefix="/admin")
+        apps.append(app)
+    return apps
 
 
 @pytest.fixture()
