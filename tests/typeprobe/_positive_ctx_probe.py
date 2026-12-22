@@ -44,7 +44,9 @@ async def documented_body(ctx: StepContext, params: Params) -> Outcome:
     async def side_effect(_carried: object) -> int:
         return 1
 
-    n: int = await ctx.substep("the-step", side_effect, carried)
+    raw_n = await ctx.substep("the-step", side_effect, carried)
+    assert isinstance(raw_n, int), "the documented substep result is an int"
+    n: int = raw_n
     await ctx.progress(50, "half", {"page": 1})
     approval = await ctx.wait_signal((Approval,), timeout_s=30.0, tool="review")
     _ = n, approval

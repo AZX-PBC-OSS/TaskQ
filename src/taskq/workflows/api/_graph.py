@@ -29,7 +29,9 @@ from typing import (
     Any,
     Concatenate,
     Final,
+    Generic,
     TypeGuard,
+    TypeVar,
     cast,
     get_args,
     get_origin,
@@ -608,8 +610,11 @@ class Exit[T]:
         self.payload = payload
 
 
+_RouteArmResult = TypeVar("_RouteArmResult", covariant=True)
+
+
 @dataclass(frozen=True, slots=True)
-class RouteArm[R]:
+class RouteArm(Generic[_RouteArmResult]):  # noqa: UP046  # Why: explicit covariant TypeVar keeps the arm's result union inferable on both pinned checkers; PEP 695 variance markers are stub-only.
     """One typed route arm: the arm's body, a per-arm placement override
     (``processA`` on the gpu queue, ``processB`` on the io queue), and per-arm
     admission terms (``rate_limits=[TokenBucket(...)]``; "5 concurrent" is
@@ -626,7 +631,7 @@ class RouteArm[R]:
     arm's own declaration and is never inherited by the other arms or the
     join."""
 
-    body: Callable[..., Awaitable[R]]
+    body: Callable[..., Awaitable[_RouteArmResult]]
     #: ``None`` = the source node's actor (the route carries no actor of
     #: its own — the arms override down from the source, never up).
     actor: str | None = None

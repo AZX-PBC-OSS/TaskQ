@@ -49,7 +49,17 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Concatenate, Final, Literal, cast, overload
+from typing import (
+    TYPE_CHECKING,
+    Any,
+    Concatenate,
+    Final,
+    Generic,
+    Literal,
+    TypeVar,
+    cast,
+    overload,
+)
 
 from pydantic import BaseModel
 
@@ -100,14 +110,17 @@ ExhaustionPolicy = Literal["escalate", "fail"]
 ESCALATION_STEP_KEY: Final[str] = WF_LOOP_ESCALATION_STEP_KEY
 
 
-class Done[T]:
+_DoneResult = TypeVar("_DoneResult", covariant=True)
+
+
+class Done(Generic[_DoneResult]):  # noqa: UP046  # Why: explicit covariance lets loop infer branch-specific Done payload unions on both pinned checkers; PEP 695 variance markers are stub-only.
     """The typed EXIT: the body's ``Done(payload)`` stops the loop; the
     payload is the loop node's result."""
 
     __slots__ = ("payload",)
 
-    def __init__(self, payload: T) -> None:
-        self.payload = payload
+    def __init__(self, payload: _DoneResult) -> None:
+        self.payload: Final[_DoneResult] = payload
 
 
 class Refine[T]:

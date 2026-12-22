@@ -14,7 +14,9 @@ from typing import Any, assert_type
 import asyncpg
 from pydantic import BaseModel
 
+from taskq import ItemOutcomes, JobContext
 from taskq.backend._protocol import JobId
+from taskq.testing import JobContext as TestingJobContext
 from taskq.workflows import (
     CompiledWorkflow,
     Done,
@@ -214,8 +216,8 @@ async def image_arm_actor(ctx: StepContext, item: ImageItem) -> Report:
 
 
 @app.actor()
-async def audio_arm_actor(ctx: StepContext, item: AudioItem) -> Report:
-    return Report(ref=item.doc_id)
+async def audio_arm_actor(ctx: StepContext, item: AudioItem) -> Config:
+    return Config(key=item.doc_id)
 
 
 @app.workflow("public_typing_actor_flow")
@@ -234,18 +236,49 @@ def map_source_preserves_actor_result() -> None:
     assert_type(mapped, Promise[list[Report]])
 
 
-def route_arm_and_route_preserve_actor_result() -> None:
-    source = step(media_source, key="media")
+def actor_route_arms_preserve_their_result_union() -> None:
     arm = RouteArm(body=image_arm_actor)
     assert_type(arm, RouteArm[Report])
     routed = route(
-        source,
+        step(media_source, key="media"),
         {
             ImageItem: RouteArm(body=image_arm_actor),
             AudioItem: RouteArm(body=audio_arm_actor),
         },
     )
-    assert_type(routed, Promise[list[Report]])
+    assert_type(routed, Promise[list[Report | Config]])
+    bare_routed = route(
+        step(media_source, key="bare_media"),
+        {
+            ImageItem: image_arm_actor,
+            AudioItem: audio_arm_actor,
+        },
+    )
+    assert_type(bare_routed, Promise[list[Report | Config]])
+    mapped = map_source(
+        step(media_source, key="mapped_media"),
+        {
+            ImageItem: RouteArm(body=image_arm_actor),
+            AudioItem: RouteArm(body=audio_arm_actor),
+        },
+    )
+    assert_type(mapped, Promise[list[Report | Config]])
+    mixed_routed = route(
+        step(media_source, key="mixed_media"),
+        {
+            ImageItem: RouteArm(body=image_arm_actor),
+            AudioItem: audio_arm_actor,
+        },
+    )
+    assert_type(mixed_routed, Promise[list[Report | Config]])
+    mixed_mapped = map_source(
+        step(media_source, key="mixed_mapped_media"),
+        {
+            ImageItem: image_arm_actor,
+            AudioItem: RouteArm(body=audio_arm_actor),
+        },
+    )
+    assert_type(mixed_mapped, Promise[list[Report | Config]])
 
 
 def gather_preserves_actor_result() -> None:
@@ -297,6 +330,21 @@ async def done_only_body(ctx: StepContext, carry: Carry) -> Done[int]:
     return Done(carry.n)
 
 
+async def branch_done_body(
+    ctx: StepContext, carry: Carry
+) -> Done[Report] | Done[Config] | Refine[Carry]:
+    if carry.n:
+        return Done(Report(ref=str(carry.n)))
+    return Done(Config(key=str(carry.n)))
+
+
+@app.actor()
+async def branch_done_actor(
+    ctx: StepContext, carry: Carry
+) -> Done[Report] | Done[Config] | Refine[Carry]:
+    return await branch_done_body(ctx, carry)
+
+
 @app.actor()
 async def loop_actor_body(ctx: StepContext, carry: Carry) -> Done[Report] | Refine[Carry]:
     return Done(Report(ref=str(carry.n)))
@@ -324,6 +372,15 @@ def loop_infers_done_payload() -> None:
     assert_type(loop("done_only", done_only_body), Promise[int])
     assert_type(loop("actor_loop", loop_actor_body), Promise[Report])
     assert_type(loop("actor_done_only", loop_done_actor), Promise[int])
+    assert_type(loop("branch_done", branch_done_body), Promise[Report | Config])
+    assert_type(loop("actor_branch_done", branch_done_actor), Promise[Report | Config])
+
+
+def done_payload_is_read_only() -> None:
+    done = Done(Report(ref="report"))
+    done.payload = Report(
+        ref="other"
+    )  # MUST_ERROR(reportAttributeAccessIssue, invalid-assignment): the covariant result payload is read-only
 
 
 def loop_fallback_keeps_unshaped_bodies_clean() -> None:
@@ -384,3 +441,92 @@ async def runner_result_attribute_access_is_rejected(
     result = await runner.result(flow_id)
     if result is not None:
         _ = result.missing_attribute  # MUST_ERROR(reportAttributeAccessIssue, missing-attribute): decoded JSONB is object, not a model
+
+
+# ── context, for_each, and metadata boundaries ─────────────────────────
+
+
+async def async_counter() -> int:
+    return 1
+
+
+def sync_counter() -> int:
+    return 1
+
+
+async def async_value_callback(item: int) -> int:
+    return item + 1
+
+
+async def context_and_metadata_boundaries_are_honest(
+    ctx: StepContext,
+    job_ctx: JobContext[Ingest],
+    mirror_ctx: TestingJobContext[Ingest],
+) -> None:
+    assert_type(ctx.input, object)
+    Ingest.model_validate(ctx.input)
+    assert_type(await ctx.substep("count", async_counter), object)
+    await ctx.progress(50, "half", {"page": 1})
+    await ctx.progress(50, "half", data={"page": 1})
+    await ctx.record_decision("route", "chosen", data={"key": "value"})
+    await ctx.record_decision("route", "chosen", data=Carry(n=1))
+    outcomes = await job_ctx.for_each([1, 2], async_value_callback)
+    assert_type(outcomes, ItemOutcomes[int])
+    assert_type(outcomes.failed[0], tuple[int, Exception])
+    mirror_outcomes = await mirror_ctx.for_each([1, 2], async_value_callback)
+    assert_type(mirror_outcomes, ItemOutcomes[int])
+    assert_type(mirror_outcomes.failed[0], tuple[int, Exception])
+    await job_ctx.progress(percent=50, detail="half", data={"page": 1})
+    await mirror_ctx.progress(percent=50, detail="half", data={"page": 1})
+    await job_ctx.record_decision("route", "chosen", data={"key": "value"})
+    await mirror_ctx.record_decision("route", "chosen", data={"key": "value"})
+
+
+def context_input_attribute_access_is_rejected(ctx: StepContext) -> None:
+    _ = (
+        ctx.input.missing
+    )  # MUST_ERROR(reportAttributeAccessIssue, missing-attribute): decoded input JSON is object
+
+
+async def substep_result_attribute_access_is_rejected(ctx: StepContext) -> None:
+    _ = (
+        await ctx.substep("count", async_counter)
+    ).missing  # MUST_ERROR(reportAttributeAccessIssue, missing-attribute): substep returns object
+
+
+async def substep_rejects_sync_callback(ctx: StepContext) -> None:
+    await ctx.substep(
+        "count", sync_counter
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): the substep callback must be awaitable
+
+
+async def progress_rejects_non_dict_data(
+    ctx: StepContext,
+    job_ctx: JobContext[Ingest],
+    mirror_ctx: TestingJobContext[Ingest],
+) -> None:
+    await ctx.progress(
+        50, "half", data="not-a-dict"
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): progress data must be a dict
+    await job_ctx.progress(
+        percent=50, data="not-a-dict"
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): the job progress data must be a dict
+    await mirror_ctx.progress(
+        percent=50, data="not-a-dict"
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): the testing mirror progress data must be a dict
+
+
+async def record_decision_rejects_non_mapping_data(
+    ctx: StepContext,
+    job_ctx: JobContext[Ingest],
+    mirror_ctx: TestingJobContext[Ingest],
+) -> None:
+    await ctx.record_decision(
+        "route", "chosen", data=["not-mapping"]
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): decision data must be a Mapping or BaseModel
+    await job_ctx.record_decision(
+        "route", "chosen", data=["not-mapping"]
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): the job decision data must be a Mapping or BaseModel
+    await mirror_ctx.record_decision(
+        "route", "chosen", data=["not-mapping"]
+    )  # MUST_ERROR(reportArgumentType, invalid-argument-type): the testing mirror decision data must be a Mapping or BaseModel

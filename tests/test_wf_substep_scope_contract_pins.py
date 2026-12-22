@@ -98,6 +98,7 @@ async def test_a_substep_resume_replays_the_latest_attempts_record_not_an_earlie
         if ctx.attempt == 1:
             await ctx.substep("x", boom)
         got = await ctx.substep("x", ret, "v")
+        assert isinstance(got, str)
         await ctx.wait_signal(Approval, timeout_s=120.0)
         return got
 
@@ -131,6 +132,7 @@ async def test_a_scoped_substep_replay_does_not_log_the_legacy_replay_warning(
 
     async def body(ctx: StepContext) -> str:
         got = await ctx.substep("x", ret, "v")
+        assert isinstance(got, str)
         await ctx.wait_signal(Approval, timeout_s=120.0)
         return got
 
@@ -167,6 +169,7 @@ async def test_a_loop_bodys_substep_rows_carry_the_published_iteration_key(
     async def body(ctx: StepContext, carry: object) -> object:
         i = 0 if carry is None else int(str(carry))
         got = await ctx.substep("x", ret, i)
+        assert isinstance(got, int)
         if i >= 1:
             return Done({"last": got})
         return Refine(got + 1)

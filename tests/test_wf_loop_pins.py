@@ -552,6 +552,7 @@ async def test_a_loop_body_substep_checkout_timeout_reclaims_the_iteration(
             value = task.result()
         else:
             value = await ctx.substep("inner", returns_one)
+        assert isinstance(value, int)
         return Done(Counter(acc=carry.acc + value))
 
     app, name = _loop_app(substep_body, max_iterations=3, initial=Counter())
@@ -610,6 +611,7 @@ async def test_an_author_exception_wrapping_a_loop_substep_checkout_timeout_exha
             value = await ctx.substep("inner", returns_one)
         except TimeoutError as exc:
             raise AuthorRefusalError("author decided this loop substep timeout is fatal") from exc
+        assert isinstance(value, int)
         return Done(Counter(acc=carry.acc + value))
 
     app, name = _loop_app(wrap_substep_timeout, max_iterations=3, initial=Counter())
@@ -675,6 +677,7 @@ async def test_a_loop_body_statement_timeout_reclaims_the_iteration(
 
     async def substep_body(ctx: StepContext, carry: Counter) -> Done[Counter]:
         value = await ctx.substep("inner", returns_one)
+        assert isinstance(value, int)
         return Done(Counter(acc=carry.acc + value))
 
     app, name = _loop_app(substep_body, max_iterations=3, initial=Counter())
